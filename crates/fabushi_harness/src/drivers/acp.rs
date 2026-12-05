@@ -45,6 +45,8 @@ impl CodingDriver for AcpDriver {
         req: &DriverTurnRequest,
         ctx: &mut DriverContext,
     ) -> Result<DriverTurnOutput, String> {
+        req.validate()?;
+        ctx.timeouts.validate()?;
         let program = resolve_driver_program(self.kind, req.executable_override.as_deref())?;
         let mut cmd = build_driver_command(&program, &req.cwd);
         if req.extra_args.is_empty() {
@@ -61,8 +63,31 @@ impl CodingDriver for AcpDriver {
         let stderr_task = child.stderr.take().map(spawn_bounded_stderr_drain);
         let mut reader = BufReader::new(stdout);
 
+        // Helper to terminate the child cleanly and attach redacted stderr if handshake fails.
+        async fn fail_handshake(
+            child: &mut tokio::process::Child,
+            stderr_task: Option<tokio::task::JoinHandle<Vec<String>>>,
+            stage: &str,
+            err: String,
+        ) -> String {
+            terminate_child_gracefully(child).await;
+            let tail = match stderr_task {
+                Some(h) => tokio::time::timeout(std::time::Duration::from_millis(250), h)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            if tail.is_empty() {
+                format!("ACP {stage} failed: {err}")
+            } else {
+                format!("ACP {stage} failed: {err} [stderr: {}]", tail.join(" | "))
+            }
+        }
+
         // 1. ACP `initialize` handshake.
-        write_json_line(
+        if let Err(err) = write_json_line(
             &mut stdin,
             &json!({
                 "jsonrpc": "2.0",
@@ -75,8 +100,15 @@ impl CodingDriver for AcpDriver {
                 }
             }),
         )
-        .await?;
-        let _init_resp = wait_rpc_response(&mut reader, 1, ctx.timeouts.rpc_handshake).await?;
+        .await
+        {
+            drop(stdin);
+            return Err(fail_handshake(&mut child, stderr_task, "initialize write", err).await);
+        }
+        if let Err(err) = wait_rpc_response(&mut reader, 1, ctx.timeouts.rpc_handshake).await {
+            drop(stdin);
+            return Err(fail_handshake(&mut child, stderr_task, "initialize", err).await);
+        }
 
         // 2. Create or resume ACP session.
         let session_id = if let Some(existing) = req
@@ -87,7 +119,7 @@ impl CodingDriver for AcpDriver {
         {
             existing.to_string()
         } else {
-            write_json_line(
+            if let Err(err) = write_json_line(
                 &mut stdin,
                 &json!({
                     "jsonrpc": "2.0",
@@ -96,13 +128,35 @@ impl CodingDriver for AcpDriver {
                     "params": { "cwd": req.cwd.display().to_string(), "mcpServers": [] }
                 }),
             )
-            .await?;
-            let new_resp = wait_rpc_response(&mut reader, 2, ctx.timeouts.rpc_handshake).await?;
-            new_resp
+            .await
+            {
+                drop(stdin);
+                return Err(fail_handshake(&mut child, stderr_task, "session/new write", err).await);
+            }
+            let new_resp = match wait_rpc_response(&mut reader, 2, ctx.timeouts.rpc_handshake).await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    drop(stdin);
+                    return Err(fail_handshake(&mut child, stderr_task, "session/new", err).await);
+                }
+            };
+            let Some(sid) = new_resp
                 .pointer("/result/sessionId")
                 .and_then(Value::as_str)
-                .unwrap_or("acp_session_1")
-                .to_string()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                drop(stdin);
+                return Err(fail_handshake(
+                    &mut child,
+                    stderr_task,
+                    "session/new",
+                    "ACP server response missing non-empty `result.sessionId`. Fix: verify the CLI supports ACP v1 `session/new`".into(),
+                )
+                .await);
+            };
+            sid.to_string()
         };
 
         ctx.emit_event(DriverEvent::TurnStarted {
@@ -116,7 +170,7 @@ impl CodingDriver for AcpDriver {
 
         // 3. Dispatch `session/prompt`.
         let prompt_id = 3u64;
-        write_json_line(
+        if let Err(err) = write_json_line(
             &mut stdin,
             &json!({
                 "jsonrpc": "2.0",
@@ -128,13 +182,18 @@ impl CodingDriver for AcpDriver {
                 }
             }),
         )
-        .await?;
+        .await
+        {
+            drop(stdin);
+            return Err(fail_handshake(&mut child, stderr_task, "session/prompt write", err).await);
+        }
 
         let mut out = DriverTurnOutput {
             provider_session_id: Some(session_id.clone()),
             ..Default::default()
         };
         let deadline = tokio::time::Instant::now() + ctx.timeouts.turn_total;
+        let mut skipped_non_json: u64 = 0;
 
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -176,15 +235,28 @@ impl CodingDriver for AcpDriver {
                 break;
             };
             let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                skipped_non_json += 1;
+                if skipped_non_json <= 3 {
+                    tracing::debug!(
+                        turn_id = %req.turn_id,
+                        provider = self.kind.as_str(),
+                        phase = "driver_acp_parse",
+                        skipped_non_json,
+                        snippet = %crate::engine::p0::bounded_diag_snippet(&line, 120),
+                        "Skipped non-JSON line from ACP CLI stdout"
+                    );
+                }
                 continue;
             };
             if msg.get("id").and_then(Value::as_u64) == Some(prompt_id) {
                 if let Some(err) = msg.get("error") {
                     out.error = Some(
-                        err.get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("ACP prompt failed")
-                            .to_string(),
+                        crate::engine::p0::bounded_diag_snippet(
+                            err.get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("ACP prompt failed"),
+                            512,
+                        ),
                     );
                 } else {
                     out.ok = true;
@@ -206,21 +278,35 @@ impl CodingDriver for AcpDriver {
                         .and_then(Value::as_str)
                         .unwrap_or("tool");
                     let req_id = format!("acp_perm_{}", uuid::Uuid::new_v4().simple());
-                    let decision = ctx
-                        .request_approval(
+                    let rem_for_approval =
+                        deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let decision = match tokio::time::timeout(
+                        rem_for_approval,
+                        ctx.request_approval(
                             req_id,
                             kind,
                             title,
                             title,
                             &format!("acp:{kind}:{title}"),
-                        )
-                        .await;
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(d) => d,
+                        Err(_) => {
+                            terminate_child_gracefully(&mut child).await;
+                            out.error = Some(
+                                "ACP turn timed out waiting for tool permission approval".into(),
+                            );
+                            return Ok(out);
+                        }
+                    };
                     let outcome = match decision {
                         DriverApprovalDecision::AllowOnce => "allow_once",
                         DriverApprovalDecision::AllowSession => "allow_always",
                         DriverApprovalDecision::Deny => "reject_once",
                     };
-                    let _ = write_json_line(
+                    if let Err(err) = write_json_line(
                         &mut stdin,
                         &json!({
                             "jsonrpc": "2.0",
@@ -228,7 +314,19 @@ impl CodingDriver for AcpDriver {
                             "result": { "outcome": { "outcome": "selected", "optionId": outcome } }
                         }),
                     )
-                    .await;
+                    .await
+                    {
+                        tracing::warn!(
+                            turn_id = %req.turn_id,
+                            provider = self.kind.as_str(),
+                            phase = "driver_acp_permission_reply",
+                            error_code = "driver_acp_stdin_closed",
+                            error = %err,
+                            "Failed writing ACP permission response to child stdin"
+                        );
+                        out.error = Some(format!("ACP permission reply failed: {err}"));
+                        break;
+                    }
                 }
                 _ => {}
             }

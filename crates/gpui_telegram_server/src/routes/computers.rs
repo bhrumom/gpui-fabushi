@@ -303,7 +303,9 @@ impl ComputerControlService {
                         "Command does not belong to caller".to_string(),
                     ));
                 }
-                let mut removed = guard.remove(command_id).expect("checked exists");
+                let mut removed = guard.remove(command_id).ok_or_else(|| {
+                    TelegramError::NotFound(format!("Pending command `{command_id}` not found"))
+                })?;
                 removed.dto.approved = false;
                 removed.dto
             }

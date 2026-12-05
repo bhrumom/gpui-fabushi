@@ -172,6 +172,77 @@ fn open_readonly_wal_conn(path: &Path) -> Result<Connection, rusqlite::Error> {
     Ok(conn)
 }
 
+pub(crate) fn kv_set_batch_on_conn(
+    conn: &mut Connection,
+    entries: &[(&str, &str)],
+    now: &str,
+) -> Result<(), StorageError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO kv_state (key, value_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+               value_json = excluded.value_json,
+               updated_at = excluded.updated_at",
+        )?;
+        for &(key, value_json) in entries {
+            stmt.execute(rusqlite::params![key, value_json, now])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn kv_delete_batch_on_conn(
+    conn: &mut Connection,
+    keys: &[&str],
+) -> Result<usize, StorageError> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut deleted = 0usize;
+    {
+        let mut stmt = tx.prepare_cached("DELETE FROM kv_state WHERE key = ?1")?;
+        for &key in keys {
+            deleted += stmt.execute(rusqlite::params![key])?;
+        }
+    }
+    tx.commit()?;
+    Ok(deleted)
+}
+
+pub(crate) fn kv_list_keys_prefix_on_conn(
+    conn: &Connection,
+    prefix: &str,
+) -> Result<Vec<String>, StorageError> {
+    let upper = prefix_range_upper_bound(prefix);
+    let mut out = Vec::new();
+    if let Some(ref upper_bound) = upper {
+        let mut stmt = conn.prepare_cached(
+            "SELECT key FROM kv_state WHERE key >= ?1 AND key < ?2 ORDER BY key ASC",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![prefix, upper_bound], |row| {
+            row.get::<_, String>(0)
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+    } else {
+        let mut stmt =
+            conn.prepare_cached("SELECT key FROM kv_state WHERE key >= ?1 ORDER BY key ASC")?;
+        let rows = stmt.query_map(rusqlite::params![prefix], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
+
 /// Computes the exact exclusive UTF-8 lexicographic upper bound for `WHERE key >= ?1 AND key < ?2`.
 ///
 /// Because UTF-8 byte order (SQLite `BINARY` collation) is strictly order-preserving with Unicode

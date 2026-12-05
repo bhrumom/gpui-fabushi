@@ -1,8 +1,8 @@
 //! Pure-Rust conversation status, subagent, memory-change & turn-trace contracts.
 
 use super::limits::{
-    INPUT_LIMITS, double_option, is_bounded_string, is_identifier, is_iso_timestamp,
-    is_nullable_bounded_string, non_null_option,
+    INPUT_LIMITS, double_option, is_bounded_string, is_identifier, is_nullable_bounded_string,
+    non_null_option,
 };
 use serde::{Deserialize, Serialize};
 

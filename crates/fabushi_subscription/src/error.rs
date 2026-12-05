@@ -1,62 +1,78 @@
-use thiserror::Error;
+use std::fmt;
 
 /// Domain errors for Fabushi subscription billing, quotas, keys, and payment cryptography.
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubscriptionError {
-    #[error("invalid input: {0}")]
     InvalidInput(String),
-
-    #[error("unknown billing plan: {0}")]
     UnknownPlan(String),
-
-    #[error("unknown model: {0}")]
     UnknownModel(String),
-
-    #[error("invalid cryptographic key material: {0}")]
     InvalidKeyMaterial(String),
-
-    #[error("signature verification failed: {0}")]
     SignatureVerificationFailed(String),
-
-    #[error(
-        "timestamp {timestamp} is outside tolerance window of {tolerance_secs}s around {now}"
-    )]
     TimestampOutOfTolerance {
         timestamp: i64,
         now: i64,
         tolerance_secs: i64,
     },
-
-    #[error("encryption failed: {0}")]
     EncryptionFailed(String),
-
-    #[error("decryption failed: {0}")]
     DecryptionFailed(String),
-
-    #[error("invalid API key format: {0}")]
     InvalidApiKeyFormat(String),
-
-    #[error("API key has been revoked")]
     ApiKeyRevoked,
-
-    #[error("API key expired at {expired_at_ms}")]
-    ApiKeyExpired { expired_at_ms: i64 },
-
-    #[error("API key lacks required scope: {required}")]
-    InsufficientScope { required: String },
-
-    #[error("invalid JWT: {0}")]
+    ApiKeyExpired {
+        expired_at_ms: i64,
+    },
+    InsufficientScope {
+        required: String,
+    },
     InvalidJwt(String),
-
-    #[error("JWT expired at {exp} (now={now})")]
-    JwtExpired { exp: i64, now: i64 },
-
-    #[error("JWT not yet valid (iat={iat}, now={now})")]
-    JwtNotYetValid { iat: i64, now: i64 },
-
-    #[error("unknown JWKS key id: {0}")]
+    JwtExpired {
+        exp: i64,
+        now: i64,
+    },
+    JwtNotYetValid {
+        iat: i64,
+        now: i64,
+    },
     UnknownKeyId(String),
-
-    #[error("numeric overflow: {0}")]
     MathOverflow(String),
 }
+
+impl fmt::Display for SubscriptionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+            Self::UnknownPlan(p) => write!(f, "unknown billing plan: {p}"),
+            Self::UnknownModel(m) => write!(f, "unknown model: {m}"),
+            Self::InvalidKeyMaterial(msg) => write!(f, "invalid cryptographic key material: {msg}"),
+            Self::SignatureVerificationFailed(msg) => {
+                write!(f, "signature verification failed: {msg}")
+            }
+            Self::TimestampOutOfTolerance {
+                timestamp,
+                now,
+                tolerance_secs,
+            } => write!(
+                f,
+                "timestamp {timestamp} is outside tolerance window of {tolerance_secs}s around {now}"
+            ),
+            Self::EncryptionFailed(msg) => write!(f, "encryption failed: {msg}"),
+            Self::DecryptionFailed(msg) => write!(f, "decryption failed: {msg}"),
+            Self::InvalidApiKeyFormat(msg) => write!(f, "invalid API key format: {msg}"),
+            Self::ApiKeyRevoked => f.write_str("API key has been revoked"),
+            Self::ApiKeyExpired { expired_at_ms } => {
+                write!(f, "API key expired at {expired_at_ms}")
+            }
+            Self::InsufficientScope { required } => {
+                write!(f, "API key lacks required scope: {required}")
+            }
+            Self::InvalidJwt(msg) => write!(f, "invalid JWT: {msg}"),
+            Self::JwtExpired { exp, now } => write!(f, "JWT expired at {exp} (now={now})"),
+            Self::JwtNotYetValid { iat, now } => {
+                write!(f, "JWT not yet valid (iat={iat}, now={now})")
+            }
+            Self::UnknownKeyId(kid) => write!(f, "unknown JWKS key id: {kid}"),
+            Self::MathOverflow(msg) => write!(f, "numeric overflow: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SubscriptionError {}

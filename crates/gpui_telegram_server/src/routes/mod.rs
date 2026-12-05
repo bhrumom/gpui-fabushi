@@ -62,29 +62,59 @@ use gpui_telegram_proto::ws::WsServerFrame;
 use serde_json::{Value, json};
 
 pub fn err_resp(status: StatusCode, code: &str, msg: &str) -> Response {
+    if status.is_server_error() {
+        tracing::error!(
+            status = status.as_u16(),
+            error_code = %code,
+            phase = "http_error_response",
+            error = %::fabushi_harness::engine::p0::bounded_diag_snippet(msg, 300),
+            "Returning 5xx HTTP error response"
+        );
+    }
     (status, Json(json!({ "error": code, "message": msg }))).into_response()
+}
+
+pub fn err_resp_with_hint(status: StatusCode, code: &str, msg: &str, hint: &str) -> Response {
+    if status.is_server_error() {
+        tracing::error!(
+            status = status.as_u16(),
+            error_code = %code,
+            phase = "http_error_response",
+            error = %::fabushi_harness::engine::p0::bounded_diag_snippet(msg, 300),
+            "Returning 5xx HTTP error response"
+        );
+    }
+    (
+        status,
+        Json(json!({ "error": code, "message": msg, "hint": hint })),
+    )
+        .into_response()
 }
 
 pub fn parse_json_object(bytes: &Bytes) -> Result<Value, Response> {
     if bytes.is_empty() {
-        return Err(err_resp(
+        return Err(err_resp_with_hint(
             StatusCode::BAD_REQUEST,
             "empty_body",
             "Request body cannot be empty",
+            "Send a JSON object payload with header `Content-Type: application/json` (e.g. `{}`).",
         ));
     }
     let val: Value = serde_json::from_slice(bytes).map_err(|e| {
-        err_resp(
+        err_resp_with_hint(
             StatusCode::BAD_REQUEST,
             "invalid_json",
-            &format!("Malformed JSON: {e}"),
+            &format!("Malformed JSON request body: {e}"),
+            "Fix JSON syntax and send a valid UTF-8 JSON object with `Content-Type: application/json`.",
         )
     })?;
     if !val.is_object() {
-        return Err(err_resp(
+        let got = ::fabushi_harness::engine::p0::json_type_name(&val);
+        return Err(err_resp_with_hint(
             StatusCode::BAD_REQUEST,
             "invalid_payload",
-            "Expected JSON object",
+            &format!("Expected top-level JSON object, got JSON {got}"),
+            "Wrap parameters in a JSON object `{ ... }` rather than a bare array, string, or scalar.",
         ));
     }
     Ok(val)
@@ -92,9 +122,12 @@ pub fn parse_json_object(bytes: &Bytes) -> Result<Value, Response> {
 
 pub fn map_telegram_err(err: TelegramError) -> Response {
     match err {
-        TelegramError::Auth(m) | TelegramError::AuthFailed(m) => {
-            err_resp(StatusCode::UNAUTHORIZED, "unauthorized", &m)
-        }
+        TelegramError::Auth(m) | TelegramError::AuthFailed(m) => err_resp_with_hint(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            &m,
+            "Re-authenticate via POST /api/v1/auth/login and pass `Authorization: Bearer <token>`.",
+        ),
         TelegramError::NotFound(m) => err_resp(StatusCode::NOT_FOUND, "not_found", &m),
         TelegramError::PermissionDenied(m) => err_resp(StatusCode::FORBIDDEN, "forbidden", &m),
         TelegramError::Validation(m) => {
@@ -104,16 +137,24 @@ pub fn map_telegram_err(err: TelegramError) -> Response {
                 err_resp(StatusCode::BAD_REQUEST, "validation_error", &m)
             }
         }
-        TelegramError::Database(_) => err_resp(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "database_error",
-            "Internal storage error",
-        ),
-        other => err_resp(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            &other.to_string(),
-        ),
+        TelegramError::Database(db_err) => {
+            tracing::error!(
+                phase = "route_storage",
+                error_code = "database_error",
+                error = %::fabushi_harness::engine::p0::bounded_diag_snippet(&db_err.to_string(), 300),
+                "Database error mapped to HTTP 500"
+            );
+            err_resp_with_hint(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                "Internal storage error",
+                "Retry once; if the issue persists, check server logs correlated by `x-request-id`.",
+            )
+        }
+        other => {
+            let safe_msg = ::fabushi_harness::engine::p0::bounded_diag_snippet(&other.to_string(), 300);
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &safe_msg)
+        }
     }
 }
 
@@ -131,7 +172,15 @@ pub fn check_active_membership(
                 "Chat not found",
             ));
         }
-        Err(_) => {
+        Err(err) => {
+            tracing::error!(
+                chat_id = chat_id.0,
+                user_id = user_id.0,
+                phase = "check_membership_chat",
+                error_code = "database_error",
+                error = %err,
+                "Failed querying chat during membership check"
+            );
             return Err(err_resp(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "database_error",
@@ -141,7 +190,15 @@ pub fn check_active_membership(
     };
     let member = match state.db.get_chat_member(chat_id, user_id) {
         Ok(m) => m,
-        Err(_) => {
+        Err(err) => {
+            tracing::error!(
+                chat_id = chat_id.0,
+                user_id = user_id.0,
+                phase = "check_membership_member",
+                error_code = "database_error",
+                error = %err,
+                "Failed querying chat member during membership check"
+            );
             return Err(err_resp(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "database_error",
@@ -186,8 +243,17 @@ pub fn broadcast_chat_event(state: &AppState, chat_id: ChatId, ev: UpdateEvent) 
 
 pub async fn enforce_ttl_expiry(state: &AppState) {
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let Ok(purged) = state.db.purge_expired_ttl_messages(now_ms) else {
-        return;
+    let purged = match state.db.purge_expired_ttl_messages(now_ms) {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(
+                phase = "ttl_expiry_purge",
+                error_code = "ttl_purge_db_error",
+                error = %err,
+                "Failed purging expired TTL messages from SQLite"
+            );
+            return;
+        }
     };
     if purged.is_empty() {
         return;
@@ -201,7 +267,14 @@ pub async fn enforce_ttl_expiry(state: &AppState) {
         let tombstone = DeleteTombstone::new(PeerId::Chat(chat_id), msg_ids, true);
         broadcast_chat_event(state, chat_id, UpdateEvent::DeleteMessages(tombstone));
     }
-    let _ = state.search_indexer.commit().await;
+    if let Err(err) = state.search_indexer.commit().await {
+        tracing::warn!(
+            phase = "ttl_expiry_search_commit",
+            error_code = "search_index_commit_failed",
+            error = %err,
+            "Failed committing Tantivy deletes after TTL message purge"
+        );
+    }
 }
 
 pub fn user_record_to_profile(state: &AppState, u: &UserRecord) -> UserProfileDto {

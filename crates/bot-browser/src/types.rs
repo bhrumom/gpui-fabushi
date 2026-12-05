@@ -231,6 +231,7 @@ impl PageProtectionSignals {
         let mut has_password_input = false;
         let mut has_otp_input = false;
         let mut has_card_input = false;
+        let mut seen_iframes = std::collections::HashSet::new();
         let mut iframe_origins: Vec<String> = Vec::new();
 
         for node in &snapshot.interactive_elements {
@@ -240,15 +241,11 @@ impl PageProtectionSignals {
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && *s != snapshot.origin)
             {
-                if !iframe_origins.iter().any(|existing| existing == frame_origin) {
+                if seen_iframes.insert(frame_origin) {
                     iframe_origins.push(frame_origin.to_string());
                 }
             }
 
-            let is_input_like = matches!(
-                node.tag.to_ascii_lowercase().as_str(),
-                "input" | "textarea"
-            );
             if node
                 .input_type
                 .as_deref()
@@ -257,7 +254,13 @@ impl PageProtectionSignals {
                 has_password_input = true;
             }
 
-            let hay = [
+            let is_input_like =
+                node.tag.eq_ignore_ascii_case("input") || node.tag.eq_ignore_ascii_case("textarea");
+            if !is_input_like {
+                continue;
+            }
+
+            for field in [
                 node.name.as_deref(),
                 node.id.as_deref(),
                 node.aria_label.as_deref(),
@@ -267,33 +270,39 @@ impl PageProtectionSignals {
             ]
             .into_iter()
             .flatten()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_lowercase();
-
-            if is_input_like {
-                if hay.contains("password") || hay.contains("passwd") || hay.contains("passcode") {
+            {
+                if field.is_empty() {
+                    continue;
+                }
+                let lower = field.to_ascii_lowercase();
+                if !has_password_input
+                    && (lower.contains("password")
+                        || lower.contains("passwd")
+                        || lower.contains("passcode"))
+                {
                     has_password_input = true;
                 }
-                if hay.contains("one-time-code")
-                    || hay.contains("totp")
-                    || hay.contains("2fa")
-                    || hay.contains("mfa")
-                    || contains_ascii_word(&hay, "otp")
+                if !has_otp_input
+                    && (lower.contains("one-time-code")
+                        || lower.contains("totp")
+                        || lower.contains("2fa")
+                        || lower.contains("mfa")
+                        || contains_ascii_word(&lower, "otp"))
                 {
                     has_otp_input = true;
                 }
-                if hay.contains("cc-number")
-                    || hay.contains("cc-csc")
-                    || hay.contains("cc-exp")
-                    || hay.contains("cardnumber")
-                    || hay.contains("card-number")
-                    || hay.contains("card_number")
-                    || hay.contains("credit-card")
-                    || hay.contains("credit_card")
-                    || hay.contains("creditcard")
-                    || contains_ascii_word(&hay, "cvv")
-                    || contains_ascii_word(&hay, "cvc")
+                if !has_card_input
+                    && (lower.contains("cc-number")
+                        || lower.contains("cc-csc")
+                        || lower.contains("cc-exp")
+                        || lower.contains("cardnumber")
+                        || lower.contains("card-number")
+                        || lower.contains("card_number")
+                        || lower.contains("credit-card")
+                        || lower.contains("credit_card")
+                        || lower.contains("creditcard")
+                        || contains_ascii_word(&lower, "cvv")
+                        || contains_ascii_word(&lower, "cvc"))
                 {
                     has_card_input = true;
                 }

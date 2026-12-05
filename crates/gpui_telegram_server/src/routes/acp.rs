@@ -146,18 +146,31 @@ pub async fn tasks_create(
         } else {
             gpui_telegram_agent::tasks::TaskState::from_str(&target_str)
         };
-        if let Some(target) = target {
-            if target != gpui_telegram_agent::tasks::TaskState::Pending {
-                if matches!(
-                    target,
-                    gpui_telegram_agent::tasks::TaskState::WaitingAuth
-                        | gpui_telegram_agent::tasks::TaskState::WaitingConnection
-                        | gpui_telegram_agent::tasks::TaskState::Completed
-                        | gpui_telegram_agent::tasks::TaskState::Failed
-                ) {
-                    let _ = task.transition_to(gpui_telegram_agent::tasks::TaskState::Running);
-                }
-                let _ = task.transition_to(target);
+        let Some(target) = target else {
+            return crate::routes::err_resp_with_hint(
+                StatusCode::BAD_REQUEST,
+                "invalid_task_state",
+                &format!("Unsupported initial task state `{target_str}`"),
+                "Use one of: `pending`, `running`, `waiting_auth`, `awaiting_approval`, `waiting_connection`, `completed`, `failed`, `cancelled`.",
+            );
+        };
+        if target != gpui_telegram_agent::tasks::TaskState::Pending {
+            if matches!(
+                target,
+                gpui_telegram_agent::tasks::TaskState::WaitingAuth
+                    | gpui_telegram_agent::tasks::TaskState::WaitingConnection
+                    | gpui_telegram_agent::tasks::TaskState::Completed
+                    | gpui_telegram_agent::tasks::TaskState::Failed
+            ) {
+                let _ = task.transition_to(gpui_telegram_agent::tasks::TaskState::Running);
+            }
+            if let Err(err) = task.transition_to(target) {
+                return crate::routes::err_resp_with_hint(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_state_transition",
+                    &format!("Cannot initialize ACP task in state `{target_str}`: {err}"),
+                    "Omit `initial_state` to start in `pending`, or use a valid target state.",
+                );
             }
         }
     }
@@ -174,9 +187,26 @@ pub async fn tasks_create(
         obj.insert("status".into(), Value::String(task.state.as_str().into()));
         obj.insert("owner_user_id".into(), Value::from(auth.user_id.0));
     }
-    let _ = state
-        .db
-        .upsert_acp_task_for_user(auth.user_id.0, &task_id, &val, task.state.as_str());
+    if let Err(err) =
+        state
+            .db
+            .upsert_acp_task_for_user(auth.user_id.0, &task_id, &val, task.state.as_str())
+    {
+        tracing::error!(
+            user_id = auth.user_id.0,
+            task_id = %task_id,
+            phase = "acp_tasks_create_db",
+            error_code = "database_error",
+            error = %err,
+            "Failed persisting ACP task to SQLite"
+        );
+        return crate::routes::err_resp_with_hint(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "database_error",
+            "Failed to persist ACP task",
+            "Retry once; inspect server logs correlated by `x-request-id` if persistent.",
+        );
+    }
     {
         const MAX_TASK_REGISTRY_ENTRIES: usize = 4_096;
         let mut tasks = state.task_registry.write().await;
@@ -260,10 +290,32 @@ pub async fn tasks_approve(
         .map(|(uid, _)| if *uid == 0 { auth.user_id.0 } else { *uid })
         .unwrap_or(auth.user_id.0);
 
+    // Fail-closed on malformed JSON: never silently coerce broken JSON into `approved: true`!
     let payload: Value = if body_bytes.is_empty() {
         json!({})
     } else {
-        serde_json::from_slice(&body_bytes).unwrap_or_else(|_| json!({}))
+        match serde_json::from_slice::<Value>(&body_bytes) {
+            Ok(v) if v.is_object() => v,
+            Ok(other) => {
+                return crate::routes::err_resp_with_hint(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_payload",
+                    &format!(
+                        "Expected JSON object for task approval body, got JSON {}",
+                        fabushi_harness::engine::p0::json_type_name(&other)
+                    ),
+                    "Send `{}` or `{\"approved\": true|false, \"decision\": \"approve\"|\"deny\"|\"always_allow\"}`.",
+                );
+            }
+            Err(err) => {
+                return crate::routes::err_resp_with_hint(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_json",
+                    &format!("Malformed JSON in task approval request: {err}"),
+                    "Fix JSON syntax (e.g. `{\"approved\": true}` or `{\"decision\": \"deny\", \"reason\": \"...\"}`).",
+                );
+            }
+        }
     };
     let is_approved = payload
         .get("approved")
@@ -282,8 +334,15 @@ pub async fn tasks_approve(
         }
     } else if decision_str == "always_allow" {
         gpui_telegram_agent::ApprovalDecision::AlwaysAllow
-    } else {
+    } else if decision_str == "approve" || decision_str == "approve_once" {
         gpui_telegram_agent::ApprovalDecision::ApproveOnce
+    } else {
+        return crate::routes::err_resp_with_hint(
+            StatusCode::BAD_REQUEST,
+            "invalid_decision",
+            &format!("Unsupported approval decision `{decision_str}`"),
+            "Pass `decision` as one of `approve`, `approve_once`, `always_allow`, or `deny`.",
+        );
     };
 
     let mut gates = state.approval_gates.write().await;
@@ -308,13 +367,23 @@ pub async fn tasks_approve(
     let resolved_gate_id = if let Some(key) = gate_key {
         if let Some(gate) = gates.get_mut(&key) {
             let _ = gate.decide(decision.clone());
-            let _ = state.db.upsert_approval_gate_for_user(
+            if let Err(err) = state.db.upsert_approval_gate_for_user(
                 task_owner_uid,
                 &gate.gate_id,
                 &gate.task_id,
                 Some(decision_str),
                 &serde_json::to_value(&*gate).unwrap_or(Value::Null),
-            );
+            ) {
+                tracing::warn!(
+                    user_id = task_owner_uid,
+                    gate_id = %gate.gate_id,
+                    task_id = %gate.task_id,
+                    phase = "acp_tasks_approve_db",
+                    error_code = "database_error",
+                    error = %err,
+                    "Failed persisting resolved approval gate to SQLite"
+                );
+            }
             gate.gate_id.clone()
         } else {
             format!("gate_{}", task_id)
@@ -328,13 +397,23 @@ pub async fn tasks_approve(
             "API triggered task approval".into(),
         );
         let _ = g.decide(decision.clone());
-        let _ = state.db.upsert_approval_gate_for_user(
+        if let Err(err) = state.db.upsert_approval_gate_for_user(
             task_owner_uid,
             &gid,
             &task_id,
             Some(decision_str),
             &serde_json::to_value(&g).unwrap_or(Value::Null),
-        );
+        ) {
+            tracing::warn!(
+                user_id = task_owner_uid,
+                gate_id = %gid,
+                task_id = %task_id,
+                phase = "acp_tasks_approve_db",
+                error_code = "database_error",
+                error = %err,
+                "Failed persisting newly created approval gate to SQLite"
+            );
+        }
         const MAX_APPROVAL_GATE_ENTRIES: usize = 4_096;
         if gates.len() >= MAX_APPROVAL_GATE_ENTRIES && !gates.contains_key(&gid) {
             if let Some(evict) = gates.keys().next().cloned() {
@@ -374,10 +453,20 @@ pub async fn tasks_approve(
             obj.insert("status".into(), Value::String(task.state.as_str().into()));
             obj.insert("owner_user_id".into(), Value::from(task_owner_uid));
         }
-        let _ =
+        if let Err(err) =
             state
                 .db
-                .upsert_acp_task_for_user(task_owner_uid, &task_id, &val, task.state.as_str());
+                .upsert_acp_task_for_user(task_owner_uid, &task_id, &val, task.state.as_str())
+        {
+            tracing::warn!(
+                user_id = task_owner_uid,
+                task_id = %task_id,
+                phase = "acp_tasks_approve_db",
+                error_code = "database_error",
+                error = %err,
+                "Failed persisting approved ACP task transition to SQLite"
+            );
+        }
         (task.state.as_str().to_string(), ok)
     } else {
         ("unknown".into(), true)
@@ -417,14 +506,27 @@ pub async fn mcp_servers_register(
     let server_id = payload
         .get("server_id")
         .and_then(|v| v.as_str())
+        .map(str::trim)
         .unwrap_or("default");
+    if server_id.is_empty() {
+        return crate::routes::err_resp_with_hint(
+            StatusCode::BAD_REQUEST,
+            "invalid_server_id",
+            "`server_id` cannot be empty",
+            "Pass a non-empty `server_id` such as `\"github\"` or omit it to use `\"default\"`.",
+        );
+    }
     let name = payload
         .get("name")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or(server_id);
     let endpoint = payload
         .get("endpoint")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("stdio://local");
     let scoped_reg_id = scoped_mcp_registry_server_id(auth.user_id.0, server_id);
     let mut reg_tools = Vec::new();
@@ -437,6 +539,14 @@ pub async fn mcp_servers_register(
             .get("schema")
             .and_then(|v| v.as_str())
             .unwrap_or("{}");
+        if let Err(err) = serde_json::from_str::<Value>(schema) {
+            return crate::routes::err_resp_with_hint(
+                StatusCode::BAD_REQUEST,
+                "invalid_tool_schema",
+                &format!("MCP tool `schema` is not valid JSON: {err}"),
+                "Pass a JSON Schema string such as `\"{\\\"type\\\":\\\"object\\\"}\"`.",
+            );
+        }
         let def = gpui_telegram_agent::McpToolDefinition::new(
             tool_name,
             desc,
@@ -456,14 +566,29 @@ pub async fn mcp_servers_register(
             reg.register(reg_def);
         }
     }
-    let _ = state.db.upsert_mcp_server_for_user(
+    if let Err(err) = state.db.upsert_mcp_server_for_user(
         auth.user_id.0,
         server_id,
         name,
         endpoint,
         "connected",
         &Value::Array(reg_tools),
-    );
+    ) {
+        tracing::error!(
+            user_id = auth.user_id.0,
+            server_id = %server_id,
+            phase = "acp_mcp_register_db",
+            error_code = "database_error",
+            error = %err,
+            "Failed persisting MCP server registration to SQLite"
+        );
+        return crate::routes::err_resp_with_hint(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "database_error",
+            "Failed to persist MCP server registration",
+            "Retry once; inspect server logs correlated by `x-request-id` if persistent.",
+        );
+    }
     (
         StatusCode::CREATED,
         Json(json!({ "status": "registered", "server_id": server_id })),

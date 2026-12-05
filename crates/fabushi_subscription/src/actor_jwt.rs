@@ -1,13 +1,15 @@
-use base64::Engine as _;
 use p256::ecdsa::signature::{Signer as _, Verifier as _};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use p256::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
+use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::error::SubscriptionError;
 use crate::payments::alipay::decode_pem_or_base64_der;
+use crate::std_codec::{
+    b64_std_encode, b64_url_decode_no_pad, b64_url_encode_no_pad, split_jws_parts,
+};
 
 /// Required JWT header `typ` for OpenCode-compatible `x-opencode-actor` assertions.
 pub const ACTOR_JWT_TYP: &str = "opencode-actor+jwt";
@@ -138,14 +140,14 @@ impl ActorJwtSigner {
             SubscriptionError::InvalidKeyMaterial("missing P-256 y coordinate".to_string())
         })?;
 
-        let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x_bytes);
-        let y = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(y_bytes);
+        let x = b64_url_encode_no_pad(x_bytes);
+        let y = b64_url_encode_no_pad(y_bytes);
 
         // RFC 7638 canonical JWK thumbprint (members sorted lexicographically: crv, kty, x, y).
         let canonical_thumbprint_input =
             format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#);
-        let thumbprint_digest = Sha256::digest(canonical_thumbprint_input.as_bytes());
-        let kid = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(thumbprint_digest);
+        let thumbprint_digest = digest(&SHA256, canonical_thumbprint_input.as_bytes());
+        let kid = b64_url_encode_no_pad(thumbprint_digest.as_ref());
 
         let jwk = JwkEcPublicKey {
             kty: "EC".to_string(),
@@ -170,7 +172,7 @@ impl ActorJwtSigner {
         let der = secret.to_pkcs8_der().map_err(|e| {
             SubscriptionError::InvalidKeyMaterial(format!("PKCS#8 DER encoding failed: {e}"))
         })?;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
+        let b64 = b64_std_encode(der.as_bytes());
         let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
         for chunk in b64.as_bytes().chunks(64) {
             if let Ok(line) = std::str::from_utf8(chunk) {
@@ -237,13 +239,12 @@ impl ActorJwtSigner {
             SubscriptionError::InvalidJwt(format!("failed to serialize JWT claims: {e}"))
         })?;
 
-        let header_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(header_json);
-        let payload_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims_json);
+        let header_b64 = b64_url_encode_no_pad(&header_json);
+        let payload_b64 = b64_url_encode_no_pad(&claims_json);
         let signing_input = format!("{header_b64}.{payload_b64}");
 
         let signature: Signature = self.signing_key.sign(signing_input.as_bytes());
-        let sig_b64 =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature.to_bytes());
+        let sig_b64 = b64_url_encode_no_pad(&signature.to_bytes());
         Ok(format!("{signing_input}.{sig_b64}"))
     }
 }
@@ -254,27 +255,9 @@ pub fn verify_actor_jwt(
     jwks: &JwksDocument,
     now_secs: i64,
 ) -> Result<ActorJwtClaims, SubscriptionError> {
-    let mut parts = token.trim().split('.');
-    let header_b64 = parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| SubscriptionError::InvalidJwt("missing JWT header".to_string()))?;
-    let payload_b64 = parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| SubscriptionError::InvalidJwt("missing JWT payload".to_string()))?;
-    let sig_b64 = parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| SubscriptionError::InvalidJwt("missing JWT signature".to_string()))?;
-    if parts.next().is_some() {
-        return Err(SubscriptionError::InvalidJwt(
-            "JWT must have exactly 3 dot-separated segments".to_string(),
-        ));
-    }
+    let (header_b64, payload_b64, sig_b64) = split_jws_parts(token, "JWT")?;
 
-    let header_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(header_b64.as_bytes())
+    let header_bytes = b64_url_decode_no_pad(header_b64.as_bytes())
         .map_err(|e| SubscriptionError::InvalidJwt(format!("invalid JWT header base64url: {e}")))?;
     let header: ActorJwtHeader = serde_json::from_slice(&header_bytes)
         .map_err(|e| SubscriptionError::InvalidJwt(format!("invalid JWT header JSON: {e}")))?;
@@ -304,11 +287,9 @@ pub fn verify_actor_jwt(
         )));
     }
 
-    let x_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(jwk.x.as_bytes())
+    let x_bytes = b64_url_decode_no_pad(jwk.x.as_bytes())
         .map_err(|e| SubscriptionError::InvalidKeyMaterial(format!("invalid JWK x: {e}")))?;
-    let y_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(jwk.y.as_bytes())
+    let y_bytes = b64_url_decode_no_pad(jwk.y.as_bytes())
         .map_err(|e| SubscriptionError::InvalidKeyMaterial(format!("invalid JWK y: {e}")))?;
     if x_bytes.len() != 32 || y_bytes.len() != 32 {
         return Err(SubscriptionError::InvalidKeyMaterial(
@@ -324,13 +305,11 @@ pub fn verify_actor_jwt(
         SubscriptionError::InvalidKeyMaterial(format!("invalid P-256 public key point: {e}"))
     })?;
 
-    let sig_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(sig_b64.as_bytes())
-        .map_err(|e| {
-            SubscriptionError::SignatureVerificationFailed(format!(
-                "invalid JWT signature base64url: {e}"
-            ))
-        })?;
+    let sig_bytes = b64_url_decode_no_pad(sig_b64.as_bytes()).map_err(|e| {
+        SubscriptionError::SignatureVerificationFailed(format!(
+            "invalid JWT signature base64url: {e}"
+        ))
+    })?;
     if sig_bytes.len() != 64 {
         return Err(SubscriptionError::SignatureVerificationFailed(format!(
             "ES256 signature must be 64 bytes, got {}",
@@ -348,11 +327,9 @@ pub fn verify_actor_jwt(
         )
     })?;
 
-    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload_b64.as_bytes())
-        .map_err(|e| {
-            SubscriptionError::InvalidJwt(format!("invalid JWT payload base64url: {e}"))
-        })?;
+    let payload_bytes = b64_url_decode_no_pad(payload_b64.as_bytes()).map_err(|e| {
+        SubscriptionError::InvalidJwt(format!("invalid JWT payload base64url: {e}"))
+    })?;
     let claims: ActorJwtClaims = serde_json::from_slice(&payload_bytes)
         .map_err(|e| SubscriptionError::InvalidJwt(format!("invalid JWT claims JSON: {e}")))?;
 

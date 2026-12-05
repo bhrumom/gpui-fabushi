@@ -392,34 +392,7 @@ impl SessionSandbox {
             };
 
         let (size_bytes, sha256) = hash_file_sha256(&dest_path)?;
-        let normalized_origin = source_origin
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|raw| {
-                NormalizedOrigin::parse(raw)
-                    .map(|o| o.as_str().to_string())
-                    .unwrap_or_else(|_| raw.to_string())
-            });
-        let record = SandboxDownloadRecord {
-            file_name: final_name,
-            sandbox_path: dest_path,
-            size_bytes,
-            sha256,
-            source_origin: normalized_origin,
-            downloaded_at_ms: Utc::now().timestamp_millis(),
-        };
-        {
-            let mut guard = self.downloads.lock();
-            if let Some(existing) = guard
-                .iter_mut()
-                .find(|r| r.sandbox_path == record.sandbox_path)
-            {
-                *existing = record.clone();
-            } else {
-                guard.push(record.clone());
-            }
-        }
-        Ok(record)
+        Ok(self.finalize_download_record(final_name, dest_path, size_bytes, sha256, source_origin))
     }
 
     /// Convenience helper for isolating and recording in-memory downloaded bytes into `downloads/`.
@@ -444,7 +417,19 @@ impl SessionSandbox {
         drop(dest_file);
         let verified = resolve_sandbox_file(&self.root, SandboxRole::Downloads, &final_name)?;
         let dest_path = PathBuf::from(verified.path);
-        let (size_bytes, sha256) = hash_file_sha256(&dest_path)?;
+        let size_bytes = bytes.len() as u64;
+        let sha256 = hex::encode(Sha256::digest(bytes));
+        Ok(self.finalize_download_record(final_name, dest_path, size_bytes, sha256, source_origin))
+    }
+
+    fn finalize_download_record(
+        &self,
+        file_name: String,
+        sandbox_path: PathBuf,
+        size_bytes: u64,
+        sha256: String,
+        source_origin: Option<&str>,
+    ) -> SandboxDownloadRecord {
         let normalized_origin = source_origin
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -454,25 +439,23 @@ impl SessionSandbox {
                     .unwrap_or_else(|_| raw.to_string())
             });
         let record = SandboxDownloadRecord {
-            file_name: final_name,
-            sandbox_path: dest_path,
+            file_name,
+            sandbox_path,
             size_bytes,
             sha256,
             source_origin: normalized_origin,
             downloaded_at_ms: Utc::now().timestamp_millis(),
         };
+        let mut guard = self.downloads.lock();
+        if let Some(existing) = guard
+            .iter_mut()
+            .find(|r| r.sandbox_path == record.sandbox_path)
         {
-            let mut guard = self.downloads.lock();
-            if let Some(existing) = guard
-                .iter_mut()
-                .find(|r| r.sandbox_path == record.sandbox_path)
-            {
-                *existing = record.clone();
-            } else {
-                guard.push(record.clone());
-            }
+            *existing = record.clone();
+        } else {
+            guard.push(record.clone());
         }
-        Ok(record)
+        record
     }
 
     /// Removes all staged files from `uploads/` (never following symlinks).

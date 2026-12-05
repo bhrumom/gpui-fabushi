@@ -2,11 +2,7 @@
 
 use super::avatar_core::*;
 use super::avatar_palette::bloub_avatar_profile;
-use super::limits::AVATAR_IMAGE_LIMITS;
-use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::{BTreeMap, HashSet};
-use std::sync::LazyLock;
 
 /// 8 automatic seed colors (`AUTOMATIC_COLORS` / `ServerPlushColor`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -375,15 +371,24 @@ pub fn nearest_avatar_hue(color: &str) -> Option<AvatarHue> {
     Some(nearest)
 }
 
-static NAMED_SILHOUETTE_SEED_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r":([a-z]+):(?:face|flat):\d+$").expect("valid named silhouette regex")
-});
-pub(crate) static FLAT_SEED_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r":flat:\d+$").expect("valid flat seed regex"));
+pub(crate) fn is_flat_seed(seed: &str) -> bool {
+    seed.rsplit_once(":flat:")
+        .is_some_and(|(_, d)| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
 
 pub fn named_silhouette(seed: &str) -> Option<BloubShape> {
-    let caps = NAMED_SILHOUETTE_SEED_RE.captures(seed)?;
-    match caps.get(1)?.as_str() {
+    let (before_num, digits) = seed.rsplit_once(':')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let before_kind = before_num
+        .strip_suffix(":face")
+        .or_else(|| before_num.strip_suffix(":flat"))?;
+    let (_, name) = before_kind.rsplit_once(':')?;
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    match name {
         "fantome" | "pear" | "sprout" => Some(BloubShape::Fantome),
         "meduse" | "bellflower" | "canopy" => Some(BloubShape::Meduse),
         "poulpe" | "pomegranate" | "birdie" => Some(BloubShape::Poulpe),

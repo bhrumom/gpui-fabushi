@@ -150,10 +150,6 @@ impl RoutineSchedule {
     }
 }
 
-const MINIMUM_INTERVAL_MS: i64 = (ROUTINE_MINIMUM_INTERVAL_MINUTES as i64) * 60_000;
-const MAX_SEARCH_DAYS: u64 = 366 * 5;
-const MAX_GAP_MINUTES: i64 = 3 * 60;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RoutineLimitPolicy {

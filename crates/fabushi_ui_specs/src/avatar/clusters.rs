@@ -7,7 +7,7 @@ use crate::contracts::avatar::{
     avatar_mood_presentation, avatar_style_for_seed, bloub_avatar_profile, plush_mood_presentation,
 };
 use crate::contracts::channels::{ChannelIcon, ChannelIconName, ChannelMember};
-use base64::Engine as _;
+use crate::std_util::b64_std_decode;
 use serde::{Deserialize, Serialize};
 
 pub const WORKING_FACE_NOMINAL_MS: u64 = 1_800;
@@ -29,7 +29,7 @@ pub fn is_renderable_avatar_url(url: &str) -> bool {
         if !mime.starts_with("image/") {
             return false;
         }
-        let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+        let Some(raw) = b64_std_decode(b64) else {
             return false;
         };
         return image::guess_format(&raw).is_ok();

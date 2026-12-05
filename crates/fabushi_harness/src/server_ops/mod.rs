@@ -6,6 +6,7 @@
 //! [`crate::mcp::FabushiToolRelay`].
 
 pub mod bots;
+mod bots_ext;
 pub mod types;
 pub mod workspace_ops;
 
@@ -78,11 +79,23 @@ impl FabushiServerOps {
 
     /// Unified JSON-RPC dispatcher backing `POST /api/v1/fabushi/rpc` (and legacy `/api/v1/orca/rpc`).
     pub async fn dispatch_rpc(&self, method: &str, params: Value) -> Result<Value, ServerOpsError> {
-        match method.trim() {
+        const SUPPORTED_METHODS: &str = "harness.summary, status.get, bots.list, bots.create, bots.delete, groups.list, worktrees.list, artifacts.list, orchestration.runs.list, hosts.list, profile.get, profile.set";
+        let started = std::time::Instant::now();
+        let method_clean = method.trim();
+        if method_clean.is_empty() {
+            return Err(ServerOpsError::InvalidArgument(format!(
+                "RPC `method` cannot be empty. Fix: pass one of [{SUPPORTED_METHODS}]"
+            )));
+        }
+        let res = match method_clean {
             "harness.summary" | "status.get" => Ok(serde_json::to_value(self.summary()?)?),
             "bots.list" => Ok(serde_json::to_value(self.bots.list_bots()?)?),
             "bots.create" => {
-                let input: CreateBotInput = serde_json::from_value(params)?;
+                let input: CreateBotInput = serde_json::from_value(params).map_err(|e| {
+                    ServerOpsError::InvalidArgument(format!(
+                        "invalid `bots.create` params: {e}. Fix: pass {{\"name\": \"My Bot\", \"agent\": \"fabushi\"}}"
+                    ))
+                })?;
                 Ok(serde_json::to_value(self.bots.create_bot(input)?)?)
             }
             "bots.delete" => {
@@ -90,7 +103,14 @@ impl FabushiServerOps {
                     .get("bot_id")
                     .or_else(|| params.get("id"))
                     .and_then(Value::as_str)
-                    .ok_or_else(|| ServerOpsError::InvalidArgument("missing `bot_id`".into()))?;
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ServerOpsError::InvalidArgument(
+                            "missing non-empty `bot_id` in `bots.delete` params. Fix: pass {\"bot_id\": \"bot_<id>\"}"
+                                .into(),
+                        )
+                    })?;
                 Ok(json!({ "deleted": self.bots.delete_bot(id)? }))
             }
             "groups.list" => Ok(serde_json::to_value(self.bots.list_groups()?)?),
@@ -101,12 +121,30 @@ impl FabushiServerOps {
             "profile.get" => self.workspace.get_profile_state(),
             "profile.set" => self.workspace.set_profile_state(params),
             "plugins.invokeAction" => Err(ServerOpsError::Unavailable(
-                "external plugin execution is disabled in Fabushi unified harness".into(),
+                "external plugin execution is disabled in Fabushi unified harness. Fix: use native Fabushi MCP tools or /api/v1/fabushi/relay/*".into(),
             )),
             other => Err(ServerOpsError::NotFound(format!(
-                "unknown RPC method `{other}`"
+                "unknown RPC method `{other}`. Fix: use one of [{SUPPORTED_METHODS}]"
             ))),
+        };
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match &res {
+            Ok(_) => tracing::debug!(
+                method = %method_clean,
+                phase = "server_ops_rpc",
+                elapsed_ms,
+                "Dispatched Fabushi RPC method"
+            ),
+            Err(err) => tracing::warn!(
+                method = %method_clean,
+                phase = "server_ops_rpc",
+                elapsed_ms,
+                error_code = err.code(),
+                error = %crate::engine::p0::bounded_diag_snippet(&err.to_string(), 240),
+                "Fabushi RPC method failed"
+            ),
         }
+        res
     }
 }
 
@@ -150,5 +188,55 @@ mod tests {
         assert_eq!(rpc_res["bots_count"], 1);
         assert_eq!(rpc_res["orchestration_runs_count"], 1);
         assert!(ops.bots().delete_bot(&bot.id).expect("del"));
+    }
+
+    #[tokio::test]
+    async fn server_ops_fails_fast_on_kv_injection_blank_fields_and_unknown_rpc() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(FabushiStateDb::open(dir.path().join("state.db")).expect("db"));
+        let mem = Arc::new(
+            FabushiMemoryService::open(
+                dir.path().join("l1"),
+                Arc::clone(&db),
+                dir.path().join("search.db"),
+                L1MemoryLimits::default(),
+            )
+            .expect("mem"),
+        );
+        let ops = FabushiServerOps::new(db, mem, dir.path().join("wt"));
+
+        // KV prefix injection in custom bot_id fails fast.
+        let inject_err = ops
+            .bots()
+            .create_bot(CreateBotInput {
+                id: Some("bad:injected".into()),
+                name: "Bot".into(),
+                ..Default::default()
+            })
+            .expect_err("colon in bot_id must fail");
+        assert_eq!(inject_err.code(), "invalid_argument");
+        assert!(inject_err.to_string().contains("Fix:"));
+
+        // Empty webhook secret fails fast (never hashes empty string).
+        let wh_err = ops
+            .bots()
+            .create_webhook("bot_1".into(), "Hook".into(), "   ")
+            .expect_err("blank webhook secret must fail");
+        assert_eq!(wh_err.code(), "invalid_argument");
+
+        // Unknown RPC lists supported methods.
+        let rpc_err = ops
+            .dispatch_rpc("bots.nonexistent", json!({}))
+            .await
+            .expect_err("unknown rpc must fail");
+        assert_eq!(rpc_err.code(), "not_found");
+        assert!(rpc_err.to_string().contains("harness.summary"));
+
+        // Invalid diff annotation line=0 fails fast.
+        let ann_err = ops
+            .workspace()
+            .create_diff_annotation(None, "src/lib.rs".into(), 0, "note".into(), "alice".into())
+            .expect_err("line=0 must fail");
+        assert_eq!(ann_err.code(), "invalid_argument");
     }
 }

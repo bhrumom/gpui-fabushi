@@ -114,8 +114,17 @@ pub fn extract_path(path: &str, ctx: &EvalContext<'_>, secrets: &mut Vec<String>
     navigate_json(root_val, remainder).cloned()
 }
 
+const MAX_EXPR_DEPTH: usize = 64;
+
 /// Evaluates a zero-token [`PredicateExpr`] against the current [`EvalContext`].
 pub fn eval_predicate(pred: &PredicateExpr, ctx: &EvalContext<'_>) -> bool {
+    eval_predicate_depth(pred, ctx, 0)
+}
+
+fn eval_predicate_depth(pred: &PredicateExpr, ctx: &EvalContext<'_>, depth: usize) -> bool {
+    if depth >= MAX_EXPR_DEPTH {
+        return false;
+    }
     match pred {
         PredicateExpr::Eq { left, right } => {
             resolve_value(left, ctx).value == resolve_value(right, ctx).value
@@ -163,28 +172,45 @@ pub fn eval_predicate(pred: &PredicateExpr, ctx: &EvalContext<'_>) -> bool {
             let mut secrets = Vec::new();
             matches!(extract_path(path, ctx, &mut secrets), Some(v) if !v.is_null())
         }
-        PredicateExpr::And { terms } => terms.iter().all(|t| eval_predicate(t, ctx)),
-        PredicateExpr::Or { terms } => terms.iter().any(|t| eval_predicate(t, ctx)),
-        PredicateExpr::Not { inner } => !eval_predicate(inner, ctx),
+        PredicateExpr::And { terms } => terms
+            .iter()
+            .all(|t| eval_predicate_depth(t, ctx, depth + 1)),
+        PredicateExpr::Or { terms } => terms
+            .iter()
+            .any(|t| eval_predicate_depth(t, ctx, depth + 1)),
+        PredicateExpr::Not { inner } => !eval_predicate_depth(inner, ctx, depth + 1),
     }
 }
 
-/// Redacts any secret strings recursively from a JSON value before persistence or logging.
+/// Redacts any secret strings recursively from a JSON value (both object keys and values)
+/// before persistence or logging.
 pub fn redact_secrets_in_value(value: &Value, secrets: &[String]) -> Value {
     if secrets.is_empty() {
         return value.clone();
     }
+    let ordered = order_secrets_longest_first(secrets);
+    if ordered.is_empty() {
+        return value.clone();
+    }
+    redact_value_depth(value, &ordered, 0)
+}
+
+fn redact_value_depth(value: &Value, ordered_secrets: &[&str], depth: usize) -> Value {
+    if depth >= MAX_EXPR_DEPTH {
+        return Value::String("[REDACTED_MAX_DEPTH]".to_string());
+    }
     match value {
-        Value::String(s) => Value::String(redact_secrets_in_str(s, secrets)),
+        Value::String(s) => Value::String(redact_str_ordered(s, ordered_secrets)),
         Value::Array(arr) => Value::Array(
             arr.iter()
-                .map(|v| redact_secrets_in_value(v, secrets))
+                .map(|v| redact_value_depth(v, ordered_secrets, depth + 1))
                 .collect(),
         ),
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
-                out.insert(k.clone(), redact_secrets_in_value(v, secrets));
+                let safe_key = redact_str_ordered(k, ordered_secrets);
+                out.insert(safe_key, redact_value_depth(v, ordered_secrets, depth + 1));
             }
             Value::Object(out)
         }
@@ -193,10 +219,26 @@ pub fn redact_secrets_in_value(value: &Value, secrets: &[String]) -> Value {
 }
 
 pub fn redact_secrets_in_str(input: &str, secrets: &[String]) -> String {
+    let ordered = order_secrets_longest_first(secrets);
+    redact_str_ordered(input, &ordered)
+}
+
+fn order_secrets_longest_first(secrets: &[String]) -> Vec<&str> {
+    let mut ordered: Vec<&str> = secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    ordered.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    ordered.dedup();
+    ordered
+}
+
+fn redact_str_ordered(input: &str, ordered_secrets: &[&str]) -> String {
     let mut out = input.to_string();
-    for secret in secrets {
-        if !secret.is_empty() && out.contains(secret.as_str()) {
-            out = out.replace(secret.as_str(), "[REDACTED_SECRET]");
+    for secret in ordered_secrets {
+        if out.contains(*secret) {
+            out = out.replace(*secret, "[REDACTED_SECRET]");
         }
     }
     out
@@ -238,6 +280,18 @@ pub fn navigate_json<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
 }
 
 fn resolve_inner(input: &Value, ctx: &EvalContext<'_>, secrets: &mut Vec<String>) -> Value {
+    resolve_inner_depth(input, ctx, secrets, 0)
+}
+
+fn resolve_inner_depth(
+    input: &Value,
+    ctx: &EvalContext<'_>,
+    secrets: &mut Vec<String>,
+    depth: usize,
+) -> Value {
+    if depth >= MAX_EXPR_DEPTH {
+        return Value::Null;
+    }
     match input {
         Value::String(s) => {
             let trimmed = s.trim();
@@ -252,13 +306,15 @@ fn resolve_inner(input: &Value, ctx: &EvalContext<'_>, secrets: &mut Vec<String>
             }
             Value::String(render_template_string(s, ctx, secrets))
         }
-        Value::Array(arr) => {
-            Value::Array(arr.iter().map(|v| resolve_inner(v, ctx, secrets)).collect())
-        }
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|v| resolve_inner_depth(v, ctx, secrets, depth + 1))
+                .collect(),
+        ),
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
-                out.insert(k.clone(), resolve_inner(v, ctx, secrets));
+                out.insert(k.clone(), resolve_inner_depth(v, ctx, secrets, depth + 1));
             }
             Value::Object(out)
         }
@@ -291,17 +347,23 @@ fn render_template_string(template: &str, ctx: &EvalContext<'_>, secrets: &mut V
     out
 }
 
+/// Splits the head key from any dotted or indexed tail (e.g. `items[0].title` -> `("items", "[0].title")`).
 fn split_head_segment(path: &str) -> (&str, &str) {
-    match path.find('.') {
-        Some(idx) => (&path[..idx], &path[idx + 1..]),
-        None => (path, ""),
+    let dot_idx = path.find('.');
+    let bracket_idx = path.find('[');
+    match (dot_idx, bracket_idx) {
+        (Some(d), Some(b)) if b < d => (&path[..b], &path[b..]),
+        (Some(d), _) => (&path[..d], &path[d + 1..]),
+        (None, Some(b)) => (&path[..b], &path[b..]),
+        (None, None) => (path, ""),
     }
 }
 
 fn as_f64(val: &Value) -> Option<f64> {
-    match val {
+    let num = match val {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => s.trim().parse::<f64>().ok(),
         _ => None,
-    }
+    };
+    num.filter(|f| f.is_finite())
 }

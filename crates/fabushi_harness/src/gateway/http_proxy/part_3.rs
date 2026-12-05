@@ -613,10 +613,33 @@ pub(super) fn apply_common_transport_tuning(
 pub(super) fn build_client_with_native_roots_fallback(
     make_builder: impl Fn(bool) -> reqwest::ClientBuilder,
 ) -> reqwest::Client {
-    make_builder(true)
-        .build()
-        .or_else(|_| make_builder(false).build())
-        .unwrap_or_else(|_| reqwest::Client::new())
+    match make_builder(true).build() {
+        Ok(client) => client,
+        Err(native_err) => {
+            tracing::warn!(
+                phase = "http_client_build",
+                error_code = "http_client_native_roots_failed",
+                error = %native_err,
+                "Failed building proxy-aware HTTP client with native roots; retrying with bundled WebPKI roots"
+            );
+            match make_builder(false).build() {
+                Ok(client) => client,
+                Err(fallback_err) => {
+                    tracing::error!(
+                        phase = "http_client_build",
+                        error_code = "http_client_builder_failed",
+                        error = %fallback_err,
+                        "Failed building proxy-aware HTTP client; falling back to minimal timed reqwest client"
+                    );
+                    reqwest::Client::builder()
+                        .connect_timeout(Duration::from_secs(15))
+                        .timeout(Duration::from_secs(60))
+                        .build()
+                        .unwrap_or_else(|_| reqwest::Client::new())
+                }
+            }
+        }
+    }
 }
 
 /// Returns a [`reqwest::ClientBuilder`] pre-configured with our dynamic, loopback-safe,

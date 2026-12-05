@@ -142,6 +142,40 @@ impl BrandConfigPaths {
         self.primary_dir.join(relative_path)
     }
 
+    /// Validated variant of [`Self::primary_file_for_write`] that fails fast at step 1 on empty
+    /// paths, absolute paths, NUL bytes, or `..` traversal segments with an actionable hint.
+    pub fn primary_file_for_write_checked(
+        &self,
+        relative_path: impl AsRef<Path>,
+    ) -> Result<PathBuf, String> {
+        let rel = relative_path.as_ref();
+        let raw = rel.to_string_lossy();
+        if raw.trim().is_empty() {
+            return Err(format!(
+                "Invalid Fabushi config path: relative_path is empty. Fix: pass a relative file path under `{}` such as `config.toml`.",
+                self.primary_dir.display()
+            ));
+        }
+        if raw.contains('\0') {
+            return Err(
+                "Invalid Fabushi config path: contains NUL byte. Fix: pass a clean relative path such as `config.toml`."
+                    .to_string(),
+            );
+        }
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "Invalid Fabushi config path `{}`: must be relative without `..` traversal so writes stay inside `{}`. Fix: pass a relative path like `config.toml` or `profiles/default.json`.",
+                raw,
+                self.primary_dir.display()
+            ));
+        }
+        Ok(self.primary_dir.join(rel))
+    }
+
     /// Resolves an existing file or directory, preferring `~/.fabushi/<rel>` and
     /// falling back in read-only order across `~/.openbot`, `~/.hermes`, and
     /// `~/.config/gpui_telegram`.
@@ -157,6 +191,13 @@ impl BrandConfigPaths {
         for (label, legacy_dir) in &self.legacy_dirs {
             let candidate = legacy_dir.join(rel);
             if candidate.exists() {
+                tracing::debug!(
+                    phase = "brand_config_resolve",
+                    legacy_dir = %label,
+                    relative_path = %rel.display(),
+                    primary_dir = %self.primary_dir.display(),
+                    "Resolved Fabushi config via read-only legacy directory fallback"
+                );
                 return Some(ResolvedPath {
                     path: candidate,
                     source: PathSource::Legacy(label.clone()),
@@ -197,6 +238,37 @@ impl BrandEnvResolver {
         Self::resolve_with_lookup(suffix, |k| std::env::var(k).ok())
     }
 
+    /// Resolves a required environment variable or fails fast with canonical `FABUSHI_<SUFFIX>`
+    /// naming and an explicit shell export fix hint (never logging secret values).
+    pub fn require(suffix: &str) -> Result<ResolvedEnvVar, String> {
+        Self::require_with_lookup(suffix, |k| std::env::var(k).ok())
+    }
+
+    /// Resolves a required environment variable using a custom lookup closure.
+    pub fn require_with_lookup<F>(suffix: &str, lookup: F) -> Result<ResolvedEnvVar, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let normalized_suffix = suffix.trim().trim_start_matches('_').to_ascii_uppercase();
+        if normalized_suffix.is_empty() {
+            return Err(
+                "Invalid Fabushi environment variable suffix (received: <empty>; expected: non-empty ASCII name like `DATA_DIR` or `API_KEY`). Fix: pass the variable suffix without the `FABUSHI_` prefix."
+                    .to_string(),
+            );
+        }
+        Self::resolve_with_lookup(&normalized_suffix, lookup).ok_or_else(|| {
+            let primary = format!("{PRIMARY_ENV_PREFIX}{normalized_suffix}");
+            let legacy = Self::candidate_keys(&normalized_suffix)
+                .into_iter()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "Missing required Fabushi environment variable `{primary}` (also checked read-only legacy fallbacks: {legacy}). Fix: set `export {primary}=\"<value>\"` and retry."
+            )
+        })
+    }
+
     /// Resolves `<PREFIX><suffix>` using an explicit lookup closure.
     ///
     /// Empty or whitespace-only values are skipped so unset overrides do not mask valid fallbacks.
@@ -221,6 +293,12 @@ impl BrandEnvResolver {
         for prefix in LEGACY_ENV_PREFIXES {
             let key = format!("{prefix}{normalized_suffix}");
             if let Some(val) = lookup(&key).filter(|v| !v.trim().is_empty()) {
+                tracing::debug!(
+                    phase = "brand_env_resolve",
+                    legacy_key = %key,
+                    canonical_key = %primary_key,
+                    "Resolved Fabushi setting via read-only legacy environment variable"
+                );
                 return Some(ResolvedEnvVar {
                     key,
                     value: val,
@@ -407,5 +485,28 @@ mod tests {
             scoped.read_candidates()[1],
             ("com.gpui-telegram.custom", true)
         );
+    }
+
+    #[test]
+    fn fail_fast_brand_helpers_report_actionable_fabushi_hints() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let paths = BrandConfigPaths::for_home(temp.path());
+        assert!(paths.primary_file_for_write_checked("config.toml").is_ok());
+
+        let traversal_err = paths
+            .primary_file_for_write_checked("../escape.toml")
+            .expect_err("must reject parent dir traversal");
+        assert!(traversal_err.contains(".."));
+        assert!(traversal_err.contains("Fix:"));
+
+        let abs_err = paths
+            .primary_file_for_write_checked("/etc/passwd")
+            .expect_err("must reject absolute path");
+        assert!(abs_err.contains("Fix:"));
+
+        let env_err = BrandEnvResolver::require_with_lookup("data_dir", |_| None)
+            .expect_err("missing env must fail fast");
+        assert!(env_err.contains("FABUSHI_DATA_DIR"));
+        assert!(env_err.contains("export FABUSHI_DATA_DIR="));
     }
 }

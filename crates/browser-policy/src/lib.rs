@@ -139,9 +139,14 @@ pub fn is_http_with_credentials(input: &str) -> bool {
     parse_host_port(host_port).is_some()
 }
 
+pub(crate) fn strip_ascii_prefix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    (input.len() >= prefix.len()
+        && input.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()))
+    .then(|| &input[prefix.len()..])
+}
+
 pub fn is_file_scheme(input: &str) -> bool {
-    let trimmed = input.trim();
-    trimmed.len() >= 5 && trimmed.as_bytes()[..5].eq_ignore_ascii_case(b"file:")
+    strip_ascii_prefix(input.trim(), "file:").is_some()
 }
 
 /// Whether `stem` (the part before the first `.`, ignoring trailing spaces) is a reserved Windows
@@ -216,7 +221,7 @@ pub fn with_scheme(input: &str) -> String {
     if is_port_shorthand(value) {
         return format!("http://localhost{value}");
     }
-    if has_scheme_slash_slash(value) || has_opaque_scheme(value) {
+    if split_scheme_slash_slash(value).is_some() || has_opaque_scheme(value) {
         return value.to_owned();
     }
     let scheme = if is_loopback_authority(value) { "http" } else { "https" };
@@ -275,7 +280,7 @@ pub fn frame_guard(url: &str, is_main_frame: bool, roots: &[String]) -> Option<R
         {
             return Some(Refusal::Web);
         }
-    } else if trimmed.len() >= 12 && trimmed.as_bytes()[..12].eq_ignore_ascii_case(b"view-source:") {
+    } else if strip_ascii_prefix(trimmed, "view-source:").is_some() {
         return Some(Refusal::Web);
     }
     None
@@ -350,7 +355,7 @@ pub fn resolve_address(input: &str) -> String {
         return "about:blank".into();
     }
     if searches(value) {
-        return format!("https://www.google.com/search?q={}", encode_query_component(value));
+        return format!("https://www.google.com/search?q={}", preview::encode_path_segment(value));
     }
     with_scheme(value)
 }
@@ -381,14 +386,10 @@ fn is_port_shorthand(value: &str) -> bool {
     !port.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0)
 }
 
-fn split_http_scheme(input: &str) -> Option<(&'static str, &str)> {
-    if input.len() >= 7 && input.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
-        return Some(("http", &input[7..]));
-    }
-    if input.len() >= 8 && input.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
-        return Some(("https", &input[8..]));
-    }
-    None
+pub(crate) fn split_http_scheme(input: &str) -> Option<(&'static str, &str)> {
+    strip_ascii_prefix(input, "http://")
+        .map(|r| ("http", r))
+        .or_else(|| strip_ascii_prefix(input, "https://").map(|r| ("https", r)))
 }
 
 fn split_scheme_slash_slash(input: &str) -> Option<(&str, &str)> {
@@ -399,10 +400,6 @@ fn split_scheme_slash_slash(input: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((scheme, rest))
-}
-
-fn has_scheme_slash_slash(input: &str) -> bool {
-    split_scheme_slash_slash(input).is_some()
 }
 
 fn has_opaque_scheme(input: &str) -> bool {
@@ -424,8 +421,7 @@ fn parse_host_port(authority: &str) -> Option<String> {
         if tail.is_empty() {
             return Some(authority[..=end].to_ascii_lowercase());
         }
-        let port_str = tail.strip_prefix(':')?;
-        let port: u16 = port_str.parse().ok()?;
+        let port: u16 = tail.strip_prefix(':')?.parse().ok()?;
         return Some(format!("[{}]:{port}", ipv6.to_ascii_lowercase()));
     }
     let (host, port) = match authority.split_once(':') {
@@ -480,6 +476,24 @@ fn percent_decode(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+fn resolve_dot_segments<'a>(rest: &'a str, windows_rules: bool) -> Option<Vec<&'a str>> {
+    let mut stack: Vec<&'a str> = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop()?;
+            continue;
+        }
+        if windows_rules && !valid_windows_segment(seg) {
+            return None;
+        }
+        stack.push(seg);
+    }
+    Some(stack)
+}
+
 fn resolve_windows_file_path(path: &str) -> Option<String> {
     let bytes = path.as_bytes();
     if bytes.len() < 3 || bytes[0] != b'/' || !bytes[1].is_ascii_alphabetic() || bytes[2] != b':' {
@@ -490,20 +504,7 @@ fn resolve_windows_file_path(path: &str) -> Option<String> {
     }
     let drive = bytes[1] as char;
     let rest = if bytes.len() > 3 { &path[4..] } else { "" };
-    let mut stack: Vec<&str> = Vec::new();
-    for seg in rest.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            stack.pop()?;
-            continue;
-        }
-        if !valid_windows_segment(seg) {
-            return None;
-        }
-        stack.push(seg);
-    }
+    let stack = resolve_dot_segments(rest, true)?;
     if stack.is_empty() {
         Some(format!("{drive}:"))
     } else {
@@ -520,29 +521,6 @@ fn valid_windows_segment(seg: &str) -> bool {
 }
 
 fn resolve_unix_file_path(path: &str) -> Option<String> {
-    let rest = path.strip_prefix('/')?;
-    let mut stack: Vec<&str> = Vec::new();
-    for seg in rest.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            stack.pop()?;
-            continue;
-        }
-        stack.push(seg);
-    }
+    let stack = resolve_dot_segments(path.strip_prefix('/')?, false)?;
     Some(format!("/{}", stack.join("/")))
-}
-
-fn encode_query_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }

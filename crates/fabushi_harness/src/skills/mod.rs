@@ -6,6 +6,7 @@
 //! `~/.fabushi/skills/<slug>/SKILL.md` (with read-only legacy fallback).
 
 pub mod manager;
+mod scanner;
 
 pub use manager::{
     DEFAULT_SKILL_INDEX_MAX_ENTRIES, DEFAULT_SKILL_INDEX_MAX_TOKENS, FabushiSkillsManager,

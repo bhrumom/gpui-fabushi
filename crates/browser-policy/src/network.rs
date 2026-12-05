@@ -302,18 +302,8 @@ pub fn is_public_http_url(input: &str) -> bool {
             .filter(|v4| v4.to_string() == trimmed)
             .is_some_and(is_public_ipv4);
     }
-    if labels.len() < 2 {
+    if labels.len() < 2 || !labels.iter().all(|l| is_valid_dns_label(l)) {
         return false;
-    }
-    for label in &labels {
-        if label.is_empty()
-            || label.len() > 63
-            || label.starts_with('-')
-            || label.ends_with('-')
-            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return false;
-        }
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower == "metadata.goog" || lower.ends_with(".metadata.goog") {
@@ -334,4 +324,14 @@ pub fn is_public_http_url(input: &str) -> bool {
             | "private"
             | "localnet"
     )
+}
+
+pub(crate) fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }

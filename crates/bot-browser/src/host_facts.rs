@@ -438,12 +438,24 @@ impl HostFactsCollector {
         {
             *existing = record;
         } else {
+            if guard.facts.downloads.len() >= MAX_OBSERVATIONS_PER_SNAPSHOT {
+                guard.facts.downloads.remove(0);
+            }
             guard.facts.downloads.push(record);
         }
     }
 
-    pub fn sync_downloads(&self, records: Vec<SandboxDownloadRecord>) {
+    pub fn sync_downloads(&self, mut records: Vec<SandboxDownloadRecord>) {
+        if records.len() > MAX_OBSERVATIONS_PER_SNAPSHOT {
+            let excess = records.len() - MAX_OBSERVATIONS_PER_SNAPSHOT;
+            records.drain(0..excess);
+        }
         self.state.lock().facts.downloads = records;
+    }
+
+    /// Returns the current authoritative origin without cloning the full [`BrowserHostFacts`] snapshot.
+    pub fn current_origin(&self) -> Option<String> {
+        self.state.lock().facts.current_origin.clone()
     }
 
     pub fn snapshot(&self) -> BrowserHostFacts {
@@ -548,18 +560,10 @@ fn is_sensitive_param_name(key: &str) -> bool {
     if lower.is_empty() {
         return false;
     }
-    if SENSITIVE_EXACT_QUERY_PARAMS.contains(&lower.as_str()) {
-        return true;
-    }
-    if SENSITIVE_QUERY_MARKERS
-        .iter()
-        .any(|marker| lower == *marker || lower.contains(marker))
-    {
-        return true;
-    }
-    lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|part| SENSITIVE_QUERY_MARKERS.contains(&part))
+    SENSITIVE_EXACT_QUERY_PARAMS.contains(&lower.as_str())
+        || SENSITIVE_QUERY_MARKERS
+            .iter()
+            .any(|marker| lower.contains(marker))
 }
 
 /// Generates a 128-bit cryptographically random hex nonce for fencing untrusted browser data.
@@ -612,6 +616,46 @@ pub fn wrap_untrusted_browser_payload_with_nonce(source: &str, body: &str, nonce
     )
 }
 
+fn escape_host_facts_markers_ci(input: &str) -> String {
+    const CLOSE_MARKER: &[u8] = b"[/browser_host_facts]";
+    const OPEN_MARKER: &[u8] = b"[browser_host_facts]";
+    let bytes = input.as_bytes();
+    if !bytes.contains(&b'[') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut last_copied = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if i + CLOSE_MARKER.len() <= bytes.len()
+                && bytes[i..i + CLOSE_MARKER.len()].eq_ignore_ascii_case(CLOSE_MARKER)
+            {
+                out.push_str(&input[last_copied..i]);
+                out.push_str("[/BROWSER_HOST_FACTS_ESCAPED]");
+                i += CLOSE_MARKER.len();
+                last_copied = i;
+                continue;
+            }
+            if i + OPEN_MARKER.len() <= bytes.len()
+                && bytes[i..i + OPEN_MARKER.len()].eq_ignore_ascii_case(OPEN_MARKER)
+            {
+                out.push_str(&input[last_copied..i]);
+                out.push_str("[BROWSER_HOST_FACTS_ESCAPED]");
+                i += OPEN_MARKER.len();
+                last_copied = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if last_copied == 0 {
+        return input.to_string();
+    }
+    out.push_str(&input[last_copied..]);
+    out
+}
+
 fn escape_untrusted_fence_body(body: &str) -> String {
     const FENCE_TAG: &str = "untrusted_browser_data";
     let mut out = String::with_capacity(body.len());
@@ -635,9 +679,7 @@ fn escape_untrusted_fence_body(body: &str) -> String {
         rest = after_lt;
     }
     out.push_str(rest);
-
-    out.replace("[/BROWSER_HOST_FACTS]", "[/BROWSER_HOST_FACTS_ESCAPED]")
-        .replace("[BROWSER_HOST_FACTS]", "[BROWSER_HOST_FACTS_ESCAPED]")
+    escape_host_facts_markers_ci(&out)
 }
 
 fn sanitize_fact_line(raw: &str) -> String {
@@ -651,8 +693,36 @@ fn sanitize_fact_line(raw: &str) -> String {
             }
         })
         .collect();
-    collapsed
-        .trim()
-        .replace("[/BROWSER_HOST_FACTS]", "[/BROWSER_HOST_FACTS_ESCAPED]")
-        .replace("[BROWSER_HOST_FACTS]", "[BROWSER_HOST_FACTS_ESCAPED]")
+    escape_host_facts_markers_ci(collapsed.trim())
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn current_origin_and_case_insensitive_host_facts_fence_escaping() {
+        let collector = HostFactsCollector::new("sub-1", "sess-1");
+        assert_eq!(collector.current_origin(), None);
+        collector.record_navigation_observation(
+            "navigate",
+            "https://example.com",
+            "https://example.com/app?token=secret123",
+            Some("App"),
+        );
+        assert_eq!(
+            collector.current_origin().as_deref(),
+            Some("https://example.com")
+        );
+
+        let wrapped = wrap_untrusted_browser_payload_with_nonce(
+            "dom",
+            "try [/browser_host_facts] and [Browser_Host_Facts] and </UnTrusted_Browser_Data>",
+            "abc123",
+        );
+        assert!(wrapped.contains("[/BROWSER_HOST_FACTS_ESCAPED]"));
+        assert!(wrapped.contains("[BROWSER_HOST_FACTS_ESCAPED]"));
+        assert!(!wrapped.to_ascii_lowercase().contains("[/browser_host_facts]"));
+        assert!(wrapped.contains("&lt;/UnTrusted_Browser_Data>"));
+    }
 }

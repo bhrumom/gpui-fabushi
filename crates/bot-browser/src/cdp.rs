@@ -1,9 +1,9 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, RwLock};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    tungstenite::{Message, protocol::WebSocketConfig},
+};
 use zeroize::Zeroizing;
 
 use crate::sandbox::SessionSandbox;
@@ -25,6 +28,82 @@ use crate::types::{
 };
 
 const DEFAULT_CDP_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CDP_DISCOVERY_BYTES: usize = 1024 * 1024;
+const MAX_CDP_WS_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CDP_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONSECUTIVE_MALFORMED_CDP_FRAMES: usize = 8;
+const MAX_SCREENSHOT_BASE64_BYTES: usize = 48 * 1024 * 1024;
+pub(crate) const MAX_DECODED_IMAGE_DIM: u32 = 16_384;
+pub(crate) const MAX_DECODED_IMAGE_PIXELS: u64 = 64_000_000;
+
+/// Secret-free activeElement value reset using native prototype setters so React/Vue/ElementUI
+/// controlled inputs clear cleanly before `Input.insertText` runs.
+pub(crate) const CLEAR_FOCUSED_INPUT_JS: &str = r#"(() => {
+  const el = document.activeElement;
+  if (el && typeof el.value === "string" && el.value.length > 0) {
+    const tag = String(el.tagName || "").toLowerCase();
+    let proto = null;
+    if (tag === "input" && window.HTMLInputElement) proto = window.HTMLInputElement.prototype;
+    else if (tag === "textarea" && window.HTMLTextAreaElement) proto = window.HTMLTextAreaElement.prototype;
+    const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+    if (desc && typeof desc.set === "function") {
+      try { desc.set.call(el, ""); } catch (_) { el.value = ""; }
+    } else {
+      el.value = "";
+    }
+    try { el.dispatchEvent(new Event("input", { bubbles: true })); } catch (_) {}
+    try { el.dispatchEvent(new Event("change", { bubbles: true })); } catch (_) {}
+  }
+  return true;
+})()"#;
+
+fn accept_language_for_locale(locale: &str) -> &'static str {
+    if locale.to_ascii_lowercase().starts_with("zh") {
+        "zh-CN,zh;q=0.9,en;q=0.8"
+    } else {
+        "en-US,en;q=0.9,zh-CN;q=0.8"
+    }
+}
+
+fn cdp_ws_config() -> WebSocketConfig {
+    let mut cfg = WebSocketConfig::default();
+    cfg.max_message_size = Some(MAX_CDP_WS_MESSAGE_BYTES);
+    cfg.max_frame_size = Some(MAX_CDP_WS_FRAME_BYTES);
+    cfg
+}
+
+pub(crate) fn validate_png_dimensions(png_bytes: &[u8], op_name: &str) -> Result<(u32, u32), BotBrowserError> {
+    let (w, h) = image::ImageReader::with_format(Cursor::new(png_bytes), ImageFormat::Png)
+        .into_dimensions()
+        .map_err(|e| BotBrowserError::Cdp(format!("{op_name}: invalid PNG header: {e}")))?;
+    let pixels = u64::from(w).saturating_mul(u64::from(h));
+    if w == 0 || h == 0 || w > MAX_DECODED_IMAGE_DIM || h > MAX_DECODED_IMAGE_DIM || pixels > MAX_DECODED_IMAGE_PIXELS {
+        return Err(BotBrowserError::Cdp(format!(
+            "{op_name}: PNG dimensions {w}x{h} ({pixels} px) exceed safe limits (1..={MAX_DECODED_IMAGE_DIM} per axis, <= {MAX_DECODED_IMAGE_PIXELS} px)"
+        )));
+    }
+    Ok((w, h))
+}
+
+fn validate_finite_coords(x: f64, y: f64, op_name: &str) -> Result<(), BotBrowserError> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err(BotBrowserError::Cdp(format!(
+            "{op_name} requires finite pixel coordinates, got x={x}, y={y}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_non_empty_selector<'a>(selector: &'a str, op_name: &str) -> Result<&'a str, BotBrowserError> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return Err(BotBrowserError::LocatorNotFound(format!(
+            "{op_name} requires a non-empty CSS selector (e.g. '#submit' or 'input[type=\"file\"]')"
+        )));
+    }
+    Ok(trimmed)
+}
+
 const SENSITIVE_FIELD_MARKERS: &[&str] = &[
     "password",
     "passwd",
@@ -53,7 +132,14 @@ const SENSITIVE_FIELD_MARKERS: &[&str] = &[
 /// - `pierce: true`, `userGesture: true`, explicit execution contexts, middle-click paste, and
 ///   clipboard/context-menu keyboard shortcuts.
 pub fn validate_cdp_command(method: &str, params: &Value) -> Result<(), BotBrowserError> {
-    if method == "DOM.setFileInputFiles" {
+    let trimmed_method = method.trim();
+    if trimmed_method.is_empty() {
+        return Err(BotBrowserError::PermissionDenied(
+            "DevTools method cannot be empty; expected 'Domain.method' (e.g. 'Page.getFrameTree')."
+                .to_string(),
+        ));
+    }
+    if trimmed_method == "DOM.setFileInputFiles" {
         return Err(BotBrowserError::PermissionDenied(
             "DevTools method 'DOM.setFileInputFiles' is restricted to the sandboxed upload channel."
                 .to_string(),
@@ -72,7 +158,8 @@ pub fn validate_cdp_command(method: &str, params: &Value) -> Result<(), BotBrows
         }
     }
 
-    browser_policy::check_cdp(method, params, true).map_err(BotBrowserError::PermissionDenied)
+    browser_policy::check_cdp(trimmed_method, params, true)
+        .map_err(BotBrowserError::PermissionDenied)
 }
 
 pub(crate) fn verify_sandboxed_upload_paths(
@@ -169,11 +256,7 @@ pub trait CdpTransport: Send + Sync {
             )
             .await;
 
-        let accept_lang = if locale.to_ascii_lowercase().starts_with("zh") {
-            "zh-CN,zh;q=0.9,en;q=0.8"
-        } else {
-            "en-US,en;q=0.9,zh-CN;q=0.8"
-        };
+        let accept_lang = accept_language_for_locale(locale);
         let _ = self
             .send_command("Emulation.setLocaleOverride", json!({ "locale": locale }))
             .await;
@@ -441,22 +524,55 @@ impl HostCdpObserverBuffer {
     }
 
     fn events_since(&self, since_seq: u64, limit: usize) -> Vec<BrowserTransientEvent> {
+        if limit == 0 || self.events.is_empty() {
+            return Vec::new();
+        }
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let mut matched: Vec<BrowserTransientEvent> = self
-            .events
-            .iter()
-            .filter(|e| e.seq > since_seq)
-            .cloned()
-            .map(|mut e| {
-                e.age_ms = now_ms.saturating_sub(e.ts_ms).max(0) as u64;
-                e
-            })
-            .collect();
-        if matched.len() > limit {
-            matched = matched.split_off(matched.len() - limit);
+        // `self.events` is strictly ordered by monotonically increasing `seq`.
+        let start = self.events.partition_point(|e| e.seq <= since_seq);
+        let available = self.events.len().saturating_sub(start);
+        let slice_start = if available > limit {
+            self.events.len() - limit
+        } else {
+            start
+        };
+        let mut matched = Vec::with_capacity(self.events.len().saturating_sub(slice_start));
+        for e in self.events.iter().skip(slice_start) {
+            let mut cloned = e.clone();
+            cloned.age_ms = now_ms.saturating_sub(cloned.ts_ms).max(0) as u64;
+            matched.push(cloned);
         }
         matched
     }
+}
+
+async fn read_bounded_json_response(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    url: &str,
+) -> Result<Value, BotBrowserError> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(BotBrowserError::Io(format!(
+            "CDP discovery response at {url} exceeded {max_bytes} byte limit"
+        )));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        BotBrowserError::Io(format!("failed reading CDP discovery response at {url}: {e}"))
+    })? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BotBrowserError::Io(format!(
+                "CDP discovery response at {url} exceeded {max_bytes} byte limit"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|e| {
+        BotBrowserError::Io(format!("failed to parse CDP discovery JSON from {url}: {e}"))
+    })
 }
 
 fn sanitize_host_observer_text(raw: &str) -> String {
@@ -508,9 +624,9 @@ impl WsCdpTransport {
         command_timeout: Duration,
     ) -> Self {
         Self {
-            endpoint: endpoint.into().trim_end_matches('/').to_string(),
+            endpoint: endpoint.into().trim().trim_end_matches('/').to_string(),
             http_client,
-            command_timeout,
+            command_timeout: command_timeout.max(Duration::from_millis(1)),
             next_id: AtomicU64::new(1),
             ws_conn: Mutex::new(None),
             observer_events: Arc::new(parking_lot::Mutex::new(HostCdpObserverBuffer::new())),
@@ -522,12 +638,23 @@ impl WsCdpTransport {
     }
 
     async fn resolve_ws_target(&self) -> Result<ResolvedWsTarget, BotBrowserError> {
+        if self.endpoint.is_empty() {
+            return Err(BotBrowserError::Cdp(
+                "CDP endpoint cannot be empty; expected 'http://host:port', 'https://...', 'ws://...', or 'wss://...'".to_string(),
+            ));
+        }
         if self.endpoint.starts_with("ws://") || self.endpoint.starts_with("wss://") {
             let needs_target_attach = self.endpoint.contains("/devtools/browser");
             return Ok(ResolvedWsTarget {
                 ws_url: self.endpoint.clone(),
                 needs_target_attach,
             });
+        }
+        if !self.endpoint.starts_with("http://") && !self.endpoint.starts_with("https://") {
+            return Err(BotBrowserError::Cdp(format!(
+                "invalid CDP endpoint '{}'; expected scheme http://, https://, ws://, or wss://",
+                crate::host_facts::redact_sensitive_url(&self.endpoint)
+            )));
         }
 
         let discovery_timeout = self.command_timeout.min(Duration::from_secs(3));
@@ -540,17 +667,32 @@ impl WsCdpTransport {
             .await
         {
             if version_resp.status().is_success() {
-                if let Ok(body) = version_resp.json::<Value>().await {
-                    if let Some(ws_url) = body
-                        .as_object()
-                        .and_then(|obj| obj.get("webSocketDebuggerUrl"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                    {
-                        return Ok(ResolvedWsTarget {
-                            ws_url: ws_url.to_string(),
-                            needs_target_attach: ws_url.contains("/devtools/browser"),
-                        });
+                match read_bounded_json_response(
+                    version_resp,
+                    MAX_CDP_DISCOVERY_BYTES,
+                    &version_url,
+                )
+                .await
+                {
+                    Ok(body) => {
+                        if let Some(ws_url) = body
+                            .as_object()
+                            .and_then(|obj| obj.get("webSocketDebuggerUrl"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| s.starts_with("ws://") || s.starts_with("wss://"))
+                        {
+                            return Ok(ResolvedWsTarget {
+                                ws_url: ws_url.to_string(),
+                                needs_target_attach: ws_url.contains("/devtools/browser"),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            phase = "cdp_discovery_version",
+                            error = %err,
+                            "CDP /json/version discovery fell back to /json/list"
+                        );
                     }
                 }
             }
@@ -568,38 +710,58 @@ impl WsCdpTransport {
             })?;
 
         if list_resp.status().is_success() {
-            let targets: Value = list_resp.json().await.map_err(|e| {
-                BotBrowserError::Io(format!("failed to parse CDP /json/list JSON: {e}"))
-            })?;
+            let targets =
+                read_bounded_json_response(list_resp, MAX_CDP_DISCOVERY_BYTES, &list_url).await?;
             if let Some(ws_url) = extract_ws_url_from_list(&targets) {
-                return Ok(ResolvedWsTarget {
-                    ws_url,
-                    needs_target_attach: false,
-                });
+                if ws_url.starts_with("ws://") || ws_url.starts_with("wss://") {
+                    return Ok(ResolvedWsTarget {
+                        ws_url,
+                        needs_target_attach: false,
+                    });
+                }
             }
         }
 
         Err(BotBrowserError::Cdp(format!(
-            "no page target with webSocketDebuggerUrl found at {}",
-            self.endpoint
+            "no page target with valid ws(s):// webSocketDebuggerUrl found at {}",
+            crate::host_facts::redact_sensitive_url(&self.endpoint)
         )))
     }
 
     async fn connect_ws(&self) -> Result<WsConn, BotBrowserError> {
+        let started = Instant::now();
         let resolved = self.resolve_ws_target().await?;
-        let (mut stream, _) =
-            tokio::time::timeout(self.command_timeout, connect_async(&resolved.ws_url))
-                .await
-                .map_err(|_| BotBrowserError::SidecarTimeout {
-                    method: "ws_connect".to_string(),
-                    timeout_ms: self.command_timeout.as_millis() as u64,
-                })?
-                .map_err(|e| {
-                    BotBrowserError::Io(format!(
-                        "CDP WebSocket connect failed at {}: {e}",
-                        resolved.ws_url
-                    ))
-                })?;
+        let (mut stream, _) = tokio::time::timeout(
+            self.command_timeout,
+            connect_async_with_config(&resolved.ws_url, Some(cdp_ws_config()), false),
+        )
+        .await
+        .map_err(|_| {
+            tracing::warn!(
+                phase = "cdp_ws_connect",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                timeout_ms = self.command_timeout.as_millis() as u64,
+                endpoint = %crate::host_facts::redact_sensitive_url(&resolved.ws_url),
+                "CDP WebSocket connect timed out"
+            );
+            BotBrowserError::SidecarTimeout {
+                method: "ws_connect".to_string(),
+                timeout_ms: self.command_timeout.as_millis() as u64,
+            }
+        })?
+        .map_err(|e| {
+            tracing::warn!(
+                phase = "cdp_ws_connect",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                endpoint = %crate::host_facts::redact_sensitive_url(&resolved.ws_url),
+                error = %e,
+                "CDP WebSocket connect failed"
+            );
+            BotBrowserError::Io(format!(
+                "CDP WebSocket connect failed at {}: {e}",
+                crate::host_facts::redact_sensitive_url(&resolved.ws_url)
+            ))
+        })?;
 
         let session_id = if resolved.needs_target_attach {
             Some(
@@ -615,6 +777,12 @@ impl WsCdpTransport {
             None
         };
 
+        tracing::debug!(
+            phase = "cdp_ws_connect",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            has_session_id = session_id.is_some(),
+            "CDP WebSocket connected"
+        );
         Ok(WsConn { stream, session_id })
     }
 }
@@ -724,27 +892,58 @@ async fn send_raw_cdp_on_stream(
         }
     }
     let payload = payload_obj.to_string();
-
-    stream.send(Message::Text(payload)).await.map_err(|err| {
-        BotBrowserError::Io(format!("CDP WebSocket send failed for '{method}': {err}"))
-    })?;
-
     let timeout_ms = command_timeout.as_millis() as u64;
-    let read_res = tokio::time::timeout(command_timeout, async {
+
+    // Enforce a single bounded deadline across BOTH WebSocket write and response read so a
+    // stalled peer TCP send buffer can never hang indefinitely.
+    let io_res = tokio::time::timeout(command_timeout, async {
+        stream.send(Message::Text(payload)).await.map_err(|err| {
+            BotBrowserError::Io(format!("CDP WebSocket send failed for '{method}': {err}"))
+        })?;
+
+        let mut consecutive_malformed: usize = 0;
         loop {
             match stream.next().await {
                 Some(Ok(Message::Text(txt))) => {
-                    if let Some(parsed) =
-                        parse_cdp_response_frame(txt.as_bytes(), id, method, observer_events)?
-                    {
-                        return Ok(parsed);
+                    match parse_cdp_response_frame(txt.as_bytes(), id, method, observer_events)? {
+                        CdpFrameParse::Matched(val) => return Ok(val),
+                        CdpFrameParse::EventOrOther => consecutive_malformed = 0,
+                        CdpFrameParse::Malformed(reason) => {
+                            consecutive_malformed += 1;
+                            tracing::warn!(
+                                cdp_method = method,
+                                frame_bytes = txt.len(),
+                                consecutive_malformed,
+                                reason = %reason,
+                                "received malformed CDP text frame"
+                            );
+                            if consecutive_malformed >= MAX_CONSECUTIVE_MALFORMED_CDP_FRAMES {
+                                return Err(BotBrowserError::Cdp(format!(
+                                    "CDP peer sent {consecutive_malformed} consecutive malformed frames while awaiting '{method}': {reason}"
+                                )));
+                            }
+                        }
                     }
                 }
                 Some(Ok(Message::Binary(bytes))) => {
-                    if let Some(parsed) =
-                        parse_cdp_response_frame(&bytes, id, method, observer_events)?
-                    {
-                        return Ok(parsed);
+                    match parse_cdp_response_frame(&bytes, id, method, observer_events)? {
+                        CdpFrameParse::Matched(val) => return Ok(val),
+                        CdpFrameParse::EventOrOther => consecutive_malformed = 0,
+                        CdpFrameParse::Malformed(reason) => {
+                            consecutive_malformed += 1;
+                            tracing::warn!(
+                                cdp_method = method,
+                                frame_bytes = bytes.len(),
+                                consecutive_malformed,
+                                reason = %reason,
+                                "received malformed CDP binary frame"
+                            );
+                            if consecutive_malformed >= MAX_CONSECUTIVE_MALFORMED_CDP_FRAMES {
+                                return Err(BotBrowserError::Cdp(format!(
+                                    "CDP peer sent {consecutive_malformed} consecutive malformed frames while awaiting '{method}': {reason}"
+                                )));
+                            }
+                        }
                     }
                 }
                 Some(Ok(Message::Ping(data))) => {
@@ -773,7 +972,7 @@ async fn send_raw_cdp_on_stream(
     })
     .await;
 
-    match read_res {
+    match io_res {
         Ok(res) => res,
         Err(_) => Err(BotBrowserError::SidecarTimeout {
             method: method.to_string(),
@@ -784,16 +983,17 @@ async fn send_raw_cdp_on_stream(
 
 impl WsCdpTransport {
     async fn send_raw_internal(&self, method: &str, params: Value) -> Result<Value, BotBrowserError> {
+        let started = Instant::now();
         let mut guard = self.ws_conn.lock().await;
 
         // Reconnect once if a previously pooled WebSocket closed while idle, or lazy-attach if
         // a direct `/devtools/page/...` endpoint reports missing session page.
         for attempt in 0..2 {
-            if guard.is_none() {
-                *guard = Some(self.connect_ws().await?);
-            }
+            let conn = match guard.as_mut() {
+                Some(existing) => existing,
+                None => guard.insert(self.connect_ws().await?),
+            };
 
-            let conn = guard.as_mut().expect("ws_conn just initialized");
             let session_id = conn.session_id.clone();
             let res = send_raw_cdp_on_stream(
                 &mut conn.stream,
@@ -811,18 +1011,52 @@ impl WsCdpTransport {
                 Err(BotBrowserError::Cdp(msg))
                     if attempt == 0 && conn.session_id.is_none() && msg.contains("No page") =>
                 {
-                    let sid = attach_or_create_page_session(
+                    tracing::debug!(
+                        cdp_method = method,
+                        phase = "cdp_lazy_attach",
+                        "CDP target reported no active page; attaching or creating page session"
+                    );
+                    match attach_or_create_page_session(
                         &mut conn.stream,
                         &self.next_id,
                         self.command_timeout,
                         Some(&self.observer_events),
                     )
-                    .await?;
-                    conn.session_id = Some(sid);
+                    .await
+                    {
+                        Ok(sid) => {
+                            conn.session_id = Some(sid);
+                        }
+                        Err(attach_err) => {
+                            if matches!(
+                                attach_err,
+                                BotBrowserError::Io(_) | BotBrowserError::SidecarTimeout { .. }
+                            ) {
+                                *guard = None;
+                            }
+                            tracing::warn!(
+                                cdp_method = method,
+                                phase = "cdp_lazy_attach",
+                                elapsed_ms = started.elapsed().as_millis() as u64,
+                                error = %attach_err,
+                                "failed attaching page session after 'No page' response"
+                            );
+                            return Err(attach_err);
+                        }
+                    }
                 }
                 Err(err @ BotBrowserError::Io(_)) | Err(err @ BotBrowserError::SidecarTimeout { .. }) => {
                     *guard = None;
-                    if attempt == 1 || matches!(err, BotBrowserError::SidecarTimeout { .. }) {
+                    let is_timeout = matches!(err, BotBrowserError::SidecarTimeout { .. });
+                    tracing::warn!(
+                        cdp_method = method,
+                        attempt = attempt + 1,
+                        is_timeout,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        error = %err,
+                        "CDP WebSocket command failed; dropping pooled connection"
+                    );
+                    if attempt == 1 || is_timeout {
                         return Err(err);
                     }
                 }
@@ -909,11 +1143,7 @@ impl CdpTransport for WsCdpTransport {
             )
             .await;
 
-        let accept_lang = if locale.to_ascii_lowercase().starts_with("zh") {
-            "zh-CN,zh;q=0.9,en;q=0.8"
-        } else {
-            "en-US,en;q=0.9,zh-CN;q=0.8"
-        };
+        let accept_lang = accept_language_for_locale(locale);
         let _ = self
             .send_raw_internal("Emulation.setLocaleOverride", json!({ "locale": locale }))
             .await;
@@ -1129,29 +1359,49 @@ impl CdpTransport for WsCdpTransport {
     }
 }
 
+enum CdpFrameParse {
+    Matched(Value),
+    EventOrOther,
+    Malformed(String),
+}
+
 fn parse_cdp_response_frame(
     raw: &[u8],
     expected_id: u64,
     method: &str,
     observer_events: Option<&parking_lot::Mutex<HostCdpObserverBuffer>>,
-) -> Result<Option<Value>, BotBrowserError> {
-    let Ok(msg) = serde_json::from_slice::<Value>(raw) else {
-        return Ok(None);
+) -> Result<CdpFrameParse, BotBrowserError> {
+    if raw.len() > MAX_CDP_WS_MESSAGE_BYTES {
+        return Err(BotBrowserError::Cdp(format!(
+            "CDP response frame for '{method}' exceeded {MAX_CDP_WS_MESSAGE_BYTES} byte limit ({} bytes)",
+            raw.len()
+        )));
+    }
+    let msg = match serde_json::from_slice::<Value>(raw) {
+        Ok(val) => val,
+        Err(err) => return Ok(CdpFrameParse::Malformed(err.to_string())),
     };
+    if !msg.is_object() {
+        return Ok(CdpFrameParse::Malformed(
+            "expected JSON object CDP message".to_string(),
+        ));
+    }
     if msg.get("id").and_then(|v| v.as_u64()) != Some(expected_id) {
         if msg.get("id").is_none() && msg.get("method").is_some() {
             if let Some(buf) = observer_events {
                 buf.lock().ingest_cdp_event(&msg);
             }
         }
-        return Ok(None);
+        return Ok(CdpFrameParse::EventOrOther);
     }
     if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
         return Err(BotBrowserError::Cdp(format!(
             "CDP error in '{method}': {err}"
         )));
     }
-    Ok(Some(msg.get("result").cloned().unwrap_or_else(|| json!({}))))
+    Ok(CdpFrameParse::Matched(
+        msg.get("result").cloned().unwrap_or_else(|| json!({})),
+    ))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1470,16 +1720,19 @@ impl CdpBridge {
     }
 
     pub async fn click_selector(&self, selector: &str) -> Result<Value, BotBrowserError> {
+        let selector = validate_non_empty_selector(selector, "click_selector")?;
         let _guard = self.acquire_public_guard()?;
         self.click_selector_internal(selector).await
     }
 
     pub async fn click_coords(&self, x: f64, y: f64) -> Result<Value, BotBrowserError> {
+        validate_finite_coords(x, y, "click_coords")?;
         let _guard = self.acquire_public_guard()?;
         self.dispatch_mouse_click(x, y).await
     }
 
     pub async fn hover_coords(&self, x: f64, y: f64) -> Result<Value, BotBrowserError> {
+        validate_finite_coords(x, y, "hover_coords")?;
         let _guard = self.acquire_public_guard()?;
         self.transport
             .send_command(
@@ -1559,6 +1812,7 @@ impl CdpBridge {
         css_selector: &str,
         verified_paths: &[PathBuf],
     ) -> Result<Value, BotBrowserError> {
+        let css_selector = validate_non_empty_selector(css_selector, "upload_sandboxed_files")?;
         let _guard = self.acquire_public_guard()?;
         let canonical_paths = verify_sandboxed_upload_paths(sandbox, verified_paths)?;
 
@@ -1599,26 +1853,26 @@ impl CdpBridge {
         let node_obj = described.get("node").unwrap_or(&described);
         if let Some(node_name) = node_obj.get("nodeName").and_then(Value::as_str) {
             if !node_name.eq_ignore_ascii_case("INPUT") {
+                tracing::warn!(
+                    phase = "sandboxed_upload",
+                    node_name,
+                    "refused sandboxed file upload onto non-INPUT element"
+                );
                 return Err(BotBrowserError::PermissionDenied(format!(
                     "upload target '{css_selector}' is <{node_name}>, expected <input type=\"file\">"
                 )));
             }
         }
-        if let Some(attrs) = node_obj.get("attributes").and_then(Value::as_array) {
-            let mut idx = 0usize;
-            while idx + 1 < attrs.len() {
-                if attrs[idx]
-                    .as_str()
-                    .is_some_and(|k| k.eq_ignore_ascii_case("type"))
-                {
-                    let typ = attrs[idx + 1].as_str().unwrap_or("");
-                    if !typ.eq_ignore_ascii_case("file") {
-                        return Err(BotBrowserError::PermissionDenied(format!(
-                            "upload target '{css_selector}' has input type '{typ}', expected 'file'"
-                        )));
-                    }
-                }
-                idx += 2;
+        if let Some(typ) = extract_dom_attribute(node_obj, "type") {
+            if !typ.eq_ignore_ascii_case("file") {
+                tracing::warn!(
+                    phase = "sandboxed_upload",
+                    input_type = typ,
+                    "refused sandboxed file upload onto non-file input element"
+                );
+                return Err(BotBrowserError::PermissionDenied(format!(
+                    "upload target '{css_selector}' has input type '{typ}', expected 'file'"
+                )));
             }
         }
         let backend_node_id = node_obj
@@ -1864,6 +2118,13 @@ impl CdpBridge {
 
         // Pull transient observer state from the dedicated isolated world (never webpage main
         // world) and merge host-collected CDP Network/Log/Exception events before redaction.
+        let mut seen_events: HashSet<(String, String)> = raw
+            .transient_events
+            .iter()
+            .map(|e| (e.kind.clone(), e.text.clone()))
+            .collect();
+        let mut seen_errors: HashSet<String> = raw.inline_errors.iter().cloned().collect();
+
         let obs_script = crate::observer::build_read_observer_snapshot_js(20_000, 12);
         if let Ok(obs_res) = self
             .transport
@@ -1878,16 +2139,12 @@ impl CdpBridge {
             {
                 raw.observer_seq = raw.observer_seq.max(obs_payload.observer_seq);
                 for ev in obs_payload.transient_events {
-                    if !raw
-                        .transient_events
-                        .iter()
-                        .any(|e| e.kind == ev.kind && e.text == ev.text)
-                    {
+                    if seen_events.insert((ev.kind.clone(), ev.text.clone())) {
                         raw.transient_events.push(ev);
                     }
                 }
                 for err in obs_payload.inline_errors {
-                    if !raw.inline_errors.iter().any(|e| e == &err) {
+                    if seen_errors.insert(err.clone()) {
                         raw.inline_errors.push(err);
                     }
                 }
@@ -1895,12 +2152,22 @@ impl CdpBridge {
         }
         for host_ev in self.transport.host_observer_events_since(0, 12) {
             raw.observer_seq = raw.observer_seq.max(host_ev.seq);
-            if !raw
-                .transient_events
-                .iter()
-                .any(|e| e.kind == host_ev.kind && e.text == host_ev.text)
-            {
+            if seen_events.insert((host_ev.kind.clone(), host_ev.text.clone())) {
                 raw.transient_events.push(host_ev);
+            }
+        }
+
+        // Overlay browser-process authoritative main-frame URL/origin when available so spoofed
+        // main-world JS cannot forge `snapshot.url` or `snapshot.origin`.
+        if let Ok(auth_url) = self.authoritative_main_frame_url_internal().await {
+            let trimmed = auth_url.trim();
+            if !trimmed.is_empty() {
+                raw.url = trimmed.to_string();
+                if trimmed.eq_ignore_ascii_case("about:blank") {
+                    raw.origin = "about:blank".to_string();
+                } else if let Ok(norm) = NormalizedOrigin::parse(trimmed) {
+                    raw.origin = norm.as_str().to_string();
+                }
             }
         }
 
@@ -1914,14 +2181,25 @@ impl CdpBridge {
         totp_code: Option<&Zeroizing<String>>,
         selectors: &LoginFormSelectors,
     ) -> Result<FillSubmitResult, BotBrowserError> {
+        let username_sel =
+            validate_non_empty_selector(&selectors.username_selector, "atomic_fill_and_submit.username")?;
+        let password_sel =
+            validate_non_empty_selector(&selectors.password_selector, "atomic_fill_and_submit.password")?;
+
         let _write_guard = self.secret_fill_lock.write().await;
         let _active_guard = AtomicFillGuard::new(&self.atomic_fill_active);
 
         let (actual_page_origin, actual_frame_origin, _href) = self
-            .inspect_true_origin_internal(Some(&selectors.password_selector))
+            .inspect_true_origin_internal(Some(password_sel))
             .await?;
 
         if actual_page_origin != *expected_origin {
+            tracing::warn!(
+                phase = "atomic_fill_origin_check",
+                expected_origin = %expected_origin.as_str(),
+                actual_origin = %actual_page_origin.as_str(),
+                "blocked atomic credential fill due to page origin mismatch"
+            );
             return Err(BotBrowserError::OriginMismatch {
                 expected: expected_origin.as_str().to_string(),
                 actual: actual_page_origin.as_str().to_string(),
@@ -1930,6 +2208,12 @@ impl CdpBridge {
 
         if let Some(frame_origin) = actual_frame_origin {
             if frame_origin != *expected_origin {
+                tracing::warn!(
+                    phase = "atomic_fill_frame_origin_check",
+                    expected_origin = %expected_origin.as_str(),
+                    actual_frame_origin = %frame_origin.as_str(),
+                    "blocked atomic credential fill due to cross-origin iframe mismatch"
+                );
                 return Err(BotBrowserError::FrameOriginMismatch {
                     expected: expected_origin.as_str().to_string(),
                     actual: frame_origin.as_str().to_string(),
@@ -1937,9 +2221,9 @@ impl CdpBridge {
             }
         }
 
-        self.fill_input_via_cdp(&selectors.username_selector, secret.username.as_str())
+        self.fill_input_via_cdp(username_sel, secret.username.as_str())
             .await?;
-        self.fill_input_via_cdp(&selectors.password_selector, secret.password.as_str())
+        self.fill_input_via_cdp(password_sel, secret.password.as_str())
             .await?;
 
         let mut used_totp = false;
@@ -1966,6 +2250,7 @@ impl CdpBridge {
         &self,
         selector: &str,
     ) -> Result<(Vec<u8>, ElementRect), BotBrowserError> {
+        let selector = validate_non_empty_selector(selector, "capture_element_png")?;
         let _guard = self.acquire_public_guard()?;
 
         let sel_json = serde_json::to_string(selector)
@@ -2104,6 +2389,24 @@ impl CdpBridge {
         rect: &ElementRect,
         point: NormalizedClickPoint,
     ) -> Result<(f64, f64), BotBrowserError> {
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+            || rect.width <= 0.0
+            || rect.height <= 0.0
+        {
+            return Err(BotBrowserError::Cdp(format!(
+                "dispatch_element_relative_click requires finite positive ElementRect bounds, got x={}, y={}, w={}, h={}",
+                rect.x, rect.y, rect.width, rect.height
+            )));
+        }
+        if !point.norm_x.is_finite() || !point.norm_y.is_finite() {
+            return Err(BotBrowserError::Cdp(format!(
+                "dispatch_element_relative_click requires finite normalized click coordinates in [0.0, 1.0], got ({}, {})",
+                point.norm_x, point.norm_y
+            )));
+        }
         let _guard = self.acquire_public_guard()?;
         let clamped = point.clamped();
         let page_x = rect.x + rect.width * clamped.norm_x;
@@ -2127,20 +2430,26 @@ impl CdpBridge {
         domain_filter: Option<&str>,
     ) -> Result<Vec<BrowserCookie>, BotBrowserError> {
         let raw = self.get_cookies().await?;
+        let normalized_filter = domain_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|filter| {
+                let norm = filter.trim_start_matches('.').to_ascii_lowercase();
+                let dot = format!(".{norm}");
+                (norm, dot)
+            });
         let mut out = Vec::with_capacity(raw.len());
         for item in raw {
             let Ok(cookie) = serde_json::from_value::<BrowserCookie>(item) else {
                 continue;
             };
-            if let Some(filter) = domain_filter.map(str::trim).filter(|s| !s.is_empty()) {
-                let norm_filter = filter.trim_start_matches('.').to_ascii_lowercase();
+            if let Some((ref norm_filter, ref dot_filter)) = normalized_filter {
                 let norm_domain = cookie
                     .domain
                     .trim()
                     .trim_start_matches('.')
                     .to_ascii_lowercase();
-                if norm_domain != norm_filter && !norm_domain.ends_with(&format!(".{norm_filter}"))
-                {
+                if norm_domain != *norm_filter && !norm_domain.ends_with(dot_filter.as_str()) {
                     continue;
                 }
             }
@@ -2601,34 +2910,19 @@ impl CdpBridge {
     }
 
     async fn clear_focused_input(&self) -> Result<(), BotBrowserError> {
-        // Clear via secret-free activeElement value reset using native prototype setter so
-        // React/Vue/ElementUI controlled inputs properly clear before Input.insertText runs.
-        let clear_expr = r#"(() => {
-  const el = document.activeElement;
-  if (el && typeof el.value === "string" && el.value.length > 0) {
-    const tag = String(el.tagName || "").toLowerCase();
-    let proto = null;
-    if (tag === "input" && window.HTMLInputElement) proto = window.HTMLInputElement.prototype;
-    else if (tag === "textarea" && window.HTMLTextAreaElement) proto = window.HTMLTextAreaElement.prototype;
-    const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
-    if (desc && typeof desc.set === "function") {
-      try { desc.set.call(el, ""); } catch (_) { el.value = ""; }
-    } else {
-      el.value = "";
-    }
-    try { el.dispatchEvent(new Event("input", { bubbles: true })); } catch (_) {}
-    try { el.dispatchEvent(new Event("change", { bubbles: true })); } catch (_) {}
-  }
-  return true;
-})()"#;
         let _ = self
             .transport
             .send_command(
                 "Runtime.evaluate",
-                json!({ "expression": clear_expr, "returnByValue": true }),
+                json!({ "expression": CLEAR_FOCUSED_INPUT_JS, "returnByValue": true }),
             )
             .await?;
         Ok(())
+    }
+
+    pub(crate) async fn dispatch_enter_key_guarded(&self) -> Result<(), BotBrowserError> {
+        let _guard = self.acquire_public_guard()?;
+        self.dispatch_enter_key().await
     }
 
     async fn dispatch_enter_key(&self) -> Result<(), BotBrowserError> {
@@ -3564,29 +3858,25 @@ fn sanitize_snapshot(raw: RawBrowserSnapshot) -> BrowserSnapshot {
     let mut text_excerpt = raw.text_excerpt;
     let mut transient_events = raw.transient_events;
     let mut inline_errors = raw.inline_errors;
+    let mut redact_needles: Vec<String> = Vec::new();
+    let mut seen_needles: HashSet<String> = HashSet::new();
 
     for node in raw.interactive_elements {
         let sensitive = is_sensitive_dom_node(&node);
         if sensitive {
             let trimmed_text = node.text.trim();
-            if trimmed_text.len() >= 4 && trimmed_text != "[REDACTED]" {
-                text_excerpt = text_excerpt.replace(trimmed_text, "[REDACTED]");
-                for ev in &mut transient_events {
-                    ev.text = ev.text.replace(trimmed_text, "[REDACTED]");
-                }
-                for err in &mut inline_errors {
-                    *err = err.replace(trimmed_text, "[REDACTED]");
-                }
+            if trimmed_text.len() >= 4
+                && trimmed_text != "[REDACTED]"
+                && seen_needles.insert(trimmed_text.to_string())
+            {
+                redact_needles.push(trimmed_text.to_string());
             }
             if let Some(raw_val) = node.value.as_deref().map(str::trim) {
-                if raw_val.len() >= 4 && raw_val != "[REDACTED]" {
-                    text_excerpt = text_excerpt.replace(raw_val, "[REDACTED]");
-                    for ev in &mut transient_events {
-                        ev.text = ev.text.replace(raw_val, "[REDACTED]");
-                    }
-                    for err in &mut inline_errors {
-                        *err = err.replace(raw_val, "[REDACTED]");
-                    }
+                if raw_val.len() >= 4
+                    && raw_val != "[REDACTED]"
+                    && seen_needles.insert(raw_val.to_string())
+                {
+                    redact_needles.push(raw_val.to_string());
                 }
             }
         }
@@ -3628,6 +3918,23 @@ fn sanitize_snapshot(raw: RawBrowserSnapshot) -> BrowserSnapshot {
         });
     }
 
+    // Apply deduplicated redaction needles only when actually present to avoid O(N*M) allocations.
+    for needle in &redact_needles {
+        if text_excerpt.contains(needle.as_str()) {
+            text_excerpt = text_excerpt.replace(needle.as_str(), "[REDACTED]");
+        }
+        for ev in &mut transient_events {
+            if ev.text.contains(needle.as_str()) {
+                ev.text = ev.text.replace(needle.as_str(), "[REDACTED]");
+            }
+        }
+        for err in &mut inline_errors {
+            if err.contains(needle.as_str()) {
+                *err = err.replace(needle.as_str(), "[REDACTED]");
+            }
+        }
+    }
+
     let origin = NormalizedOrigin::parse(&raw.origin)
         .or_else(|_| NormalizedOrigin::parse(&raw.url))
         .map(|o| o.as_str().to_string())
@@ -3660,16 +3967,6 @@ fn is_sensitive_dom_node(node: &RawDomNodeSnapshot) -> bool {
     {
         return true;
     }
-    if node.autocomplete.as_deref().is_some_and(|ac| {
-        let lower = ac.to_ascii_lowercase();
-        lower.contains("password")
-            || lower.contains("one-time-code")
-            || contains_word(&lower, "otp")
-            || contains_word(&lower, "token")
-            || contains_word(&lower, "pin")
-    }) {
-        return true;
-    }
 
     for candidate in [
         node.autocomplete.as_deref(),
@@ -3683,6 +3980,9 @@ fn is_sensitive_dom_node(node: &RawDomNodeSnapshot) -> bool {
     .into_iter()
     .flatten()
     {
+        if candidate.is_empty() {
+            continue;
+        }
         let lower = candidate.to_ascii_lowercase();
         if SENSITIVE_FIELD_MARKERS.iter().any(|m| lower.contains(m))
             || contains_word(&lower, "otp")
@@ -3714,7 +4014,7 @@ pub fn check_eval_exception(res: &Value, op_name: &str) -> Result<(), BotBrowser
     Ok(())
 }
 
-fn extract_eval_value(res: &Value) -> Option<&Value> {
+pub(crate) fn extract_eval_value(res: &Value) -> Option<&Value> {
     res.get("result")
         .and_then(|r| r.get("value"))
         .or_else(|| res.get("value"))
@@ -3744,6 +4044,12 @@ pub(crate) fn decode_screenshot_png(res: &Value) -> Result<Vec<u8>, BotBrowserEr
         .ok_or_else(|| {
             BotBrowserError::Cdp("Page.captureScreenshot missing base64 'data'".to_string())
         })?;
+    if b64.len() > MAX_SCREENSHOT_BASE64_BYTES {
+        return Err(BotBrowserError::Cdp(format!(
+            "Page.captureScreenshot payload exceeded {MAX_SCREENSHOT_BASE64_BYTES} byte limit ({} bytes)",
+            b64.len()
+        )));
+    }
     BASE64_STANDARD
         .decode(b64)
         .map_err(|e| BotBrowserError::Cdp(format!("invalid screenshot base64: {e}")))
@@ -3755,9 +4061,9 @@ pub(crate) fn crop_element_png_if_needed(
     viewport_width: f64,
     _viewport_height: f64,
 ) -> Result<Vec<u8>, BotBrowserError> {
-    let img = image::load_from_memory_with_format(&raw_png, ImageFormat::Png)
-        .map_err(|e| BotBrowserError::Cdp(format!("failed to decode screenshot PNG: {e}")))?;
-    let (img_w, img_h) = img.dimensions();
+    // Check PNG IHDR header dimensions BEFORE decompressing full RGBA pixels to prevent
+    // decompression-bomb OOM and skip decoding entirely when CDP already returned a cropped clip.
+    let (img_w, img_h) = validate_png_dimensions(&raw_png, "crop_element_png_if_needed")?;
     let dpr = if rect.device_pixel_ratio.is_finite() && rect.device_pixel_ratio > 0.0 {
         rect.device_pixel_ratio
     } else {
@@ -3774,6 +4080,10 @@ pub(crate) fn crop_element_png_if_needed(
     if (near_1x || (dpr > 1.0 && near_dpr)) && !looks_full_viewport_1x {
         return Ok(raw_png);
     }
+
+    let img = image::load_from_memory_with_format(&raw_png, ImageFormat::Png)
+        .map_err(|e| BotBrowserError::Cdp(format!("failed to decode screenshot PNG: {e}")))?;
+    let (img_w, img_h) = img.dimensions();
 
     let scale = if viewport_width > 0.0 {
         let ratio = img_w as f64 / viewport_width;
@@ -3896,5 +4206,74 @@ mod stealth_removal_tests {
             !new_doc_script.contains("XMLHttpRequest.prototype.open ="),
             "observer boot script must not monkey-patch main-world XMLHttpRequest"
         );
+    }
+
+    #[test]
+    fn hardening_validate_cdp_and_frame_parser_and_observer_binary_search() {
+        // 1. Fail-fast empty CDP method
+        assert!(matches!(
+            validate_cdp_command("   ", &json!({})),
+            Err(BotBrowserError::PermissionDenied(_))
+        ));
+
+        // 2. O(log N) HostCdpObserverBuffer::events_since + limit tail slicing
+        let mut buf = HostCdpObserverBuffer::new();
+        for i in 1..=10 {
+            buf.push("toast", "info", &format!("msg-{i}"), "test");
+        }
+        let tail = buf.events_since(3, 4);
+        assert_eq!(tail.len(), 4);
+        assert_eq!(tail.first().map(|e| e.seq), Some(7));
+        assert_eq!(tail.last().map(|e| e.seq), Some(10));
+        assert!(buf.events_since(10, 4).is_empty());
+        assert!(buf.events_since(0, 0).is_empty());
+
+        // 3. Structured frame parser distinguishes Matched, EventOrOther, Malformed
+        assert!(matches!(
+            parse_cdp_response_frame(b"not-json{", 1, "Page.getFrameTree", None),
+            Ok(CdpFrameParse::Malformed(_))
+        ));
+        assert!(matches!(
+            parse_cdp_response_frame(b"123", 1, "Page.getFrameTree", None),
+            Ok(CdpFrameParse::Malformed(_))
+        ));
+        assert!(matches!(
+            parse_cdp_response_frame(br#"{"id":1,"result":{"ok":true}}"#, 1, "Page.getFrameTree", None),
+            Ok(CdpFrameParse::Matched(_))
+        ));
+
+        // 4. PNG header validator blocks corrupt and zero/oversized headers before pixel decode
+        assert!(validate_png_dimensions(b"not-a-png", "test").is_err());
+        // Crafted PNG IHDR claiming 65535 x 65535 pixels (> 64M pixel decompression bomb)
+        let mut bomb_ihdr = Vec::new();
+        bomb_ihdr.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bomb_ihdr.extend_from_slice(&13u32.to_be_bytes());
+        bomb_ihdr.extend_from_slice(b"IHDR");
+        bomb_ihdr.extend_from_slice(&65535u32.to_be_bytes());
+        bomb_ihdr.extend_from_slice(&65535u32.to_be_bytes());
+        bomb_ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        bomb_ihdr.extend_from_slice(&0xb605_d950u32.to_be_bytes());
+        bomb_ihdr.extend_from_slice(&[0, 0, 0, 0, b'I', b'D', b'A', b'T', 0x35, 0xAF, 0x06, 0x1E]);
+        bomb_ihdr.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]);
+        let err = validate_png_dimensions(&bomb_ihdr, "test").unwrap_err();
+        assert!(err.to_string().contains("exceed safe limits"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn hardening_bridge_and_ws_transport_fail_fast_validation() {
+        let transport = Arc::new(CaptureTransport {
+            calls: Mutex::new(Vec::new()),
+        });
+        let bridge = CdpBridge::new(transport);
+
+        assert!(bridge.click_selector("   ").await.is_err());
+        assert!(bridge.click_coords(f64::NAN, 10.0).await.is_err());
+        assert!(bridge.hover_coords(10.0, f64::INFINITY).await.is_err());
+        assert!(bridge.capture_element_png("").await.is_err());
+
+        let ws_empty = WsCdpTransport::new("   ");
+        assert!(ws_empty.resolve_ws_target().await.is_err());
+        let ws_bad_scheme = WsCdpTransport::new("ftp://127.0.0.1:9222");
+        assert!(ws_bad_scheme.resolve_ws_target().await.is_err());
     }
 }

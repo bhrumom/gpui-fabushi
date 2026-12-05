@@ -11,6 +11,8 @@
 //!   `consumer_generation` fencing rejecting stale zombie-worker writes.
 
 pub mod dag;
+mod dag_runner;
+pub mod p0;
 pub mod runner;
 mod session;
 

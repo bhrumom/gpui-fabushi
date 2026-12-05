@@ -1,10 +1,8 @@
 //! Avatar hue swatches, mood presentation, and validation helpers.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::LazyLock;
 
-use regex::Regex;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 use super::avatar_core::*;
 use super::avatar_mood::*;
@@ -57,7 +55,7 @@ pub fn server_plush_hex(server_id: &str, color: Option<&str>) -> String {
 }
 
 pub fn avatar_style_for_seed(seed: &str) -> AvatarStyle {
-    if FLAT_SEED_RE.is_match(seed) {
+    if is_flat_seed(seed) {
         AvatarStyle::Flat
     } else {
         AvatarStyle::Plush

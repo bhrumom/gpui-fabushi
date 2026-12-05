@@ -1,7 +1,7 @@
-use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat};
 use gpui_telegram_proto::{GoAllowanceWindow, GoAllowanceWindows};
 
 use crate::budgets::month_window_bounds_utc;
+use crate::std_codec::{format_rfc3339_utc_ms, iso_week_bounds_ms};
 
 /// Parts-per-million denominator representing 100% of a monthly Go allowance.
 pub const PPM_SCALE: i64 = 1_000_000;
@@ -18,9 +18,7 @@ pub const DAY_MS: i64 = 86_400 * 1_000;
 
 /// Formats epoch milliseconds as an RFC 3339 UTC timestamp (`...Z`).
 pub fn format_rfc3339_utc(epoch_ms: i64) -> String {
-    DateTime::from_timestamp_millis(epoch_ms)
-        .unwrap_or(DateTime::UNIX_EPOCH)
-        .to_rfc3339_opts(SecondsFormat::Secs, true)
+    format_rfc3339_utc_ms(epoch_ms)
 }
 
 /// Returns the `(start_ms, end_ms)` bounds of a 5-hour rolling window starting on first use.
@@ -33,15 +31,7 @@ pub fn rolling_window_bounds(first_use_or_now_ms: i64) -> (i64, i64) {
 
 /// Returns the `(start_ms, end_ms)` bounds of the UTC ISO week (`[Monday 00:00 UTC, next Monday 00:00 UTC)`).
 pub fn weekly_window_bounds_utc(now_ms: i64) -> (i64, i64) {
-    let dt = DateTime::from_timestamp_millis(now_ms).unwrap_or(DateTime::UNIX_EPOCH);
-    let days_since_monday = i64::from(dt.weekday().num_days_from_monday());
-    let day_start = NaiveDate::from_ymd_opt(dt.year(), dt.month(), dt.day())
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .map(|ndt| ndt.and_utc().timestamp_millis())
-        .unwrap_or(0);
-    let week_start = day_start.saturating_sub(days_since_monday.saturating_mul(DAY_MS));
-    let week_end = week_start.saturating_add(7 * DAY_MS);
-    (week_start, week_end)
+    iso_week_bounds_ms(now_ms)
 }
 
 /// Returns the active monthly billing period `(start_ms, end_ms)` covering `now_ms`.

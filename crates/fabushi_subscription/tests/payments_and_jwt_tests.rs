@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use base64::Engine as _;
+mod common;
+use common::{b64_std_decode, b64_std_encode, b64_url_encode};
 use fabushi_subscription::SubscriptionError;
 use fabushi_subscription::actor_jwt::{
     ACTOR_JWT_TTL_SECS, ActorJwtInput, ActorJwtSigner, is_spoofed_opencode_header,
@@ -144,9 +145,9 @@ fn alipay_rsa2_and_wechat_v3_crypto_roundtrips() {
     assert!(wechat_decrypt_aead_aes_256_gcm(api_v3_key, b"wrong_aad", nonce, &ct_b64).is_err());
     assert!(wechat_decrypt_aead_aes_256_gcm(api_v3_key, aad, b"other_nonce!", &ct_b64).is_err());
     assert!(wechat_decrypt_aead_aes_256_gcm(b"short_key", aad, nonce, &ct_b64).is_err());
-    let mut bad_ct = base64::engine::general_purpose::STANDARD.decode(&ct_b64).unwrap();
+    let mut bad_ct = b64_std_decode(&ct_b64);
     bad_ct[0] ^= 0xff;
-    let bad_ct_b64 = base64::engine::general_purpose::STANDARD.encode(bad_ct);
+    let bad_ct_b64 = b64_std_encode(&bad_ct);
     assert!(wechat_decrypt_aead_aes_256_gcm(api_v3_key, aad, nonce, &bad_ct_b64).is_err());
 }
 
@@ -156,16 +157,16 @@ fn apple_storekit2_jws_and_google_play_iap_verification() {
     let sk = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
     let vk = *sk.verifying_key();
     let spki_der = vk.to_public_key_der().unwrap();
-    let spki_b64 = base64::engine::general_purpose::STANDARD.encode(spki_der.as_bytes());
+    let spki_b64 = b64_std_encode(spki_der.as_bytes());
     let sec1 = vk.to_encoded_point(false).as_bytes().to_vec();
 
-    let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","typ":"JWT"}"#);
-    let pay = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+    let hdr = b64_url_encode(r#"{"alg":"ES256","typ":"JWT"}"#);
+    let pay = b64_url_encode(
         r#"{"transactionId":"tx_100","originalTransactionId":"orig_100","productId":"fabushi.go.monthly","bundleId":"com.fabushi.app","environment":"Production","quantity":1}"#,
     );
     let signing_input = format!("{hdr}.{pay}");
     let sig: p256::ecdsa::Signature = sk.sign(signing_input.as_bytes());
-    let sig_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig.to_bytes());
+    let sig_b64 = b64_url_encode(sig.to_bytes());
     let jws = format!("{signing_input}.{sig_b64}");
 
     let tx1 = verify_apple_storekit2_jws(&jws, &IapVerificationKey::Es256SpkiPemOrB64(spki_b64.clone())).unwrap();
@@ -175,7 +176,7 @@ fn apple_storekit2_jws_and_google_play_iap_verification() {
     assert_eq!(tx1, tx2);
 
     // Tampered payload rejected
-    let bad_pay = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+    let bad_pay = b64_url_encode(
         r#"{"transactionId":"tx_999","originalTransactionId":"orig_100","productId":"fabushi.go_plus","bundleId":"com.fabushi.app"}"#,
     );
     let bad_jws = format!("{hdr}.{bad_pay}.{sig_b64}");
@@ -183,17 +184,17 @@ fn apple_storekit2_jws_and_google_play_iap_verification() {
 
     // 2. Apple StoreKit 2 RS256 JWS + Google Play RSA-SHA256
     let (rsa_priv, rsa_spki, _) = generate_ephemeral_rsa2048_keypair();
-    let rs_hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#);
+    let rs_hdr = b64_url_encode(r#"{"alg":"RS256"}"#);
     let rs_input = format!("{rs_hdr}.{pay}");
     let rs_sig_std = alipay_sign_rsa2(&rs_input, &rsa_priv).unwrap();
-    let rs_sig_raw = base64::engine::general_purpose::STANDARD.decode(&rs_sig_std).unwrap();
-    let rs_sig_url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&rs_sig_raw);
+    let rs_sig_raw = b64_std_decode(&rs_sig_std);
+    let rs_sig_url = b64_url_encode(&rs_sig_raw);
     let rs_jws = format!("{rs_input}.{rs_sig_url}");
     let rs_tx = verify_apple_storekit2_jws(&rs_jws, &IapVerificationKey::Rs256PemOrB64(rsa_spki.clone())).unwrap();
     assert_eq!(rs_tx.transaction_id, "tx_100");
 
     // Non-RSA key rejected by Alipay RSA2 OID check
-    let p256_spki_b64 = base64::engine::general_purpose::STANDARD.encode(spki_der.as_bytes());
+    let p256_spki_b64 = b64_std_encode(spki_der.as_bytes());
     assert!(alipay_verify_rsa2("data", &rs_sig_std, &p256_spki_b64).is_err());
 
     let gp_payload = r#"{"orderId":"GPA.1234","packageName":"com.fabushi.app","productId":"fabushi.go","purchaseTime":1796000000000,"purchaseState":0,"purchaseToken":"tok_abc","autoRenewing":true}"#;

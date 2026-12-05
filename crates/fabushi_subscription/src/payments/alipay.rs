@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
 
-use base64::Engine as _;
-
 use crate::error::SubscriptionError;
+use crate::std_codec::{b64_std_decode, b64_std_encode, try_extract_rsa_pkcs1_from_spki};
 
 /// Builds the canonical Alipay RSA2 signing string: excludes `sign`, `sign_type`, and empty values,
 /// orders keys ASCII-lexicographically (`BTreeMap`), and joins `k=v` pairs with `&`.
@@ -28,22 +27,16 @@ pub fn decode_pem_or_base64_der(raw: &str) -> Result<Vec<u8>, SubscriptionError>
         {
             continue;
         }
-        for ch in trimmed.chars() {
-            if !ch.is_ascii_whitespace() {
-                b64.push(ch);
-            }
-        }
+        b64.extend(trimmed.chars().filter(|c| !c.is_ascii_whitespace()));
     }
     if b64.is_empty() {
         return Err(SubscriptionError::InvalidKeyMaterial(
             "empty key material".to_string(),
         ));
     }
-    base64::engine::general_purpose::STANDARD
-        .decode(b64.as_bytes())
-        .map_err(|e| {
-            SubscriptionError::InvalidKeyMaterial(format!("invalid base64 key material: {e}"))
-        })
+    b64_std_decode(b64.as_bytes()).map_err(|e| {
+        SubscriptionError::InvalidKeyMaterial(format!("invalid base64 key material: {e}"))
+    })
 }
 
 /// Extracts PKCS#1 `RSAPublicKey` DER bytes from an X.509 SPKI PEM/base64 public key
@@ -52,17 +45,9 @@ pub fn parse_alipay_public_key_pkcs1(
     public_key_pem_or_b64: &str,
 ) -> Result<Vec<u8>, SubscriptionError> {
     let der = decode_pem_or_base64_der(public_key_pem_or_b64)?;
-    let pkcs1 = match spki::SubjectPublicKeyInfoRef::try_from(der.as_slice()) {
-        Ok(spki_ref) => {
-            if spki_ref.algorithm.oid.to_string() != "1.2.840.113549.1.1.1" {
-                return Err(SubscriptionError::InvalidKeyMaterial(format!(
-                    "expected RSA public key OID (1.2.840.113549.1.1.1), got {}",
-                    spki_ref.algorithm.oid
-                )));
-            }
-            spki_ref.subject_public_key.raw_bytes().to_vec()
-        }
-        Err(_) => der,
+    let pkcs1 = match try_extract_rsa_pkcs1_from_spki(&der) {
+        Some(res) => res?,
+        None => der,
     };
     if pkcs1.len() < 128 || pkcs1.first() != Some(&0x30) {
         return Err(SubscriptionError::InvalidKeyMaterial(
@@ -93,7 +78,7 @@ pub fn alipay_sign_rsa2(
         .map_err(|e| {
             SubscriptionError::SignatureVerificationFailed(format!("RSA2 signing failed: {e}"))
         })?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(&sig))
+    Ok(b64_std_encode(&sig))
 }
 
 /// Verifies a Base64 Alipay `RSA2` (`SHA256withRSA`) signature over `canonical` against an
@@ -113,13 +98,9 @@ pub fn alipay_verify_rsa2(
         ));
     }
     let pkcs1_der = parse_alipay_public_key_pkcs1(public_key_pem_or_b64)?;
-    let sig_bytes = base64::engine::general_purpose::STANDARD
-        .decode(sig_clean.as_bytes())
-        .map_err(|e| {
-            SubscriptionError::SignatureVerificationFailed(format!(
-                "invalid base64 signature: {e}"
-            ))
-        })?;
+    let sig_bytes = b64_std_decode(sig_clean.as_bytes()).map_err(|e| {
+        SubscriptionError::SignatureVerificationFailed(format!("invalid base64 signature: {e}"))
+    })?;
     ring::signature::UnparsedPublicKey::new(
         &ring::signature::RSA_PKCS1_2048_8192_SHA256,
         &pkcs1_der,

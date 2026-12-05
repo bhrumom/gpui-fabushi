@@ -1,4 +1,5 @@
-use base64::Engine as _;
+mod common;
+use common::{b64_std_encode, b64_url_encode};
 use fabushi_subscription::SubscriptionError;
 use fabushi_subscription::actor_jwt::{ActorJwtSigner, verify_actor_jwt};
 use fabushi_subscription::allowance::{
@@ -106,21 +107,21 @@ fn actor_jwt_rejects_alg_typ_spoofing_and_invalid_pkcs8_fails_closed() {
     let jwks = signer.jwks();
 
     // Forged `alg: "none"` token must be rejected
-    let hdr_none = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
+    let hdr_none = b64_url_encode(format!(
         r#"{{"alg":"none","typ":"opencode-actor+jwt","kid":"{}"}}"#,
         signer.kid()
     ));
-    let pay = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+    let pay = b64_url_encode(
         r#"{"sub":"u1","workspace_id":"ws1","role":"owner","iat":1000,"exp":1120}"#,
     );
-    let sig_dummy = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 64]);
+    let sig_dummy = b64_url_encode([0u8; 64]);
     assert!(matches!(
         verify_actor_jwt(&format!("{hdr_none}.{pay}.{sig_dummy}"), &jwks, 1050),
         Err(SubscriptionError::InvalidJwt(_))
     ));
 
     // Wrong `typ` ("JWT" instead of "opencode-actor+jwt") must be rejected
-    let hdr_wrong_typ = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
+    let hdr_wrong_typ = b64_url_encode(format!(
         r#"{{"alg":"ES256","typ":"JWT","kid":"{}"}}"#,
         signer.kid()
     ));
@@ -134,13 +135,13 @@ fn actor_jwt_rejects_alg_typ_spoofing_and_invalid_pkcs8_fails_closed() {
 fn iap_rejects_alg_mismatch_and_scoped_api_key_omits_secret_once_when_none() {
     let sk = p256::ecdsa::SigningKey::from_slice(&[9u8; 32]).unwrap();
     let spki_der = sk.verifying_key().to_public_key_der().unwrap();
-    let spki_b64 = base64::engine::general_purpose::STANDARD.encode(spki_der.as_bytes());
+    let spki_b64 = b64_std_encode(spki_der.as_bytes());
 
-    let hdr_rs = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#);
-    let pay = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+    let hdr_rs = b64_url_encode(r#"{"alg":"RS256"}"#);
+    let pay = b64_url_encode(
         r#"{"transactionId":"t1","originalTransactionId":"o1","productId":"p1","bundleId":"b1"}"#,
     );
-    let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([1u8; 64]);
+    let sig = b64_url_encode([1u8; 64]);
     assert!(matches!(
         verify_apple_storekit2_jws(
             &format!("{hdr_rs}.{pay}.{sig}"),

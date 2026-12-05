@@ -243,17 +243,7 @@ fn split_registrable(host: &str) -> (String, String) {
 /// identifies the registrable domain, and caps the displayed URL length.
 pub fn format_osc8_target(raw_url: &str) -> Osc8Display {
     let (clean, had_unsafe_chars) = strip_unsafe(raw_url.trim());
-    let web_scheme = clean
-        .get(..7)
-        .filter(|s| s.eq_ignore_ascii_case("http://"))
-        .map(|_| ("http", &clean[7..]))
-        .or_else(|| {
-            clean
-                .get(..8)
-                .filter(|s| s.eq_ignore_ascii_case("https://"))
-                .map(|_| ("https", &clean[8..]))
-        });
-    let Some((scheme, rest)) = web_scheme else {
+    let Some((scheme, rest)) = crate::split_http_scheme(&clean) else {
         let has_idn = !clean.is_ascii();
         return Osc8Display {
             host_prefix: String::new(),
@@ -304,8 +294,7 @@ pub fn format_osc8_target(raw_url: &str) -> Osc8Display {
 /// non-web schemes).
 pub fn osc8_needs_confirm(visible: &str, url: &str) -> bool {
     let trimmed_url = url.trim();
-    let is_web = trimmed_url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
-        || trimmed_url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+    let is_web = crate::split_http_scheme(trimmed_url).is_some();
     let (_, vis_unsafe) = strip_unsafe(visible);
     let display = format_osc8_target(trimmed_url);
     !is_web

@@ -1,10 +1,7 @@
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
-use subtle::ConstantTimeEq;
+use ring::hmac;
 
 use crate::error::SubscriptionError;
-
-type HmacSha256 = Hmac<Sha256>;
+use crate::std_codec::{hex_decode, hex_encode};
 
 /// Default Stripe webhook timestamp replay tolerance in seconds (5 minutes).
 pub const DEFAULT_STRIPE_TOLERANCE_SECS: i64 = 300;
@@ -21,15 +18,17 @@ pub fn sign_stripe_signature(
             "empty Stripe webhook secret".to_string(),
         ));
     }
-    let digest = compute_stripe_hmac(secret, timestamp_secs, raw_body)?;
-    Ok(format!("t={timestamp_secs},v1={}", hex::encode(digest)))
+    let payload = stripe_signed_payload(timestamp_secs, raw_body);
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    let tag = hmac::sign(&key, &payload);
+    Ok(format!("t={timestamp_secs},v1={}", hex_encode(tag.as_ref())))
 }
 
 /// Verifies a `Stripe-Signature` header against `raw_body`, `secret`, `now_secs`, and
 /// `tolerance_secs` (rejecting timestamps outside `|now_secs - t| <= tolerance_secs`).
 ///
 /// Supports multiple `v1=` signatures in the same header (used during Stripe secret rotation)
-/// and performs constant-time MAC comparison via `subtle`. Returns the verified timestamp on success.
+/// and performs constant-time MAC verification via `ring::hmac::verify`. Returns the verified timestamp on success.
 pub fn verify_stripe_signature(
     header: &str,
     raw_body: &[u8],
@@ -56,18 +55,13 @@ pub fn verify_stripe_signature(
     let mut timestamp: Option<i64> = None;
     let mut v1_sigs: Vec<&str> = Vec::new();
 
-    for segment in header.split(',') {
-        let part = segment.trim();
-        if part.is_empty() {
-            continue;
-        }
+    for part in header.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let Some((key, value)) = part.split_once('=') else {
             return Err(SubscriptionError::SignatureVerificationFailed(
                 "malformed Stripe-Signature segment".to_string(),
             ));
         };
-        let key = key.trim();
-        let value = value.trim();
+        let (key, value) = (key.trim(), value.trim());
         match key {
             "t" => {
                 let parsed = value.parse::<i64>().map_err(|_| {
@@ -84,9 +78,7 @@ pub fn verify_stripe_signature(
                 }
                 timestamp = Some(parsed);
             }
-            "v1" if !value.is_empty() => {
-                v1_sigs.push(value);
-            }
+            "v1" if !value.is_empty() => v1_sigs.push(value),
             _ => {}
         }
     }
@@ -102,9 +94,7 @@ pub fn verify_stripe_signature(
         ));
     }
 
-    let delta = now_secs.abs_diff(ts);
-    let max_delta = u64::try_from(tolerance_secs).unwrap_or(0);
-    if delta > max_delta {
+    if now_secs.abs_diff(ts) > u64::try_from(tolerance_secs).unwrap_or(0) {
         return Err(SubscriptionError::TimestampOutOfTolerance {
             timestamp: ts,
             now: now_secs,
@@ -112,13 +102,11 @@ pub fn verify_stripe_signature(
         });
     }
 
-    let expected = compute_stripe_hmac(secret, ts, raw_body)?;
+    let payload = stripe_signed_payload(ts, raw_body);
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
     for candidate_hex in v1_sigs {
-        let Ok(candidate_bytes) = hex::decode(candidate_hex) else {
-            continue;
-        };
-        if candidate_bytes.len() == expected.len()
-            && bool::from(expected.as_slice().ct_eq(candidate_bytes.as_slice()))
+        if let Ok(candidate_bytes) = hex_decode(candidate_hex)
+            && hmac::verify(&key, &payload, &candidate_bytes).is_ok()
         {
             return Ok(ts);
         }
@@ -129,19 +117,10 @@ pub fn verify_stripe_signature(
     ))
 }
 
-fn compute_stripe_hmac(
-    secret: &str,
-    timestamp_secs: i64,
-    raw_body: &[u8],
-) -> Result<[u8; 32], SubscriptionError> {
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).map_err(|e| {
-        SubscriptionError::InvalidKeyMaterial(format!("HMAC key init failed: {e}"))
-    })?;
-    mac.update(timestamp_secs.to_string().as_bytes());
-    mac.update(b".");
-    mac.update(raw_body);
-    let bytes = mac.finalize().into_bytes();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&bytes);
-    Ok(out)
+fn stripe_signed_payload(timestamp_secs: i64, raw_body: &[u8]) -> Vec<u8> {
+    let prefix = format!("{timestamp_secs}.");
+    let mut buf = Vec::with_capacity(prefix.len() + raw_body.len());
+    buf.extend_from_slice(prefix.as_bytes());
+    buf.extend_from_slice(raw_body);
+    buf
 }

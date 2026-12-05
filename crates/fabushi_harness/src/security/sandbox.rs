@@ -10,8 +10,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use tempfile::TempDir;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -20,10 +22,25 @@ use tokio::sync::oneshot;
 
 const DEFAULT_MAX_STREAM_BYTES: usize = 256 * 1024;
 const STREAM_CHUNK_BYTES: usize = 4096;
+const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Safe environment variable names allowed to pass through from the host.
 /// Crucially excludes `HOME`, `USERPROFILE`, cloud keys, and API tokens.
 const SAFE_ENV_PASSTHROUGH: &[&str] = &["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ"];
+
+/// Environment variables that callers must never override via `extra_env` because they
+/// bypass `HOME`/`TMPDIR` isolation or inject shared libraries into sandboxed processes.
+const FORBIDDEN_EXTRA_ENV_KEYS: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+];
 
 /// Filesystem/process isolation profile for supervised subprocesses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +264,7 @@ fn escape_sbpl_path(path: &Path) -> String {
 pub struct SupervisedChild {
     child: Child,
     pid: Option<u32>,
+    reaped: bool,
     _isolated_home: TempDir,
     sandbox_capability: SandboxCapability,
     first_byte_timeout: Option<Duration>,
@@ -261,6 +279,27 @@ impl SupervisedChild {
     pub fn spawn(spec: &SupervisedCommandSpec) -> Result<Self, SandboxError> {
         if spec.program.trim().is_empty() {
             return Err(SandboxError::EmptyProgram);
+        }
+        if spec.program.contains('\0') {
+            return Err(SandboxError::SpawnFailed {
+                program: spec.program.clone(),
+                reason: "program name contains embedded NUL byte".to_string(),
+            });
+        }
+        if spec.total_timeout.is_zero() {
+            return Err(SandboxError::SpawnFailed {
+                program: spec.program.clone(),
+                reason: "total_timeout must be greater than zero".to_string(),
+            });
+        }
+        if !spec.cwd.is_dir() {
+            return Err(SandboxError::SpawnFailed {
+                program: spec.program.clone(),
+                reason: format!(
+                    "working directory `{}` does not exist or is not a directory",
+                    spec.cwd.display()
+                ),
+            });
         }
 
         let capability = probe_sandbox_capability();
@@ -307,8 +346,11 @@ impl SupervisedChild {
         cmd.env("TMP", &isolated_tmp);
 
         for (k, v) in &spec.extra_env {
-            // Never permit overriding isolated HOME back to host HOME via extra_env.
-            if k.eq_ignore_ascii_case("HOME") || k.eq_ignore_ascii_case("USERPROFILE") {
+            // Never permit overriding isolated HOME/TMPDIR or injecting dynamic linker preloads.
+            if FORBIDDEN_EXTRA_ENV_KEYS
+                .iter()
+                .any(|blocked| k.eq_ignore_ascii_case(blocked))
+            {
                 continue;
             }
             cmd.env(k, v);
@@ -328,6 +370,7 @@ impl SupervisedChild {
         Ok(Self {
             child,
             pid,
+            reaped: false,
             _isolated_home: isolated_home,
             sandbox_capability: capability,
             first_byte_timeout: spec.first_byte_timeout,
@@ -365,21 +408,31 @@ impl SupervisedChild {
         let max_out = self.max_stdout_bytes;
         let max_err = self.max_stderr_bytes;
 
+        let stdout_buf = Arc::new(Mutex::new((
+            Vec::with_capacity(max_out.min(8192)),
+            false,
+        )));
+        let stderr_buf = Arc::new(Mutex::new((
+            Vec::with_capacity(max_err.min(8192)),
+            false,
+        )));
+
+        let out_buf_c = Arc::clone(&stdout_buf);
         let stdout_task = tokio::spawn(async move {
-            match stdout_pipe {
-                Some(reader) => read_stream_bounded(reader, max_out, Some(fb_tx_out)).await,
-                None => (Vec::new(), false),
+            if let Some(reader) = stdout_pipe {
+                read_stream_bounded(reader, max_out, Some(fb_tx_out), out_buf_c).await;
             }
         });
+        let err_buf_c = Arc::clone(&stderr_buf);
         let stderr_task = tokio::spawn(async move {
-            match stderr_pipe {
-                Some(reader) => read_stream_bounded(reader, max_err, Some(fb_tx_err)).await,
-                None => (Vec::new(), false),
+            if let Some(reader) = stderr_pipe {
+                read_stream_bounded(reader, max_err, Some(fb_tx_err), err_buf_c).await;
             }
         });
 
         let pid = self.pid;
         let mut timed_out: Option<TimeoutReason> = None;
+        let mut reaped_child = false;
         let total_deadline = tokio::time::Instant::now() + self.total_timeout;
         let total_sleep = tokio::time::sleep_until(total_deadline);
         tokio::pin!(total_sleep);
@@ -391,18 +444,14 @@ impl SupervisedChild {
             let wait_fut = self.child.wait();
             tokio::pin!(wait_fut);
 
-            let first_byte_fut = async {
-                tokio::select! {
-                    r = fb_rx_out => r.is_ok(),
-                    r = fb_rx_err => r.is_ok(),
-                }
-            };
+            let first_byte_fut = await_any_first_byte(fb_rx_out, fb_rx_err);
             tokio::pin!(first_byte_fut);
 
             let mut finished_status = None;
 
             tokio::select! {
                 res = &mut wait_fut => {
+                    reaped_child = true;
                     finished_status = Some(res.map_err(|e| SandboxError::WaitFailed(e.to_string()))?);
                 }
                 _ = &mut first_byte_fut => {}
@@ -418,20 +467,33 @@ impl SupervisedChild {
                 if let Some(pgid) = pid {
                     kill_pid_group(pgid);
                 }
-                let _ = tokio::time::timeout(Duration::from_secs(2), &mut wait_fut).await;
+                if tokio::time::timeout(STREAM_DRAIN_TIMEOUT, &mut wait_fut)
+                    .await
+                    .is_ok()
+                {
+                    reaped_child = true;
+                }
                 None
             } else if let Some(status) = finished_status {
                 Some(status)
             } else {
-                // First byte arrived (or pipes closed); wait for exit or total timeout.
+                // At least 1 byte arrived on stdout or stderr; wait for exit or total timeout.
                 tokio::select! {
-                    res = &mut wait_fut => Some(res.map_err(|e| SandboxError::WaitFailed(e.to_string()))?),
+                    res = &mut wait_fut => {
+                        reaped_child = true;
+                        Some(res.map_err(|e| SandboxError::WaitFailed(e.to_string()))?)
+                    }
                     _ = &mut total_sleep => {
                         timed_out = Some(TimeoutReason::Total);
                         if let Some(pgid) = pid {
                             kill_pid_group(pgid);
                         }
-                        let _ = tokio::time::timeout(Duration::from_secs(2), &mut wait_fut).await;
+                        if tokio::time::timeout(STREAM_DRAIN_TIMEOUT, &mut wait_fut)
+                            .await
+                            .is_ok()
+                        {
+                            reaped_child = true;
+                        }
                         None
                     }
                 }
@@ -440,13 +502,21 @@ impl SupervisedChild {
             let wait_fut = self.child.wait();
             tokio::pin!(wait_fut);
             tokio::select! {
-                res = &mut wait_fut => Some(res.map_err(|e| SandboxError::WaitFailed(e.to_string()))?),
+                res = &mut wait_fut => {
+                    reaped_child = true;
+                    Some(res.map_err(|e| SandboxError::WaitFailed(e.to_string()))?)
+                }
                 _ = &mut total_sleep => {
                     timed_out = Some(TimeoutReason::Total);
                     if let Some(pgid) = pid {
                         kill_pid_group(pgid);
                     }
-                    let _ = tokio::time::timeout(Duration::from_secs(2), &mut wait_fut).await;
+                    if tokio::time::timeout(STREAM_DRAIN_TIMEOUT, &mut wait_fut)
+                        .await
+                        .is_ok()
+                    {
+                        reaped_child = true;
+                    }
                     None
                 }
             }
@@ -455,17 +525,12 @@ impl SupervisedChild {
         if timed_out.is_some() {
             self.kill_process_tree();
         }
+        self.reaped = reaped_child;
 
-        let (stdout, stdout_truncated) = tokio::time::timeout(Duration::from_secs(2), stdout_task)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        let (stderr, stderr_truncated) = tokio::time::timeout(Duration::from_secs(2), stderr_task)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
+        let (stdout, stdout_truncated) =
+            drain_bounded_task(stdout_task, &stdout_buf, pid).await;
+        let (stderr, stderr_truncated) =
+            drain_bounded_task(stderr_task, &stderr_buf, pid).await;
 
         Ok(SupervisedOutput {
             exit_code: exit_status.and_then(|s| s.code()),
@@ -482,10 +547,67 @@ impl SupervisedChild {
 
 impl Drop for SupervisedChild {
     fn drop(&mut self) {
-        if let Some(pid) = self.pid {
-            kill_pid_group(pid);
+        if !self.reaped {
+            if let Some(pid) = self.pid {
+                kill_pid_group(pid);
+            }
         }
     }
+}
+
+/// Resolves ONLY when at least one pipe actually emits a first byte (`Ok(())`).
+/// If one or both pipes close with EOF (0 bytes), this future remains pending so `wait_fut`,
+/// `first_byte_timeout`, or `total_timeout` decides cleanly.
+async fn await_any_first_byte(
+    mut rx_out: oneshot::Receiver<()>,
+    mut rx_err: oneshot::Receiver<()>,
+) {
+    tokio::select! {
+        res = &mut rx_out => {
+            if res.is_ok() {
+                return;
+            }
+            if rx_err.await.is_ok() {
+                return;
+            }
+        }
+        res = &mut rx_err => {
+            if res.is_ok() {
+                return;
+            }
+            if rx_out.await.is_ok() {
+                return;
+            }
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+async fn drain_bounded_task(
+    mut handle: tokio::task::JoinHandle<()>,
+    shared: &Arc<Mutex<(Vec<u8>, bool)>>,
+    pgid: Option<u32>,
+) -> (Vec<u8>, bool) {
+    let mut drain_timed_out = false;
+    match tokio::time::timeout(STREAM_DRAIN_TIMEOUT, &mut handle).await {
+        Ok(Ok(())) => {}
+        Ok(Err(join_err)) => {
+            tracing::warn!(error = %join_err, "sandbox stream reader task failed");
+            drain_timed_out = true;
+        }
+        Err(_) => {
+            // An orphaned descendant may still be holding the pipe open; kill pgid and abort task.
+            if let Some(pid) = pgid {
+                kill_pid_group(pid);
+            }
+            handle.abort();
+            drain_timed_out = true;
+        }
+    }
+    let mut guard = shared.lock();
+    let bytes = std::mem::take(&mut guard.0);
+    let truncated = guard.1 || drain_timed_out;
+    (bytes, truncated)
 }
 
 fn build_os_command(
@@ -516,16 +638,18 @@ fn build_os_command(
                 binary_path,
             },
         ) => {
+            let canon_home = std::fs::canonicalize(isolated_home)
+                .unwrap_or_else(|_| isolated_home.to_path_buf());
             let mut cmd = Command::new(binary_path);
             cmd.args(["--die-with-parent", "--ro-bind", "/", "/"]);
             if spec.profile == SandboxProfile::WorkspaceWrite {
-                cmd.arg("--bind")
-                    .arg(&spec.workspace_root)
-                    .arg(&spec.workspace_root);
+                let canon_ws = std::fs::canonicalize(&spec.workspace_root)
+                    .unwrap_or_else(|_| spec.workspace_root.clone());
+                cmd.arg("--bind").arg(&canon_ws).arg(&canon_ws);
             }
             cmd.arg("--bind")
-                .arg(isolated_home)
-                .arg(isolated_home)
+                .arg(&canon_home)
+                .arg(&canon_home)
                 .arg("--dev")
                 .arg("/dev")
                 .arg("--proc")
@@ -564,10 +688,9 @@ async fn read_stream_bounded<R: AsyncRead + Unpin>(
     mut reader: R,
     max_bytes: usize,
     mut first_byte_tx: Option<oneshot::Sender<()>>,
-) -> (Vec<u8>, bool) {
-    let mut buf = Vec::with_capacity(max_bytes.min(8192));
+    shared: Arc<Mutex<(Vec<u8>, bool)>>,
+) {
     let mut chunk = [0u8; STREAM_CHUNK_BYTES];
-    let mut truncated = false;
 
     loop {
         match reader.read(&mut chunk).await {
@@ -576,165 +699,26 @@ async fn read_stream_bounded<R: AsyncRead + Unpin>(
                 if let Some(tx) = first_byte_tx.take() {
                     let _ = tx.send(());
                 }
-                if buf.len() < max_bytes {
-                    let remaining = max_bytes - buf.len();
+                let mut guard = shared.lock();
+                if guard.0.len() < max_bytes {
+                    let remaining = max_bytes - guard.0.len();
                     let take = n.min(remaining);
-                    buf.extend_from_slice(&chunk[..take]);
+                    guard.0.extend_from_slice(&chunk[..take]);
                     if take < n {
-                        truncated = true;
+                        guard.1 = true;
                     }
                 } else {
-                    truncated = true;
+                    guard.1 = true;
                 }
             }
-            Err(_) => break,
+            Err(err) => {
+                tracing::debug!(error = %err, "sandbox stream read ended with IO error");
+                break;
+            }
         }
     }
-
-    (buf, truncated)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn probe_sandbox_capability_returns_structured_status() {
-        let cap = probe_sandbox_capability();
-        #[cfg(target_os = "macos")]
-        {
-            if Path::new("/usr/bin/sandbox-exec").is_file() {
-                assert!(matches!(
-                    cap,
-                    SandboxCapability::Enforced {
-                        backend: SandboxBackend::MacOsSeatbelt,
-                        ..
-                    }
-                ));
-            }
-        }
-        let _ = cap.is_enforced();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn supervised_child_isolates_home_and_bounds_stdout() {
-        let ws = tempfile::tempdir().expect("ws");
-        let real_home = std::env::var("HOME").unwrap_or_default();
-
-        // 1. Verify real HOME is never leaked to the child even if passed in extra_env.
-        let mut spec = SupervisedCommandSpec::new(
-            "/bin/sh",
-            ["-c", "printf '%s' \"$HOME\""],
-            ws.path(),
-            SandboxProfile::UnsandboxedApproved,
-        );
-        spec.extra_env.push(("HOME".to_string(), real_home.clone()));
-        let out = SupervisedChild::spawn(&spec)
-            .expect("spawn")
-            .wait_with_bounded_output()
-            .await
-            .expect("wait");
-        assert_eq!(out.exit_code, Some(0));
-        let child_home = String::from_utf8_lossy(&out.stdout);
-        assert!(!child_home.is_empty());
-        assert_ne!(child_home, real_home);
-
-        // 2. Verify bounded stdout stops allocating beyond max_stdout_bytes.
-        let mut flood_spec = SupervisedCommandSpec::new(
-            "/bin/sh",
-            [
-                "-c",
-                "dd if=/dev/zero bs=1024 count=64 2>/dev/null | tr '\\0' 'A'",
-            ],
-            ws.path(),
-            SandboxProfile::UnsandboxedApproved,
-        );
-        flood_spec.max_stdout_bytes = 2048;
-        let flood = SupervisedChild::spawn(&flood_spec)
-            .expect("spawn flood")
-            .wait_with_bounded_output()
-            .await
-            .expect("wait flood");
-        assert_eq!(flood.stdout.len(), 2048);
-        assert!(flood.stdout_truncated);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn supervised_child_timeout_kills_entire_process_tree() {
-        let ws = tempfile::tempdir().expect("ws");
-        let mut spec = SupervisedCommandSpec::new(
-            "/bin/sh",
-            ["-c", "sleep 30 & echo $!; wait"],
-            ws.path(),
-            SandboxProfile::UnsandboxedApproved,
-        );
-        spec.total_timeout = Duration::from_millis(350);
-
-        let out = SupervisedChild::spawn(&spec)
-            .expect("spawn tree")
-            .wait_with_bounded_output()
-            .await
-            .expect("wait tree");
-        assert_eq!(out.timed_out, Some(TimeoutReason::Total));
-
-        let grandchild_pid: libc::pid_t = String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse()
-            .expect("grandchild pid printed");
-        // Allow brief kernel reap time then verify grandchild was killed via killpg.
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        // SAFETY: kill(pid, 0) only probes process existence without sending a signal.
-        let alive = unsafe { libc::kill(grandchild_pid, 0) } == 0;
-        assert!(
-            !alive,
-            "grandchild process {grandchild_pid} leaked after killpg"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn supervised_child_enforces_first_byte_timeout() {
-        let ws = tempfile::tempdir().expect("ws");
-        let mut spec = SupervisedCommandSpec::new(
-            "/bin/sh",
-            ["-c", "sleep 5; echo late"],
-            ws.path(),
-            SandboxProfile::UnsandboxedApproved,
-        );
-        spec.first_byte_timeout = Some(Duration::from_millis(200));
-        spec.total_timeout = Duration::from_secs(5);
-
-        let out = SupervisedChild::spawn(&spec)
-            .expect("spawn first byte")
-            .wait_with_bounded_output()
-            .await
-            .expect("wait first byte");
-        assert_eq!(out.timed_out, Some(TimeoutReason::FirstByte));
-        assert!(out.stdout.is_empty());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn macos_seatbelt_readonly_blocks_workspace_writes() {
-        if !probe_sandbox_capability().is_enforced() {
-            return;
-        }
-        let ws = tempfile::tempdir().expect("ws");
-        let target = ws.path().join("should_not_exist.txt");
-        let spec = SupervisedCommandSpec::new(
-            "/bin/sh",
-            ["-c", &format!("echo blocked > '{}'", target.display())],
-            ws.path(),
-            SandboxProfile::ReadOnly,
-        );
-        let out = SupervisedChild::spawn(&spec)
-            .expect("spawn seatbelt")
-            .wait_with_bounded_output()
-            .await
-            .expect("wait seatbelt");
-        assert_ne!(out.exit_code, Some(0));
-        assert!(!target.exists());
-    }
-}
+#[path = "sandbox_tests.rs"]
+mod tests;

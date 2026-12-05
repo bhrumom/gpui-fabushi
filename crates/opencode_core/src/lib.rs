@@ -19,6 +19,9 @@ pub mod kernel;
 pub mod state_machine;
 pub mod streaming;
 
+#[cfg(test)]
+mod perf_proof_tests;
+
 pub use draft_journal::{
     DEFAULT_COALESCE_MS, DraftEntry, DraftJournal, DraftJournalError, FlushReason,
     enforce_owner_only_0600,

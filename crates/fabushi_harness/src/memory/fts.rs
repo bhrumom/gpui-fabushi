@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::service::MemoryError;
 use crate::atomic_io::harden_sqlite_permissions;
@@ -17,6 +17,7 @@ pub(crate) fn open_search_cache_conn(path: &Path) -> Result<Connection, MemoryEr
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "busy_timeout", 5_000i64)?;
     conn.pragma_update(None, "cache_size", -8_000i64)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.execute_batch(
         "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
             fact_id UNINDEXED,
@@ -65,6 +66,38 @@ pub(crate) fn delete_fact_from_fts(conn: &Connection, fact_id: &str) -> Result<(
     Ok(())
 }
 
+/// Deletes a batch of facts from `memory_fts` and `memory_fact_rowids` in a single transaction.
+pub(crate) fn delete_facts_from_fts_batch(
+    conn: &mut Connection,
+    fact_ids: &[String],
+) -> Result<(), MemoryError> {
+    if fact_ids.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for fact_id in fact_ids {
+        delete_fact_from_fts(&tx, fact_id)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Inserts (or replaces) a fact in `memory_fts` and records its rowid in `memory_fact_rowids`
+/// inside a single immediate transaction.
+pub(crate) fn index_fact_into_fts_tx(
+    conn: &mut Connection,
+    fact_id: &str,
+    scope: &str,
+    content: &str,
+    tags: &[String],
+    skip_prior_delete: bool,
+) -> Result<(), MemoryError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    index_fact_into_fts(&tx, fact_id, scope, content, tags, skip_prior_delete)?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Inserts (or replaces) a fact in `memory_fts` and records its rowid in `memory_fact_rowids`.
 ///
 /// Pass `skip_prior_delete = true` during fresh inserts or full rebuilds to avoid redundant lookups.
@@ -76,12 +109,12 @@ pub(crate) fn index_fact_into_fts(
     tags: &[String],
     skip_prior_delete: bool,
 ) -> Result<(), MemoryError> {
-    let mut combined = content.to_string();
-    if !tags.is_empty() {
-        combined.push(' ');
-        combined.push_str(&tags.join(" "));
+    let cap = content.len().saturating_mul(2) + tags.iter().map(|t| t.len() + 2).sum::<usize>();
+    let mut search_tokens = String::with_capacity(cap);
+    tokenize_into_fts(content, &mut search_tokens);
+    for tag in tags {
+        tokenize_into_fts(tag, &mut search_tokens);
     }
-    let search_tokens = tokenize_for_fts(&combined);
     let tags_json = serde_json::to_string(tags)?;
 
     if !skip_prior_delete {
@@ -104,17 +137,22 @@ pub(crate) fn index_fact_into_fts(
     Ok(())
 }
 
-/// Upserts a transcript turn in `transcript_fts` in `O(log N)` using `transcript_turn_rowids`.
+/// Upserts a transcript turn in `transcript_fts` in `O(log N)` using `transcript_turn_rowids`
+/// inside a single immediate transaction.
 pub(crate) fn upsert_transcript_turn_fts(
-    conn: &Connection,
+    conn: &mut Connection,
     session_id: &str,
     turn_index: i64,
     role: &str,
     content: &str,
     timestamp_ms: i64,
 ) -> Result<(), MemoryError> {
+    let mut search_tokens = String::with_capacity(content.len().saturating_mul(2));
+    tokenize_into_fts(content, &mut search_tokens);
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let existing_rowid: Option<i64> = {
-        let mut stmt = conn.prepare_cached(
+        let mut stmt = tx.prepare_cached(
             "SELECT fts_rowid FROM transcript_turn_rowids
              WHERE session_id = ?1 AND turn_index = ?2",
         )?;
@@ -122,88 +160,117 @@ pub(crate) fn upsert_transcript_turn_fts(
             .optional()?
     };
     if let Some(rowid) = existing_rowid {
-        let mut del_fts = conn.prepare_cached("DELETE FROM transcript_fts WHERE rowid = ?1")?;
+        let mut del_fts = tx.prepare_cached("DELETE FROM transcript_fts WHERE rowid = ?1")?;
         del_fts.execute(params![rowid])?;
     }
 
-    let search_tokens = tokenize_for_fts(content);
-    let mut ins = conn.prepare_cached(
-        "INSERT INTO transcript_fts (session_id, turn_index, role, content, timestamp_ms, search_tokens)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    )?;
-    ins.execute(params![
-        session_id,
-        turn_index,
-        role,
-        content,
-        timestamp_ms,
-        search_tokens
-    ])?;
-    let rowid = conn.last_insert_rowid();
+    {
+        let mut ins = tx.prepare_cached(
+            "INSERT INTO transcript_fts (session_id, turn_index, role, content, timestamp_ms, search_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        ins.execute(params![
+            session_id,
+            turn_index,
+            role,
+            content,
+            timestamp_ms,
+            search_tokens
+        ])?;
+    }
+    let rowid = tx.last_insert_rowid();
 
-    let mut map_ins = conn.prepare_cached(
-        "INSERT INTO transcript_turn_rowids (session_id, turn_index, fts_rowid)
-         VALUES (?1, ?2, ?3)
-         ON CONFLICT(session_id, turn_index) DO UPDATE SET fts_rowid = excluded.fts_rowid",
-    )?;
-    map_ins.execute(params![session_id, turn_index, rowid])?;
+    {
+        let mut map_ins = tx.prepare_cached(
+            "INSERT INTO transcript_turn_rowids (session_id, turn_index, fts_rowid)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id, turn_index) DO UPDATE SET fts_rowid = excluded.fts_rowid",
+        )?;
+        map_ins.execute(params![session_id, turn_index, rowid])?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
-pub(crate) fn tokenize_for_fts(text: &str) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut ascii = String::new();
+/// Appends lowercased ASCII words and CJK unigrams/bigrams directly into `out`,
+/// eliminating per-token `String`/`Vec<String>` allocations.
+pub(crate) fn tokenize_into_fts(text: &str, out: &mut String) {
+    let mut in_ascii = false;
     let mut cjk: Vec<char> = Vec::new();
 
-    let flush_ascii = |buf: &mut String, dst: &mut Vec<String>| {
-        if !buf.is_empty() {
-            dst.push(buf.to_ascii_lowercase());
-            buf.clear();
-        }
-    };
-    let flush_cjk = |run: &mut Vec<char>, dst: &mut Vec<String>| {
+    let flush_cjk = |run: &mut Vec<char>, dst: &mut String| {
         if run.is_empty() {
             return;
         }
         for &c in run.iter() {
-            dst.push(c.to_string());
+            if !dst.is_empty() {
+                dst.push(' ');
+            }
+            dst.push(c);
         }
         for pair in run.windows(2) {
-            let mut s = String::with_capacity(8);
-            s.push(pair[0]);
-            s.push(pair[1]);
-            dst.push(s);
+            if !dst.is_empty() {
+                dst.push(' ');
+            }
+            dst.push(pair[0]);
+            dst.push(pair[1]);
         }
         run.clear();
     };
 
     for ch in text.chars() {
         if ch.is_ascii_alphanumeric() {
-            flush_cjk(&mut cjk, &mut out);
-            ascii.push(ch);
+            if !cjk.is_empty() {
+                flush_cjk(&mut cjk, out);
+            }
+            if !in_ascii {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                in_ascii = true;
+            }
+            out.push(ch.to_ascii_lowercase());
         } else if is_cjk(ch) {
-            flush_ascii(&mut ascii, &mut out);
+            in_ascii = false;
             cjk.push(ch);
         } else {
-            flush_ascii(&mut ascii, &mut out);
-            flush_cjk(&mut cjk, &mut out);
+            in_ascii = false;
+            if !cjk.is_empty() {
+                flush_cjk(&mut cjk, out);
+            }
         }
     }
-    flush_ascii(&mut ascii, &mut out);
-    flush_cjk(&mut cjk, &mut out);
-    out.join(" ")
+    if !cjk.is_empty() {
+        flush_cjk(&mut cjk, out);
+    }
 }
 
 pub(crate) fn build_fts5_query(query: &str) -> String {
-    let tokens = tokenize_for_fts(query);
-    let parts: Vec<String> = tokens
-        .split_whitespace()
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("\"{}\"", t.replace('"', "")))
-        .collect();
-    parts.join(" OR ")
+    let mut tokens = String::with_capacity(query.len().saturating_mul(2));
+    tokenize_into_fts(query, &mut tokens);
+    if tokens.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(tokens.len().saturating_mul(2));
+    for tok in tokens.split_whitespace() {
+        if tok.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(" OR ");
+        }
+        out.push('"');
+        for ch in tok.chars() {
+            if ch != '"' {
+                out.push(ch);
+            }
+        }
+        out.push('"');
+    }
+    out
 }
 
+#[inline]
 fn is_cjk(ch: char) -> bool {
     matches!(
         ch as u32,

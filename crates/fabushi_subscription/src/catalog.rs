@@ -65,111 +65,90 @@ impl ModelPricingEntry {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn plan(
+    plan_id: BillingPlanId,
+    name: &str,
+    monthly_usd: i64,
+    monthly_cny_fen: i64,
+    min_seats: u32,
+    per_seat: bool,
+    extra_usage_default: bool,
+    features: &[&str],
+    included_models: Vec<String>,
+    fee: (u32, i64),
+) -> PlanCatalogEntry {
+    PlanCatalogEntry {
+        plan_id,
+        name: name.to_string(),
+        monthly_usd_micros: monthly_usd * MICROS_PER_USD,
+        monthly_cny_fen,
+        min_seats,
+        per_seat,
+        extra_usage_default,
+        features: features.iter().map(|s| (*s).to_string()).collect(),
+        included_models,
+        processing_fee_bps: fee.0,
+        processing_fee_fixed_micros: fee.1,
+    }
+}
+
 /// Returns all 5 Fabushi subscription & credit plan catalog entries.
 pub fn plan_catalog() -> Vec<PlanCatalogEntry> {
     let models = model_catalog();
-    let free_models: Vec<String> = models
-        .iter()
-        .filter(|m| m.is_free)
-        .map(|m| m.model_id.clone())
-        .collect();
-    let go_models: Vec<String> = models
-        .iter()
-        .filter(|m| m.included_in_go)
-        .map(|m| m.model_id.clone())
-        .collect();
-    let all_models: Vec<String> = models.iter().map(|m| m.model_id.clone()).collect();
+    let collect = |pred: fn(&ModelPricingEntry) -> bool| -> Vec<String> {
+        models.iter().filter(|m| pred(m)).map(|m| m.model_id.clone()).collect()
+    };
+    let free_models = collect(|m| m.is_free);
+    let go_models = collect(|m| m.included_in_go);
+    let all_models = collect(|_| true);
 
     vec![
-        PlanCatalogEntry {
-            plan_id: BillingPlanId::Free,
-            name: "Fabushi Free".to_string(),
-            monthly_usd_micros: 0,
-            monthly_cny_fen: 0,
-            min_seats: 1,
-            per_seat: false,
-            extra_usage_default: false,
-            features: vec![
-                "Zero-config curated free coding models".to_string(),
-                "Client-attested daily fair-use allowance".to_string(),
-                "Bring your own linked subscriptions (ChatGPT, Copilot, Claude, Google)"
-                    .to_string(),
+        plan(
+            BillingPlanId::Free, "Fabushi Free", 0, 0, 1, false, false,
+            &[
+                "Zero-config curated free coding models",
+                "Client-attested daily fair-use allowance",
+                "Bring your own linked subscriptions (ChatGPT, Copilot, Claude, Google)",
             ],
-            included_models: free_models,
-            processing_fee_bps: 0,
-            processing_fee_fixed_micros: 0,
-        },
-        PlanCatalogEntry {
-            plan_id: BillingPlanId::Go,
-            name: "Fabushi Go".to_string(),
-            monthly_usd_micros: 10 * MICROS_PER_USD,
-            monthly_cny_fen: 6_800,
-            min_seats: 1,
-            per_seat: false,
-            extra_usage_default: false,
-            features: vec![
-                "Shared normalized monthly allowance across curated coding models".to_string(),
-                "5-hour rolling (20%), weekly (50%), and monthly (100%) allowance windows"
-                    .to_string(),
-                "Optional Extra Usage overflow to prepaid workspace credits".to_string(),
+            free_models, (0, 0),
+        ),
+        plan(
+            BillingPlanId::Go, "Fabushi Go", 10, 6_800, 1, false, false,
+            &[
+                "Shared normalized monthly allowance across curated coding models",
+                "5-hour rolling (20%), weekly (50%), and monthly (100%) allowance windows",
+                "Optional Extra Usage overflow to prepaid workspace credits",
             ],
-            included_models: go_models.clone(),
-            processing_fee_bps: 0,
-            processing_fee_fixed_micros: 0,
-        },
-        PlanCatalogEntry {
-            plan_id: BillingPlanId::GoPlus,
-            name: "Fabushi Go Plus".to_string(),
-            monthly_usd_micros: 40 * MICROS_PER_USD,
-            monthly_cny_fen: 26_800,
-            min_seats: 1,
-            per_seat: false,
-            extra_usage_default: false,
-            features: vec![
-                "4x higher per-model monthly dollar allowances over Go".to_string(),
-                "Priority inference routing and hosted web search".to_string(),
-                "Optional Extra Usage overflow and Pay-with-Credit grace renewals".to_string(),
+            go_models.clone(), (0, 0),
+        ),
+        plan(
+            BillingPlanId::GoPlus, "Fabushi Go Plus", 40, 26_800, 1, false, false,
+            &[
+                "4x higher per-model monthly dollar allowances over Go",
+                "Priority inference routing and hosted web search",
+                "Optional Extra Usage overflow and Pay-with-Credit grace renewals",
             ],
-            included_models: go_models.clone(),
-            processing_fee_bps: 0,
-            processing_fee_fixed_micros: 0,
-        },
-        PlanCatalogEntry {
-            plan_id: BillingPlanId::GoTeam,
-            name: "Fabushi Go Teams".to_string(),
-            monthly_usd_micros: 20 * MICROS_PER_USD,
-            monthly_cny_fen: 13_800,
-            min_seats: 2,
-            per_seat: true,
-            extra_usage_default: true,
-            features: vec![
-                "2-seat minimum; every member gets +$5/mo higher cap per model than Go"
-                    .to_string(),
-                "Extra Usage overflow enabled by default".to_string(),
-                "Workspace budgets, scoped service-account API keys, and shared BYOK providers"
-                    .to_string(),
+            go_models.clone(), (0, 0),
+        ),
+        plan(
+            BillingPlanId::GoTeam, "Fabushi Go Teams", 20, 13_800, 2, true, true,
+            &[
+                "2-seat minimum; every member gets +$5/mo higher cap per model than Go",
+                "Extra Usage overflow enabled by default",
+                "Workspace budgets, scoped service-account API keys, and shared BYOK providers",
             ],
-            included_models: go_models,
-            processing_fee_bps: 0,
-            processing_fee_fixed_micros: 0,
-        },
-        PlanCatalogEntry {
-            plan_id: BillingPlanId::Credits,
-            name: "Pay-As-You-Go Credits".to_string(),
-            monthly_usd_micros: 0,
-            monthly_cny_fen: 0,
-            min_seats: 1,
-            per_seat: false,
-            extra_usage_default: true,
-            features: vec![
-                "Full frontier and open model catalog billed per 1M tokens".to_string(),
-                "Transparent 4.6% + $0.31 pass-through card processing fee".to_string(),
-                "Zero-negative-balance enforcement with optional auto-recharge".to_string(),
+            go_models, (0, 0),
+        ),
+        plan(
+            BillingPlanId::Credits, "Pay-As-You-Go Credits", 0, 0, 1, false, true,
+            &[
+                "Full frontier and open model catalog billed per 1M tokens",
+                "Transparent 4.6% + $0.31 pass-through card processing fee",
+                "Zero-negative-balance enforcement with optional auto-recharge",
             ],
-            included_models: all_models,
-            processing_fee_bps: TOPUP_FEE_BPS,
-            processing_fee_fixed_micros: TOPUP_FEE_FIXED_MICROS,
-        },
+            all_models, (TOPUP_FEE_BPS, TOPUP_FEE_FIXED_MICROS),
+        ),
     ]
 }
 
@@ -193,383 +172,93 @@ pub fn subscription_price_usd_micros(
             entry.min_seats
         )));
     }
-    let seats = if entry.per_seat {
-        i64::from(seat_count)
-    } else {
-        1
-    };
+    let seats = if entry.per_seat { i64::from(seat_count) } else { 1 };
     entry
         .monthly_usd_micros
         .checked_mul(seats)
         .ok_or_else(|| SubscriptionError::MathOverflow("subscription price overflow".to_string()))
 }
 
-fn free_model(model_id: &str, vendor: &str, display_name: &str) -> ModelPricingEntry {
+#[allow(clippy::too_many_arguments)]
+fn model(
+    model_id: &str,
+    vendor: &str,
+    display_name: &str,
+    go_cap_usd: Option<i64>,
+    rates: (i64, i64, Option<i64>, i64, i64, i64),
+    long_context: Option<LongContextTier>,
+) -> ModelPricingEntry {
+    let m = MICROS_PER_USD;
+    let is_free = go_cap_usd.is_none() && rates.0 == 0 && rates.1 == 0;
     ModelPricingEntry {
         model_id: model_id.to_string(),
         vendor: vendor.to_string(),
         display_name: display_name.to_string(),
-        is_free: true,
-        included_in_go: false,
-        go_monthly_cap_micros: None,
-        go_plus_monthly_cap_micros: None,
-        go_team_monthly_cap_micros: None,
-        input_per_million_micros: 0,
-        output_per_million_micros: 0,
-        reasoning_per_million_micros: Some(0),
-        cache_read_per_million_micros: 0,
-        cache_write_5m_per_million_micros: 0,
-        cache_write_1h_per_million_micros: 0,
-        long_context: None,
+        is_free,
+        included_in_go: go_cap_usd.is_some(),
+        go_monthly_cap_micros: go_cap_usd.map(|c| c * m),
+        go_plus_monthly_cap_micros: go_cap_usd.map(|c| c * 4 * m),
+        go_team_monthly_cap_micros: go_cap_usd.map(|c| (c + 5) * m),
+        input_per_million_micros: rates.0,
+        output_per_million_micros: rates.1,
+        reasoning_per_million_micros: rates.2,
+        cache_read_per_million_micros: rates.3,
+        cache_write_5m_per_million_micros: rates.4,
+        cache_write_1h_per_million_micros: rates.5,
+        long_context,
     }
 }
 
+fn lc(
+    threshold_tokens: u64,
+    input: i64,
+    output: i64,
+    reasoning: Option<i64>,
+    cache_read: i64,
+    cache_write_5m: i64,
+    cache_write_1h: i64,
+) -> Option<LongContextTier> {
+    Some(LongContextTier {
+        threshold_tokens,
+        input_per_million_micros: input,
+        output_per_million_micros: output,
+        reasoning_per_million_micros: reasoning,
+        cache_read_per_million_micros: cache_read,
+        cache_write_5m_per_million_micros: cache_write_5m,
+        cache_write_1h_per_million_micros: cache_write_1h,
+    })
+}
+
 /// Returns the complete curated Fabushi model pricing catalog across Free, Go, and Frontier tiers.
-#[allow(clippy::too_many_lines)]
 pub fn model_catalog() -> Vec<ModelPricingEntry> {
     let m = MICROS_PER_USD;
+    let free_rates = (0, 0, Some(0), 0, 0, 0);
     vec![
         // --- Curated Free Tier Models ---
-        free_model("fabushi-free-coder", "fabushi", "Fabushi Free Coder"),
-        free_model(
-            "deepseek-v4.1-flash-free",
-            "deepseek",
-            "DeepSeek V4.1 Flash Free",
-        ),
-        free_model("mimo-v2.6-flash-free", "xiaomi", "MiMo V2.6 Flash Free"),
-        free_model("big-pickle", "fabushi", "Big Pickle"),
-        // --- Curated Go Subscription Pool Models (GoTeam = Go + $5/mo cap) ---
-        ModelPricingEntry {
-            model_id: "deepseek-v3.2".to_string(),
-            vendor: "deepseek".to_string(),
-            display_name: "DeepSeek V3.2".to_string(),
-            is_free: false,
-            included_in_go: true,
-            go_monthly_cap_micros: Some(15 * m),
-            go_plus_monthly_cap_micros: Some(60 * m),
-            go_team_monthly_cap_micros: Some(20 * m),
-            input_per_million_micros: 280_000,
-            output_per_million_micros: 1_100_000,
-            reasoning_per_million_micros: None,
-            cache_read_per_million_micros: 28_000,
-            cache_write_5m_per_million_micros: 280_000,
-            cache_write_1h_per_million_micros: 350_000,
-            long_context: None,
-        },
-        ModelPricingEntry {
-            model_id: "deepseek-r1".to_string(),
-            vendor: "deepseek".to_string(),
-            display_name: "DeepSeek R1".to_string(),
-            is_free: false,
-            included_in_go: true,
-            go_monthly_cap_micros: Some(15 * m),
-            go_plus_monthly_cap_micros: Some(60 * m),
-            go_team_monthly_cap_micros: Some(20 * m),
-            input_per_million_micros: 550_000,
-            output_per_million_micros: 2_190_000,
-            reasoning_per_million_micros: Some(2_190_000),
-            cache_read_per_million_micros: 140_000,
-            cache_write_5m_per_million_micros: 550_000,
-            cache_write_1h_per_million_micros: 700_000,
-            long_context: None,
-        },
-        ModelPricingEntry {
-            model_id: "qwen3-coder-plus".to_string(),
-            vendor: "qwen".to_string(),
-            display_name: "Qwen3 Coder Plus".to_string(),
-            is_free: false,
-            included_in_go: true,
-            go_monthly_cap_micros: Some(15 * m),
-            go_plus_monthly_cap_micros: Some(60 * m),
-            go_team_monthly_cap_micros: Some(20 * m),
-            input_per_million_micros: 400_000,
-            output_per_million_micros: 1_600_000,
-            reasoning_per_million_micros: None,
-            cache_read_per_million_micros: 40_000,
-            cache_write_5m_per_million_micros: 400_000,
-            cache_write_1h_per_million_micros: 500_000,
-            long_context: None,
-        },
-        ModelPricingEntry {
-            model_id: "glm-4.5".to_string(),
-            vendor: "zhipu".to_string(),
-            display_name: "GLM-4.5".to_string(),
-            is_free: false,
-            included_in_go: true,
-            go_monthly_cap_micros: Some(15 * m),
-            go_plus_monthly_cap_micros: Some(60 * m),
-            go_team_monthly_cap_micros: Some(20 * m),
-            input_per_million_micros: 600_000,
-            output_per_million_micros: 2_200_000,
-            reasoning_per_million_micros: None,
-            cache_read_per_million_micros: 110_000,
-            cache_write_5m_per_million_micros: 600_000,
-            cache_write_1h_per_million_micros: 750_000,
-            long_context: None,
-        },
-        ModelPricingEntry {
-            model_id: "kimi-k2".to_string(),
-            vendor: "moonshot".to_string(),
-            display_name: "Kimi K2".to_string(),
-            is_free: false,
-            included_in_go: true,
-            go_monthly_cap_micros: Some(15 * m),
-            go_plus_monthly_cap_micros: Some(60 * m),
-            go_team_monthly_cap_micros: Some(20 * m),
-            input_per_million_micros: 600_000,
-            output_per_million_micros: 2_500_000,
-            reasoning_per_million_micros: None,
-            cache_read_per_million_micros: 150_000,
-            cache_write_5m_per_million_micros: 600_000,
-            cache_write_1h_per_million_micros: 750_000,
-            long_context: None,
-        },
-        ModelPricingEntry {
-            model_id: "minimax-m1".to_string(),
-            vendor: "minimax".to_string(),
-            display_name: "MiniMax M1".to_string(),
-            is_free: false,
-            included_in_go: true,
-            go_monthly_cap_micros: Some(15 * m),
-            go_plus_monthly_cap_micros: Some(60 * m),
-            go_team_monthly_cap_micros: Some(20 * m),
-            input_per_million_micros: 400_000,
-            output_per_million_micros: 2_200_000,
-            reasoning_per_million_micros: Some(2_200_000),
-            cache_read_per_million_micros: 80_000,
-            cache_write_5m_per_million_micros: 400_000,
-            cache_write_1h_per_million_micros: 500_000,
-            long_context: None,
-        },
-        ModelPricingEntry {
-            model_id: "claude-haiku-4.5".to_string(),
-            vendor: "anthropic".to_string(),
-            display_name: "Claude Haiku 4.5".to_string(),
-            is_free: false,
-            included_in_go: true,
-            go_monthly_cap_micros: Some(12 * m),
-            go_plus_monthly_cap_micros: Some(48 * m),
-            go_team_monthly_cap_micros: Some(17 * m),
-            input_per_million_micros: m,
-            output_per_million_micros: 5 * m,
-            reasoning_per_million_micros: None,
-            cache_read_per_million_micros: 100_000,
-            cache_write_5m_per_million_micros: 1_250_000,
-            cache_write_1h_per_million_micros: 2 * m,
-            long_context: None,
-        },
-        ModelPricingEntry {
-            model_id: "gemini-2.5-flash".to_string(),
-            vendor: "google".to_string(),
-            display_name: "Gemini 2.5 Flash".to_string(),
-            is_free: false,
-            included_in_go: true,
-            go_monthly_cap_micros: Some(15 * m),
-            go_plus_monthly_cap_micros: Some(60 * m),
-            go_team_monthly_cap_micros: Some(20 * m),
-            input_per_million_micros: 300_000,
-            output_per_million_micros: 2_500_000,
-            reasoning_per_million_micros: Some(3_500_000),
-            cache_read_per_million_micros: 75_000,
-            cache_write_5m_per_million_micros: 300_000,
-            cache_write_1h_per_million_micros: 450_000,
-            long_context: Some(LongContextTier {
-                threshold_tokens: 200_000,
-                input_per_million_micros: 600_000,
-                output_per_million_micros: 5 * m,
-                reasoning_per_million_micros: Some(7 * m),
-                cache_read_per_million_micros: 150_000,
-                cache_write_5m_per_million_micros: 600_000,
-                cache_write_1h_per_million_micros: 900_000,
-            }),
-        },
+        model("fabushi-free-coder", "fabushi", "Fabushi Free Coder", None, free_rates, None),
+        model("deepseek-v4.1-flash-free", "deepseek", "DeepSeek V4.1 Flash Free", None, free_rates, None),
+        model("mimo-v2.6-flash-free", "xiaomi", "MiMo V2.6 Flash Free", None, free_rates, None),
+        model("big-pickle", "fabushi", "Big Pickle", None, free_rates, None),
+        // --- Curated Go Subscription Pool Models (GoPlus = 4x Go, GoTeam = Go + $5/mo) ---
+        model("deepseek-v3.2", "deepseek", "DeepSeek V3.2", Some(15), (280_000, 1_100_000, None, 28_000, 280_000, 350_000), None),
+        model("deepseek-r1", "deepseek", "DeepSeek R1", Some(15), (550_000, 2_190_000, Some(2_190_000), 140_000, 550_000, 700_000), None),
+        model("qwen3-coder-plus", "qwen", "Qwen3 Coder Plus", Some(15), (400_000, 1_600_000, None, 40_000, 400_000, 500_000), None),
+        model("glm-4.5", "zhipu", "GLM-4.5", Some(15), (600_000, 2_200_000, None, 110_000, 600_000, 750_000), None),
+        model("kimi-k2", "moonshot", "Kimi K2", Some(15), (600_000, 2_500_000, None, 150_000, 600_000, 750_000), None),
+        model("minimax-m1", "minimax", "MiniMax M1", Some(15), (400_000, 2_200_000, Some(2_200_000), 80_000, 400_000, 500_000), None),
+        model("claude-haiku-4.5", "anthropic", "Claude Haiku 4.5", Some(12), (m, 5 * m, None, 100_000, 1_250_000, 2 * m), None),
+        model("gemini-2.5-flash", "google", "Gemini 2.5 Flash", Some(15), (300_000, 2_500_000, Some(3_500_000), 75_000, 300_000, 450_000), lc(200_000, 600_000, 5 * m, Some(7 * m), 150_000, 600_000, 900_000)),
         // Non-discounted Go caps ($10 / $40 / $15) for decision & embedding models
-        ModelPricingEntry {
-            model_id: "text-embedding-3-large".to_string(),
-            vendor: "openai".to_string(),
-            display_name: "Text Embedding 3 Large".to_string(),
-            is_free: false,
-            included_in_go: true,
-            go_monthly_cap_micros: Some(10 * m),
-            go_plus_monthly_cap_micros: Some(40 * m),
-            go_team_monthly_cap_micros: Some(15 * m),
-            input_per_million_micros: 130_000,
-            output_per_million_micros: 0,
-            reasoning_per_million_micros: Some(0),
-            cache_read_per_million_micros: 0,
-            cache_write_5m_per_million_micros: 0,
-            cache_write_1h_per_million_micros: 0,
-            long_context: None,
-        },
-        ModelPricingEntry {
-            model_id: "system-one-decision".to_string(),
-            vendor: "fabushi".to_string(),
-            display_name: "System One Decision".to_string(),
-            is_free: false,
-            included_in_go: true,
-            go_monthly_cap_micros: Some(10 * m),
-            go_plus_monthly_cap_micros: Some(40 * m),
-            go_team_monthly_cap_micros: Some(15 * m),
-            input_per_million_micros: 500_000,
-            output_per_million_micros: 1_500_000,
-            reasoning_per_million_micros: None,
-            cache_read_per_million_micros: 125_000,
-            cache_write_5m_per_million_micros: 500_000,
-            cache_write_1h_per_million_micros: 625_000,
-            long_context: None,
-        },
+        model("text-embedding-3-large", "openai", "Text Embedding 3 Large", Some(10), (130_000, 0, Some(0), 0, 0, 0), None),
+        model("system-one-decision", "fabushi", "System One Decision", Some(10), (500_000, 1_500_000, None, 125_000, 500_000, 625_000), None),
         // --- Frontier Models (Pay-As-You-Go Credits & Workspace BYOK) ---
-        ModelPricingEntry {
-            model_id: "gpt-5".to_string(),
-            vendor: "openai".to_string(),
-            display_name: "GPT-5".to_string(),
-            is_free: false,
-            included_in_go: false,
-            go_monthly_cap_micros: None,
-            go_plus_monthly_cap_micros: None,
-            go_team_monthly_cap_micros: None,
-            input_per_million_micros: 1_250_000,
-            output_per_million_micros: 10 * m,
-            reasoning_per_million_micros: Some(10 * m),
-            cache_read_per_million_micros: 125_000,
-            cache_write_5m_per_million_micros: 1_250_000,
-            cache_write_1h_per_million_micros: 1_500_000,
-            long_context: Some(LongContextTier {
-                threshold_tokens: 272_000,
-                input_per_million_micros: 2_500_000,
-                output_per_million_micros: 15 * m,
-                reasoning_per_million_micros: Some(15 * m),
-                cache_read_per_million_micros: 250_000,
-                cache_write_5m_per_million_micros: 2_500_000,
-                cache_write_1h_per_million_micros: 3 * m,
-            }),
-        },
-        ModelPricingEntry {
-            model_id: "gpt-4.1".to_string(),
-            vendor: "openai".to_string(),
-            display_name: "GPT-4.1".to_string(),
-            is_free: false,
-            included_in_go: false,
-            go_monthly_cap_micros: None,
-            go_plus_monthly_cap_micros: None,
-            go_team_monthly_cap_micros: None,
-            input_per_million_micros: 2 * m,
-            output_per_million_micros: 8 * m,
-            reasoning_per_million_micros: None,
-            cache_read_per_million_micros: 500_000,
-            cache_write_5m_per_million_micros: 2 * m,
-            cache_write_1h_per_million_micros: 2_500_000,
-            long_context: None,
-        },
-        ModelPricingEntry {
-            model_id: "o3".to_string(),
-            vendor: "openai".to_string(),
-            display_name: "OpenAI o3".to_string(),
-            is_free: false,
-            included_in_go: false,
-            go_monthly_cap_micros: None,
-            go_plus_monthly_cap_micros: None,
-            go_team_monthly_cap_micros: None,
-            input_per_million_micros: 2 * m,
-            output_per_million_micros: 8 * m,
-            reasoning_per_million_micros: Some(8 * m),
-            cache_read_per_million_micros: 500_000,
-            cache_write_5m_per_million_micros: 2 * m,
-            cache_write_1h_per_million_micros: 2_500_000,
-            long_context: None,
-        },
-        ModelPricingEntry {
-            model_id: "claude-opus-4.5".to_string(),
-            vendor: "anthropic".to_string(),
-            display_name: "Claude Opus 4.5".to_string(),
-            is_free: false,
-            included_in_go: false,
-            go_monthly_cap_micros: None,
-            go_plus_monthly_cap_micros: None,
-            go_team_monthly_cap_micros: None,
-            input_per_million_micros: 15 * m,
-            output_per_million_micros: 75 * m,
-            reasoning_per_million_micros: Some(75 * m),
-            cache_read_per_million_micros: 1_500_000,
-            cache_write_5m_per_million_micros: 18_750_000,
-            cache_write_1h_per_million_micros: 30 * m,
-            long_context: Some(LongContextTier {
-                threshold_tokens: 200_000,
-                input_per_million_micros: 30 * m,
-                output_per_million_micros: 112_500_000,
-                reasoning_per_million_micros: Some(112_500_000),
-                cache_read_per_million_micros: 3 * m,
-                cache_write_5m_per_million_micros: 37_500_000,
-                cache_write_1h_per_million_micros: 60 * m,
-            }),
-        },
-        ModelPricingEntry {
-            model_id: "claude-sonnet-4.5".to_string(),
-            vendor: "anthropic".to_string(),
-            display_name: "Claude Sonnet 4.5".to_string(),
-            is_free: false,
-            included_in_go: false,
-            go_monthly_cap_micros: None,
-            go_plus_monthly_cap_micros: None,
-            go_team_monthly_cap_micros: None,
-            input_per_million_micros: 3 * m,
-            output_per_million_micros: 15 * m,
-            reasoning_per_million_micros: Some(15 * m),
-            cache_read_per_million_micros: 300_000,
-            cache_write_5m_per_million_micros: 3_750_000,
-            cache_write_1h_per_million_micros: 6 * m,
-            long_context: Some(LongContextTier {
-                threshold_tokens: 200_000,
-                input_per_million_micros: 6 * m,
-                output_per_million_micros: 22_500_000,
-                reasoning_per_million_micros: Some(22_500_000),
-                cache_read_per_million_micros: 600_000,
-                cache_write_5m_per_million_micros: 7_500_000,
-                cache_write_1h_per_million_micros: 12 * m,
-            }),
-        },
-        ModelPricingEntry {
-            model_id: "gemini-2.5-pro".to_string(),
-            vendor: "google".to_string(),
-            display_name: "Gemini 2.5 Pro".to_string(),
-            is_free: false,
-            included_in_go: false,
-            go_monthly_cap_micros: None,
-            go_plus_monthly_cap_micros: None,
-            go_team_monthly_cap_micros: None,
-            input_per_million_micros: 1_250_000,
-            output_per_million_micros: 10 * m,
-            reasoning_per_million_micros: Some(10 * m),
-            cache_read_per_million_micros: 312_500,
-            cache_write_5m_per_million_micros: 1_250_000,
-            cache_write_1h_per_million_micros: 2 * m,
-            long_context: Some(LongContextTier {
-                threshold_tokens: 200_000,
-                input_per_million_micros: 2_500_000,
-                output_per_million_micros: 15 * m,
-                reasoning_per_million_micros: Some(15 * m),
-                cache_read_per_million_micros: 625_000,
-                cache_write_5m_per_million_micros: 2_500_000,
-                cache_write_1h_per_million_micros: 4 * m,
-            }),
-        },
-        ModelPricingEntry {
-            model_id: "grok-3".to_string(),
-            vendor: "xai".to_string(),
-            display_name: "Grok 3".to_string(),
-            is_free: false,
-            included_in_go: false,
-            go_monthly_cap_micros: None,
-            go_plus_monthly_cap_micros: None,
-            go_team_monthly_cap_micros: None,
-            input_per_million_micros: 3 * m,
-            output_per_million_micros: 15 * m,
-            reasoning_per_million_micros: Some(15 * m),
-            cache_read_per_million_micros: 750_000,
-            cache_write_5m_per_million_micros: 3 * m,
-            cache_write_1h_per_million_micros: 4 * m,
-            long_context: None,
-        },
+        model("gpt-5", "openai", "GPT-5", None, (1_250_000, 10 * m, Some(10 * m), 125_000, 1_250_000, 1_500_000), lc(272_000, 2_500_000, 15 * m, Some(15 * m), 250_000, 2_500_000, 3 * m)),
+        model("gpt-4.1", "openai", "GPT-4.1", None, (2 * m, 8 * m, None, 500_000, 2 * m, 2_500_000), None),
+        model("o3", "openai", "OpenAI o3", None, (2 * m, 8 * m, Some(8 * m), 500_000, 2 * m, 2_500_000), None),
+        model("claude-opus-4.5", "anthropic", "Claude Opus 4.5", None, (15 * m, 75 * m, Some(75 * m), 1_500_000, 18_750_000, 30 * m), lc(200_000, 30 * m, 112_500_000, Some(112_500_000), 3 * m, 37_500_000, 60 * m)),
+        model("claude-sonnet-4.5", "anthropic", "Claude Sonnet 4.5", None, (3 * m, 15 * m, Some(15 * m), 300_000, 3_750_000, 6 * m), lc(200_000, 6 * m, 22_500_000, Some(22_500_000), 600_000, 7_500_000, 12 * m)),
+        model("gemini-2.5-pro", "google", "Gemini 2.5 Pro", None, (1_250_000, 10 * m, Some(10 * m), 312_500, 1_250_000, 2 * m), lc(200_000, 2_500_000, 15 * m, Some(15 * m), 625_000, 2_500_000, 4 * m)),
+        model("grok-3", "xai", "Grok 3", None, (3 * m, 15 * m, Some(15 * m), 750_000, 3 * m, 4 * m), None),
     ]
 }
 
@@ -615,49 +304,56 @@ struct EffectiveRates {
     cache_write_1h: i64,
 }
 
-fn select_rates(
-    base: EffectiveRates,
-    long_context: Option<&LongContextTier>,
-    prompt_tokens: u64,
-) -> EffectiveRates {
-    if let Some(lc) = long_context
-        && prompt_tokens > lc.threshold_tokens
-    {
-        return EffectiveRates {
-            input: lc.input_per_million_micros,
-            output: lc.output_per_million_micros,
-            reasoning: lc
-                .reasoning_per_million_micros
-                .unwrap_or(lc.output_per_million_micros),
-            cache_read: lc.cache_read_per_million_micros,
-            cache_write_5m: lc.cache_write_5m_per_million_micros,
-            cache_write_1h: lc.cache_write_1h_per_million_micros,
-        };
+impl EffectiveRates {
+    fn from_parts(
+        input: i64,
+        output: i64,
+        reasoning: Option<i64>,
+        cache_read: i64,
+        cache_write_5m: i64,
+        cache_write_1h: i64,
+    ) -> Self {
+        Self {
+            input,
+            output,
+            reasoning: reasoning.unwrap_or(output),
+            cache_read,
+            cache_write_5m,
+            cache_write_1h,
+        }
     }
-    base
+
+    fn with_long_context(self, lc: Option<&LongContextTier>, prompt_tokens: u64) -> Self {
+        match lc {
+            Some(t) if prompt_tokens > t.threshold_tokens => Self::from_parts(
+                t.input_per_million_micros,
+                t.output_per_million_micros,
+                t.reasoning_per_million_micros,
+                t.cache_read_per_million_micros,
+                t.cache_write_5m_per_million_micros,
+                t.cache_write_1h_per_million_micros,
+            ),
+            _ => self,
+        }
+    }
 }
 
 fn cost_from_rates(tokens: &OpenCodeTokenBreakdown, rates: &EffectiveRates) -> i64 {
-    let mut scaled: u128 = 0;
-    scaled = scaled.saturating_add(u128::from(tokens.input) * u128::from(rates.input.max(0) as u64));
-    scaled =
-        scaled.saturating_add(u128::from(tokens.output) * u128::from(rates.output.max(0) as u64));
-    scaled = scaled
-        .saturating_add(u128::from(tokens.reasoning) * u128::from(rates.reasoning.max(0) as u64));
-    scaled = scaled.saturating_add(
-        u128::from(tokens.cache_read) * u128::from(rates.cache_read.max(0) as u64),
-    );
-    scaled = scaled.saturating_add(
-        u128::from(tokens.cache_write_5m) * u128::from(rates.cache_write_5m.max(0) as u64),
-    );
-    scaled = scaled.saturating_add(
-        u128::from(tokens.cache_write_1h) * u128::from(rates.cache_write_1h.max(0) as u64),
-    );
+    let pairs = [
+        (tokens.input, rates.input),
+        (tokens.output, rates.output),
+        (tokens.reasoning, rates.reasoning),
+        (tokens.cache_read, rates.cache_read),
+        (tokens.cache_write_5m, rates.cache_write_5m),
+        (tokens.cache_write_1h, rates.cache_write_1h),
+    ];
+    let scaled = pairs.into_iter().fold(0u128, |acc, (tok, rate)| {
+        acc.saturating_add(u128::from(tok) * u128::from(rate.max(0) as u64))
+    });
     if scaled == 0 {
         return 0;
     }
-    let micros = scaled.div_ceil(1_000_000);
-    i64::try_from(micros).unwrap_or(i64::MAX)
+    i64::try_from(scaled.div_ceil(1_000_000)).unwrap_or(i64::MAX)
 }
 
 /// Computes per-request list cost in USD micro-dollars and whether the price was estimated.
@@ -677,46 +373,41 @@ pub fn calculate_token_cost_micros(
         .saturating_add(tokens.cache_write_1h);
 
     if let Some(ov) = custom_override {
-        let base = EffectiveRates {
-            input: ov.input_per_million_micros,
-            output: ov.output_per_million_micros,
-            reasoning: ov
-                .reasoning_per_million_micros
-                .unwrap_or(ov.output_per_million_micros),
-            cache_read: ov.cache_read_per_million_micros,
-            cache_write_5m: ov.cache_write_5m_per_million_micros,
-            cache_write_1h: ov.cache_write_1h_per_million_micros,
-        };
-        let rates = select_rates(base, ov.long_context.as_ref(), prompt_tokens);
+        let rates = EffectiveRates::from_parts(
+            ov.input_per_million_micros,
+            ov.output_per_million_micros,
+            ov.reasoning_per_million_micros,
+            ov.cache_read_per_million_micros,
+            ov.cache_write_5m_per_million_micros,
+            ov.cache_write_1h_per_million_micros,
+        )
+        .with_long_context(ov.long_context.as_ref(), prompt_tokens);
         return (cost_from_rates(tokens, &rates), false);
     }
 
-    if let Some(entry) = lookup_model(model_id) {
-        if entry.is_free {
+    if let Some(e) = lookup_model(model_id) {
+        if e.is_free {
             return (0, false);
         }
-        let base = EffectiveRates {
-            input: entry.input_per_million_micros,
-            output: entry.output_per_million_micros,
-            reasoning: entry
-                .reasoning_per_million_micros
-                .unwrap_or(entry.output_per_million_micros),
-            cache_read: entry.cache_read_per_million_micros,
-            cache_write_5m: entry.cache_write_5m_per_million_micros,
-            cache_write_1h: entry.cache_write_1h_per_million_micros,
-        };
-        let rates = select_rates(base, entry.long_context.as_ref(), prompt_tokens);
+        let rates = EffectiveRates::from_parts(
+            e.input_per_million_micros,
+            e.output_per_million_micros,
+            e.reasoning_per_million_micros,
+            e.cache_read_per_million_micros,
+            e.cache_write_5m_per_million_micros,
+            e.cache_write_1h_per_million_micros,
+        )
+        .with_long_context(e.long_context.as_ref(), prompt_tokens);
         return (cost_from_rates(tokens, &rates), false);
     }
 
-    // Fallback conservative estimate for unknown models
-    let fallback = EffectiveRates {
-        input: 3 * MICROS_PER_USD,
-        output: 15 * MICROS_PER_USD,
-        reasoning: 15 * MICROS_PER_USD,
-        cache_read: 300_000,
-        cache_write_5m: 3_750_000,
-        cache_write_1h: 6 * MICROS_PER_USD,
-    };
+    let fallback = EffectiveRates::from_parts(
+        3 * MICROS_PER_USD,
+        15 * MICROS_PER_USD,
+        Some(15 * MICROS_PER_USD),
+        300_000,
+        3_750_000,
+        6 * MICROS_PER_USD,
+    );
     (cost_from_rates(tokens, &fallback), true)
 }

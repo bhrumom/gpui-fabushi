@@ -3,28 +3,28 @@
 //! execution, and generation-fenced DAG multi-agent orchestration.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::task::JoinSet;
 
 use crate::engine::dag::{
-    AgentMailbox, DagError, DagExecutionPlan, DagTaskNode, DagTaskSpec, DagTaskStatus,
-    MailboxMessage, MailboxMessageKind,
+    AgentMailbox, DagError, DagTaskNode, DagTaskStatus, MailboxMessage,
 };
+use crate::engine::p0::{bounded_diag_snippet, format_actionable_error, json_type_name};
 pub use crate::engine::session::SessionTurnContext;
 use crate::runtime_core::{RunSignals, SessionRunState, Ticket};
 use crate::security::approval::{ApprovalCheckResult, ApprovalLedger, sanitize_tool_arguments};
-use crate::security::capability::{CapabilityError, CapabilityToken, SubagentCapabilityRequest};
+use crate::security::capability::{CapabilityError, CapabilityToken};
 use crate::tools::catalog::{
     FabushiToolCatalog, META_TOOL_CALL, META_TOOL_DESCRIBE, META_TOOL_SEARCH, ToolPromptPayload,
 };
-use crate::workspace::{WorkspaceError, WorkspaceLease, WorkspaceManager};
+use crate::workspace::{WorkspaceError, WorkspaceLease};
 
 /// Errors produced by [`FabushiAgentEngine`].
 #[derive(Debug, Error)]
@@ -35,9 +35,13 @@ pub enum EngineError {
     Workspace(#[from] WorkspaceError),
     #[error("capability attenuation error: {0}")]
     Capability(#[from] CapabilityError),
-    #[error("tool `{name}` is not registered in FabushiToolCatalog")]
+    #[error(
+        "tool `{name}` is not registered in FabushiToolCatalog. Fix: call `tool_search` with {{\"query\": \"<keywords>\"}} to discover available tools, then `tool_describe` before invoking"
+    )]
     UnknownTool { name: String },
-    #[error("tool `{name}` requires user approval: {reason}")]
+    #[error(
+        "tool `{name}` requires user approval (args_sha256={args_sha256}): {reason}. Fix: obtain explicit user approval bound to args_sha256 `{args_sha256}` before retrying"
+    )]
     ApprovalRequired {
         name: String,
         args_sha256: String,
@@ -45,8 +49,23 @@ pub enum EngineError {
     },
     #[error("tool `{name}` execution failed: {reason}")]
     ToolExecutionFailed { name: String, reason: String },
-    #[error("invalid meta-tool arguments for `{name}`: {reason}")]
+    #[error("invalid arguments for `{name}`: {reason}")]
     InvalidMetaToolArgs { name: String, reason: String },
+}
+
+impl EngineError {
+    /// Stable machine-readable error code for 3 AM P0 log correlation and API envelopes.
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::Dag(_) => "engine_dag_error",
+            Self::Workspace(_) => "engine_workspace_error",
+            Self::Capability(_) => "engine_capability_error",
+            Self::UnknownTool { .. } => "engine_unknown_tool",
+            Self::ApprovalRequired { .. } => "engine_approval_required",
+            Self::ToolExecutionFailed { .. } => "engine_tool_execution_failed",
+            Self::InvalidMetaToolArgs { .. } => "engine_invalid_arguments",
+        }
+    }
 }
 
 /// Async handler executing non-meta registered tools after sanitization and approval checks.
@@ -105,8 +124,8 @@ pub struct FabushiAgentEngine {
     approvals: Arc<ApprovalLedger>,
     sessions: Mutex<HashMap<String, (u64, SessionTurnContext)>>,
     session_seq: AtomicU64,
-    mailbox: Arc<AgentMailbox>,
-    worktrees_root: PathBuf,
+    pub(super) mailbox: Arc<AgentMailbox>,
+    pub(super) worktrees_root: PathBuf,
 }
 
 impl FabushiAgentEngine {
@@ -213,24 +232,116 @@ impl FabushiAgentEngine {
         require_approval_for_tool: bool,
         executor: &dyn ToolExecutor,
     ) -> Result<ToolDispatchOutcome, EngineError> {
+        let started = Instant::now();
+        let session_clean = session_id.trim();
+        let tool_clean = tool_name.trim();
+        if session_clean.is_empty() {
+            return Err(EngineError::InvalidMetaToolArgs {
+                name: tool_clean.to_string(),
+                reason: format_actionable_error(
+                    "dispatch_tool_call rejected",
+                    "session_id",
+                    "<empty>",
+                    "non-empty session identifier",
+                    "pass the active Fabushi session ID (e.g. `sess_01`)",
+                ),
+            });
+        }
+        if tool_clean.is_empty() {
+            return Err(EngineError::InvalidMetaToolArgs {
+                name: "<empty>".into(),
+                reason: format_actionable_error(
+                    "dispatch_tool_call rejected",
+                    "tool_name",
+                    "<empty>",
+                    "registered tool name or meta-tool (`tool_search`, `tool_describe`, `tool_call`)",
+                    "call `tool_search` with {\"query\": \"<keywords>\"} to discover tools",
+                ),
+            });
+        }
+
         let sanitized = sanitize_tool_arguments(raw_args);
         let clean = sanitized.value;
         let stripped = sanitized.stripped_fields;
+        if !stripped.is_empty() {
+            tracing::warn!(
+                session_id = %session_clean,
+                tool = %tool_clean,
+                stripped_fields = ?stripped,
+                phase = "tool_sanitize",
+                error_code = "untrusted_trust_fields_stripped",
+                "Stripped privileged trust-boundary fields from LLM tool arguments"
+            );
+        }
 
-        match tool_name.trim() {
+        match tool_clean {
             META_TOOL_SEARCH => {
-                let query = clean.get("query").and_then(Value::as_str).ok_or_else(|| {
-                    EngineError::InvalidMetaToolArgs {
+                if !clean.is_object() {
+                    return Err(EngineError::InvalidMetaToolArgs {
                         name: META_TOOL_SEARCH.into(),
-                        reason: "missing string field `query`".into(),
+                        reason: format_actionable_error(
+                            "tool_search expects JSON object arguments",
+                            "arguments",
+                            json_type_name(&clean),
+                            "JSON object {\"query\": \"<non-empty string>\", \"limit\": 1..=20}",
+                            "pass {\"query\": \"database migration\", \"limit\": 8}",
+                        ),
+                    });
+                }
+                let query = match clean.get("query") {
+                    Some(Value::String(s)) if !s.trim().is_empty() => s.trim(),
+                    Some(other) => {
+                        return Err(EngineError::InvalidMetaToolArgs {
+                            name: META_TOOL_SEARCH.into(),
+                            reason: format_actionable_error(
+                                "tool_search missing non-empty query",
+                                "query",
+                                json_type_name(other),
+                                "non-empty string",
+                                "pass {\"query\": \"<search keywords>\", \"limit\": 8}",
+                            ),
+                        });
                     }
-                })?;
-                let limit = clean
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .map(|n| (n as usize).clamp(1, 20))
-                    .unwrap_or(8);
+                    None => {
+                        return Err(EngineError::InvalidMetaToolArgs {
+                            name: META_TOOL_SEARCH.into(),
+                            reason: format_actionable_error(
+                                "tool_search missing required field",
+                                "query",
+                                "<missing>",
+                                "non-empty string",
+                                "pass {\"query\": \"<search keywords>\", \"limit\": 8}",
+                            ),
+                        });
+                    }
+                };
+                let limit = match clean.get("limit") {
+                    None | Some(Value::Null) => 8usize,
+                    Some(v) => match v.as_u64() {
+                        Some(n) if n >= 1 => (n as usize).clamp(1, 20),
+                        _ => {
+                            return Err(EngineError::InvalidMetaToolArgs {
+                                name: META_TOOL_SEARCH.into(),
+                                reason: format_actionable_error(
+                                    "tool_search invalid limit",
+                                    "limit",
+                                    &bounded_diag_snippet(&v.to_string(), 32),
+                                    "positive integer in 1..=20",
+                                    "omit `limit` (defaults to 8) or pass an integer like 5",
+                                ),
+                            });
+                        }
+                    },
+                };
                 let hits = self.catalog.lock().search(query, limit);
+                tracing::debug!(
+                    session_id = %session_clean,
+                    tool = META_TOOL_SEARCH,
+                    phase = "tool_dispatch_complete",
+                    hits_count = hits.len(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Completed progressive tool_search"
+                );
                 return Ok(ToolDispatchOutcome {
                     tool_name: META_TOOL_SEARCH.into(),
                     result: json!({ "hits": hits }),
@@ -239,61 +350,145 @@ impl FabushiAgentEngine {
                 });
             }
             META_TOOL_DESCRIBE => {
-                let target_name = clean.get("name").and_then(Value::as_str).ok_or_else(|| {
-                    EngineError::InvalidMetaToolArgs {
+                if !clean.is_object() {
+                    return Err(EngineError::InvalidMetaToolArgs {
                         name: META_TOOL_DESCRIBE.into(),
-                        reason: "missing string field `name`".into(),
+                        reason: format_actionable_error(
+                            "tool_describe expects JSON object arguments",
+                            "arguments",
+                            json_type_name(&clean),
+                            "JSON object {\"name\": \"<registered tool name>\"}",
+                            "pass {\"name\": \"<tool name from tool_search>\"}",
+                        ),
+                    });
+                }
+                let target_name = match clean.get("name") {
+                    Some(Value::String(s)) if !s.trim().is_empty() => s.trim(),
+                    other => {
+                        let received = other.map(json_type_name).unwrap_or("<missing>");
+                        return Err(EngineError::InvalidMetaToolArgs {
+                            name: META_TOOL_DESCRIBE.into(),
+                            reason: format_actionable_error(
+                                "tool_describe missing target tool name",
+                                "name",
+                                received,
+                                "non-empty string",
+                                "pass {\"name\": \"<tool name from tool_search>\"}",
+                            ),
+                        });
                     }
-                })?;
+                };
                 let detail = self.catalog.lock().describe(target_name).ok_or_else(|| {
                     EngineError::UnknownTool {
                         name: target_name.to_string(),
                     }
                 })?;
-                self.with_session(session_id, |ctx| {
+                let result_val = serde_json::to_value(&detail).map_err(|err| {
+                    tracing::error!(
+                        session_id = %session_clean,
+                        tool = %target_name,
+                        phase = "tool_describe_serialize",
+                        error_code = "tool_schema_serialize_failed",
+                        error = %err,
+                        "Failed to serialize tool schema detail"
+                    );
+                    EngineError::ToolExecutionFailed {
+                        name: META_TOOL_DESCRIBE.into(),
+                        reason: format!("failed to serialize tool schema for `{target_name}`: {err}"),
+                    }
+                })?;
+                self.with_session(session_clean, |ctx| {
                     ctx.hydrated_tools.insert(detail.name.clone());
                 });
+                tracing::debug!(
+                    session_id = %session_clean,
+                    tool = META_TOOL_DESCRIBE,
+                    hydrated_tool = %detail.name,
+                    phase = "tool_dispatch_complete",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Hydrated tool schema into session"
+                );
                 return Ok(ToolDispatchOutcome {
                     tool_name: META_TOOL_DESCRIBE.into(),
-                    result: serde_json::to_value(&detail).unwrap_or(Value::Null),
+                    result: result_val,
                     stripped_trust_fields: stripped,
                     hydrated_tool: Some(detail.name),
                 });
             }
             META_TOOL_CALL => {
-                let target_name = clean.get("name").and_then(Value::as_str).ok_or_else(|| {
-                    EngineError::InvalidMetaToolArgs {
+                if !clean.is_object() {
+                    return Err(EngineError::InvalidMetaToolArgs {
                         name: META_TOOL_CALL.into(),
-                        reason: "missing string field `name`".into(),
+                        reason: format_actionable_error(
+                            "tool_call expects JSON object arguments",
+                            "arguments",
+                            json_type_name(&clean),
+                            "JSON object {\"name\": \"<tool>\", \"arguments\": { ... }}",
+                            "pass {\"name\": \"<tool>\", \"arguments\": {\"key\": \"value\"}}",
+                        ),
+                    });
+                }
+                let target_name = match clean.get("name") {
+                    Some(Value::String(s)) if !s.trim().is_empty() => s.trim(),
+                    other => {
+                        let received = other.map(json_type_name).unwrap_or("<missing>");
+                        return Err(EngineError::InvalidMetaToolArgs {
+                            name: META_TOOL_CALL.into(),
+                            reason: format_actionable_error(
+                                "tool_call missing target tool name",
+                                "name",
+                                received,
+                                "non-empty string",
+                                "pass {\"name\": \"<tool>\", \"arguments\": { ... }}",
+                            ),
+                        });
                     }
-                })?;
-                let inner_args = clean.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                };
+                let inner_args = match clean.get("arguments") {
+                    None | Some(Value::Null) => json!({}),
+                    Some(v) if v.is_object() => v.clone(),
+                    Some(other) => {
+                        return Err(EngineError::InvalidMetaToolArgs {
+                            name: META_TOOL_CALL.into(),
+                            reason: format_actionable_error(
+                                "tool_call `arguments` must be a JSON object",
+                                "arguments",
+                                json_type_name(other),
+                                "JSON object matching the tool's parameter schema",
+                                "call `tool_describe` for the tool schema and pass a JSON object under `arguments`",
+                            ),
+                        });
+                    }
+                };
                 return self
                     .execute_concrete_tool(
-                        session_id,
+                        session_clean,
                         target_name,
                         inner_args,
                         stripped,
                         require_approval_for_tool,
                         executor,
+                        started,
                     )
                     .await;
             }
             other => {
                 return self
                     .execute_concrete_tool(
-                        session_id,
+                        session_clean,
                         other,
                         clean,
                         stripped,
                         require_approval_for_tool,
                         executor,
+                        started,
                     )
                     .await;
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_concrete_tool(
         &self,
         session_id: &str,
@@ -302,6 +497,7 @@ impl FabushiAgentEngine {
         stripped: Vec<String>,
         require_approval: bool,
         executor: &dyn ToolExecutor,
+        started: Instant,
     ) -> Result<ToolDispatchOutcome, EngineError> {
         let exists = self
             .catalog
@@ -309,6 +505,14 @@ impl FabushiAgentEngine {
             .resolve_call_target(target_name)
             .is_some();
         if !exists {
+            tracing::warn!(
+                session_id = %session_id,
+                tool = %target_name,
+                phase = "tool_resolve",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                error_code = "engine_unknown_tool",
+                "Rejected invocation of unregistered tool"
+            );
             return Err(EngineError::UnknownTool {
                 name: target_name.to_string(),
             });
@@ -316,224 +520,62 @@ impl FabushiAgentEngine {
 
         if require_approval {
             let cmd_opt = clean_args.get("command").and_then(Value::as_str);
-            match self
+            if let ApprovalCheckResult::RequiresApproval {
+                reason,
+                args_sha256,
+            } = self
                 .approvals
                 .check_and_consume(session_id, target_name, &clean_args, cmd_opt)
             {
-                ApprovalCheckResult::RequiresApproval {
-                    reason,
+                tracing::info!(
+                    session_id = %session_id,
+                    tool = %target_name,
+                    args_sha256 = %args_sha256,
+                    phase = "tool_approval_gate",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    error_code = "engine_approval_required",
+                    "Tool execution paused pending value-bound user approval"
+                );
+                return Err(EngineError::ApprovalRequired {
+                    name: target_name.to_string(),
                     args_sha256,
-                } => {
-                    return Err(EngineError::ApprovalRequired {
-                        name: target_name.to_string(),
-                        args_sha256,
-                        reason,
-                    });
-                }
-                _ => {}
+                    reason,
+                });
             }
         }
 
         let result = executor
             .execute(session_id, target_name, clean_args)
             .await
-            .map_err(|reason| EngineError::ToolExecutionFailed {
-                name: target_name.to_string(),
-                reason,
+            .map_err(|reason| {
+                let safe_reason = bounded_diag_snippet(&reason, 512);
+                tracing::error!(
+                    session_id = %session_id,
+                    tool = %target_name,
+                    phase = "tool_execute",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    error_code = "engine_tool_execution_failed",
+                    error = %safe_reason,
+                    "Concrete tool execution failed"
+                );
+                EngineError::ToolExecutionFailed {
+                    name: target_name.to_string(),
+                    reason: safe_reason,
+                }
             })?;
 
+        tracing::info!(
+            session_id = %session_id,
+            tool = %target_name,
+            phase = "tool_execute_complete",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Concrete tool execution completed"
+        );
         Ok(ToolDispatchOutcome {
             tool_name: target_name.to_string(),
             result,
             stripped_trust_fields: stripped,
             hydrated_tool: None,
-        })
-    }
-
-    /// Executes a validated multi-agent DAG plan with real concurrency, monotonic capability
-    /// attenuation, `consumer_generation` fencing, typed [`AgentMailbox`] updates, and
-    /// isolated [`WorkspaceLease`] acquisition:
-    /// - `requires_write == false` -> [`WorkspaceManager::acquire_read_only_inherit`]
-    /// - `requires_write == true` -> [`WorkspaceManager::acquire_git_worktree`] (or
-    ///   [`WorkspaceManager::acquire_temp_sandbox`] when `workspace_root` is not a git repo)
-    pub async fn run_dag(
-        &self,
-        run_id: impl Into<String>,
-        specs: Vec<DagTaskSpec>,
-        parent_capability: &CapabilityToken,
-        workspace_root: &Path,
-        worker_executor: Arc<dyn DagWorkerExecutor>,
-    ) -> Result<DagRunReport, EngineError> {
-        let run_id = run_id.into();
-        let mut plan = DagExecutionPlan::build(&run_id, specs)?;
-        let generation = plan.consumer_generation();
-        self.mailbox.set_run_generation(&run_id, generation);
-
-        let mut in_flight: JoinSet<(String, u64, Result<Value, String>)> = JoinSet::new();
-
-        loop {
-            if parent_capability.is_cancelled() {
-                in_flight.abort_all();
-                plan.cancel_remaining();
-                break;
-            }
-
-            // Spawn all currently ready DAG nodes concurrently.
-            let ready = plan.ready_task_ids();
-            for task_id in ready {
-                let task_gen = plan.mark_running(&task_id)?;
-                let node =
-                    plan.get_node(&task_id)
-                        .cloned()
-                        .ok_or_else(|| DagError::TaskNotFound {
-                            task_id: task_id.clone(),
-                        })?;
-
-                let child_cap =
-                    parent_capability.derive_child(&SubagentCapabilityRequest::default())?;
-
-                let ws_root_owned = workspace_root.to_path_buf();
-                let wt_root_owned = self.worktrees_root.clone();
-                let slug = format!("{run_id}-{task_id}");
-                let requires_write = node.requires_write;
-                let preferred_branch = node.preferred_branch.clone();
-                let lease = tokio::task::spawn_blocking(
-                    move || -> Result<WorkspaceLease, WorkspaceError> {
-                        if requires_write {
-                            match WorkspaceManager::acquire_git_worktree(
-                                &ws_root_owned,
-                                &wt_root_owned,
-                                &slug,
-                                preferred_branch.as_deref(),
-                                true,
-                            ) {
-                                Ok(wt_lease) => Ok(wt_lease),
-                                Err(WorkspaceError::NotAGitRepository { .. }) => {
-                                    WorkspaceManager::acquire_temp_sandbox(&slug)
-                                }
-                                Err(err) => Err(err),
-                            }
-                        } else {
-                            WorkspaceManager::acquire_read_only_inherit(&ws_root_owned)
-                        }
-                    },
-                )
-                .await
-                .map_err(|e| EngineError::ToolExecutionFailed {
-                    name: "workspace_lease".into(),
-                    reason: format!("blocking workspace task failed: {e}"),
-                })??;
-
-                let mut dep_outputs = BTreeMap::new();
-                for dep in &node.dependencies {
-                    if let Some(out) = plan.get_node(dep).and_then(|d| d.output.clone()) {
-                        dep_outputs.insert(dep.clone(), out);
-                    }
-                }
-
-                let _ = self.mailbox.send(
-                    &run_id,
-                    "coordinator",
-                    &task_id,
-                    task_gen,
-                    MailboxMessageKind::TaskAssigned,
-                    json!({ "workspace": lease.working_dir().to_string_lossy() }),
-                );
-
-                let ctx = DagWorkerContext {
-                    run_id: run_id.clone(),
-                    task: node,
-                    consumer_generation: task_gen,
-                    capability: child_cap,
-                    workspace_lease: lease,
-                    dependency_outputs: dep_outputs,
-                };
-                let exec_c = Arc::clone(&worker_executor);
-                in_flight.spawn(async move {
-                    let res = exec_c.execute_node(&ctx).await;
-                    (task_id, task_gen, res)
-                });
-            }
-
-            if in_flight.is_empty() {
-                // Either all done or blocked by an upstream failure.
-                if plan.has_failures() {
-                    plan.cancel_remaining();
-                }
-                break;
-            }
-
-            let joined = tokio::select! {
-                _ = parent_capability.cancel_token().cancelled() => {
-                    in_flight.abort_all();
-                    plan.cancel_remaining();
-                    break;
-                }
-                next = in_flight.join_next() => next,
-            };
-
-            let Some(join_res) = joined else {
-                break;
-            };
-            match join_res {
-                Ok((task_id, task_gen, Ok(output))) => {
-                    plan.complete_task(&task_id, task_gen, output.clone())?;
-                    let _ = self.mailbox.send(
-                        &run_id,
-                        &task_id,
-                        "coordinator",
-                        task_gen,
-                        MailboxMessageKind::Completed,
-                        output,
-                    );
-                }
-                Ok((task_id, task_gen, Err(err_msg))) => {
-                    plan.fail_task(&task_id, task_gen, err_msg.clone())?;
-                    let _ = self.mailbox.send(
-                        &run_id,
-                        &task_id,
-                        "coordinator",
-                        task_gen,
-                        MailboxMessageKind::Failed,
-                        json!({ "error": err_msg }),
-                    );
-                }
-                Err(join_err) => {
-                    plan.cancel_remaining();
-                    let _ = self.mailbox.send(
-                        &run_id,
-                        "runtime",
-                        "coordinator",
-                        generation,
-                        MailboxMessageKind::Failed,
-                        json!({ "error": join_err.to_string() }),
-                    );
-                    break;
-                }
-            }
-        }
-
-        let mut node_statuses = BTreeMap::new();
-        let mut node_outputs = BTreeMap::new();
-        let mut node_errors = BTreeMap::new();
-        for (id, node) in plan.nodes() {
-            node_statuses.insert(id.clone(), node.status);
-            if let Some(out) = &node.output {
-                node_outputs.insert(id.clone(), out.clone());
-            }
-            if let Some(err) = &node.error {
-                node_errors.insert(id.clone(), err.clone());
-            }
-        }
-
-        let mailbox_messages = self.mailbox.drain_inbox(&run_id, "coordinator");
-        Ok(DagRunReport {
-            run_id,
-            consumer_generation: plan.consumer_generation(),
-            node_statuses,
-            node_outputs,
-            node_errors,
-            mailbox_messages,
         })
     }
 }

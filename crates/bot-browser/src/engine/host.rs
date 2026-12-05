@@ -2,7 +2,7 @@
 //! (`AF_UNIX` on Unix, `uds_windows` on Windows), NDJSON wire dispatch, tab state store,
 //! CDP async request correlation, and reactive UI change notifications matching OpenCode (`client/`, `transport.rs`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -57,6 +57,12 @@ const LISTEN_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_HANDSHAKE_LINE_BYTES: usize = 64 * 1024;
 /// Upper bound on a single NDJSON engine IPC line (accommodates 4K Retina base64 CpuFrames while capping OOM).
 const MAX_ENGINE_WIRE_LINE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum queued `CefHostUiEvent` entries retained when no UI consumer drains them (prevents headless OOM).
+const MAX_PENDING_UI_EVENTS: usize = 256;
+/// Upper bound on decoded raw BGRA `CpuFrame` size (64 MiB covers 4K+ RGBA/BGRA frames).
+const MAX_CPU_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on base64-encoded clipboard image payloads decoded from the sidecar.
+const MAX_COPIED_IMAGE_B64_BYTES: usize = 48 * 1024 * 1024;
 
 /// Viewport logical width (in pt) below which narrow split-panel pages automatically scale down
 /// slightly so desktop pages with `min-width: 400px` (such as `google.com`) fit edge-to-edge
@@ -282,7 +288,7 @@ struct InnerState {
     share_sign_ins: bool,
     pending_opens: Vec<(u64, String)>,
     pending_requests: HashMap<u64, PendingRequest>,
-    ui_events: Vec<CefHostUiEvent>,
+    ui_events: VecDeque<CefHostUiEvent>,
     site_zoom: SiteZoomStore,
     site_permissions: SitePermissions,
     conn: Option<ConnectionHandle>,
@@ -297,6 +303,13 @@ struct InnerState {
 }
 
 impl InnerState {
+    fn push_ui_event(&mut self, event: CefHostUiEvent) {
+        if self.ui_events.len() >= MAX_PENDING_UI_EVENTS {
+            self.ui_events.pop_front();
+        }
+        self.ui_events.push_back(event);
+    }
+
     fn remember_tab_snapshot(&mut self, tab_id: u64, url: String, agent_driven: bool) {
         if self.last_known_tab_urls.len() >= 64 && !self.last_known_tab_urls.contains_key(&tab_id) {
             if let Some(&oldest_key) = self.last_known_tab_urls.keys().next() {
@@ -459,7 +472,7 @@ impl CefEngineHost {
                 share_sign_ins: false,
                 pending_opens: Vec::new(),
                 pending_requests: HashMap::new(),
-                ui_events: Vec::new(),
+                ui_events: VecDeque::new(),
                 site_zoom,
                 site_permissions,
                 conn: None,
@@ -637,7 +650,7 @@ impl CefEngineHost {
     pub fn drain_ui_events(&self) -> Vec<CefHostUiEvent> {
         self.inner
             .lock()
-            .map(|mut g| std::mem::take(&mut g.ui_events))
+            .map(|mut g| g.ui_events.drain(..).collect())
             .unwrap_or_default()
     }
 
@@ -1217,7 +1230,7 @@ impl CefEngineHost {
             let pid = proc_child.id();
             if let Some(stdout) = proc_child.stdout.take() {
                 let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
-                thread::Builder::new()
+                if let Err(e) = thread::Builder::new()
                     .name("fabushi-browser-handshake".into())
                     .spawn(move || {
                         let mut reader = BufReader::new(stdout);
@@ -1243,7 +1256,14 @@ impl CefEngineHost {
                             }
                         }
                     })
-                    .map_err(|e| Fault::Launch(e.to_string()))?;
+                {
+                    let _ = proc_child.kill();
+                    let _ = proc_child.wait();
+                    let _ = std::fs::remove_file(&sock_path);
+                    let fault = Fault::Launch(e.to_string());
+                    self.set_failed_for_gen(generation, fault.clone(), None);
+                    return Err(fault);
+                }
 
                 match ready_rx.recv_timeout(LISTEN_TIMEOUT) {
                     Ok(Ok(())) => {
@@ -1331,7 +1351,19 @@ impl CefEngineHost {
                 fault
             })?;
 
-        let reader_stream = stream.try_clone().map_err(|e| Fault::Launch(e.to_string()))?;
+        let reader_stream = match stream.try_clone() {
+            Ok(cloned) => cloned,
+            Err(e) => {
+                if let Some(ref mut c) = child {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                let _ = std::fs::remove_file(&sock_path);
+                let fault = Fault::Launch(e.to_string());
+                self.set_failed_for_gen(generation, fault.clone(), None);
+                return Err(fault);
+            }
+        };
 
         #[cfg(target_os = "macos")]
         let (mach_service, mach_receiver) = {
@@ -1366,15 +1398,25 @@ impl CefEngineHost {
         });
         let _ = outbox_tx.send(HostMsg::SetColorScheme { dark: dark_mode });
 
-        // Writer thread
+        // Writer thread: propagate write failures to `handle_disconnect` so in-flight RPCs fail
+        // immediately instead of hanging until their 30s timeout expires.
+        let host_for_writer = Arc::clone(self);
         let writer_thread = thread::Builder::new()
             .name("fabushi-browser-writer".into())
             .spawn(move || {
                 let mut stream = stream;
+                let mut write_failed = false;
                 while let Ok(msg) = outbox_rx.recv() {
                     if let Ok(mut line) = serde_json::to_string(&msg) {
                         line.push('\n');
-                        if stream.write_all(line.as_bytes()).is_err() {
+                        if let Err(err) = stream.write_all(line.as_bytes()) {
+                            tracing::warn!(
+                                generation,
+                                phase = "engine_ipc_writer",
+                                error = %err,
+                                "browser engine IPC writer failed; tearing down connection"
+                            );
+                            write_failed = true;
                             break;
                         }
                         let _ = stream.flush();
@@ -1382,6 +1424,9 @@ impl CefEngineHost {
                     if matches!(msg, HostMsg::Shutdown) {
                         break;
                     }
+                }
+                if write_failed {
+                    host_for_writer.handle_disconnect(generation, None);
                 }
             })
             .ok();
@@ -1515,6 +1560,17 @@ impl CefEngineHost {
             let had_conn = guard.conn.take().is_some();
             if had_conn {
                 let pending = std::mem::take(&mut guard.pending_requests);
+                let pending_count = pending.len();
+                let tabs_count = guard.tabs.len();
+                tracing::warn!(
+                    generation,
+                    phase = "engine_disconnect",
+                    pending_count,
+                    tabs_count,
+                    ended = ?ended,
+                    stderr_brief = ?stderr_brief,
+                    "CEF browser engine disconnected; failing pending RPC requests"
+                );
                 for (_, req) in pending {
                     match req {
                         PendingRequest::Cdp(tx) => {
@@ -1687,17 +1743,53 @@ impl CefEngineHost {
             bgra_b64,
         } = msg
         {
-            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&bgra_b64) {
-                if let Some(surface) = self
-                    .surfaces
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.get(&tab_id).cloned())
-                {
-                    surface.push_bgra(frame_id, width, height, raw);
+            let expected_bytes = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|px| px.checked_mul(4));
+            if let Some(expected) = expected_bytes.filter(|&n| n > 0 && n <= MAX_CPU_FRAME_BYTES) {
+                if bgra_b64.len() <= expected.saturating_mul(4) / 3 + 16 {
+                    if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&bgra_b64) {
+                        if let Some(surface) = self
+                            .surfaces
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.get(&tab_id).cloned())
+                        {
+                            surface.push_bgra(frame_id, width, height, raw);
+                        }
+                    }
+                } else {
+                    tracing::warn!(
+                        tab_id,
+                        frame_id,
+                        width,
+                        height,
+                        b64_bytes = bgra_b64.len(),
+                        "dropping oversized CpuFrame base64 payload"
+                    );
                 }
             }
             // Surface push already fires its own waker; return early without bumping state_generation.
+            return;
+        }
+
+        // Decode clipboard image payloads outside `self.inner` lock so multi-MB PNGs never stall
+        // concurrent tab/CDP calls.
+        if let EngineMsg::CopiedImage { tab_id, png_b64 } = msg {
+            if png_b64.len() <= MAX_COPIED_IMAGE_B64_BYTES {
+                if let Ok(png_bytes) = base64::engine::general_purpose::STANDARD.decode(&png_b64) {
+                    if let Ok(mut guard) = self.inner.lock() {
+                        guard.push_ui_event(CefHostUiEvent::CopiedImage { tab_id, png_bytes });
+                    }
+                    self.wake();
+                }
+            } else {
+                tracing::warn!(
+                    tab_id,
+                    b64_bytes = png_b64.len(),
+                    "dropping oversized CopiedImage payload"
+                );
+            }
             return;
         }
 
@@ -1872,7 +1964,7 @@ impl CefEngineHost {
                         if let Ok(mut map) = self.surfaces.lock() {
                             map.remove(&tab_id);
                         }
-                        guard.ui_events.push(CefHostUiEvent::TabClosedByPage {
+                        guard.push_ui_event(CefHostUiEvent::TabClosedByPage {
                             tab_id,
                             opener_tab_id,
                         });
@@ -1898,8 +1990,8 @@ impl CefEngineHost {
                         }
                     }
                 }
-                EngineMsg::CpuFrame { .. } => {
-                    unreachable!("CpuFrame is handled lock-free above");
+                EngineMsg::CpuFrame { .. } | EngineMsg::CopiedImage { .. } => {
+                    should_wake = false;
                 }
                 EngineMsg::Pong {
                     request_id,
@@ -2154,7 +2246,7 @@ impl CefEngineHost {
                             followups.push(HostMsg::FocusTab { tab_id: popup_tid });
                         }
                     }
-                    guard.ui_events.push(CefHostUiEvent::PopupOpened {
+                    guard.push_ui_event(CefHostUiEvent::PopupOpened {
                         opener_tab_id: tab_id,
                         url,
                         background,
@@ -2183,9 +2275,7 @@ impl CefEngineHost {
                             opener_url,
                         };
                         tab.passkey_refused = Some(info.clone());
-                        guard
-                            .ui_events
-                            .push(CefHostUiEvent::PasskeyRefused { tab_id, info });
+                        guard.push_ui_event(CefHostUiEvent::PasskeyRefused { tab_id, info });
                     }
                 }
                 EngineMsg::PasskeyRequest {
@@ -2195,7 +2285,7 @@ impl CefEngineHost {
                     kind,
                     options_json,
                 } => {
-                    guard.ui_events.push(CefHostUiEvent::PasskeyRequested {
+                    guard.push_ui_event(CefHostUiEvent::PasskeyRequested {
                         tab_id,
                         request_id,
                         origin,
@@ -2217,9 +2307,10 @@ impl CefEngineHost {
                         tab.inspecting = active;
                         if let Some(el) = picked {
                             tab.picked_element = Some(el.clone());
-                            guard
-                                .ui_events
-                                .push(CefHostUiEvent::PickedElement { tab_id, element: el });
+                            guard.push_ui_event(CefHostUiEvent::PickedElement {
+                                tab_id,
+                                element: el,
+                            });
                         }
                     }
                 }
@@ -2256,9 +2347,7 @@ impl CefEngineHost {
                         }
                     }
                     upsert_recent_download(&mut guard.recent_downloads, file.clone());
-                    guard
-                        .ui_events
-                        .push(CefHostUiEvent::DownloadUpdated { tab_id, file });
+                    guard.push_ui_event(CefHostUiEvent::DownloadUpdated { tab_id, file });
                 }
                 EngineMsg::DownloadSaveRequest {
                     tab_id,
@@ -2324,7 +2413,7 @@ impl CefEngineHost {
                                 });
                             }
                         }
-                        guard.ui_events.push(CefHostUiEvent::DownloadSaveRequested {
+                        guard.push_ui_event(CefHostUiEvent::DownloadSaveRequested {
                             tab_id,
                             id,
                             name,
@@ -2349,22 +2438,10 @@ impl CefEngineHost {
                     if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.unsupported_video = Some(info.clone());
                     }
-                    guard
-                        .ui_events
-                        .push(CefHostUiEvent::UnsupportedVideoDetected { tab_id, info });
+                    guard.push_ui_event(CefHostUiEvent::UnsupportedVideoDetected { tab_id, info });
                 }
                 EngineMsg::CopiedText { tab_id, text } => {
-                    guard
-                        .ui_events
-                        .push(CefHostUiEvent::CopiedText { tab_id, text });
-                }
-                EngineMsg::CopiedImage { tab_id, png_b64 } => {
-                    if let Ok(png_bytes) = base64::engine::general_purpose::STANDARD.decode(&png_b64)
-                    {
-                        guard
-                            .ui_events
-                            .push(CefHostUiEvent::CopiedImage { tab_id, png_bytes });
-                    }
+                    guard.push_ui_event(CefHostUiEvent::CopiedText { tab_id, text });
                 }
                 EngineMsg::CdpResponse {
                     request_id,
@@ -4314,8 +4391,35 @@ impl CefEngineHost {
         true
     }
 
-    /// Sends a lightweight Ping heartbeat to the CEF main thread and awaits Pong within `timeout`.
-    pub async fn ping_async(&self, timeout: Duration) -> Result<(usize, usize), String> {
+    /// Registers a pending request with an RAII cancellation guard, dispatches `msg`, and awaits
+    /// the correlated oneshot response with bounded `timeout`.
+    ///
+    /// Dropping or cancelling the returned future mid-flight automatically removes `request_id`
+    /// from `pending_requests`, eliminating map leaks on caller cancellation or `tokio::select!`.
+    async fn send_rpc_request<T>(
+        &self,
+        op_name: &str,
+        timeout: Duration,
+        track_cdp_timeout: bool,
+        build_pending: impl FnOnce(oneshot::Sender<Result<T, String>>) -> PendingRequest,
+        build_msg: impl FnOnce(u64) -> HostMsg,
+    ) -> Result<T, String> {
+        struct PendingRequestGuard<'a> {
+            inner: &'a Mutex<InnerState>,
+            request_id: u64,
+            armed: bool,
+        }
+        impl Drop for PendingRequestGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.pending_requests.remove(&self.request_id);
+                    }
+                }
+            }
+        }
+
+        let started = Instant::now();
         let request_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -4326,26 +4430,88 @@ impl CefEngineHost {
             if guard.conn.is_none() {
                 return Err("CEF browser engine is not connected".to_string());
             }
-            guard
-                .pending_requests
-                .insert(request_id, PendingRequest::Ping(tx));
+            guard.pending_requests.insert(request_id, build_pending(tx));
         }
-        if !self.send(HostMsg::Ping { request_id }) {
-            if let Ok(mut g) = self.inner.lock() {
-                g.pending_requests.remove(&request_id);
-            }
-            return Err("failed sending Ping to CEF browser engine".to_string());
+        let mut req_guard = PendingRequestGuard {
+            inner: &self.inner,
+            request_id,
+            armed: true,
+        };
+
+        if !self.send(build_msg(request_id)) {
+            tracing::warn!(
+                phase = "engine_rpc_send",
+                op = op_name,
+                request_id,
+                "failed enqueueing IPC request to CEF browser engine"
+            );
+            return Err(format!("failed sending {op_name} to CEF browser engine"));
         }
+
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err("Ping response channel closed".to_string()),
-            Err(_) => {
-                if let Ok(mut g) = self.inner.lock() {
-                    g.pending_requests.remove(&request_id);
+            Ok(Ok(res)) => {
+                req_guard.armed = false;
+                if track_cdp_timeout {
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.consecutive_cdp_timeouts = 0;
+                    }
                 }
-                Err(format!("CEF engine Ping timed out after {}ms", timeout.as_millis()))
+                res
+            }
+            Ok(Err(_)) => {
+                req_guard.armed = false;
+                tracing::warn!(
+                    phase = "engine_rpc_channel_closed",
+                    op = op_name,
+                    request_id,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "CEF engine RPC response channel closed before reply"
+                );
+                Err(format!("{op_name} response channel closed"))
+            }
+            Err(_) => {
+                let consecutive = if track_cdp_timeout {
+                    self.inner
+                        .lock()
+                        .map(|mut g| {
+                            g.pending_requests.remove(&request_id);
+                            g.consecutive_cdp_timeouts =
+                                g.consecutive_cdp_timeouts.saturating_add(1);
+                            g.consecutive_cdp_timeouts
+                        })
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                if track_cdp_timeout {
+                    req_guard.armed = false;
+                }
+                tracing::warn!(
+                    phase = "engine_rpc_timeout",
+                    op = op_name,
+                    request_id,
+                    timeout_ms = timeout.as_millis() as u64,
+                    consecutive_cdp_timeouts = consecutive,
+                    "CEF engine RPC timed out"
+                );
+                Err(format!(
+                    "{op_name} timed out after {}ms",
+                    timeout.as_millis()
+                ))
             }
         }
+    }
+
+    /// Sends a lightweight Ping heartbeat to the CEF main thread and awaits Pong within `timeout`.
+    pub async fn ping_async(&self, timeout: Duration) -> Result<(usize, usize), String> {
+        self.send_rpc_request(
+            "CEF engine Ping",
+            timeout,
+            false,
+            PendingRequest::Ping,
+            |request_id| HostMsg::Ping { request_id },
+        )
+        .await
     }
 
     /// Restarts the browser engine sidecar and waits up to 15s for it to become Ready again.
@@ -4548,6 +4714,37 @@ impl CefEngineHost {
             .and_then(|guard| guard.tab_sandboxes.get(&tab_id).cloned())
     }
 
+    fn prepare_sandboxed_file_transfer(
+        &self,
+        op_name: &str,
+        tab_id: u64,
+        verified_paths: &[PathBuf],
+    ) -> Result<StagedCefUploads, String> {
+        let (profile_dir, sandbox, tab_url) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| "engine mutex poisoned".to_string())?;
+            if guard.conn.is_none() {
+                return Err("CEF browser engine is not connected".to_string());
+            }
+            let sandbox = guard.tab_sandboxes.get(&tab_id).cloned().ok_or_else(|| {
+                format!("refusing CEF {op_name}: no SessionSandbox bound to tab {tab_id}")
+            })?;
+            let tab_url = guard
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .map(|t| t.url.clone())
+                .unwrap_or_default();
+            (guard.profile_dir.clone(), sandbox, tab_url)
+        };
+
+        let contained_paths = verify_cef_tab_sandbox_upload(&sandbox, &tab_url, verified_paths)?;
+        let stage_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        stage_files_for_cef_tab(&profile_dir, tab_id, stage_id, &contained_paths)
+    }
+
     /// Stages physically verified sandbox files into `<profile>/opencode-page-uploads/<tab_id>/`
     /// and invokes `HostMsg::UploadFiles` over the CEF sidecar wire protocol, cleaning up staging
     /// artifacts immediately afterward.
@@ -4563,88 +4760,24 @@ impl CefEngineHost {
         session_id: Option<String>,
         frame_id: Option<String>,
     ) -> Result<Value, String> {
-        let request_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        let (profile_dir, sandbox, tab_url) = {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| "engine mutex poisoned".to_string())?;
-            if guard.conn.is_none() {
-                return Err("CEF browser engine is not connected".to_string());
-            }
-            let sandbox = guard.tab_sandboxes.get(&tab_id).cloned().ok_or_else(|| {
-                format!(
-                    "refusing CEF UploadFiles: no SessionSandbox bound to tab {tab_id}"
-                )
-            })?;
-            let tab_url = guard
-                .tabs
-                .iter()
-                .find(|t| t.id == tab_id)
-                .map(|t| t.url.clone())
-                .unwrap_or_default();
-            let dir = guard.profile_dir.clone();
-            guard
-                .pending_requests
-                .insert(request_id, PendingRequest::Cdp(tx));
-            (dir, sandbox, tab_url)
-        };
-
-        let contained_paths = match verify_cef_tab_sandbox_upload(&sandbox, &tab_url, verified_paths)
-        {
-            Ok(paths) => paths,
-            Err(err) => {
-                if let Ok(mut g) = self.inner.lock() {
-                    g.pending_requests.remove(&request_id);
-                }
-                return Err(err);
-            }
-        };
-
-        let staged =
-            match stage_files_for_cef_tab(&profile_dir, tab_id, request_id, &contained_paths) {
-                Ok(s) => s,
-                Err(err) => {
-                    if let Ok(mut g) = self.inner.lock() {
-                        g.pending_requests.remove(&request_id);
-                    }
-                    return Err(err);
-                }
-            };
-
-        let sent = self.send(HostMsg::UploadFiles {
-            tab_id,
-            request_id,
-            backend_node_id,
-            files: staged.file_strings(),
-            session_id,
-            frame_id,
-        });
-        if !sent {
-            if let Ok(mut g) = self.inner.lock() {
-                g.pending_requests.remove(&request_id);
-            }
-            drop(staged);
-            return Err("failed sending UploadFiles to CEF browser engine".to_string());
-        }
-
-        let res = match tokio::time::timeout(Duration::from_secs(30), rx).await {
-            Ok(Ok(res)) => {
-                if let Ok(mut g) = self.inner.lock() {
-                    g.consecutive_cdp_timeouts = 0;
-                }
-                res
-            }
-            Ok(Err(_)) => Err("UploadFiles response channel closed".to_string()),
-            Err(_) => {
-                if let Ok(mut g) = self.inner.lock() {
-                    g.pending_requests.remove(&request_id);
-                    g.consecutive_cdp_timeouts = g.consecutive_cdp_timeouts.saturating_add(1);
-                }
-                Err("UploadFiles timed out after 30s".to_string())
-            }
-        };
+        let staged = self.prepare_sandboxed_file_transfer("UploadFiles", tab_id, verified_paths)?;
+        let files = staged.file_strings();
+        let res = self
+            .send_rpc_request(
+                "UploadFiles",
+                Duration::from_secs(30),
+                true,
+                PendingRequest::Cdp,
+                |request_id| HostMsg::UploadFiles {
+                    tab_id,
+                    request_id,
+                    backend_node_id,
+                    files,
+                    session_id,
+                    frame_id,
+                },
+            )
+            .await;
         drop(staged);
         res
     }
@@ -4662,85 +4795,28 @@ impl CefEngineHost {
         y: f64,
         verified_paths: &[PathBuf],
     ) -> Result<Value, String> {
-        let request_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        let (profile_dir, sandbox, tab_url) = {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| "engine mutex poisoned".to_string())?;
-            if guard.conn.is_none() {
-                return Err("CEF browser engine is not connected".to_string());
-            }
-            let sandbox = guard.tab_sandboxes.get(&tab_id).cloned().ok_or_else(|| {
-                format!("refusing CEF DropFiles: no SessionSandbox bound to tab {tab_id}")
-            })?;
-            let tab_url = guard
-                .tabs
-                .iter()
-                .find(|t| t.id == tab_id)
-                .map(|t| t.url.clone())
-                .unwrap_or_default();
-            let dir = guard.profile_dir.clone();
-            guard
-                .pending_requests
-                .insert(request_id, PendingRequest::Cdp(tx));
-            (dir, sandbox, tab_url)
-        };
-
-        let contained_paths = match verify_cef_tab_sandbox_upload(&sandbox, &tab_url, verified_paths)
-        {
-            Ok(paths) => paths,
-            Err(err) => {
-                if let Ok(mut g) = self.inner.lock() {
-                    g.pending_requests.remove(&request_id);
-                }
-                return Err(err);
-            }
-        };
-
-        let staged =
-            match stage_files_for_cef_tab(&profile_dir, tab_id, request_id, &contained_paths) {
-                Ok(s) => s,
-                Err(err) => {
-                    if let Ok(mut g) = self.inner.lock() {
-                        g.pending_requests.remove(&request_id);
-                    }
-                    return Err(err);
-                }
-            };
-
-        let sent = self.send(HostMsg::DropFiles {
-            tab_id,
-            request_id,
-            x,
-            y,
-            files: staged.file_strings(),
-        });
-        if !sent {
-            if let Ok(mut g) = self.inner.lock() {
-                g.pending_requests.remove(&request_id);
-            }
-            drop(staged);
-            return Err("failed sending DropFiles to CEF browser engine".to_string());
+        if !x.is_finite() || !y.is_finite() {
+            return Err(format!(
+                "CEF DropFiles requires finite coordinates, got x={x}, y={y}"
+            ));
         }
-
-        let res = match tokio::time::timeout(Duration::from_secs(30), rx).await {
-            Ok(Ok(res)) => {
-                if let Ok(mut g) = self.inner.lock() {
-                    g.consecutive_cdp_timeouts = 0;
-                }
-                res
-            }
-            Ok(Err(_)) => Err("DropFiles response channel closed".to_string()),
-            Err(_) => {
-                if let Ok(mut g) = self.inner.lock() {
-                    g.pending_requests.remove(&request_id);
-                    g.consecutive_cdp_timeouts = g.consecutive_cdp_timeouts.saturating_add(1);
-                }
-                Err("DropFiles timed out after 30s".to_string())
-            }
-        };
+        let staged = self.prepare_sandboxed_file_transfer("DropFiles", tab_id, verified_paths)?;
+        let files = staged.file_strings();
+        let res = self
+            .send_rpc_request(
+                "DropFiles",
+                Duration::from_secs(30),
+                true,
+                PendingRequest::Cdp,
+                |request_id| HostMsg::DropFiles {
+                    tab_id,
+                    request_id,
+                    x,
+                    y,
+                    files,
+                },
+            )
+            .await;
         drop(staged);
         res
     }
@@ -4752,23 +4828,18 @@ impl CefEngineHost {
         method: &str,
         params: Value,
     ) -> Result<Value, String> {
-        let request_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
         let has_explicit_context_id = params
             .get("contextId")
             .and_then(|v| v.as_i64())
             .is_some();
         let use_typed = {
-            let mut guard = self
+            let guard = self
                 .inner
                 .lock()
                 .map_err(|_| "engine mutex poisoned".to_string())?;
             if guard.conn.is_none() {
                 return Err("CEF browser engine is not connected".to_string());
             }
-            guard
-                .pending_requests
-                .insert(request_id, PendingRequest::Cdp(tx));
             // `HostMsg::TypedCdpCall` in `apps/browser-engine` requires a ledger-verified integer
             // `contextId` for `Runtime.evaluate`, whereas `HostMsg::CdpCall` enforces the full
             // `browser_policy::check_cdp` allow-list + extension isolation + `InputGuard` without
@@ -4776,182 +4847,82 @@ impl CefEngineHost {
             guard.caps.agent_tools && has_explicit_context_id
         };
 
-        let sent = if use_typed {
-            self.send(HostMsg::TypedCdpCall {
-                tab_id,
-                request_id,
-                method: method.to_owned(),
-                params,
-                session_id: None,
-                frame_id: None,
-            })
-        } else {
-            self.send(HostMsg::CdpCall {
-                tab_id,
-                request_id,
-                method: method.to_owned(),
-                params,
-                session_id: None,
-            })
-        };
-        if !sent {
-            if let Ok(mut g) = self.inner.lock() {
-                g.pending_requests.remove(&request_id);
-            }
-            return Err("failed sending CDP call to CEF browser engine".to_string());
-        }
-
-        match tokio::time::timeout(Duration::from_secs(30), rx).await {
-            Ok(Ok(res)) => {
-                if let Ok(mut g) = self.inner.lock() {
-                    g.consecutive_cdp_timeouts = 0;
+        let op_label = format!("CDP call '{method}'");
+        let method_owned = method.to_owned();
+        self.send_rpc_request(
+            &op_label,
+            Duration::from_secs(30),
+            true,
+            PendingRequest::Cdp,
+            |request_id| {
+                if use_typed {
+                    HostMsg::TypedCdpCall {
+                        tab_id,
+                        request_id,
+                        method: method_owned,
+                        params,
+                        session_id: None,
+                        frame_id: None,
+                    }
+                } else {
+                    HostMsg::CdpCall {
+                        tab_id,
+                        request_id,
+                        method: method_owned,
+                        params,
+                        session_id: None,
+                    }
                 }
-                res
-            }
-            Ok(Err(_)) => Err("CDP response channel closed".to_string()),
-            Err(_) => {
-                if let Ok(mut g) = self.inner.lock() {
-                    g.pending_requests.remove(&request_id);
-                    g.consecutive_cdp_timeouts = g.consecutive_cdp_timeouts.saturating_add(1);
-                }
-                Err(format!("CDP call '{method}' timed out after 30s"))
-            }
-        }
+            },
+        )
+        .await
     }
 
     pub async fn query_site_cookies_async(&self, tab_id: u64) -> Result<usize, String> {
-        let request_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| "engine mutex poisoned".to_string())?;
-            if guard.conn.is_none() {
-                return Err("CEF browser engine is not connected".to_string());
-            }
-            guard
-                .pending_requests
-                .insert(request_id, PendingRequest::SiteCookies(tx));
-        }
-        if !self.send(HostMsg::SiteCookies { tab_id, request_id }) {
-            if let Ok(mut g) = self.inner.lock() {
-                g.pending_requests.remove(&request_id);
-            }
-            return Err("failed sending SiteCookies".to_string());
-        }
-        match tokio::time::timeout(Duration::from_secs(5), rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err("SiteCookies channel dropped".to_string()),
-            Err(_) => {
-                if let Ok(mut g) = self.inner.lock() {
-                    g.pending_requests.remove(&request_id);
-                }
-                Err("SiteCookies timed out".to_string())
-            }
-        }
+        self.send_rpc_request(
+            "SiteCookies",
+            Duration::from_secs(5),
+            false,
+            PendingRequest::SiteCookies,
+            |request_id| HostMsg::SiteCookies { tab_id, request_id },
+        )
+        .await
     }
 
     pub async fn clear_site_async(&self, tab_id: u64) -> Result<bool, String> {
-        let request_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| "engine mutex poisoned".to_string())?;
-            if guard.conn.is_none() {
-                return Err("CEF browser engine is not connected".to_string());
-            }
-            guard
-                .pending_requests
-                .insert(request_id, PendingRequest::ProfileAction(tx));
-        }
-        if !self.send(HostMsg::ClearSite { tab_id, request_id }) {
-            if let Ok(mut g) = self.inner.lock() {
-                g.pending_requests.remove(&request_id);
-            }
-            return Err("failed sending ClearSite".to_string());
-        }
-        match tokio::time::timeout(Duration::from_secs(35), rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err("ClearSite channel dropped".to_string()),
-            Err(_) => {
-                if let Ok(mut g) = self.inner.lock() {
-                    g.pending_requests.remove(&request_id);
-                }
-                Err("ClearSite timed out".to_string())
-            }
-        }
+        self.send_rpc_request(
+            "ClearSite",
+            Duration::from_secs(35),
+            false,
+            PendingRequest::ProfileAction,
+            |request_id| HostMsg::ClearSite { tab_id, request_id },
+        )
+        .await
     }
 
     pub async fn clear_site_cache_async(&self, tab_id: u64) -> Result<bool, String> {
-        let request_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| "engine mutex poisoned".to_string())?;
-            if guard.conn.is_none() {
-                return Err("CEF browser engine is not connected".to_string());
-            }
-            guard
-                .pending_requests
-                .insert(request_id, PendingRequest::ProfileAction(tx));
-        }
-        if !self.send(HostMsg::ClearSiteCache { tab_id, request_id }) {
-            if let Ok(mut g) = self.inner.lock() {
-                g.pending_requests.remove(&request_id);
-            }
-            return Err("failed sending ClearSiteCache".to_string());
-        }
-        match tokio::time::timeout(Duration::from_secs(35), rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err("ClearSiteCache channel dropped".to_string()),
-            Err(_) => {
-                if let Ok(mut g) = self.inner.lock() {
-                    g.pending_requests.remove(&request_id);
-                }
-                Err("ClearSiteCache timed out".to_string())
-            }
-        }
+        self.send_rpc_request(
+            "ClearSiteCache",
+            Duration::from_secs(35),
+            false,
+            PendingRequest::ProfileAction,
+            |request_id| HostMsg::ClearSiteCache { tab_id, request_id },
+        )
+        .await
     }
 
     pub async fn list_profile_cookies_async(&self) -> Result<Vec<WireCookie>, String> {
-        let request_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| "engine mutex poisoned".to_string())?;
-            if guard.conn.is_none() {
-                return Err("CEF browser engine is not connected".to_string());
-            }
-            guard
-                .pending_requests
-                .insert(request_id, PendingRequest::ProfileCookies(tx));
-        }
-        if !self.send(HostMsg::ProfileCookiesList {
-            request_id,
-            partition: None,
-        }) {
-            if let Ok(mut g) = self.inner.lock() {
-                g.pending_requests.remove(&request_id);
-            }
-            return Err("failed sending ProfileCookiesList".to_string());
-        }
-        match tokio::time::timeout(Duration::from_secs(10), rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err("ProfileCookiesList channel dropped".to_string()),
-            Err(_) => {
-                if let Ok(mut g) = self.inner.lock() {
-                    g.pending_requests.remove(&request_id);
-                }
-                Err("ProfileCookiesList timed out".to_string())
-            }
-        }
+        self.send_rpc_request(
+            "ProfileCookiesList",
+            Duration::from_secs(10),
+            false,
+            PendingRequest::ProfileCookies,
+            |request_id| HostMsg::ProfileCookiesList {
+                request_id,
+                partition: None,
+            },
+        )
+        .await
     }
 
     pub async fn cookie_count_async(&self) -> Result<usize, String> {
@@ -4962,40 +4933,18 @@ impl CefEngineHost {
         &self,
         cookies: Vec<WireCookie>,
     ) -> Result<u32, String> {
-        let request_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| "engine mutex poisoned".to_string())?;
-            if guard.conn.is_none() {
-                return Err("CEF browser engine is not connected".to_string());
-            }
-            guard
-                .pending_requests
-                .insert(request_id, PendingRequest::ProfileCookiesImported(tx));
-        }
-        if !self.send(HostMsg::ProfileCookiesSet {
-            request_id,
-            partition: None,
-            cookies,
-        }) {
-            if let Ok(mut g) = self.inner.lock() {
-                g.pending_requests.remove(&request_id);
-            }
-            return Err("failed sending ProfileCookiesSet".to_string());
-        }
-        match tokio::time::timeout(Duration::from_secs(10), rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err("ProfileCookiesSet channel dropped".to_string()),
-            Err(_) => {
-                if let Ok(mut g) = self.inner.lock() {
-                    g.pending_requests.remove(&request_id);
-                }
-                Err("ProfileCookiesSet timed out".to_string())
-            }
-        }
+        self.send_rpc_request(
+            "ProfileCookiesSet",
+            Duration::from_secs(10),
+            false,
+            PendingRequest::ProfileCookiesImported,
+            |request_id| HostMsg::ProfileCookiesSet {
+                request_id,
+                partition: None,
+                cookies,
+            },
+        )
+        .await
     }
 
     /// Clears all cookies, caches, site storage, and browsing history (matching OpenCode's
@@ -5011,43 +4960,29 @@ impl CefEngineHost {
         };
 
         if connected {
-            let request_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-            let (tx, rx) = oneshot::channel();
-            {
-                let mut guard = self
-                    .inner
-                    .lock()
-                    .map_err(|_| "engine mutex poisoned".to_string())?;
-                if guard.conn.is_none() {
+            let res = self
+                .send_rpc_request(
+                    "ClearProfileData",
+                    Duration::from_secs(35),
+                    false,
+                    PendingRequest::ProfileAction,
+                    |request_id| HostMsg::ClearProfileData {
+                        request_id,
+                        sites: Vec::new(),
+                    },
+                )
+                .await;
+            match res {
+                Err(ref msg) if msg == "CEF browser engine is not connected" => {
                     clear_offline_profile_storage(&profile_dir);
                     self.wake();
-                    return Ok(true);
+                    Ok(true)
                 }
-                guard
-                    .pending_requests
-                    .insert(request_id, PendingRequest::ProfileAction(tx));
+                other => {
+                    self.wake();
+                    other
+                }
             }
-            if !self.send(HostMsg::ClearProfileData {
-                request_id,
-                sites: Vec::new(),
-            }) {
-                if let Ok(mut g) = self.inner.lock() {
-                    g.pending_requests.remove(&request_id);
-                }
-                return Err("failed sending ClearProfileData".to_string());
-            }
-            let res = match tokio::time::timeout(Duration::from_secs(35), rx).await {
-                Ok(Ok(r)) => r,
-                Ok(Err(_)) => Err("ClearProfileData channel dropped".to_string()),
-                Err(_) => {
-                    if let Ok(mut g) = self.inner.lock() {
-                        g.pending_requests.remove(&request_id);
-                    }
-                    Err("ClearProfileData timed out".to_string())
-                }
-            };
-            self.wake();
-            res
         } else {
             clear_offline_profile_storage(&profile_dir);
             self.wake();

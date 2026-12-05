@@ -3,22 +3,26 @@
 //! `packages/ui/src/features/agents/{agent-avatar-mood.ts,AgentAvatar.tsx}`,
 //! `packages/contracts/src/{ipc-agent-identity.ts,avatar-images.ts}`, and `@norbert_bodziony/bloub@0.7.0`.
 
-use std::collections::{BTreeMap, HashSet};
-use std::sync::LazyLock;
+use std::fmt;
 
-use regex::Regex;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use thiserror::Error;
+use serde::{Deserialize, Serialize};
 
-use super::limits::AVATAR_IMAGE_LIMITS;
-
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AvatarContractError {
-    #[error("No avatar seed draws this face.")]
     NoSeedForFace,
-    #[error("Invalid avatar hue: {0}")]
     InvalidHue(u16),
 }
+
+impl fmt::Display for AvatarContractError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSeedForFace => f.write_str("No avatar seed draws this face."),
+            Self::InvalidHue(h) => write!(f, "Invalid avatar hue: {h}"),
+        }
+    }
+}
+
+impl std::error::Error for AvatarContractError {}
 
 pub const FNV1A_32_OFFSET_BASIS: u32 = 0x811c_9dc5;
 pub const FNV1A_32_PRIME: u32 = 0x0100_0193;

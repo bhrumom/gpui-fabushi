@@ -307,8 +307,17 @@ impl FabushiHarnessService {
     /// Synchronizes persisted MCP server descriptors & tools from SQLite into [`FabushiMcpHub`]
     /// and [`FabushiToolCatalog`] strictly as `Deferred` tools.
     pub fn sync_mcp_servers_from_db(&self, db: &crate::db::ServerDatabase) -> usize {
-        let Ok(rows) = db.load_mcp_servers() else {
-            return 0;
+        let rows = match db.load_mcp_servers() {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(
+                    phase = "harness_sync_mcp",
+                    error_code = "mcp_db_load_failed",
+                    error = %err,
+                    "Failed loading persisted MCP servers from SQLite during harness sync"
+                );
+                return 0;
+            }
         };
         let mut catalog = self.tool_catalog.write();
         let mut added = 0usize;
@@ -323,28 +332,58 @@ impl FabushiHarnessService {
                 descriptor.endpoint = Some(endpoint);
             }
             let mut registered_tools = Vec::new();
-            if let Ok(defs) =
-                serde_json::from_value::<Vec<gpui_telegram_agent::McpToolDefinition>>(tools_val)
-            {
-                for def in defs {
-                    let schema: Value = serde_json::from_str(&def.input_schema_json)
-                        .unwrap_or_else(|_| serde_json::json!({ "type": "object" }));
-                    registered_tools.push(McpRegisteredTool::new(
-                        def.name,
-                        &server_id,
-                        compact_summary(&def.description),
-                        def.description,
-                        schema,
-                        map_agent_risk_level(def.risk_level),
-                    ));
+            match serde_json::from_value::<Vec<gpui_telegram_agent::McpToolDefinition>>(tools_val) {
+                Ok(defs) => {
+                    for def in defs {
+                        let schema: Value = match serde_json::from_str(&def.input_schema_json) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                tracing::warn!(
+                                    server_id = %server_id,
+                                    tool = %def.name,
+                                    phase = "harness_sync_mcp",
+                                    error_code = "mcp_tool_schema_invalid_json",
+                                    error = %err,
+                                    "Persisted MCP tool input_schema_json failed to parse; using empty object schema"
+                                );
+                                serde_json::json!({ "type": "object" })
+                            }
+                        };
+                        registered_tools.push(McpRegisteredTool::new(
+                            def.name,
+                            &server_id,
+                            compact_summary(&def.description),
+                            def.description,
+                            schema,
+                            map_agent_risk_level(def.risk_level),
+                        ));
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        server_id = %server_id,
+                        phase = "harness_sync_mcp",
+                        error_code = "mcp_tools_payload_invalid",
+                        error = %err,
+                        "Skipped unparseable persisted MCP tool definitions for server"
+                    );
                 }
             }
-            if let Ok(count) = self.mcp_hub.register_server_into_catalog(
+            match self.mcp_hub.register_server_into_catalog(
                 descriptor,
                 registered_tools,
                 &mut catalog,
             ) {
-                added += count;
+                Ok(count) => added += count,
+                Err(err) => {
+                    tracing::warn!(
+                        server_id = %server_id,
+                        phase = "harness_sync_mcp",
+                        error_code = err.error_code(),
+                        error = %err,
+                        "Failed registering persisted MCP server into unified catalog"
+                    );
+                }
             }
         }
         added
@@ -723,11 +762,19 @@ impl FabushiHarnessService {
 }
 
 fn workspace_init_err(user_id: UserId, stage: &str, err: &dyn std::fmt::Display) -> Response {
-    tracing::error!(user_id = user_id.0, stage, error = %err, "Failed to initialize user Fabushi workspace");
-    crate::routes::err_resp(
+    tracing::error!(
+        user_id = user_id.0,
+        stage,
+        phase = "harness_workspace_init",
+        error_code = "harness_workspace_init_failed",
+        error = %err,
+        "Failed to initialize user Fabushi workspace"
+    );
+    crate::routes::err_resp_with_hint(
         StatusCode::INTERNAL_SERVER_ERROR,
         "harness_workspace_init_failed",
         &format!("Failed to initialize user Fabushi workspace ({stage}): {err}"),
+        "Check disk space and write permissions under FABUSHI_DATA_DIR and inspect logs by `x-request-id`.",
     )
 }
 

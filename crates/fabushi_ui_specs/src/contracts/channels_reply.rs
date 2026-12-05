@@ -1,19 +1,15 @@
 //! Channel reply, routing, and validation helpers.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
-use serde::ser::SerializeMap;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use sha2::{Digest, Sha256};
+use serde::{Deserialize, Serialize};
+
+use crate::std_util::{format_uuid, sha256_slices};
 
 use super::avatar::AvatarHue;
 use super::channels_core::*;
-use super::channels_ext::*;
 use super::conversation::ConversationMessageStatus;
-use super::limits::{
-    ContractError, INPUT_LIMITS, double_option, is_bounded_string, is_identifier, is_iso_timestamp,
-    non_null_option, utf16_len,
-};
+use super::limits::{double_option, non_null_option, utf16_len};
 use super::routines::{RoutineLimitPolicy, RoutineMissedPolicy, RoutineSchedule};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,13 +321,12 @@ pub struct UpdateChannelToolInput {
 
 /// Deterministic UUIDv8-style channel ID from `sha256("create_channel:" + idempotency_key)` (`channel-agent-tools.ts:L187-L192`).
 pub fn deterministic_create_channel_id(idempotency_key: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"create_channel:");
-    hasher.update(idempotency_key.as_bytes());
-    let mut bytes: [u8; 16] = hasher.finalize()[..16].try_into().expect("16 bytes");
+    let digest = sha256_slices(&[b"create_channel:", idempotency_key.as_bytes()]);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
     bytes[6] = (bytes[6] & 0x0f) | 0x80;
     bytes[8] = (bytes[8] & 0x0f) | 0xa0;
-    uuid::Uuid::from_bytes(bytes).to_string()
+    format_uuid(bytes)
 }
 
 pub fn strip_memory_bracket_id(raw: &str) -> &str {

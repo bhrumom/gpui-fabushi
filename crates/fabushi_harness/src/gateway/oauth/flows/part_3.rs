@@ -1,11 +1,29 @@
 use super::*;
 
+const MAX_AUTH_COMMAND_STDOUT_BYTES: u64 = 64 * 1024;
+const MAX_AUTH_COMMAND_STDERR_LINE_BYTES: usize = 4 * 1024;
+
+fn kill_auth_command_tree(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        if let Ok(pgid) = libc::pid_t::try_from(pid) {
+            if pgid > 0 {
+                // SAFETY: command spawned with `process_group(0)`.
+                unsafe {
+                    let _ = libc::killpg(pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    let _ = child.start_kill();
+}
+
 impl OAuthAttemptManager {
     /// Spawns a real OS subprocess for `ConnectMethodKind::Command`:
     /// - `Stdio::null()` stdin
-    /// - Streams stderr lines incrementally into `status.message`
-    /// - Captures trimmed stdout on exit 0 as the resulting secret key
-    /// - Immediately kills the child process on [`Self::cancel_command_attempt`] or expiration
+    /// - Streams byte-bounded, secret-redacted stderr lines incrementally into `status.message`
+    /// - Captures bounded trimmed stdout (<= 64 KiB) on exit 0 as the resulting secret key
+    /// - Immediately kills the child process group on cancel or TTL expiration
     pub fn start_command_attempt(
         &self,
         integration_id: impl Into<String>,
@@ -15,15 +33,43 @@ impl OAuthAttemptManager {
         now_ms: i64,
         ttl_ms: Option<i64>,
     ) -> Result<CommandAttempt, AttemptError> {
+        let integration_id = integration_id.into();
+        let method_id = method_id.into();
+        if integration_id.trim().is_empty() {
+            return Err(AttemptError::CommandError(
+                "integration_id cannot be empty. Fix: pass the target Fabushi integration ID"
+                    .to_string(),
+            ));
+        }
+        if method_id.trim().is_empty() {
+            return Err(AttemptError::CommandError(
+                "method_id cannot be empty. Fix: pass the auth method ID".to_string(),
+            ));
+        }
         let Some((program, args)) = command.split_first() else {
             return Err(AttemptError::CommandError(
-                "auth command cannot be empty".to_string(),
+                "auth command cannot be empty. Fix: pass [program, arg1, ...]".to_string(),
             ));
         };
-        if program.trim().is_empty() {
+        if program.trim().is_empty() || program.contains('\0') {
             return Err(AttemptError::CommandError(
-                "auth command program cannot be empty".to_string(),
+                "auth command program cannot be empty or contain NUL bytes. Fix: provide a valid executable path".to_string(),
             ));
+        }
+        if args.iter().any(|a| a.contains('\0')) {
+            return Err(AttemptError::CommandError(
+                "auth command args cannot contain NUL bytes".to_string(),
+            ));
+        }
+        for key in env_overrides.keys() {
+            let valid = !key.is_empty()
+                && !key.starts_with(|c: char| c.is_ascii_digit())
+                && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if !valid {
+                return Err(AttemptError::CommandError(format!(
+                    "invalid POSIX env var name `{key}` in env_overrides (expected `^[A-Za-z_][A-Za-z0-9_]*$`)"
+                )));
+            }
         }
 
         let mut cmd = tokio::process::Command::new(program);
@@ -32,6 +78,10 @@ impl OAuthAttemptManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
         for (k, v) in env_overrides {
             cmd.env(k, v);
         }
@@ -53,8 +103,8 @@ impl OAuthAttemptManager {
 
         let stored = StoredCommandAttempt {
             attempt_id: attempt_id.clone(),
-            integration_id: integration_id.into(),
-            method_id: method_id.into(),
+            integration_id: integration_id.clone(),
+            method_id: method_id.clone(),
             status: AttemptState::Pending,
             message: Some("Running authentication command...".to_string()),
             credential_id: None,
@@ -70,21 +120,29 @@ impl OAuthAttemptManager {
 
         let mgr = self.clone();
         let aid = attempt_id.clone();
+        let started = std::time::Instant::now();
+        let ttl_dur = std::time::Duration::from_millis(ttl as u64);
         tokio::spawn(async move {
             let mgr_err = mgr.clone();
             let aid_err = aid.clone();
             let stderr_task = tokio::spawn(async move {
                 let mut last_line = None;
                 if let Some(err_stream) = stderr_pipe {
-                    let mut lines = BufReader::new(err_stream).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let trimmed = line.trim().to_string();
-                        if !trimmed.is_empty() {
-                            last_line = Some(trimmed.clone());
+                    let mut reader = BufReader::new(err_stream);
+                    while let Ok(Some((bytes, _))) = crate::mcp::read_line_bounded_or_discard(
+                        &mut reader,
+                        MAX_AUTH_COMMAND_STDERR_LINE_BYTES,
+                    )
+                    .await
+                    {
+                        let raw = String::from_utf8_lossy(&bytes);
+                        let safe = crate::engine::p0::bounded_diag_snippet(&raw, 512);
+                        if !safe.is_empty() {
+                            last_line = Some(safe.clone());
                             if let Some(entry) = mgr_err.command_attempts.write().get_mut(&aid_err)
                                 && entry.status == AttemptState::Pending
                             {
-                                entry.message = Some(trimmed);
+                                entry.message = Some(safe);
                             }
                         }
                     }
@@ -94,23 +152,38 @@ impl OAuthAttemptManager {
 
             let stdout_task = tokio::spawn(async move {
                 let mut buf = Vec::new();
-                if let Some(mut out_stream) = stdout_pipe {
-                    let _ = out_stream.read_to_end(&mut buf).await;
+                let mut overflowed = false;
+                if let Some(out_stream) = stdout_pipe {
+                    let mut limited = out_stream.take(MAX_AUTH_COMMAND_STDOUT_BYTES + 1);
+                    let _ = limited.read_to_end(&mut buf).await;
+                    if buf.len() as u64 > MAX_AUTH_COMMAND_STDOUT_BYTES {
+                        overflowed = true;
+                        buf.clear();
+                    }
                 }
-                String::from_utf8_lossy(&buf).trim().to_string()
+                (String::from_utf8_lossy(&buf).trim().to_string(), overflowed)
             });
 
             let outcome = tokio::select! {
                 _ = &mut cancel_rx => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    kill_auth_command_tree(&mut child);
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), child.wait()).await;
                     Err("Command attempt cancelled".to_string())
+                }
+                _ = tokio::time::sleep(ttl_dur) => {
+                    kill_auth_command_tree(&mut child);
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), child.wait()).await;
+                    Err(format!("Authentication command timed out after {}ms", ttl))
                 }
                 status_res = child.wait() => {
                     match status_res {
                         Ok(exit) if exit.success() => {
-                            let secret = stdout_task.await.unwrap_or_default();
-                            if secret.is_empty() {
+                            let (secret, overflowed) = stdout_task.await.unwrap_or_default();
+                            if overflowed {
+                                Err(format!(
+                                    "Authentication command stdout exceeded {MAX_AUTH_COMMAND_STDOUT_BYTES} byte limit"
+                                ))
+                            } else if secret.is_empty() {
                                 Err("Authentication command exited 0 but emitted empty stdout".to_string())
                             } else {
                                 Ok(secret)
@@ -127,6 +200,28 @@ impl OAuthAttemptManager {
                     }
                 }
             };
+
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            match &outcome {
+                Ok(_) => tracing::info!(
+                    attempt_id = %aid,
+                    integration_id = %integration_id,
+                    method_id = %method_id,
+                    phase = "oauth_command_complete",
+                    elapsed_ms,
+                    "Authentication command attempt completed"
+                ),
+                Err(msg) => tracing::warn!(
+                    attempt_id = %aid,
+                    integration_id = %integration_id,
+                    method_id = %method_id,
+                    phase = "oauth_command_failed",
+                    elapsed_ms,
+                    error_code = "oauth_command_failed",
+                    error = %crate::engine::p0::bounded_diag_snippet(msg, 240),
+                    "Authentication command attempt failed"
+                ),
+            }
 
             let finished_at = Utc::now().timestamp_millis();
             let mut map = mgr.command_attempts.write();

@@ -999,6 +999,17 @@ pub fn import_cookies_from_chrome_sqlite(
             BotBrowserError::CookieImport(format!("failed reading Chrome cookies rows: {e}"))
         })?;
 
+    let normalized_filter = options
+        .domain_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|filter| {
+            let norm = filter.trim_start_matches('.').to_ascii_lowercase();
+            let dot = format!(".{norm}");
+            (norm, dot)
+        });
+
     let now_unix_secs = Utc::now().timestamp();
     let mut cached_aes_key: Option<Zeroizing<[u8; 16]>> = None;
     let mut used_key_provider = false;
@@ -1011,15 +1022,9 @@ pub fn import_cookies_from_chrome_sqlite(
             BotBrowserError::CookieImport(format!("failed decoding Chrome cookie row: {e}"))
         })?;
 
-        if let Some(filter) = options
-            .domain_filter
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let norm_filter = filter.trim_start_matches('.').to_ascii_lowercase();
+        if let Some((ref norm_filter, ref dot_filter)) = normalized_filter {
             let norm_host = row.host_key.trim().trim_start_matches('.').to_ascii_lowercase();
-            if norm_host != norm_filter && !norm_host.ends_with(&format!(".{norm_filter}")) {
+            if norm_host != *norm_filter && !norm_host.ends_with(dot_filter.as_str()) {
                 continue;
             }
         }
@@ -1034,8 +1039,9 @@ pub fn import_cookies_from_chrome_sqlite(
             Zeroizing::new(row.value)
         } else if row.encrypted_value.starts_with(b"v10") || row.encrypted_value.starts_with(b"v11")
         {
-            if cached_aes_key.is_none() {
-                match key_provider.chrome_safe_storage_password() {
+            let aes_key = match cached_aes_key.as_ref() {
+                Some(k) => k,
+                None => match key_provider.chrome_safe_storage_password() {
                     Ok(pw) => {
                         used_key_provider = true;
                         let mut derived = Zeroizing::new([0u8; 16]);
@@ -1045,7 +1051,7 @@ pub fn import_cookies_from_chrome_sqlite(
                             CHROME_PBKDF2_ITERATIONS,
                             &mut *derived,
                         );
-                        cached_aes_key = Some(derived);
+                        cached_aes_key.insert(derived)
                     }
                     Err(e) => {
                         if options.skip_undecryptable {
@@ -1054,10 +1060,9 @@ pub fn import_cookies_from_chrome_sqlite(
                         }
                         return Err(e);
                     }
-                }
-            }
+                },
+            };
 
-            let aes_key = cached_aes_key.as_ref().expect("just initialized");
             match decrypt_chrome_v10_cookie(
                 aes_key,
                 &row.encrypted_value[3..],

@@ -11,7 +11,7 @@ use image::ImageFormat;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::{Child, Command};
 
 use crate::cdp::{
@@ -668,10 +668,10 @@ impl TelemetryRecorder {
             0
         } else {
             let mut sorted: Vec<u64> = self.recent_steps.iter().map(|s| s.duration_ms).collect();
-            sorted.sort_unstable();
             let idx = ((sorted.len() as f64) * 0.95).ceil() as usize;
             let clamped = idx.saturating_sub(1).min(sorted.len() - 1);
-            sorted[clamped]
+            let (_, nth, _) = sorted.select_nth_unstable(clamped);
+            *nth
         };
         BrowserPerformanceMetrics {
             backend: Some(self.backend),
@@ -705,7 +705,7 @@ impl Drop for BackendLifecycle {
         match self {
             Self::Chrome { child } => {
                 if let Some(mut proc_child) = child.take() {
-                    let _ = proc_child.start_kill();
+                    terminate_chrome_child_now(&mut proc_child);
                 }
             }
         }
@@ -923,17 +923,17 @@ impl CdpBrowserBackend {
         }
     }
 
-    /// Synchronizes the bound [`SessionSandbox`] against the browser-process authoritative main-frame
-    /// origin (wiping `uploads/` on any cross-origin transition) and ingests any newly completed
-    /// sandbox downloads (deleting dangerous executables and recording SHA-256 for safe files).
-    pub(crate) async fn sync_origin_and_cleanup_uploads(
+    /// Synchronizes the bound [`SessionSandbox`] against a known browser-process authoritative
+    /// main-frame URL (avoiding redundant `Page.getFrameTree` CDP round-trips when the caller
+    /// already retrieved it).
+    pub(crate) fn sync_origin_with_url(
         &self,
+        auth_url: &str,
     ) -> Result<(Option<String>, bool), BotBrowserError> {
-        let auth_url = self.bridge.authoritative_main_frame_url().await?;
         let origin = if auth_url.trim().eq_ignore_ascii_case("about:blank") {
             "about:blank".to_string()
         } else {
-            NormalizedOrigin::parse(&auth_url)?.as_str().to_string()
+            NormalizedOrigin::parse(auth_url)?.as_str().to_string()
         };
         let mut origin_changed = false;
         if let Some(sandbox) = self.sandbox() {
@@ -947,6 +947,16 @@ impl CdpBrowserBackend {
             self.ingest_sandbox_downloads(Some(&origin));
         }
         Ok((Some(origin), origin_changed))
+    }
+
+    /// Synchronizes the bound [`SessionSandbox`] against the browser-process authoritative main-frame
+    /// origin (wiping `uploads/` on any cross-origin transition) and ingests any newly completed
+    /// sandbox downloads (deleting dangerous executables and recording SHA-256 for safe files).
+    pub(crate) async fn sync_origin_and_cleanup_uploads(
+        &self,
+    ) -> Result<(Option<String>, bool), BotBrowserError> {
+        let auth_url = self.bridge.authoritative_main_frame_url().await?;
+        self.sync_origin_with_url(&auth_url)
     }
 
     /// Re-verifies the browser-process authoritative main-frame URL after any action capable of
@@ -966,6 +976,12 @@ impl CdpBrowserBackend {
             Ok(url) => url,
             Err(origin_err) => {
                 if is_real_transport {
+                    tracing::warn!(
+                        phase = "post_action_origin_policy",
+                        action,
+                        error = %origin_err,
+                        "authoritative origin unavailable after action; resetting tab to about:blank"
+                    );
                     let _ = self.bridge.navigate_about_blank().await;
                     self.clear_sandbox_uploads_and_record();
                     let deny = BotBrowserError::OriginDenied {
@@ -1007,6 +1023,12 @@ impl CdpBrowserBackend {
                 };
 
             if let Err(err) = check_res {
+                tracing::warn!(
+                    phase = "post_action_origin_policy",
+                    action,
+                    error = %err,
+                    "post-action destination violated origin/SSRF policy; resetting tab to about:blank"
+                );
                 let _ = self.bridge.navigate_about_blank().await;
                 self.clear_sandbox_uploads_and_record();
                 if let Some(sandbox) = self.sandbox() {
@@ -1060,7 +1082,7 @@ impl CdpBrowserBackend {
         }
 
         if let Some(facts) = self.host_facts() {
-            let previous_origin = facts.snapshot().current_origin;
+            let previous_origin = facts.current_origin();
             if origin_changed || previous_origin.as_deref() != Some(origin.as_str()) {
                 facts.record_origin_observation(action, &origin, trimmed);
             }
@@ -1135,25 +1157,10 @@ impl CdpBrowserBackend {
     }
 
     async fn clear_focused_input_internal(&self) -> Result<(), BotBrowserError> {
-        let clear_expr = r#"(() => {
-  const el = document.activeElement;
-  if (el && typeof el.value === "string" && el.value.length > 0) {
-    const tag = String(el.tagName || "").toLowerCase();
-    let proto = null;
-    if (tag === "input" && window.HTMLInputElement) proto = window.HTMLInputElement.prototype;
-    else if (tag === "textarea" && window.HTMLTextAreaElement) proto = window.HTMLTextAreaElement.prototype;
-    const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
-    if (desc && typeof desc.set === "function") {
-      try { desc.set.call(el, ""); } catch (_) { el.value = ""; }
-    } else {
-      el.value = "";
-    }
-    try { el.dispatchEvent(new Event("input", { bubbles: true })); } catch (_) {}
-    try { el.dispatchEvent(new Event("change", { bubbles: true })); } catch (_) {}
-  }
-  return true;
-})()"#;
-        let _ = self.bridge.evaluate_script(clear_expr).await?;
+        let _ = self
+            .bridge
+            .evaluate_script(crate::cdp::CLEAR_FOCUSED_INPUT_JS)
+            .await?;
         Ok(())
     }
 
@@ -1226,6 +1233,11 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             if let Err(e) =
                 validate_navigation_dns_ips(&canonical_url, policy_opt.as_ref()).await
             {
+                tracing::warn!(
+                    phase = "navigate_pre_dns",
+                    error = %e,
+                    "blocked navigation due to DNS SSRF/origin check"
+                );
                 self.record_blocked_if_facts(&canonical_url, &e);
                 self.record_op("navigate", &canonical_url, started, false, Some(e.to_string()));
                 return Err(e);
@@ -1267,14 +1279,13 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         let final_url = match self.bridge.authoritative_main_frame_url().await {
             Ok(authoritative) => authoritative,
             Err(origin_err) => {
+                tracing::warn!(
+                    phase = "navigate_post_origin",
+                    error = %origin_err,
+                    "authoritative main-frame URL unavailable after navigate; resetting to about:blank"
+                );
                 let _ = self.bridge.navigate_about_blank().await;
-                if let Some(sandbox) = self.sandbox() {
-                    if let Ok(report) = sandbox.clear_uploads() {
-                        if let Some(facts) = self.host_facts() {
-                            facts.record_uploads_cleaned(report.removed_files);
-                        }
-                    }
-                }
+                self.clear_sandbox_uploads_and_record();
                 let deny = BotBrowserError::OriginDenied {
                     code: "authoritative_origin_unavailable".to_string(),
                     reason: format!(
@@ -1300,13 +1311,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         };
 
         if final_url.starts_with("chrome-error://") {
-            if let Some(sandbox) = self.sandbox() {
-                if let Ok(report) = sandbox.clear_uploads() {
-                    if let Some(facts) = self.host_facts() {
-                        facts.record_uploads_cleaned(report.removed_files);
-                    }
-                }
-            }
+            self.clear_sandbox_uploads_and_record();
             let err = BotBrowserError::Cdp(format!(
                 "navigation failed: landed on browser error page ({final_url})"
             ));
@@ -1330,6 +1335,11 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                     Err(err) => Err(err),
                 };
             if let Err(err) = post_check {
+                tracing::warn!(
+                    phase = "navigate_post_redirect",
+                    error = %err,
+                    "post-redirect destination violated origin/SSRF policy; resetting to about:blank"
+                );
                 let _ = self.bridge.navigate_about_blank().await;
                 self.clear_sandbox_uploads_and_record();
                 self.record_blocked_if_facts(&final_url, &err);
@@ -1345,13 +1355,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                 Ok(o) => o.as_str().to_string(),
                 Err(parse_err) => {
                     let _ = self.bridge.navigate_about_blank().await;
-                    if let Some(sandbox) = self.sandbox() {
-                        if let Ok(report) = sandbox.clear_uploads() {
-                            if let Some(facts) = self.host_facts() {
-                                facts.record_uploads_cleaned(report.removed_files);
-                            }
-                        }
-                    }
+                    self.clear_sandbox_uploads_and_record();
                     let deny = BotBrowserError::OriginDenied {
                         code: "invalid_final_origin".to_string(),
                         reason: format!(
@@ -1568,12 +1572,20 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         let started = Instant::now();
         let mut res = self.bridge.capture_redacted_snapshot(None).await;
         if let Ok(ref mut snapshot) = res {
-            if let Ok(auth_url) = self.bridge.authoritative_main_frame_url().await {
-                if !auth_url.trim().is_empty() {
-                    snapshot.url = auth_url;
+            if !snapshot.url.trim().is_empty() {
+                let _ = self.sync_origin_with_url(&snapshot.url);
+            } else if let Ok(auth_url) = self.bridge.authoritative_main_frame_url().await {
+                let trimmed = auth_url.trim();
+                if !trimmed.is_empty() {
+                    snapshot.url = trimmed.to_string();
+                    if trimmed.eq_ignore_ascii_case("about:blank") {
+                        snapshot.origin = "about:blank".to_string();
+                    } else if let Ok(norm) = NormalizedOrigin::parse(trimmed) {
+                        snapshot.origin = norm.as_str().to_string();
+                    }
+                    let _ = self.sync_origin_with_url(trimmed);
                 }
             }
-            let _ = self.sync_origin_and_cleanup_uploads().await;
         }
         self.record_op(
             "snapshot_dom",
@@ -1860,6 +1872,12 @@ impl BrowserSessionBackend for CdpBrowserBackend {
     }
 
     async fn press_key(&self, key: &str) -> Result<ActionOutcome, BotBrowserError> {
+        if key.is_empty() {
+            return Err(BotBrowserError::Cdp(
+                "press_key requires a non-empty key name (e.g. 'Enter', 'Tab', 'Escape', ' ')"
+                    .to_string(),
+            ));
+        }
         let started = Instant::now();
         let (key_name, code, text, vk) = map_named_key(key);
 
@@ -2357,6 +2375,16 @@ impl BrowserSessionBackend for CdpBrowserBackend {
     }
 
     async fn dispatch_pointer_event(&self, event: PointerInputEvent) -> Result<(), BotBrowserError> {
+        if !event.x.is_finite()
+            || !event.y.is_finite()
+            || !event.delta_x.is_finite()
+            || !event.delta_y.is_finite()
+        {
+            return Err(BotBrowserError::Cdp(format!(
+                "dispatch_pointer_event requires finite coordinates and deltas, got x={}, y={}, delta_x={}, delta_y={}",
+                event.x, event.y, event.delta_x, event.delta_y
+            )));
+        }
         let cdp_type = match event.kind {
             PointerEventKind::Move => "mouseMoved",
             PointerEventKind::Down => "mousePressed",
@@ -2455,8 +2483,19 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         }
         match self.bridge.set_viewport(width, height, device_scale_factor).await {
             Ok(()) => Ok(true),
-            // Lightweight mock transports may not implement Emulation.setDeviceMetricsOverride.
-            Err(_) => Ok(false),
+            // Lightweight mock transports may not implement Emulation.setDeviceMetricsOverride,
+            // but transport disconnects, timeouts, and secret-fill locks must propagate.
+            Err(err @ (BotBrowserError::Cdp(_) | BotBrowserError::Unsupported(_))) => {
+                tracing::debug!(
+                    phase = "set_viewport",
+                    width,
+                    height,
+                    error = %err,
+                    "viewport override unsupported by CDP transport; continuing with default viewport"
+                );
+                Ok(false)
+            }
+            Err(fatal) => Err(fatal),
         }
     }
 
@@ -2501,9 +2540,16 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                     )
                     .await;
                     if let Some(mut proc_child) = child.take() {
-                        let _ = proc_child.start_kill();
-                        let _ =
-                            tokio::time::timeout(Duration::from_secs(3), proc_child.wait()).await;
+                        terminate_chrome_child_now(&mut proc_child);
+                        if tokio::time::timeout(Duration::from_secs(3), proc_child.wait())
+                            .await
+                            .is_err()
+                        {
+                            tracing::warn!(
+                                phase = "chrome_backend_close",
+                                "Chrome child process did not exit within 3s after kill signal"
+                            );
+                        }
                     }
                 }
             }
@@ -2550,19 +2596,14 @@ fn parse_resolved_value<T: for<'de> Deserialize<'de>>(
 }
 
 fn extract_eval_value(res: &Value) -> Option<&Value> {
-    res.get("result")
-        .and_then(|r| r.get("value"))
-        .or_else(|| res.get("value"))
+    crate::cdp::extract_eval_value(res)
 }
 
 fn parse_eval_json<T: for<'de> Deserialize<'de>>(
     res: &Value,
     op_name: &str,
 ) -> Result<T, BotBrowserError> {
-    check_eval_exception(res, op_name)?;
-    let val = extract_eval_value(res)
-        .ok_or_else(|| BotBrowserError::Cdp(format!("{op_name}: missing Runtime.evaluate result")))?;
-    parse_resolved_value(val.clone(), op_name)
+    crate::cdp::parse_eval_json(res, op_name)
 }
 
 pub fn build_resolve_locator_js(
@@ -2954,6 +2995,22 @@ pub fn build_resolve_locator_js(
     if (matched) strategy = "role_and_text";
   }
 
+  function filterLeafElements(cands) {
+    if (cands.length <= 1) return cands;
+    const candSet = new Set(cands);
+    const hasDescendant = new Set();
+    for (const el of cands) {
+      let cur = el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
+      let guard = 0;
+      while (cur && guard < 64) {
+        guard++;
+        if (candSet.has(cur)) hasDescendant.add(cur);
+        cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+      }
+    }
+    return cands.filter(el => !hasDescendant.has(el));
+  }
+
   if (!matched && loc.text_anchor) {
     const anchor = String(loc.text_anchor).replace(/\s+/g, " ").trim().toLowerCase();
     // Exclude container roles (menu, listbox, dialog, region, group, etc.) so partial matches
@@ -2962,8 +3019,8 @@ pub fn build_resolve_locator_js(
     const interactive = rawInteractive.filter(isActionableInteractive);
     const iExact = interactive.filter(el => elementText(el).toLowerCase() === anchor);
     const iPart = iExact.length > 0 ? iExact : interactive.filter(el => elementText(el).toLowerCase().includes(anchor));
-    // Prefer leaf interactive controls over outer interactive wrappers when both match
-    const leafInteractive = iPart.filter(el => !iPart.some(other => other !== el && el.contains(other)));
+    // Prefer leaf interactive controls over outer interactive wrappers when both match (O(N * depth))
+    const leafInteractive = filterLeafElements(iPart);
     matched = pickPreferred(leafInteractive.length > 0 ? leafInteractive : iPart, anchor);
     if (!matched) {
       const leafCands = getAllEls().filter(el => {
@@ -2973,7 +3030,7 @@ pub fn build_resolve_locator_js(
         if (r && CONTAINER_ROLES.has(r)) return false;
         return elementText(el).toLowerCase().includes(anchor);
       });
-      const deepest = leafCands.filter(el => !leafCands.some(other => other !== el && el.contains(other)));
+      const deepest = filterLeafElements(leafCands);
       matched = pickPreferred((deepest.length > 0 ? deepest : leafCands).slice(0, 64), anchor);
     }
     if (matched) strategy = "text_anchor";
@@ -3126,6 +3183,7 @@ pub fn build_resolve_locator_js(
 }
 
 pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<OffscreenFrameBuffer, BotBrowserError> {
+    let _ = crate::cdp::validate_png_dimensions(png_bytes, "decode_png_to_rgba")?;
     let img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
         .map_err(|e| BotBrowserError::Cdp(format!("failed to decode PNG frame: {e}")))?;
     let rgba = img.to_rgba8();
@@ -3518,9 +3576,37 @@ fn build_chrome_launch_args(config: &ChromeLaunchConfig) -> Vec<String> {
     args
 }
 
+/// Terminates a Chrome child process and (on Unix) its entire process group so GPU/renderer
+/// helpers can never become orphaned zombies when a session closes or drops.
+pub(crate) fn terminate_chrome_child_now(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        if let Ok(pgid) = libc::pid_t::try_from(pid) {
+            if pgid > 0 {
+                // SAFETY: sending SIGKILL to our dedicated child process group created via `process_group(0)`.
+                unsafe {
+                    let _ = libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    let _ = child.start_kill();
+}
+
 pub(crate) async fn spawn_chrome_cdp_process(
     config: &ChromeLaunchConfig,
 ) -> Result<(Child, String), BotBrowserError> {
+    if config.startup_timeout.is_zero() {
+        return Err(BotBrowserError::SidecarStartFailed(
+            "ChromeLaunchConfig::startup_timeout must be greater than 0".to_string(),
+        ));
+    }
+    if config.command_timeout.is_zero() {
+        return Err(BotBrowserError::SidecarStartFailed(
+            "ChromeLaunchConfig::command_timeout must be greater than 0".to_string(),
+        ));
+    }
+
     let binary = match &config.binary_path {
         Some(path) if path.is_file() => path.clone(),
         Some(path) => {
@@ -3546,7 +3632,10 @@ pub(crate) async fn spawn_chrome_cdp_process(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
+    let started = Instant::now();
     let mut child = cmd.spawn().map_err(|e| {
         BotBrowserError::SidecarStartFailed(format!(
             "failed to spawn Chrome '{}': {e}",
@@ -3555,17 +3644,61 @@ pub(crate) async fn spawn_chrome_cdp_process(
     })?;
 
     let stderr = child.stderr.take();
+    let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::with_capacity(8)));
     let (ws_tx, mut ws_rx) = tokio::sync::oneshot::channel::<String>();
     if let Some(err_stream) = stderr {
+        let tail_ref = Arc::clone(&stderr_tail);
         tokio::spawn(async move {
-            let mut reader = BufReader::new(err_stream).lines();
+            use tokio::io::AsyncReadExt;
+            const MAX_STDERR_LINE_BYTES: usize = 4096;
+            let mut reader = BufReader::new(err_stream);
             let mut tx_opt = Some(ws_tx);
-            while let Ok(Some(line)) = reader.next_line().await {
-                if let Some(idx) = line.find("ws://") {
-                    let url = line[idx..].trim().to_string();
-                    if let Some(tx) = tx_opt.take() {
-                        let _ = tx.send(url);
+            let mut buf = Vec::with_capacity(256);
+            loop {
+                buf.clear();
+                let mut total = 0usize;
+                let mut eof = false;
+                loop {
+                    let mut byte = [0u8; 1];
+                    match reader.read(&mut byte).await {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(_) => {
+                            if byte[0] == b'\n' {
+                                break;
+                            }
+                            if total < MAX_STDERR_LINE_BYTES {
+                                buf.push(byte[0]);
+                            }
+                            total += 1;
+                        }
+                        Err(_) => {
+                            eof = true;
+                            break;
+                        }
                     }
+                }
+                if !buf.is_empty() {
+                    let line = String::from_utf8_lossy(&buf);
+                    if let Some(idx) = line.find("ws://") {
+                        let url = line[idx..].trim().to_string();
+                        if let Some(tx) = tx_opt.take() {
+                            let _ = tx.send(url);
+                        }
+                    }
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let mut guard = tail_ref.lock();
+                        if guard.len() >= 8 {
+                            guard.pop_front();
+                        }
+                        guard.push_back(trimmed.chars().take(240).collect());
+                    }
+                }
+                if eof {
+                    break;
                 }
             }
         });
@@ -3593,13 +3726,37 @@ pub(crate) async fn spawn_chrome_cdp_process(
             }
         }
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(BotBrowserError::SidecarStartFailed(format!(
-                "Chrome exited prematurely with status {status}"
-            )));
+            let tail_joined = {
+                let guard = stderr_tail.lock();
+                guard.iter().cloned().collect::<Vec<_>>().join(" | ")
+            };
+            tracing::warn!(
+                phase = "chrome_spawn",
+                status = %status,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                stderr_tail = %tail_joined,
+                "Chrome exited prematurely before exposing CDP WebSocket endpoint"
+            );
+            let detail = if tail_joined.is_empty() {
+                format!("Chrome exited prematurely with status {status}")
+            } else {
+                format!("Chrome exited prematurely with status {status} (stderr: {tail_joined})")
+            };
+            return Err(BotBrowserError::SidecarStartFailed(detail));
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            let _ = child.start_kill();
+            terminate_chrome_child_now(&mut child);
+            let tail_joined = {
+                let guard = stderr_tail.lock();
+                guard.iter().cloned().collect::<Vec<_>>().join(" | ")
+            };
+            tracing::warn!(
+                phase = "chrome_spawn",
+                timeout_ms = config.startup_timeout.as_millis() as u64,
+                stderr_tail = %tail_joined,
+                "Chrome startup timed out waiting for CDP WebSocket endpoint"
+            );
             return Err(BotBrowserError::SidecarTimeout {
                 method: "launch_chrome".to_string(),
                 timeout_ms: config.startup_timeout.as_millis() as u64,
@@ -3621,6 +3778,11 @@ pub(crate) async fn spawn_chrome_cdp_process(
         }
     };
 
+    tracing::info!(
+        phase = "chrome_spawn",
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "launched Chrome CDP fallback process"
+    );
     Ok((child, ws_endpoint))
 }
 
@@ -3671,6 +3833,9 @@ pub fn discover_chrome_binary() -> Option<PathBuf> {
 }
 
 fn map_named_key(raw: &str) -> (String, String, Option<String>, Option<u32>) {
+    if raw == " " {
+        return (" ".into(), "Space".into(), Some(" ".into()), Some(32));
+    }
     let trimmed = raw.trim();
     match trimmed {
         "Enter" | "Return" => ("Enter".into(), "Enter".into(), Some("\r".into()), Some(13)),
@@ -3682,10 +3847,10 @@ fn map_named_key(raw: &str) -> (String, String, Option<String>, Option<u32>) {
         "ArrowDown" => ("ArrowDown".into(), "ArrowDown".into(), None, Some(40)),
         "ArrowLeft" => ("ArrowLeft".into(), "ArrowLeft".into(), None, Some(37)),
         "ArrowRight" => ("ArrowRight".into(), "ArrowRight".into(), None, Some(39)),
-        "Space" | " " => (" ".into(), "Space".into(), Some(" ".into()), Some(32)),
+        "Space" => (" ".into(), "Space".into(), Some(" ".into()), Some(32)),
         other => {
-            if other.chars().count() == 1 {
-                let ch = other.chars().next().expect("checked");
+            let mut chars = other.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
                 let code = if ch.is_ascii_alphabetic() {
                     format!("Key{}", ch.to_ascii_uppercase())
                 } else if ch.is_ascii_digit() {
@@ -4393,6 +4558,60 @@ mod native_viewport_tests {
                 .iter()
                 .any(|a| a.contains("AutomationControlled") || a.contains("disable-blink-features")),
             "Chrome launch args must never include anti-detection stealth flags: {args:?}"
+        );
+    }
+
+    #[test]
+    fn hardening_map_named_key_space_and_linear_locator_leaf_filter() {
+        assert_eq!(
+            map_named_key(" "),
+            (" ".into(), "Space".into(), Some(" ".into()), Some(32))
+        );
+        assert_eq!(
+            map_named_key("a"),
+            ("a".into(), "KeyA".into(), Some("a".into()), Some(65))
+        );
+        assert_eq!(
+            map_named_key("中"),
+            ("中".into(), "中".into(), Some("中".into()), None)
+        );
+
+        let js = build_resolve_locator_js(
+            &SemanticLocator {
+                text_anchor: Some("Submit".to_string()),
+                ..Default::default()
+            },
+            true,
+            false,
+        )
+        .expect("build locator js");
+        assert!(js.contains("function filterLeafElements(cands)"));
+        assert!(!js.contains("!iPart.some("), "O(N^2) containment scan must be eliminated");
+    }
+
+    #[tokio::test]
+    async fn hardening_backend_fail_fast_input_validation() {
+        let transport: Arc<dyn CdpTransport> = Arc::new(RecordingCdpTransport {
+            calls: Mutex::new(Vec::new()),
+        });
+        let bridge = Arc::new(CdpBridge::new(transport));
+        let backend = CdpBrowserBackend::from_bridge(BrowserBackendKind::MockCdp, bridge);
+
+        assert!(backend.press_key("").await.is_err());
+        assert!(
+            backend
+                .dispatch_pointer_event(PointerInputEvent {
+                    kind: PointerEventKind::Move,
+                    x: f64::NAN,
+                    y: 12.0,
+                    button: PointerButton::None,
+                    click_count: 0,
+                    delta_x: 0.0,
+                    delta_y: 0.0,
+                    modifiers: 0,
+                })
+                .await
+                .is_err()
         );
     }
 }

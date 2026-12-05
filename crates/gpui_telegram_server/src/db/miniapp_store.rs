@@ -3363,11 +3363,9 @@ impl ServerDatabase {
         allowed_updates: Option<&std::collections::HashSet<String>>,
     ) -> Result<Vec<BotApiUpdateRecord>> {
         let lim = limit.clamp(1, 100);
-        let has_filter = allowed_updates.is_some_and(|s| !s.is_empty());
-        if !has_filter {
+        let Some(allowed) = allowed_updates.filter(|s| !s.is_empty()) else {
             return self.get_bot_api_updates(bot_user_id, offset, lim);
-        }
-        let allowed = allowed_updates.unwrap();
+        };
         self.pool.with_transaction(|tx| {
             if let Some(off) = offset {
                 tx.execute(

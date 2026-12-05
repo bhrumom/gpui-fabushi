@@ -68,15 +68,27 @@ fn clamp_refresh_hz(hz: f32) -> f32 {
 ///    fence opener lines, or partial `[label](url` / `![alt](url` links so raw
 ///    half-typed Markdown syntax never flickers on screen.
 pub fn snap_stream_slice(text: &str, target_bytes: usize) -> usize {
+    snap_stream_slice_with_fences(text, target_bytes, None)
+}
+
+fn snap_stream_slice_with_fences(
+    text: &str,
+    target_bytes: usize,
+    fence_line_ends: Option<&[usize]>,
+) -> usize {
     let mut end = floor_char_boundary(text, target_bytes.min(text.len()));
     if end == 0 {
         return 0;
     }
 
+    // For standalone calls without pre-indexed fences, maintain parity across fixed-point
+    // iterations so multi-step snaps never re-scan `[0..line_start]` from byte 0.
+    let mut local_fence_state: Option<(usize, bool)> = None;
+
     // Iterate to a fixed point (bounded to a few iterations) in case multiple
     // incomplete tokens stack (e.g., partial link followed by trailing `*`).
     for _ in 0..8 {
-        let next = snap_once(text, end);
+        let next = snap_once(text, end, fence_line_ends, &mut local_fence_state);
         if next >= end {
             break;
         }
@@ -88,6 +100,7 @@ pub fn snap_stream_slice(text: &str, target_bytes: usize) -> usize {
     end
 }
 
+#[inline]
 fn floor_char_boundary(text: &str, mut idx: usize) -> usize {
     while idx > 0 && !text.is_char_boundary(idx) {
         idx -= 1;
@@ -95,11 +108,73 @@ fn floor_char_boundary(text: &str, mut idx: usize) -> usize {
     idx
 }
 
-fn snap_once(text: &str, end: usize) -> usize {
+#[inline]
+fn is_fence_line_bytes(line: &[u8]) -> bool {
+    let mut sp = 0usize;
+    while sp < line.len() && sp < 4 && line[sp] == b' ' {
+        sp += 1;
+    }
+    sp <= 3 && line.len() >= sp + 3 && &line[sp..sp + 3] == b"```"
+}
+
+#[inline]
+fn might_snap_current_line(current_line: &str) -> bool {
+    if current_line.is_empty() {
+        return false;
+    }
+    let bytes = current_line.as_bytes();
+    let last = bytes[bytes.len() - 1];
+    if matches!(last, b'`' | b'*' | b'\\') {
+        return true;
+    }
+    let mut sp = 0usize;
+    while sp < bytes.len() && sp < 4 && bytes[sp] == b' ' {
+        sp += 1;
+    }
+    if sp <= 3 && sp < bytes.len() && bytes[sp] == b'`' {
+        return true;
+    }
+    bytes.windows(2).any(|w| w == b"](")
+}
+
+fn snap_once(
+    text: &str,
+    end: usize,
+    fence_line_ends: Option<&[usize]>,
+    local_fence_state: &mut Option<(usize, bool)>,
+) -> usize {
     let prefix = &text[..end];
     let line_start = prefix.rfind('\n').map_or(0, |pos| pos + 1);
     let current_line = &prefix[line_start..];
-    let in_fenced_code = count_prior_fence_lines(&prefix[..line_start]) % 2 == 1;
+
+    // Fast O(line_len) check: plain lines never snap regardless of fence state.
+    if !might_snap_current_line(current_line) {
+        return end;
+    }
+
+    let in_fenced_code = if let Some(ends) = fence_line_ends {
+        // O(log F) binary search over pre-indexed fence-line end offsets.
+        ends.partition_point(|&e| e <= line_start) % 2 == 1
+    } else {
+        match *local_fence_state {
+            Some((prev_line_start, prev_in_fence)) if prev_line_start == line_start => {
+                prev_in_fence
+            }
+            Some((prev_line_start, prev_in_fence)) if line_start < prev_line_start => {
+                let delta_parity = count_fence_lines_in_slice(&prefix[line_start..prev_line_start])
+                    % 2
+                    == 1;
+                let now = prev_in_fence ^ delta_parity;
+                *local_fence_state = Some((line_start, now));
+                now
+            }
+            _ => {
+                let now = count_fence_lines_in_slice(&prefix[..line_start]) % 2 == 1;
+                *local_fence_state = Some((line_start, now));
+                now
+            }
+        }
+    };
 
     if in_fenced_code {
         // Inside a fenced code block, only guard against a partial 1- or 2-backtick
@@ -166,15 +241,21 @@ fn snap_once(text: &str, end: usize) -> usize {
     end
 }
 
-fn count_prior_fence_lines(before_line: &str) -> usize {
-    before_line
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim_start_matches(' ');
-            let spaces = line.len() - trimmed.len();
-            spaces <= 3 && trimmed.starts_with("```")
-        })
-        .count()
+fn count_fence_lines_in_slice(slice: &str) -> usize {
+    let bytes = slice.as_bytes();
+    let mut count = 0usize;
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let nl = bytes[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |off| start + off);
+        if is_fence_line_bytes(&bytes[start..nl]) {
+            count += 1;
+        }
+        start = nl.saturating_add(1);
+    }
+    count
 }
 
 fn find_unclosed_link_start(line: &str) -> Option<usize> {
@@ -272,6 +353,11 @@ pub struct LineReveal {
     config: LineRevealConfig,
     active_message_id: Option<String>,
     full_text: String,
+    /// Sorted byte offsets immediately after `\n` for each completed Markdown fence line.
+    /// Maintained incrementally in amortized `O(1)` per byte to give `O(log F)` fence checks.
+    fence_line_ends: Vec<usize>,
+    /// Byte offset up to the start of the trailing incomplete line already scanned.
+    scanned_up_to: usize,
     revealed_bytes: f32,
     ema_batch_dt_ms: f32,
     time_since_last_batch_ms: f32,
@@ -298,6 +384,8 @@ impl LineReveal {
             config: normalized,
             active_message_id: None,
             full_text: String::new(),
+            fence_line_ends: Vec::new(),
+            scanned_up_to: 0,
             revealed_bytes: 0.0,
             ema_batch_dt_ms: 60.0,
             time_since_last_batch_ms: 0.0,
@@ -359,6 +447,9 @@ impl LineReveal {
         self.active_message_id = Some(id);
         self.full_text.clear();
         self.full_text.push_str(initial_text);
+        self.fence_line_ends.clear();
+        self.scanned_up_to = 0;
+        self.index_new_fence_lines();
         self.time_since_last_batch_ms = 0.0;
         self.finished = already_complete;
         self.drain_remaining_ms = 0.0;
@@ -375,6 +466,7 @@ impl LineReveal {
             return;
         }
         self.full_text.push_str(delta);
+        self.index_new_fence_lines();
         let raw_dt = observed_batch_dt_ms.unwrap_or(self.time_since_last_batch_ms);
         if raw_dt.is_finite() && raw_dt > 0.0 {
             let clamped = raw_dt.clamp(8.0, 500.0);
@@ -385,6 +477,22 @@ impl LineReveal {
         if self.config.reduced_motion {
             self.revealed_bytes = self.full_text.len() as f32;
         }
+    }
+
+    fn index_new_fence_lines(&mut self) {
+        let bytes = self.full_text.as_bytes();
+        let mut line_start = self.scanned_up_to;
+        while line_start < bytes.len() {
+            let Some(rel_nl) = bytes[line_start..].iter().position(|&b| b == b'\n') else {
+                break;
+            };
+            let nl_pos = line_start + rel_nl;
+            if is_fence_line_bytes(&bytes[line_start..nl_pos]) {
+                self.fence_line_ends.push(nl_pos + 1);
+            }
+            line_start = nl_pos + 1;
+        }
+        self.scanned_up_to = line_start;
     }
 
     /// Signals that the stream has finished, arming linear drain over `end_drain_ms`
@@ -455,7 +563,11 @@ impl LineReveal {
             return &self.full_text;
         }
         let target = (self.revealed_bytes.floor() as usize).min(self.full_text.len());
-        let snapped = snap_stream_slice(&self.full_text, target);
+        let snapped = snap_stream_slice_with_fences(
+            &self.full_text,
+            target,
+            Some(&self.fence_line_ends),
+        );
         &self.full_text[..snapped]
     }
 

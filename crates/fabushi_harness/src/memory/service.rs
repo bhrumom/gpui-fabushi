@@ -6,6 +6,7 @@
 //!   persisted inside [`FabushiStateDb`].
 //! - L3 cross-session transcript FTS5 search (`transcript_fts`).
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,8 +20,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::fts::{
-    build_fts5_query, delete_fact_from_fts, index_fact_into_fts, open_search_cache_conn,
-    upsert_transcript_turn_fts,
+    build_fts5_query, delete_facts_from_fts_batch, index_fact_into_fts, index_fact_into_fts_tx,
+    open_search_cache_conn, upsert_transcript_turn_fts,
 };
 use crate::atomic_io::write_file_atomic;
 use crate::storage::{FabushiStateDb, StorageError};
@@ -287,14 +288,14 @@ impl FabushiMemoryService {
         };
         let key = format!("{KV_FACT_PREFIX}{fact_id}");
         let hash_idx_key = format!("{KV_HASH_INDEX_PREFIX}{norm_hash}:{fact_id}");
+        let record_json = serde_json::to_string(&record)?;
+        let fact_id_json = serde_json::to_string(&fact_id)?;
         self.state_db
-            .kv_set(&key, &serde_json::to_string(&record)?)?;
-        self.state_db
-            .kv_set(&hash_idx_key, &serde_json::to_string(&fact_id)?)?;
+            .kv_set_batch(&[(&key, &record_json), (&hash_idx_key, &fact_id_json)])?;
 
-        let conn = self.search_conn.lock();
-        index_fact_into_fts(
-            &conn,
+        let mut conn = self.search_conn.lock();
+        index_fact_into_fts_tx(
+            &mut conn,
             &record.fact_id,
             &record.scope,
             &record.content,
@@ -326,39 +327,55 @@ impl FabushiMemoryService {
             forgotten_at_ms: now_ms,
             expires_at_ms,
         };
-        self.state_db.kv_set(
-            &format!("{KV_TOMBSTONE_PREFIX}{norm_hash}"),
-            &serde_json::to_string(&tombstone)?,
-        )?;
+        let tombstone_key = format!("{KV_TOMBSTONE_PREFIX}{norm_hash}");
+        let tombstone_json = serde_json::to_string(&tombstone)?;
+        let now_rfc3339 = Utc::now().to_rfc3339();
 
         // O(log N + K) lookup via secondary B-tree prefix index instead of scanning all KV facts.
         let hash_prefix = format!("{KV_HASH_INDEX_PREFIX}{norm_hash}:");
         let indexed = self.state_db.kv_list_prefix(&hash_prefix)?;
+
+        // Commit tombstone + all secondary-index and fact deletions in a single SQLite transaction.
         let mut matched_fact_ids = Vec::with_capacity(indexed.len());
-        for (idx_key, raw_id) in indexed {
-            let fact_id = serde_json::from_str::<String>(&raw_id).unwrap_or_else(|_| {
-                idx_key
-                    .strip_prefix(&hash_prefix)
-                    .unwrap_or_default()
-                    .to_string()
-            });
-            self.state_db.kv_delete(&idx_key)?;
-            if !fact_id.is_empty()
-                && self
-                    .state_db
-                    .kv_delete(&format!("{KV_FACT_PREFIX}{fact_id}"))?
+        self.state_db.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             {
-                matched_fact_ids.push(fact_id);
+                let mut set_stmt = tx.prepare_cached(
+                    "INSERT INTO kv_state (key, value_json, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET
+                       value_json = excluded.value_json,
+                       updated_at = excluded.updated_at",
+                )?;
+                set_stmt.execute(params![&tombstone_key, &tombstone_json, &now_rfc3339])?;
             }
-        }
+            if !indexed.is_empty() {
+                let mut del_stmt = tx.prepare_cached("DELETE FROM kv_state WHERE key = ?1")?;
+                for (idx_key, raw_id) in &indexed {
+                    let fact_id = serde_json::from_str::<String>(raw_id).unwrap_or_else(|_| {
+                        idx_key
+                            .strip_prefix(&hash_prefix)
+                            .unwrap_or_default()
+                            .to_string()
+                    });
+                    del_stmt.execute(params![idx_key])?;
+                    if !fact_id.is_empty() {
+                        let fact_key = format!("{KV_FACT_PREFIX}{fact_id}");
+                        if del_stmt.execute(params![&fact_key])? > 0 {
+                            matched_fact_ids.push(fact_id);
+                        }
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
 
         // Release state_db before acquiring search_conn (strictly non-nested lock ordering).
         let removed = matched_fact_ids.len();
         if !matched_fact_ids.is_empty() {
-            let conn = self.search_conn.lock();
-            for fact_id in &matched_fact_ids {
-                delete_fact_from_fts(&conn, fact_id)?;
-            }
+            let mut conn = self.search_conn.lock();
+            delete_facts_from_fts_batch(&mut conn, &matched_fact_ids)?;
         }
         Ok(removed)
     }
@@ -432,19 +449,32 @@ impl FabushiMemoryService {
     /// [`FabushiStateDb`] facts.
     pub fn rebuild_search_cache(&self) -> Result<usize, MemoryError> {
         let facts = self.state_db.kv_list_prefix(KV_FACT_PREFIX)?;
+        let existing_hashes: HashSet<String> = self
+            .state_db
+            .kv_list_keys_prefix(KV_HASH_INDEX_PREFIX)?
+            .into_iter()
+            .collect();
+
         let mut parsed_facts = Vec::with_capacity(facts.len());
+        let mut missing_hash_entries: Vec<(String, String)> = Vec::new();
         for (_, raw) in facts {
             if let Ok(rec) = serde_json::from_str::<StoredMemoryFact>(&raw) {
-                // Ensure secondary hash index is populated for any legacy records as well.
                 let hash_idx_key = format!(
                     "{KV_HASH_INDEX_PREFIX}{}:{}",
                     rec.normalized_sha256, rec.fact_id
                 );
-                let _ = self
-                    .state_db
-                    .kv_set(&hash_idx_key, &serde_json::to_string(&rec.fact_id)?);
+                if !existing_hashes.contains(&hash_idx_key) {
+                    missing_hash_entries.push((hash_idx_key, serde_json::to_string(&rec.fact_id)?));
+                }
                 parsed_facts.push(rec);
             }
+        }
+        if !missing_hash_entries.is_empty() {
+            let refs: Vec<(&str, &str)> = missing_hash_entries
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            self.state_db.kv_set_batch(&refs)?;
         }
 
         let mut conn_guard = self.search_conn.lock();
@@ -475,8 +505,15 @@ impl FabushiMemoryService {
         if trimmed.is_empty() {
             return Ok(());
         }
-        let conn = self.search_conn.lock();
-        upsert_transcript_turn_fts(&conn, session_id, turn_index, role, trimmed, timestamp_ms)
+        let mut conn = self.search_conn.lock();
+        upsert_transcript_turn_fts(
+            &mut conn,
+            session_id,
+            turn_index,
+            role,
+            trimmed,
+            timestamp_ms,
+        )
     }
 
     /// Searches L3 cross-session transcripts using FTS5 + CJK bigrams, optionally excluding a session.
@@ -565,12 +602,34 @@ fn validate_l1_budget(
 }
 
 fn normalized_fact_hash(raw: &str) -> String {
-    let normalized = raw
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    hex::encode(Sha256::digest(normalized.as_bytes()))
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 256];
+    let mut len = 0usize;
+    let mut first_word = true;
+
+    for word in raw.split_whitespace() {
+        if !first_word {
+            if len == buf.len() {
+                hasher.update(&buf[..len]);
+                len = 0;
+            }
+            buf[len] = b' ';
+            len += 1;
+        }
+        first_word = false;
+        for &b in word.as_bytes() {
+            if len == buf.len() {
+                hasher.update(&buf[..len]);
+                len = 0;
+            }
+            buf[len] = b.to_ascii_lowercase();
+            len += 1;
+        }
+    }
+    if len > 0 {
+        hasher.update(&buf[..len]);
+    }
+    hex::encode(hasher.finalize())
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 
 pub mod commands;
 pub mod dialog;
+mod fuzzy;
 pub mod keymap;
 pub mod overlay;
 pub mod wire;

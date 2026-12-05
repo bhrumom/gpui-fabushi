@@ -7,7 +7,7 @@
 
 use crate::{
     contains_escaped_sep_or_nul, is_safe_workspace_root, is_windows_device_name, percent_decode,
-    valid_windows_segment,
+    strip_ascii_prefix, valid_windows_segment,
 };
 
 /// Isolated custom scheme for local workspace, remote workspace, and artifact previews.
@@ -34,8 +34,7 @@ pub const CONNECTION_ALLOWLIST: &str = "(response-origin);webrtc=block";
 const ARTIFACT_ROUTE: &str = "/api/experimental/artifacts/";
 
 pub fn is_preview_scheme(input: &str) -> bool {
-    let t = input.trim();
-    t.len() >= 11 && t.as_bytes()[..11].eq_ignore_ascii_case(b"oc-preview:")
+    strip_ascii_prefix(input.trim(), "oc-preview:").is_some()
 }
 
 /// Whether `url` uses a banned raw scheme (`file:` or `oc-preview:`), including nested prefixes
@@ -46,10 +45,9 @@ pub fn has_banned_scheme(url: &str) -> bool {
         if is_preview_scheme(cur) || crate::is_file_scheme(cur) {
             return true;
         }
-        let next = ["view-source:", "filesystem:", "blob:"].iter().find_map(|p| {
-            (cur.len() >= p.len() && cur.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
-                .then(|| cur[p.len()..].trim())
-        });
+        let next = ["view-source:", "filesystem:", "blob:"]
+            .iter()
+            .find_map(|p| strip_ascii_prefix(cur, p).map(str::trim));
         match next {
             Some(rest) => cur = rest,
             None => return false,
@@ -58,13 +56,11 @@ pub fn has_banned_scheme(url: &str) -> bool {
 }
 
 pub fn is_workspace_scheme(input: &str) -> bool {
-    let t = input.trim();
-    t.len() >= 10 && t.as_bytes()[..10].eq_ignore_ascii_case(b"workspace:")
+    strip_ascii_prefix(input.trim(), "workspace:").is_some()
 }
 
 pub fn is_artifact_scheme(input: &str) -> bool {
-    let t = input.trim();
-    t.len() >= 9 && t.as_bytes()[..9].eq_ignore_ascii_case(b"artifact:")
+    strip_ascii_prefix(input.trim(), "artifact:").is_some()
 }
 
 pub fn is_html_path(path: &str) -> bool {
@@ -498,14 +494,6 @@ pub fn parse_content_range(header: Option<&str>) -> Option<(u64, u64, u64)> {
     Some((start, end, total))
 }
 
-fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
-}
-
 /// Parsed HTTP single-byte-range response plan (`profile/range.ts:2-14`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RangeSpec {
@@ -518,51 +506,35 @@ pub fn parse_range(header: Option<&str>, size: u64) -> RangeSpec {
     let Some(raw) = header else {
         return RangeSpec::Full { length: size };
     };
-    let trimmed = raw.trim();
-    let Some(spec) = strip_ascii_prefix(trimmed, "bytes=") else {
-        return RangeSpec::Unsatisfiable { content_range: format!("bytes */{size}") };
+    let unsatisfiable = || RangeSpec::Unsatisfiable {
+        content_range: format!("bytes */{size}"),
+    };
+    let Some(spec) = strip_ascii_prefix(raw.trim(), "bytes=") else {
+        return unsatisfiable();
     };
     let Some((first_str, last_str)) = spec.split_once('-') else {
-        return RangeSpec::Unsatisfiable { content_range: format!("bytes */{size}") };
+        return unsatisfiable();
     };
-    if last_str.contains(',') || (first_str.is_empty() && last_str.is_empty()) {
-        return RangeSpec::Unsatisfiable { content_range: format!("bytes */{size}") };
+    if size == 0 || last_str.contains(',') {
+        return unsatisfiable();
     }
-    if size == 0 {
-        return RangeSpec::Unsatisfiable { content_range: "bytes */0".into() };
-    }
-    let (start, end) = match (first_str.is_empty(), last_str.is_empty()) {
-        (false, true) => {
-            let Some(s) = parse_ascii_u64(first_str) else {
-                return RangeSpec::Unsatisfiable { content_range: format!("bytes */{size}") };
-            };
-            (s, size - 1)
-        }
-        (false, false) => {
-            let (Some(s), Some(e)) = (parse_ascii_u64(first_str), parse_ascii_u64(last_str)) else {
-                return RangeSpec::Unsatisfiable { content_range: format!("bytes */{size}") };
-            };
-            (s, e.min(size - 1))
-        }
-        (true, false) => {
-            let Some(suffix) = parse_ascii_u64(last_str) else {
-                return RangeSpec::Unsatisfiable { content_range: format!("bytes */{size}") };
-            };
-            if suffix == 0 {
-                return RangeSpec::Unsatisfiable { content_range: format!("bytes */{size}") };
-            }
-            (size.saturating_sub(suffix), size - 1)
-        }
-        (true, true) => return RangeSpec::Unsatisfiable { content_range: format!("bytes */{size}") },
+    let bounds = match (first_str.is_empty(), last_str.is_empty()) {
+        (false, true) => parse_ascii_u64(first_str).map(|s| (s, size - 1)),
+        (false, false) => parse_ascii_u64(first_str)
+            .zip(parse_ascii_u64(last_str))
+            .map(|(s, e)| (s, e.min(size - 1))),
+        (true, false) => parse_ascii_u64(last_str)
+            .filter(|&suffix| suffix > 0)
+            .map(|suffix| (size.saturating_sub(suffix), size - 1)),
+        (true, true) => None,
     };
-    if start > end || start >= size {
-        return RangeSpec::Unsatisfiable { content_range: format!("bytes */{size}") };
-    }
-    let length = end - start + 1;
+    let Some((start, end)) = bounds.filter(|&(s, e)| s <= e && s < size) else {
+        return unsatisfiable();
+    };
     RangeSpec::Partial {
         start,
         end,
-        length,
+        length: end - start + 1,
         content_range: format!("bytes {start}-{end}/{size}"),
         header: format!("bytes={start}-{end}"),
     }

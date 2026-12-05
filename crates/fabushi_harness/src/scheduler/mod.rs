@@ -9,6 +9,7 @@
 //!   never blocks the rest of the queue.
 
 pub mod runtime;
+mod store;
 
 use std::path::Path;
 
@@ -30,17 +31,33 @@ pub fn watch_single_path(
 ) -> Result<(RecommendedWatcher, mpsc::Receiver<FileWatchEvent>), SchedulerError> {
     let watch_id = watch_id.into();
     let (tx, rx) = mpsc::channel(64);
+    let watch_id_cb = watch_id.clone();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<NotifyEvent>| {
-        if let Ok(event) = res {
-            if event.paths.is_empty() {
-                return;
+        match res {
+            Ok(event) => {
+                if event.paths.is_empty() {
+                    return;
+                }
+                if let Err(err) = tx.try_send(FileWatchEvent {
+                    watch_id: watch_id_cb.clone(),
+                    kind: format!("{:?}", event.kind),
+                    paths: event.paths,
+                    observed_at_ms: Utc::now().timestamp_millis(),
+                }) {
+                    tracing::warn!(
+                        watch_id = %watch_id_cb,
+                        error = %err,
+                        "dropping OS file watch event due to channel backpressure or closed receiver"
+                    );
+                }
             }
-            let _ = tx.try_send(FileWatchEvent {
-                watch_id: watch_id.clone(),
-                kind: format!("{:?}", event.kind),
-                paths: event.paths,
-                observed_at_ms: Utc::now().timestamp_millis(),
-            });
+            Err(err) => {
+                tracing::warn!(
+                    watch_id = %watch_id_cb,
+                    error = %err,
+                    "OS file watcher reported backend error"
+                );
+            }
         }
     })
     .map_err(|e| SchedulerError::FileWatch(e.to_string()))?;

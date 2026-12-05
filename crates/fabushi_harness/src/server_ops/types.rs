@@ -57,6 +57,30 @@ impl ServerOpsError {
             Self::Storage(_) | Self::Memory(_) | Self::Workspace(_) | Self::Serde(_) => 500,
         }
     }
+
+    /// Actionable recovery hint returned in `/api/v1/fabushi/*` error envelopes.
+    pub fn hint(&self) -> &'static str {
+        match self {
+            Self::NotFound(_) => {
+                "Verify the resource ID exists in your current account workspace via the corresponding GET list endpoint under /api/v1/fabushi/."
+            }
+            Self::InvalidArgument(_) => {
+                "Check the required field names, JSON types, and constraints described in the error message and retry."
+            }
+            Self::Conflict(_) => {
+                "Choose a unique identifier or update the existing resource via PATCH instead of POST."
+            }
+            Self::PermissionDenied(_) => {
+                "Verify ownership, resource enabled state, and required approval grants before retrying."
+            }
+            Self::Unavailable(_) => {
+                "Verify required backend dependencies or provider credentials are configured under Fabushi settings and retry."
+            }
+            Self::Storage(_) | Self::Memory(_) | Self::Workspace(_) | Self::Serde(_) => {
+                "Retry once; if the issue persists, inspect server logs correlated by `x-request-id`."
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

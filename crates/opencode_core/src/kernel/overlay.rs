@@ -5,7 +5,7 @@
 //! and Escape ordering via Kahn's topological sort with deterministic tie-breaking.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -138,126 +138,178 @@ impl OverlayStack {
     }
 
     /// Validates dependency edges and compiles deterministic paint, key-dispatch,
-    /// and Escape orders via Kahn's topological sort.
+    /// and Escape orders via dense-ID Kahn's topological sort.
     pub fn build(self) -> Result<CompiledOverlayStack, OverlayGraphError> {
-        let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
-        let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let n = self.specs.len();
+        // `self.specs` is sorted lexicographically by id, so dense node index `0..n`
+        // preserves exact lexicographic tie-breaking with zero String clones in Kahn's heap.
+        let ids: Vec<&str> = self.specs.keys().map(String::as_str).collect();
+        let layers: Vec<VisualLayer> = self.specs.values().map(|s| s.visual_layer).collect();
+        let key_bands: Vec<KeyBand> = self.specs.values().map(|s| s.key_band).collect();
+        let escape_bands: Vec<EscapeBand> = self.specs.values().map(|s| s.escape_band).collect();
 
-        for (id, spec) in &self.specs {
-            in_degree.insert(id.clone(), 0);
-            dependents.entry(id.clone()).or_default();
-            let mut seen_deps = BTreeSet::new();
+        let id_to_node: HashMap<&str, usize> =
+            ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+
+        let mut in_degree = vec![0usize; n];
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+        for (u, (id, spec)) in self.specs.iter().enumerate() {
+            let mut seen_deps: Vec<usize> = Vec::with_capacity(spec.after.len());
             for dep in &spec.after {
                 if dep == id {
                     return Err(OverlayGraphError::SelfDependency { id: id.clone() });
                 }
-                if !self.specs.contains_key(dep) {
+                let Some(&dep_u) = id_to_node.get(dep.as_str()) else {
                     return Err(OverlayGraphError::MissingDependency {
                         overlay_id: id.clone(),
                         missing_dep: dep.clone(),
                     });
-                }
-                if seen_deps.insert(dep.clone()) {
-                    *in_degree.entry(id.clone()).or_insert(0) += 1;
-                    dependents.entry(dep.clone()).or_default().push(id.clone());
-                }
-            }
-        }
-
-        // Deterministic min-heap tie-breaking by (visual_layer, id).
-        let mut ready: BinaryHeap<Reverse<(VisualLayer, String)>> = BinaryHeap::new();
-        for (id, &deg) in &in_degree {
-            if deg == 0 {
-                let layer = self.specs[id].visual_layer;
-                ready.push(Reverse((layer, id.clone())));
-            }
-        }
-
-        let mut paint_order: Vec<String> = Vec::with_capacity(self.specs.len());
-        while let Some(Reverse((_, id))) = ready.pop() {
-            paint_order.push(id.clone());
-            if let Some(children) = dependents.get(&id) {
-                for child in children {
-                    if let Some(deg) = in_degree.get_mut(child) {
-                        *deg -= 1;
-                        if *deg == 0 {
-                            let layer = self.specs[child].visual_layer;
-                            ready.push(Reverse((layer, child.clone())));
-                        }
-                    }
+                };
+                if !seen_deps.contains(&dep_u) {
+                    seen_deps.push(dep_u);
+                    in_degree[u] += 1;
+                    dependents[dep_u].push(u);
                 }
             }
         }
 
-        if paint_order.len() != self.specs.len() {
-            let involved: Vec<String> = in_degree
-                .into_iter()
-                .filter_map(|(id, deg)| (deg > 0).then_some(id))
+        // Deterministic min-heap tie-breaking by (visual_layer, dense_id == lexicographic id).
+        let mut ready: BinaryHeap<Reverse<(VisualLayer, usize)>> = BinaryHeap::new();
+        for u in 0..n {
+            if in_degree[u] == 0 {
+                ready.push(Reverse((layers[u], u)));
+            }
+        }
+
+        let mut paint_nodes: Vec<usize> = Vec::with_capacity(n);
+        while let Some(Reverse((_, u))) = ready.pop() {
+            paint_nodes.push(u);
+            for &child in &dependents[u] {
+                in_degree[child] -= 1;
+                if in_degree[child] == 0 {
+                    ready.push(Reverse((layers[child], child)));
+                }
+            }
+        }
+
+        if paint_nodes.len() != n {
+            let involved: Vec<String> = (0..n)
+                .filter(|&u| in_degree[u] > 0)
+                .map(|u| ids[u].to_owned())
                 .collect();
             return Err(OverlayGraphError::CycleDetected { involved });
         }
 
-        let paint_rank: BTreeMap<String, usize> = paint_order
-            .iter()
-            .enumerate()
-            .map(|(idx, id)| (id.clone(), idx))
-            .collect();
+        let mut paint_rank = vec![0usize; n];
+        for (rank, &u) in paint_nodes.iter().enumerate() {
+            paint_rank[u] = rank;
+        }
 
         // Key dispatch: highest-priority KeyBand first; within a band, topmost painted overlay first.
-        let mut key_dispatch_order = paint_order.clone();
-        key_dispatch_order.sort_by(|a, b| {
-            let sa = &self.specs[a];
-            let sb = &self.specs[b];
-            sa.key_band
-                .cmp(&sb.key_band)
+        let mut key_nodes = paint_nodes.clone();
+        key_nodes.sort_unstable_by(|&a, &b| {
+            key_bands[a]
+                .cmp(&key_bands[b])
                 .then_with(|| paint_rank[b].cmp(&paint_rank[a]))
-                .then_with(|| a.cmp(b))
+                .then_with(|| a.cmp(&b))
         });
 
         // Escape dispatch: highest-priority EscapeBand first; within a band, topmost painted overlay first.
-        let mut escape_order = paint_order.clone();
-        escape_order.sort_by(|a, b| {
-            let sa = &self.specs[a];
-            let sb = &self.specs[b];
-            sa.escape_band
-                .cmp(&sb.escape_band)
+        let mut escape_nodes = paint_nodes.clone();
+        escape_nodes.sort_unstable_by(|&a, &b| {
+            escape_bands[a]
+                .cmp(&escape_bands[b])
                 .then_with(|| paint_rank[b].cmp(&paint_rank[a]))
-                .then_with(|| a.cmp(b))
+                .then_with(|| a.cmp(&b))
         });
+
+        let mut key_rank = vec![0usize; n];
+        for (rank, &u) in key_nodes.iter().enumerate() {
+            key_rank[u] = rank;
+        }
+        let mut escape_rank = vec![0usize; n];
+        for (rank, &u) in escape_nodes.iter().enumerate() {
+            escape_rank[u] = rank;
+        }
+
+        let paint_order: Vec<String> = paint_nodes.iter().map(|&u| ids[u].to_owned()).collect();
+        let key_dispatch_order: Vec<String> =
+            key_nodes.iter().map(|&u| ids[u].to_owned()).collect();
+        let escape_order: Vec<String> = escape_nodes.iter().map(|&u| ids[u].to_owned()).collect();
+
+        let mut id_to_ranks = HashMap::with_capacity(n);
+        for u in 0..n {
+            id_to_ranks.insert(
+                ids[u].to_owned(),
+                OverlayRanks {
+                    paint: paint_rank[u],
+                    key: key_rank[u],
+                    escape: escape_rank[u],
+                },
+            );
+        }
 
         Ok(CompiledOverlayStack {
             specs: self.specs,
             paint_order,
             key_dispatch_order,
             escape_order,
+            id_to_ranks,
             active: BTreeSet::new(),
+            active_paint: BTreeSet::new(),
+            active_key: BTreeSet::new(),
+            active_escape: BTreeSet::new(),
         })
     }
 }
 
-/// Immutable compiled overlay ordering paired with a runtime active set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OverlayRanks {
+    paint: usize,
+    key: usize,
+    escape: usize,
+}
+
+/// Immutable compiled overlay ordering paired with an indexed runtime active set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledOverlayStack {
     specs: BTreeMap<String, OverlaySpec>,
     paint_order: Vec<String>,
     key_dispatch_order: Vec<String>,
     escape_order: Vec<String>,
+    id_to_ranks: HashMap<String, OverlayRanks>,
     active: BTreeSet<String>,
+    active_paint: BTreeSet<usize>,
+    active_key: BTreeSet<usize>,
+    active_escape: BTreeSet<usize>,
 }
 
 impl CompiledOverlayStack {
     /// Activates a registered overlay ID. Returns `false` if unknown.
     pub fn activate(&mut self, id: &str) -> bool {
-        if !self.specs.contains_key(id) {
+        let Some(&ranks) = self.id_to_ranks.get(id) else {
             return false;
+        };
+        if self.active.insert(id.to_string()) {
+            self.active_paint.insert(ranks.paint);
+            self.active_key.insert(ranks.key);
+            self.active_escape.insert(ranks.escape);
         }
-        self.active.insert(id.to_string());
         true
     }
 
     /// Deactivates an overlay ID. Returns `true` if it was active.
     pub fn deactivate(&mut self, id: &str) -> bool {
-        self.active.remove(id)
+        if !self.active.remove(id) {
+            return false;
+        }
+        if let Some(&ranks) = self.id_to_ranks.get(id) {
+            self.active_paint.remove(&ranks.paint);
+            self.active_key.remove(&ranks.key);
+            self.active_escape.remove(&ranks.escape);
+        }
+        true
     }
 
     /// Returns `true` iff `id` is currently active in the internal active set.
@@ -290,16 +342,40 @@ impl CompiledOverlayStack {
         &self.escape_order
     }
 
-    /// Returns the single highest-priority Escape target among `active`.
+    /// Returns the single highest-priority Escape target among `active` in `O(min(A, V))`.
     pub fn top_escape_target(&self, active: &BTreeSet<String>) -> Option<&str> {
+        if active.is_empty() {
+            return None;
+        }
+        if active.len().saturating_mul(4) < self.escape_order.len() {
+            let best_rank = active
+                .iter()
+                .filter_map(|id| self.id_to_ranks.get(id.as_str()).map(|r| r.escape))
+                .min()?;
+            return Some(self.escape_order[best_rank].as_str());
+        }
         self.escape_order
             .iter()
             .find(|id| active.contains(id.as_str()))
             .map(String::as_str)
     }
 
-    /// Returns the ordered key-dispatch targets among `active`.
+    /// Returns the ordered key-dispatch targets among `active` in `O(min(A log A, V log A))`.
     pub fn key_dispatch_order(&self, active: &BTreeSet<String>) -> Vec<&str> {
+        if active.is_empty() {
+            return Vec::new();
+        }
+        if active.len().saturating_mul(4) < self.key_dispatch_order.len() {
+            let mut ranks: Vec<usize> = active
+                .iter()
+                .filter_map(|id| self.id_to_ranks.get(id.as_str()).map(|r| r.key))
+                .collect();
+            ranks.sort_unstable();
+            return ranks
+                .into_iter()
+                .map(|r| self.key_dispatch_order[r].as_str())
+                .collect();
+        }
         self.key_dispatch_order
             .iter()
             .filter(|id| active.contains(id.as_str()))
@@ -307,8 +383,22 @@ impl CompiledOverlayStack {
             .collect()
     }
 
-    /// Returns the ordered paint targets among `active` (lowest -> highest).
+    /// Returns the ordered paint targets among `active` (lowest -> highest) in `O(min(A log A, V log A))`.
     pub fn paint_order(&self, active: &BTreeSet<String>) -> Vec<&str> {
+        if active.is_empty() {
+            return Vec::new();
+        }
+        if active.len().saturating_mul(4) < self.paint_order.len() {
+            let mut ranks: Vec<usize> = active
+                .iter()
+                .filter_map(|id| self.id_to_ranks.get(id.as_str()).map(|r| r.paint))
+                .collect();
+            ranks.sort_unstable();
+            return ranks
+                .into_iter()
+                .map(|r| self.paint_order[r].as_str())
+                .collect();
+        }
         self.paint_order
             .iter()
             .filter(|id| active.contains(id.as_str()))
@@ -316,18 +406,26 @@ impl CompiledOverlayStack {
             .collect()
     }
 
-    /// Convenience wrapper over [`Self::top_escape_target`] using the internal active set.
+    /// Returns the highest-priority active Escape target in `O(1)`.
     pub fn active_top_escape_target(&self) -> Option<&str> {
-        self.top_escape_target(&self.active)
+        self.active_escape
+            .first()
+            .map(|&r| self.escape_order[r].as_str())
     }
 
-    /// Convenience wrapper over [`Self::key_dispatch_order`] using the internal active set.
+    /// Returns the active key-dispatch targets in `O(A)`.
     pub fn active_key_dispatch_order(&self) -> Vec<&str> {
-        self.key_dispatch_order(&self.active)
+        self.active_key
+            .iter()
+            .map(|&r| self.key_dispatch_order[r].as_str())
+            .collect()
     }
 
-    /// Convenience wrapper over [`Self::paint_order`] using the internal active set.
+    /// Returns the active paint targets (lowest -> highest) in `O(A)`.
     pub fn active_paint_order(&self) -> Vec<&str> {
-        self.paint_order(&self.active)
+        self.active_paint
+            .iter()
+            .map(|&r| self.paint_order[r].as_str())
+            .collect()
     }
 }

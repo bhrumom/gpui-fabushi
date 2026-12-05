@@ -1,4 +1,5 @@
-use chrono::{TimeZone, Utc};
+mod common;
+use common::utc_ms;
 use fabushi_subscription::SubscriptionError;
 use fabushi_subscription::api_keys::{
     API_KEY_PREFIX, check_api_key_access, extract_api_key_prefix, generate_scoped_api_key,
@@ -36,9 +37,9 @@ fn base_policy(id: &str, audience: BudgetAudienceType, limit: i64) -> BudgetPoli
 #[test]
 fn month_bounds_and_billing_source_counting() {
     // December -> January year rollover
-    let dec = Utc.with_ymd_and_hms(2026, 12, 19, 14, 30, 0).unwrap().timestamp_millis();
-    let dec1 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap().timestamp_millis();
-    let jan1 = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap().timestamp_millis();
+    let dec = utc_ms(2026, 12, 19, 14, 30, 0);
+    let dec1 = utc_ms(2026, 12, 1, 0, 0, 0);
+    let jan1 = utc_ms(2027, 1, 1, 0, 0, 0);
     assert_eq!(month_window_bounds_utc(dec), (dec1, jan1));
 
     // Free and within-plan Go do NOT count; extra usage, balance, BYOK DO count
@@ -121,7 +122,7 @@ fn budget_audience_model_matching_and_strictest_violation() {
     member_model_policy.scope = BudgetScope::Each;
     member_model_policy.per = BudgetPer::Model;
 
-    let now_ms = Utc.with_ymd_and_hms(2026, 12, 4, 12, 0, 0).unwrap().timestamp_millis();
+    let now_ms = utc_ms(2026, 12, 4, 12, 0, 0);
     let eval = evaluate_budgets(
         &[ws_policy, member_model_policy],
         &member,

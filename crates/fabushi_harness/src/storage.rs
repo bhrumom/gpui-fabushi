@@ -23,7 +23,8 @@ use thiserror::Error;
 use crate::atomic_io::harden_sqlite_permissions;
 pub use crate::atomic_io::write_file_atomic;
 use crate::storage_pool::{
-    WalReaderPool, configure_connection, prefix_range_upper_bound, run_migrations,
+    WalReaderPool, configure_connection, kv_delete_batch_on_conn, kv_list_keys_prefix_on_conn,
+    kv_set_batch_on_conn, prefix_range_upper_bound, run_migrations,
 };
 
 /// Current schema version tracked via SQLite `PRAGMA user_version`.
@@ -477,6 +478,25 @@ impl FabushiStateDb {
             }
             Ok(out)
         })
+    }
+
+    /// Stores multiple `(key, value_json)` pairs in `kv_state` inside a single atomic transaction.
+    pub fn kv_set_batch(&self, entries: &[(&str, &str)]) -> Result<(), StorageError> {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock();
+        kv_set_batch_on_conn(&mut conn, entries, &now)
+    }
+
+    /// Deletes multiple keys from `kv_state` inside a single atomic transaction.
+    pub fn kv_delete_batch(&self, keys: &[&str]) -> Result<usize, StorageError> {
+        let mut conn = self.conn.lock();
+        kv_delete_batch_on_conn(&mut conn, keys)
+    }
+
+    /// Lists only keys starting with `prefix` via a covering B-tree primary-key range scan
+    /// (avoids reading `value_json` payload pages).
+    pub fn kv_list_keys_prefix(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
+        self.with_reader(|conn| kv_list_keys_prefix_on_conn(conn, prefix))
     }
 
     /// Runs a read-only closure on the concurrent WAL reader pool (falling back to the writer

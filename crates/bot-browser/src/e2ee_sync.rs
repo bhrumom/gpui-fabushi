@@ -315,9 +315,16 @@ impl UnlockedUserVaultKey {
         if !path.exists() {
             return Ok(None);
         }
-        let mut file = OpenOptions::new().read(true).open(path)?;
+        const MAX_ROOT_KEY_FILE_BYTES: u64 = 1024;
+        let file = OpenOptions::new().read(true).open(path)?;
         let mut raw = Zeroizing::new(Vec::new());
-        file.read_to_end(&mut raw)?;
+        file.take(MAX_ROOT_KEY_FILE_BYTES + 1).read_to_end(&mut raw)?;
+        if raw.len() as u64 > MAX_ROOT_KEY_FILE_BYTES {
+            return Err(BotBrowserError::Keyring(format!(
+                "user vault root key file at {} exceeds maximum allowed size ({MAX_ROOT_KEY_FILE_BYTES} bytes); expected 32 raw bytes or 64 hex chars",
+                path.display()
+            )));
+        }
 
         if raw.len() == 32 {
             let mut key = Zeroizing::new([0u8; 32]);
@@ -335,13 +342,13 @@ impl UnlockedUserVaultKey {
                 return Ok(Some(Self { root_key: key }));
             }
             return Err(BotBrowserError::Keyring(format!(
-                "unexpected user vault file root key length: {} bytes",
+                "unexpected user vault file root key length: {} bytes (expected 32)",
                 decoded.len()
             )));
         }
 
         Err(BotBrowserError::Keyring(format!(
-            "invalid user vault root key file size ({} bytes) at {}",
+            "invalid user vault root key file size ({} bytes) at {}; expected 32 raw bytes or 64 hex chars",
             raw.len(),
             path.display()
         )))

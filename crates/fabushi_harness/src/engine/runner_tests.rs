@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::dag::DagTaskSpec;
 use crate::runtime_core::{Delivery, StepTiming};
 use crate::tools::catalog::{ToolDefinition, ToolExposureTier, ToolSource};
 use crate::workspace::WorkspaceLeaseKind;
@@ -267,4 +268,151 @@ async fn diamond_dag_executes_with_isolated_git_worktrees_and_mailbox() {
         report.node_outputs["writer-b"]["working_dir"]
     );
     assert_eq!(report.mailbox_messages.len(), 4);
+}
+
+struct SecretLeakingToolExecutor;
+
+#[async_trait]
+impl ToolExecutor for SecretLeakingToolExecutor {
+    async fn execute(
+        &self,
+        _session_id: &str,
+        _tool_name: &str,
+        _args: Value,
+    ) -> Result<Value, String> {
+        Err("upstream rejected Authorization: Bearer sk-live-supersecret999999".into())
+    }
+}
+
+struct PanickingDagWorker;
+
+#[async_trait]
+impl DagWorkerExecutor for PanickingDagWorker {
+    async fn execute_node(&self, _ctx: &DagWorkerContext) -> Result<Value, String> {
+        panic!("simulated worker panic");
+    }
+}
+
+#[tokio::test]
+async fn dispatch_tool_call_fails_fast_with_actionable_errors_and_redacts_secrets() {
+    let wt_dir = tempfile::tempdir().expect("wt");
+    let mut catalog = FabushiToolCatalog::new();
+    catalog
+        .register(ToolDefinition {
+            name: "ping".into(),
+            short_summary: "Ping".into(),
+            description: "Ping tool".into(),
+            parameters_schema: json!({"type": "object"}),
+            tags: vec![],
+            tier: ToolExposureTier::DirectCore,
+            source: ToolSource::Builtin,
+            concurrency_safe: true,
+        })
+        .expect("register");
+    let engine = FabushiAgentEngine::new(catalog, Arc::new(ApprovalLedger::new()), wt_dir.path());
+    let exec = EchoToolExecutor;
+
+    // Empty session_id fails at step 1 with Fix hint.
+    let err = engine
+        .dispatch_tool_call("   ", META_TOOL_SEARCH, &json!({"query": "ping"}), false, &exec)
+        .await
+        .expect_err("empty session_id must fail");
+    assert_eq!(err.error_code(), "engine_invalid_arguments");
+    assert!(err.to_string().contains("session_id") && err.to_string().contains("Fix:"));
+
+    // Non-object tool_search payload reports exact JSON type received.
+    let err = engine
+        .dispatch_tool_call("sess-1", META_TOOL_SEARCH, &json!("raw string"), false, &exec)
+        .await
+        .expect_err("non-object search args must fail");
+    assert!(err.to_string().contains("string") && err.to_string().contains("Fix:"));
+
+    // Zero limit fails fast instead of silently clamping.
+    let err = engine
+        .dispatch_tool_call(
+            "sess-1",
+            META_TOOL_SEARCH,
+            &json!({"query": "ping", "limit": 0}),
+            false,
+            &exec,
+        )
+        .await
+        .expect_err("limit=0 must fail");
+    assert!(err.to_string().contains("limit") && err.to_string().contains("1..=20"));
+
+    // Non-object `arguments` in tool_call fails fast.
+    let err = engine
+        .dispatch_tool_call(
+            "sess-1",
+            META_TOOL_CALL,
+            &json!({"name": "ping", "arguments": "not-an-object"}),
+            false,
+            &exec,
+        )
+        .await
+        .expect_err("string arguments must fail");
+    assert!(err.to_string().contains("string") && err.to_string().contains("tool_describe"));
+
+    // Concrete tool errors redact embedded secrets before returning/logging.
+    let leak_exec = SecretLeakingToolExecutor;
+    let err = engine
+        .dispatch_tool_call("sess-1", "ping", &json!({}), false, &leak_exec)
+        .await
+        .expect_err("must fail");
+    let msg = err.to_string();
+    assert!(!msg.contains("sk-live-supersecret999999"), "secret leaked: {msg}");
+    assert!(msg.contains("[REDACTED]"), "expected redaction marker: {msg}");
+}
+
+#[tokio::test]
+async fn run_dag_rejects_missing_workspace_and_records_worker_panic_cleanly() {
+    let wt_root = tempfile::tempdir().expect("wt");
+    let ws = tempfile::tempdir().expect("ws");
+    let engine = FabushiAgentEngine::new(
+        FabushiToolCatalog::new(),
+        Arc::new(ApprovalLedger::new()),
+        wt_root.path(),
+    );
+    let cap = CapabilityToken::new_root(["read"], 2, false, None, ws.path());
+
+    // Step-1 fail-fast on non-existent workspace_root.
+    let missing_dir = ws.path().join("does-not-exist");
+    let err = engine
+        .run_dag("run-bad-ws", vec![], &cap, &missing_dir, Arc::new(DiamondDagWorker))
+        .await
+        .expect_err("missing workspace_root must fail fast");
+    assert!(err.to_string().contains("workspace_root") && err.to_string().contains("Fix:"));
+
+    // Empty run_id rejected at step 1.
+    let err = engine
+        .run_dag("   ", vec![], &cap, ws.path(), Arc::new(DiamondDagWorker))
+        .await
+        .expect_err("empty run_id must fail fast");
+    assert_eq!(err.error_code(), "engine_dag_error");
+
+    // Panicking worker cancels remaining nodes and surfaces `_runtime` error.
+    let specs = vec![
+        DagTaskSpec {
+            task_id: "boom".into(),
+            title: "Will panic".into(),
+            dependencies: vec![],
+            requires_write: false,
+            preferred_branch: None,
+            payload: Value::Null,
+        },
+        DagTaskSpec {
+            task_id: "downstream".into(),
+            title: "Blocked".into(),
+            dependencies: vec!["boom".into()],
+            requires_write: false,
+            preferred_branch: None,
+            payload: Value::Null,
+        },
+    ];
+    let report = engine
+        .run_dag("run-panic", specs, &cap, ws.path(), Arc::new(PanickingDagWorker))
+        .await
+        .expect("panic yields structured failed report");
+    assert!(report.node_errors.contains_key("_runtime"));
+    assert_eq!(report.node_statuses["downstream"], DagTaskStatus::Cancelled);
 }

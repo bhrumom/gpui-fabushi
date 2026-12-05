@@ -1,31 +1,15 @@
-use chrono::{DateTime, Datelike, NaiveDate};
 use gpui_telegram_proto::{
     BudgetAudienceType, BudgetCoverage, BudgetPer, BudgetPolicy, BudgetScope, BudgetUsageSummary,
 };
 
 use crate::allowance::format_rfc3339_utc;
+use crate::std_codec::utc_month_bounds_ms;
 
 /// Returns `(month_start_ms, next_month_start_ms)` for the UTC calendar month containing `now_ms`.
 ///
 /// Budgets always reset on the 1st of the next calendar month at `00:00:00 UTC`.
 pub fn month_window_bounds_utc(now_ms: i64) -> (i64, i64) {
-    let dt = DateTime::from_timestamp_millis(now_ms).unwrap_or(DateTime::UNIX_EPOCH);
-    let year = dt.year();
-    let month = dt.month();
-    let (next_year, next_month) = if month == 12 {
-        (year + 1, 1)
-    } else {
-        (year, month + 1)
-    };
-    let start_ms = NaiveDate::from_ymd_opt(year, month, 1)
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .map(|ndt| ndt.and_utc().timestamp_millis())
-        .unwrap_or(0);
-    let end_ms = NaiveDate::from_ymd_opt(next_year, next_month, 1)
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .map(|ndt| ndt.and_utc().timestamp_millis())
-        .unwrap_or(start_ms);
-    (start_ms, end_ms)
+    utc_month_bounds_ms(now_ms)
 }
 
 /// Returns whether spend from `source` counts toward monthly USD workspace budgets.

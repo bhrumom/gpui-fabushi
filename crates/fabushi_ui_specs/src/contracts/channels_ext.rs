@@ -1,16 +1,9 @@
 //! Channel task merging, validation, and draft helpers.
 
-use super::avatar::AvatarHue;
 use super::channels_core::*;
-use super::conversation::ConversationMessageStatus;
-use super::limits::{
-    ContractError, INPUT_LIMITS, double_option, is_bounded_string, is_identifier, is_iso_timestamp,
-    non_null_option, utf16_len,
-};
-use super::routines::{RoutineLimitPolicy, RoutineMissedPolicy, RoutineSchedule};
+use super::limits::{ContractError, INPUT_LIMITS, non_null_option};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 
 pub fn channel_page_tasks(tasks: &[ChannelTask], messages: &[ChannelMessage]) -> Vec<ChannelTask> {

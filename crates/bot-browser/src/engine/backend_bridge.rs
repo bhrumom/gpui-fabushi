@@ -5,7 +5,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -48,6 +47,13 @@ async fn wait_watch_until(rx: &mut watch::Receiver<u64>, deadline: Instant) -> b
     matches!(tokio::time::timeout(rem, rx.changed()).await, Ok(Ok(())))
 }
 
+#[derive(Default)]
+struct UnthrottledLeaseState {
+    activity_gen: u64,
+    timer_running: bool,
+    lease_active: bool,
+}
+
 /// Implements [`CdpTransport`] by forwarding CDP commands over [`CefEngineHost`]'s Unix socket,
 /// translating methods that `apps/browser-engine` handles natively (navigation, history, viewport
 /// resize, cookies, close) and sanitizing policy-guarded parameters so agent tools never fail with
@@ -55,7 +61,7 @@ async fn wait_watch_until(rx: &mut watch::Receiver<u64>, deadline: Instant) -> b
 pub struct CefEngineCdpTransport {
     host: Arc<CefEngineHost>,
     tab_id: u64,
-    activity_gen: Arc<AtomicU64>,
+    lease_state: Arc<Mutex<UnthrottledLeaseState>>,
 }
 
 impl CefEngineCdpTransport {
@@ -63,7 +69,7 @@ impl CefEngineCdpTransport {
         Self {
             host,
             tab_id,
-            activity_gen: Arc::new(AtomicU64::new(0)),
+            lease_state: Arc::new(Mutex::new(UnthrottledLeaseState::default())),
         }
     }
 
@@ -75,23 +81,59 @@ impl CefEngineCdpTransport {
         self.tab_id
     }
 
-    /// Marks this agent tab as temporarily unthrottled and schedules an automatic idle release
-    /// after [`AGENT_UNTHROTTLED_IDLE_LEASE`] if no newer CDP activity arrives.
+    /// Marks this agent tab as temporarily unthrottled and coalesces idle release into at most
+    /// one background timer task per tab (never spawning a new sleep task on every CDP command).
+    ///
+    /// Both the generation increment + `set_tab_unthrottled(true)` and the timer's expiry check +
+    /// `set_tab_unthrottled(false)` execute mutually exclusively under `lease_state`, eliminating
+    /// any TOCTOU window where an expiring timer could throttle a concurrently arriving command.
     fn bump_unthrottled_lease(&self, ensure_active: bool) {
-        let lease_gen = self.activity_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        if ensure_active && !self.host.is_tab_unthrottled(self.tab_id) {
-            self.host.set_tab_unthrottled(self.tab_id, true);
+        self.bump_unthrottled_lease_with_ttl(ensure_active, AGENT_UNTHROTTLED_IDLE_LEASE);
+    }
+
+    fn bump_unthrottled_lease_with_ttl(&self, ensure_active: bool, lease_ttl: Duration) {
+        let should_spawn = {
+            let mut st = self.lease_state.lock();
+            st.activity_gen = st.activity_gen.wrapping_add(1);
+            if ensure_active {
+                st.lease_active = true;
+                if !self.host.is_tab_unthrottled(self.tab_id) {
+                    self.host.set_tab_unthrottled(self.tab_id, true);
+                }
+            }
+            if st.timer_running {
+                false
+            } else {
+                st.timer_running = true;
+                true
+            }
+        };
+
+        if !should_spawn {
+            return;
         }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let host = Arc::clone(&self.host);
             let tab_id = self.tab_id;
-            let activity_gen = Arc::clone(&self.activity_gen);
+            let lease_state = Arc::clone(&self.lease_state);
             handle.spawn(async move {
-                tokio::time::sleep(AGENT_UNTHROTTLED_IDLE_LEASE).await;
-                if activity_gen.load(Ordering::Acquire) == lease_gen {
-                    host.set_tab_unthrottled(tab_id, false);
+                loop {
+                    let observed = lease_state.lock().activity_gen;
+                    tokio::time::sleep(lease_ttl).await;
+                    let mut st = lease_state.lock();
+                    if st.activity_gen == observed {
+                        st.lease_active = false;
+                        st.timer_running = false;
+                        host.set_tab_unthrottled(tab_id, false);
+                        break;
+                    }
+                    if st.lease_active && !host.is_tab_unthrottled(tab_id) {
+                        host.set_tab_unthrottled(tab_id, true);
+                    }
                 }
             });
+        } else {
+            self.lease_state.lock().timer_running = false;
         }
     }
 
@@ -432,7 +474,11 @@ impl CdpTransport for CefEngineCdpTransport {
         }
         let w = (width as f32).clamp(240.0, 4096.0);
         let h = (height as f32).clamp(200.0, 4096.0);
-        let dpr = (device_scale_factor as f32).clamp(1.0, 4.0);
+        let dpr = if device_scale_factor.is_finite() {
+            device_scale_factor.clamp(1.0, 4.0) as f32
+        } else {
+            1.0
+        };
         self.host.resize(self.tab_id, w, h, dpr);
         Ok(())
     }
@@ -675,7 +721,7 @@ impl CefEngineBackend {
             self.cdp_delegate.ingest_sandbox_downloads(Some(&origin));
         }
         if let Some(facts) = self.host_facts() {
-            let prev_origin = facts.snapshot().current_origin;
+            let prev_origin = facts.current_origin();
             if origin_changed || prev_origin.as_deref() != Some(origin.as_str()) {
                 let title = tab_opt.map(|t| t.title);
                 facts.record_navigation_observation(action, &origin, trimmed, title.as_deref());
@@ -796,16 +842,16 @@ impl BrowserSessionBackend for CefEngineBackend {
                     (t.url, t.title)
                 } else {
                     let _ = self.host.navigate(self.tab_id, "about:blank", false);
-                    if let Some(sandbox) = self.sandbox() {
-                        if let Ok(report) = sandbox.clear_uploads() {
-                            if let Some(facts) = self.host_facts() {
-                                facts.record_uploads_cleaned(report.removed_files);
-                            }
-                        }
-                    }
+                    self.cdp_delegate.clear_sandbox_uploads_and_record();
                     let err = BotBrowserError::Cdp(
                         "CEF navigation failed closed: authoritative post-navigation document did not commit"
                             .to_string(),
+                    );
+                    tracing::warn!(
+                        tab_id = self.tab_id,
+                        phase = "cef_navigate_settle",
+                        elapsed_ms = start.elapsed().as_millis() as u64,
+                        "CEF navigation failed closed: document did not commit before timeout"
                     );
                     if let Some(facts) = self.host_facts() {
                         facts.record_blocked_origin(
@@ -832,6 +878,12 @@ impl BrowserSessionBackend for CefEngineBackend {
                     Err(err) => Err(err),
                 };
             if let Err(err) = post_check {
+                tracing::warn!(
+                    tab_id = self.tab_id,
+                    phase = "cef_post_redirect_policy",
+                    error = %err,
+                    "CEF post-redirect origin policy denied navigation; resetting tab to about:blank"
+                );
                 let _ = self.host.navigate(self.tab_id, "about:blank", false);
                 self.cdp_delegate.clear_sandbox_uploads_and_record();
                 self.cdp_delegate.record_blocked_if_facts(&final_url, &err);
@@ -1034,9 +1086,15 @@ impl BrowserSessionBackend for CefEngineBackend {
     }
 
     async fn press_key(&self, key: &str) -> Result<ActionOutcome, BotBrowserError> {
+        if key.is_empty() {
+            return Err(BotBrowserError::Cdp(
+                "press_key requires a non-empty key name (e.g. 'Enter', 'Tab', 'Escape', ' ')"
+                    .to_string(),
+            ));
+        }
         match self.cdp_delegate.press_key(key).await {
             Ok(outcome) => Ok(outcome),
-            Err(_) => {
+            Err(BotBrowserError::Cdp(_)) | Err(BotBrowserError::Unsupported(_)) => {
                 let start = Instant::now();
                 self.host
                     .send_key(self.tab_id, true, None, Some(key.to_owned()), 0);
@@ -1053,10 +1111,16 @@ impl BrowserSessionBackend for CefEngineBackend {
                     extracted_text: None,
                 })
             }
+            Err(fatal) => Err(fatal),
         }
     }
 
     async fn scroll(&self, delta_x: f64, delta_y: f64) -> Result<ActionOutcome, BotBrowserError> {
+        if !delta_x.is_finite() || !delta_y.is_finite() {
+            return Err(BotBrowserError::Cdp(format!(
+                "scroll requires finite delta_x and delta_y, got ({delta_x}, {delta_y})"
+            )));
+        }
         let start = Instant::now();
         self.host
             .send_wheel(self.tab_id, 640.0, 400.0, delta_x as f32, delta_y as f32, 0);
@@ -1126,11 +1190,19 @@ impl BrowserSessionBackend for CefEngineBackend {
     ) -> Result<Vec<BrowserCookie>, BotBrowserError> {
         use crate::types::SameSitePolicy;
         if let Ok(wire_cookies) = self.host.list_profile_cookies_async().await {
-            let filter_lower = domain_filter.map(|d| d.trim().to_ascii_lowercase());
+            let normalized_filter = domain_filter
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|d| {
+                    let norm = d.trim_start_matches('.').to_ascii_lowercase();
+                    let dot = format!(".{norm}");
+                    (norm, dot)
+                });
             let mut out = Vec::new();
             for wc in wire_cookies {
-                if let Some(ref f) = filter_lower {
-                    if !wc.host.to_ascii_lowercase().contains(f) {
+                if let Some((ref norm_filter, ref dot_filter)) = normalized_filter {
+                    let norm_host = wc.host.trim().trim_start_matches('.').to_ascii_lowercase();
+                    if norm_host != *norm_filter && !norm_host.ends_with(dot_filter.as_str()) {
                         continue;
                     }
                 }
@@ -1161,38 +1233,71 @@ impl BrowserSessionBackend for CefEngineBackend {
 
     async fn import_cookies(&self, cookies: &[BrowserCookie]) -> Result<usize, BotBrowserError> {
         use crate::types::SameSitePolicy;
-        let wire: Vec<WireCookie> = cookies
-            .iter()
-            .map(|c| WireCookie {
-                host: c.domain.clone(),
-                name: c.name.clone(),
-                value: c.value.clone(),
-                path: if c.path.is_empty() {
+        let has_disallowed = |s: &str| {
+            s.chars()
+                .any(|c| c.is_ascii_control() || matches!(c, '\r' | '\n' | '\0' | ';'))
+        };
+        let mut normalized_cookies: Vec<BrowserCookie> = Vec::with_capacity(cookies.len());
+        let mut wire: Vec<WireCookie> = Vec::with_capacity(cookies.len());
+        for cookie in cookies {
+            if has_disallowed(&cookie.name)
+                || has_disallowed(&cookie.value)
+                || has_disallowed(&cookie.domain)
+                || has_disallowed(&cookie.path)
+            {
+                return Err(BotBrowserError::CookieImport(
+                    "cookie contains disallowed control characters or ';'".to_string(),
+                ));
+            }
+            if cookie.name.trim().is_empty() {
+                continue;
+            }
+            let mut normalized = cookie.clone();
+            crate::session_import::validate_and_normalize_cookie(&mut normalized)?;
+            wire.push(WireCookie {
+                host: normalized.domain.clone(),
+                name: normalized.name.clone(),
+                value: normalized.value.clone(),
+                path: if normalized.path.is_empty() {
                     "/".to_owned()
                 } else {
-                    c.path.clone()
+                    normalized.path.clone()
                 },
-                secure: c.secure,
-                http_only: c.http_only,
-                expires: c.expires.map(|e| e as f64),
-                same_site: match c.same_site {
+                secure: normalized.secure,
+                http_only: normalized.http_only,
+                expires: normalized.expires.map(|e| e as f64),
+                same_site: match normalized.same_site {
                     Some(SameSitePolicy::Strict) => CookieSameSite::Strict,
                     Some(SameSitePolicy::Lax) => CookieSameSite::Lax,
                     Some(SameSitePolicy::None) => CookieSameSite::NoRestriction,
                     None => CookieSameSite::Unspecified,
                 },
-            })
-            .collect();
+            });
+            normalized_cookies.push(normalized);
+        }
+        if wire.is_empty() {
+            return Ok(0);
+        }
         if let Ok(n) = self.host.import_profile_cookies_async(wire).await {
             return Ok(n as usize);
         }
-        self.cdp_delegate.import_cookies(cookies).await
+        self.cdp_delegate.import_cookies(&normalized_cookies).await
     }
 
     async fn dispatch_pointer_event(
         &self,
         event: PointerInputEvent,
     ) -> Result<(), BotBrowserError> {
+        if !event.x.is_finite()
+            || !event.y.is_finite()
+            || !event.delta_x.is_finite()
+            || !event.delta_y.is_finite()
+        {
+            return Err(BotBrowserError::Cdp(format!(
+                "dispatch_pointer_event requires finite coordinates and deltas, got x={}, y={}, delta_x={}, delta_y={}",
+                event.x, event.y, event.delta_x, event.delta_y
+            )));
+        }
         let mods = map_cdp_mods_to_wire(event.modifiers);
         match event.kind {
             PointerEventKind::Move => {
@@ -1538,5 +1643,51 @@ impl SessionTransportFactory for CefEngineSessionFactory {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lease_concurrency_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hardening_unthrottled_lease_stays_active_under_boundary_bumps_and_releases_on_idle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = CefEngineHost::new(dir.path().to_path_buf());
+        let tab_id = host.open_tab("about:blank", false, true);
+        let transport = Arc::new(CefEngineCdpTransport::new(Arc::clone(&host), tab_id));
+
+        // Repeatedly bump the lease right around a short 15ms expiry boundary across 20 cycles;
+        // the tab must remain unthrottled throughout active bursts with at most 1 timer active.
+        let ttl = Duration::from_millis(20);
+        for _ in 0..12 {
+            transport.bump_unthrottled_lease_with_ttl(true, ttl);
+            assert!(
+                host.is_tab_unthrottled(tab_id),
+                "active tab must stay unthrottled immediately after bump"
+            );
+            tokio::time::sleep(Duration::from_millis(8)).await;
+        }
+        assert!(
+            host.is_tab_unthrottled(tab_id),
+            "tab must remain unthrottled while bumps keep arriving inside lease window"
+        );
+
+        // Once idle past the lease TTL, the coalesced timer must release unthrottled state cleanly.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !host.is_tab_unthrottled(tab_id),
+            "tab must return to throttled state after idle TTL expires"
+        );
+        assert!(
+            !transport.lease_state.lock().timer_running,
+            "lease timer_running flag must reset after idle expiry"
+        );
+
+        // A subsequent bump after expiry must re-enable unthrottled state and spawn a fresh timer.
+        transport.bump_unthrottled_lease_with_ttl(true, ttl);
+        assert!(host.is_tab_unthrottled(tab_id));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!host.is_tab_unthrottled(tab_id));
     }
 }

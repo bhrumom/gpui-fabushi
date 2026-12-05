@@ -8,27 +8,23 @@ use chrono::Utc;
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::mcp::{
-    BotRelayGrant, LoopbackToolRelay, LoopbackToolRelayConfig, RelayToolRegistration,
-};
-use crate::memory::{FabushiMemoryService, MemoryAddOutcome, MemorySearchHit};
+use crate::mcp::LoopbackToolRelay;
+use crate::memory::FabushiMemoryService;
 use crate::storage::FabushiStateDb;
 
 use super::types::{
-    AutomationWatchRecord, BotGroupRecord, BotItemRecord, BotRecord, CreateBotInput, PatchBotInput,
-    ServerOpsError, UpNextEntry, WebhookCallRecord, WebhookRecord,
+    BotGroupRecord, BotItemRecord, BotRecord, CreateBotInput, PatchBotInput, ServerOpsError,
+    UpNextEntry,
 };
 
 /// Unified bot lifecycle, items, groups, webhooks, automations, memory & relay operations.
 pub struct FabushiBotsOps {
-    state_db: Arc<FabushiStateDb>,
-    memory: Arc<FabushiMemoryService>,
-    relay: Mutex<Option<Arc<LoopbackToolRelay>>>,
-    usage_limit_continue: Mutex<bool>,
+    pub(super) state_db: Arc<FabushiStateDb>,
+    pub(super) memory: Arc<FabushiMemoryService>,
+    pub(super) relay: Mutex<Option<Arc<LoopbackToolRelay>>>,
+    pub(super) usage_limit_continue: Mutex<bool>,
 }
 
 impl FabushiBotsOps {
@@ -41,28 +37,41 @@ impl FabushiBotsOps {
         }
     }
 
-    fn save_json<T: Serialize>(&self, key: &str, val: &T) -> Result<(), ServerOpsError> {
+    pub(super) fn save_json<T: Serialize>(&self, key: &str, val: &T) -> Result<(), ServerOpsError> {
         let raw = serde_json::to_string(val)?;
         self.state_db.kv_set(key, &raw)?;
         Ok(())
     }
 
-    fn load_json<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, ServerOpsError> {
+    pub(super) fn load_json<T: DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, ServerOpsError> {
         match self.state_db.kv_get(key)? {
             Some(raw) => Ok(Some(serde_json::from_str(&raw)?)),
             None => Ok(None),
         }
     }
 
-    fn list_prefix_json<T: DeserializeOwned>(
+    pub(super) fn list_prefix_json<T: DeserializeOwned>(
         &self,
         prefix: &str,
     ) -> Result<Vec<T>, ServerOpsError> {
         let pairs = self.state_db.kv_list_prefix(prefix)?;
         let mut out = Vec::with_capacity(pairs.len());
-        for (_, raw) in pairs {
-            if let Ok(item) = serde_json::from_str::<T>(&raw) {
-                out.push(item);
+        for (key, raw) in pairs {
+            match serde_json::from_str::<T>(&raw) {
+                Ok(item) => out.push(item),
+                Err(err) => {
+                    tracing::warn!(
+                        kv_key = %key,
+                        prefix = %prefix,
+                        phase = "server_ops_kv_list",
+                        error_code = "server_ops_corrupt_record",
+                        error = %err,
+                        "Skipped corrupt JSON record in FabushiStateDb"
+                    );
+                }
             }
         }
         Ok(out)
@@ -75,32 +84,56 @@ impl FabushiBotsOps {
     }
 
     pub fn get_bot(&self, bot_id: &str) -> Result<BotRecord, ServerOpsError> {
-        self.load_json(&format!("ops:bot:{bot_id}"))?
-            .ok_or_else(|| ServerOpsError::NotFound(format!("bot `{bot_id}`")))
+        let id = crate::engine::p0::validate_safe_identifier(
+            "bot_id",
+            bot_id,
+            128,
+            "pass a valid bot ID returned by GET /api/v1/fabushi/bots",
+        )
+        .map_err(ServerOpsError::InvalidArgument)?;
+        self.load_json(&format!("ops:bot:{id}"))?
+            .ok_or_else(|| ServerOpsError::NotFound(format!("bot `{id}`")))
     }
 
     pub fn create_bot(&self, input: CreateBotInput) -> Result<BotRecord, ServerOpsError> {
         let name = input.name.trim();
         if name.is_empty() {
             return Err(ServerOpsError::InvalidArgument(
-                "bot name cannot be empty".into(),
+                crate::engine::p0::format_actionable_error(
+                    "bot creation failed",
+                    "name",
+                    "<empty>",
+                    "non-empty bot display name",
+                    "pass {\"name\": \"My Fabushi Bot\", \"agent\": \"fabushi\"}",
+                ),
             ));
         }
-        let id = input
-            .id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("bot_{}", Uuid::new_v4().simple()));
+        let id = match input.id {
+            Some(raw_id) if !raw_id.trim().is_empty() => crate::engine::p0::validate_safe_identifier(
+                "id",
+                &raw_id,
+                128,
+                "omit `id` to auto-generate one, or use alphanumeric/hyphen/underscore characters only",
+            )
+            .map_err(ServerOpsError::InvalidArgument)?
+            .to_string(),
+            _ => format!("bot_{}", Uuid::new_v4().simple()),
+        };
         let key = format!("ops:bot:{id}");
         if self.state_db.kv_get(&key)?.is_some() {
             return Err(ServerOpsError::Conflict(format!(
-                "bot `{id}` already exists"
+                "bot `{id}` already exists. Fix: choose another `id` or update via PATCH /api/v1/fabushi/bots/{id}"
             )));
         }
         let now = Utc::now().to_rfc3339();
         let rec = BotRecord {
             id: id.clone(),
             name: name.to_string(),
-            agent: input.agent.unwrap_or_else(|| "fabushi".into()),
+            agent: input
+                .agent
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .unwrap_or_else(|| "fabushi".into()),
             soul_md: input
                 .soul_md
                 .unwrap_or_else(|| format!("# {name}\n\nFabushi autonomous assistant.\n")),
@@ -112,6 +145,12 @@ impl FabushiBotsOps {
             updated_at: now,
         };
         self.save_json(&key, &rec)?;
+        tracing::info!(
+            bot_id = %rec.id,
+            agent = %rec.agent,
+            phase = "server_ops_bot_created",
+            "Created Fabushi bot record"
+        );
         Ok(rec)
     }
 
@@ -121,11 +160,35 @@ impl FabushiBotsOps {
         patch: PatchBotInput,
     ) -> Result<BotRecord, ServerOpsError> {
         let mut rec = self.get_bot(bot_id)?;
-        if let Some(name) = patch.name.filter(|s| !s.trim().is_empty()) {
-            rec.name = name.trim().to_string();
+        if let Some(raw_name) = patch.name {
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                return Err(ServerOpsError::InvalidArgument(
+                    crate::engine::p0::format_actionable_error(
+                        "bot update failed",
+                        "name",
+                        "<empty>",
+                        "non-empty bot display name",
+                        "omit `name` to keep the current value, or pass a non-empty string",
+                    ),
+                ));
+            }
+            rec.name = trimmed.to_string();
         }
         if let Some(agent) = patch.agent {
-            rec.agent = agent;
+            let trimmed = agent.trim();
+            if trimmed.is_empty() {
+                return Err(ServerOpsError::InvalidArgument(
+                    crate::engine::p0::format_actionable_error(
+                        "bot update failed",
+                        "agent",
+                        "<empty>",
+                        "non-empty agent driver identifier",
+                        "pass e.g. \"fabushi\", \"claude\", or \"codex\"",
+                    ),
+                ));
+            }
+            rec.agent = trimmed.to_string();
         }
         if let Some(soul) = patch.soul_md {
             rec.soul_md = soul;
@@ -143,29 +206,47 @@ impl FabushiBotsOps {
             rec.metadata = meta;
         }
         rec.updated_at = Utc::now().to_rfc3339();
-        self.save_json(&format!("ops:bot:{bot_id}"), &rec)?;
+        self.save_json(&format!("ops:bot:{}", rec.id), &rec)?;
         Ok(rec)
     }
 
     pub fn delete_bot(&self, bot_id: &str) -> Result<bool, ServerOpsError> {
-        let deleted = self.state_db.kv_delete(&format!("ops:bot:{bot_id}"))?;
-        for (k, _) in self
-            .state_db
-            .kv_list_prefix(&format!("ops:bot_home:{bot_id}:"))?
-        {
-            let _ = self.state_db.kv_delete(&k);
+        let id = crate::engine::p0::validate_safe_identifier(
+            "bot_id",
+            bot_id,
+            128,
+            "pass a valid bot ID returned by GET /api/v1/fabushi/bots",
+        )
+        .map_err(ServerOpsError::InvalidArgument)?;
+        let deleted = self.state_db.kv_delete(&format!("ops:bot:{id}"))?;
+        let mut cascade_errors = 0usize;
+        for prefix in [
+            format!("ops:bot_home:{id}:"),
+            format!("ops:item:{id}:"),
+            format!("ops:up_next:{id}:"),
+        ] {
+            for (k, _) in self.state_db.kv_list_prefix(&prefix)? {
+                if let Err(err) = self.state_db.kv_delete(&k) {
+                    cascade_errors += 1;
+                    tracing::warn!(
+                        bot_id = %id,
+                        kv_key = %k,
+                        phase = "server_ops_bot_delete_cascade",
+                        error_code = "server_ops_cascade_delete_failed",
+                        error = %err,
+                        "Failed deleting child KV record during bot deletion"
+                    );
+                }
+            }
         }
-        for (k, _) in self
-            .state_db
-            .kv_list_prefix(&format!("ops:item:{bot_id}:"))?
-        {
-            let _ = self.state_db.kv_delete(&k);
-        }
-        for (k, _) in self
-            .state_db
-            .kv_list_prefix(&format!("ops:up_next:{bot_id}:"))?
-        {
-            let _ = self.state_db.kv_delete(&k);
+        if cascade_errors > 0 {
+            tracing::warn!(
+                bot_id = %id,
+                cascade_errors,
+                phase = "server_ops_bot_deleted",
+                error_code = "server_ops_partial_cascade_delete",
+                "Bot deleted with partial child-key cleanup errors"
+            );
         }
         Ok(deleted)
     }
@@ -174,7 +255,14 @@ impl FabushiBotsOps {
         &self,
         bot_id: &str,
     ) -> Result<Vec<(String, String)>, ServerOpsError> {
-        let prefix = format!("ops:bot_home:{bot_id}:");
+        let id = crate::engine::p0::validate_safe_identifier(
+            "bot_id",
+            bot_id,
+            128,
+            "pass a valid bot ID",
+        )
+        .map_err(ServerOpsError::InvalidArgument)?;
+        let prefix = format!("ops:bot_home:{id}:");
         let pairs = self.state_db.kv_list_prefix(&prefix)?;
         Ok(pairs
             .into_iter()
@@ -188,21 +276,45 @@ impl FabushiBotsOps {
         rel_path: &str,
         content: &str,
     ) -> Result<(), ServerOpsError> {
+        let id = crate::engine::p0::validate_safe_identifier(
+            "bot_id",
+            bot_id,
+            128,
+            "pass a valid bot ID",
+        )
+        .map_err(ServerOpsError::InvalidArgument)?;
         let clean = rel_path.trim().trim_start_matches('/');
-        if clean.is_empty() || clean.contains("..") || clean.contains('\\') {
+        if clean.is_empty()
+            || clean.contains("..")
+            || clean.contains('\\')
+            || clean.contains('\0')
+        {
             return Err(ServerOpsError::InvalidArgument(
-                "invalid bot home file path".into(),
+                crate::engine::p0::format_actionable_error(
+                    "invalid bot home file path",
+                    "rel_path",
+                    rel_path,
+                    "clean relative path without `..`, backslashes, or NUL bytes",
+                    "pass a relative path like `notes/guide.md` or `SOUL.md`",
+                ),
             ));
         }
         self.state_db
-            .kv_set(&format!("ops:bot_home:{bot_id}:{clean}"), content)?;
+            .kv_set(&format!("ops:bot_home:{id}:{clean}"), content)?;
         Ok(())
     }
 
     // ---- Bot Items ----
 
     pub fn list_items(&self, bot_id: &str) -> Result<Vec<BotItemRecord>, ServerOpsError> {
-        self.list_prefix_json(&format!("ops:item:{bot_id}:"))
+        let id = crate::engine::p0::validate_safe_identifier(
+            "bot_id",
+            bot_id,
+            128,
+            "pass a valid bot ID",
+        )
+        .map_err(ServerOpsError::InvalidArgument)?;
+        self.list_prefix_json(&format!("ops:item:{id}:"))
     }
 
     pub fn create_item(
@@ -212,19 +324,41 @@ impl FabushiBotsOps {
         body: String,
         priority: Option<String>,
     ) -> Result<BotItemRecord, ServerOpsError> {
+        let id = crate::engine::p0::validate_safe_identifier(
+            "bot_id",
+            bot_id,
+            128,
+            "pass a valid bot ID",
+        )
+        .map_err(ServerOpsError::InvalidArgument)?;
+        let title_clean = title.trim();
+        if title_clean.is_empty() {
+            return Err(ServerOpsError::InvalidArgument(
+                crate::engine::p0::format_actionable_error(
+                    "bot item creation failed",
+                    "title",
+                    "<empty>",
+                    "non-empty item title",
+                    "pass {\"title\": \"Follow up on PR #42\"}",
+                ),
+            ));
+        }
         let now = Utc::now().to_rfc3339();
         let item = BotItemRecord {
             id: format!("item_{}", Uuid::new_v4().simple()),
-            bot_id: bot_id.to_string(),
-            title,
+            bot_id: id.to_string(),
+            title: title_clean.to_string(),
             body,
             status: "open".into(),
-            priority: priority.unwrap_or_else(|| "normal".into()),
+            priority: priority
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| "normal".into()),
             metadata: Default::default(),
             created_at: now.clone(),
             updated_at: now,
         };
-        self.save_json(&format!("ops:item:{bot_id}:{}", item.id), &item)?;
+        self.save_json(&format!("ops:item:{id}:{}", item.id), &item)?;
         Ok(item)
     }
 
@@ -234,20 +368,44 @@ impl FabushiBotsOps {
         item_id: &str,
         status: &str,
     ) -> Result<BotItemRecord, ServerOpsError> {
-        let key = format!("ops:item:{bot_id}:{item_id}");
+        let id = crate::engine::p0::validate_safe_identifier(
+            "bot_id",
+            bot_id,
+            128,
+            "pass a valid bot ID",
+        )
+        .map_err(ServerOpsError::InvalidArgument)?;
+        let st = status.trim();
+        if st.is_empty() {
+            return Err(ServerOpsError::InvalidArgument(
+                crate::engine::p0::format_actionable_error(
+                    "item status update failed",
+                    "status",
+                    "<empty>",
+                    "non-empty status (e.g. `open`, `in_progress`, `done`, `archived`)",
+                    "pass {\"status\": \"done\"}",
+                ),
+            ));
+        }
+        let key = format!("ops:item:{id}:{item_id}");
         let mut item: BotItemRecord = self
             .load_json(&key)?
             .ok_or_else(|| ServerOpsError::NotFound(format!("item `{item_id}`")))?;
-        item.status = status.to_string();
+        item.status = st.to_string();
         item.updated_at = Utc::now().to_rfc3339();
         self.save_json(&key, &item)?;
         Ok(item)
     }
 
     pub fn delete_item(&self, bot_id: &str, item_id: &str) -> Result<bool, ServerOpsError> {
-        Ok(self
-            .state_db
-            .kv_delete(&format!("ops:item:{bot_id}:{item_id}"))?)
+        let id = crate::engine::p0::validate_safe_identifier(
+            "bot_id",
+            bot_id,
+            128,
+            "pass a valid bot ID",
+        )
+        .map_err(ServerOpsError::InvalidArgument)?;
+        Ok(self.state_db.kv_delete(&format!("ops:item:{id}:{item_id}"))?)
     }
 
     // ---- Bot Groups ----
@@ -262,10 +420,22 @@ impl FabushiBotsOps {
         member_bot_ids: Vec<String>,
         description: String,
     ) -> Result<BotGroupRecord, ServerOpsError> {
+        let name_clean = name.trim();
+        if name_clean.is_empty() {
+            return Err(ServerOpsError::InvalidArgument(
+                crate::engine::p0::format_actionable_error(
+                    "group creation failed",
+                    "name",
+                    "<empty>",
+                    "non-empty group name",
+                    "pass {\"name\": \"Backend Squad\", \"member_bot_ids\": []}",
+                ),
+            ));
+        }
         let now = Utc::now().to_rfc3339();
         let group = BotGroupRecord {
             id: format!("grp_{}", Uuid::new_v4().simple()),
-            name,
+            name: name_clean.to_string(),
             member_bot_ids,
             description,
             created_at: now.clone(),
@@ -297,7 +467,14 @@ impl FabushiBotsOps {
     // ---- Up-Next Queue ----
 
     pub fn list_up_next(&self, bot_id: &str) -> Result<Vec<UpNextEntry>, ServerOpsError> {
-        self.list_prefix_json(&format!("ops:up_next:{bot_id}:"))
+        let id = crate::engine::p0::validate_safe_identifier(
+            "bot_id",
+            bot_id,
+            128,
+            "pass a valid bot ID",
+        )
+        .map_err(ServerOpsError::InvalidArgument)?;
+        self.list_prefix_json(&format!("ops:up_next:{id}:"))
     }
 
     pub fn enqueue_up_next(
@@ -305,225 +482,46 @@ impl FabushiBotsOps {
         bot_id: &str,
         prompt: String,
     ) -> Result<UpNextEntry, ServerOpsError> {
+        let id = crate::engine::p0::validate_safe_identifier(
+            "bot_id",
+            bot_id,
+            128,
+            "pass a valid bot ID",
+        )
+        .map_err(ServerOpsError::InvalidArgument)?;
+        let prompt_clean = prompt.trim();
+        if prompt_clean.is_empty() {
+            return Err(ServerOpsError::InvalidArgument(
+                crate::engine::p0::format_actionable_error(
+                    "up-next enqueue failed",
+                    "prompt",
+                    "<empty>",
+                    "non-empty prompt text",
+                    "pass {\"prompt\": \"Summarize open PRs\"}",
+                ),
+            ));
+        }
         let entry = UpNextEntry {
             id: format!("upn_{}", Uuid::new_v4().simple()),
-            bot_id: bot_id.to_string(),
-            prompt,
+            bot_id: id.to_string(),
+            prompt: prompt_clean.to_string(),
             status: "queued".into(),
             created_at: Utc::now().to_rfc3339(),
         };
-        self.save_json(&format!("ops:up_next:{bot_id}:{}", entry.id), &entry)?;
+        self.save_json(&format!("ops:up_next:{id}:{}", entry.id), &entry)?;
         Ok(entry)
     }
 
     pub fn delete_up_next(&self, bot_id: &str, entry_id: &str) -> Result<bool, ServerOpsError> {
+        let id = crate::engine::p0::validate_safe_identifier(
+            "bot_id",
+            bot_id,
+            128,
+            "pass a valid bot ID",
+        )
+        .map_err(ServerOpsError::InvalidArgument)?;
         Ok(self
             .state_db
-            .kv_delete(&format!("ops:up_next:{bot_id}:{entry_id}"))?)
-    }
-
-    // ---- Webhooks & Automations ----
-
-    pub fn list_webhooks(&self) -> Result<Vec<WebhookRecord>, ServerOpsError> {
-        self.list_prefix_json("ops:webhook:")
-    }
-
-    pub fn create_webhook(
-        &self,
-        bot_id: String,
-        name: String,
-        raw_secret: &str,
-    ) -> Result<WebhookRecord, ServerOpsError> {
-        let secret_sha256 = hex::encode(Sha256::digest(raw_secret.as_bytes()));
-        let rec = WebhookRecord {
-            id: format!("wh_{}", Uuid::new_v4().simple()),
-            bot_id,
-            name,
-            secret_sha256,
-            enabled: true,
-            created_at: Utc::now().to_rfc3339(),
-        };
-        self.save_json(&format!("ops:webhook:{}", rec.id), &rec)?;
-        Ok(rec)
-    }
-
-    pub fn delete_webhook(&self, hook_id: &str) -> Result<bool, ServerOpsError> {
-        Ok(self.state_db.kv_delete(&format!("ops:webhook:{hook_id}"))?)
-    }
-
-    pub fn ingest_webhook(
-        &self,
-        hook_id: &str,
-        event: String,
-        payload: Value,
-    ) -> Result<WebhookCallRecord, ServerOpsError> {
-        let _: WebhookRecord = self
-            .load_json(&format!("ops:webhook:{hook_id}"))?
-            .ok_or_else(|| ServerOpsError::NotFound(format!("webhook `{hook_id}`")))?;
-        let call = WebhookCallRecord {
-            call_id: format!("whc_{}", Uuid::new_v4().simple()),
-            hook_id: hook_id.to_string(),
-            event,
-            payload,
-            status: "accepted".into(),
-            received_at: Utc::now().to_rfc3339(),
-        };
-        self.save_json(
-            &format!("ops:webhook_call:{hook_id}:{}", call.call_id),
-            &call,
-        )?;
-        Ok(call)
-    }
-
-    pub fn list_webhook_calls(
-        &self,
-        hook_id: &str,
-    ) -> Result<Vec<WebhookCallRecord>, ServerOpsError> {
-        self.list_prefix_json(&format!("ops:webhook_call:{hook_id}:"))
-    }
-
-    pub fn list_automations(&self) -> Result<Vec<AutomationWatchRecord>, ServerOpsError> {
-        self.list_prefix_json("ops:automation:")
-    }
-
-    pub fn create_automation(
-        &self,
-        bot_id: String,
-        kind: String,
-        target: String,
-        config: Value,
-    ) -> Result<AutomationWatchRecord, ServerOpsError> {
-        let rec = AutomationWatchRecord {
-            id: format!("auto_{}", Uuid::new_v4().simple()),
-            bot_id,
-            kind,
-            target,
-            status: "active".into(),
-            config,
-            created_at: Utc::now().to_rfc3339(),
-            last_woken_at: None,
-        };
-        self.save_json(&format!("ops:automation:{}", rec.id), &rec)?;
-        Ok(rec)
-    }
-
-    pub fn get_automation(&self, watch_id: &str) -> Result<AutomationWatchRecord, ServerOpsError> {
-        self.load_json(&format!("ops:automation:{watch_id}"))?
-            .ok_or_else(|| ServerOpsError::NotFound(format!("automation `{watch_id}`")))
-    }
-
-    pub fn wake_automation(&self, watch_id: &str) -> Result<AutomationWatchRecord, ServerOpsError> {
-        let mut rec = self.get_automation(watch_id)?;
-        rec.last_woken_at = Some(Utc::now().to_rfc3339());
-        self.save_json(&format!("ops:automation:{watch_id}"), &rec)?;
-        Ok(rec)
-    }
-
-    // ---- Memory, Package, Relay & Usage Policy ----
-
-    pub fn search_memory(
-        &self,
-        query: &str,
-        scope_filter: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<MemorySearchHit>, ServerOpsError> {
-        Ok(self.memory.search_memory(query, scope_filter, limit)?)
-    }
-
-    pub fn add_memory_fact(
-        &self,
-        scope: &str,
-        content: &str,
-        tags: Vec<String>,
-        user_override: bool,
-    ) -> Result<MemoryAddOutcome, ServerOpsError> {
-        Ok(self
-            .memory
-            .add_memory_fact(scope, content, tags, user_override)?)
-    }
-
-    pub fn forget_memory_fact(&self, fact_text: &str) -> Result<usize, ServerOpsError> {
-        Ok(self.memory.forget_memory_fact(fact_text)?)
-    }
-
-    pub fn export_bot_package(&self, bot_id: &str) -> Result<Value, ServerOpsError> {
-        let bot = self.get_bot(bot_id)?;
-        let files = self.list_bot_home_files(bot_id)?;
-        let items = self.list_items(bot_id)?;
-        Ok(json!({
-            "schema": "fabushi.bot.package.v1",
-            "bot": bot,
-            "home_files": files,
-            "items": items,
-        }))
-    }
-
-    pub fn import_bot_package(&self, package: Value) -> Result<BotRecord, ServerOpsError> {
-        let bot_val = package.get("bot").ok_or_else(|| {
-            ServerOpsError::InvalidArgument("missing `bot` object in package".into())
-        })?;
-        let bot: BotRecord = serde_json::from_value(bot_val.clone())?;
-        self.create_bot(CreateBotInput {
-            id: None,
-            name: bot.name,
-            agent: Some(bot.agent),
-            soul_md: Some(bot.soul_md),
-            avatar: bot.avatar,
-            avatar_color: bot.avatar_color,
-            skill_projects: bot.skill_projects,
-            metadata: bot.metadata,
-        })
-    }
-
-    pub fn set_usage_limit_continue(&self, enabled: bool) {
-        *self.usage_limit_continue.lock() = enabled;
-    }
-
-    pub fn usage_limit_continue(&self) -> bool {
-        *self.usage_limit_continue.lock()
-    }
-
-    pub async fn ensure_tool_relay(&self) -> Result<Arc<LoopbackToolRelay>, ServerOpsError> {
-        if let Some(existing) = self.relay.lock().clone() {
-            return Ok(existing);
-        }
-        let relay = LoopbackToolRelay::start(LoopbackToolRelayConfig::default())
-            .await
-            .map_err(|e| ServerOpsError::Unavailable(format!("tool relay start failed: {e}")))?;
-        let arc = Arc::new(relay);
-        *self.relay.lock() = Some(Arc::clone(&arc));
-        Ok(arc)
-    }
-
-    pub fn tool_relay(&self) -> Option<Arc<LoopbackToolRelay>> {
-        self.relay.lock().clone()
-    }
-
-    pub async fn register_relay_tool(
-        &self,
-        reg: RelayToolRegistration,
-    ) -> Result<(), ServerOpsError> {
-        let relay = self.ensure_tool_relay().await?;
-        relay
-            .register_tool(reg)
-            .map_err(|e| ServerOpsError::InvalidArgument(e.to_string()))?;
-        Ok(())
-    }
-
-    pub async fn register_relay_grant(&self, grant: BotRelayGrant) -> Result<(), ServerOpsError> {
-        let relay = self.ensure_tool_relay().await?;
-        relay
-            .register_bot_grant(grant)
-            .map_err(|e| ServerOpsError::InvalidArgument(e.to_string()))?;
-        Ok(())
-    }
-
-    pub fn revoke_relay_bot(&self, bot_id: &str) -> bool {
-        if let Some(r) = self.relay.lock().as_ref() {
-            r.revoke_bot(bot_id);
-            true
-        } else {
-            false
-        }
+            .kv_delete(&format!("ops:up_next:{id}:{entry_id}"))?)
     }
 }

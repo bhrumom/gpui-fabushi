@@ -3,7 +3,7 @@
 //! reconciliation (`UNDO_DOUBT_SECS`), server-absence grace (`GONE_SECS`),
 //! mutation timeouts (`MUTATION_TIMEOUT_SECS`), and reverted-session guards.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -463,28 +463,28 @@ impl QueueMachine {
             _ => None,
         };
 
-        // 2. Apply delivered removals and GONE_SECS = 30 absence grace.
-        let mut to_remove: HashSet<String> = HashSet::new();
-        for item in &self.items {
+        // 2. Apply delivered removals and GONE_SECS = 30 absence grace in-place without temp HashSet clones.
+        let missing_since_ms = &mut self.missing_since_ms;
+        self.items.retain(|item| {
             if delivered_set.contains(item.id.as_str()) {
-                to_remove.insert(item.id.clone());
-                self.missing_since_ms.remove(&item.id);
+                missing_since_ms.remove(&item.id);
+                false
             } else if server_set.contains(item.id.as_str())
                 || protected_id.as_deref() == Some(item.id.as_str())
                 || enqueue_protected.as_deref() == Some(item.id.as_str())
             {
-                self.missing_since_ms.remove(&item.id);
+                missing_since_ms.remove(&item.id);
+                true
             } else {
-                let since = *self.missing_since_ms.entry(item.id.clone()).or_insert(now_ms);
+                let since = *missing_since_ms.entry(item.id.clone()).or_insert(now_ms);
                 if now_ms.saturating_sub(since) >= GONE_MS {
-                    to_remove.insert(item.id.clone());
-                    self.missing_since_ms.remove(&item.id);
+                    missing_since_ms.remove(&item.id);
+                    false
+                } else {
+                    true
                 }
             }
-        }
-        if !to_remove.is_empty() {
-            self.items.retain(|item| !to_remove.contains(&item.id));
-        }
+        });
         effects
     }
 
@@ -532,16 +532,53 @@ impl QueueMachine {
         }
     }
 
+    /// Reorders queued prompts in-place in `O(N + M)` using an intrusive-list `HashMap`
+    /// and cycle-following permutation swaps (zero `QueuedPrompt` reallocations, preserving
+    /// FIFO order for duplicate IDs and original relative order for unlisted items).
     fn apply_reorder_local(&mut self, ordered_ids: &[String]) {
-        let mut reordered = Vec::with_capacity(self.items.len());
-        let mut remaining = std::mem::take(&mut self.items);
-        for id in ordered_ids {
-            if let Some(pos) = remaining.iter().position(|p| &p.id == id) {
-                reordered.push(remaining.remove(pos));
+        let len = self.items.len();
+        if len <= 1 || ordered_ids.is_empty() {
+            return;
+        }
+        let mut next_same_id = vec![usize::MAX; len];
+        let mut id_heads: HashMap<&str, (usize, usize)> = HashMap::with_capacity(len);
+        for (idx, item) in self.items.iter().enumerate() {
+            if let Some(entry) = id_heads.get_mut(item.id.as_str()) {
+                next_same_id[entry.1] = idx;
+                entry.1 = idx;
+            } else {
+                id_heads.insert(item.id.as_str(), (idx, idx));
             }
         }
-        reordered.extend(remaining);
-        self.items = reordered;
+
+        let mut dest = vec![usize::MAX; len];
+        let mut next_pos = 0usize;
+        for id in ordered_ids {
+            if let Some(entry) = id_heads.get_mut(id.as_str()) {
+                let idx = entry.0;
+                if idx != usize::MAX {
+                    entry.0 = next_same_id[idx];
+                    dest[idx] = next_pos;
+                    next_pos += 1;
+                }
+            }
+        }
+        drop(id_heads);
+        for slot in &mut dest {
+            if *slot == usize::MAX {
+                *slot = next_pos;
+                next_pos += 1;
+            }
+        }
+
+        // Apply permutation in-place via cycle-following swaps (< N swaps, zero reallocation).
+        for i in 0..len {
+            while dest[i] != i {
+                let target = dest[i];
+                self.items.swap(i, target);
+                dest.swap(i, target);
+            }
+        }
     }
 
     fn apply_promote_local(&mut self, prompt_id: &str, delivery: Delivery) -> bool {

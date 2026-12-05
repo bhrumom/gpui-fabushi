@@ -165,13 +165,39 @@ pub fn parse_models_dev_json(raw: &str, now_ms: i64) -> Result<CompactModelsCata
     })
 }
 
+const MAX_MODELS_DEV_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_UPSTREAM_MODELS_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MODELS_BODY_READ_TIMEOUT: Duration = Duration::from_secs(12);
+
+async fn read_response_json_bounded_timed(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    timeout: Duration,
+    label: &str,
+) -> Result<Value, String> {
+    let bytes = tokio::time::timeout(
+        timeout,
+        crate::security::http_client::read_body_bounded(&mut resp, max_bytes),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "{label} response body read timed out after {}ms",
+            timeout.as_millis()
+        )
+    })?
+    .map_err(|e| format!("Failed reading {label} response body: {e}"))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("Failed parsing {label} JSON: {e}"))
+}
+
 /// Loads a fresh `CompactModelsCatalog` from disk cache if valid, otherwise fetches live from
-/// `https://models.dev/api.json` (using gzip compression) and updates the disk cache.
+/// `https://models.dev/api.json` (using gzip compression) and updates the disk cache atomically.
 pub async fn fetch_models_dev_catalog(
     client: &reqwest::Client,
     cache_path: Option<&Path>,
     force_refresh: bool,
 ) -> Result<CompactModelsCatalog, String> {
+    let started = std::time::Instant::now();
     let now_ms = Utc::now().timestamp_millis();
 
     let stale_cache = cache_path.and_then(|p| {
@@ -197,35 +223,90 @@ pub async fn fetch_models_dev_catalog(
     .await;
 
     match fetch_res {
-        Ok(Ok(resp)) if resp.status().is_success() => {
-            let body = resp
-                .text()
-                .await
-                .map_err(|e| format!("Failed reading models.dev body: {e}"))?;
+        Ok(Ok(mut resp)) if resp.status().is_success() => {
+            let body_bytes = tokio::time::timeout(
+                Duration::from_secs(20),
+                crate::security::http_client::read_body_bounded(&mut resp, MAX_MODELS_DEV_BODY_BYTES),
+            )
+            .await
+            .map_err(|_| "Timed out reading models.dev response body".to_string())?
+            .map_err(|e| format!("Failed reading models.dev body: {e}"))?;
+            let body = String::from_utf8(body_bytes)
+                .map_err(|e| format!("models.dev body is not valid UTF-8: {e}"))?;
             let catalog = parse_models_dev_json(&body, now_ms)?;
             if let Some(p) = cache_path {
-                if let Some(parent) = p.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if let Ok(serialized) = serde_json::to_string(&catalog) {
-                    let _ = std::fs::write(p, serialized);
+                match serde_json::to_vec(&catalog) {
+                    Ok(serialized) => {
+                        if let Err(err) = crate::atomic_io::write_file_atomic(p, &serialized, false) {
+                            tracing::warn!(
+                                path = %p.display(),
+                                phase = "models_catalog_cache_write",
+                                error_code = "models_cache_write_failed",
+                                error = %err,
+                                "Failed writing models.dev compact disk cache"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            phase = "models_catalog_cache_serialize",
+                            error_code = "models_cache_serialize_failed",
+                            error = %err,
+                            "Failed serializing models.dev compact disk cache"
+                        );
+                    }
                 }
             }
+            tracing::info!(
+                provider = "models.dev",
+                providers_count = catalog.providers.len(),
+                phase = "models_catalog_fetch",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Refreshed live models.dev catalog"
+            );
             Ok(catalog)
         }
         Ok(Ok(resp)) => {
+            let status = resp.status().as_u16();
+            tracing::warn!(
+                provider = "models.dev",
+                status,
+                used_stale_cache = stale_cache.is_some(),
+                phase = "models_catalog_fetch",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                error_code = "models_dev_http_error",
+                "models.dev returned non-success HTTP status"
+            );
             if let Some(cached) = stale_cache {
                 return Ok(cached);
             }
-            Err(format!("models.dev returned HTTP {}", resp.status()))
+            Err(format!("models.dev returned HTTP {status}"))
         }
         Ok(Err(e)) => {
+            let safe_err = crate::engine::p0::bounded_diag_snippet(&e.to_string(), 240);
+            tracing::warn!(
+                provider = "models.dev",
+                used_stale_cache = stale_cache.is_some(),
+                phase = "models_catalog_fetch",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                error_code = "models_dev_network_error",
+                error = %safe_err,
+                "models.dev fetch failed"
+            );
             if let Some(cached) = stale_cache {
                 return Ok(cached);
             }
-            Err(format!("models.dev request failed: {e}"))
+            Err(format!("models.dev request failed: {safe_err}"))
         }
         Err(_) => {
+            tracing::warn!(
+                provider = "models.dev",
+                used_stale_cache = stale_cache.is_some(),
+                phase = "models_catalog_fetch",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                error_code = "models_dev_timeout",
+                "models.dev request timed out"
+            );
             if let Some(cached) = stale_cache {
                 return Ok(cached);
             }
@@ -325,9 +406,25 @@ pub async fn fetch_live_upstream_models(
     match kind {
         SubscriptionKind::GoogleVertex => {
             let Some(bearer) = tok else {
-                return Err("Missing Google Vertex OAuth2 bearer token".to_string());
+                return Err(
+                    "Missing Google Vertex OAuth2 bearer token. Fix: authenticate Google Cloud ADC or pass a valid bearer token".to_string(),
+                );
             };
-            let loc = location.unwrap_or("global");
+            let loc = location
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("global");
+            if loc.len() > 64
+                || loc.starts_with('-')
+                || loc.ends_with('-')
+                || !loc
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                return Err(format!(
+                    "Invalid Google Vertex `location` (`{loc}`; expected lowercase GCP region like `global`, `us-central1`, or `europe-west4`). Fix: remove dots, slashes, or uppercase characters"
+                ));
+            }
             let host = if loc == "global" {
                 "https://aiplatform.googleapis.com".to_string()
             } else {
@@ -351,10 +448,13 @@ pub async fn fetch_live_upstream_models(
                     resp.status()
                 ));
             }
-            let val: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("Failed parsing Vertex AI models JSON: {e}"))?;
+            let val = read_response_json_bounded_timed(
+                resp,
+                MAX_UPSTREAM_MODELS_BODY_BYTES,
+                MODELS_BODY_READ_TIMEOUT,
+                "Vertex AI models",
+            )
+            .await?;
             let models = parse_vertex_or_gemini_models_response(&val);
             if models.is_empty() {
                 Err("Vertex AI returned no publisher Gemini models".to_string())
@@ -364,7 +464,10 @@ pub async fn fetch_live_upstream_models(
         }
         SubscriptionKind::CodexChatGpt => {
             let Some(bearer) = tok else {
-                return Err("Missing Codex OAuth bearer token".to_string());
+                return Err(
+                    "Missing Codex OAuth bearer token. Fix: authenticate Codex subscription first"
+                        .to_string(),
+                );
             };
             let base = base_url
                 .map(|s| s.trim_end_matches('/'))
@@ -398,10 +501,13 @@ pub async fn fetch_live_upstream_models(
                     resp.status()
                 ));
             }
-            let val: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("Failed parsing Codex models JSON: {e}"))?;
+            let val = read_response_json_bounded_timed(
+                resp,
+                MAX_UPSTREAM_MODELS_BODY_BYTES,
+                MODELS_BODY_READ_TIMEOUT,
+                "Codex models",
+            )
+            .await?;
             let models = parse_openai_or_codex_models_response(&val);
             if models.is_empty() {
                 Err("Codex returned empty models list".to_string())
@@ -411,7 +517,10 @@ pub async fn fetch_live_upstream_models(
         }
         SubscriptionKind::ClaudeCode => {
             let Some(bearer) = tok else {
-                return Err("Missing Anthropic token".to_string());
+                return Err(
+                    "Missing Anthropic token. Fix: configure an Anthropic API key or Claude OAuth token"
+                        .to_string(),
+                );
             };
             let base = base_url
                 .map(|s| s.trim_end_matches('/'))
@@ -434,10 +543,13 @@ pub async fn fetch_live_upstream_models(
                     resp.status()
                 ));
             }
-            let val: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("Failed parsing Anthropic models JSON: {e}"))?;
+            let val = read_response_json_bounded_timed(
+                resp,
+                MAX_UPSTREAM_MODELS_BODY_BYTES,
+                MODELS_BODY_READ_TIMEOUT,
+                "Anthropic models",
+            )
+            .await?;
             let models = parse_openai_or_codex_models_response(&val);
             if models.is_empty() {
                 Err("Anthropic returned empty models list".to_string())
@@ -447,7 +559,10 @@ pub async fn fetch_live_upstream_models(
         }
         SubscriptionKind::GeminiCodeAssist | SubscriptionKind::Antigravity => {
             let Some(bearer) = tok else {
-                return Err("Missing Google OAuth token".to_string());
+                return Err(
+                    "Missing Google OAuth token. Fix: re-authenticate your Google provider credential"
+                        .to_string(),
+                );
             };
             let url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100";
             let resp = tokio::time::timeout(
@@ -463,10 +578,13 @@ pub async fn fetch_live_upstream_models(
                     resp.status()
                 ));
             }
-            let val: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("Failed parsing Gemini models JSON: {e}"))?;
+            let val = read_response_json_bounded_timed(
+                resp,
+                MAX_UPSTREAM_MODELS_BODY_BYTES,
+                MODELS_BODY_READ_TIMEOUT,
+                "Gemini models",
+            )
+            .await?;
             let models = parse_vertex_or_gemini_models_response(&val);
             if models.is_empty() {
                 Err("Gemini returned empty models list".to_string())
@@ -478,7 +596,10 @@ pub async fn fetch_live_upstream_models(
             let base = base_url
                 .map(|s| s.trim_end_matches('/'))
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "Missing base_url for live models fetch".to_string())?;
+                .ok_or_else(|| {
+                    "Missing `base_url` for live models fetch. Fix: configure provider `base_url` (e.g. `https://api.openai.com/v1`)"
+                        .to_string()
+                })?;
             let url = format!("{base}/models");
             let mut req = client.get(&url);
             if let Some(bearer) = tok {
@@ -494,10 +615,13 @@ pub async fn fetch_live_upstream_models(
                     resp.status()
                 ));
             }
-            let val: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("Failed parsing upstream models JSON: {e}"))?;
+            let val = read_response_json_bounded_timed(
+                resp,
+                MAX_UPSTREAM_MODELS_BODY_BYTES,
+                MODELS_BODY_READ_TIMEOUT,
+                "Upstream models",
+            )
+            .await?;
             let models = parse_openai_or_codex_models_response(&val);
             if models.is_empty() {
                 Err("Upstream returned empty models list".to_string())
@@ -521,4 +645,29 @@ pub fn merge_discovered_models(sources: &[&[String]]) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fetch_live_upstream_models_rejects_invalid_vertex_location_dns_labels() {
+        let client = reqwest::Client::new();
+        let headers = BTreeMap::new();
+        for bad in ["-us-central1", "us-central1-", "evil.com/x", "US-CENTRAL1"] {
+            let err = fetch_live_upstream_models(
+                &client,
+                SubscriptionKind::GoogleVertex,
+                None,
+                Some("ya29.fake-token"),
+                &headers,
+                Some("proj-1"),
+                Some(bad),
+            )
+            .await
+            .expect_err("invalid Vertex location must fail fast");
+            assert!(err.contains("Invalid Google Vertex `location`"), "got: {err}");
+        }
+    }
 }

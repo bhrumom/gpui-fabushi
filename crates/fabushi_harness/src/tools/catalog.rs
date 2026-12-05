@@ -9,17 +9,17 @@
 //!   and `describe`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
+use super::bm25::Bm25InvertedIndex;
+
 pub const META_TOOL_SEARCH: &str = "tool_search";
 pub const META_TOOL_DESCRIBE: &str = "tool_describe";
 pub const META_TOOL_CALL: &str = "tool_call";
-
-const BM25_K1: f64 = 1.5;
-const BM25_B: f64 = 0.75;
 
 /// Errors returned by [`FabushiToolCatalog`].
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -98,22 +98,24 @@ impl ToolPromptPayload {
         if self.deferred_directory.is_empty() {
             return String::new();
         }
-        let mut lines = Vec::with_capacity(self.deferred_directory.len() + 2);
-        lines.push(
-            "Deferred tools (use `tool_search` -> `tool_describe` -> `tool_call` on demand):"
-                .to_string(),
+        let mut out = String::with_capacity(96 + self.deferred_directory.len() * 64);
+        out.push_str(
+            "Deferred tools (use `tool_search` -> `tool_describe` -> `tool_call` on demand):",
         );
         for item in &self.deferred_directory {
-            let source_tag = match &item.source {
-                ToolSource::Builtin => "builtin".to_string(),
-                ToolSource::Mcp { server_id } => format!("mcp:{server_id}"),
-            };
-            lines.push(format!(
-                "- {} [{}]: {}",
-                item.name, source_tag, item.short_summary
-            ));
+            out.push_str("\n- ");
+            out.push_str(&item.name);
+            out.push_str(" [");
+            match &item.source {
+                ToolSource::Builtin => out.push_str("builtin"),
+                ToolSource::Mcp { server_id } => {
+                    let _ = write!(out, "mcp:{server_id}");
+                }
+            }
+            out.push_str("]: ");
+            out.push_str(&item.short_summary);
         }
-        lines.join("\n")
+        out
     }
 }
 
@@ -140,18 +142,20 @@ pub struct ToolSchemaDetail {
 }
 
 #[derive(Debug, Clone)]
-struct IndexedDoc {
-    term_freqs: HashMap<String, usize>,
-    length: usize,
+struct ToolSlot {
+    def: ToolDefinition,
+    scene_lower: Option<String>,
 }
 
-/// Progressive two-tier tool catalog supporting built-in & MCP tools with BM25 discovery.
+/// Progressive two-tier tool catalog supporting built-in & MCP tools with inverted-index BM25 discovery.
 #[derive(Debug, Clone)]
 pub struct FabushiToolCatalog {
-    tools: BTreeMap<String, ToolDefinition>,
-    index: HashMap<String, IndexedDoc>,
-    doc_freqs: HashMap<String, usize>,
-    total_doc_len: usize,
+    slots: Vec<Option<ToolSlot>>,
+    free_ids: Vec<u32>,
+    name_to_id: HashMap<String, u32>,
+    ordered_names: BTreeMap<String, u32>,
+    mcp_by_server: HashMap<String, Vec<u32>>,
+    index: Bm25InvertedIndex,
 }
 
 impl Default for FabushiToolCatalog {
@@ -165,10 +169,12 @@ impl FabushiToolCatalog {
     /// `tool_search`, `tool_describe`, and `tool_call`.
     pub fn new() -> Self {
         let mut catalog = Self {
-            tools: BTreeMap::new(),
-            index: HashMap::new(),
-            doc_freqs: HashMap::new(),
-            total_doc_len: 0,
+            slots: Vec::new(),
+            free_ids: Vec::new(),
+            name_to_id: HashMap::new(),
+            ordered_names: BTreeMap::new(),
+            mcp_by_server: HashMap::new(),
+            index: Bm25InvertedIndex::new(),
         };
         for meta in builtin_meta_tools() {
             catalog.insert_unchecked(meta);
@@ -177,14 +183,14 @@ impl FabushiToolCatalog {
     }
 
     pub fn len(&self) -> usize {
-        self.tools.len()
+        self.name_to_id.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty()
+        self.name_to_id.is_empty()
     }
 
-    /// Registers a tool definition and updates the BM25 index.
+    /// Registers a tool definition and updates the inverted BM25 index.
     pub fn register(&mut self, mut def: ToolDefinition) -> Result<(), CatalogError> {
         let name = def.name.trim().to_string();
         if name.is_empty() {
@@ -193,7 +199,7 @@ impl FabushiToolCatalog {
         if is_meta_tool_name(&name) {
             return Err(CatalogError::ReservedMetaTool { name });
         }
-        if self.tools.contains_key(&name) {
+        if self.name_to_id.contains_key(&name) {
             return Err(CatalogError::DuplicateTool { name });
         }
         def.name = name;
@@ -227,34 +233,48 @@ impl FabushiToolCatalog {
         })
     }
 
-    /// Removes a non-meta tool by name and updates the BM25 index.
+    /// Removes a non-meta tool by name and updates the inverted BM25 index.
     pub fn unregister(&mut self, name: &str) -> bool {
         if is_meta_tool_name(name) {
             return false;
         }
-        if self.tools.remove(name).is_some() {
-            self.remove_from_index(name);
-            true
-        } else {
-            false
+        let Some(doc_id) = self.name_to_id.remove(name) else {
+            return false;
+        };
+        self.ordered_names.remove(name);
+        if let Some(slot) = self.slots[doc_id as usize].take() {
+            if let ToolSource::Mcp { ref server_id } = slot.def.source {
+                if let Some(ids) = self.mcp_by_server.get_mut(server_id) {
+                    if let Some(pos) = ids.iter().position(|&id| id == doc_id) {
+                        ids.swap_remove(pos);
+                    }
+                    if ids.is_empty() {
+                        self.mcp_by_server.remove(server_id);
+                    }
+                }
+            }
         }
+        self.index.remove_doc(doc_id);
+        self.free_ids.push(doc_id);
+        true
     }
 
-    /// Unregisters all MCP tools belonging to `server_id`, returning how many were removed.
+    /// Unregisters all MCP tools belonging to `server_id` in `O(K)` via secondary server index.
     pub fn unregister_mcp_server(&mut self, server_id: &str) -> usize {
-        let to_remove: Vec<String> = self
-            .tools
-            .iter()
-            .filter_map(|(name, def)| match &def.source {
-                ToolSource::Mcp { server_id: sid } if sid == server_id => Some(name.clone()),
-                _ => None,
-            })
-            .collect();
-        for name in &to_remove {
-            self.tools.remove(name);
-            self.remove_from_index(name);
+        let Some(doc_ids) = self.mcp_by_server.remove(server_id) else {
+            return 0;
+        };
+        let mut removed_count = 0usize;
+        for &doc_id in &doc_ids {
+            if let Some(slot) = self.slots[doc_id as usize].take() {
+                self.name_to_id.remove(&slot.def.name);
+                self.ordered_names.remove(&slot.def.name);
+                self.free_ids.push(doc_id);
+                removed_count += 1;
+            }
         }
-        to_remove.len()
+        self.index.remove_docs_batch(&doc_ids);
+        removed_count
     }
 
     /// Builds the two-tier LLM turn payload:
@@ -272,14 +292,19 @@ impl FabushiToolCatalog {
             .collect();
 
         let mut direct_schemas = Vec::new();
-        let mut deferred_directory = Vec::new();
+        let mut deferred_directory = Vec::with_capacity(self.name_to_id.len());
 
-        for def in self.tools.values() {
+        for &doc_id in self.ordered_names.values() {
+            let Some(slot) = self.slots[doc_id as usize].as_ref() else {
+                continue;
+            };
+            let def = &slot.def;
             let is_direct = match &def.tier {
                 ToolExposureTier::DirectCore => true,
-                ToolExposureTier::DirectScene { scene } => {
-                    scene_set.contains(&scene.trim().to_ascii_lowercase())
-                }
+                ToolExposureTier::DirectScene { .. } => slot
+                    .scene_lower
+                    .as_deref()
+                    .is_some_and(|s| scene_set.contains(s)),
                 ToolExposureTier::Deferred => false,
             } || hydrated_tools.contains(&def.name);
 
@@ -307,72 +332,38 @@ impl FabushiToolCatalog {
         ToolPromptPayload {
             direct_schemas,
             deferred_directory,
-            total_registered: self.tools.len(),
+            total_registered: self.name_to_id.len(),
             injected_schema_count,
             deferred_count,
         }
     }
 
-    /// Searches tools using Okapi BM25 over weighted tool name, tags, summary, and description.
+    /// Searches tools using inverted-index Okapi BM25 over weighted tool name, tags, summary, and description.
     pub fn search(&self, query: &str, limit: usize) -> Vec<ToolSearchHit> {
-        if limit == 0 {
-            return Vec::new();
-        }
-        let query_terms: Vec<String> = tokenize(query)
-            .into_iter()
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        if query_terms.is_empty() || self.index.is_empty() {
-            return Vec::new();
-        }
-
-        let n_docs = self.index.len() as f64;
-        let avg_dl = (self.total_doc_len as f64 / n_docs).max(1.0);
-
-        let mut scored: Vec<ToolSearchHit> = Vec::new();
-        for (name, doc) in &self.index {
-            if is_meta_tool_name(name) {
-                continue;
-            }
-            let mut score = 0.0f64;
-            let dl = doc.length as f64;
-            for term in &query_terms {
-                let Some(&tf_raw) = doc.term_freqs.get(term) else {
-                    continue;
-                };
-                let tf = tf_raw as f64;
-                let df = *self.doc_freqs.get(term).unwrap_or(&0) as f64;
-                let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln();
-                let denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avg_dl));
-                score += idf * ((tf * (BM25_K1 + 1.0)) / denom);
-            }
-            if score > 0.0 {
-                if let Some(def) = self.tools.get(name) {
-                    scored.push(ToolSearchHit {
-                        name: def.name.clone(),
-                        short_summary: def.short_summary.clone(),
-                        source: def.source.clone(),
-                        tier: def.tier.clone(),
-                        score,
-                    });
-                }
-            }
-        }
-
-        scored.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.name.cmp(&b.name))
+        let winners = self.index.search_top_k(query, limit, |doc_id| {
+            self.slots[doc_id as usize]
+                .as_ref()
+                .map_or("", |s| s.def.name.as_str())
         });
-        scored.truncate(limit);
-        scored
+        let mut out = Vec::with_capacity(winners.len());
+        for (doc_id, score) in winners {
+            if let Some(slot) = self.slots[doc_id as usize].as_ref() {
+                out.push(ToolSearchHit {
+                    name: slot.def.name.clone(),
+                    short_summary: slot.def.short_summary.clone(),
+                    source: slot.def.source.clone(),
+                    tier: slot.def.tier.clone(),
+                    score,
+                });
+            }
+        }
+        out
     }
 
-    /// Retrieves full JSON schema details on demand (backing the `tool_describe` meta-tool).
+    /// Retrieves full JSON schema details on demand in `O(1)` (backing the `tool_describe` meta-tool).
     pub fn describe(&self, name: &str) -> Option<ToolSchemaDetail> {
-        let def = self.tools.get(name.trim())?;
+        let &doc_id = self.name_to_id.get(name.trim())?;
+        let def = &self.slots[doc_id as usize].as_ref()?.def;
         Some(ToolSchemaDetail {
             name: def.name.clone(),
             short_summary: def.short_summary.clone(),
@@ -384,34 +375,48 @@ impl FabushiToolCatalog {
         })
     }
 
-    /// Resolves any registered tool definition by exact name (backing `tool_call` dispatch).
+    /// Resolves any registered tool definition by exact name in `O(1)` (backing `tool_call` dispatch).
     pub fn resolve_call_target(&self, name: &str) -> Option<&ToolDefinition> {
-        self.tools.get(name.trim())
+        let &doc_id = self.name_to_id.get(name.trim())?;
+        self.slots[doc_id as usize].as_ref().map(|s| &s.def)
     }
 
     fn insert_unchecked(&mut self, def: ToolDefinition) {
-        let doc = index_tool_definition(&def);
-        self.total_doc_len += doc.length;
-        for term in doc.term_freqs.keys() {
-            *self.doc_freqs.entry(term.clone()).or_insert(0) += 1;
-        }
-        self.index.insert(def.name.clone(), doc);
-        self.tools.insert(def.name.clone(), def);
-    }
+        let doc_id = if let Some(id) = self.free_ids.pop() {
+            id
+        } else {
+            let id = self.slots.len() as u32;
+            self.slots.push(None);
+            id
+        };
 
-    fn remove_from_index(&mut self, name: &str) {
-        if let Some(doc) = self.index.remove(name) {
-            self.total_doc_len = self.total_doc_len.saturating_sub(doc.length);
-            for term in doc.term_freqs.keys() {
-                if let Some(df) = self.doc_freqs.get_mut(term) {
-                    if *df <= 1 {
-                        self.doc_freqs.remove(term);
-                    } else {
-                        *df -= 1;
-                    }
-                }
-            }
+        let is_meta = is_meta_tool_name(&def.name);
+        let scene_lower = match &def.tier {
+            ToolExposureTier::DirectScene { scene } => Some(scene.trim().to_ascii_lowercase()),
+            _ => None,
+        };
+
+        let mut fields: Vec<(&str, u32)> = Vec::with_capacity(4 + def.tags.len());
+        fields.push((&def.name, 3));
+        for tag in &def.tags {
+            fields.push((tag.as_str(), 2));
         }
+        fields.push((&def.short_summary, 2));
+        fields.push((&def.description, 1));
+        if let ToolSource::Mcp { server_id } = &def.source {
+            fields.push((server_id.as_str(), 2));
+        }
+        self.index.insert_doc(doc_id, is_meta, fields);
+
+        if let ToolSource::Mcp { server_id } = &def.source {
+            self.mcp_by_server
+                .entry(server_id.clone())
+                .or_default()
+                .push(doc_id);
+        }
+        self.name_to_id.insert(def.name.clone(), doc_id);
+        self.ordered_names.insert(def.name.clone(), doc_id);
+        self.slots[doc_id as usize] = Some(ToolSlot { def, scene_lower });
     }
 }
 
@@ -472,107 +477,6 @@ fn builtin_meta_tools() -> Vec<ToolDefinition> {
             concurrency_safe: false,
         },
     ]
-}
-
-fn index_tool_definition(def: &ToolDefinition) -> IndexedDoc {
-    let mut term_freqs: HashMap<String, usize> = HashMap::new();
-    let mut total_len = 0usize;
-
-    let mut add_weighted = |text: &str, weight: usize| {
-        for tok in tokenize(text) {
-            *term_freqs.entry(tok).or_insert(0) += weight;
-            total_len += weight;
-        }
-    };
-
-    add_weighted(&def.name, 3);
-    for tag in &def.tags {
-        add_weighted(tag, 2);
-    }
-    add_weighted(&def.short_summary, 2);
-    add_weighted(&def.description, 1);
-
-    if let ToolSource::Mcp { server_id } = &def.source {
-        add_weighted(server_id, 2);
-    }
-
-    IndexedDoc {
-        term_freqs,
-        length: total_len,
-    }
-}
-
-/// Tokenizes ASCII identifiers (splitting `snake_case`, `kebab-case`, `camelCase`) and CJK unigrams/bigrams.
-fn tokenize(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut ascii_buf = String::new();
-    let mut cjk_run: Vec<char> = Vec::new();
-
-    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
-        if buf.is_empty() {
-            return;
-        }
-        let whole = buf.to_ascii_lowercase();
-        out.push(whole);
-        // Split camelCase segments into sub-tokens.
-        let mut part = String::new();
-        let chars: Vec<char> = buf.chars().collect();
-        for (i, &ch) in chars.iter().enumerate() {
-            if i > 0
-                && ch.is_ascii_uppercase()
-                && chars[i - 1].is_ascii_lowercase()
-                && !part.is_empty()
-            {
-                out.push(part.to_ascii_lowercase());
-                part.clear();
-            }
-            part.push(ch);
-        }
-        if !part.is_empty() && part.len() < buf.len() {
-            out.push(part.to_ascii_lowercase());
-        }
-        buf.clear();
-    };
-
-    let flush_cjk = |run: &mut Vec<char>, out: &mut Vec<String>| {
-        if run.is_empty() {
-            return;
-        }
-        for &c in run.iter() {
-            out.push(c.to_string());
-        }
-        for pair in run.windows(2) {
-            let mut bigram = String::with_capacity(8);
-            bigram.push(pair[0]);
-            bigram.push(pair[1]);
-            out.push(bigram);
-        }
-        run.clear();
-    };
-
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() {
-            flush_cjk(&mut cjk_run, &mut tokens);
-            ascii_buf.push(ch);
-        } else if is_cjk(ch) {
-            flush_ascii(&mut ascii_buf, &mut tokens);
-            cjk_run.push(ch);
-        } else {
-            flush_ascii(&mut ascii_buf, &mut tokens);
-            flush_cjk(&mut cjk_run, &mut tokens);
-        }
-    }
-    flush_ascii(&mut ascii_buf, &mut tokens);
-    flush_cjk(&mut cjk_run, &mut tokens);
-
-    tokens
-}
-
-fn is_cjk(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
-    )
 }
 
 #[cfg(test)]

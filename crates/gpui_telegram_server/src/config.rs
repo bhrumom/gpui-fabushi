@@ -224,8 +224,19 @@ impl ServerConfig {
             .unwrap_or_else(|| "0.0.0.0".into());
 
         if let Ok(port_str) = std::env::var("PORT") {
-            if let Ok(port) = port_str.trim().parse::<u16>() {
-                config.port = port;
+            let trimmed = port_str.trim();
+            if !trimmed.is_empty() {
+                match trimmed.parse::<u16>() {
+                    Ok(port) => config.port = port,
+                    Err(err) => tracing::warn!(
+                        env_key = "PORT",
+                        raw_value = %trimmed,
+                        phase = "config_parse",
+                        error_code = "invalid_env_u16",
+                        error = %err,
+                        "Ignoring invalid PORT env var; keeping default"
+                    ),
+                }
             }
         }
         let db_url = std::env::var("DATABASE_URL")
@@ -264,7 +275,9 @@ impl ServerConfig {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| derive_origin_from_base_url(&config.public_base_url));
 
-        if let Ok(expose) = std::env::var("GPUI_EXPOSE_DEBUG_OTP") {
+        if let Ok(expose) =
+            std::env::var("FABUSHI_EXPOSE_DEBUG_OTP").or_else(|_| std::env::var("GPUI_EXPOSE_DEBUG_OTP"))
+        {
             config.expose_debug_otp = parse_env_bool(&expose);
         }
         if legacy_hide_debug_code_active() {
@@ -280,30 +293,124 @@ impl ServerConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        if let Ok(fmt) = std::env::var("LOG_FORMAT") {
+        if let Ok(fmt) =
+            std::env::var("FABUSHI_LOG_FORMAT").or_else(|_| std::env::var("LOG_FORMAT"))
+        {
             let trimmed = fmt.trim();
             if !trimmed.is_empty() {
                 config.log_format = trimmed.to_ascii_lowercase();
             }
         }
         if let Ok(rps) = std::env::var("RATE_LIMIT_RPS") {
-            if let Ok(v) = rps.trim().parse::<u32>() {
-                config.rate_limit_rps = v;
+            let trimmed = rps.trim();
+            if !trimmed.is_empty() {
+                match trimmed.parse::<u32>() {
+                    Ok(v) => config.rate_limit_rps = v,
+                    Err(err) => tracing::warn!(
+                        env_key = "RATE_LIMIT_RPS",
+                        raw_value = %trimmed,
+                        phase = "config_parse",
+                        error_code = "invalid_env_u32",
+                        error = %err,
+                        "Ignoring invalid RATE_LIMIT_RPS env var; keeping default"
+                    ),
+                }
             }
         }
         if let Ok(burst) = std::env::var("RATE_LIMIT_BURST") {
-            if let Ok(v) = burst.trim().parse::<u32>() {
-                config.rate_limit_burst = v;
+            let trimmed = burst.trim();
+            if !trimmed.is_empty() {
+                match trimmed.parse::<u32>() {
+                    Ok(v) => config.rate_limit_burst = v,
+                    Err(err) => tracing::warn!(
+                        env_key = "RATE_LIMIT_BURST",
+                        raw_value = %trimmed,
+                        phase = "config_parse",
+                        error_code = "invalid_env_u32",
+                        error = %err,
+                        "Ignoring invalid RATE_LIMIT_BURST env var; keeping default"
+                    ),
+                }
             }
         }
         if let Ok(max_bytes) = std::env::var("MAX_UPLOAD_BYTES") {
-            if let Ok(v) = max_bytes.trim().parse::<usize>() {
-                if v > 0 {
-                    config.max_upload_bytes = v;
+            let trimmed = max_bytes.trim();
+            if !trimmed.is_empty() {
+                match trimmed.parse::<usize>() {
+                    Ok(v) if v > 0 => config.max_upload_bytes = v,
+                    _ => tracing::warn!(
+                        env_key = "MAX_UPLOAD_BYTES",
+                        raw_value = %trimmed,
+                        phase = "config_parse",
+                        error_code = "invalid_env_usize",
+                        "Ignoring invalid or zero MAX_UPLOAD_BYTES env var; keeping default"
+                    ),
                 }
             }
         }
         config
+    }
+
+    /// Fails fast at startup if any critical server configuration field is invalid,
+    /// returning an actionable fix hint (never including secrets).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.host.trim().is_empty() {
+            return Err(
+                "Invalid ServerConfig: `host` cannot be empty. Fix: set HOST=127.0.0.1 or HOST=0.0.0.0"
+                    .into(),
+            );
+        }
+        if self.database_url.trim().is_empty() {
+            return Err(
+                "Invalid ServerConfig: `database_url` cannot be empty. Fix: set DATABASE_URL=sqlite://data/gpui_telegram.db or `:memory:`"
+                    .into(),
+            );
+        }
+        if !self.is_in_memory() && self.resolve_db_path().is_empty() {
+            return Err(format!(
+                "Invalid ServerConfig: `database_url` (`{}`) resolves to an empty SQLite file path. Fix: use `sqlite://data/gpui_telegram.db` or `:memory:`",
+                self.database_url
+            ));
+        }
+        let base = self.public_base_url.trim();
+        if !base.is_empty() {
+            let parsed = url::Url::parse(base).map_err(|e| {
+                format!(
+                    "Invalid ServerConfig: `public_base_url` (`{base}`) is not a valid URL ({e}). Fix: set PUBLIC_BASE_URL=https://your-domain.example"
+                )
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                return Err(format!(
+                    "Invalid ServerConfig: `public_base_url` (`{base}`) must use http:// or https:// with a host. Fix: set PUBLIC_BASE_URL=https://your-domain.example"
+                ));
+            }
+        }
+        if !matches!(self.log_format.trim(), "pretty" | "json") {
+            return Err(format!(
+                "Invalid ServerConfig: unsupported `log_format` (`{}`). Fix: set FABUSHI_LOG_FORMAT=pretty or FABUSHI_LOG_FORMAT=json",
+                self.log_format
+            ));
+        }
+        if self.max_upload_bytes == 0 {
+            return Err(
+                "Invalid ServerConfig: `max_upload_bytes` must be > 0. Fix: set MAX_UPLOAD_BYTES=52428800 (50 MiB)"
+                    .into(),
+            );
+        }
+        if self.ws_heartbeat_interval_secs == 0 || self.ws_inactivity_timeout_secs == 0 {
+            return Err(
+                "Invalid ServerConfig: WebSocket heartbeat/inactivity timeouts must be > 0 seconds."
+                    .into(),
+            );
+        }
+        if !self.turn_urls.is_empty() && !self.turn_enabled() {
+            tracing::warn!(
+                phase = "config_validate",
+                error_code = "turn_secret_missing",
+                "TURN_URLS configured without TURN_SECRET; TURN relay credentials remain disabled"
+            );
+        }
+        Ok(())
     }
 
     pub fn normalized_public_base_url(&self) -> &str {
@@ -351,5 +458,30 @@ impl ServerConfig {
         } else {
             trimmed
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_config_validate_fails_fast_with_actionable_hints() {
+        assert!(ServerConfig::default().validate().is_ok());
+
+        let mut bad_fmt = ServerConfig::default();
+        bad_fmt.log_format = "xml".into();
+        let err = bad_fmt.validate().expect_err("invalid log_format must fail");
+        assert!(err.contains("FABUSHI_LOG_FORMAT"));
+
+        let mut bad_url = ServerConfig::default();
+        bad_url.public_base_url = "ftp://example.com".into();
+        let err = bad_url.validate().expect_err("ftp base url must fail");
+        assert!(err.contains("PUBLIC_BASE_URL"));
+
+        let mut bad_db = ServerConfig::default();
+        bad_db.database_url = "sqlite://".into();
+        let err = bad_db.validate().expect_err("bare sqlite:// must fail");
+        assert!(err.contains("DATABASE_URL") || err.contains("sqlite://"));
     }
 }

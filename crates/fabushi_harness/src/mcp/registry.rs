@@ -129,15 +129,32 @@ impl McpServerDescriptor {
     }
 
     /// Updates status and optional last error, recomputing health diagnostics consistently.
+    /// Secrets embedded in `last_error` are redacted and bounded before storage or logging.
     pub fn record_status(&mut self, status: impl Into<String>, last_error: Option<String>) {
         self.status = status.into();
+        let safe_error = last_error.map(|e| crate::engine::p0::bounded_diag_snippet(&e, 512));
         let (health, requires_reauth, recovery_hint) =
-            derive_server_health(&self.status, last_error.as_deref());
+            derive_server_health(&self.status, safe_error.as_deref());
         self.health = health;
         self.requires_reauth = requires_reauth;
-        self.last_error = last_error;
+        self.last_error = safe_error;
         self.recovery_hint = recovery_hint;
         self.updated_at_ms = Utc::now().timestamp_millis();
+        if matches!(
+            self.health,
+            McpServerHealth::AuthRequired | McpServerHealth::Unhealthy
+        ) {
+            tracing::warn!(
+                server_id = %self.server_id,
+                transport = %self.transport,
+                health = ?self.health,
+                requires_reauth = self.requires_reauth,
+                phase = "mcp_server_health",
+                error_code = if self.requires_reauth { "mcp_auth_required" } else { "mcp_server_unhealthy" },
+                error = self.last_error.as_deref().unwrap_or(""),
+                "MCP server transitioned to unhealthy/auth-required state"
+            );
+        }
     }
 }
 

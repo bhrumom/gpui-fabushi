@@ -1,9 +1,9 @@
 use gpui_telegram_proto::{ApiKeyPermissionLevel, ApiKeyResourceScope, ScopedApiKey};
+use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 
 use crate::error::SubscriptionError;
+use crate::std_codec::{ct_eq_bytes, hex_decode, hex_encode};
 
 /// Prefix shared by all Fabushi personal and service-account workspace API keys.
 pub const API_KEY_PREFIX: &str = "fb_sk_";
@@ -33,8 +33,8 @@ pub fn generate_scoped_api_key() -> Result<GeneratedApiKey, SubscriptionError> {
     rng.fill(&mut secret_bytes)
         .map_err(|_| SubscriptionError::InvalidKeyMaterial("CSPRNG failure".to_string()))?;
 
-    let prefix_id = hex::encode(prefix_bytes);
-    let secret_hex = hex::encode(secret_bytes);
+    let prefix_id = hex_encode(&prefix_bytes);
+    let secret_hex = hex_encode(&secret_bytes);
     let key_prefix = format!("{API_KEY_PREFIX}{prefix_id}");
     let full_key = format!("{key_prefix}_{secret_hex}");
     let key_hash = hash_api_key(&full_key);
@@ -48,20 +48,19 @@ pub fn generate_scoped_api_key() -> Result<GeneratedApiKey, SubscriptionError> {
 
 /// Computes the lowercase SHA-256 hex digest stored at rest for an API key.
 pub fn hash_api_key(raw_key: &str) -> String {
-    let digest = Sha256::digest(raw_key.as_bytes());
-    hex::encode(digest)
+    hex_encode(digest(&SHA256, raw_key.as_bytes()).as_ref())
 }
 
 /// Constant-time verification of a raw API key against its stored SHA-256 hex digest.
 pub fn verify_api_key_hash(raw_key: &str, expected_hash: &str) -> bool {
-    let Ok(expected_bytes) = hex::decode(expected_hash.trim()) else {
+    let Ok(expected_bytes) = hex_decode(expected_hash.trim()) else {
         return false;
     };
     if expected_bytes.len() != 32 {
         return false;
     }
-    let actual = Sha256::digest(raw_key.as_bytes());
-    bool::from(actual.as_slice().ct_eq(&expected_bytes))
+    let actual = digest(&SHA256, raw_key.as_bytes());
+    ct_eq_bytes(actual.as_ref(), &expected_bytes)
 }
 
 /// Validates structural format of a Fabushi scoped API key (`fb_sk_<12-alnum>_<32..=128-secret>`).

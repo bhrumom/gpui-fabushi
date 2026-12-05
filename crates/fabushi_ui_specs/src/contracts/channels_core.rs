@@ -3,27 +3,20 @@
 //! 15 in-channel + 4 external channel tools, and `check_channel_reply` / failed-reply deadlock guards.
 //! Mirrors `packages/contracts/src/ipc-chat-channels.ts` and `src/backend/channel-{replies,tools,agent-tools,store,service}.ts`.
 
-use std::collections::{BTreeMap, HashSet};
-use std::sync::LazyLock;
+use std::collections::HashSet;
 
-use regex::Regex;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use sha2::{Digest, Sha256};
 
-use super::avatar::AvatarHue;
 use super::conversation::{ConversationMessage, ConversationMessageStatus};
 use super::limits::{
     ContractError, INPUT_LIMITS, double_option, is_bounded_string, is_identifier, non_null_option,
-    utf16_len,
 };
 pub use super::mentions::{
-    CONTINUE_STOPPED_RE, FOLLOW_UP_PREFIX_RE, MentionableAgent, MentionableAgentInfo,
-    NamedChannelAgent, agent_mention_rank, fold_mention_text, is_continue_stopped_message,
-    is_follow_up_message, mid_text_typed_addresses, rank_agent_mentions,
-    resolve_channel_recipients, typed_address, without_own_name_label,
+    MentionableAgent, MentionableAgentInfo, NamedChannelAgent, agent_mention_rank,
+    fold_mention_text, is_continue_stopped_message, is_follow_up_message, mid_text_typed_addresses,
+    rank_agent_mentions, resolve_channel_recipients, typed_address, without_own_name_label,
 };
-use super::routines::{RoutineLimitPolicy, RoutineMissedPolicy, RoutineSchedule};
 pub use super::tags::{
     ChatTagKind, ChatTagReference, EVERYONE_MENTION, FileQuoteLines, FileQuoteTarget,
     LeadingAddress, chat_tag_references, decode_chat_tag_component, encode_chat_tag_component,
@@ -160,8 +153,14 @@ pub const CHANNEL_ICON_NAMES: [&str; 20] = [
     "card",
 ];
 
-static CHANNEL_ICON_NAME_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9-]{0,39}$").expect("valid channel icon regex"));
+fn is_valid_channel_icon_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    (1..=40).contains(&b.len())
+        && b[0].is_ascii_lowercase()
+        && b[1..]
+            .iter()
+            .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelIcon {
@@ -171,7 +170,7 @@ pub struct ChannelIcon {
 
 impl ChannelIcon {
     pub fn is_valid(&self) -> bool {
-        CHANNEL_ICON_NAME_RE.is_match(&self.name) && self.hue < 360
+        is_valid_channel_icon_name(&self.name) && self.hue < 360
     }
 }
 

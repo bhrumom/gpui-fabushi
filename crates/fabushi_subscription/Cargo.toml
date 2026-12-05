@@ -11,13 +11,5 @@ description = "Pure-Rust Fabushi AI subscription catalog, quota allowance math, 
 gpui_telegram_proto = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
 ring = "0.17"
-spki = "0.7"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
-sha2 = { workspace = true }
-hmac = { workspace = true }
-subtle = "2.6"
-base64 = { workspace = true }
-hex = { workspace = true }
-chrono = { workspace = true }

@@ -22,7 +22,7 @@ use crate::storage::{FabushiStateDb, StorageError};
 use crate::workflows::browser_bridge::{
     BrowserRouteError, ExecutionSurface, WorkflowBrowserBackend,
 };
-use crate::workflows::durable::WorkflowStateStore;
+use crate::workflows::durable::{ResumeClaimFailure, WorkflowStateStore};
 use crate::workflows::expr::{
     EvalContext, eval_predicate, redact_secrets_in_str, redact_secrets_in_value, resolve_template,
 };
@@ -39,6 +39,14 @@ pub enum WorkflowEngineError {
     Storage(#[from] StorageError),
     #[error("workflow run `{run_id}` not found")]
     RunNotFound { run_id: String },
+    #[error("workflow run `{run_id}` belongs to workflow `{actual_workflow_id}`, not `{expected_workflow_id}`")]
+    WorkflowMismatch {
+        run_id: String,
+        expected_workflow_id: String,
+        actual_workflow_id: String,
+    },
+    #[error("workflow run `{run_id}` has invalid resume state: {reason}")]
+    InvalidResumeState { run_id: String, reason: String },
     #[error("workflow run `{run_id}` is in terminal state `{status:?}` and cannot be resumed")]
     RunNotResumable {
         run_id: String,
@@ -179,8 +187,9 @@ impl DurableWorkflowEngine {
         self.execute_from_state(workflow, state, 0, surface).await
     }
 
-    /// Resumes a paused durable workflow run (after `Approval`, `HumanCheckpoint` takeover,
-    /// `Sleep`, or `WaitEvent`) without re-executing already checkpointed nodes.
+    /// Atomically claims and resumes a paused durable workflow run (after `Approval`,
+    /// `HumanCheckpoint` takeover, `Sleep`, or `WaitEvent`) without re-executing checkpointed
+    /// nodes and without permitting duplicate execution under concurrent `resume()` calls.
     pub async fn resume(
         &self,
         workflow: &DurableWorkflow,
@@ -188,41 +197,43 @@ impl DurableWorkflowEngine {
         resume_payload: Value,
         surface: ExecutionSurface,
     ) -> Result<WorkflowRunReport, WorkflowEngineError> {
-        let mut state = self
-            .store
-            .load_run(run_id)?
-            .ok_or_else(|| WorkflowEngineError::RunNotFound {
-                run_id: run_id.to_string(),
-            })?;
-
-        if !matches!(
-            state.status,
-            WorkflowRunStatus::PausedForApproval
-                | WorkflowRunStatus::PausedForTakeover
-                | WorkflowRunStatus::PausedForSleep
-                | WorkflowRunStatus::PausedForEvent
-        ) {
-            return Err(WorkflowEngineError::RunNotResumable {
-                run_id: run_id.to_string(),
-                status: state.status,
-            });
-        }
-
-        let replayed = state.step_outputs.len();
-        // Record the resume payload for the paused node and advance past it.
-        if let Some(paused_node) = workflow.nodes.get(state.next_node_index) {
-            state
-                .step_outputs
-                .insert(paused_node.id.clone(), resume_payload);
-            state.next_node_index += 1;
-        }
-        state.status = WorkflowRunStatus::Running;
-        state.pending_takeover = None;
-        state.pending_approval_reason = None;
-        state.pending_event_key = None;
-        state.resume_after_ms = None;
-        state.updated_at_ms = Utc::now().timestamp_millis();
-        self.store.save_run(&state)?;
+        let node_ids: Vec<String> = workflow.nodes.iter().map(|n| n.id.clone()).collect();
+        let now_ms = Utc::now().timestamp_millis();
+        let (state, replayed) = match self.store.claim_paused_run_for_resume(
+            &workflow.workflow_id,
+            run_id,
+            &node_ids,
+            resume_payload,
+            now_ms,
+        )? {
+            Ok(claimed) => claimed,
+            Err(ResumeClaimFailure::NotFound) => {
+                return Err(WorkflowEngineError::RunNotFound {
+                    run_id: run_id.to_string(),
+                });
+            }
+            Err(ResumeClaimFailure::WorkflowMismatch { expected, actual }) => {
+                return Err(WorkflowEngineError::WorkflowMismatch {
+                    run_id: run_id.to_string(),
+                    expected_workflow_id: expected,
+                    actual_workflow_id: actual,
+                });
+            }
+            Err(ResumeClaimFailure::NotResumable(status)) => {
+                return Err(WorkflowEngineError::RunNotResumable {
+                    run_id: run_id.to_string(),
+                    status,
+                });
+            }
+            Err(ResumeClaimFailure::OutOfBounds { index, node_count }) => {
+                return Err(WorkflowEngineError::InvalidResumeState {
+                    run_id: run_id.to_string(),
+                    reason: format!(
+                        "checkpoint node index {index} out of bounds for workflow with {node_count} nodes"
+                    ),
+                });
+            }
+        };
 
         self.execute_from_state(workflow, state, replayed, surface)
             .await
@@ -301,7 +312,14 @@ impl DurableWorkflowEngine {
                         replayed_from_checkpoint,
                     ));
                 }
-                Ok(NodeOutcome::PauseTakeover(req)) => {
+                Ok(NodeOutcome::PauseTakeover(mut req)) => {
+                    req.reason = redact_secrets_in_str(&req.reason, &touched_secrets);
+                    req.page_url = req
+                        .page_url
+                        .map(|u| redact_secrets_in_str(&u, &touched_secrets));
+                    req.remote_stream_hint = req
+                        .remote_stream_hint
+                        .map(|h| redact_secrets_in_str(&h, &touched_secrets));
                     state.status = WorkflowRunStatus::PausedForTakeover;
                     state.pending_takeover = Some(req);
                     state.updated_at_ms = Utc::now().timestamp_millis();
@@ -313,11 +331,12 @@ impl DurableWorkflowEngine {
                     ));
                 }
                 Ok(NodeOutcome::PauseSleep { duration_ms }) => {
+                    let delta_ms = i64::try_from(duration_ms).unwrap_or(i64::MAX);
                     state.status = WorkflowRunStatus::PausedForSleep;
                     state.resume_after_ms = Some(
                         Utc::now()
                             .timestamp_millis()
-                            .saturating_add(duration_ms as i64),
+                            .saturating_add(delta_ms),
                     );
                     state.updated_at_ms = Utc::now().timestamp_millis();
                     self.store.save_run(&state)?;
@@ -329,7 +348,8 @@ impl DurableWorkflowEngine {
                 }
                 Ok(NodeOutcome::PauseEvent { event_key }) => {
                     state.status = WorkflowRunStatus::PausedForEvent;
-                    state.pending_event_key = Some(event_key);
+                    state.pending_event_key =
+                        Some(redact_secrets_in_str(&event_key, &touched_secrets));
                     state.updated_at_ms = Utc::now().timestamp_millis();
                     self.store.save_run(&state)?;
                     return Ok(build_report(
@@ -343,17 +363,42 @@ impl DurableWorkflowEngine {
                     state.status = WorkflowRunStatus::Failed;
                     state.last_error = Some(safe_err.clone());
 
-                    // Zero-Token First, AI-on-Failure: propose a gated patch when enabled.
-                    if workflow.self_heal.enabled && node.kind.is_zero_token() {
+                    // Zero-Token First, AI-on-Failure: propose a gated patch when enabled & budget > 0.
+                    if workflow.self_heal.enabled
+                        && workflow.self_heal.max_attempts > 0
+                        && node.kind.is_zero_token()
+                    {
                         if let Some(ref ai) = self.ai_driver {
-                            if let Ok(mut proposal) =
-                                ai.propose_self_heal_patch(workflow, node, &safe_err).await
-                            {
-                                proposal.requires_approval = workflow.self_heal.require_approval;
-                                state.llm_tokens_used = state
-                                    .llm_tokens_used
-                                    .saturating_add(proposal.llm_tokens_used);
-                                state.self_heal_proposal = Some(proposal);
+                            match ai.propose_self_heal_patch(workflow, node, &safe_err).await {
+                                Ok(mut proposal) => {
+                                    proposal.requires_approval =
+                                        workflow.self_heal.require_approval;
+                                    proposal.error_summary = redact_secrets_in_str(
+                                        &proposal.error_summary,
+                                        &touched_secrets,
+                                    );
+                                    proposal.rationale = redact_secrets_in_str(
+                                        &proposal.rationale,
+                                        &touched_secrets,
+                                    );
+                                    state.llm_tokens_used = state
+                                        .llm_tokens_used
+                                        .saturating_add(proposal.llm_tokens_used);
+                                    state.self_heal_proposal = Some(proposal);
+                                }
+                                Err(heal_err) => {
+                                    let safe_heal_err =
+                                        redact_secrets_in_str(&heal_err, &touched_secrets);
+                                    tracing::warn!(
+                                        run_id = %state.run_id,
+                                        node_id = %node.id,
+                                        error = %safe_heal_err,
+                                        "self-heal patch proposal failed"
+                                    );
+                                    state.last_error = Some(format!(
+                                        "{safe_err} (self-heal proposal failed: {safe_heal_err})"
+                                    ));
+                                }
                             }
                         }
                     }
@@ -387,7 +432,7 @@ impl DurableWorkflowEngine {
         node: &FlowNode,
         kv_snap: &BTreeMap<String, Value>,
         surface: ExecutionSurface,
-        secret_fn: &dyn Fn(&str) -> Option<String>,
+        secret_fn: &(dyn Fn(&str) -> Option<String> + Sync),
         touched_secrets: &mut Vec<String>,
     ) -> Result<NodeOutcome, String> {
         match &node.kind {
@@ -421,17 +466,20 @@ impl DurableWorkflowEngine {
                     .ai_driver
                     .as_ref()
                     .ok_or_else(|| "no WorkflowAiDriver configured for AiStep".to_string())?;
-                let empty_locals = BTreeMap::new();
-                let ctx = EvalContext {
-                    trigger: &state.trigger_payload,
-                    steps: &state.step_outputs,
-                    locals: &empty_locals,
-                    kv: kv_snap,
-                    item: None,
-                    secret_resolver: secret_fn,
+                let prompt = {
+                    let empty_locals = BTreeMap::new();
+                    let ctx = EvalContext {
+                        trigger: &state.trigger_payload,
+                        steps: &state.step_outputs,
+                        locals: &empty_locals,
+                        kv: kv_snap,
+                        item: None,
+                        secret_resolver: secret_fn,
+                    };
+                    let (prompt, secrets) = resolve_template(prompt_template, &ctx);
+                    touched_secrets.extend(secrets);
+                    prompt
                 };
-                let (prompt, secrets) = resolve_template(prompt_template, &ctx);
-                touched_secrets.extend(secrets);
                 let outcome = ai
                     .run_ai_step(&prompt, model.as_deref(), *max_tokens)
                     .await?;
@@ -447,6 +495,10 @@ impl DurableWorkflowEngine {
                 let mut locals = BTreeMap::new();
                 let mut kv_live = kv_snap.clone();
                 let mut last_value = Value::Null;
+                let mut remaining_op_budget = ops
+                    .len()
+                    .saturating_add((*max_loop_items).max(1).saturating_mul(16))
+                    .min(100_000);
 
                 for op in ops {
                     match self
@@ -456,6 +508,8 @@ impl DurableWorkflowEngine {
                             &node.id,
                             op,
                             *max_loop_items,
+                            0,
+                            &mut remaining_op_budget,
                             &mut locals,
                             &mut kv_live,
                             None,
@@ -496,7 +550,6 @@ impl DurableWorkflowEngine {
             }
         }
     }
-
 }
 
 enum NodeOutcome {

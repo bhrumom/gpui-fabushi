@@ -18,6 +18,8 @@ mod ops;
 pub mod runtime;
 
 #[cfg(test)]
+mod chaos_tests;
+#[cfg(test)]
 mod tests;
 
 pub use browser_bridge::{

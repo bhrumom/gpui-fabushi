@@ -838,13 +838,17 @@ pub async fn capture_pre_action_baseline(backend: &dyn BrowserSessionBackend) ->
 }
 
 fn merge_host_observer_events(probe: &mut PostActionProbe, host_events: Vec<BrowserTransientEvent>) {
+    if host_events.is_empty() {
+        return;
+    }
+    let mut seen: std::collections::HashSet<(String, String)> = probe
+        .events
+        .iter()
+        .map(|e| (e.kind.clone(), e.text.clone()))
+        .collect();
     for ev in host_events {
         probe.seq = probe.seq.max(ev.seq);
-        let duplicate = probe
-            .events
-            .iter()
-            .any(|existing| existing.kind == ev.kind && existing.text == ev.text);
-        if !duplicate {
+        if seen.insert((ev.kind.clone(), ev.text.clone())) {
             probe.events.push(ev);
         }
     }
@@ -930,6 +934,13 @@ pub async fn adaptive_post_action_probe(
     }
 }
 
+fn encode_js_opt_str(value: Option<&str>) -> String {
+    serde_json::to_string(&value)
+        .unwrap_or_else(|_| "null".into())
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 /// Builds a JS script that selects an option on a native `<select>` element OR inspects whether
 /// the targeted element is a custom dropdown trigger (Element UI `.el-select`, Ant Design
 /// `.ant-select`, ARIA `combobox`, readonly input, etc.) and returns matching visible overlay
@@ -944,8 +955,8 @@ pub fn build_native_select_or_inspect_js(
         .map_err(|e| BotBrowserError::Cdp(format!("failed serializing locator: {e}")))?
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029");
-    let label_json = serde_json::to_string(&option_label).unwrap_or_else(|_| "null".into());
-    let value_json = serde_json::to_string(&option_value).unwrap_or_else(|_| "null".into());
+    let label_json = encode_js_opt_str(option_label);
+    let value_json = encode_js_opt_str(option_value);
     let index_json = option_index
         .map(|i| i.to_string())
         .unwrap_or_else(|| "null".to_string());
@@ -1075,8 +1086,8 @@ pub fn build_click_overlay_option_js(
     option_value: Option<&str>,
     option_index: Option<usize>,
 ) -> String {
-    let label_json = serde_json::to_string(&option_label).unwrap_or_else(|_| "null".into());
-    let value_json = serde_json::to_string(&option_value).unwrap_or_else(|_| "null".into());
+    let label_json = encode_js_opt_str(option_label);
+    let value_json = encode_js_opt_str(option_value);
     let index_json = option_index
         .map(|i| i.to_string())
         .unwrap_or_else(|| "null".to_string());

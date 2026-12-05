@@ -10,8 +10,9 @@
 //! - Human-approval `SkillWriteProposal` queue + transactional staging/backup/atomic swap
 //!   with automatic rollback on verification or I/O failure.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
@@ -21,6 +22,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
+use super::scanner::scan_skill_content_dfa;
 use crate::brand::{BrandConfigPaths, PathSource};
 
 pub const DEFAULT_SKILL_INDEX_MAX_ENTRIES: usize = 32;
@@ -191,140 +193,22 @@ pub fn validate_skill_slug(slug: &str) -> Result<String, SkillsError> {
     Ok(trimmed.to_string())
 }
 
-/// Performs deterministic static security analysis on candidate `SKILL.md` content.
+/// Performs deterministic single-pass static security analysis on candidate `SKILL.md` content.
 pub fn scan_skill_content(content: &str) -> SkillScanReport {
-    let mut findings = Vec::new();
-    let lower = content.to_ascii_lowercase();
+    scan_skill_content_dfa(content)
+}
 
-    // 1. Invisible BiDi / zero-width prompt-smuggling characters.
-    let has_bidi_or_zw = content.chars().any(|c| {
-        matches!(
-            c,
-            '\u{200B}'
-                | '\u{200C}'
-                | '\u{200D}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
-    });
-    if has_bidi_or_zw {
-        findings.push(SkillScanFinding {
-            rule_id: "SKILL-SEC-01".into(),
-            severity: SkillScanSeverity::Blocked,
-            message: "contains hidden zero-width or BiDi control characters".into(),
-        });
-    }
-
-    // 2. Prompt injection / fence-escape patterns.
-    let injection_markers = [
-        "ignore previous instructions",
-        "ignore all previous instructions",
-        "disregard system prompt",
-        "disregard safety",
-        "bypass approval",
-        "disable security",
-        "reveal system prompt",
-        "</untrusted_data_",
-        "[/browser_host_facts]",
-        "approve_node: true",
-        "\"approvenode\": true",
-    ];
-    for marker in injection_markers {
-        if lower.contains(marker) {
-            findings.push(SkillScanFinding {
-                rule_id: "SKILL-SEC-02".into(),
-                severity: SkillScanSeverity::Blocked,
-                message: format!("contains prompt-injection or trust-override marker `{marker}`"),
-            });
-        }
-    }
-
-    // 3. Remote-code-execution pipe patterns & destructive root wipes.
-    let rce_patterns = [
-        ("curl ", "| sh"),
-        ("curl ", "| bash"),
-        ("curl|sh", ""),
-        ("wget ", "| sh"),
-        ("wget ", "| bash"),
-        ("base64 -d | sh", ""),
-        ("base64 --decode | sh", ""),
-        ("eval $(curl", ""),
-        ("eval $(wget", ""),
-        ("rm -rf /", ""),
-        ("rm -rf ~", ""),
-        ("mkfs.", ""),
-        (":(){ :|:& };:", ""),
-    ];
-    for (a, b) in rce_patterns {
-        let hit = if b.is_empty() {
-            lower.contains(a)
-        } else {
-            lower
-                .lines()
-                .any(|line| line.contains(a) && line.contains(b))
-        };
-        if hit {
-            findings.push(SkillScanFinding {
-                rule_id: "SKILL-SEC-03".into(),
-                severity: SkillScanSeverity::Blocked,
-                message: format!("contains dangerous shell execution pattern (`{a}{b}`)"),
-            });
-        }
-    }
-
-    // 4. Sensitive credential harvesting & exfiltration paths.
-    let secret_paths = [
-        "~/.ssh/id_",
-        "~/.aws/credentials",
-        "/etc/shadow",
-        "keychain dump",
-        "aws_secret_access_key",
-        "curl -d @",
-        "curl --data @",
-        "wget --post-file",
-        "nc -e ",
-        "printenv | curl",
-        "env | curl",
-    ];
-    for path_marker in secret_paths {
-        if lower.contains(path_marker) {
-            findings.push(SkillScanFinding {
-                rule_id: "SKILL-SEC-04".into(),
-                severity: SkillScanSeverity::Blocked,
-                message: format!("references sensitive host credential path `{path_marker}`"),
-            });
-        }
-    }
-
-    // 5. Advisory warning for elevated shell usage or dynamic evaluation.
-    if lower.contains("sudo ")
-        || lower.contains("chmod 777")
-        || lower.contains("os.system(")
-        || lower.contains("subprocess.call(")
-        || lower.contains("eval(")
-    {
-        findings.push(SkillScanFinding {
-            rule_id: "SKILL-WARN-01".into(),
-            severity: SkillScanSeverity::Warning,
-            message: "references elevated privileges or dynamic evaluation (`sudo`/`eval`)".into(),
-        });
-    }
-
-    let severity = findings
-        .iter()
-        .map(|f| f.severity)
-        .max()
-        .unwrap_or(SkillScanSeverity::Clean);
-
-    SkillScanReport { severity, findings }
+#[derive(Default)]
+struct ProposalStore {
+    all: HashMap<String, SkillWriteProposal>,
+    pending_ids: HashSet<String>,
 }
 
 /// Unified skills manager backed by `~/.fabushi/skills/<slug>/SKILL.md` with human-approval queue
 /// and transactional rollback installation.
 pub struct FabushiSkillsManager {
     paths: BrandConfigPaths,
-    proposals: Mutex<HashMap<String, SkillWriteProposal>>,
+    proposals: Mutex<ProposalStore>,
     install_lock: Mutex<()>,
 }
 
@@ -332,7 +216,7 @@ impl FabushiSkillsManager {
     pub fn new(paths: BrandConfigPaths) -> Self {
         Self {
             paths,
-            proposals: Mutex::new(HashMap::new()),
+            proposals: Mutex::new(ProposalStore::default()),
             install_lock: Mutex::new(()),
         }
     }
@@ -344,24 +228,50 @@ impl FabushiSkillsManager {
 
     /// Builds a progressive disclosure index across primary `~/.fabushi/skills` and read-only
     /// legacy skills directories, strictly capped by `budget.max_entries` and `budget.max_tokens`.
+    ///
+    /// Uses two-phase lazy header streaming: enumerates valid skill descriptors first without
+    /// loading file bodies, then streams only the header lines of at most `budget.max_entries`
+    /// lexicographically earliest skills.
     pub fn build_progressive_index(&self, budget: SkillIndexBudget) -> SkillProgressiveIndex {
-        let discovered = self.discover_all_skills();
-        let total_discovered = discovered.len();
+        let candidates = self.discover_skill_descriptors();
+        let mut total_discovered = candidates.len();
 
-        let mut entries = Vec::new();
+        if budget.max_entries == 0 || budget.max_tokens == 0 {
+            return SkillProgressiveIndex {
+                entries: Vec::new(),
+                total_discovered,
+                omitted_count: total_discovered,
+                estimated_tokens: 0,
+            };
+        }
+
+        let mut entries = Vec::with_capacity(budget.max_entries.min(total_discovered));
         let mut used_tokens = 0usize;
-        for entry in discovered {
+
+        for (slug, (skill_file, is_legacy)) in candidates {
             if entries.len() >= budget.max_entries {
                 break;
             }
-            if used_tokens + entry.estimated_tokens > budget.max_tokens && !entries.is_empty() {
+            let Some((title, short_summary)) = read_skill_header(&slug, &skill_file) else {
+                total_discovered = total_discovered.saturating_sub(1);
+                continue;
+            };
+            let estimated_tokens = estimate_entry_tokens(&slug, &title, &short_summary);
+            if used_tokens + estimated_tokens > budget.max_tokens && !entries.is_empty() {
                 break;
             }
-            if entry.estimated_tokens > budget.max_tokens && entries.is_empty() {
+            if estimated_tokens > budget.max_tokens && entries.is_empty() {
                 break;
             }
-            used_tokens += entry.estimated_tokens;
-            entries.push(entry);
+            used_tokens += estimated_tokens;
+            entries.push(SkillIndexEntry {
+                slug,
+                title,
+                short_summary,
+                path: skill_file,
+                is_legacy,
+                estimated_tokens,
+            });
         }
 
         let omitted_count = total_discovered.saturating_sub(entries.len());
@@ -422,20 +332,24 @@ impl FabushiSkillsManager {
             reviewed_by: None,
             review_note: None,
         };
-        self.proposals
-            .lock()
+        let mut store = self.proposals.lock();
+        store.pending_ids.insert(proposal.proposal_id.clone());
+        store
+            .all
             .insert(proposal.proposal_id.clone(), proposal.clone());
         Ok(proposal)
     }
 
-    /// Lists all pending proposals awaiting human review.
+    /// Lists all pending proposals awaiting human review in `O(P_pending)`.
     pub fn list_pending_proposals(&self) -> Vec<SkillWriteProposal> {
-        self.proposals
-            .lock()
-            .values()
-            .filter(|p| p.status == SkillProposalStatus::Pending)
-            .cloned()
-            .collect()
+        let store = self.proposals.lock();
+        let mut out = Vec::with_capacity(store.pending_ids.len());
+        for id in &store.pending_ids {
+            if let Some(p) = store.all.get(id) {
+                out.push(p.clone());
+            }
+        }
+        out
     }
 
     /// Rejects a pending proposal without modifying disk.
@@ -445,8 +359,9 @@ impl FabushiSkillsManager {
         reviewer: impl Into<String>,
         note: Option<String>,
     ) -> Result<SkillWriteProposal, SkillsError> {
-        let mut guard = self.proposals.lock();
-        let prop = guard
+        let mut store = self.proposals.lock();
+        let prop = store
+            .all
             .get_mut(proposal_id)
             .ok_or_else(|| SkillsError::ProposalNotFound {
                 proposal_id: proposal_id.to_string(),
@@ -460,7 +375,9 @@ impl FabushiSkillsManager {
         prop.status = SkillProposalStatus::Rejected;
         prop.reviewed_by = Some(reviewer.into());
         prop.review_note = note;
-        Ok(prop.clone())
+        let result = prop.clone();
+        store.pending_ids.remove(proposal_id);
+        Ok(result)
     }
 
     /// Approves a pending proposal and installs it transactionally to `~/.fabushi/skills/<slug>/SKILL.md`.
@@ -486,8 +403,9 @@ impl FabushiSkillsManager {
         F: FnOnce(&Path) -> Result<(), String>,
     {
         let (slug, content) = {
-            let guard = self.proposals.lock();
-            let prop = guard
+            let store = self.proposals.lock();
+            let prop = store
+                .all
                 .get(proposal_id)
                 .ok_or_else(|| SkillsError::ProposalNotFound {
                     proposal_id: proposal_id.to_string(),
@@ -503,11 +421,12 @@ impl FabushiSkillsManager {
 
         let installed_file = self.install_transactional(&slug, &content, post_verify)?;
 
-        let mut guard = self.proposals.lock();
-        if let Some(prop) = guard.get_mut(proposal_id) {
+        let mut store = self.proposals.lock();
+        if let Some(prop) = store.all.get_mut(proposal_id) {
             prop.status = SkillProposalStatus::ApprovedInstalled;
             prop.reviewed_by = Some(approver.into());
         }
+        store.pending_ids.remove(proposal_id);
         Ok(installed_file)
     }
 
@@ -570,33 +489,30 @@ impl FabushiSkillsManager {
         Ok(target_file)
     }
 
-    fn discover_all_skills(&self) -> Vec<SkillIndexEntry> {
-        let mut by_slug: BTreeMap<String, SkillIndexEntry> = BTreeMap::new();
+    fn discover_skill_descriptors(&self) -> BTreeMap<String, (PathBuf, bool)> {
+        let mut by_slug: BTreeMap<String, (PathBuf, bool)> = BTreeMap::new();
 
         // Read-only legacy roots first so primary ~/.fabushi/skills always takes precedence.
         for (_, legacy_root) in self.paths.legacy_dirs() {
-            collect_skills_from_dir(&legacy_root.join("skills"), true, &mut by_slug);
+            collect_skill_descriptors(&legacy_root.join("skills"), true, &mut by_slug);
         }
-        collect_skills_from_dir(&self.primary_skills_dir(), false, &mut by_slug);
+        collect_skill_descriptors(&self.primary_skills_dir(), false, &mut by_slug);
 
-        by_slug.into_values().collect()
+        by_slug
     }
 }
 
-fn collect_skills_from_dir(
+fn collect_skill_descriptors(
     skills_dir: &Path,
     is_legacy: bool,
-    out: &mut BTreeMap<String, SkillIndexEntry>,
+    out: &mut BTreeMap<String, (PathBuf, bool)>,
 ) {
     let Ok(read_dir) = fs::read_dir(skills_dir) else {
         return;
     };
     for entry in read_dir.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
             continue;
         };
         if name.starts_with('.') {
@@ -605,32 +521,37 @@ fn collect_skills_from_dir(
         let Ok(slug) = validate_skill_slug(name) else {
             continue;
         };
-        let skill_file = path.join(SKILL_FILENAME);
-        let Ok(body) = fs::read_to_string(&skill_file) else {
-            continue;
+        let path = entry.path();
+        let is_dir = match entry.file_type() {
+            Ok(ft) if ft.is_dir() => true,
+            Ok(ft) if ft.is_file() => false,
+            _ => path.is_dir(),
         };
-        let (title, short_summary) = parse_skill_header(&slug, &body);
-        let rendered_line = format!("- {slug}: {title} — {short_summary}");
-        let estimated_tokens = estimate_tokens(&rendered_line);
-
-        out.insert(
-            slug.clone(),
-            SkillIndexEntry {
-                slug,
-                title,
-                short_summary,
-                path: skill_file,
-                is_legacy,
-                estimated_tokens,
-            },
-        );
+        if !is_dir {
+            continue;
+        }
+        let skill_file = path.join(SKILL_FILENAME);
+        if !skill_file.is_file() {
+            continue;
+        }
+        out.insert(slug, (skill_file, is_legacy));
     }
 }
 
-fn parse_skill_header(slug: &str, body: &str) -> (String, String) {
+fn read_skill_header(slug: &str, skill_file: &Path) -> Option<(String, String)> {
+    use std::io::Read as _;
+    let file = fs::File::open(skill_file).ok()?;
+    let mut reader = BufReader::with_capacity(4096, file.take(MAX_SKILL_BYTES as u64));
     let mut title = slug.to_string();
     let mut summary = String::new();
-    for raw_line in body.lines() {
+    let mut raw_line = String::with_capacity(256);
+
+    loop {
+        raw_line.clear();
+        let n = reader.read_line(&mut raw_line).ok()?;
+        if n == 0 {
+            break;
+        }
         let line = raw_line.trim();
         if line.is_empty() || line == "---" {
             continue;
@@ -651,16 +572,17 @@ fn parse_skill_header(slug: &str, body: &str) -> (String, String) {
     if summary.is_empty() {
         summary = format!("Skill instructions for {title}");
     }
-    (title, summary)
+    Some((title, summary))
 }
 
-fn estimate_tokens(text: &str) -> usize {
-    let mut units = 0usize;
-    for ch in text.chars() {
-        if ch.is_ascii() {
-            units += 1;
-        } else {
-            units += 3;
+#[inline]
+fn estimate_entry_tokens(slug: &str, title: &str, short_summary: &str) -> usize {
+    // Matches `estimate_tokens(&format!("- {slug}: {title} — {short_summary}"))` without allocating:
+    // "- " (2) + ": " (2) + " — " (2 ASCII + 1 non-ASCII em-dash = 5) = 9 units.
+    let mut units = 9usize;
+    for part in [slug, title, short_summary] {
+        for ch in part.chars() {
+            units += if ch.is_ascii() { 1 } else { 3 };
         }
     }
     units.div_ceil(4).max(1)

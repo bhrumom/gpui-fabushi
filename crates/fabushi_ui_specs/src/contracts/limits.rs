@@ -1,22 +1,32 @@
 //! Core input limits, bounded string/integer validators, RequestId, and tri-state serde helpers.
 //! Mirrors `packages/contracts/src/input-limits.ts` and `ipc-bounded-values.ts`.
 
-use chrono::{DateTime, NaiveDate};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use thiserror::Error;
-use uuid::Uuid;
+use std::fmt;
 
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::std_util::{is_canonical_uuid_v4, is_valid_calendar_date, is_valid_iso_timestamp};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContractError {
-    #[error("invalid contract value: {0}")]
     InvalidValue(String),
-    #[error("json serialization error: {0}")]
     Json(String),
-    #[error("webhook verification failed: {0}")]
     Webhook(String),
-    #[error("team protocol error: {0}")]
     TeamProtocol(String),
 }
+
+impl fmt::Display for ContractError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidValue(m) => write!(f, "invalid contract value: {m}"),
+            Self::Json(m) => write!(f, "json serialization error: {m}"),
+            Self::Webhook(m) => write!(f, "webhook verification failed: {m}"),
+            Self::TeamProtocol(m) => write!(f, "team protocol error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for ContractError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputLimits {
@@ -306,43 +316,15 @@ impl RequestId {
 }
 
 pub fn is_uuid_v4(value: &str) -> bool {
-    utf16_len(value) <= 36
-        && Uuid::parse_str(value)
-            .map(|u| {
-                u.get_version_num() == 4
-                    && u.get_variant() == uuid::Variant::RFC4122
-                    && u.to_string().eq_ignore_ascii_case(value)
-            })
-            .unwrap_or(false)
+    is_canonical_uuid_v4(value)
 }
 
 pub fn is_calendar_date(value: &str) -> bool {
-    if value.len() != 10 {
-        return false;
-    }
-    let bytes = value.as_bytes();
-    if bytes[4] != b'-' || bytes[7] != b'-' {
-        return false;
-    }
-    if !bytes
-        .iter()
-        .enumerate()
-        .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
-    {
-        return false;
-    }
-    NaiveDate::parse_from_str(value, "%Y-%m-%d")
-        .map(|d| d.format("%Y-%m-%d").to_string() == value)
-        .unwrap_or(false)
+    is_valid_calendar_date(value)
 }
 
 pub fn is_iso_timestamp(value: &str) -> bool {
-    if value.trim().is_empty() {
-        return false;
-    }
-    DateTime::parse_from_rfc3339(value).is_ok()
-        || DateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f%z").is_ok()
-        || is_calendar_date(value)
+    is_valid_iso_timestamp(value)
 }
 
 /// Clips by UTF-16 code units matching JS `text.length <= max ? text : text.slice(0, max - 1) + '…'`.

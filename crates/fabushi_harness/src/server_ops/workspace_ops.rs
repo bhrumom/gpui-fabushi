@@ -58,9 +58,19 @@ impl FabushiWorkspaceOps {
     ) -> Result<Vec<T>, ServerOpsError> {
         let pairs = self.state_db.kv_list_prefix(prefix)?;
         let mut out = Vec::with_capacity(pairs.len());
-        for (_, raw) in pairs {
-            if let Ok(item) = serde_json::from_str::<T>(&raw) {
-                out.push(item);
+        for (key, raw) in pairs {
+            match serde_json::from_str::<T>(&raw) {
+                Ok(item) => out.push(item),
+                Err(err) => {
+                    tracing::warn!(
+                        kv_key = %key,
+                        prefix = %prefix,
+                        phase = "server_ops_workspace_kv_list",
+                        error_code = "server_ops_corrupt_record",
+                        error = %err,
+                        "Skipped corrupt JSON record in FabushiWorkspaceOps"
+                    );
+                }
             }
         }
         Ok(out)
@@ -78,6 +88,17 @@ impl FabushiWorkspaceOps {
         branch: Option<&str>,
         label: Option<String>,
     ) -> Result<WorktreeEntry, ServerOpsError> {
+        if !repo_root.is_dir() {
+            return Err(ServerOpsError::InvalidArgument(
+                crate::engine::p0::format_actionable_error(
+                    "worktree creation failed",
+                    "repo_root",
+                    &repo_root.display().to_string(),
+                    "existing Git repository directory path",
+                    "pass an existing repository root directory under `repo_root`",
+                ),
+            ));
+        }
         let id = format!("wt_{}", Uuid::new_v4().simple());
         let lease = WorkspaceManager::acquire_git_worktree(
             repo_root,
@@ -114,6 +135,17 @@ impl FabushiWorkspaceOps {
         label: Option<String>,
         proxy_port: Option<u16>,
     ) -> Result<WorktreeEntry, ServerOpsError> {
+        if proxy_port == Some(0) {
+            return Err(ServerOpsError::InvalidArgument(
+                crate::engine::p0::format_actionable_error(
+                    "worktree patch failed",
+                    "proxy_port",
+                    "0",
+                    "TCP port number in 1..=65535",
+                    "pass a valid non-zero port such as 3000 or omit `proxy_port`",
+                ),
+            ));
+        }
         let key = format!("ops:worktree:{wt_id}");
         let mut entry: WorktreeEntry = self
             .load_json(&key)?
@@ -134,7 +166,16 @@ impl FabushiWorkspaceOps {
         if let Some(entry) = self.load_json::<WorktreeEntry>(&key)? {
             let wt_path = PathBuf::from(&entry.path);
             if wt_path.starts_with(&self.worktrees_root) && wt_path.exists() {
-                let _ = std::fs::remove_dir_all(&wt_path);
+                if let Err(err) = std::fs::remove_dir_all(&wt_path) {
+                    tracing::warn!(
+                        worktree_id = %wt_id,
+                        path = %wt_path.display(),
+                        phase = "server_ops_worktree_delete",
+                        error_code = "worktree_dir_cleanup_failed",
+                        error = %err,
+                        "Failed removing worktree directory during deletion"
+                    );
+                }
             }
         }
         Ok(self.state_db.kv_delete(&key)?)
@@ -171,13 +212,52 @@ impl FabushiWorkspaceOps {
         comment: String,
         author: String,
     ) -> Result<DiffAnnotationRecord, ServerOpsError> {
+        let file_clean = file_path.trim();
+        if file_clean.is_empty() || file_clean.contains('\0') {
+            return Err(ServerOpsError::InvalidArgument(
+                crate::engine::p0::format_actionable_error(
+                    "diff annotation creation failed",
+                    "file_path",
+                    "<empty>",
+                    "non-empty relative file path",
+                    "pass {\"file_path\": \"src/main.rs\", \"line\": 42, \"comment\": \"...\"}",
+                ),
+            ));
+        }
+        if line == 0 {
+            return Err(ServerOpsError::InvalidArgument(
+                crate::engine::p0::format_actionable_error(
+                    "diff annotation creation failed",
+                    "line",
+                    "0",
+                    "1-indexed positive line number (>= 1)",
+                    "pass a 1-based line number such as 1",
+                ),
+            ));
+        }
+        let comment_clean = comment.trim();
+        if comment_clean.is_empty() {
+            return Err(ServerOpsError::InvalidArgument(
+                crate::engine::p0::format_actionable_error(
+                    "diff annotation creation failed",
+                    "comment",
+                    "<empty>",
+                    "non-empty review comment",
+                    "pass a non-empty `comment` string",
+                ),
+            ));
+        }
         let rec = DiffAnnotationRecord {
             id: format!("dann_{}", Uuid::new_v4().simple()),
             worktree_id,
-            file_path,
+            file_path: file_clean.to_string(),
             line,
-            comment,
-            author,
+            comment: comment_clean.to_string(),
+            author: if author.trim().is_empty() {
+                "user".into()
+            } else {
+                author.trim().to_string()
+            },
             resolved: false,
             created_at: Utc::now().to_rfc3339(),
         };
@@ -203,11 +283,39 @@ impl FabushiWorkspaceOps {
         body: String,
         metadata: BTreeMap<String, Value>,
     ) -> Result<ArtifactRecord, ServerOpsError> {
+        let kind_clean = kind.trim();
+        let title_clean = title.trim();
+        if kind_clean.is_empty() {
+            return Err(ServerOpsError::InvalidArgument(
+                crate::engine::p0::format_actionable_error(
+                    "artifact creation failed",
+                    "kind",
+                    "<empty>",
+                    "non-empty artifact kind (e.g. `markdown`, `diff`, `report`)",
+                    "pass {\"kind\": \"markdown\", \"title\": \"Summary\", \"body\": \"...\"}",
+                ),
+            ));
+        }
+        if title_clean.is_empty() {
+            return Err(ServerOpsError::InvalidArgument(
+                crate::engine::p0::format_actionable_error(
+                    "artifact creation failed",
+                    "title",
+                    "<empty>",
+                    "non-empty artifact title",
+                    "pass {\"kind\": \"markdown\", \"title\": \"Summary\", \"body\": \"...\"}",
+                ),
+            ));
+        }
         let rec = ArtifactRecord {
             id: format!("art_{}", Uuid::new_v4().simple()),
-            kind,
-            title,
-            content_type,
+            kind: kind_clean.to_string(),
+            title: title_clean.to_string(),
+            content_type: if content_type.trim().is_empty() {
+                "text/plain".into()
+            } else {
+                content_type.trim().to_string()
+            },
             body,
             metadata,
             created_at: Utc::now().to_rfc3339(),

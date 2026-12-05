@@ -1,4 +1,3 @@
-use base64::Engine as _;
 use p256::ecdsa::signature::Verifier as _;
 use p256::pkcs8::DecodePublicKey as _;
 use serde::{Deserialize, Serialize};
@@ -7,6 +6,7 @@ use crate::error::SubscriptionError;
 use crate::payments::alipay::{
     alipay_verify_rsa2, decode_pem_or_base64_der, parse_alipay_public_key_pkcs1,
 };
+use crate::std_codec::{b64_url_decode_no_pad, split_jws_parts};
 
 /// Public key material used to verify an Apple StoreKit 2 JWS transaction signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,38 +75,18 @@ pub fn verify_apple_storekit2_jws(
     jws: &str,
     verifier_key: &IapVerificationKey,
 ) -> Result<AppleStoreKitTransaction, SubscriptionError> {
-    let mut parts = jws.trim().split('.');
-    let header_b64 = parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| SubscriptionError::InvalidJwt("missing JWS header segment".to_string()))?;
-    let payload_b64 = parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| SubscriptionError::InvalidJwt("missing JWS payload segment".to_string()))?;
-    let sig_b64 = parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| SubscriptionError::InvalidJwt("missing JWS signature segment".to_string()))?;
-    if parts.next().is_some() {
-        return Err(SubscriptionError::InvalidJwt(
-            "JWS must have exactly 3 dot-separated segments".to_string(),
-        ));
-    }
+    let (header_b64, payload_b64, sig_b64) = split_jws_parts(jws, "JWS")?;
 
-    let header_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(header_b64.as_bytes())
+    let header_bytes = b64_url_decode_no_pad(header_b64.as_bytes())
         .map_err(|e| SubscriptionError::InvalidJwt(format!("invalid JWS header base64url: {e}")))?;
     let header: StoreKitJwsHeader = serde_json::from_slice(&header_bytes)
         .map_err(|e| SubscriptionError::InvalidJwt(format!("invalid JWS header JSON: {e}")))?;
 
-    let sig_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(sig_b64.as_bytes())
-        .map_err(|e| {
-            SubscriptionError::SignatureVerificationFailed(format!(
-                "invalid JWS signature base64url: {e}"
-            ))
-        })?;
+    let sig_bytes = b64_url_decode_no_pad(sig_b64.as_bytes()).map_err(|e| {
+        SubscriptionError::SignatureVerificationFailed(format!(
+            "invalid JWS signature base64url: {e}"
+        ))
+    })?;
     let signing_input = format!("{header_b64}.{payload_b64}");
 
     match verifier_key {
@@ -160,11 +140,9 @@ pub fn verify_apple_storekit2_jws(
         }
     }
 
-    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload_b64.as_bytes())
-        .map_err(|e| {
-            SubscriptionError::InvalidJwt(format!("invalid JWS payload base64url: {e}"))
-        })?;
+    let payload_bytes = b64_url_decode_no_pad(payload_b64.as_bytes()).map_err(|e| {
+        SubscriptionError::InvalidJwt(format!("invalid JWS payload base64url: {e}"))
+    })?;
     let tx: AppleStoreKitTransaction = serde_json::from_slice(&payload_bytes).map_err(|e| {
         SubscriptionError::InvalidJwt(format!("invalid StoreKit transaction JSON: {e}"))
     })?;

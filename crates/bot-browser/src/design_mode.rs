@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::Utc;
-use image::{GenericImageView, ImageFormat};
+use image::ImageFormat;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -541,9 +541,10 @@ fn base64_vlq_char_value(b: u8) -> Option<u8> {
     }
 }
 
-/// Decodes a single Base64-VLQ segment (comma-delimited element in Source Map v3 `mappings`).
-pub fn decode_vlq_segment(segment: &str) -> Result<Vec<i64>, BotBrowserError> {
-    let mut values = Vec::new();
+fn decode_vlq_segment_into<F>(segment: &str, mut on_value: F) -> Result<(), BotBrowserError>
+where
+    F: FnMut(i64),
+{
     let bytes = segment.as_bytes();
     let mut idx = 0usize;
     while idx < bytes.len() {
@@ -575,8 +576,15 @@ pub fn decode_vlq_segment(segment: &str) -> Result<Vec<i64>, BotBrowserError> {
         }
         let is_negative = (result & 1) == 1;
         let magnitude = (result >> 1) as i64;
-        values.push(if is_negative { -magnitude } else { magnitude });
+        on_value(if is_negative { -magnitude } else { magnitude });
     }
+    Ok(())
+}
+
+/// Decodes a single Base64-VLQ segment (comma-delimited element in Source Map v3 `mappings`).
+pub fn decode_vlq_segment(segment: &str) -> Result<Vec<i64>, BotBrowserError> {
+    let mut values = Vec::with_capacity(5);
+    decode_vlq_segment_into(segment, |v| values.push(v))?;
     Ok(values)
 }
 
@@ -593,6 +601,7 @@ pub fn parse_source_map_v3(raw_json: &str) -> Result<SourceMapV3, BotBrowserErro
 }
 
 pub fn parse_inline_source_map_url(url: &str) -> Result<Option<SourceMapV3>, BotBrowserError> {
+    const MAX_INLINE_SOURCE_MAP_BYTES: usize = 16 * 1024 * 1024;
     let trimmed = url.trim();
     if !trimmed.starts_with("data:") {
         return Ok(None);
@@ -604,16 +613,42 @@ pub fn parse_inline_source_map_url(url: &str) -> Result<Option<SourceMapV3>, Bot
     if !lower_header.contains("application/json") {
         return Ok(None);
     }
+    let trimmed_payload = payload.trim();
+    if trimmed_payload.len() > MAX_INLINE_SOURCE_MAP_BYTES.saturating_mul(4) / 3 + 4 {
+        return Err(BotBrowserError::Cdp(format!(
+            "inline source map exceeds maximum size limit ({MAX_INLINE_SOURCE_MAP_BYTES} bytes)"
+        )));
+    }
     let raw_json = if lower_header.ends_with(";base64") {
         let decoded = BASE64_STANDARD
-            .decode(payload.trim())
+            .decode(trimmed_payload)
             .map_err(|e| BotBrowserError::Cdp(format!("invalid inline source map base64: {e}")))?;
+        if decoded.len() > MAX_INLINE_SOURCE_MAP_BYTES {
+            return Err(BotBrowserError::Cdp(format!(
+                "decoded inline source map exceeds maximum size limit ({MAX_INLINE_SOURCE_MAP_BYTES} bytes)"
+            )));
+        }
         String::from_utf8(decoded)
             .map_err(|e| BotBrowserError::Cdp(format!("invalid inline source map utf-8: {e}")))?
     } else {
+        if payload.len() > MAX_INLINE_SOURCE_MAP_BYTES {
+            return Err(BotBrowserError::Cdp(format!(
+                "inline source map exceeds maximum size limit ({MAX_INLINE_SOURCE_MAP_BYTES} bytes)"
+            )));
+        }
         percent_decode_utf8(payload)
     };
     parse_source_map_v3(&raw_json).map(Some)
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn percent_decode_utf8(input: &str) -> String {
@@ -622,9 +657,8 @@ fn percent_decode_utf8(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex_pair = &input[i + 1..i + 3];
-            if let Ok(val) = u8::from_str_radix(hex_pair, 16) {
-                out.push(val);
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
                 i += 3;
                 continue;
             }
@@ -728,19 +762,28 @@ pub fn resolve_generated_position(
             if seg.is_empty() {
                 continue;
             }
-            let Ok(fields) = decode_vlq_segment(seg) else {
+            let mut fields = [0i64; 5];
+            let mut field_len = 0usize;
+            if decode_vlq_segment_into(seg, |v| {
+                if field_len < fields.len() {
+                    fields[field_len] = v;
+                }
+                field_len += 1;
+            })
+            .is_err()
+            {
                 return None;
-            };
-            if fields.is_empty() {
+            }
+            if field_len == 0 {
                 continue;
             }
-            gen_col += fields[0];
-            if fields.len() >= 4 {
-                source_idx += fields[1];
-                orig_line += fields[2];
-                orig_col += fields[3];
-                let current_name = if fields.len() >= 5 {
-                    name_idx += fields[4];
+            gen_col = gen_col.checked_add(fields[0])?;
+            if field_len >= 4 {
+                source_idx = source_idx.checked_add(fields[1])?;
+                orig_line = orig_line.checked_add(fields[2])?;
+                orig_col = orig_col.checked_add(fields[3])?;
+                let current_name = if field_len >= 5 {
+                    name_idx = name_idx.checked_add(fields[4])?;
                     usize::try_from(name_idx).ok()
                 } else {
                     None
@@ -1252,13 +1295,20 @@ pub fn sanitize_outer_html(raw_html: &str, max_bytes: usize) -> (String, bool) {
     (sanitized, redacted)
 }
 
-/// Computes lowercase 64-char hex SHA-256 and PNG pixel dimensions `(width, height)`.
+/// Computes lowercase 64-char hex SHA-256 and PNG pixel dimensions `(width, height)`
+/// directly from the PNG IHDR header without decompressing full RGBA pixel buffers.
 pub fn compute_png_sha256_and_dims(
     png_bytes: &[u8],
 ) -> Result<(String, (u32, u32)), BotBrowserError> {
-    let img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
+    let dims = image::ImageReader::with_format(std::io::Cursor::new(png_bytes), ImageFormat::Png)
+        .into_dimensions()
         .map_err(|e| BotBrowserError::Cdp(format!("invalid PNG bytes: {e}")))?;
-    let dims = img.dimensions();
+    if dims.0 == 0 || dims.1 == 0 {
+        return Err(BotBrowserError::Cdp(format!(
+            "invalid PNG dimensions: {}x{} (must be > 0)",
+            dims.0, dims.1
+        )));
+    }
     let sha = hex::encode(Sha256::digest(png_bytes));
     Ok((sha, dims))
 }
@@ -1655,11 +1705,21 @@ async fn resolve_cdp_node_for_selector(bridge: &CdpBridge, selector: &str) -> Op
         .filter(|&id| id > 0)
 }
 
+fn validate_finite_point(x: f64, y: f64, op: &str) -> Result<(), BotBrowserError> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err(BotBrowserError::Cdp(format!(
+            "{op} requires finite viewport coordinates, got x={x}, y={y}"
+        )));
+    }
+    Ok(())
+}
+
 pub async fn probe_element_at_point_via_cdp(
     bridge: &CdpBridge,
     x: f64,
     y: f64,
 ) -> Result<Option<DesignHoverTarget>, BotBrowserError> {
+    validate_finite_point(x, y, "probe_element_at_point_via_cdp")?;
     let cdp_node_id = resolve_cdp_node_for_point(bridge, x, y).await;
     let box_model_pair = if let Some(node_id) = cdp_node_id {
         bridge
@@ -1869,6 +1929,7 @@ pub async fn capture_element_at_point_via_cdp(
     y: f64,
     options: &DesignModeCaptureOptions,
 ) -> Result<DesignModeCapture, BotBrowserError> {
+    validate_finite_point(x, y, "capture_element_at_point_via_cdp")?;
     let node_id = resolve_cdp_node_for_point(bridge, x, y).await;
     let target_expr = format!("document.elementFromPoint({x}, {y})");
     capture_via_cdp_inner(bridge, node_id, &target_expr, options).await
@@ -1994,6 +2055,7 @@ pub async fn probe_element_at_point(
     x: f64,
     y: f64,
 ) -> Result<Option<DesignHoverTarget>, BotBrowserError> {
+    validate_finite_point(x, y, "probe_element_at_point")?;
     if let Some(bridge) = backend.cdp_bridge() {
         return probe_element_at_point_via_cdp(bridge, x, y).await;
     }
@@ -2038,6 +2100,7 @@ pub async fn capture_element_at_point(
     y: f64,
     options: &DesignModeCaptureOptions,
 ) -> Result<DesignModeCapture, BotBrowserError> {
+    validate_finite_point(x, y, "capture_element_at_point")?;
     if let Some(bridge) = backend.cdp_bridge() {
         return capture_element_at_point_via_cdp(bridge, x, y, options).await;
     }
@@ -2254,5 +2317,23 @@ mod tests {
         let spec = capture.into_mode_spec("ws-mobile", overlay);
         assert!(spec.validate().is_ok());
         assert!(spec.viewport.is_mobile);
+    }
+
+    #[test]
+    fn hardening_percent_decode_utf8_and_vlq_overflow_safety() {
+        // Non-ASCII multi-byte UTF-8 immediately after '%' must never panic on char boundary slice.
+        let decoded = percent_decode_utf8("foo%中文%20bar%41");
+        assert_eq!(decoded, "foo%中文 barA");
+
+        // Adversarial VLQ with extreme values must return None cleanly instead of overflowing.
+        let overflow_map = SourceMapV3 {
+            version: 3,
+            file: None,
+            source_root: None,
+            sources: vec!["src/a.ts".to_string()],
+            names: Vec::new(),
+            mappings: "//////////f,//////////f".to_string(),
+        };
+        assert!(resolve_generated_position(&overflow_map, 1, 0).is_none());
     }
 }

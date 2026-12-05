@@ -1,7 +1,7 @@
 //! Agent-specific browser URL, extension-origin, URL-glob, and typed DevTools policy helpers
 //! (`packages/plugin-browser/src/rpc.ts`, `packages/gui-plugins/src/browser/{chromium,policy}.ts`).
 
-use crate::check_cdp;
+use crate::{check_cdp, strip_ascii_prefix};
 
 /// Whether a URL or origin belongs to a browser extension (`packages/plugin-browser/src/rpc.ts:29-36`):
 /// its pages, frames, and `blob:` URLs it creates. Agent tools must never navigate to, inspect,
@@ -52,14 +52,6 @@ pub fn matches_url(url: &str, pattern: &str) -> bool {
         offset += found + part.len();
     }
     offset + last.len() <= url.len()
-}
-
-fn strip_ascii_prefix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
-    if input.len() >= prefix.len() && input.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()) {
-        Some(&input[prefix.len()..])
-    } else {
-        None
-    }
 }
 
 /// Validates a DevTools Protocol call issued exclusively by Rune's typed Rust `experimental.browser`

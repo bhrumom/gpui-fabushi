@@ -149,6 +149,29 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+const MAX_PROBE_PIPE_BYTES: u64 = 8 * 1024;
+
+fn spawn_bounded_pipe_reader<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let Some(mut r) = pipe else {
+            return Vec::new();
+        };
+        let mut buf = Vec::with_capacity(512);
+        let _ = (&mut r).take(MAX_PROBE_PIPE_BYTES).read_to_end(&mut buf);
+        // Drain any remaining bytes into a tiny stack sink so the child never blocks on a full pipe.
+        let mut sink = [0u8; 1024];
+        while let Ok(n) = r.read(&mut sink) {
+            if n == 0 {
+                break;
+            }
+        }
+        buf
+    })
+}
+
 fn probe_binary_version(binary: &Path, timeout: Duration) -> Option<String> {
     let mut cmd = Command::new(binary);
     cmd.arg("--version")
@@ -163,21 +186,31 @@ fn probe_binary_version(binary: &Path, timeout: Duration) -> Option<String> {
     let mut child = cmd.spawn().ok()?;
     #[cfg(unix)]
     let pid = child.id();
+    let stdout_handle = spawn_bounded_pipe_reader(child.stdout.take());
+    let stderr_handle = spawn_bounded_pipe_reader(child.stderr.take());
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => {
-                let output = child.wait_with_output().ok()?;
-                let raw = if !output.stdout.is_empty() {
-                    String::from_utf8_lossy(&output.stdout).into_owned()
+                let stdout = stdout_handle.join().unwrap_or_default();
+                let stderr = stderr_handle.join().unwrap_or_default();
+                let raw = if !stdout.is_empty() {
+                    String::from_utf8_lossy(&stdout).into_owned()
                 } else {
-                    String::from_utf8_lossy(&output.stderr).into_owned()
+                    String::from_utf8_lossy(&stderr).into_owned()
                 };
                 let first = raw.lines().find(|l| !l.trim().is_empty())?.trim();
                 return Some(crate::atomic_io::truncate_utf8_bytes(first, 120).to_string());
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
+                    tracing::warn!(
+                        binary = %binary.display(),
+                        timeout_ms = timeout.as_millis() as u64,
+                        phase = "driver_version_probe",
+                        error_code = "driver_probe_timeout",
+                        "Timed out probing local CLI driver version; killing process group"
+                    );
                     #[cfg(unix)]
                     if let Ok(pgid) = libc::pid_t::try_from(pid) {
                         if pgid > 0 {
@@ -188,11 +221,24 @@ fn probe_binary_version(binary: &Path, timeout: Duration) -> Option<String> {
                     }
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
-            Err(_) => return None,
+            Err(err) => {
+                tracing::warn!(
+                    binary = %binary.display(),
+                    phase = "driver_version_probe",
+                    error_code = "driver_probe_wait_error",
+                    error = %err,
+                    "Error polling driver version probe child"
+                );
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
     }
 }
@@ -227,9 +273,18 @@ pub fn probe_local_drivers_sync() -> Vec<DetectedDriver> {
 
 /// Async wrapper executing CLI probing off the Tokio worker pool via `spawn_blocking`.
 pub async fn probe_local_drivers() -> Vec<DetectedDriver> {
-    tokio::task::spawn_blocking(probe_local_drivers_sync)
-        .await
-        .unwrap_or_default()
+    match tokio::task::spawn_blocking(probe_local_drivers_sync).await {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::error!(
+                phase = "driver_probe",
+                error_code = "driver_probe_join_failed",
+                error = %err,
+                "Blocking local coding CLI driver probe task failed"
+            );
+            Vec::new()
+        }
+    }
 }
 
 /// Returns a human-readable login/installation status check for `kind`.

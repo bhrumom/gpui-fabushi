@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::network::{looks_like_ipv4_number, parse_ipv4_permissive};
+use crate::network::{is_valid_dns_label, looks_like_ipv4_number, parse_ipv4_permissive};
 use crate::osc8_display::fold_fullwidth_host_char;
 use crate::{
     destination_origin, extension_origin, extension_page_refusal, format_osc8_target,
@@ -297,13 +297,14 @@ pub fn evaluate_origin_policy(
         };
     }
 
-    if let Some(matched) = find_matching_rule(&config.allowlist, &target.origin, &target.host) {
+    if let Some(matched) = find_matching_rule(&config.allowlist, &target.origin, &target.host, true) {
         return OriginDecision::Allow {
             matched_rule: matched,
         };
     }
 
-    if let Some(matched) = find_session_match(session_allowed_origins, &target.origin, &target.host)
+    if let Some(matched) =
+        find_matching_rule(session_allowed_origins, &target.origin, &target.host, false)
     {
         return OriginDecision::Allow {
             matched_rule: format!("session:{matched}"),
@@ -319,6 +320,18 @@ pub fn evaluate_origin_policy(
     }
 }
 
+fn match_any_domain(host: &str, domains: &[&'static str]) -> Option<&'static str> {
+    domains.iter().copied().find(|&domain| host_matches_domain(host, domain))
+}
+
+fn matched_page(kind: ProtectedPageKind, signal: String) -> ProtectedPageMatch {
+    ProtectedPageMatch {
+        kind,
+        code: kind.code(),
+        signal,
+    }
+}
+
 /// Classifies whether a loaded page requires mandatory human takeover.
 ///
 /// Evaluation priority (strictly ordered so high-risk pages are never downgraded):
@@ -330,16 +343,9 @@ pub fn classify_protected_page(input: &PageSignalInput<'_>) -> Option<ProtectedP
     let title_lower = input.title.to_ascii_lowercase();
     let text_lower = input.visible_text_excerpt.to_ascii_lowercase();
 
-    // 1. PaymentRequired (highest priority)
     if let Some(signal) = detect_payment_signal(input, url_host.as_deref(), &url_path) {
-        return Some(ProtectedPageMatch {
-            kind: ProtectedPageKind::PaymentRequired,
-            code: ProtectedPageKind::PaymentRequired.code(),
-            signal,
-        });
+        return Some(matched_page(ProtectedPageKind::PaymentRequired, signal));
     }
-
-    // 2. CaptchaChallenge (second priority)
     if let Some(signal) = detect_captcha_signal(
         input,
         url_host.as_deref(),
@@ -347,23 +353,10 @@ pub fn classify_protected_page(input: &PageSignalInput<'_>) -> Option<ProtectedP
         &title_lower,
         &text_lower,
     ) {
-        return Some(ProtectedPageMatch {
-            kind: ProtectedPageKind::CaptchaChallenge,
-            code: ProtectedPageKind::CaptchaChallenge.code(),
-            signal,
-        });
+        return Some(matched_page(ProtectedPageKind::CaptchaChallenge, signal));
     }
-
-    // 3. AuthRequired (third priority)
-    if let Some(signal) = detect_auth_signal(input, url_host.as_deref(), &url_path) {
-        return Some(ProtectedPageMatch {
-            kind: ProtectedPageKind::AuthRequired,
-            code: ProtectedPageKind::AuthRequired.code(),
-            signal,
-        });
-    }
-
-    None
+    detect_auth_signal(input, url_host.as_deref(), &url_path)
+        .map(|signal| matched_page(ProtectedPageKind::AuthRequired, signal))
 }
 
 fn detect_payment_signal(
@@ -377,90 +370,52 @@ fn detect_payment_signal(
 
     if let Some(host) = url_host {
         const PAYMENT_HOSTS: &[&str] = &[
-            "checkout.stripe.com",
-            "buy.stripe.com",
-            "billing.stripe.com",
-            "invoice.stripe.com",
-            "pay.stripe.com",
-            "paypal.com",
-            "alipay.com",
-            "pay.weixin.qq.com",
-            "wx.tenpay.com",
-            "tenpay.com",
-            "pay.google.com",
-            "payments.google.com",
-            "checkout.shopify.com",
-            "pay.paddle.com",
-            "checkout.paddle.com",
-            "checkout.lemonsqueezy.com",
-            "checkout.adyen.com",
-            "checkout.square.site",
+            "checkout.stripe.com", "buy.stripe.com", "billing.stripe.com", "invoice.stripe.com",
+            "pay.stripe.com", "paypal.com", "alipay.com", "pay.weixin.qq.com", "wx.tenpay.com",
+            "tenpay.com", "pay.google.com", "payments.google.com", "checkout.shopify.com",
+            "pay.paddle.com", "checkout.paddle.com", "checkout.lemonsqueezy.com",
+            "checkout.adyen.com", "checkout.square.site",
         ];
-        if let Some(matched) = PAYMENT_HOSTS
-            .iter()
-            .copied()
-            .find(|&domain| host_matches_domain(host, domain))
-        {
+        if let Some(matched) = match_any_domain(host, PAYMENT_HOSTS) {
             return Some(format!("host:{matched}"));
         }
-
         if host_matches_domain(host, "stripe.com")
-            && (path_has_segment_prefix(url_path, "/pay")
-                || path_has_segment_prefix(url_path, "/checkout")
-                || path_has_segment_prefix(url_path, "/billing")
-                || path_has_segment_prefix(url_path, "/payments"))
+            && ["/pay", "/checkout", "/billing", "/payments"]
+                .iter()
+                .any(|p| path_has_segment_prefix(url_path, p))
         {
             return Some(format!("host:{host}{url_path}"));
         }
     }
 
     const PAYMENT_IFRAME_HOSTS: &[&str] = &[
-        "js.stripe.com",
-        "checkout.stripe.com",
-        "hooks.stripe.com",
-        "elements.stripe.com",
-        "paypal.com",
-        "alipay.com",
-        "pay.weixin.qq.com",
-        "pay.google.com",
-        "checkoutshopper-live.adyen.com",
-        "js.braintreegateway.com",
-        "assets.braintreegateway.com",
+        "js.stripe.com", "checkout.stripe.com", "hooks.stripe.com", "elements.stripe.com",
+        "paypal.com", "alipay.com", "pay.weixin.qq.com", "pay.google.com",
+        "checkoutshopper-live.adyen.com", "js.braintreegateway.com", "assets.braintreegateway.com",
     ];
     for iframe in input.iframe_origins {
         if let Some(iframe_host) = extract_origin_or_host(iframe)
-            && let Some(matched) = PAYMENT_IFRAME_HOSTS
-                .iter()
-                .copied()
-                .find(|&domain| host_matches_domain(&iframe_host, domain))
+            && let Some(matched) = match_any_domain(&iframe_host, PAYMENT_IFRAME_HOSTS)
         {
             return Some(format!("iframe:{matched}"));
         }
     }
 
     const PAYMENT_PATH_PATTERNS: &[&str] = &[
-        "/checkout",
-        "/payment",
-        "/payments",
-        "/billing/pay",
-        "/order/pay",
-        "/cashier",
-        "/pay/",
+        "/checkout", "/payment", "/payments", "/billing/pay", "/order/pay", "/cashier",
     ];
     for &pat in PAYMENT_PATH_PATTERNS {
-        if pat == "/pay/" {
-            if url_path == "/pay"
-                || url_path.starts_with("/pay/")
-                || url_path.contains("/pay/")
-                || url_path.ends_with("/pay")
-            {
-                return Some("path:/pay/".to_owned());
-            }
-        } else if path_contains_segment_chain(url_path, pat) {
+        if path_contains_segment_chain(url_path, pat) {
             return Some(format!("path:{pat}"));
         }
     }
-
+    if url_path == "/pay"
+        || url_path.starts_with("/pay/")
+        || url_path.contains("/pay/")
+        || url_path.ends_with("/pay")
+    {
+        return Some("path:/pay/".to_owned());
+    }
     None
 }
 
@@ -472,26 +427,15 @@ fn detect_captcha_signal(
     text_lower: &str,
 ) -> Option<String> {
     const CAPTCHA_IFRAME_HOSTS: &[&str] = &[
-        "challenges.cloudflare.com",
-        "recaptcha.net",
-        "hcaptcha.com",
-        "arkoselabs.com",
-        "funcaptcha.com",
-        "perimeterx.net",
-        "captcha-delivery.com",
-        "geetest.com",
-        "turing.captcha.qcloud.com",
-        "ssl.captcha.qq.com",
+        "challenges.cloudflare.com", "recaptcha.net", "hcaptcha.com", "arkoselabs.com",
+        "funcaptcha.com", "perimeterx.net", "captcha-delivery.com", "geetest.com",
+        "turing.captcha.qcloud.com", "ssl.captcha.qq.com",
     ];
     for iframe in input.iframe_origins {
         let (iframe_host, iframe_path) = extract_url_host_and_path(iframe);
         let candidate_host = iframe_host.or_else(|| extract_origin_or_host(iframe));
         if let Some(host) = candidate_host {
-            if let Some(matched) = CAPTCHA_IFRAME_HOSTS
-                .iter()
-                .copied()
-                .find(|&domain| host_matches_domain(&host, domain))
-            {
+            if let Some(matched) = match_any_domain(&host, CAPTCHA_IFRAME_HOSTS) {
                 return Some(format!("iframe:{matched}"));
             }
             if host_matches_domain(&host, "google.com")
@@ -504,11 +448,7 @@ fn detect_captcha_signal(
     }
 
     if let Some(host) = url_host {
-        if let Some(matched) = CAPTCHA_IFRAME_HOSTS
-            .iter()
-            .copied()
-            .find(|&domain| host_matches_domain(host, domain))
-        {
+        if let Some(matched) = match_any_domain(host, CAPTCHA_IFRAME_HOSTS) {
             return Some(format!("host:{matched}"));
         }
         if host_matches_domain(host, "google.com") && url_path.contains("/recaptcha") {
@@ -522,7 +462,6 @@ fn detect_captcha_signal(
         return Some(format!("path:{url_path}"));
     }
 
-    // Cloudflare interstitial ("Just a moment..." + Cloudflare/Ray ID/browser check)
     if (title_lower.contains("just a moment")
         || title_lower.contains("attention required! | cloudflare"))
         && (text_lower.contains("cloudflare")
@@ -548,10 +487,7 @@ fn detect_captcha_signal(
     }
 
     const CHINESE_CAPTCHA_MARKERS: &[&str] = &[
-        "请完成安全验证",
-        "拖动滑块完成拼图",
-        "向右滑动完成验证",
-        "人机验证",
+        "请完成安全验证", "拖动滑块完成拼图", "向右滑动完成验证", "人机验证",
     ];
     for &marker in CHINESE_CAPTCHA_MARKERS {
         if input.title.contains(marker) || input.visible_text_excerpt.contains(marker) {
@@ -566,7 +502,6 @@ fn detect_captcha_signal(
     {
         return Some("text:安全验证".to_owned());
     }
-
     None
 }
 
@@ -584,61 +519,33 @@ fn detect_auth_signal(
 
     if let Some(host) = url_host {
         const AUTH_HOSTS: &[&str] = &[
-            "accounts.google.com",
-            "login.microsoftonline.com",
-            "login.live.com",
-            "appleid.apple.com",
-            "idmsa.apple.com",
-            "auth.openai.com",
-            "signin.aws.amazon.com",
-            "login.salesforce.com",
-            "passport.jd.com",
-            "login.taobao.com",
-            "passport.weibo.com",
+            "accounts.google.com", "login.microsoftonline.com", "login.live.com",
+            "appleid.apple.com", "idmsa.apple.com", "auth.openai.com", "signin.aws.amazon.com",
+            "login.salesforce.com", "passport.jd.com", "login.taobao.com", "passport.weibo.com",
             "open.weixin.qq.com",
         ];
-        if let Some(matched) = AUTH_HOSTS
-            .iter()
-            .copied()
-            .find(|&domain| host_matches_domain(host, domain))
-        {
+        if let Some(matched) = match_any_domain(host, AUTH_HOSTS) {
             return Some(format!("host:{matched}"));
         }
-
         if host_matches_domain(host, "github.com")
-            && (path_has_segment_prefix(url_path, "/login")
-                || path_has_segment_prefix(url_path, "/session")
-                || path_has_segment_prefix(url_path, "/sessions/two-factor"))
+            && ["/login", "/session", "/sessions/two-factor"]
+                .iter()
+                .any(|p| path_has_segment_prefix(url_path, p))
         {
             return Some(format!("host:{host}{url_path}"));
         }
     }
 
     const AUTH_PATH_PATTERNS: &[&str] = &[
-        "/login",
-        "/signin",
-        "/sign-in",
-        "/sign_in",
-        "/log-in",
-        "/log_in",
-        "/oauth/authorize",
-        "/oauth2/auth",
-        "/oauth2/authorize",
-        "/connect/authorize",
-        "/sso",
-        "/saml",
-        "/2fa",
-        "/mfa",
-        "/two-factor",
-        "/verify-otp",
-        "/passkey",
+        "/login", "/signin", "/sign-in", "/sign_in", "/log-in", "/log_in",
+        "/oauth/authorize", "/oauth2/auth", "/oauth2/authorize", "/connect/authorize",
+        "/sso", "/saml", "/2fa", "/mfa", "/two-factor", "/verify-otp", "/passkey",
     ];
     for &pat in AUTH_PATH_PATTERNS {
         if path_contains_segment_chain(url_path, pat) {
             return Some(format!("path:{pat}"));
         }
     }
-
     None
 }
 
@@ -881,16 +788,6 @@ fn is_canonical_loopback_dev_host(host: &str) -> bool {
     is_strict_loopback_ip(trimmed)
 }
 
-fn is_valid_dns_label(label: &str) -> bool {
-    !label.is_empty()
-        && label.len() <= 63
-        && !label.starts_with('-')
-        && !label.ends_with('-')
-        && label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
 fn parse_origin_rule(raw: &str) -> Result<ParsedOriginRule, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1015,44 +912,29 @@ fn is_valid_rule_host(host: &str) -> bool {
 }
 
 fn find_matching_blocklist_rule(rules: &[String], target: &CanonicalTarget) -> Option<String> {
-    if let Some(matched) = find_matching_rule(rules, &target.origin, &target.host) {
+    if let Some(matched) = find_matching_rule(rules, &target.origin, &target.host, true) {
         return Some(matched);
     }
     if let Some(v4) = target.embedded_ipv4 {
         let v4_host = v4.to_string();
         let v4_origin = format_origin(&target.scheme, &v4_host, target.effective_port);
-        return find_matching_rule(rules, &v4_origin, &v4_host);
+        return find_matching_rule(rules, &v4_origin, &v4_host, true);
     }
     None
 }
 
-fn find_matching_rule(rules: &[String], canonical_origin: &str, normalized_host: &str) -> Option<String> {
+fn find_matching_rule(
+    rules: &[String],
+    canonical_origin: &str,
+    normalized_host: &str,
+    allow_wildcards: bool,
+) -> Option<String> {
     for raw in rules {
         if let Ok(parsed) = parse_origin_rule(raw)
+            && (allow_wildcards || !matches!(parsed, ParsedOriginRule::WildcardSubdomain(_)))
             && parsed.matches(canonical_origin, normalized_host)
         {
             return Some(parsed.canonical_string());
-        }
-    }
-    None
-}
-
-fn find_session_match(
-    session_allowed_origins: &[String],
-    canonical_origin: &str,
-    normalized_host: &str,
-) -> Option<String> {
-    for raw in session_allowed_origins {
-        if let Ok(parsed) = parse_origin_rule(raw) {
-            // Session approvals only permit exact origin or exact host (never wildcards).
-            match &parsed {
-                ParsedOriginRule::ExactOrigin(_) | ParsedOriginRule::ExactHost(_)
-                    if parsed.matches(canonical_origin, normalized_host) =>
-                {
-                    return Some(parsed.canonical_string());
-                }
-                _ => {}
-            }
         }
     }
     None

@@ -150,7 +150,13 @@ impl Drop for WorkspaceLease {
             return;
         }
         self.released = true;
-        let _ = self.cleanup_inner();
+        if let Err(err) = self.cleanup_inner() {
+            tracing::warn!(
+                lease_id = %self.lease_id,
+                error = %err,
+                "failed auto-cleaning workspace lease on drop"
+            );
+        }
     }
 }
 
@@ -223,13 +229,14 @@ impl WorkspaceManager {
                 normalize_git_path(std::fs::canonicalize(&container_dir).unwrap_or(container_dir));
             let target_path = normalize_git_path(canonical_container.join(&safe_slug));
 
-            let desired_branch = match preferred_branch.map(str::trim).filter(|s| !s.is_empty()) {
+            let explicit_branch = preferred_branch.map(str::trim).filter(|s| !s.is_empty());
+            let desired_branch = match explicit_branch {
                 Some(branch) => sanitize_branch_name(branch)?,
                 None => format!("fabushi/{safe_slug}"),
             };
 
             // STRICT ORDER: Step 1 — prune stale metadata BEFORE listing worktrees.
-            let _ = run_git_raw(&actual_root, &["worktree", "prune"]);
+            run_git_ok(&actual_root, &["worktree", "prune"])?;
 
             // STRICT ORDER: Step 2 — list authoritative live worktrees.
             let existing = list_worktrees_unlocked(&actual_root)?;
@@ -240,11 +247,19 @@ impl WorkspaceManager {
                     std::fs::canonicalize(&target_path).unwrap_or_else(|_| target_path.clone()),
                 );
                 if let Some(entry) = existing.iter().find(|e| e.path == canonical_target) {
-                    let current_branch = entry
+                    let actual_branch = entry
                         .branch
                         .clone()
-                        .or_else(|| current_branch_name(&canonical_target))
-                        .unwrap_or(desired_branch);
+                        .or_else(|| current_branch_name(&canonical_target));
+                    if explicit_branch.is_some()
+                        && actual_branch.as_deref() != Some(desired_branch.as_str())
+                    {
+                        return Err(WorkspaceError::BranchAlreadyCheckedOut {
+                            branch: actual_branch.unwrap_or_else(|| "HEAD".to_string()),
+                            existing_path: canonical_target,
+                        });
+                    }
+                    let current_branch = actual_branch.unwrap_or_else(|| "HEAD".to_string());
                     return Ok(WorkspaceLease {
                         lease_id: format!("ws_{}", Uuid::new_v4().simple()),
                         kind: WorkspaceLeaseKind::GitWorktree {
@@ -310,6 +325,9 @@ impl WorkspaceManager {
     }
 
     /// Removes a registered git worktree safely under the dual repository lock.
+    ///
+    /// Never removes the main repository root or directories outside `<worktrees_root>/<repo_hash>/`,
+    /// and never silently swallows `git worktree remove` failures when `force == false`.
     pub fn remove_git_worktree(
         repo_root: &Path,
         worktrees_root: &Path,
@@ -322,7 +340,21 @@ impl WorkspaceManager {
                 path: canonical_in.clone(),
             })?;
         DualRepoLock::with_lock(&actual_root, worktrees_root, || {
-            let normalized_worktree = normalize_git_path(worktree_path.to_path_buf());
+            let canonical_wt_root = normalize_git_path(
+                std::fs::canonicalize(worktrees_root)
+                    .unwrap_or_else(|_| worktrees_root.to_path_buf()),
+            );
+            let container_dir = normalize_git_path(canonical_wt_root.join(repo_hash_12(&actual_root)));
+            let normalized_worktree = normalize_git_path(
+                std::fs::canonicalize(worktree_path)
+                    .unwrap_or_else(|_| worktree_path.to_path_buf()),
+            );
+            if normalized_worktree == actual_root {
+                return Err(WorkspaceError::InvalidWorkspaceDir {
+                    path: normalized_worktree,
+                });
+            }
+
             let path_str = normalized_worktree.to_string_lossy().into_owned();
             if normalized_worktree.exists() {
                 let mut args = vec!["worktree", "remove"];
@@ -330,12 +362,24 @@ impl WorkspaceManager {
                     args.push("--force");
                 }
                 args.push(&path_str);
-                if run_git_ok(&actual_root, &args).is_err() && force {
-                    // Fallback if directory was already detached from git metadata.
-                    let _ = std::fs::remove_dir_all(&normalized_worktree);
+                if let Err(git_err) = run_git_ok(&actual_root, &args) {
+                    if !force {
+                        return Err(git_err);
+                    }
+                    // Only permit fallback directory deletion strictly inside this repo's worktree container.
+                    let strictly_in_container = normalized_worktree.starts_with(&container_dir)
+                        && normalized_worktree != container_dir;
+                    if !strictly_in_container {
+                        return Err(git_err);
+                    }
+                    if let Err(io_err) = std::fs::remove_dir_all(&normalized_worktree) {
+                        if io_err.kind() != std::io::ErrorKind::NotFound {
+                            return Err(WorkspaceError::Io(io_err));
+                        }
+                    }
                 }
             }
-            let _ = run_git_raw(&actual_root, &["worktree", "prune"]);
+            run_git_ok(&actual_root, &["worktree", "prune"])?;
             Ok(())
         })
     }
@@ -362,9 +406,8 @@ impl WorkspaceManager {
                 path: canonical_in.clone(),
             })?;
         DualRepoLock::with_lock(&actual_root, worktrees_root, || {
-            let pruned_metadata = run_git_raw(&actual_root, &["worktree", "prune"])?
-                .status
-                .success();
+            run_git_ok(&actual_root, &["worktree", "prune"])?;
+            let pruned_metadata = true;
             let active_entries = list_worktrees_unlocked(&actual_root)?;
             let active_paths: HashSet<PathBuf> =
                 active_entries.iter().map(|e| e.path.clone()).collect();
@@ -375,11 +418,18 @@ impl WorkspaceManager {
                 for entry in std::fs::read_dir(&container_dir)? {
                     let entry = entry?;
                     let path = entry.path();
+                    let file_type = entry.file_type()?;
+                    if file_type.is_symlink() {
+                        // Never follow symlinks inside worktree containers; unlink the symlink itself.
+                        std::fs::remove_file(&path)?;
+                        removed_orphan_dirs.push(normalize_git_path(path));
+                        continue;
+                    }
                     let canonical = normalize_git_path(
                         std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
                     );
                     if !active_paths.contains(&canonical) {
-                        if path.is_dir() {
+                        if file_type.is_dir() {
                             std::fs::remove_dir_all(&path)?;
                         } else {
                             std::fs::remove_file(&path)?;
@@ -398,7 +448,7 @@ impl WorkspaceManager {
     }
 }
 
-/// Safe dual-level repository lock: in-process mutex + cross-process `fs2` exclusive file lock.
+/// Safe dual-level repository lock: in-process mutex (with idle-entry eviction) + cross-process `fs2` lock.
 struct DualRepoLock {
     file: File,
 }
@@ -416,7 +466,27 @@ impl DualRepoLock {
                     .or_insert_with(|| Arc::new(Mutex::new(()))),
             )
         };
-        let _mem_guard = mutex.lock();
+        // Declared BEFORE `_mem_guard` so `_mem_guard` drops first, then idle entry is evicted.
+        struct RepoLockEvict {
+            key: PathBuf,
+            gate: Arc<Mutex<()>>,
+        }
+        impl Drop for RepoLockEvict {
+            fn drop(&mut self) {
+                let mut map = REPO_LOCKS.lock();
+                if map
+                    .get(&self.key)
+                    .is_some_and(|arc| Arc::ptr_eq(arc, &self.gate) && Arc::strong_count(arc) == 2)
+                {
+                    map.remove(&self.key);
+                }
+            }
+        }
+        let _evict = RepoLockEvict {
+            key: repo_root.to_path_buf(),
+            gate: mutex,
+        };
+        let _mem_guard = _evict.gate.lock();
 
         let lock_path = worktrees_root.join(format!("{}.lock", repo_hash_12(repo_root)));
         let file = OpenOptions::new()
@@ -441,7 +511,9 @@ impl DualRepoLock {
 
 impl Drop for DualRepoLock {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        if let Err(err) = self.file.unlock() {
+            tracing::warn!(error = %err, "failed unlocking worktree repository lock file");
+        }
     }
 }
 
@@ -574,8 +646,11 @@ fn repo_hash_12(repo_root: &Path) -> String {
     hex::encode(digest)[..12].to_string()
 }
 
+const MAX_SLUG_BYTES: usize = 64;
+const MAX_BRANCH_NAME_BYTES: usize = 200;
+
 fn sanitize_slug(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let mut out = String::with_capacity(raw.len().min(MAX_SLUG_BYTES));
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
             out.push(ch);
@@ -584,22 +659,52 @@ fn sanitize_slug(raw: &str) -> String {
         }
     }
     let trimmed = out.trim_matches(|c| c == '.' || c == '-');
-    if trimmed.is_empty() || trimmed == ".." {
+    let cleaned = if trimmed.is_empty() || trimmed == ".." {
         "lease".to_string()
     } else {
-        trimmed.replace("..", "-")
+        let mut s = trimmed.to_string();
+        while s.contains("..") {
+            s = s.replace("..", "-");
+        }
+        let s = s.trim_matches(|c| c == '.' || c == '-');
+        if s.is_empty() {
+            "lease".to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    if cleaned.len() <= MAX_SLUG_BYTES {
+        cleaned
+    } else {
+        let digest = hex::encode(Sha256::digest(raw.as_bytes()));
+        let prefix = cleaned[..MAX_SLUG_BYTES - 13].trim_end_matches(|c| c == '.' || c == '-');
+        let prefix = if prefix.is_empty() { "lease" } else { prefix };
+        format!("{prefix}-{}", &digest[..12])
     }
 }
 
 fn sanitize_branch_name(raw: &str) -> Result<String, WorkspaceError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains("..")
+    let invalid = trimmed.is_empty()
+        || trimmed.len() > MAX_BRANCH_NAME_BYTES
+        || trimmed == "@"
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
         || trimmed.starts_with('/')
         || trimmed.ends_with('/')
-        || trimmed.ends_with(".lock")
-        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || trimmed.contains("@{")
+        || trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        })
+        || trimmed
+            .split('/')
+            .any(|seg| seg.is_empty() || seg.starts_with('.') || seg.ends_with(".lock"));
+    if invalid {
         return Err(WorkspaceError::InvalidBranchName {
             branch: trimmed.to_string(),
         });
@@ -608,150 +713,5 @@ fn sanitize_branch_name(raw: &str) -> Result<String, WorkspaceError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Barrier;
-
-    fn init_temp_git_repo() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("temp repo");
-        run_git_ok(dir.path(), &["init"]).expect("git init");
-        run_git_ok(dir.path(), &["config", "user.email", "test@fabushi.local"]).expect("git email");
-        run_git_ok(dir.path(), &["config", "user.name", "Fabushi Test"]).expect("git name");
-        std::fs::write(dir.path().join("README.md"), "# Fabushi\n").expect("write readme");
-        run_git_ok(dir.path(), &["add", "README.md"]).expect("git add");
-        run_git_ok(dir.path(), &["commit", "-m", "initial commit"]).expect("git commit");
-        dir
-    }
-
-    #[test]
-    fn normalize_git_path_strips_windows_verbatim_and_unc_prefixes() {
-        assert_eq!(
-            normalize_git_path(PathBuf::from(r"\\?\C:\Users\runner\worktrees\task-alpha")),
-            PathBuf::from(r"C:\Users\runner\worktrees\task-alpha")
-        );
-        assert_eq!(
-            normalize_git_path(PathBuf::from(r"\\?\UNC\fileserver\share\repo\task-alpha")),
-            PathBuf::from(r"\\fileserver\share\repo\task-alpha")
-        );
-        assert_eq!(
-            normalize_git_path(PathBuf::from(r"\\?\unc\fileserver\share\repo")),
-            PathBuf::from(r"\\fileserver\share\repo")
-        );
-        assert_eq!(
-            normalize_git_path(PathBuf::from(r"C:\Users\runner\repo")),
-            PathBuf::from(r"C:\Users\runner\repo")
-        );
-        assert_eq!(
-            normalize_git_path(PathBuf::from("/tmp/fabushi/task-alpha")),
-            PathBuf::from("/tmp/fabushi/task-alpha")
-        );
-    }
-
-    #[test]
-    fn read_only_and_temp_sandbox_leases_manage_lifecycle() {
-        let dir = tempfile::tempdir().expect("dir");
-        let ro = WorkspaceManager::acquire_read_only_inherit(dir.path()).expect("ro lease");
-        assert!(ro.is_read_only());
-        assert_eq!(
-            ro.working_dir(),
-            normalize_git_path(std::fs::canonicalize(dir.path()).expect("canon"))
-        );
-        ro.release(true).expect("release ro");
-        assert!(dir.path().exists());
-
-        let sandbox = WorkspaceManager::acquire_temp_sandbox("agent").expect("sandbox");
-        let sandbox_path = sandbox.working_dir().to_path_buf();
-        assert!(sandbox_path.is_dir());
-        drop(sandbox);
-        assert!(
-            !sandbox_path.exists(),
-            "temp sandbox must auto-cleanup on drop"
-        );
-    }
-
-    #[test]
-    fn prune_before_list_recovers_after_external_worktree_deletion() {
-        let repo = init_temp_git_repo();
-        let wt_root = tempfile::tempdir().expect("wt root");
-
-        let lease1 = WorkspaceManager::acquire_git_worktree(
-            repo.path(),
-            wt_root.path(),
-            "task-alpha",
-            None,
-            false,
-        )
-        .expect("create worktree");
-        let wt_path = lease1.working_dir().to_path_buf();
-        assert!(wt_path.join("README.md").is_file());
-
-        // Simulate external directory deletion leaving stale git metadata behind.
-        std::fs::remove_dir_all(&wt_path).expect("delete wt externally");
-
-        // Re-acquiring the same slug/branch must succeed immediately because prune runs BEFORE list.
-        let lease2 = WorkspaceManager::acquire_git_worktree(
-            repo.path(),
-            wt_root.path(),
-            "task-alpha",
-            None,
-            false,
-        )
-        .expect("recreate after prune");
-        assert_eq!(lease2.working_dir(), wt_path.as_path());
-        lease2.release(true).expect("cleanup worktree");
-        assert!(!wt_path.exists());
-    }
-
-    #[test]
-    fn concurrent_worktree_acquisition_and_orphan_cleanup_succeed() {
-        let repo = init_temp_git_repo();
-        let wt_root = tempfile::tempdir().expect("wt root");
-
-        let barrier = Arc::new(Barrier::new(6));
-        let mut handles = Vec::new();
-        for idx in 0..6 {
-            let repo_path = repo.path().to_path_buf();
-            let root_path = wt_root.path().to_path_buf();
-            let b = Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
-                b.wait();
-                WorkspaceManager::acquire_git_worktree(
-                    &repo_path,
-                    &root_path,
-                    &format!("worker-{idx}"),
-                    None,
-                    false,
-                )
-                .expect("concurrent worktree")
-            }));
-        }
-
-        let leases: Vec<WorkspaceLease> = handles
-            .into_iter()
-            .map(|h| h.join().expect("join"))
-            .collect();
-        assert_eq!(leases.len(), 6);
-
-        // Plant an unregistered orphan directory inside the container.
-        let canonical_repo =
-            normalize_git_path(std::fs::canonicalize(repo.path()).expect("canon repo"));
-        let orphan = wt_root
-            .path()
-            .join(repo_hash_12(&canonical_repo))
-            .join("stale-orphan-dir");
-        std::fs::create_dir_all(&orphan).expect("mkdir orphan");
-        std::fs::write(orphan.join("junk.txt"), "orphan").expect("write junk");
-
-        let report = WorkspaceManager::cleanup_orphan_worktrees(repo.path(), wt_root.path())
-            .expect("cleanup orphans");
-        assert!(report.pruned_metadata);
-        assert_eq!(report.removed_orphan_dirs.len(), 1);
-        assert!(!orphan.exists());
-        // Main repo + 6 active worktrees = 7 active entries retained.
-        assert_eq!(report.active_worktrees_retained, 7);
-
-        for lease in leases {
-            lease.release(true).expect("release");
-        }
-    }
-}
+#[path = "security/workspace_tests.rs"]
+mod tests;

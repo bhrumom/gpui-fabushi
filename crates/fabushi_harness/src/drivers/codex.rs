@@ -5,8 +5,9 @@ use serde_json::Value;
 use tokio::io::BufReader;
 
 use super::process::{
-    CodingDriver, MAX_NDJSON_LINE_BYTES, build_driver_command, read_ndjson_line_bounded,
-    resolve_driver_program, spawn_bounded_stderr_drain, terminate_child_gracefully,
+    CodingDriver, MAX_NDJSON_LINE_BYTES, POST_EOF_EXIT_TIMEOUT, build_driver_command,
+    read_ndjson_line_bounded, resolve_driver_program, spawn_bounded_stderr_drain,
+    terminate_child_gracefully, wait_child_exit_bounded,
 };
 use super::types::{
     CodingDriverKind, DriverContext, DriverEvent, DriverPermissionMode, DriverTokenUsage,
@@ -26,6 +27,8 @@ impl CodingDriver for CodexDriver {
         req: &DriverTurnRequest,
         ctx: &mut DriverContext,
     ) -> Result<DriverTurnOutput, String> {
+        req.validate()?;
+        ctx.timeouts.validate()?;
         let program =
             resolve_driver_program(CodingDriverKind::Codex, req.executable_override.as_deref())?;
         let mut cmd = build_driver_command(&program, &req.cwd);
@@ -77,6 +80,7 @@ impl CodingDriver for CodexDriver {
             ..Default::default()
         };
         let deadline = tokio::time::Instant::now() + ctx.timeouts.turn_total;
+        let mut skipped_non_json: u64 = 0;
 
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -117,12 +121,23 @@ impl CodingDriver for CodexDriver {
                 continue;
             }
             let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                skipped_non_json += 1;
+                if skipped_non_json <= 3 {
+                    tracing::debug!(
+                        turn_id = %req.turn_id,
+                        provider = "codex",
+                        phase = "driver_ndjson_parse",
+                        skipped_non_json,
+                        snippet = %crate::engine::p0::bounded_diag_snippet(trimmed, 120),
+                        "Skipped non-JSON line from Codex CLI stdout"
+                    );
+                }
                 continue;
             };
             handle_codex_event(&val, &req.turn_id, ctx, &mut out);
         }
 
-        let status = child.wait().await.ok();
+        let status = wait_child_exit_bounded(&mut child, POST_EOF_EXIT_TIMEOUT).await;
         let stderr_lines = match stderr_task {
             Some(h) => h.await.unwrap_or_default(),
             None => Vec::new(),

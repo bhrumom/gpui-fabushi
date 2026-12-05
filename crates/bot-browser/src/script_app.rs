@@ -1620,22 +1620,29 @@ fn restore_encoded_placeholders(s: &str, parameters: &BTreeMap<String, ScriptPar
     let mut i = 0usize;
     let bytes = s.as_bytes();
     while i < bytes.len() {
-        if i + 6 <= bytes.len() && s[i..i + 6].eq_ignore_ascii_case("%7b%7b") {
-            if let Some(rel_end) = s[i + 6..].to_ascii_lowercase().find("%7d%7d") {
-                let name = &s[i + 6..i + 6 + rel_end];
-                if !name.is_empty()
-                    && (parameters.contains_key(name)
-                        || name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-                {
-                    out.push_str("{{");
-                    out.push_str(name);
-                    out.push_str("}}");
-                    i += 6 + rel_end + 6;
-                    continue;
+        if i + 6 <= bytes.len() && bytes[i..i + 6].eq_ignore_ascii_case(b"%7b%7b") {
+            let tail = &bytes[i + 6..];
+            if let Some(rel_end) = tail
+                .windows(6)
+                .position(|w| w.eq_ignore_ascii_case(b"%7d%7d"))
+            {
+                if let Ok(name) = std::str::from_utf8(&tail[..rel_end]) {
+                    if !name.is_empty()
+                        && (parameters.contains_key(name)
+                            || name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                    {
+                        out.push_str("{{");
+                        out.push_str(name);
+                        out.push_str("}}");
+                        i += 6 + rel_end + 6;
+                        continue;
+                    }
                 }
             }
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -3155,5 +3162,21 @@ fn step_label(step: &ScriptStep) -> String {
             format!("assert_text_contains {}", locator.display_label())
         }
         ScriptStep::HumanCheckpoint { reason } => format!("human_checkpoint: {reason}"),
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn restore_encoded_placeholders_handles_non_ascii_utf8_without_panic() {
+        let params = BTreeMap::new();
+        let input = "https://example.com/搜索?q=%7B%7Bquery%7D%7D&note=中文%7b%7bitem_id%7d%7d结束";
+        let restored = restore_encoded_placeholders(input, &params);
+        assert_eq!(
+            restored,
+            "https://example.com/搜索?q={{query}}&note=中文{{item_id}}结束"
+        );
     }
 }

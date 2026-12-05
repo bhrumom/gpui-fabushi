@@ -2710,20 +2710,13 @@ name = "fabushi_miniapp"
 version = "1.3.0"
 dependencies = [
  "axum",
- "chrono",
- "hmac",
- "parking_lot",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "subtle",
  "tokio",
- "tower-http",
  "tracing",
  "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
@@ -2779,38 +2772,23 @@ dependencies = [
 name = "fabushi_subscription"
 version = "2.3.1"
 dependencies = [
- "base64 0.22.1",
- "chrono",
  "gpui_telegram_proto",
- "hex",
- "hmac",
  "p256",
  "ring",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "spki",
- "subtle",
- "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "fabushi_ui_specs"
 version = "2.3.1"
 dependencies = [
- "base64 0.22.1",
- "chrono",
  "image",
  "notify",
- "parking_lot",
- "regex",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
- "thiserror 2.0.21",
  "unicode-normalization",
- "uuid",
 ]
 
 [[package]]

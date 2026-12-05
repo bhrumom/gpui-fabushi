@@ -185,21 +185,34 @@ impl CapabilityToken {
         // 5. Workspace root: must remain identical to or physically/lexically inside parent root.
         let child_workspace_root = match &req.requested_workspace_root {
             Some(requested) => {
-                let candidate = if requested.is_absolute() {
-                    normalize_lexical_path(requested)
-                } else {
-                    normalize_lexical_path(&self.workspace_root.join(requested))
-                };
-                if !is_path_within_root(&self.workspace_root, &candidate) {
+                if requested.as_os_str().is_empty()
+                    || requested.as_os_str().as_encoded_bytes().contains(&0)
+                {
                     return Err(CapabilityError::WorkspaceEscalation {
                         parent: self.workspace_root.clone(),
-                        requested: candidate,
+                        requested: requested.clone(),
                     });
                 }
-                candidate
+                let raw_candidate = if requested.is_absolute() {
+                    requested.clone()
+                } else {
+                    self.workspace_root.join(requested)
+                };
+                if !is_path_within_root(&self.workspace_root, &raw_candidate) {
+                    return Err(CapabilityError::WorkspaceEscalation {
+                        parent: self.workspace_root.clone(),
+                        requested: normalize_lexical_path(&raw_candidate),
+                    });
+                }
+                normalize_lexical_path(&raw_candidate)
             }
             None => self.workspace_root.clone(),
         };
+
+        let child_cancel = self.cancel_token.child_token();
+        if child_cancel.is_cancelled() {
+            return Err(CapabilityError::ParentCancelled);
+        }
 
         Ok(CapabilityToken {
             token_id: format!("cap_{}", Uuid::new_v4().simple()),
@@ -209,30 +222,135 @@ impl CapabilityToken {
             caller_is_admin: child_caller_is_admin,
             allowed_chat_ids: child_chat_ids,
             workspace_root: child_workspace_root,
-            cancel_token: self.cancel_token.child_token(),
+            cancel_token: child_cancel,
         })
     }
 }
 
 fn normalize_lexical_path(path: &Path) -> PathBuf {
-    let mut stack = PathBuf::new();
+    if path.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    let mut is_absolute = false;
     for component in path.components() {
         match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                stack.pop();
+            Component::Prefix(_) | Component::RootDir => {
+                is_absolute = true;
+                parts.push(component);
             }
-            other => stack.push(other.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {
+                    // Never pop past filesystem root.
+                }
+                _ => {
+                    if !is_absolute {
+                        parts.push(Component::ParentDir);
+                    }
+                }
+            },
+            Component::Normal(_) => parts.push(component),
         }
     }
-    stack
+    if parts.is_empty() {
+        return PathBuf::from(".");
+    }
+    let mut out = PathBuf::new();
+    for part in parts {
+        out.push(part.as_os_str());
+    }
+    out
+}
+
+/// Resolves `path` component-by-component, canonicalizing every existing prefix BEFORE applying
+/// subsequent segments or `..`. Closes both `symlink/nonexistent` and `symlink/nonexistent/..`
+/// escapes while also avoiding false rejections on symlinked roots (e.g. macOS `/var -> /private/var`).
+fn resolve_canonical_with_nonexistent_tail(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
+        return None;
+    }
+    let mut resolved = PathBuf::new();
+    let mut is_absolute = false;
+    let mut saw_any = false;
+
+    for comp in path.components() {
+        saw_any = true;
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                is_absolute = true;
+                resolved.push(comp.as_os_str());
+            }
+            Component::CurDir => {
+                if resolved.as_os_str().is_empty() {
+                    if let Ok(canon) = std::fs::canonicalize(".") {
+                        is_absolute = true;
+                        resolved = canon;
+                    } else {
+                        resolved.push(".");
+                    }
+                }
+            }
+            Component::Normal(seg) => {
+                resolved.push(seg);
+                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    is_absolute = canon.is_absolute();
+                    resolved = canon;
+                }
+            }
+            Component::ParentDir => {
+                if !resolved.as_os_str().is_empty() {
+                    if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                        is_absolute = canon.is_absolute();
+                        resolved = canon;
+                    }
+                }
+                match resolved.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        resolved.pop();
+                    }
+                    Some(Component::RootDir | Component::Prefix(_)) => {}
+                    _ => {
+                        if !is_absolute {
+                            resolved.push("..");
+                        }
+                    }
+                }
+                if !resolved.as_os_str().is_empty() {
+                    if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                        is_absolute = canon.is_absolute();
+                        resolved = canon;
+                    }
+                }
+            }
+        }
+    }
+
+    if !saw_any || resolved.as_os_str().is_empty() {
+        return None;
+    }
+    Some(resolved)
 }
 
 fn is_path_within_root(parent_root: &Path, candidate: &Path) -> bool {
-    let canon_parent =
-        std::fs::canonicalize(parent_root).unwrap_or_else(|_| normalize_lexical_path(parent_root));
-    let canon_candidate =
-        std::fs::canonicalize(candidate).unwrap_or_else(|_| normalize_lexical_path(candidate));
+    let Some(canon_parent) = resolve_canonical_with_nonexistent_tail(parent_root) else {
+        return false;
+    };
+    let Some(canon_candidate) = resolve_canonical_with_nonexistent_tail(candidate) else {
+        return false;
+    };
+    if canon_parent.as_os_str().is_empty() || canon_candidate.as_os_str().is_empty() {
+        return false;
+    }
+    if canon_candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
     canon_candidate.starts_with(&canon_parent)
 }
 
@@ -303,6 +421,89 @@ mod tests {
         });
         assert!(matches!(
             escape,
+            Err(CapabilityError::WorkspaceEscalation { .. })
+        ));
+    }
+
+    /// Top-5 Corner #3 regression: non-existent child path beneath a symlink inside the workspace
+    /// MUST resolve the symlink ancestor and fail closed with `WorkspaceEscalation`.
+    #[cfg(unix)]
+    #[test]
+    fn nonexistent_child_under_workspace_symlink_escape_is_blocked() {
+        use std::os::unix::fs::symlink;
+
+        let ws = tempfile::tempdir().expect("ws");
+        let outside = tempfile::tempdir().expect("outside");
+        symlink(outside.path(), ws.path().join("escape_link")).expect("create escape symlink");
+
+        let root = CapabilityToken::new_root(["read", "write"], 2, false, None, ws.path());
+
+        // Non-existent nested subdir (and trailing `..`) under escaping symlink MUST be blocked!
+        for escape_req in [
+            "escape_link/new_subdir/deep",
+            "escape_link/nonexistent/..",
+            "escape_link/../other_nonexistent",
+        ] {
+            let err = root
+                .derive_child(&SubagentCapabilityRequest {
+                    requested_workspace_root: Some(PathBuf::from(escape_req)),
+                    ..Default::default()
+                })
+                .expect_err(&format!(
+                    "escaping symlink path `{escape_req}` must be rejected"
+                ));
+            assert!(matches!(err, CapabilityError::WorkspaceEscalation { .. }));
+        }
+
+        // Legitimate non-existent nested subdir inside the real workspace MUST succeed!
+        let ok = root
+            .derive_child(&SubagentCapabilityRequest {
+                requested_workspace_root: Some(PathBuf::from("legit/new_subdir")),
+                ..Default::default()
+            })
+            .expect("legitimate nonexistent child inside workspace must succeed");
+        assert!(ok.workspace_root().ends_with("legit/new_subdir"));
+    }
+
+    #[test]
+    fn empty_dot_relative_and_nul_workspace_roots_cannot_escape() {
+        // Empty parent root must fail closed on every child workspace request.
+        let empty_root = CapabilityToken::new_root(["read"], 2, false, None, "");
+        assert!(matches!(
+            empty_root.derive_child(&SubagentCapabilityRequest {
+                requested_workspace_root: Some(PathBuf::from("/etc")),
+                ..Default::default()
+            }),
+            Err(CapabilityError::WorkspaceEscalation { .. })
+        ));
+
+        // `.` parent root must resolve to CWD and reject `/etc`.
+        let dot_root = CapabilityToken::new_root(["read"], 2, false, None, ".");
+        assert!(matches!(
+            dot_root.derive_child(&SubagentCapabilityRequest {
+                requested_workspace_root: Some(PathBuf::from("/etc")),
+                ..Default::default()
+            }),
+            Err(CapabilityError::WorkspaceEscalation { .. })
+        ));
+
+        // Relative parent root with excess `..` traversal must not collapse and escape.
+        let rel_root = CapabilityToken::new_root(["read"], 2, false, None, "project");
+        assert!(matches!(
+            rel_root.derive_child(&SubagentCapabilityRequest {
+                requested_workspace_root: Some(PathBuf::from("../../etc")),
+                ..Default::default()
+            }),
+            Err(CapabilityError::WorkspaceEscalation { .. })
+        ));
+
+        // Embedded NUL byte in requested path must be rejected.
+        let abs_root = CapabilityToken::new_root(["read"], 2, false, None, "/workspace/project");
+        assert!(matches!(
+            abs_root.derive_child(&SubagentCapabilityRequest {
+                requested_workspace_root: Some(PathBuf::from("sub\0/../../etc")),
+                ..Default::default()
+            }),
             Err(CapabilityError::WorkspaceEscalation { .. })
         ));
     }

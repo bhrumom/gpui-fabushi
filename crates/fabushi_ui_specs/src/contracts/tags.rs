@@ -2,9 +2,6 @@
 //! file quote targets, and `leading_address` scanner.
 //! Mirrors `packages/contracts/src/chat-tag-references.ts`.
 
-use std::sync::LazyLock;
-
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 pub const QUOTE_TEXT_LIMIT: usize = 2_000;
@@ -44,13 +41,18 @@ impl ChatTagKind {
     }
 
     pub fn from_tag_str(value: &str) -> Self {
+        Self::parse_exact(value).unwrap_or(Self::Agent)
+    }
+
+    fn parse_exact(value: &str) -> Option<Self> {
         match value {
-            "skill" => Self::Skill,
-            "mcp" => Self::Mcp,
-            "quote" => Self::Quote,
-            "tab" => Self::Tab,
-            "thread" => Self::Thread,
-            _ => Self::Agent,
+            "agent" => Some(Self::Agent),
+            "skill" => Some(Self::Skill),
+            "mcp" => Some(Self::Mcp),
+            "quote" => Some(Self::Quote),
+            "tab" => Some(Self::Tab),
+            "thread" => Some(Self::Thread),
+            _ => None,
         }
     }
 }
@@ -104,22 +106,11 @@ pub enum FileQuoteTarget {
     },
 }
 
-static CHAT_TAG_REFERENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"@\[([^\]\r\n]+)\]\((agent|skill|mcp|quote|tab|thread)(\+uri)?:([^)\r\n]+)\)")
-        .expect("valid chat tag regex")
-});
-
-static FILE_QUOTE_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(workspace|shared|attachment)-file:(.+?)(?:#L(\d+)(?:-(\d+))?)?$")
-        .expect("valid file quote regex")
-});
-
-static WHITESPACE_RUN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\s+").expect("valid whitespace regex"));
-
-pub(crate) static MENTION_CONT_CHAR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[\p{L}\p{N}_'\x{2019}-]").expect("valid mention continuation regex")
-});
+pub(crate) fn starts_with_mention_cont_char(s: &str) -> bool {
+    s.chars().next().is_some_and(|c| {
+        c.is_alphabetic() || c.is_numeric() || matches!(c, '_' | '\'' | '\u{2019}' | '-')
+    })
+}
 
 pub fn limited_quote_text(text: &str) -> String {
     text.chars()
@@ -130,14 +121,13 @@ pub fn limited_quote_text(text: &str) -> String {
 }
 
 pub fn reference_name(name: &str) -> String {
-    let collapsed = WHITESPACE_RUN_RE.replace_all(name, " ");
-    let trimmed = collapsed.trim();
-    let chars: Vec<char> = trimmed.chars().collect();
+    let collapsed = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = collapsed.chars().collect();
     if chars.len() > REFERENCE_NAME_LIMIT {
         let head: String = chars[..REFERENCE_NAME_LIMIT - 1].iter().collect();
         format!("{}…", head.trim_end())
     } else {
-        chars.into_iter().collect()
+        collapsed
     }
 }
 
@@ -159,25 +149,49 @@ pub fn file_quote_id(target: &FileQuoteTarget) -> String {
     format!("{source}-file:{file}{suffix}")
 }
 
+fn parse_quote_line_range(tail: &str) -> Option<Option<FileQuoteLines>> {
+    let (start_s, end_s) = match tail.split_once('-') {
+        Some((a, b)) => (a, Some(b)),
+        None => (tail, None),
+    };
+    if start_s.is_empty() || !start_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(e) = end_s
+        && (e.is_empty() || !e.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let parsed = start_s.parse::<u64>().ok().filter(|&s| s >= 1).map(|start| {
+        let end = end_s
+            .and_then(|e| e.parse::<u64>().ok())
+            .unwrap_or(start)
+            .max(start);
+        FileQuoteLines { start, end }
+    });
+    Some(parsed)
+}
+
 pub fn file_quote_target(id: &str) -> Option<FileQuoteTarget> {
-    let caps = FILE_QUOTE_ID_RE.captures(id)?;
-    let source = caps.get(1)?.as_str();
-    let file = caps.get(2)?.as_str();
+    let (source, rest) = if let Some(r) = id.strip_prefix("workspace-file:") {
+        ("workspace", r)
+    } else if let Some(r) = id.strip_prefix("shared-file:") {
+        ("shared", r)
+    } else if let Some(r) = id.strip_prefix("attachment-file:") {
+        ("attachment", r)
+    } else {
+        return None;
+    };
+    let (file, lines) = match rest.rsplit_once("#L") {
+        Some((head, tail)) if !head.is_empty() => match parse_quote_line_range(tail) {
+            Some(parsed_lines) => (head, parsed_lines),
+            None => (rest, None),
+        },
+        _ => (rest, None),
+    };
     if file.is_empty() {
         return None;
     }
-    let lines = caps.get(3).and_then(|m| {
-        let start: u64 = m.as_str().parse().ok()?;
-        if start < 1 {
-            return None;
-        }
-        let end = caps
-            .get(4)
-            .and_then(|e| e.as_str().parse::<u64>().ok())
-            .unwrap_or(start)
-            .max(start);
-        Some(FileQuoteLines { start, end })
-    });
     match source {
         "workspace" => Some(FileQuoteTarget::Workspace {
             path: file.to_string(),
@@ -268,23 +282,57 @@ pub fn serialize_chat_tag_reference(kind: ChatTagKind, name: &str, id: &str) -> 
 }
 
 pub fn chat_tag_references(value: &str) -> Vec<ChatTagReference> {
-    CHAT_TAG_REFERENCE_RE
-        .captures_iter(value)
-        .filter_map(|caps| {
-            let full = caps.get(0)?;
-            let encoded = caps.get(3).is_some();
-            let kind = ChatTagKind::from_tag_str(caps.get(2)?.as_str());
-            let name = decode_chat_tag_component(caps.get(1)?.as_str(), encoded);
-            let id = decode_chat_tag_component(caps.get(4)?.as_str(), encoded);
-            Some(ChatTagReference {
-                kind,
-                id,
-                name,
-                start: full.start(),
-                end: full.end(),
-            })
-        })
-        .collect()
+    let bytes = value.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = value[pos..].find("@[") {
+        let start = pos + rel;
+        let name_start = start + 2;
+        let mut i = name_start;
+        while i < bytes.len() && !matches!(bytes[i], b']' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i == name_start || i + 1 >= bytes.len() || bytes[i] != b']' || bytes[i + 1] != b'(' {
+            pos = name_start;
+            continue;
+        }
+        let raw_name = &value[name_start..i];
+        let meta_start = i + 2;
+        let mut j = meta_start;
+        while j < bytes.len() && !matches!(bytes[j], b')' | b'\r' | b'\n') {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b')' {
+            pos = name_start;
+            continue;
+        }
+        let meta = &value[meta_start..j];
+        let Some((kind_part, raw_id)) = meta.split_once(':') else {
+            pos = name_start;
+            continue;
+        };
+        if raw_id.is_empty() {
+            pos = name_start;
+            continue;
+        }
+        let (kind_str, encoded) = match kind_part.strip_suffix("+uri") {
+            Some(k) => (k, true),
+            None => (kind_part, false),
+        };
+        let Some(kind) = ChatTagKind::parse_exact(kind_str) else {
+            pos = name_start;
+            continue;
+        };
+        out.push(ChatTagReference {
+            kind,
+            id: decode_chat_tag_component(raw_id, encoded),
+            name: decode_chat_tag_component(raw_name, encoded),
+            start,
+            end: j + 1,
+        });
+        pos = j + 1;
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,7 +369,7 @@ fn consume_address_separators(gap: &str) -> (usize, bool) {
             && rest[..EVERYONE_MENTION.len()].eq_ignore_ascii_case(EVERYONE_MENTION)
         {
             let after = &rest[EVERYONE_MENTION.len()..];
-            if !MENTION_CONT_CHAR_RE.is_match(after) {
+            if !starts_with_mention_cont_char(after) {
                 saw_everyone = true;
                 pos += EVERYONE_MENTION.len();
                 continue;

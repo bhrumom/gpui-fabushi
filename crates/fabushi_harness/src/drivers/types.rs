@@ -166,6 +166,37 @@ impl Default for DriverTimeouts {
     }
 }
 
+impl DriverTimeouts {
+    /// Fails fast at step 1 if any configured timeout is zero or inconsistent.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.rpc_handshake.is_zero() {
+            return Err(
+                "Invalid DriverTimeouts: `rpc_handshake` cannot be 0ms. Fix: use DEFAULT_RPC_HANDSHAKE_TIMEOUT (30s) or a positive Duration."
+                    .into(),
+            );
+        }
+        if self.approval.is_zero() {
+            return Err(
+                "Invalid DriverTimeouts: `approval` cannot be 0ms. Fix: use DEFAULT_APPROVAL_TIMEOUT (300s) or a positive Duration."
+                    .into(),
+            );
+        }
+        if self.turn_idle.is_zero() {
+            return Err(
+                "Invalid DriverTimeouts: `turn_idle` cannot be 0ms. Fix: use DEFAULT_TURN_IDLE_TIMEOUT (180s) or a positive Duration."
+                    .into(),
+            );
+        }
+        if self.turn_total.is_zero() {
+            return Err(
+                "Invalid DriverTimeouts: `turn_total` cannot be 0ms. Fix: use DEFAULT_TURN_TOTAL_TIMEOUT (1800s) or a positive Duration."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Input specification for executing a single coding CLI driver turn.
 #[derive(Debug, Clone)]
 pub struct DriverTurnRequest {
@@ -182,6 +213,50 @@ pub struct DriverTurnRequest {
     pub workspace_path_for_event: String,
     pub worktree_path_for_event: Option<String>,
     pub git_branch_for_event: Option<String>,
+}
+
+impl DriverTurnRequest {
+    /// Step-1 fail-fast validation before spawning any local CLI driver subprocess.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.turn_id.trim().is_empty() {
+            return Err(
+                "Invalid DriverTurnRequest: `turn_id` cannot be empty. Fix: pass a unique turn identifier (e.g. `turn_<uuid>`)."
+                    .into(),
+            );
+        }
+        if self.prompt.trim().is_empty() {
+            return Err(
+                "Invalid DriverTurnRequest: `prompt` cannot be empty. Fix: provide a non-empty instruction string."
+                    .into(),
+            );
+        }
+        if !self.cwd.is_dir() {
+            return Err(format!(
+                "Invalid DriverTurnRequest: working directory `cwd` (`{}`) does not exist or is not a directory. Fix: create the workspace directory or set `cwd` to an existing directory.",
+                self.cwd.display()
+            ));
+        }
+        if self.extra_args.iter().any(|a| a.contains('\0')) {
+            return Err(
+                "Invalid DriverTurnRequest: `extra_args` contains a NUL byte. Fix: remove embedded NUL characters."
+                    .into(),
+            );
+        }
+        if self.provider_kind == CodingDriverKind::AcpCustom
+            && self
+                .executable_override
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return Err(
+                "Invalid DriverTurnRequest: `provider_kind=acp_custom` requires `executable_override`. Fix: set `executable_override` to the ACP-compatible binary path."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Output summary produced by a coding CLI driver turn.
@@ -213,6 +288,10 @@ impl DriverContext {
         *self.cancel_rx.borrow()
     }
 
+    /// Waits strictly until cancellation is explicitly signaled (`true`).
+    ///
+    /// If the cancellation sender is dropped without sending `true`, this stays pending
+    /// instead of falsely cancelling the active turn.
     pub async fn wait_cancelled(&mut self) {
         if *self.cancel_rx.borrow() {
             return;
@@ -221,6 +300,9 @@ impl DriverContext {
             if *self.cancel_rx.borrow() {
                 return;
             }
+        }
+        if !*self.cancel_rx.borrow() {
+            std::future::pending::<()>().await;
         }
     }
 
@@ -237,6 +319,7 @@ impl DriverContext {
         detail: &str,
         rule_key: &str,
     ) -> DriverApprovalDecision {
+        let started = std::time::Instant::now();
         if self.permission_mode == DriverPermissionMode::FullAccess {
             return DriverApprovalDecision::AllowOnce;
         }
@@ -260,10 +343,14 @@ impl DriverContext {
         });
 
         let approval_timeout = self.timeouts.approval;
-        let decision = tokio::select! {
-            _ = self.wait_cancelled() => DriverApprovalDecision::Deny,
+        let (decision, reason) = tokio::select! {
+            _ = self.wait_cancelled() => (DriverApprovalDecision::Deny, "cancelled"),
             res = tokio::time::timeout(approval_timeout, rx) => {
-                res.ok().and_then(Result::ok).unwrap_or(DriverApprovalDecision::Deny)
+                match res {
+                    Ok(Ok(d)) => (d, "user_decided"),
+                    Ok(Err(_)) => (DriverApprovalDecision::Deny, "channel_dropped"),
+                    Err(_) => (DriverApprovalDecision::Deny, "timeout"),
+                }
             }
         };
         self.pending_approvals.lock().remove(&request_id);
@@ -272,6 +359,76 @@ impl DriverContext {
                 .write()
                 .insert(rule_key.to_string());
         }
+        tracing::info!(
+            turn_id = %self.turn_id,
+            request_id = %request_id,
+            kind = %kind,
+            decision = ?decision,
+            reason,
+            phase = "driver_approval",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Resolved driver tool approval request"
+        );
         decision
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_cancelled_does_not_falsely_cancel_when_sender_dropped() {
+        let (tx, rx) = watch::channel(false);
+        drop(tx);
+        let (emit, _emit_rx) = mpsc::unbounded_channel();
+        let mut ctx = DriverContext {
+            turn_id: "t-1".into(),
+            turn_idx: 1,
+            permission_mode: DriverPermissionMode::Ask,
+            emit,
+            cancel_rx: rx,
+            pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            session_allow_rules: Arc::new(RwLock::new(HashSet::new())),
+            timeouts: DriverTimeouts::default(),
+        };
+        let timed_out = tokio::time::timeout(Duration::from_millis(30), ctx.wait_cancelled()).await;
+        assert!(
+            timed_out.is_err(),
+            "dropping cancel_tx without sending true must NOT cancel active turn"
+        );
+    }
+
+    #[test]
+    fn driver_turn_request_fails_fast_on_missing_cwd_or_empty_prompt() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut req = DriverTurnRequest {
+            turn_id: "turn-1".into(),
+            turn_idx: 0,
+            prompt: "   ".into(),
+            cwd: tmp.path().to_path_buf(),
+            provider_kind: CodingDriverKind::ClaudeCode,
+            permission_mode: DriverPermissionMode::Ask,
+            provider_session_id: None,
+            model: None,
+            executable_override: None,
+            extra_args: vec![],
+            workspace_path_for_event: String::new(),
+            worktree_path_for_event: None,
+            git_branch_for_event: None,
+        };
+        assert!(req.validate().expect_err("blank prompt").contains("Fix:"));
+
+        req.prompt = "fix bug".into();
+        req.cwd = tmp.path().join("no-such-dir");
+        assert!(req.validate().expect_err("missing cwd").contains("cwd"));
+
+        req.cwd = tmp.path().to_path_buf();
+        req.provider_kind = CodingDriverKind::AcpCustom;
+        assert!(
+            req.validate()
+                .expect_err("acp_custom without override")
+                .contains("executable_override")
+        );
     }
 }

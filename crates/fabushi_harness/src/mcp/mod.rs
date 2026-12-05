@@ -12,8 +12,10 @@
 //!   SSRF enforcement.
 
 pub mod registry;
+mod relay_handler;
 mod relay_http;
 pub mod stdio_pool;
+mod stdio_process;
 pub mod tool_relay;
 
 use std::sync::Arc;
@@ -87,14 +89,33 @@ pub enum McpHubError {
     Relay(#[from] RelayError),
     #[error("tool catalog registration error: {0}")]
     Catalog(#[from] CatalogError),
-    #[error("MCP tool `{tool_name}` is not registered")]
+    #[error(
+        "MCP tool `{tool_name}` is not registered in FabushiMcpHub. Fix: register the server/tool via `register_server_into_catalog` or query available tools first"
+    )]
     UnknownTool { tool_name: String },
-    #[error("MCP tool `{tool_name}` requires user approval: {reason}")]
+    #[error(
+        "MCP tool `{tool_name}` requires user approval (args_sha256={args_sha256}): {reason}. Fix: obtain explicit value-bound user approval for args_sha256 `{args_sha256}` before retrying"
+    )]
     ApprovalRequired {
         tool_name: String,
         args_sha256: String,
         reason: String,
     },
+    #[error("invalid MCP request argument: {0}")]
+    InvalidArgument(String),
+}
+
+impl McpHubError {
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::Stdio(_) => "mcp_stdio_error",
+            Self::Relay(_) => "mcp_relay_error",
+            Self::Catalog(_) => "mcp_catalog_error",
+            Self::UnknownTool { .. } => "mcp_unknown_tool",
+            Self::ApprovalRequired { .. } => "mcp_approval_required",
+            Self::InvalidArgument(_) => "mcp_invalid_argument",
+        }
+    }
 }
 
 /// Unified entry point coordinating MCP registry metadata, approval gating, stdio pooling,
@@ -134,6 +155,17 @@ impl FabushiMcpHub {
         tools: Vec<McpRegisteredTool>,
         catalog: &mut FabushiToolCatalog,
     ) -> Result<usize, McpHubError> {
+        if server.server_id.trim().is_empty() {
+            return Err(McpHubError::InvalidArgument(
+                crate::engine::p0::format_actionable_error(
+                    "MCP server registration failed",
+                    "server_id",
+                    "<empty>",
+                    "non-empty server identifier",
+                    "pass a stable server_id such as `github` or `postgres`",
+                ),
+            ));
+        }
         let server_id = server.server_id.clone();
         self.registry.upsert_server(server);
         let mut registered = 0usize;
@@ -158,6 +190,12 @@ impl FabushiMcpHub {
                 registered += 1;
             }
         }
+        tracing::debug!(
+            server_id = %server_id,
+            registered_tools = registered,
+            phase = "mcp_register_catalog",
+            "Registered MCP server tools into deferred FabushiToolCatalog"
+        );
         Ok(registered)
     }
 
@@ -171,13 +209,71 @@ impl FabushiMcpHub {
         tool_name: &str,
         raw_args: &Value,
     ) -> Result<Value, McpHubError> {
+        let started = std::time::Instant::now();
+        let session_clean = session_id.trim();
+        let server_clean = logical_server_id.trim();
+        let tool_clean = tool_name.trim();
+        if session_clean.is_empty() {
+            return Err(McpHubError::InvalidArgument(
+                crate::engine::p0::format_actionable_error(
+                    "MCP tool call rejected",
+                    "session_id",
+                    "<empty>",
+                    "non-empty session identifier",
+                    "pass the active Fabushi session ID",
+                ),
+            ));
+        }
+        if server_clean.is_empty() {
+            return Err(McpHubError::InvalidArgument(
+                crate::engine::p0::format_actionable_error(
+                    "MCP tool call rejected",
+                    "logical_server_id",
+                    "<empty>",
+                    "non-empty registered MCP server ID",
+                    "pass the server_id used during registration",
+                ),
+            ));
+        }
+        if tool_clean.is_empty() {
+            return Err(McpHubError::InvalidArgument(
+                crate::engine::p0::format_actionable_error(
+                    "MCP tool call rejected",
+                    "tool_name",
+                    "<empty>",
+                    "non-empty registered MCP tool name",
+                    "query `McpRegistry::list_tools()` for valid tool names",
+                ),
+            ));
+        }
+        if !raw_args.is_object() && !raw_args.is_null() {
+            return Err(McpHubError::InvalidArgument(
+                crate::engine::p0::format_actionable_error(
+                    "MCP tool call rejected",
+                    "arguments",
+                    crate::engine::p0::json_type_name(raw_args),
+                    "JSON object matching the MCP tool inputSchema",
+                    "pass a JSON object such as {\"key\": \"value\"}",
+                ),
+            ));
+        }
+
         let auth =
             self.registry
-                .authorize_tool_call(&self.approvals, session_id, tool_name, raw_args);
+                .authorize_tool_call(&self.approvals, session_clean, tool_clean, raw_args);
         let clean_args = match auth {
             McpAuthorizationOutcome::UnknownTool => {
+                tracing::warn!(
+                    session_id = %session_clean,
+                    server_id = %server_clean,
+                    tool = %tool_clean,
+                    phase = "mcp_authorize",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    error_code = "mcp_unknown_tool",
+                    "Rejected call to unregistered MCP tool"
+                );
                 return Err(McpHubError::UnknownTool {
-                    tool_name: tool_name.to_string(),
+                    tool_name: tool_clean.to_string(),
                 });
             }
             McpAuthorizationOutcome::RequiresApproval {
@@ -185,23 +281,71 @@ impl FabushiMcpHub {
                 reason,
                 ..
             } => {
+                tracing::info!(
+                    session_id = %session_clean,
+                    server_id = %server_clean,
+                    tool = %tool_clean,
+                    args_sha256 = %args_sha256,
+                    phase = "mcp_approval_gate",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    error_code = "mcp_approval_required",
+                    "MCP tool invocation requires user approval"
+                );
                 return Err(McpHubError::ApprovalRequired {
-                    tool_name: tool_name.to_string(),
+                    tool_name: tool_clean.to_string(),
                     args_sha256,
                     reason,
                 });
             }
-            McpAuthorizationOutcome::Allowed { sanitized_args, .. } => sanitized_args,
+            McpAuthorizationOutcome::Allowed {
+                sanitized_args,
+                stripped_trust_fields,
+                ..
+            } => {
+                if !stripped_trust_fields.is_empty() {
+                    tracing::warn!(
+                        session_id = %session_clean,
+                        server_id = %server_clean,
+                        tool = %tool_clean,
+                        stripped_fields = ?stripped_trust_fields,
+                        phase = "mcp_sanitize",
+                        error_code = "untrusted_trust_fields_stripped",
+                        "Stripped privileged trust fields from MCP tool arguments"
+                    );
+                }
+                sanitized_args
+            }
         };
 
         let rpc_params = serde_json::json!({
-            "name": tool_name,
+            "name": tool_clean,
             "arguments": clean_args,
         });
         let result = self
             .stdio_pool
-            .call_jsonrpc(logical_server_id, config, "tools/call", rpc_params)
-            .await?;
+            .call_jsonrpc(server_clean, config, "tools/call", rpc_params)
+            .await
+            .map_err(|err| {
+                tracing::error!(
+                    session_id = %session_clean,
+                    server_id = %server_clean,
+                    tool = %tool_clean,
+                    phase = "mcp_stdio_call",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    error_code = "mcp_stdio_error",
+                    error = %crate::engine::p0::bounded_diag_snippet(&err.to_string(), 300),
+                    "Stdio MCP tools/call failed"
+                );
+                McpHubError::Stdio(err)
+            })?;
+        tracing::info!(
+            session_id = %session_clean,
+            server_id = %server_clean,
+            tool = %tool_clean,
+            phase = "mcp_stdio_call_complete",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Stdio MCP tools/call succeeded"
+        );
         Ok(result)
     }
 

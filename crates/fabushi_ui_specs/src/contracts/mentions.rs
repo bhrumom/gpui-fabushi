@@ -1,16 +1,15 @@
 //! NFD diacritic-stripped `agent_mention_rank` (`0..=6`), longest-unique `@AgentName` `typed_address`,
-//! 3-stage `resolve_channel_recipients`, follow-up/continue regexes, and `<OwnName>:` label stripper.
+//! 3-stage `resolve_channel_recipients`, follow-up/continue prefix matchers, and `<OwnName>:` label stripper.
 //! Mirrors `packages/contracts/src/agent-mention-rank.ts` and `src/backend/channel-service.ts`.
 
 use std::collections::HashSet;
-use std::sync::LazyLock;
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 use super::limits::utf16_len;
-use super::tags::{MENTION_CONT_CHAR_RE, chat_tag_references, leading_address};
+use super::tags::{chat_tag_references, leading_address, starts_with_mention_cont_char};
 
 pub trait MentionableAgent {
     fn mention_name(&self) -> &str;
@@ -37,34 +36,47 @@ impl MentionableAgent for MentionableAgentInfo {
     }
 }
 
-static UNICODE_MARK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\p{M}+").expect("valid Unicode Mark regex"));
+const FOLLOW_UP_PREFIXES: [&str; 14] = [
+    "also",
+    "instead",
+    "actually",
+    "please change",
+    "change that",
+    "correction",
+    "continue",
+    "resume",
+    "go on",
+    "keep going",
+    "yes",
+    "no",
+    "use that",
+    "make it",
+];
 
-pub static FOLLOW_UP_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)^(?:also|instead|actually|please change|change that|correction|continue|resume|go on|keep going|yes|no|use that|make it)\b",
-    )
-    .expect("valid follow-up prefix regex")
-});
-
-pub static CONTINUE_STOPPED_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:continue|resume|go on|keep going)\b")
-        .expect("valid continue stopped regex")
-});
-
-static OWN_NAME_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(?:\*\*|__)?([^\n:*_]{1,80}?)\s*(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*")
-        .expect("valid own name prefix regex")
-});
+const CONTINUE_STOPPED_PREFIXES: [&str; 4] = ["continue", "resume", "go on", "keep going"];
 
 const OWN_LABEL_WORDS: [&str; 10] = [
     "answer", "check", "here", "item", "note", "reply", "report", "result", "summary", "update",
 ];
 
+fn matches_word_prefix_ci(text: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|prefix| {
+        text.len() >= prefix.len()
+            && text.is_char_boundary(prefix.len())
+            && text[..prefix.len()].eq_ignore_ascii_case(prefix)
+            && text[prefix.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+    })
+}
+
 /// Exact NFD + `\p{M}` (`Mn | Mc | Me`) stripping + lowercase folding (`agent-mention-rank.ts:L7-L9`).
 pub fn fold_mention_text(text: &str) -> String {
-    let decomposed: String = text.nfd().collect();
-    UNICODE_MARK_RE.replace_all(&decomposed, "").to_lowercase()
+    text.nfd()
+        .filter(|&c| !is_combining_mark(c))
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 pub fn agent_mention_rank<A: MentionableAgent>(agent: &A, query: &str) -> Option<u8> {
@@ -163,11 +175,11 @@ fn strip_typed_separators(mut s: &str) -> &str {
 
 /// Longest-unique case-insensitive `@AgentName` parser (`channel-service.ts:#typedAddress`, `L1309-L1327`).
 pub fn typed_address(eligible_agents: &[NamedChannelAgent], text: &str) -> Vec<String> {
-    let members: Vec<(&NamedChannelAgent, &str, usize, String)> = eligible_agents
+    let members: Vec<(&NamedChannelAgent, usize, String)> = eligible_agents
         .iter()
         .filter_map(|a| {
             let trimmed = a.name.trim();
-            (!trimmed.is_empty()).then(|| (a, trimmed, utf16_len(trimmed), trimmed.to_lowercase()))
+            (!trimmed.is_empty()).then(|| (a, utf16_len(trimmed), trimmed.to_lowercase()))
         })
         .collect();
     let mut found = Vec::new();
@@ -175,11 +187,11 @@ pub fn typed_address(eligible_agents: &[NamedChannelAgent], text: &str) -> Vec<S
     while let Some(after_at) = typed.strip_prefix('@') {
         let mut best_len = 0usize;
         let mut best_matches: Vec<(&NamedChannelAgent, &str)> = Vec::new();
-        for (agent, _, name_units, name_lower) in &members {
+        for (agent, name_units, name_lower) in &members {
             let Some((candidate, after)) = split_at_utf16_len(after_at, *name_units) else {
                 continue;
             };
-            if candidate.to_lowercase() == *name_lower && !MENTION_CONT_CHAR_RE.is_match(after) {
+            if candidate.to_lowercase() == *name_lower && !starts_with_mention_cont_char(after) {
                 if *name_units > best_len {
                     best_len = *name_units;
                     best_matches.clear();
@@ -263,11 +275,47 @@ pub fn resolve_channel_recipients(
 }
 
 pub fn is_follow_up_message(text: &str) -> bool {
-    FOLLOW_UP_PREFIX_RE.is_match(text.trim())
+    matches_word_prefix_ci(text.trim(), &FOLLOW_UP_PREFIXES)
 }
 
 pub fn is_continue_stopped_message(text: &str) -> bool {
-    CONTINUE_STOPPED_RE.is_match(text.trim())
+    matches_word_prefix_ci(text.trim(), &CONTINUE_STOPPED_PREFIXES)
+}
+
+fn strip_emphasis(s: &str) -> &str {
+    s.strip_prefix("**")
+        .or_else(|| s.strip_prefix("__"))
+        .unwrap_or(s)
+}
+
+/// Parses `^\s*(?:\*\*|__)?([^\n:*_]{1,80}?)\s*(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*` without regex.
+fn parse_own_name_prefix(text: &str) -> Option<(&str, &str)> {
+    let after_open = strip_emphasis(text.trim_start());
+    let mut label_end = 0;
+    let mut char_count = 0;
+    for (idx, ch) in after_open.char_indices() {
+        if matches!(ch, '\n' | ':' | '*' | '_') {
+            break;
+        }
+        char_count += 1;
+        label_end = idx + ch.len_utf8();
+        if char_count > 80 {
+            // Allow trailing spaces beyond 80 chars only if trimmed label stays within 1..=80.
+            let trimmed_len = after_open[..label_end].trim_end().chars().count();
+            if trimmed_len > 80 {
+                return None;
+            }
+        }
+    }
+    let raw_label = after_open[..label_end].trim_end();
+    if raw_label.is_empty() || raw_label.chars().count() > 80 {
+        return None;
+    }
+    let mut rest = &after_open[label_end..];
+    rest = strip_emphasis(rest.trim_start()).trim_start();
+    let after_colon = rest.strip_prefix(':')?;
+    let body = strip_emphasis(after_colon.trim_start()).trim_start();
+    Some((raw_label, body))
 }
 
 /// Strips redundant `<OwnName>:` / `**<OwnName> report**:` prefixes (`channel-service.ts:L4007-L4017`).
@@ -276,23 +324,16 @@ pub fn without_own_name_label(text: &str, name: &str, streaming: bool) -> String
     if own.is_empty() {
         return text.to_string();
     }
-    let Some(caps) = OWN_NAME_PREFIX_RE.captures(text) else {
+    let Some((raw_label, rest)) = parse_own_name_prefix(text) else {
         return text.to_string();
     };
-    let Some(full) = caps.get(0) else {
-        return text.to_string();
-    };
-    let Some(raw_label) = caps.get(1) else {
-        return text.to_string();
-    };
-    let label = raw_label.as_str().trim().to_lowercase();
+    let label = raw_label.trim().to_lowercase();
     let own_space = format!("{own} ");
     let suffix_word = label.strip_prefix(&own_space).map(str::trim);
     let matches_own = label == own || suffix_word.is_some_and(|w| OWN_LABEL_WORDS.contains(&w));
     if !matches_own {
         return text.to_string();
     }
-    let rest = &text[full.end()..];
     if !rest.trim().is_empty() {
         rest.to_string()
     } else if streaming {

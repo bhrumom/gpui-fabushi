@@ -1230,6 +1230,10 @@ fn init_kdf_fake_salt_secret(db: &crate::db::ServerDatabase) -> [u8; 32] {
     candidate
 }
 
+/// Per-request correlation identifier (`x-request-id`) injected by the HTTP middleware.
+#[derive(Debug, Clone)]
+pub struct RequestId(pub String);
+
 /// Zero-cost AuthBearer extractor for authenticated routes
 #[derive(Debug, Clone)]
 pub struct AuthBearer {
@@ -1249,7 +1253,8 @@ impl FromRequestParts<Arc<AppState>> for AuthBearer {
                 StatusCode::UNAUTHORIZED,
                 Json(json!({
                     "error": "missing_token",
-                    "message": "Authorization Bearer token or ?token= query parameter is required"
+                    "message": "Authorization Bearer token or ?token= query parameter is required",
+                    "hint": "Pass `Authorization: Bearer <token>` (obtain a token via POST /api/v1/auth/login)."
                 })),
             )
         })?;
@@ -1275,7 +1280,8 @@ impl FromRequestParts<Arc<AppState>> for AuthBearer {
                     StatusCode::UNAUTHORIZED,
                     Json(json!({
                         "error": "invalid_token",
-                        "message": "Session token is invalid, expired, or revoked"
+                        "message": "Session token is invalid, expired, or revoked",
+                        "hint": "Re-authenticate via POST /api/v1/auth/login to obtain a fresh Bearer token."
                     })),
                 ));
             }
@@ -1285,17 +1291,32 @@ impl FromRequestParts<Arc<AppState>> for AuthBearer {
                         StatusCode::UNAUTHORIZED,
                         Json(json!({
                             "error": "invalid_token",
-                            "message": "Session token is invalid, expired, or revoked"
+                            "message": "Session token is invalid, expired, or revoked",
+                            "hint": "Re-authenticate via POST /api/v1/auth/login to obtain a fresh Bearer token."
                         })),
                     )
                 })?
             }
-            Err(_) => {
+            Err(db_err) => {
+                let req_id = parts
+                    .extensions
+                    .get::<RequestId>()
+                    .map(|r| r.0.as_str())
+                    .unwrap_or("none");
+                tracing::error!(
+                    request_id = %req_id,
+                    path = %parts.uri.path(),
+                    phase = "auth_verify_session",
+                    error_code = "auth_store_unavailable",
+                    error = %db_err,
+                    "Session store failed while verifying bearer token"
+                );
                 return Err((
-                    StatusCode::UNAUTHORIZED,
+                    StatusCode::SERVICE_UNAVAILABLE,
                     Json(json!({
-                        "error": "invalid_token",
-                        "message": "Session token is invalid, expired, or revoked"
+                        "error": "auth_store_unavailable",
+                        "message": "Authentication store temporarily unavailable",
+                        "hint": "Retry shortly; if persistent, inspect server storage logs correlated by `x-request-id`."
                     })),
                 ));
             }
@@ -1303,7 +1324,13 @@ impl FromRequestParts<Arc<AppState>> for AuthBearer {
 
         let user_id = session.user_id;
         if let Ok(None) = state.db.get_user(user_id) {
-            let _ = sync_mem_user_to_db(state, user_id);
+            if sync_mem_user_to_db(state, user_id).is_none() {
+                tracing::debug!(
+                    user_id = user_id.0,
+                    phase = "auth_sync_mem_user",
+                    "No in-memory user record found to sync into SQLite during auth"
+                );
+            }
         }
         Ok(AuthBearer { session, user_id })
     }
@@ -2873,13 +2900,29 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         axum::http::HeaderName::from_static("ratelimit-reset"),
         axum::http::HeaderName::from_static("deprecation"),
         axum::http::HeaderName::from_static("x-fabushi-canonical-prefix"),
+        axum::http::HeaderName::from_static("x-request-id"),
         axum::http::header::RETRY_AFTER,
         axum::http::header::CONTENT_DISPOSITION,
     ]))
     .layer(axum::middleware::from_fn(
         routes::legacy_prefix_deprecation_middleware,
     ))
-    .layer(TraceLayer::new_for_http())
+    .layer(
+        TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<axum::body::Body>| {
+            let req_id = req
+                .extensions()
+                .get::<RequestId>()
+                .map(|r| r.0.as_str())
+                .unwrap_or("unassigned");
+            // Strictly log `uri().path()` ONLY — never raw query strings that may contain `?token=` or `?code=`.
+            tracing::info_span!(
+                "http_request",
+                request_id = %req_id,
+                method = %req.method(),
+                path = %req.uri().path(),
+            )
+        }),
+    )
     .layer(axum::middleware::from_fn_with_state(
         state,
         http_metrics_and_rate_limit_middleware,
@@ -2954,19 +2997,39 @@ fn extract_client_ip(req: &axum::http::Request<axum::body::Body>) -> String {
     "local".to_string()
 }
 
+fn resolve_or_generate_request_id(headers: &axum::http::HeaderMap) -> String {
+    if let Some(raw) = headers.get("x-request-id").and_then(|v| v.to_str().ok()) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && trimmed.len() <= 128
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        {
+            return trimmed.to_string();
+        }
+    }
+    format!("req_{}", Uuid::new_v4().simple())
+}
+
 async fn http_metrics_and_rate_limit_middleware(
     State(state): State<Arc<AppState>>,
-    req: axum::http::Request<axum::body::Body>,
+    mut req: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Response {
+    let started = std::time::Instant::now();
     state
         .metrics
         .http_requests_total
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    let path = req.uri().path();
+    let req_id = resolve_or_generate_request_id(req.headers());
+    req.extensions_mut().insert(RequestId(req_id.clone()));
+
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
     let rate_limit_exempt = matches!(
-        path,
+        path.as_str(),
         "/health" | "/ready" | "/xrpc/_health" | "/_health" | "/tls-check"
     );
     if !rate_limit_exempt && state.rate_limiter.is_enabled() {
@@ -2977,13 +3040,26 @@ async fn http_metrics_and_rate_limit_middleware(
                 .metrics
                 .rate_limited_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let retry_after = decision.retry_after_secs.max(1).to_string();
+            let retry_after_secs = decision.retry_after_secs.max(1);
+            let retry_after = retry_after_secs.to_string();
+            tracing::warn!(
+                request_id = %req_id,
+                method = %method,
+                path = %path,
+                status = 429u16,
+                retry_after_secs,
+                phase = "rate_limit",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                error_code = "rate_limited",
+                "Rejected HTTP request due to per-client rate limit"
+            );
             let mut resp = (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(json!({
                     "error": "rate_limited",
                     "message": "Too many requests; please retry shortly",
-                    "retry_after_seconds": decision.retry_after_secs.max(1),
+                    "retry_after_seconds": retry_after_secs,
+                    "request_id": req_id,
                 })),
             )
                 .into_response();
@@ -2991,11 +3067,57 @@ async fn http_metrics_and_rate_limit_middleware(
                 resp.headers_mut()
                     .insert(axum::http::header::RETRY_AFTER, hv);
             }
+            if let Ok(hv) = axum::http::HeaderValue::from_str(&req_id) {
+                resp.headers_mut()
+                    .insert(axum::http::HeaderName::from_static("x-request-id"), hv);
+            }
             return resp;
         }
     }
 
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    if let Ok(hv) = axum::http::HeaderValue::from_str(&req_id) {
+        resp.headers_mut()
+            .insert(axum::http::HeaderName::from_static("x-request-id"), hv);
+    }
+
+    let status = resp.status();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if status.is_server_error() {
+        tracing::error!(
+            request_id = %req_id,
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            phase = "http_response",
+            elapsed_ms,
+            error_code = "http_5xx",
+            "HTTP request completed with server error"
+        );
+    } else if elapsed_ms >= 1_000 {
+        tracing::warn!(
+            request_id = %req_id,
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            phase = "http_response",
+            elapsed_ms,
+            slow = true,
+            "Slow HTTP request completed"
+        );
+    } else if status.is_client_error() {
+        tracing::debug!(
+            request_id = %req_id,
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            phase = "http_response",
+            elapsed_ms,
+            "HTTP request completed with client error"
+        );
+    }
+
+    resp
 }
 
 async fn health_check() -> &'static str {
@@ -3865,14 +3987,13 @@ async fn auth_email_send_code(
     }
 
     let expose_debug_otp = state.config.should_expose_debug_otp();
-    if expose_debug_otp {
-        tracing::info!(
-            "Sent email registration code to {} (debug OTP enabled)",
-            email_clean
-        );
-    } else {
-        tracing::info!("Sent email registration code to {}", email_clean);
-    }
+    let masked_email = fabushi_harness::engine::p0::mask_email_for_log(&email_clean);
+    tracing::info!(
+        email = %masked_email,
+        debug_otp_enabled = expose_debug_otp,
+        phase = "auth_email_code_sent",
+        "Sent email registration code"
+    );
 
     let debug_code = if expose_debug_otp { Some(code) } else { None };
 
@@ -5381,9 +5502,19 @@ impl gpui_telegram_agent::hermes::toolsets::FabushiTeammateHandler for ServerFab
         } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let target_clone = Arc::clone(&target);
             handle.spawn(async move {
+                let started = std::time::Instant::now();
                 let mut req = gpui_telegram_agent::hermes::HermesTurnRequest::new(&handoff_prompt);
                 req.source = "teammate_handoff".to_string();
-                let _ = target_clone.hermes().run_turn(req).await;
+                if let Err(err) = target_clone.hermes().run_turn(req).await {
+                    tracing::error!(
+                        target_agent_id = %target_clone.agent_id,
+                        phase = "teammate_handoff_turn",
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        error_code = "teammate_handoff_turn_failed",
+                        error = %fabushi_harness::engine::p0::bounded_diag_snippet(&err.to_string(), 300),
+                        "Background teammate handoff turn failed"
+                    );
+                }
             });
         }
 
@@ -9253,14 +9384,13 @@ async fn chats_agent_runs(
         }
     }
 
-    if let Some(coding_bot) = state
+    if let Some((coding_bot, cfg)) = state
         .db
         .get_bot_by_user_id(bot_user_id.0 as i64)
         .ok()
         .flatten()
-        .filter(|b| b.coding_agent_config().is_some())
+        .and_then(|b| b.coding_agent_config().map(|c| (b, c)))
     {
-        let cfg = coding_bot.coding_agent_config().unwrap();
         if auth.user_id.0 as i64 != coding_bot.owner_user_id && !cfg.allow_group_members {
             return crate::routes::err_resp(
                 StatusCode::FORBIDDEN,

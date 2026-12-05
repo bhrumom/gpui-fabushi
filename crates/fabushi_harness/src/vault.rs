@@ -19,6 +19,7 @@ use crate::brand::KeyringServicePolicy;
 
 const MASTER_KEY_BYTES: usize = 32;
 const AEAD_NONCE_BYTES: usize = 12;
+const AEAD_TAG_BYTES: usize = 16;
 
 /// Errors produced by [`OsKeyringProvider`] and [`SecretStore`].
 #[derive(Debug, Error)]
@@ -187,6 +188,9 @@ impl<B: KeyringBackend> SecretStore<B> {
 
     /// Loads an existing 256-bit master key (dual-reading legacy services with optional migration)
     /// or generates and persists a new cryptographic 256-bit key in the primary keyring service.
+    ///
+    /// Legacy key material is strictly decoded and validated BEFORE any migration write to the
+    /// primary `com.fabushi.harness*` service so corrupt legacy entries never poison primary.
     pub fn load_or_create_master_key(
         &self,
         account: &str,
@@ -195,12 +199,23 @@ impl<B: KeyringBackend> SecretStore<B> {
         let account = normalize_account(account)?;
         let _guard = self.lock.lock();
 
-        if let Some(found) = self.get_secret_locked(account, migrate_legacy)? {
-            return decode_hex_master_key(&found.secret);
+        if let Some(found) = self.get_secret_locked(account, false)? {
+            let key = decode_hex_master_key(&found.secret)?;
+            if migrate_legacy && matches!(found.origin, SecretOrigin::Legacy { .. }) {
+                let canonical_hex = Zeroizing::new(hex::encode(&*key));
+                self.backend
+                    .set_secret(self.policy.primary_service(), account, &canonical_hex)?;
+            }
+            return Ok(key);
         }
 
         let mut key = Zeroizing::new([0u8; MASTER_KEY_BYTES]);
         getrandom::getrandom(&mut *key).map_err(|e| VaultError::EntropyFailure(e.to_string()))?;
+        if key.iter().all(|&b| b == 0) {
+            return Err(VaultError::EntropyFailure(
+                "CSPRNG produced all-zero master key".to_string(),
+            ));
+        }
         let encoded = Zeroizing::new(hex::encode(&*key));
         self.backend
             .set_secret(self.policy.primary_service(), account, &encoded)?;
@@ -240,7 +255,7 @@ impl<B: KeyringBackend> SecretStore<B> {
         aad: &[u8],
         sealed: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-        if sealed.len() <= AEAD_NONCE_BYTES {
+        if sealed.len() < AEAD_NONCE_BYTES + AEAD_TAG_BYTES {
             return Err(VaultError::DecryptFailed);
         }
         let (nonce_bytes, ciphertext) = sealed.split_at(AEAD_NONCE_BYTES);
@@ -294,7 +309,7 @@ impl<B: KeyringBackend> SecretStore<B> {
 
 fn normalize_account(account: &str) -> Result<&str, VaultError> {
     let trimmed = account.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         Err(VaultError::InvalidAccount)
     } else {
         Ok(trimmed)
@@ -310,6 +325,11 @@ fn decode_hex_master_key(raw: &str) -> Result<Zeroizing<[u8; MASTER_KEY_BYTES]>,
             "expected {MASTER_KEY_BYTES} bytes, got {}",
             decoded.len()
         )));
+    }
+    if decoded.iter().all(|&b| b == 0) {
+        return Err(VaultError::CorruptKeyMaterial(
+            "all-zero master key material rejected".to_string(),
+        ));
     }
     let mut key = Zeroizing::new([0u8; MASTER_KEY_BYTES]);
     key.copy_from_slice(&decoded);
@@ -327,6 +347,7 @@ pub(crate) mod test_support {
     pub(crate) struct InMemoryKeyringForTest {
         entries: Arc<Mutex<HashMap<(String, String), String>>>,
         unavailable_reason: Arc<Mutex<Option<String>>>,
+        write_failure_reason: Arc<Mutex<Option<String>>>,
     }
 
     impl InMemoryKeyringForTest {
@@ -338,6 +359,10 @@ pub(crate) mod test_support {
             let store = Self::new();
             *store.unavailable_reason.lock() = Some(reason.into());
             store
+        }
+
+        pub(crate) fn set_write_failure(&self, reason: Option<&str>) {
+            *self.write_failure_reason.lock() = reason.map(str::to_string);
         }
 
         pub(crate) fn seed(&self, service: &str, account: &str, secret: &str) {
@@ -375,6 +400,9 @@ pub(crate) mod test_support {
             if let Some(reason) = self.unavailable_reason.lock().clone() {
                 return Err(VaultError::KeyringUnavailable(reason));
             }
+            if let Some(reason) = self.write_failure_reason.lock().clone() {
+                return Err(VaultError::KeyringUnavailable(reason));
+            }
             self.entries.lock().insert(
                 (service.to_string(), account.to_string()),
                 secret.to_string(),
@@ -398,6 +426,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::InMemoryKeyringForTest;
     use super::*;
+    use std::sync::{Arc, Barrier};
 
     #[test]
     fn dual_reads_legacy_service_and_migrates_non_destructively_to_fabushi() {
@@ -469,6 +498,105 @@ mod tests {
         let err = store
             .load_or_create_master_key("vault-master", true)
             .expect_err("must fail loudly");
+        assert!(matches!(err, VaultError::KeyringUnavailable(_)));
+    }
+
+    #[test]
+    fn corrupt_legacy_master_key_fails_without_poisoning_primary_keyring() {
+        let backend = InMemoryKeyringForTest::new();
+        backend.seed("com.gpui-telegram.orca", "vault-master", "not-valid-hex!!!");
+
+        let store =
+            SecretStore::with_backend(backend.clone(), KeyringServicePolicy::harness_default());
+        let err = store
+            .load_or_create_master_key("vault-master", true)
+            .expect_err("corrupt legacy key must fail");
+        assert!(matches!(err, VaultError::CorruptKeyMaterial(_)));
+        assert!(
+            !backend.contains("com.fabushi.harness", "vault-master"),
+            "corrupt legacy key must NEVER be migrated into primary keyring"
+        );
+    }
+
+    #[test]
+    fn all_zero_master_key_and_control_char_accounts_are_rejected() {
+        let backend = InMemoryKeyringForTest::new();
+        backend.seed("com.fabushi.harness", "zero-key", &"00".repeat(32));
+        let store = SecretStore::with_backend(backend, KeyringServicePolicy::harness_default());
+
+        assert!(matches!(
+            store.load_or_create_master_key("zero-key", false),
+            Err(VaultError::CorruptKeyMaterial(_))
+        ));
+        for bad_account in ["", "   ", "acct\0evil", "acct\ninject", "acct\rbad"] {
+            assert!(
+                matches!(
+                    store.set_secret(bad_account, "secret"),
+                    Err(VaultError::InvalidAccount)
+                ),
+                "expected InvalidAccount for `{bad_account:?}`"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_master_key_creation_converges_on_single_key() {
+        let backend = InMemoryKeyringForTest::new();
+        let store = Arc::new(SecretStore::with_backend(
+            backend,
+            KeyringServicePolicy::harness_default(),
+        ));
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let s = Arc::clone(&store);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                *s.load_or_create_master_key("shared-master", true)
+                    .expect("load_or_create")
+            }));
+        }
+        let keys: Vec<[u8; MASTER_KEY_BYTES]> = handles
+            .into_iter()
+            .map(|h| h.join().expect("join"))
+            .collect();
+        for k in &keys[1..] {
+            assert_eq!(k, &keys[0], "all concurrent callers must observe one master key");
+        }
+    }
+
+    #[test]
+    fn aead_handles_zero_byte_plaintext_and_rejects_truncated_ciphertexts() {
+        let key = [0x42u8; MASTER_KEY_BYTES];
+        let sealed = SecretStore::<InMemoryKeyringForTest>::seal_bytes(&key, b"aad", b"")
+            .expect("seal empty");
+        assert_eq!(sealed.len(), AEAD_NONCE_BYTES + AEAD_TAG_BYTES);
+        let opened = SecretStore::<InMemoryKeyringForTest>::open_bytes(&key, b"aad", &sealed)
+            .expect("open empty");
+        assert!(opened.is_empty());
+
+        for cut in 0..sealed.len() {
+            assert!(
+                matches!(
+                    SecretStore::<InMemoryKeyringForTest>::open_bytes(&key, b"aad", &sealed[..cut]),
+                    Err(VaultError::DecryptFailed)
+                ),
+                "truncated blob of length {cut} must fail decryption"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_migration_write_failure_fails_closed_loudly() {
+        let backend = InMemoryKeyringForTest::new();
+        backend.seed("com.gpui-telegram.orca", "vault-master", &"cd".repeat(32));
+        backend.set_write_failure(Some("keyring locked / write denied"));
+
+        let store = SecretStore::with_backend(backend, KeyringServicePolicy::harness_default());
+        let err = store
+            .load_or_create_master_key("vault-master", true)
+            .expect_err("migration write failure must fail closed");
         assert!(matches!(err, VaultError::KeyringUnavailable(_)));
     }
 }

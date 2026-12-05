@@ -124,12 +124,40 @@ pub fn attach_legacy_prefix_rewrite_fallback(router: Router) -> Router {
                 Some(q) => format!("{new_path}?{q}"),
                 None => new_path,
             };
-            if let Ok(new_uri) = path_and_query.parse::<Uri>() {
-                *req.uri_mut() = new_uri;
-            }
+            let new_uri = match path_and_query.parse::<Uri>() {
+                Ok(uri) => uri,
+                Err(err) => {
+                    tracing::warn!(
+                        phase = "legacy_prefix_rewrite",
+                        error_code = "invalid_rewritten_uri",
+                        error = %err,
+                        "Rejected legacy API request whose rewritten URI failed to parse"
+                    );
+                    return crate::routes::err_resp_with_hint(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_uri",
+                        "Invalid request path or query encoding",
+                        "Use the canonical `/api/v1/fabushi/*` URL with valid URL encoding.",
+                    );
+                }
+            };
+            *req.uri_mut() = new_uri;
             let mut resp = match target.oneshot(req).await {
                 Ok(r) => r,
-                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                Err(err) => {
+                    tracing::error!(
+                        phase = "legacy_prefix_rewrite",
+                        error_code = "legacy_rewrite_dispatch_failed",
+                        error = %err,
+                        "Failed dispatching rewritten legacy API request"
+                    );
+                    return crate::routes::err_resp_with_hint(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        "Failed dispatching rewritten legacy API request",
+                        "Retry using the canonical `/api/v1/fabushi/*` endpoint directly.",
+                    );
+                }
             };
             let headers = resp.headers_mut();
             headers.insert(
@@ -166,9 +194,33 @@ pub async fn legacy_prefix_deprecation_middleware(req: Request<Body>, next: Next
 fn ops_err(err: ServerOpsError) -> Response {
     let status =
         StatusCode::from_u16(err.http_status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let safe_msg = fabushi_harness::engine::p0::bounded_diag_snippet(&err.to_string(), 512);
+    if status.is_server_error() {
+        tracing::error!(
+            status = status.as_u16(),
+            error_code = err.code(),
+            phase = "fabushi_harness_route",
+            error = %safe_msg,
+            "Fabushi harness route returned 5xx error"
+        );
+    } else {
+        tracing::debug!(
+            status = status.as_u16(),
+            error_code = err.code(),
+            phase = "fabushi_harness_route",
+            error = %safe_msg,
+            "Fabushi harness route returned client error"
+        );
+    }
     (
         status,
-        Json(json!({ "error": { "code": err.code(), "message": err.to_string() } })),
+        Json(json!({
+            "error": {
+                "code": err.code(),
+                "message": safe_msg,
+                "hint": err.hint(),
+            }
+        })),
     )
         .into_response()
 }
@@ -459,20 +511,43 @@ async fn bots_tidy_up(
     }
     if let Some(draft) = body.get("draft") {
         let mut applied = 0usize;
+        let mut blocked_by_readd_guard = 0usize;
+        let mut failed = 0usize;
         if let Some(learned) = draft.get("learned").and_then(Value::as_array) {
             for item in learned {
                 if let Some(line) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    let _ =
-                        ws.ops
-                            .bots()
-                            .add_memory_fact(&bot_id, line, vec!["tidy_up".into()], false);
-                    applied += 1;
+                    match ws
+                        .ops
+                        .bots()
+                        .add_memory_fact(&bot_id, line, vec!["tidy_up".into()], false)
+                    {
+                        Ok(fabushi_harness::memory::MemoryAddOutcome::Added { .. }) => {
+                            applied += 1;
+                        }
+                        Ok(fabushi_harness::memory::MemoryAddOutcome::BlockedByReaddGuard { .. }) => {
+                            blocked_by_readd_guard += 1;
+                        }
+                        Err(err) => {
+                            failed += 1;
+                            tracing::warn!(
+                                bot_id = %bot_id,
+                                phase = "bots_tidy_up_apply",
+                                error_code = err.code(),
+                                error = %err,
+                                "Failed applying tidy-up memory fact"
+                            );
+                        }
+                    }
                 }
             }
         }
-        return ok_json(
-            json!({ "outcome": "applied", "bot_id": bot_id, "facts_applied": applied }),
-        );
+        return ok_json(json!({
+            "outcome": "applied",
+            "bot_id": bot_id,
+            "facts_applied": applied,
+            "facts_blocked_by_readd_guard": blocked_by_readd_guard,
+            "facts_failed": failed,
+        }));
     }
     // Honest fail-closed unavailable when no real LLM provider or explicit draft is supplied.
     let dto = FabushiProviderUnavailableDto {
@@ -656,9 +731,21 @@ async fn webhooks_create(
         .unwrap_or("")
         .to_string();
     let name = str_field(&body, &["name"]).unwrap_or("Webhook").to_string();
-    let raw_secret = str_field(&body, &["secret"])
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("whsec_{}", uuid::Uuid::new_v4().simple()));
+    let raw_secret = match body.get("secret") {
+        None | Some(Value::Null) => format!("whsec_{}", uuid::Uuid::new_v4().simple()),
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        Some(other) => {
+            return ops_err(ServerOpsError::InvalidArgument(
+                fabushi_harness::engine::p0::format_actionable_error(
+                    "webhook creation failed",
+                    "secret",
+                    fabushi_harness::engine::p0::json_type_name(other),
+                    "non-empty string signing secret (or omit `secret` to auto-generate one)",
+                    "omit `secret` or pass a non-empty string",
+                ),
+            ));
+        }
+    };
     match ws.ops.bots().create_webhook(bot_id, name, &raw_secret) {
         Ok(rec) => {
             state.register_harness_webhook_owner(rec.id.clone(), auth.user_id);
@@ -1075,10 +1162,23 @@ async fn worktrees_patch(
         Err(r) => return r,
     };
     let label = str_field(&body, &["label"]).map(str::to_string);
-    let port = body
-        .get("proxy_port")
-        .and_then(Value::as_u64)
-        .and_then(|p| u16::try_from(p).ok());
+    let port = match body.get("proxy_port") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64().and_then(|p| u16::try_from(p).ok()) {
+            Some(p) if p >= 1 => Some(p),
+            _ => {
+                return ops_err(ServerOpsError::InvalidArgument(
+                    fabushi_harness::engine::p0::format_actionable_error(
+                        "worktree patch failed",
+                        "proxy_port",
+                        &v.to_string(),
+                        "integer TCP port in 1..=65535",
+                        "pass a valid port such as {\"proxy_port\": 3000} or omit `proxy_port`",
+                    ),
+                ));
+            }
+        },
+    };
     match ws.ops.workspace().patch_worktree(&id, label, port) {
         Ok(wt) => ok_json(wt),
         Err(e) => ops_err(e),
@@ -1228,7 +1328,23 @@ async fn diff_annotations_create(
     let file_path = str_field(&body, &["file_path", "path"])
         .unwrap_or("")
         .to_string();
-    let line = body.get("line").and_then(Value::as_u64).unwrap_or(1) as u32;
+    let line = match body.get("line") {
+        None | Some(Value::Null) => 1u32,
+        Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(n) if n >= 1 => n,
+            _ => {
+                return ops_err(ServerOpsError::InvalidArgument(
+                    fabushi_harness::engine::p0::format_actionable_error(
+                        "diff annotation creation failed",
+                        "line",
+                        &v.to_string(),
+                        "1-indexed positive integer (1..=4294967295)",
+                        "pass e.g. {\"file_path\": \"src/lib.rs\", \"line\": 12, \"comment\": \"...\"}",
+                    ),
+                ));
+            }
+        },
+    };
     let comment = str_field(&body, &["comment", "body"])
         .unwrap_or("")
         .to_string();
@@ -1386,15 +1502,34 @@ async fn relay_register_tool(
         .get("allow_all_folders")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let headers: BTreeMap<String, String> = body
-        .get("headers")
-        .and_then(Value::as_object)
-        .map(|obj| {
-            obj.iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(raw_headers) = body.get("headers") {
+        let Some(obj) = raw_headers.as_object() else {
+            return ops_err(ServerOpsError::InvalidArgument(
+                fabushi_harness::engine::p0::format_actionable_error(
+                    "relay tool registration failed",
+                    "headers",
+                    fabushi_harness::engine::p0::json_type_name(raw_headers),
+                    "JSON object mapping header names to string values",
+                    "pass {\"headers\": {\"X-Api-Version\": \"2025-01\"}}",
+                ),
+            ));
+        };
+        for (k, v) in obj {
+            let Some(s) = v.as_str() else {
+                return ops_err(ServerOpsError::InvalidArgument(
+                    fabushi_harness::engine::p0::format_actionable_error(
+                        "relay tool registration failed",
+                        &format!("headers.{k}"),
+                        fabushi_harness::engine::p0::json_type_name(v),
+                        "string header value",
+                        "ensure every value in `headers` is a JSON string",
+                    ),
+                ));
+            };
+            headers.insert(k.clone(), s.to_string());
+        }
+    }
     let auth_cfg = if headers.is_empty() {
         RelayToolAuth::None
     } else {
@@ -1466,7 +1601,17 @@ async fn relay_revoke(
         Ok(ws) => ws,
         Err(r) => return r,
     };
-    let bot_id = str_field(&body, &["bot_id", "botId"]).unwrap_or("");
+    let Some(bot_id) = str_field(&body, &["bot_id", "botId"]) else {
+        return ops_err(ServerOpsError::InvalidArgument(
+            fabushi_harness::engine::p0::format_actionable_error(
+                "relay revoke failed",
+                "bot_id",
+                "<missing>",
+                "non-empty bot_id string",
+                "pass {\"bot_id\": \"bot_<id>\"}",
+            ),
+        ));
+    };
     ok_json(json!({ "revoked": ws.ops.bots().revoke_relay_bot(bot_id) }))
 }
 
@@ -1493,8 +1638,19 @@ async fn im_link_post(
         Ok(ws) => ws,
         Err(r) => return r,
     };
-    let Some(chat_id) = body.get("chat_id").and_then(Value::as_i64) else {
-        return ops_err(ServerOpsError::InvalidArgument("missing `chat_id`".into()));
+    let Some(chat_id) = body.get("chat_id").and_then(Value::as_i64).filter(|&id| id > 0) else {
+        return ops_err(ServerOpsError::InvalidArgument(
+            fabushi_harness::engine::p0::format_actionable_error(
+                "IM chat link failed",
+                "chat_id",
+                &body
+                    .get("chat_id")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "<missing>".to_string()),
+                "positive integer chat_id (> 0)",
+                "pass {\"chat_id\": 1001}",
+            ),
+        ));
     };
     ws.im_links.write().insert(bot_id.clone(), chat_id);
     ok_json(json!({ "bot_id": bot_id, "chat_id": chat_id, "linked": true }))
@@ -1970,6 +2126,102 @@ mod tests {
         )
         .await;
         assert_eq!(applied.status(), StatusCode::OK);
-        assert_eq!(read_json(applied).await["outcome"], "applied");
+        let applied_json = read_json(applied).await;
+        assert_eq!(applied_json["outcome"], "applied");
+        assert_eq!(applied_json["facts_applied"], 1);
+        assert_eq!(applied_json["facts_failed"], 0);
+    }
+
+    #[tokio::test]
+    async fn p0_request_id_fail_fast_validation_and_acp_malformed_json_fail_closed() {
+        let state = Arc::new(AppState::new(ServerConfig::default()));
+        let app = build_router_with_state(Arc::clone(&state));
+        let auth_hdr = format!(
+            "Bearer {}",
+            issue_test_bearer(&app, "p0_validation_user").await
+        );
+
+        // 1. Auto-generated x-request-id and inbound x-request-id propagation.
+        let r1 = send_req(&app, Method::GET, "/health", None, None).await;
+        assert_eq!(r1.status(), StatusCode::OK);
+        let auto_id = r1
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("auto x-request-id header");
+        assert!(auto_id.starts_with("req_"));
+
+        let custom_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/fabushi/harness/status")
+            .header("authorization", &auth_hdr)
+            .header("x-request-id", "trace-3am-p0-99")
+            .body(Body::empty())
+            .unwrap();
+        let r2 = app.clone().oneshot(custom_req).await.unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(
+            r2.headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("trace-3am-p0-99")
+        );
+
+        // 2. Fail-fast 400 validation with actionable `hint` on invalid worktree port & diff line=0.
+        let bad_port = send_req(
+            &app,
+            Method::PATCH,
+            "/api/v1/fabushi/worktrees/wt_fake",
+            Some(&auth_hdr),
+            Some(r#"{"proxy_port": 99999}"#),
+        )
+        .await;
+        assert_eq!(bad_port.status(), StatusCode::BAD_REQUEST);
+        let bp_json = read_json(bad_port).await;
+        assert_eq!(bp_json["error"]["code"], "invalid_argument");
+        assert!(bp_json["error"]["hint"].as_str().is_some_and(|h| !h.is_empty()));
+
+        let bad_line = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/diff-annotations",
+            Some(&auth_hdr),
+            Some(r#"{"file_path":"src/lib.rs","line":0,"comment":"bad"}"#),
+        )
+        .await;
+        assert_eq!(bad_line.status(), StatusCode::BAD_REQUEST);
+        let bl_json = read_json(bad_line).await;
+        assert!(bl_json["error"]["message"].as_str().unwrap_or("").contains("line"));
+
+        let bad_revoke = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/relay/revoke",
+            Some(&auth_hdr),
+            Some(r#"{}"#),
+        )
+        .await;
+        assert_eq!(bad_revoke.status(), StatusCode::BAD_REQUEST);
+
+        // 3. ACP task approval MUST reject malformed JSON instead of silently approving!
+        let bad_approve = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/tasks/task_malformed/approve",
+            Some(&auth_hdr),
+            Some("{malformed json"),
+        )
+        .await;
+        assert_eq!(bad_approve.status(), StatusCode::BAD_REQUEST);
+        let ba_json = read_json(bad_approve).await;
+        assert_eq!(ba_json["error"], "invalid_json");
+        assert!(ba_json["hint"].as_str().is_some_and(|h| !h.is_empty()));
+
+        // 4. Unauthenticated request returns 401 with actionable `hint` and `x-request-id`.
+        let unauth = send_req(&app, Method::GET, "/api/v1/fabushi/bots", None, None).await;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert!(unauth.headers().get("x-request-id").is_some());
+        let unauth_json = read_json(unauth).await;
+        assert!(unauth_json["hint"].as_str().is_some_and(|h| h.contains("Bearer")));
     }
 }

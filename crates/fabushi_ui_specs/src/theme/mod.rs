@@ -336,7 +336,7 @@ pub fn probe_theme_hot_reload(
 
     {
         let store_handle = watcher.preference_store();
-        let mut guard = store_handle.write();
+        let mut guard = store_handle.write().unwrap_or_else(|e| e.into_inner());
         guard.set_appearance(AppAppearanceMode::Dark)?;
         guard.set_palette(Some(PALETTE_ID.to_string()))?;
     }
@@ -420,7 +420,7 @@ pub fn probe_theme_hot_reload(
                 if watcher.palettes().iter().any(|p| p.id == stem_id) {
                     {
                         let store_handle = watcher.preference_store();
-                        let mut guard = store_handle.write();
+                        let mut guard = store_handle.write().unwrap_or_else(|e| e.into_inner());
                         guard.set_palette(Some(stem_id.to_string()))?;
                     }
                     final_palette_id = stem_id.to_string();

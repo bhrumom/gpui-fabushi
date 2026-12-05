@@ -299,13 +299,14 @@ impl SessionManager {
     ) -> (UserRecord, SessionToken, String) {
         let alipay_key = alipay_user_id.trim().to_string();
 
-        let existing_user_id = self.alipay_index.read().get(&alipay_key).copied();
-        let user = if let Some(uid) = existing_user_id {
-            self.users
-                .read()
-                .get(&uid)
-                .cloned()
-                .expect("User must exist")
+        let existing_user = self
+            .alipay_index
+            .read()
+            .get(&alipay_key)
+            .copied()
+            .and_then(|uid| self.users.read().get(&uid).cloned());
+        let user = if let Some(user) = existing_user {
+            user
         } else {
             let user_id = UserId(self.next_user_id.fetch_add(1, Ordering::SeqCst));
             let username = format!("alipay_user_{}", user_id.raw());

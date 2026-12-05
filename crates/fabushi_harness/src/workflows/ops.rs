@@ -1,6 +1,6 @@
 //! Deterministic zero-token `RunOp` micro-operation execution helpers for [`DurableWorkflowEngine`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
@@ -8,11 +8,13 @@ use crate::workflows::browser_bridge::{
     BrowserRunOutcome, ExecutionSurface, select_browser_route,
 };
 use crate::workflows::expr::{
-    EvalContext, extract_path, navigate_json, redact_secrets_in_value, resolve_template,
-    resolve_value,
+    EvalContext, extract_path, navigate_json, redact_secrets_in_str, redact_secrets_in_value,
+    resolve_template, resolve_value,
 };
 use crate::workflows::model::{DurableWorkflow, RunOp, TakeoverRequest, WorkflowRunState};
 use crate::workflows::runtime::DurableWorkflowEngine;
+
+const MAX_FOREACH_DEPTH: usize = 16;
 
 pub(crate) enum OpOutcome {
     Value(Value),
@@ -30,25 +32,33 @@ impl DurableWorkflowEngine {
         node_id: &str,
         op: &RunOp,
         max_loop_items: usize,
+        loop_depth: usize,
+        remaining_op_budget: &mut usize,
         locals: &mut BTreeMap<String, Value>,
         kv_live: &mut BTreeMap<String, Value>,
         item: Option<&Value>,
         surface: ExecutionSurface,
-        secret_fn: &dyn Fn(&str) -> Option<String>,
+        secret_fn: &(dyn Fn(&str) -> Option<String> + Sync),
         touched_secrets: &mut Vec<String>,
     ) -> Result<OpOutcome, String> {
-        let ctx = EvalContext {
-            trigger: &state.trigger_payload,
-            steps: &state.step_outputs,
-            locals,
-            kv: kv_live,
-            item,
-            secret_resolver: secret_fn,
-        };
+        if *remaining_op_budget == 0 {
+            return Err("Run block exceeded cumulative micro-op execution budget".to_string());
+        }
+        *remaining_op_budget -= 1;
 
         match op {
             RunOp::Transform { value, output_key } => {
-                let resolved = resolve_value(value, &ctx);
+                let resolved = {
+                    let ctx = EvalContext {
+                        trigger: &state.trigger_payload,
+                        steps: &state.step_outputs,
+                        locals,
+                        kv: kv_live,
+                        item,
+                        secret_resolver: secret_fn,
+                    };
+                    resolve_value(value, &ctx)
+                };
                 touched_secrets.extend(resolved.resolved_secrets);
                 if let Some(key) = output_key {
                     locals.insert(key.clone(), resolved.value.clone());
@@ -64,7 +74,17 @@ impl DurableWorkflowEngine {
                     .tool_executor
                     .as_ref()
                     .ok_or_else(|| format!("no ToolExecutor configured for `{tool_name}`"))?;
-                let resolved = resolve_value(args, &ctx);
+                let resolved = {
+                    let ctx = EvalContext {
+                        trigger: &state.trigger_payload,
+                        steps: &state.step_outputs,
+                        locals,
+                        kv: kv_live,
+                        item,
+                        secret_resolver: secret_fn,
+                    };
+                    resolve_value(args, &ctx)
+                };
                 touched_secrets.extend(resolved.resolved_secrets);
                 let result = exec
                     .execute(&state.run_id, tool_name, resolved.value)
@@ -85,19 +105,30 @@ impl DurableWorkflowEngine {
                     .http_client
                     .as_ref()
                     .ok_or_else(|| "no WorkflowHttpClient configured for HttpFetch".to_string())?;
-                let (resolved_url, s1) = resolve_template(url, &ctx);
-                touched_secrets.extend(s1);
-                let mut resolved_headers = BTreeMap::new();
-                for (k, v) in headers {
-                    let (rv, sh) = resolve_template(v, &ctx);
-                    touched_secrets.extend(sh);
-                    resolved_headers.insert(k.clone(), rv);
-                }
-                let resolved_body = body.as_ref().map(|b| {
-                    let r = resolve_value(b, &ctx);
-                    touched_secrets.extend(r.resolved_secrets);
-                    r.value
-                });
+                let (resolved_url, resolved_headers, resolved_body) = {
+                    let ctx = EvalContext {
+                        trigger: &state.trigger_payload,
+                        steps: &state.step_outputs,
+                        locals,
+                        kv: kv_live,
+                        item,
+                        secret_resolver: secret_fn,
+                    };
+                    let (resolved_url, s1) = resolve_template(url, &ctx);
+                    touched_secrets.extend(s1);
+                    let mut resolved_headers = BTreeMap::new();
+                    for (k, v) in headers {
+                        let (rv, sh) = resolve_template(v, &ctx);
+                        touched_secrets.extend(sh);
+                        resolved_headers.insert(k.clone(), rv);
+                    }
+                    let resolved_body = body.as_ref().map(|b| {
+                        let r = resolve_value(b, &ctx);
+                        touched_secrets.extend(r.resolved_secrets);
+                        r.value
+                    });
+                    (resolved_url, resolved_headers, resolved_body)
+                };
                 let result = client
                     .fetch(method, &resolved_url, &resolved_headers, resolved_body.as_ref())
                     .await?;
@@ -111,7 +142,17 @@ impl DurableWorkflowEngine {
                 default,
                 output_key,
             } => {
-                let (resolved_key, s) = resolve_template(key, &ctx);
+                let (resolved_key, s) = {
+                    let ctx = EvalContext {
+                        trigger: &state.trigger_payload,
+                        steps: &state.step_outputs,
+                        locals,
+                        kv: kv_live,
+                        item,
+                        secret_resolver: secret_fn,
+                    };
+                    resolve_template(key, &ctx)
+                };
                 touched_secrets.extend(s);
                 let val = self
                     .store
@@ -124,15 +165,27 @@ impl DurableWorkflowEngine {
                 Ok(OpOutcome::Value(val))
             }
             RunOp::KvSet { key, value } => {
-                let (resolved_key, s) = resolve_template(key, &ctx);
-                touched_secrets.extend(s);
-                let resolved = resolve_value(value, &ctx);
+                let (resolved_key, resolved) = {
+                    let ctx = EvalContext {
+                        trigger: &state.trigger_payload,
+                        steps: &state.step_outputs,
+                        locals,
+                        kv: kv_live,
+                        item,
+                        secret_resolver: secret_fn,
+                    };
+                    let (rk, s) = resolve_template(key, &ctx);
+                    touched_secrets.extend(s);
+                    let r = resolve_value(value, &ctx);
+                    (rk, r)
+                };
                 touched_secrets.extend(resolved.resolved_secrets);
+                let safe_key = redact_secrets_in_str(&resolved_key, touched_secrets);
                 let safe_val = redact_secrets_in_value(&resolved.value, touched_secrets);
                 self.store
-                    .kv_set(&workflow.workflow_id, &resolved_key, &safe_val)
+                    .kv_set(&workflow.workflow_id, &safe_key, &safe_val)
                     .map_err(|e| e.to_string())?;
-                kv_live.insert(resolved_key, safe_val.clone());
+                kv_live.insert(safe_key, safe_val.clone());
                 Ok(OpOutcome::Value(safe_val))
             }
             RunOp::KvDedupe {
@@ -142,45 +195,47 @@ impl DurableWorkflowEngine {
                 max_seen,
                 output_key,
             } => {
-                let mut s = Vec::new();
-                let raw_items =
-                    extract_path(items_expr, &ctx, &mut s).unwrap_or(Value::Array(vec![]));
-                touched_secrets.extend(s);
+                let raw_items = {
+                    let ctx = EvalContext {
+                        trigger: &state.trigger_payload,
+                        steps: &state.step_outputs,
+                        locals,
+                        kv: kv_live,
+                        item,
+                        secret_resolver: secret_fn,
+                    };
+                    let mut s = Vec::new();
+                    let raw =
+                        extract_path(items_expr, &ctx, &mut s).unwrap_or(Value::Array(vec![]));
+                    touched_secrets.extend(s);
+                    raw
+                };
                 let items = raw_items
                     .as_array()
                     .ok_or_else(|| format!("KvDedupe `{items_expr}` did not evaluate to an array"))?;
 
-                let mut seen_list: Vec<String> = self
-                    .store
-                    .kv_get(&workflow.workflow_id, state_key)
-                    .map_err(|e| e.to_string())?
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
-                let mut seen_set: HashSet<String> = seen_list.iter().cloned().collect();
+                let candidate_ids: Vec<String> = items
+                    .iter()
+                    .map(|entry| {
+                        navigate_json(entry, id_path)
+                            .map(|v| match v {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            })
+                            .unwrap_or_else(|| entry.to_string())
+                    })
+                    .collect();
 
-                let mut unseen = Vec::new();
-                for entry in items {
-                    let id_str = navigate_json(entry, id_path)
-                        .map(|v| match v {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        })
-                        .unwrap_or_else(|| entry.to_string());
-                    if seen_set.insert(id_str.clone()) {
-                        seen_list.push(id_str);
-                        unseen.push(entry.clone());
-                    }
-                }
-                if seen_list.len() > *max_seen && *max_seen > 0 {
-                    let drop_count = seen_list.len() - *max_seen;
-                    seen_list.drain(0..drop_count);
-                }
-                let seen_json = serde_json::to_value(&seen_list).map_err(|e| e.to_string())?;
-                self.store
-                    .kv_set(&workflow.workflow_id, state_key, &seen_json)
+                let (unseen_indices, seen_json) = self
+                    .store
+                    .kv_dedupe_atomic(&workflow.workflow_id, state_key, &candidate_ids, *max_seen)
                     .map_err(|e| e.to_string())?;
                 kv_live.insert(state_key.clone(), seen_json);
 
+                let unseen: Vec<Value> = unseen_indices
+                    .into_iter()
+                    .filter_map(|idx| items.get(idx).cloned())
+                    .collect();
                 let out = Value::Array(unseen);
                 locals.insert(output_key.clone(), out.clone());
                 Ok(OpOutcome::Value(out))
@@ -190,10 +245,26 @@ impl DurableWorkflowEngine {
                 body,
                 output_key,
             } => {
-                let mut s = Vec::new();
-                let raw_items =
-                    extract_path(items_expr, &ctx, &mut s).unwrap_or(Value::Array(vec![]));
-                touched_secrets.extend(s);
+                if loop_depth >= MAX_FOREACH_DEPTH {
+                    return Err(format!(
+                        "ForEach nesting depth exceeded maximum ({MAX_FOREACH_DEPTH})"
+                    ));
+                }
+                let raw_items = {
+                    let ctx = EvalContext {
+                        trigger: &state.trigger_payload,
+                        steps: &state.step_outputs,
+                        locals,
+                        kv: kv_live,
+                        item,
+                        secret_resolver: secret_fn,
+                    };
+                    let mut s = Vec::new();
+                    let raw =
+                        extract_path(items_expr, &ctx, &mut s).unwrap_or(Value::Array(vec![]));
+                    touched_secrets.extend(s);
+                    raw
+                };
                 let items = raw_items
                     .as_array()
                     .ok_or_else(|| format!("ForEach `{items_expr}` did not evaluate to an array"))?
@@ -216,6 +287,8 @@ impl DurableWorkflowEngine {
                             node_id,
                             sub_op,
                             max_loop_items,
+                            loop_depth + 1,
+                            remaining_op_budget,
                             locals,
                             kv_live,
                             Some(elem),
@@ -255,12 +328,23 @@ impl DurableWorkflowEngine {
                     "no WorkflowBrowserBackend configured for BrowserScript".to_string()
                 })?;
 
-                let mut resolved_params = BTreeMap::new();
-                for (k, v) in params {
-                    let (rv, s) = resolve_template(v, &ctx);
-                    touched_secrets.extend(s);
-                    resolved_params.insert(k.clone(), rv);
-                }
+                let resolved_params = {
+                    let ctx = EvalContext {
+                        trigger: &state.trigger_payload,
+                        steps: &state.step_outputs,
+                        locals,
+                        kv: kv_live,
+                        item,
+                        secret_resolver: secret_fn,
+                    };
+                    let mut out_params = BTreeMap::new();
+                    for (k, v) in params {
+                        let (rv, s) = resolve_template(v, &ctx);
+                        touched_secrets.extend(s);
+                        out_params.insert(k.clone(), rv);
+                    }
+                    out_params
+                };
 
                 match backend
                     .run_script(&state.run_id, node_id, resolved_route, app, &resolved_params)
@@ -285,7 +369,17 @@ impl DurableWorkflowEngine {
                 duration_ms: *duration_ms,
             }),
             RunOp::WaitEvent { event_key } => {
-                let (resolved_key, s) = resolve_template(event_key, &ctx);
+                let (resolved_key, s) = {
+                    let ctx = EvalContext {
+                        trigger: &state.trigger_payload,
+                        steps: &state.step_outputs,
+                        locals,
+                        kv: kv_live,
+                        item,
+                        secret_resolver: secret_fn,
+                    };
+                    resolve_template(event_key, &ctx)
+                };
                 touched_secrets.extend(s);
                 Ok(OpOutcome::PauseEvent {
                     event_key: resolved_key,

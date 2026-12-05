@@ -5,12 +5,11 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread;
 use std::time::Duration;
 
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use super::oklab::is_valid_app_font_family;
@@ -383,7 +382,7 @@ impl WatcherSharedState {
     fn handle_directory_scan(&self) -> Vec<AppThemePalette> {
         let next = read_theme_palettes_dir(&self.dir);
         let (changed, effective) = {
-            let mut guard = self.store.write();
+            let mut guard = self.store.write().unwrap_or_else(|e| e.into_inner());
             let changed = guard.refresh_palettes_with(next.clone());
             let effective = guard.effective_palette();
             (changed, effective)
@@ -454,16 +453,25 @@ impl ThemeDirectoryWatcher {
             .watch(&themes_dir, RecursiveMode::NonRecursive)
             .map_err(|e| e.to_string())?;
 
-        *shared.watcher.lock() = Some(watcher);
+        *shared.watcher.lock().unwrap_or_else(|e| e.into_inner()) = Some(watcher);
         Ok(Self { shared })
     }
 
     pub fn palettes(&self) -> Vec<AppThemePalette> {
-        self.shared.store.read().palettes().to_vec()
+        self.shared
+            .store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .palettes()
+            .to_vec()
     }
 
     pub fn effective_palette(&self) -> OpenBotPalette {
-        self.shared.store.read().effective_palette()
+        self.shared
+            .store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .effective_palette()
     }
 
     pub fn preference_store(&self) -> Arc<RwLock<AppearancePreferenceStore>> {
@@ -480,6 +488,6 @@ impl ThemeDirectoryWatcher {
 
     pub fn stop(&self) {
         self.shared.generation.fetch_add(1, Ordering::AcqRel);
-        *self.shared.watcher.lock() = None;
+        *self.shared.watcher.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }

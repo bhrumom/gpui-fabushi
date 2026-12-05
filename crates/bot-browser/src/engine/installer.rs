@@ -905,7 +905,16 @@ pub async fn fetch_engine_index(
     client: &reqwest::Client,
     source_url: &str,
 ) -> Result<EngineIndex, Fault> {
+    const MAX_ENGINE_INDEX_BYTES: usize = 1024 * 1024;
     if let Some(local_path) = source_url.strip_prefix("file://") {
+        let meta = tokio::fs::metadata(local_path)
+            .await
+            .map_err(|e| Fault::Write(format!("stat local index {local_path}: {e}")))?;
+        if meta.len() > MAX_ENGINE_INDEX_BYTES as u64 {
+            return Err(Fault::Unexpected {
+                host: "local".into(),
+            });
+        }
         let raw = tokio::fs::read_to_string(local_path)
             .await
             .map_err(|e| Fault::Write(format!("read local index {local_path}: {e}")))?;
@@ -915,6 +924,7 @@ pub async fn fetch_engine_index(
     let host = host_of_url(source_url);
     let resp = client
         .get(source_url)
+        .timeout(std::time::Duration::from_secs(15))
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
@@ -935,9 +945,29 @@ pub async fn fetch_engine_index(
             status: status.as_u16(),
         });
     }
-    resp.json::<EngineIndex>()
-        .await
-        .map_err(|_| Fault::Unexpected { host })
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_ENGINE_INDEX_BYTES as u64)
+    {
+        return Err(Fault::Unexpected { host });
+    }
+    let mut body = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) =
+        tokio::time::timeout(std::time::Duration::from_secs(15), stream.next())
+            .await
+            .map_err(|_| Fault::Unreachable {
+                host: host.clone(),
+                why: NetFaultKind::TimedOut,
+            })?
+    {
+        let chunk = chunk_res.map_err(|e| classify_reqwest_error(host.clone(), &e))?;
+        if body.len().saturating_add(chunk.len()) > MAX_ENGINE_INDEX_BYTES {
+            return Err(Fault::Unexpected { host });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<EngineIndex>(&body).map_err(|_| Fault::Unexpected { host })
 }
 
 /// Validates that an archive entry path has zero path-traversal components (`..`, root, prefix).
@@ -1139,6 +1169,7 @@ where
     let target_key = current_target_key().ok_or(Fault::NotPublished)?;
     let client = reqwest::Client::builder()
         .user_agent(format!("Fabushi-Desktop/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| Fault::Launch(e.to_string()))?;
 
@@ -1248,7 +1279,22 @@ where
         };
 
         let mut stream = resp.bytes_stream();
-        while let Some(chunk_res) = stream.next().await {
+        while let Some(chunk_res) =
+            tokio::time::timeout(std::time::Duration::from_secs(45), stream.next())
+                .await
+                .map_err(|_| {
+                    tracing::warn!(
+                        phase = "engine_download_chunk",
+                        downloaded_bytes = downloaded,
+                        total_bytes = ?effective_total,
+                        "CEF engine artifact download stalled for 45s"
+                    );
+                    Fault::Interrupted {
+                        have: downloaded,
+                        total: effective_total.unwrap_or(downloaded),
+                    }
+                })?
+        {
             let chunk = chunk_res.map_err(|_| Fault::Interrupted {
                 have: downloaded,
                 total: effective_total.unwrap_or(downloaded),

@@ -12,22 +12,40 @@ use uuid::Uuid;
 /// Errors raised by DAG validation, generation fencing, and mailbox routing.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DagError {
-    #[error("DAG task ID cannot be empty")]
+    #[error(
+        "DAG run_id cannot be empty or contain control characters. Fix: pass a non-empty run identifier such as `run_01`"
+    )]
+    InvalidRunId,
+    #[error(
+        "DAG task_id cannot be empty. Fix: assign a unique non-empty `task_id` (e.g. `step_1`) to every DagTaskSpec"
+    )]
     EmptyTaskId,
-    #[error("duplicate DAG task ID `{task_id}`")]
+    #[error(
+        "duplicate DAG task_id `{task_id}`. Fix: ensure every DagTaskSpec in the plan uses a distinct `task_id`"
+    )]
     DuplicateTaskId { task_id: String },
-    #[error("DAG task `{task_id}` depends on unknown task `{missing_dep}`")]
+    #[error(
+        "DAG task `{task_id}` depends on unknown task `{missing_dep}`. Fix: add a DagTaskSpec with `task_id: \"{missing_dep}\"` or remove it from `{task_id}.dependencies`"
+    )]
     MissingDependency {
         task_id: String,
         missing_dep: String,
     },
-    #[error("DAG contains a dependency cycle involving: {cycle_nodes:?}")]
+    #[error(
+        "DAG contains a dependency cycle involving: {cycle_nodes:?}. Fix: break the cyclic edge so dependencies form a strictly acyclic graph"
+    )]
     CycleDetected { cycle_nodes: Vec<String> },
-    #[error("DAG task `{task_id}` not found")]
+    #[error(
+        "DAG task `{task_id}` not found in plan. Fix: verify `task_id` matches a task registered in DagExecutionPlan::build"
+    )]
     TaskNotFound { task_id: String },
-    #[error("stale consumer_generation fence: got {received}, current is {current}")]
+    #[error(
+        "stale consumer_generation fence: received {received}, current is {current}. Fix: discard stale worker output or re-dispatch under generation {current}"
+    )]
     StaleGeneration { received: u64, current: u64 },
-    #[error("invalid task state transition for `{task_id}` from {from:?}")]
+    #[error(
+        "invalid task state transition for `{task_id}` from {from:?}. Fix: only Pending tasks can start/skip and only Running tasks can complete/fail"
+    )]
     InvalidStateTransition {
         task_id: String,
         from: DagTaskStatus,
@@ -88,6 +106,11 @@ pub struct DagExecutionPlan {
 impl DagExecutionPlan {
     /// Builds and topologically validates an acyclic execution plan (rejecting missing deps & cycles).
     pub fn build(run_id: impl Into<String>, specs: Vec<DagTaskSpec>) -> Result<Self, DagError> {
+        let run_id_raw = run_id.into();
+        let run_id_clean = run_id_raw.trim().to_string();
+        if run_id_clean.is_empty() || run_id_clean.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(DagError::InvalidRunId);
+        }
         let mut nodes = BTreeMap::new();
         for spec in specs {
             let id = spec.task_id.trim().to_string();
@@ -169,7 +192,7 @@ impl DagExecutionPlan {
         }
 
         Ok(Self {
-            run_id: run_id.into(),
+            run_id: run_id_clean,
             consumer_generation: 1,
             nodes,
             topo_order,
@@ -354,6 +377,14 @@ impl DagExecutionPlan {
 
     fn check_generation(&self, received: u64) -> Result<(), DagError> {
         if received != self.consumer_generation {
+            tracing::warn!(
+                run_id = %self.run_id,
+                received_generation = received,
+                current_generation = self.consumer_generation,
+                phase = "dag_generation_fence",
+                error_code = "dag_stale_generation",
+                "Rejected stale DAG worker generation update"
+            );
             return Err(DagError::StaleGeneration {
                 received,
                 current: self.consumer_generation,
@@ -388,6 +419,9 @@ pub struct MailboxMessage {
     pub created_at_ms: i64,
 }
 
+const MAX_INBOX_MESSAGES_PER_RECIPIENT: usize = 1_024;
+const MAX_TRACKED_MAILBOX_RUNS: usize = 512;
+
 /// Thread-safe generation-fenced mailbox for coordinator <-> worker communication.
 #[derive(Debug, Default)]
 pub struct AgentMailbox {
@@ -403,6 +437,17 @@ impl AgentMailbox {
     /// Advances the minimum accepted `consumer_generation` for `run_id`.
     pub fn set_run_generation(&self, run_id: &str, generation: u64) {
         let mut guard = self.min_generation.lock();
+        if !guard.contains_key(run_id) && guard.len() >= MAX_TRACKED_MAILBOX_RUNS {
+            if let Some(evict_key) = guard.keys().next().cloned() {
+                guard.remove(&evict_key);
+                tracing::warn!(
+                    evicted_run_id = %evict_key,
+                    phase = "mailbox_generation",
+                    error_code = "mailbox_run_table_evicted",
+                    "Evicted oldest mailbox generation fence at capacity"
+                );
+            }
+        }
         let entry = guard.entry(run_id.to_string()).or_insert(generation);
         if generation > *entry {
             *entry = generation;
@@ -419,39 +464,68 @@ impl AgentMailbox {
         kind: MailboxMessageKind,
         payload: Value,
     ) -> Result<MailboxMessage, DagError> {
+        if run_id.trim().is_empty() {
+            return Err(DagError::InvalidRunId);
+        }
         let current = *self.min_generation.lock().get(run_id).unwrap_or(&1);
         if consumer_generation < current {
+            tracing::warn!(
+                run_id = %run_id,
+                received_generation = consumer_generation,
+                current_generation = current,
+                phase = "mailbox_send",
+                error_code = "mailbox_stale_generation",
+                "Rejected stale-generation mailbox message"
+            );
             return Err(DagError::StaleGeneration {
                 received: consumer_generation,
                 current,
             });
         }
         let recipient = to.into();
+        let sender = from.into();
         let msg = MailboxMessage {
             message_id: format!("mbx_{}", Uuid::new_v4().simple()),
             run_id: run_id.to_string(),
-            from: from.into(),
+            from: sender,
             to: recipient.clone(),
             consumer_generation,
             kind,
             payload,
             created_at_ms: Utc::now().timestamp_millis(),
         };
-        self.inboxes
-            .lock()
-            .entry((run_id.to_string(), recipient))
-            .or_default()
-            .push_back(msg.clone());
+        let mut guard = self.inboxes.lock();
+        let queue = guard
+            .entry((run_id.to_string(), recipient.clone()))
+            .or_default();
+        if queue.len() >= MAX_INBOX_MESSAGES_PER_RECIPIENT {
+            queue.pop_front();
+            tracing::warn!(
+                run_id = %run_id,
+                recipient = %recipient,
+                cap = MAX_INBOX_MESSAGES_PER_RECIPIENT,
+                phase = "mailbox_send",
+                error_code = "mailbox_inbox_overflow",
+                "Evicted oldest mailbox message to preserve bounded memory"
+            );
+        }
+        queue.push_back(msg.clone());
         Ok(msg)
     }
 
-    /// Drains all unread messages delivered to `recipient` for `run_id`.
+    /// Drains all unread messages delivered to `recipient` for `run_id` and reclaims the map entry.
     pub fn drain_inbox(&self, run_id: &str, recipient: &str) -> Vec<MailboxMessage> {
         let mut guard = self.inboxes.lock();
         guard
-            .get_mut(&(run_id.to_string(), recipient.to_string()))
-            .map(|q| q.drain(..).collect())
+            .remove(&(run_id.to_string(), recipient.to_string()))
+            .map(|q| q.into_iter().collect())
             .unwrap_or_default()
+    }
+
+    /// Reclaims all remaining mailbox state and generation fences for a finished `run_id`.
+    pub fn clear_run(&self, run_id: &str) {
+        self.min_generation.lock().remove(run_id);
+        self.inboxes.lock().retain(|(rid, _), _| rid != run_id);
     }
 }
 

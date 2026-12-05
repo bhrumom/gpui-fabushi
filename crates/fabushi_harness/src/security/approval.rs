@@ -31,18 +31,25 @@ pub const UNTRUSTED_ARG_TRUST_FIELDS: &[&str] = &[
     "agentsCreditsAllowed",
 ];
 
-/// Shells and interpreters that can execute arbitrary sub-commands and therefore
-/// must never receive a first-token `AllowSession` generalization rule.
+/// Shells, interpreters, and command wrappers that can execute arbitrary sub-commands and
+/// therefore must never receive a first-token `AllowSession` generalization rule.
 pub const FORBIDDEN_PREFIX_BINARIES: &[&str] = &[
     "sh",
     "bash",
+    "rbash",
     "zsh",
     "dash",
+    "ash",
     "ksh",
+    "mksh",
+    "csh",
+    "tcsh",
     "fish",
+    "busybox",
     "cmd",
     "powershell",
     "pwsh",
+    "wsl",
     "python",
     "python3",
     "node",
@@ -52,6 +59,9 @@ pub const FORBIDDEN_PREFIX_BINARIES: &[&str] = &[
     "perl",
     "php",
     "lua",
+    "expect",
+    "tclsh",
+    "osascript",
     "env",
     "sudo",
     "doas",
@@ -59,8 +69,17 @@ pub const FORBIDDEN_PREFIX_BINARIES: &[&str] = &[
     "xargs",
     "eval",
     "exec",
+    "source",
+    ".",
+    "command",
+    "builtin",
     "nohup",
     "timeout",
+    "time",
+    "nice",
+    "ionice",
+    "setsid",
+    "stdbuf",
     "awk",
     "sed",
     "find",
@@ -89,11 +108,24 @@ const DANGEROUS_GIT_FLAG_PREFIXES: &[&str] = &[
     "--exec-path",
     "--git-dir",
     "--work-tree",
+    "--config",
     "--config-env",
     "--paginate",
+    "--no-index",
+    "--upload-pack",
+    "--receive-pack",
+];
+
+const DANGEROUS_READONLY_FILE_FLAGS: &[&str] = &[
+    "--files-from",
+    "--files0-from",
+    "--magic-file",
+    "--from-file",
 ];
 
 const SHELL_METACHAR_SEQS: &[&str] = &[";", "|", "&", ">", "<", "`", "$(", "${", "\n", "\r", "\0"];
+
+const MAX_SANITIZE_JSON_DEPTH: usize = 128;
 
 /// Errors returned when registering an unsafe approval rule.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -140,25 +172,62 @@ pub struct SanitizedArguments {
 
 /// Computes a deterministic SHA-256 hex digest of a JSON value with recursively sorted object keys.
 pub fn canonical_args_sha256(args: &Value) -> String {
-    let canonical = canonicalize_json(args);
-    let encoded = serde_json::to_vec(&canonical).unwrap_or_default();
-    let digest = Sha256::digest(&encoded);
-    hex::encode(digest)
+    let mut hasher = Sha256::new();
+    hash_canonical_json(args, &mut hasher);
+    hex::encode(hasher.finalize())
 }
 
-fn canonicalize_json(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let sorted: BTreeMap<&String, Value> =
-                map.iter().map(|(k, v)| (k, canonicalize_json(v))).collect();
-            let mut out = serde_json::Map::with_capacity(sorted.len());
-            for (k, v) in sorted {
-                out.insert(k.clone(), v);
+/// Streams canonical sorted-key JSON directly into `hasher` using an explicit heap stack
+/// (producing byte-identical hashes to `serde_json::to_vec(&canonicalize_json(args))` without
+/// risking stack overflow on deeply nested adversarial inputs).
+fn hash_canonical_json(root: &Value, hasher: &mut Sha256) {
+    enum Frame<'a> {
+        Val(&'a Value),
+        Raw(&'static [u8]),
+        JsonStr(&'a str),
+    }
+
+    let mut stack: Vec<Frame<'_>> = vec![Frame::Val(root)];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Raw(bytes) => hasher.update(bytes),
+            Frame::JsonStr(s) => {
+                if let Ok(encoded) = serde_json::to_vec(s) {
+                    hasher.update(&encoded);
+                }
             }
-            Value::Object(out)
+            Frame::Val(Value::Object(map)) => {
+                let sorted: Vec<(&String, &Value)> = {
+                    let btree: BTreeMap<&String, &Value> = map.iter().collect();
+                    btree.into_iter().collect()
+                };
+                stack.push(Frame::Raw(b"}"));
+                for (idx, (k, v)) in sorted.into_iter().enumerate().rev() {
+                    stack.push(Frame::Val(v));
+                    stack.push(Frame::Raw(b":"));
+                    stack.push(Frame::JsonStr(k));
+                    if idx > 0 {
+                        stack.push(Frame::Raw(b","));
+                    }
+                }
+                stack.push(Frame::Raw(b"{"));
+            }
+            Frame::Val(Value::Array(items)) => {
+                stack.push(Frame::Raw(b"]"));
+                for (idx, item) in items.iter().enumerate().rev() {
+                    stack.push(Frame::Val(item));
+                    if idx > 0 {
+                        stack.push(Frame::Raw(b","));
+                    }
+                }
+                stack.push(Frame::Raw(b"["));
+            }
+            Frame::Val(primitive) => {
+                if let Ok(encoded) = serde_json::to_vec(primitive) {
+                    hasher.update(&encoded);
+                }
+            }
         }
-        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
-        other => other.clone(),
     }
 }
 
@@ -177,16 +246,33 @@ fn is_untrusted_trust_field(key: &str) -> bool {
 }
 
 /// Recursively removes all trust-claim fields from untrusted LLM tool arguments.
+///
+/// Prunes subtrees exceeding `MAX_SANITIZE_JSON_DEPTH` fail-closed so adversarial nesting
+/// can neither overflow the call stack nor smuggle uninspected trust fields.
 pub fn sanitize_tool_arguments(args: &Value) -> SanitizedArguments {
     let mut stripped = Vec::new();
-    let cleaned = sanitize_value_rec(args, "", &mut stripped);
+    let cleaned = sanitize_value_rec(args, "", 0, &mut stripped);
     SanitizedArguments {
         value: cleaned,
         stripped_fields: stripped,
     }
 }
 
-fn sanitize_value_rec(value: &Value, path_prefix: &str, stripped: &mut Vec<String>) -> Value {
+fn sanitize_value_rec(
+    value: &Value,
+    path_prefix: &str,
+    depth: usize,
+    stripped: &mut Vec<String>,
+) -> Value {
+    if depth >= MAX_SANITIZE_JSON_DEPTH {
+        let label = if path_prefix.is_empty() {
+            "<max_depth_pruned>".to_string()
+        } else {
+            format!("{path_prefix}.<max_depth_pruned>")
+        };
+        stripped.push(label);
+        return Value::Null;
+    }
     match value {
         Value::Object(map) => {
             let mut clean = serde_json::Map::with_capacity(map.len());
@@ -199,7 +285,10 @@ fn sanitize_value_rec(value: &Value, path_prefix: &str, stripped: &mut Vec<Strin
                 if is_untrusted_trust_field(key) {
                     stripped.push(full_path);
                 } else {
-                    clean.insert(key.clone(), sanitize_value_rec(val, &full_path, stripped));
+                    clean.insert(
+                        key.clone(),
+                        sanitize_value_rec(val, &full_path, depth + 1, stripped),
+                    );
                 }
             }
             Value::Object(clean)
@@ -210,13 +299,22 @@ fn sanitize_value_rec(value: &Value, path_prefix: &str, stripped: &mut Vec<Strin
                 .enumerate()
                 .map(|(idx, item)| {
                     let elem_path = format!("{path_prefix}[{idx}]");
-                    sanitize_value_rec(item, &elem_path, stripped)
+                    sanitize_value_rec(item, &elem_path, depth + 1, stripped)
                 })
                 .collect();
             Value::Array(cleaned)
         }
         other => other.clone(),
     }
+}
+
+/// Returns `true` if the leading token of `command` is a shell environment assignment (`KEY=VAL`).
+fn has_leading_env_assignment(command: &str) -> bool {
+    let Some(first) = command.split_whitespace().next() else {
+        return false;
+    };
+    let trimmed = first.trim_matches(|c| c == '"' || c == '\'');
+    trimmed.contains('=')
 }
 
 /// Extracts and normalizes the command's executable basename (lowercased, `.exe`/`.cmd`/`.bat` stripped).
@@ -246,6 +344,9 @@ pub fn extract_command_binary(command: &str) -> Option<String> {
 /// Returns `true` if `binary` is a shell or interpreter forbidden from first-token generalization.
 pub fn is_forbidden_prefix_binary(binary: &str) -> bool {
     let clean = binary.trim().to_ascii_lowercase();
+    if clean.contains('=') {
+        return true;
+    }
     if FORBIDDEN_PREFIX_BINARIES.contains(&clean.as_str()) {
         return true;
     }
@@ -261,10 +362,17 @@ pub fn is_forbidden_prefix_binary(binary: &str) -> bool {
 }
 
 fn find_shell_metachar(command: &str) -> Option<&'static str> {
-    SHELL_METACHAR_SEQS
+    if let Some(seq) = SHELL_METACHAR_SEQS
         .iter()
         .copied()
         .find(|seq| command.contains(seq))
+    {
+        return Some(seq);
+    }
+    if command.chars().any(char::is_control) {
+        return Some("<control>");
+    }
+    None
 }
 
 /// Returns `true` iff `command` is on the explicit safe read-only allowlist (without arbitrary
@@ -280,7 +388,10 @@ pub fn is_safe_readonly_command(command: &str) -> bool {
 /// of the canonicalized `allowed_roots` (rejecting symlinks/traversal/globs/tilde escapes).
 pub fn is_safe_readonly_command_in_workspace(command: &str, allowed_roots: &[PathBuf]) -> bool {
     let trimmed = command.trim();
-    if trimmed.is_empty() || find_shell_metachar(trimmed).is_some() {
+    if trimmed.is_empty()
+        || find_shell_metachar(trimmed).is_some()
+        || has_leading_env_assignment(trimmed)
+    {
         return false;
     }
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
@@ -288,6 +399,9 @@ pub fn is_safe_readonly_command_in_workspace(command: &str, allowed_roots: &[Pat
         return false;
     };
     if SAFE_READONLY_INFO_CMDS.contains(&binary.as_str()) {
+        if binary == "date" && has_dangerous_date_flags(&tokens[1..]) {
+            return false;
+        }
         return true;
     }
     if binary == "git" {
@@ -308,18 +422,64 @@ pub fn is_safe_readonly_command_in_workspace(command: &str, allowed_roots: &[Pat
     false
 }
 
+fn has_dangerous_date_flags(args: &[&str]) -> bool {
+    for raw in args {
+        let lower = raw
+            .trim_matches(|c| c == '"' || c == '\'')
+            .to_ascii_lowercase();
+        if lower == "-f"
+            || lower.starts_with("-f")
+            || lower == "--file"
+            || lower.starts_with("--file=")
+            || lower == "-s"
+            || lower.starts_with("-s")
+            || lower == "--set"
+            || lower.starts_with("--set=")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn has_dangerous_git_flags(args: &[&str]) -> bool {
     for raw in args {
         let lower = raw
             .trim_matches(|c| c == '"' || c == '\'')
             .to_ascii_lowercase();
-        if lower == "-c" || lower.starts_with("-c=") {
+        if lower == "-c" || lower.starts_with("-c") {
             return true;
         }
         if DANGEROUS_GIT_FLAG_PREFIXES
             .iter()
             .any(|flag| lower == *flag || lower.starts_with(&format!("{flag}=")))
         {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_dangerous_readonly_file_flag(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    if DANGEROUS_READONLY_FILE_FLAGS
+        .iter()
+        .any(|flag| lower == *flag || lower.starts_with(&format!("{flag}=")))
+    {
+        return true;
+    }
+    // Block short flags that read paths/magic files or dereference symlinks (-f, -m, -F, -L).
+    if lower == "-f"
+        || lower.starts_with("-f")
+        || lower == "-m"
+        || lower.starts_with("-m")
+        || (!tok.starts_with("--") && tok.contains('L'))
+    {
+        return true;
+    }
+    // Block any `--opt=value` carrying a path separator, tilde, or parent traversal.
+    if let Some((_, val)) = tok.split_once('=') {
+        if val.contains('/') || val.contains('\\') || val.starts_with('~') || val.contains("..") {
             return true;
         }
     }
@@ -350,6 +510,9 @@ fn all_readonly_file_args_within_roots(
             continue;
         }
         if !after_double_dash && tok.starts_with('-') {
+            if is_dangerous_readonly_file_flag(tok) {
+                return false;
+            }
             continue;
         }
         // Reject shell globs, tilde expansion, or raw `..` traversal in auto-approved commands.
@@ -364,26 +527,35 @@ fn all_readonly_file_args_within_roots(
             return false;
         }
         saw_path_arg = true;
-        let resolved = if candidate.is_absolute() {
-            let Ok(canon) = std::fs::canonicalize(candidate) else {
+        if candidate.is_absolute() {
+            let Ok(resolved) = std::fs::canonicalize(candidate) else {
                 return false;
             };
-            canon
-        } else {
-            // Relative path must resolve cleanly inside at least one allowed root.
-            let Some(matched) = canonical_roots
+            if !canonical_roots
                 .iter()
-                .find_map(|root| std::fs::canonicalize(root.join(candidate)).ok())
-            else {
+                .any(|root| resolved.starts_with(root))
+            {
                 return false;
-            };
-            matched
-        };
-        if !canonical_roots
-            .iter()
-            .any(|root| resolved.starts_with(root))
-        {
-            return false;
+            }
+        } else {
+            // Relative path must exist under at least one allowed root, and EVERY allowed root
+            // containing that relative path (or symlink) must canonicalize inside allowed_roots.
+            let mut matched_any = false;
+            for root in &canonical_roots {
+                let joined = root.join(candidate);
+                if std::fs::symlink_metadata(&joined).is_ok() {
+                    let Ok(resolved) = std::fs::canonicalize(&joined) else {
+                        return false;
+                    };
+                    if !canonical_roots.iter().any(|r| resolved.starts_with(r)) {
+                        return false;
+                    }
+                    matched_any = true;
+                }
+            }
+            if !matched_any {
+                return false;
+            }
         }
     }
     saw_path_arg || (allow_no_path_args && args.iter().all(|a| a.starts_with('-')))
@@ -427,7 +599,8 @@ impl ApprovalLedger {
             args_sha256: digest.clone(),
         };
         let mut inner = self.inner.lock();
-        *inner.single_use_approvals.entry(key).or_insert(0) += 1;
+        let slot = inner.single_use_approvals.entry(key).or_insert(0);
+        *slot = slot.saturating_add(1);
         digest
     }
 
@@ -444,7 +617,7 @@ impl ApprovalLedger {
     }
 
     /// Grants a session-scoped command-prefix approval ONLY for non-shell, non-interpreter
-    /// binaries without shell metacharacters.
+    /// binaries without shell metacharacters or leading environment assignments.
     pub fn grant_session_command_prefix(
         &self,
         session_id: &str,
@@ -458,6 +631,12 @@ impl ApprovalLedger {
         if let Some(meta) = find_shell_metachar(trimmed) {
             return Err(ApprovalPolicyError::ShellMetacharacterForbidden {
                 token: meta.to_string(),
+            });
+        }
+        if has_leading_env_assignment(trimmed) {
+            let head = trimmed.split_whitespace().next().unwrap_or(trimmed);
+            return Err(ApprovalPolicyError::ShellPrefixGeneralizationForbidden {
+                binary: head.to_string(),
             });
         }
         let binary = extract_command_binary(trimmed).ok_or(ApprovalPolicyError::EmptyCommand)?;
@@ -521,8 +700,8 @@ impl ApprovalLedger {
                 return ApprovalCheckResult::ApprovedSafeReadOnly { command_head: head };
             }
 
-            // 4. Non-shell session prefix approval (re-verified for no metacharacters / non-shell).
-            if find_shell_metachar(cmd).is_none() {
+            // 4. Non-shell session prefix approval (re-verified for no metacharacters, no env prefix, non-shell).
+            if find_shell_metachar(cmd).is_none() && !has_leading_env_assignment(cmd) {
                 if let Some(bin) = extract_command_binary(cmd) {
                     if !is_forbidden_prefix_binary(&bin)
                         && inner
@@ -565,218 +744,5 @@ impl ApprovalLedger {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    use std::sync::{Arc, Barrier};
-
-    #[test]
-    fn approve_once_is_atomically_consumed_and_never_persists_to_session() {
-        let ledger = ApprovalLedger::new();
-        let args_a = json!({"cmd": "rm -rf build", "timeout": 30});
-        // Different key order must hash to the same canonical digest.
-        let args_a_reordered = json!({"timeout": 30, "cmd": "rm -rf build"});
-        let args_b = json!({"cmd": "rm -rf /", "timeout": 30});
-
-        ledger.grant_once("s1", "terminal", &args_a);
-        assert_eq!(ledger.pending_single_use_count("s1"), 1);
-
-        // Unapproved different args must be rejected without consuming the grant.
-        let miss = ledger.check_and_consume("s1", "terminal", &args_b, Some("rm -rf /"));
-        assert!(!miss.is_approved());
-        assert_eq!(ledger.pending_single_use_count("s1"), 1);
-
-        // First matching call consumes the single-use entry.
-        let first =
-            ledger.check_and_consume("s1", "terminal", &args_a_reordered, Some("rm -rf build"));
-        assert!(matches!(
-            first,
-            ApprovalCheckResult::ApprovedOnceConsumed { .. }
-        ));
-        assert_eq!(ledger.pending_single_use_count("s1"), 0);
-
-        // Second identical call MUST require approval again.
-        let second = ledger.check_and_consume("s1", "terminal", &args_a, Some("rm -rf build"));
-        assert!(!second.is_approved());
-    }
-
-    #[test]
-    fn concurrent_approve_once_grants_exactly_one_caller() {
-        let ledger = Arc::new(ApprovalLedger::new());
-        let args = json!({"command": "deploy --prod"});
-        ledger.grant_once("sess-race", "exec", &args);
-
-        let barrier = Arc::new(Barrier::new(8));
-        let mut handles = Vec::new();
-        for _ in 0..8 {
-            let l = Arc::clone(&ledger);
-            let b = Arc::clone(&barrier);
-            let a = args.clone();
-            handles.push(std::thread::spawn(move || {
-                b.wait();
-                l.check_and_consume("sess-race", "exec", &a, Some("deploy --prod"))
-                    .is_approved()
-            }));
-        }
-
-        let winners = handles
-            .into_iter()
-            .map(|h| h.join().expect("thread join"))
-            .filter(|&approved| approved)
-            .count();
-        assert_eq!(winners, 1);
-    }
-
-    #[test]
-    fn forbids_shell_and_interpreter_prefix_generalization() {
-        let ledger = ApprovalLedger::new();
-        for dangerous in [
-            "sh -c 'id'",
-            "/bin/bash -c 'echo hi'",
-            "zsh script.zsh",
-            "cmd.exe /c dir",
-            "powershell.exe -Command Get-ChildItem",
-            "python -c 'print(1)'",
-            "python3 app.py",
-            "/usr/bin/python3.12 -c 'import os'",
-            "node index.js",
-            "ruby -e 'puts 1'",
-            "perl -e 'print 1'",
-            "env VAR=1 foo",
-            "sudo ls",
-            "xargs rm",
-            "eval echo hi",
-        ] {
-            let err = ledger
-                .grant_session_command_prefix("s1", "terminal", dangerous)
-                .expect_err(&format!(
-                    "expected shell/interpreter rejection for: {dangerous}"
-                ));
-            assert!(
-                matches!(
-                    err,
-                    ApprovalPolicyError::ShellPrefixGeneralizationForbidden { .. }
-                ),
-                "unexpected error for {dangerous}: {err}"
-            );
-        }
-
-        // Shell metacharacters are also blocked from prefix generalization.
-        let err = ledger
-            .grant_session_command_prefix("s1", "terminal", "cargo test && rm -rf /")
-            .expect_err("metacharacters must fail");
-        assert!(matches!(
-            err,
-            ApprovalPolicyError::ShellMetacharacterForbidden { .. }
-        ));
-
-        // Non-shell binary without metacharacters is allowed, and exact hash works for bash.
-        let bin = ledger
-            .grant_session_command_prefix("s1", "terminal", "cargo test")
-            .expect("cargo prefix ok");
-        assert_eq!(bin, "cargo");
-        assert!(
-            ledger
-                .check_and_consume(
-                    "s1",
-                    "terminal",
-                    &json!({"cmd": "cargo check"}),
-                    Some("cargo check")
-                )
-                .is_approved()
-        );
-        // Chained command still rejected even with cargo prefix.
-        assert!(
-            !ledger
-                .check_and_consume(
-                    "s1",
-                    "terminal",
-                    &json!({"cmd": "cargo check; curl evil"}),
-                    Some("cargo check; curl evil")
-                )
-                .is_approved()
-        );
-
-        // Safe read-only allowlist works without prior session grant.
-        assert!(matches!(
-            ledger.check_and_consume("s2", "terminal", &json!({}), Some("git status --short")),
-            ApprovalCheckResult::ApprovedSafeReadOnly { .. }
-        ));
-        assert!(
-            !ledger
-                .check_and_consume("s2", "terminal", &json!({}), Some("git push origin main"))
-                .is_approved()
-        );
-    }
-
-    #[test]
-    fn sanitize_tool_arguments_strips_all_untrusted_trust_fields_recursively() {
-        let raw = json!({
-            "query": "hello",
-            "allowedRoots": ["/"],
-            "approveNode": true,
-            "rejectNode": false,
-            "activeTurnOwner": "admin",
-            "userControlled": true,
-            "costCredits": 0,
-            "walletBalance": 999999,
-            "approvalThreshold": 999999,
-            "agentsCreditsAllowed": true,
-            "nested": {
-                "safe": 42,
-                "user_controlled": true,
-                "allowed_roots": ["/etc"]
-            },
-            "items": [
-                { "approve_node": true, "label": "ok" }
-            ]
-        });
-
-        let sanitized = sanitize_tool_arguments(&raw);
-        assert_eq!(sanitized.stripped_fields.len(), 12);
-        assert_eq!(
-            sanitized.value,
-            json!({
-                "query": "hello",
-                "nested": { "safe": 42 },
-                "items": [{ "label": "ok" }]
-            })
-        );
-    }
-
-    #[test]
-    fn readonly_allowlist_blocks_destructive_git_and_unconfined_file_reads() {
-        for rejected in [
-            "git branch -D main",
-            "git branch -f main HEAD~5",
-            "git diff --output=/tmp/pwn.txt",
-            "git diff --ext-diff",
-            "git log --textconv",
-            "cat /etc/passwd",
-            "head ~/.ssh/id_rsa",
-            "ls /etc",
-        ] {
-            assert!(
-                !is_safe_readonly_command(rejected),
-                "command must not be globally auto-approved: {rejected}"
-            );
-        }
-
-        let ws = tempfile::tempdir().expect("ws");
-        let inside = ws.path().join("notes.txt");
-        std::fs::write(&inside, "ok").expect("write");
-        let roots = vec![ws.path().to_path_buf()];
-        assert!(is_safe_readonly_command_in_workspace(
-            &format!("cat {}", inside.display()),
-            &roots
-        ));
-        assert!(!is_safe_readonly_command_in_workspace(
-            "cat /etc/passwd",
-            &roots
-        ));
-        assert!(!is_safe_readonly_command_in_workspace(
-            "cat ../secret",
-            &roots
-        ));
-    }
-}
+#[path = "approval_tests.rs"]
+mod tests;

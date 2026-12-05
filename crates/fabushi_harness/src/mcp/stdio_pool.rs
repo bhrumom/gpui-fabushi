@@ -9,21 +9,19 @@
 //! - 10s failed-start debounce cache.
 //! - Unix `process_group(0)` + `kill_on_drop(true)` + `libc::killpg` whole-tree cleanup.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::Mutex as AsyncMutex;
+
+pub use super::stdio_process::StderrRingBuffer;
+use super::stdio_process::LiveStdioProcess;
 
 /// Standard MCP protocol version advertised during `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -32,12 +30,13 @@ pub const DEFAULT_MCP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Failed-start debounce window (10 seconds).
 pub const FAILED_START_WINDOW: Duration = Duration::from_secs(10);
 
-const STDERR_RING_MAX_LINES: usize = 64;
-const STDERR_RING_MAX_BYTES: usize = 16 * 1024;
-const MAX_JSONRPC_LINE_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const STDERR_RING_MAX_LINES: usize = 64;
+pub(super) const STDERR_RING_MAX_BYTES: usize = 16 * 1024;
+pub(super) const MAX_JSONRPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 
-const BLOCKED_INHERITED_PREFIXES: &[&str] = &["ORCA_", "FABUSHI_", "GPUI_TELEGRAM_", "GPUI_TG_"];
-const SAFE_BASELINE_ENV_KEYS: &[&str] = &[
+pub(super) const BLOCKED_INHERITED_PREFIXES: &[&str] =
+    &["ORCA_", "FABUSHI_", "GPUI_TELEGRAM_", "GPUI_TG_"];
+pub(super) const SAFE_BASELINE_ENV_KEYS: &[&str] = &[
     "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "TEMP", "TMP", "TZ", "NO_COLOR",
 ];
 
@@ -119,8 +118,27 @@ impl StdioMcpServerConfig {
     pub fn validate(&self) -> Result<(), StdioMcpError> {
         if self.command.trim().is_empty() {
             return Err(StdioMcpError::InvalidConfig(
-                "command cannot be empty".to_string(),
+                "command cannot be empty. Fix: provide an executable path or binary name (e.g. `npx` or `/usr/local/bin/mcp-server`)".to_string(),
             ));
+        }
+        if self.command.contains('\0') {
+            return Err(StdioMcpError::InvalidConfig(
+                "command contains NUL byte. Fix: pass a clean executable path".to_string(),
+            ));
+        }
+        if self.args.iter().any(|a| a.contains('\0')) {
+            return Err(StdioMcpError::InvalidConfig(
+                "args contain a NUL byte. Fix: remove embedded NUL characters from MCP server args"
+                    .to_string(),
+            ));
+        }
+        if let Some(cwd) = &self.cwd {
+            if !cwd.is_dir() {
+                return Err(StdioMcpError::InvalidConfig(format!(
+                    "cwd `{}` does not exist or is not a directory. Fix: create the directory or omit `cwd`",
+                    cwd.display()
+                )));
+            }
         }
         for key in self.env.keys() {
             let valid = !key.is_empty()
@@ -128,7 +146,7 @@ impl StdioMcpServerConfig {
                 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
             if !valid {
                 return Err(StdioMcpError::InvalidConfig(format!(
-                    "invalid POSIX environment variable name `{key}`"
+                    "invalid POSIX environment variable name `{key}` (expected `^[A-Za-z_][A-Za-z0-9_]*$`). Fix: rename or remove the invalid env key"
                 )));
             }
         }
@@ -158,380 +176,6 @@ pub fn compute_server_fingerprint(config: &StdioMcpServerConfig) -> String {
     };
     hex::encode(Sha256::digest(canonical.to_string().as_bytes()))
 }
-
-/// Bounded diagnostic ring buffer capturing child `stderr` (up to 64 lines / 16 KiB).
-#[derive(Debug, Default)]
-pub struct StderrRingBuffer {
-    lines: VecDeque<String>,
-    total_bytes: usize,
-}
-
-impl StderrRingBuffer {
-    pub fn push_line(&mut self, raw: &str) {
-        let trimmed = raw.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            return;
-        }
-        let line = if trimmed.len() > 1024 {
-            let safe = crate::atomic_io::truncate_utf8_bytes(trimmed, 1024);
-            format!("{safe}...[truncated]")
-        } else {
-            trimmed.to_string()
-        };
-        self.total_bytes += line.len();
-        self.lines.push_back(line);
-        while self.lines.len() > STDERR_RING_MAX_LINES || self.total_bytes > STDERR_RING_MAX_BYTES {
-            if let Some(evicted) = self.lines.pop_front() {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
-            } else {
-                break;
-            }
-        }
-    }
-
-    pub fn snapshot(&self) -> Vec<String> {
-        self.lines.iter().cloned().collect()
-    }
-
-    pub fn format_error_suffix(&self) -> String {
-        if self.lines.is_empty() {
-            String::new()
-        } else {
-            let tail = self.lines.iter().cloned().collect::<Vec<_>>().join(" | ");
-            format!(" [stderr: {tail}]")
-        }
-    }
-}
-
-struct LiveStdioProcess {
-    pid: Option<u32>,
-    writer_tx: mpsc::Sender<String>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, StdioMcpError>>>>>,
-    stderr_ring: Arc<Mutex<StderrRingBuffer>>,
-    next_id: AtomicU64,
-    alive: Arc<AtomicBool>,
-    child: AsyncMutex<Child>,
-    _isolated_home: tempfile::TempDir,
-}
-
-impl LiveStdioProcess {
-    async fn spawn_and_handshake(
-        config: &StdioMcpServerConfig,
-    ) -> Result<Arc<Self>, StdioMcpError> {
-        let isolated_home = tempfile::Builder::new()
-            .prefix("fabushi-mcp-home-")
-            .tempdir()
-            .map_err(|e| StdioMcpError::SpawnFailed {
-                command: config.command.clone(),
-                reason: format!("failed creating isolated HOME: {e}"),
-            })?;
-
-        let mut cmd = Command::new(&config.command);
-        cmd.args(&config.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .env_clear();
-
-        if let Some(cwd) = &config.cwd {
-            cmd.current_dir(cwd);
-        }
-
-        for key in SAFE_BASELINE_ENV_KEYS {
-            if let Ok(val) = std::env::var(key) {
-                cmd.env(key, val);
-            }
-        }
-        cmd.env("HOME", isolated_home.path());
-        for (key, val) in &config.env {
-            let blocked = BLOCKED_INHERITED_PREFIXES
-                .iter()
-                .any(|p| key.to_ascii_uppercase().starts_with(p));
-            if !blocked {
-                cmd.env(key, val);
-            }
-        }
-
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
-
-        let mut child = cmd.spawn().map_err(|e| StdioMcpError::SpawnFailed {
-            command: config.command.clone(),
-            reason: e.to_string(),
-        })?;
-        let pid = child.id();
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| StdioMcpError::SpawnFailed {
-                command: config.command.clone(),
-                reason: "child stdin pipe unavailable".to_string(),
-            })?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| StdioMcpError::SpawnFailed {
-                command: config.command.clone(),
-                reason: "child stdout pipe unavailable".to_string(),
-            })?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| StdioMcpError::SpawnFailed {
-                command: config.command.clone(),
-                reason: "child stderr pipe unavailable".to_string(),
-            })?;
-
-        let (writer_tx, mut writer_rx) = mpsc::channel::<String>(128);
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, StdioMcpError>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let stderr_ring = Arc::new(Mutex::new(StderrRingBuffer::default()));
-        let alive = Arc::new(AtomicBool::new(true));
-
-        // Writer task
-        let writer_alive = Arc::clone(&alive);
-        tokio::spawn(async move {
-            let mut stdin = stdin;
-            while let Some(line) = writer_rx.recv().await {
-                if stdin.write_all(line.as_bytes()).await.is_err()
-                    || stdin.write_all(b"\n").await.is_err()
-                    || stdin.flush().await.is_err()
-                {
-                    break;
-                }
-            }
-            writer_alive.store(false, Ordering::SeqCst);
-        });
-
-        // Stderr true byte-bounded ring reader task (never allocates unbounded line buffers).
-        let stderr_ring_c = Arc::clone(&stderr_ring);
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
-            loop {
-                match crate::mcp::read_line_bounded_or_discard(&mut reader, 2048).await {
-                    Ok(Some((bytes, _))) => {
-                        let line = String::from_utf8_lossy(&bytes);
-                        stderr_ring_c.lock().push_line(&line);
-                    }
-                    Ok(None) | Err(_) => break,
-                }
-            }
-        });
-
-        // Stdout true byte-bounded JSON-RPC dispatcher task (enforces MAX_JSONRPC_LINE_BYTES before alloc).
-        let pending_c = Arc::clone(&pending);
-        let stderr_for_eof = Arc::clone(&stderr_ring);
-        let reader_alive = Arc::clone(&alive);
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                match crate::mcp::read_line_bounded_or_discard(&mut reader, MAX_JSONRPC_LINE_BYTES)
-                    .await
-                {
-                    Ok(None) | Err(_) => break,
-                    Ok(Some((buf, overflowed))) => {
-                        if overflowed {
-                            continue;
-                        }
-                        let Ok(text) = std::str::from_utf8(&buf) else {
-                            continue;
-                        };
-                        let trimmed = text.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                            continue;
-                        };
-                        let Some(id) = msg.get("id").and_then(Value::as_u64) else {
-                            continue;
-                        };
-                        if let Some(tx) = pending_c.lock().remove(&id) {
-                            if let Some(err_obj) = msg.get("error") {
-                                let code = err_obj
-                                    .get("code")
-                                    .and_then(Value::as_i64)
-                                    .unwrap_or(-32000);
-                                let message = err_obj
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("unknown JSON-RPC error")
-                                    .to_string();
-                                let _ = tx
-                                    .send(Err(StdioMcpError::RemoteJsonRpcError { code, message }));
-                            } else {
-                                let result = msg.get("result").cloned().unwrap_or(Value::Null);
-                                let _ = tx.send(Ok(result));
-                            }
-                        }
-                    }
-                }
-            }
-            reader_alive.store(false, Ordering::SeqCst);
-            let suffix = stderr_for_eof.lock().format_error_suffix();
-            let drained: Vec<_> = pending_c.lock().drain().collect();
-            for (_, tx) in drained {
-                let _ = tx.send(Err(StdioMcpError::RpcFailed {
-                    method: "rpc".to_string(),
-                    reason: "MCP server closed stdout unexpectedly".to_string(),
-                    stderr_suffix: suffix.clone(),
-                }));
-            }
-        });
-
-        let proc_handle = Arc::new(Self {
-            pid,
-            writer_tx,
-            pending,
-            stderr_ring,
-            next_id: AtomicU64::new(1),
-            alive,
-            child: AsyncMutex::new(child),
-            _isolated_home: isolated_home,
-        });
-
-        if config.require_handshake {
-            let init_params = json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "fabushi_harness",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            });
-            if let Err(err) = proc_handle
-                .send_request("initialize", init_params, config.rpc_timeout())
-                .await
-            {
-                tokio::time::sleep(Duration::from_millis(30)).await;
-                let suffix = proc_handle.stderr_ring.lock().format_error_suffix();
-                proc_handle.terminate().await;
-                return Err(StdioMcpError::HandshakeFailed {
-                    reason: err.to_string(),
-                    stderr_suffix: suffix,
-                });
-            }
-            proc_handle
-                .send_notification("notifications/initialized", json!({}))
-                .await?;
-        }
-
-        Ok(proc_handle)
-    }
-
-    fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::SeqCst)
-    }
-
-    async fn send_notification(&self, method: &str, params: Value) -> Result<(), StdioMcpError> {
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        })
-        .to_string();
-        self.writer_tx
-            .send(payload)
-            .await
-            .map_err(|_| StdioMcpError::RpcFailed {
-                method: method.to_string(),
-                reason: "MCP server stdin closed".to_string(),
-                stderr_suffix: self.stderr_ring.lock().format_error_suffix(),
-            })
-    }
-
-    async fn send_request(
-        &self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> Result<Value, StdioMcpError> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().insert(id, tx);
-
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        })
-        .to_string();
-
-        if self.writer_tx.send(payload).await.is_err() {
-            self.pending.lock().remove(&id);
-            return Err(StdioMcpError::RpcFailed {
-                method: method.to_string(),
-                reason: "MCP server stdin closed".to_string(),
-                stderr_suffix: self.stderr_ring.lock().format_error_suffix(),
-            });
-        }
-
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(StdioMcpError::RpcFailed {
-                method: method.to_string(),
-                reason: "MCP response channel dropped".to_string(),
-                stderr_suffix: self.stderr_ring.lock().format_error_suffix(),
-            }),
-            Err(_) => {
-                self.pending.lock().remove(&id);
-                Err(StdioMcpError::RpcTimeout {
-                    method: method.to_string(),
-                    timeout_ms: timeout.as_millis() as u64,
-                    stderr_suffix: self.stderr_ring.lock().format_error_suffix(),
-                })
-            }
-        }
-    }
-
-    async fn terminate(&self) {
-        self.alive.store(false, Ordering::SeqCst);
-        if let Some(pid) = self.pid {
-            kill_process_group(pid, false);
-        }
-        let mut child = self.child.lock().await;
-        if tokio::time::timeout(Duration::from_millis(120), child.wait())
-            .await
-            .is_err()
-        {
-            if let Some(pid) = self.pid {
-                kill_process_group(pid, true);
-            }
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
-        }
-    }
-}
-
-impl Drop for LiveStdioProcess {
-    fn drop(&mut self) {
-        if let Some(pid) = self.pid {
-            kill_process_group(pid, true);
-        }
-    }
-}
-
-#[cfg(unix)]
-fn kill_process_group(pid: u32, force: bool) {
-    if pid == 0 {
-        return;
-    }
-    let pgid = pid as libc::pid_t;
-    if pgid > 0 {
-        let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
-        // SAFETY: child was spawned with `process_group(0)`.
-        unsafe {
-            let _ = libc::killpg(pgid, sig);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_process_group(_pid: u32, _force: bool) {}
 
 #[derive(Debug, Clone)]
 struct FailedStartEntry {
@@ -565,10 +209,50 @@ impl StdioMcpPool {
         method: &str,
         params: Value,
     ) -> Result<Value, StdioMcpError> {
-        let proc_handle = self.ensure_process(logical_id, config).await?;
-        proc_handle
-            .send_request(method, params, config.rpc_timeout())
-            .await
+        let started = Instant::now();
+        let logical_clean = logical_id.trim();
+        let method_clean = method.trim();
+        if logical_clean.is_empty() {
+            return Err(StdioMcpError::InvalidConfig(
+                "logical_id cannot be empty. Fix: pass the MCP server identifier (e.g. `github`)"
+                    .to_string(),
+            ));
+        }
+        if method_clean.is_empty() {
+            return Err(StdioMcpError::InvalidConfig(
+                "JSON-RPC method cannot be empty. Fix: pass a method such as `tools/list` or `tools/call`"
+                    .to_string(),
+            ));
+        }
+        let proc_handle = self.ensure_process(logical_clean, config).await?;
+        let res = proc_handle
+            .send_request(method_clean, params, config.rpc_timeout())
+            .await;
+        match &res {
+            Ok(_) => tracing::debug!(
+                server_id = %logical_clean,
+                method = %method_clean,
+                pid = proc_handle.pid.unwrap_or(0),
+                phase = "mcp_stdio_rpc_complete",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Stdio MCP JSON-RPC call completed"
+            ),
+            Err(err) => tracing::warn!(
+                server_id = %logical_clean,
+                method = %method_clean,
+                pid = proc_handle.pid.unwrap_or(0),
+                phase = "mcp_stdio_rpc_failed",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                error_code = match err {
+                    StdioMcpError::RpcTimeout { .. } => "mcp_rpc_timeout",
+                    StdioMcpError::RemoteJsonRpcError { .. } => "mcp_remote_jsonrpc_error",
+                    _ => "mcp_rpc_failed",
+                },
+                error = %crate::engine::p0::bounded_diag_snippet(&err.to_string(), 300),
+                "Stdio MCP JSON-RPC call failed"
+            ),
+        }
+        res
     }
 
     /// Returns the number of currently live pooled child processes.
@@ -627,8 +311,9 @@ impl StdioMcpPool {
     ) -> Result<Arc<LiveStdioProcess>, StdioMcpError> {
         config.validate()?;
         let fp = compute_server_fingerprint(config);
+        let fp_short = fp[..fp.len().min(12)].to_string();
 
-        let mut old_to_reap: Option<Arc<LiveStdioProcess>> = None;
+        let mut old_to_reap: Vec<Arc<LiveStdioProcess>> = Vec::new();
         {
             let mut guard = self.state.lock().await;
 
@@ -636,9 +321,18 @@ impl StdioMcpPool {
             if let Some(failed) = guard.failed_starts.get(&fp) {
                 let elapsed = failed.failed_at.elapsed();
                 if elapsed < FAILED_START_WINDOW {
+                    let retry_after_ms = (FAILED_START_WINDOW - elapsed).as_millis() as u64;
+                    tracing::warn!(
+                        server_id = %logical_id,
+                        fingerprint_prefix = %fp_short,
+                        retry_after_ms,
+                        phase = "mcp_stdio_debounce",
+                        error_code = "mcp_failed_start_debounced",
+                        "Skipped spawning stdio MCP process during failed-start debounce window"
+                    );
                     return Err(StdioMcpError::FailedStartDebounced {
                         logical_id: logical_id.to_string(),
-                        retry_after_ms: (FAILED_START_WINDOW - elapsed).as_millis() as u64,
+                        retry_after_ms,
                         last_error: failed.last_error.clone(),
                     });
                 }
@@ -653,7 +347,9 @@ impl StdioMcpPool {
                         .insert(logical_id.to_string(), fp.clone());
                     let still_used = guard.logical_to_fp.values().any(|v| v == &prev_fp);
                     if !still_used {
-                        old_to_reap = guard.by_fingerprint.remove(&prev_fp);
+                        if let Some(old) = guard.by_fingerprint.remove(&prev_fp) {
+                            old_to_reap.push(old);
+                        }
                     }
                 }
             }
@@ -664,31 +360,70 @@ impl StdioMcpPool {
                     guard.logical_to_fp.insert(logical_id.to_string(), fp);
                     return Ok(existing);
                 }
-                old_to_reap = guard.by_fingerprint.remove(&fp);
+                if let Some(dead) = guard.by_fingerprint.remove(&fp) {
+                    old_to_reap.push(dead);
+                }
             }
         }
 
-        if let Some(old) = old_to_reap {
+        for old in old_to_reap {
             old.terminate().await;
         }
 
+        let spawn_started = Instant::now();
         match LiveStdioProcess::spawn_and_handshake(config).await {
             Ok(live) => {
-                let mut guard = self.state.lock().await;
-                guard.failed_starts.remove(&fp);
-                guard
-                    .logical_to_fp
-                    .insert(logical_id.to_string(), fp.clone());
-                guard.by_fingerprint.insert(fp, Arc::clone(&live));
-                Ok(live)
+                // Re-check under lock so concurrent spawns for the same fingerprint never leak an orphan.
+                let (winner, redundant) = {
+                    let mut guard = self.state.lock().await;
+                    guard.failed_starts.remove(&fp);
+                    guard
+                        .logical_to_fp
+                        .insert(logical_id.to_string(), fp.clone());
+                    if let Some(existing) = guard.by_fingerprint.get(&fp).cloned() {
+                        if existing.is_alive() {
+                            (existing, Some(live))
+                        } else {
+                            let replaced = guard.by_fingerprint.insert(fp, Arc::clone(&live));
+                            (live, replaced)
+                        }
+                    } else {
+                        guard.by_fingerprint.insert(fp, Arc::clone(&live));
+                        (live, None)
+                    }
+                };
+                if let Some(extra) = redundant {
+                    extra.terminate().await;
+                }
+                tracing::info!(
+                    server_id = %logical_id,
+                    fingerprint_prefix = %fp_short,
+                    command = %config.command,
+                    pid = winner.pid.unwrap_or(0),
+                    phase = "mcp_stdio_spawned",
+                    elapsed_ms = spawn_started.elapsed().as_millis() as u64,
+                    "Stdio MCP server process ready"
+                );
+                Ok(winner)
             }
             Err(err) => {
+                let safe_err = crate::engine::p0::bounded_diag_snippet(&err.to_string(), 512);
+                tracing::error!(
+                    server_id = %logical_id,
+                    fingerprint_prefix = %fp_short,
+                    command = %config.command,
+                    phase = "mcp_stdio_spawn_failed",
+                    elapsed_ms = spawn_started.elapsed().as_millis() as u64,
+                    error_code = "mcp_spawn_failed",
+                    error = %safe_err,
+                    "Stdio MCP server spawn/handshake failed; entering debounce window"
+                );
                 let mut guard = self.state.lock().await;
                 guard.failed_starts.insert(
                     fp,
                     FailedStartEntry {
                         failed_at: Instant::now(),
-                        last_error: err.to_string(),
+                        last_error: safe_err,
                     },
                 );
                 Err(err)
@@ -698,89 +433,5 @@ impl StdioMcpPool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn server_fingerprint_is_deterministic_across_env_insertion_orders() {
-        let mut cfg_a = StdioMcpServerConfig::new("node", ["server.js"]);
-        cfg_a.env.insert("B".into(), "2".into());
-        cfg_a.env.insert("A".into(), "1".into());
-
-        let mut cfg_b = StdioMcpServerConfig::new("node", ["server.js"]);
-        cfg_b.env.insert("A".into(), "1".into());
-        cfg_b.env.insert("B".into(), "2".into());
-
-        assert_eq!(
-            compute_server_fingerprint(&cfg_a),
-            compute_server_fingerprint(&cfg_b)
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn stdio_pool_performs_mcp_handshake_deduplicates_and_captures_stderr() {
-        let pool = StdioMcpPool::new();
-        // Minimal POSIX shell JSON-RPC mock implementing `initialize`, `notifications/initialized`,
-        // and `tools/list`, while emitting a diagnostic line on stderr.
-        let mock_script = r#"
-echo "mock-mcp-boot-diag" >&2
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}\n'
-      ;;
-    *'"method":"notifications/initialized"'*)
-      ;;
-    *'"method":"tools/list"'*)
-      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"demo_ping"}]}}\n' "$id"
-      ;;
-  esac
-done
-"#;
-        let cfg = StdioMcpServerConfig::new("/bin/sh", ["-c", mock_script]);
-
-        let resp1 = pool
-            .call_jsonrpc("srv-a", &cfg, "tools/list", json!({}))
-            .await
-            .expect("first tools/list");
-        assert_eq!(resp1["tools"][0]["name"], "demo_ping");
-
-        // Second logical ID with identical config deduplicates onto the exact same child process.
-        let resp2 = pool
-            .call_jsonrpc("srv-b", &cfg, "tools/list", json!({}))
-            .await
-            .expect("dedup tools/list");
-        assert_eq!(resp2["tools"][0]["name"], "demo_ping");
-        assert_eq!(pool.active_process_count().await, 1);
-
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let stderr = pool.stderr_tail("srv-a").await;
-        assert!(stderr.iter().any(|l| l.contains("mock-mcp-boot-diag")));
-
-        pool.shutdown_all().await;
-        assert_eq!(pool.active_process_count().await, 0);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn stdio_pool_attaches_stderr_on_crash_and_debounces_failed_start() {
-        let pool = StdioMcpPool::new();
-        let crash_cfg =
-            StdioMcpServerConfig::new("/bin/sh", ["-c", "echo 'fatal-boot-boom' >&2; exit 2"]);
-
-        let err1 = pool
-            .call_jsonrpc("bad-srv", &crash_cfg, "tools/list", json!({}))
-            .await
-            .expect_err("crash must fail handshake");
-        assert!(err1.to_string().contains("fatal-boot-boom"));
-
-        // Immediate retry hits 10s failed-start debounce cache.
-        let err2 = pool
-            .call_jsonrpc("bad-srv", &crash_cfg, "tools/list", json!({}))
-            .await
-            .expect_err("second call debounced");
-        assert!(matches!(err2, StdioMcpError::FailedStartDebounced { .. }));
-    }
-}
+#[path = "stdio_pool_tests.rs"]
+mod tests;

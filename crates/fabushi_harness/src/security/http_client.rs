@@ -68,13 +68,13 @@ pub async fn read_body_bounded(
     max_bytes: usize,
 ) -> Result<Vec<u8>, HttpPolicyError> {
     if let Some(content_len) = resp.content_length() {
-        if content_len > max_bytes as u64 {
+        if content_len > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
             return Err(HttpPolicyError::ResponseTooLarge { max_bytes });
         }
     }
     let initial_cap = resp
         .content_length()
-        .map(|n| (n as usize).min(max_bytes).min(64 * 1024))
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX).min(max_bytes).min(64 * 1024))
         .unwrap_or(0);
     let mut body = Vec::with_capacity(initial_cap);
     while let Some(chunk) = resp
@@ -103,10 +103,16 @@ impl SafeHttpClient {
     /// Builds a single pooled `reqwest::Client` configured with `SafePublicDnsResolver`,
     /// disabled automatic redirects, connect + request timeouts, and HTTP/2 + TCP keep-alives.
     pub fn new(config: SafeHttpConfig) -> Result<Self, HttpPolicyError> {
-        let mut default_headers = HeaderMap::new();
-        if let Ok(ua) = config.user_agent.parse() {
-            default_headers.insert(USER_AGENT, ua);
+        if config.timeout.is_zero() {
+            return Err(HttpPolicyError::ClientBuild(
+                "HTTP timeout must be greater than zero".to_string(),
+            ));
         }
+        let mut default_headers = HeaderMap::new();
+        let ua = config.user_agent.parse().map_err(|e| {
+            HttpPolicyError::ClientBuild(format!("invalid User-Agent header: {e}"))
+        })?;
+        default_headers.insert(USER_AGENT, ua);
         let connect_timeout = config.timeout.min(DEFAULT_CONNECT_TIMEOUT_CAP);
         let client = Client::builder()
             .redirect(RedirectPolicy::none())
@@ -212,17 +218,7 @@ impl SafeHttpClient {
                 if redirects_followed == 0 {
                     req = req.headers(hdrs.clone());
                 } else {
-                    // Strip sensitive auth/cookie headers on cross-hop redirects.
-                    for (k, v) in hdrs {
-                        let lower = k.as_str();
-                        if lower.eq_ignore_ascii_case("authorization")
-                            || lower.eq_ignore_ascii_case("cookie")
-                            || lower.eq_ignore_ascii_case("proxy-authorization")
-                        {
-                            continue;
-                        }
-                        req = req.header(k, v);
-                    }
+                    req = req.headers(filter_redirect_headers(hdrs, current_body.is_some()));
                 }
             }
             if let Some(ref payload) = current_body {
@@ -247,8 +243,10 @@ impl SafeHttpClient {
                         status: status.as_u16(),
                     })?;
                 let next_url = SafeHttpPolicy::resolve_and_validate_redirect(&url, location)?;
-                if status == StatusCode::SEE_OTHER {
-                    current_method = Method::GET;
+                let (next_method, drop_body) =
+                    apply_redirect_method_transition(status, &current_method);
+                current_method = next_method;
+                if drop_body {
                     current_body = None;
                 }
                 current_url = next_url.into();
@@ -267,6 +265,42 @@ impl SafeHttpClient {
                 redirects_followed,
             });
         }
+    }
+}
+
+fn filter_redirect_headers(hdrs: &HeaderMap, has_body: bool) -> HeaderMap {
+    let mut filtered = HeaderMap::new();
+    for (k, v) in hdrs {
+        let lower = k.as_str();
+        if lower.eq_ignore_ascii_case("authorization")
+            || lower.eq_ignore_ascii_case("cookie")
+            || lower.eq_ignore_ascii_case("proxy-authorization")
+            || lower.eq_ignore_ascii_case("host")
+            || lower.eq_ignore_ascii_case("x-api-key")
+            || lower.eq_ignore_ascii_case("x-auth-token")
+        {
+            continue;
+        }
+        if !has_body
+            && (lower.eq_ignore_ascii_case("content-length")
+                || lower.eq_ignore_ascii_case("content-type"))
+        {
+            continue;
+        }
+        filtered.append(k, v.clone());
+    }
+    filtered
+}
+
+fn apply_redirect_method_transition(status: StatusCode, current: &Method) -> (Method, bool) {
+    match status {
+        StatusCode::SEE_OTHER if *current != Method::GET && *current != Method::HEAD => {
+            (Method::GET, true)
+        }
+        StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND if *current == Method::POST => {
+            (Method::GET, true)
+        }
+        _ => (current.clone(), false),
     }
 }
 
@@ -317,5 +351,51 @@ mod tests {
         let a = SafeHttpClient::default_pooled().expect("first pooled");
         let b = SafeHttpClient::default_pooled().expect("second pooled");
         assert!(std::ptr::eq(a, b));
+    }
+
+    #[test]
+    fn rejects_zero_timeout_and_invalid_user_agent_and_strips_redirect_secrets() {
+        let zero_cfg = SafeHttpConfig {
+            timeout: Duration::ZERO,
+            ..Default::default()
+        };
+        assert!(matches!(
+            SafeHttpClient::new(zero_cfg),
+            Err(HttpPolicyError::ClientBuild(_))
+        ));
+
+        let bad_ua = SafeHttpConfig {
+            user_agent: "Bad\r\nX-Injected: 1".to_string(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            SafeHttpClient::new(bad_ua),
+            Err(HttpPolicyError::ClientBuild(_))
+        ));
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("authorization", "Bearer secret".parse().unwrap());
+        hdrs.insert("cookie", "sid=secret".parse().unwrap());
+        hdrs.insert("x-api-key", "sk-secret".parse().unwrap());
+        hdrs.insert("host", "old.example.com".parse().unwrap());
+        hdrs.insert("content-type", "application/json".parse().unwrap());
+        hdrs.insert("x-trace-id", "trace-123".parse().unwrap());
+
+        let filtered = filter_redirect_headers(&hdrs, false);
+        assert!(!filtered.contains_key("authorization"));
+        assert!(!filtered.contains_key("cookie"));
+        assert!(!filtered.contains_key("x-api-key"));
+        assert!(!filtered.contains_key("host"));
+        assert!(!filtered.contains_key("content-type"));
+        assert_eq!(filtered.get("x-trace-id").unwrap(), "trace-123");
+
+        assert_eq!(
+            apply_redirect_method_transition(StatusCode::FOUND, &Method::POST),
+            (Method::GET, true)
+        );
+        assert_eq!(
+            apply_redirect_method_transition(StatusCode::TEMPORARY_REDIRECT, &Method::POST),
+            (Method::POST, false)
+        );
     }
 }

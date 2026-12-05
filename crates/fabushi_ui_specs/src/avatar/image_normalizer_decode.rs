@@ -5,7 +5,7 @@ use std::fmt;
 use std::io::Cursor;
 
 use crate::contracts::limits::AVATAR_IMAGE_LIMITS;
-use base64::Engine as _;
+use crate::std_util::b64_std_encode;
 use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::{AnimationDecoder, ImageFormat, RgbaImage};
@@ -30,7 +30,7 @@ pub struct NormalizedAvatarOutput {
 
 impl NormalizedAvatarOutput {
     pub fn to_data_url(&self) -> String {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&self.bytes);
+        let encoded = b64_std_encode(&self.bytes);
         format!("data:{};base64,{encoded}", self.mime)
     }
 }

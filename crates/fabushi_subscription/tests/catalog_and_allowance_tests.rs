@@ -1,4 +1,5 @@
-use chrono::{TimeZone, Utc};
+mod common;
+use common::utc_ms;
 use fabushi_subscription::allowance::{
     DAY_MS, MONTHLY_WINDOW_CAP_PPM, PPM_SCALE, ROLLING_WINDOW_CAP_PPM, ROLLING_WINDOW_DURATION_MS,
     WEEKLY_WINDOW_CAP_PPM, clamp_non_negative_debit, compute_allowance_ppm, evaluate_go_windows,
@@ -188,9 +189,9 @@ fn allowance_ppm_windows_evaluation_debit_clamp_and_grace_retries() {
     assert_eq!(compute_allowance_ppm(1, 15_000_000), 1);
 
     // Window bounds: Sunday 2026-12-06 23:59:59 UTC belongs to week starting Mon 2026-11-30
-    let sun_ms = Utc.with_ymd_and_hms(2026, 12, 6, 23, 59, 59).unwrap().timestamp_millis();
-    let mon_start = Utc.with_ymd_and_hms(2026, 11, 30, 0, 0, 0).unwrap().timestamp_millis();
-    let next_mon = Utc.with_ymd_and_hms(2026, 12, 7, 0, 0, 0).unwrap().timestamp_millis();
+    let sun_ms = utc_ms(2026, 12, 6, 23, 59, 59);
+    let mon_start = utc_ms(2026, 11, 30, 0, 0, 0);
+    let next_mon = utc_ms(2026, 12, 7, 0, 0, 0);
     assert_eq!(weekly_window_bounds_utc(sun_ms), (mon_start, next_mon));
     assert_eq!(weekly_window_bounds_utc(next_mon), (next_mon, next_mon + 7 * DAY_MS));
 
@@ -198,7 +199,7 @@ fn allowance_ppm_windows_evaluation_debit_clamp_and_grace_retries() {
     assert_eq!(r_end - r_start, ROLLING_WINDOW_DURATION_MS);
 
     // Monthly bounds: active period + period roll-forward
-    let p_start = Utc.with_ymd_and_hms(2026, 11, 15, 0, 0, 0).unwrap().timestamp_millis();
+    let p_start = utc_ms(2026, 11, 15, 0, 0, 0);
     let p_end = p_start + 30 * DAY_MS;
     assert_eq!(monthly_window_bounds(p_start, p_end, p_start + DAY_MS), (p_start, p_end));
     assert_eq!(

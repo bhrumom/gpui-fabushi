@@ -2649,16 +2649,18 @@ pub fn render_tucked_awaiting_replies_section<V: 'static>(
                 AwaitingReplyState::Replied => openbot_contracts::avatar::AvatarMood::Responded,
                 AwaitingReplyState::Stopped => openbot_contracts::avatar::AvatarMood::Idle,
             };
+            let clean_agent_name = crate::views::composer::collapse_single_line(&entry.agent_name);
             rows_el = rows_el.child(
                 div()
                     .id(("composer-stack-subtask-row", idx))
                     .h(px(crate::views::openbot::queue_and_voice::COMPOSER_STACK_ROW_HEIGHT_PX))
                     .px(px(13.0))
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .child(crate::components::avatar::render_plush_bot_avatar(
-                        &entry.agent_name,
+                        &clean_agent_name,
                         None,
                         None,
                         None,
@@ -2675,7 +2677,7 @@ pub fn render_tucked_awaiting_replies_section<V: 'static>(
                             .text_ellipsis()
                             .text_size(px(12.5))
                             .text_color(ob.text_primary())
-                            .child(entry.agent_name.clone()),
+                            .child(clean_agent_name),
                     )
                     .child(
                         div()
@@ -2819,14 +2821,14 @@ pub fn render_tucked_stopped_tasks_section<V: 'static>(
         let cb_cont = on_continue_one.clone();
         let cb_cancel = on_cancel_one.clone();
         let is_resuming = stopped.is_resuming(&item.task_id);
-        let label = item
-            .error
-            .clone()
-            .unwrap_or_else(|| item.task_id.clone());
+        let label = crate::views::composer::collapse_single_line(
+            item.error.as_deref().unwrap_or(&item.task_id),
+        );
         box_el = box_el.child(
             div()
                 .id(("composer-stack-stopped-row", idx))
                 .h(px(crate::views::openbot::queue_and_voice::COMPOSER_STACK_ROW_HEIGHT_PX))
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap(px(8.0))

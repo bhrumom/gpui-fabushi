@@ -499,9 +499,12 @@ pub fn render_queue_panel(state: &QueuePanelState, palette: &OpenBotPalette) -> 
             item.steer_fallback.map(steer_fallback_copy)
         };
 
+        let clean_row_text =
+            crate::views::composer::format_compact_queue_preview(&item.text, false);
         list = list.child(
             div()
                 .id(("openbot-queue-row", idx))
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -518,9 +521,11 @@ pub fn render_queue_panel(state: &QueuePanelState, palette: &OpenBotPalette) -> 
                         .items_center()
                         .gap(px(6.0))
                         .min_w(px(0.0))
+                        .overflow_hidden()
                         .flex_1()
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(text_muted)
@@ -528,6 +533,7 @@ pub fn render_queue_panel(state: &QueuePanelState, palette: &OpenBotPalette) -> 
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .px(px(5.0))
                                 .py(px(1.0))
                                 .rounded(px(6.0))
@@ -540,9 +546,12 @@ pub fn render_queue_panel(state: &QueuePanelState, palette: &OpenBotPalette) -> 
                             div()
                                 .text_sm()
                                 .text_color(text_primary)
-                                .truncate()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .min_w(px(0.0))
                                 .flex_1()
-                                .child(item.text.clone()),
+                                .child(clean_row_text),
                         )
                         .when(item.editing, |el| {
                             el.child(

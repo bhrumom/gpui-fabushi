@@ -196,12 +196,27 @@ pub struct BotFusionWorkflowItem {
     pub node_labels: Vec<String>,
 }
 
-/// Queued message waiting in the Bot's OpenBot DrainScheduler mailbox.
+/// Origin classification for a queued delivery in the Bot's harness queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotFusionQueueSenderKind {
+    #[default]
+    User,
+    Workflow,
+    Routine,
+    Agent,
+}
+
+/// Queued message waiting in the Bot's DrainScheduler mailbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotFusionQueueItem {
     pub delivery_id: String,
     pub text: String,
     pub status: String,
+    pub sender_kind: BotFusionQueueSenderKind,
+    pub source_name: Option<String>,
+    pub position: usize,
+    pub steered: bool,
+    pub created_at: String,
 }
 
 /// Interactive `ask_ui` card surfaced directly above `CanonicalComposer` (e.g. Workflow approval gate).

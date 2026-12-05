@@ -33,15 +33,18 @@ use openbot_storage::AgentMemoryStore;
 
 use crate::i18n::tr_str;
 use crate::theme::{tg_icon, tg_icon_rgba, IconName, TdesktopThemePalette};
+use crate::views::composer::{
+    collapse_single_line, present_bot_fusion_queue_item, QueueItemOriginKind, QueueItemStatusKind,
+};
 use crate::views::content_hub::ContentHubSection;
 use crate::views::drawer::inspector_tabs::{
     BotPublishedCreationSummary, OpenBotInspectorAction,
 };
 use crate::views::drawer::{
     BotCompanionTab, BotFusionAskCard, BotFusionDollarCandidate, BotFusionMcpItem,
-    BotFusionMemoryItem, BotFusionQueueItem, BotFusionRoutineItem, BotFusionSkillItem,
-    BotFusionSnapshot, BotFusionStepItem, BotFusionWorkflowItem, InspectorAction,
-    InspectorSubpage, InspectorTab,
+    BotFusionMemoryItem, BotFusionQueueItem, BotFusionQueueSenderKind, BotFusionRoutineItem,
+    BotFusionSkillItem, BotFusionSnapshot, BotFusionStepItem, BotFusionWorkflowItem,
+    InspectorAction, InspectorSubpage, InspectorTab,
 };
 use crate::views::openbot::channel_view::{
     render_tucked_awaiting_replies_section, render_tucked_stopped_tasks_section,
@@ -1229,6 +1232,8 @@ pub struct ShellBotFusionState {
     // M3 OpenBot tucked .composer-stack state (UI-F11 / UI-F14)
     pub awaiting_replies: Vec<AwaitingReplyEntry>,
     pub subtasks_collapsed: bool,
+    pub queue_tray_collapsed: bool,
+    pub expanded_queue_delivery_id: Option<String>,
     pub stopped_tasks: ChannelStoppedTasksState,
     pub browser_live_notice: Option<(String, bool)>,
     pub compacting_status: Option<String>,
@@ -1935,7 +1940,7 @@ impl AppShell {
         rt.agents().create_agent_full(req).ok().map(|a| a.id)
     }
 
-    fn active_fabushi_bot_for_fusion(&self, cx: &App) -> Option<FabushiBotSummaryDto> {
+    pub(crate) fn active_fabushi_bot_for_fusion(&self, cx: &App) -> Option<FabushiBotSummaryDto> {
         self.stage
             .read(cx)
             .active_fabushi_bot
@@ -2089,14 +2094,52 @@ impl AppShell {
                                 | openbot_contracts::queue::QueueDeliveryStatus::Running
                         )
                     })
-                    .map(|it| BotFusionQueueItem {
-                        delivery_id: it.delivery_id,
-                        text: it.text,
-                        status: format!("{:?}", it.status),
+                    .enumerate()
+                    .map(|(idx, it)| {
+                        let (sender_kind, source_name) = match &it.sender {
+                            openbot_contracts::queue::QueueSender::User => {
+                                (BotFusionQueueSenderKind::User, None)
+                            }
+                            openbot_contracts::queue::QueueSender::Agent { agent_id } => (
+                                BotFusionQueueSenderKind::Agent,
+                                (!agent_id.trim().is_empty()).then(|| format!("@{agent_id}")),
+                            ),
+                            openbot_contracts::queue::QueueSender::Routine {
+                                routine_name, ..
+                            } => {
+                                let trimmed_text = it.text.trim_start();
+                                let kind = if trimmed_text.starts_with("The workflow ")
+                                    && trimmed_text.lines().next().is_some_and(|l| {
+                                        l.trim().ends_with(" gives you one step.")
+                                    })
+                                {
+                                    BotFusionQueueSenderKind::Workflow
+                                } else {
+                                    BotFusionQueueSenderKind::Routine
+                                };
+                                let src = collapse_single_line(routine_name);
+                                (kind, (!src.is_empty()).then_some(src))
+                            }
+                        };
+                        BotFusionQueueItem {
+                            delivery_id: it.delivery_id,
+                            text: it.text,
+                            status: format!("{:?}", it.status),
+                            sender_kind,
+                            source_name,
+                            position: it.position.map_or(idx + 1, |p| p as usize),
+                            steered: it.steered,
+                            created_at: it.created_at,
+                        }
                     })
                     .collect()
             })
             .unwrap_or_default();
+        if let Some(ref exp_id) = self.bot_fusion.expanded_queue_delivery_id {
+            if !queue_items.iter().any(|q| &q.delivery_id == exp_id) {
+                self.bot_fusion.expanded_queue_delivery_id = None;
+            }
+        }
 
         // Build `$` composer candidates for this Bot
         let mut dollar_candidates: Vec<BotFusionDollarCandidate> = Vec::new();
@@ -2734,7 +2777,87 @@ impl AppShell {
         cx.notify();
     }
 
+    pub fn bot_fusion_queue_dispatch_item(
+        &mut self,
+        delivery_id: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(chat_id) = self.stage.read(cx).active_chat_id else {
+            return false;
+        };
+        if self.has_running_local_turn(chat_id) || !self.can_run_local_fabushi_turn(cx) {
+            return false;
+        }
+        let Some(target) = self.resolve_fabushi_bot_target(chat_id, cx) else {
+            return false;
+        };
+        let Some((rt, ob_id, _)) = self.ensure_active_openbot_agent(cx) else {
+            return false;
+        };
+        let Ok(list) = rt.scheduler().queue_list(&ob_id) else {
+            return false;
+        };
+        let Some(item) = list.items.into_iter().find(|it| it.delivery_id == delivery_id) else {
+            return false;
+        };
+        let text = item.text.trim().to_string();
+        if text.is_empty() {
+            return false;
+        }
+        if rt.scheduler().queue_cancel(&ob_id, &delivery_id).is_err() {
+            if let Some(turn_id) = list.active_turn_id.clone() {
+                let _ = rt.scheduler().complete_active_turn(&ob_id, &turn_id);
+            }
+            if rt.scheduler().queue_cancel(&ob_id, &delivery_id).is_err() {
+                return false;
+            }
+        }
+        if self.bot_fusion.expanded_queue_delivery_id.as_deref() == Some(delivery_id.as_str()) {
+            self.bot_fusion.expanded_queue_delivery_id = None;
+        }
+        let is_user_sender = matches!(item.sender, openbot_contracts::queue::QueueSender::User);
+        let source_title = match &item.sender {
+            openbot_contracts::queue::QueueSender::Routine { routine_name, .. } => {
+                let clean = collapse_single_line(routine_name);
+                (!clean.is_empty()).then_some(clean)
+            }
+            openbot_contracts::queue::QueueSender::Agent { agent_id } => {
+                (!agent_id.trim().is_empty()).then(|| format!("@{agent_id}"))
+            }
+            openbot_contracts::queue::QueueSender::User => None,
+        };
+        self.push_bot_fusion_step(
+            "Queue",
+            "dispatched",
+            collapse_single_line(&text),
+        );
+        self.refresh_active_bot_fusion_snapshot(cx);
+        if is_user_sender {
+            self.append_outgoing_text(text, cx);
+        } else {
+            let is_zh = self.active_lang_id().starts_with("zh");
+            let toast = match source_title {
+                Some(title) if is_zh => format!("正在执行队列步骤 · {title}"),
+                Some(title) => format!("Running queued step · {title}"),
+                None if is_zh => "正在执行队列步骤…".to_string(),
+                None => "Running queued step…".to_string(),
+            };
+            self.show_toast(toast, 2200, cx);
+            self.spawn_local_fabushi_turn(chat_id, target, None, text, cx);
+        }
+        cx.notify();
+        true
+    }
+
     pub fn bot_fusion_queue_steer(&mut self, delivery_id: String, cx: &mut Context<Self>) {
+        let is_idle_local_chat = self
+            .stage
+            .read(cx)
+            .active_chat_id
+            .is_some_and(|cid| !self.has_running_local_turn(cid));
+        if is_idle_local_chat && self.bot_fusion_queue_dispatch_item(delivery_id.clone(), cx) {
+            return;
+        }
         let Some((rt, ob_id, _)) = self.ensure_active_openbot_agent(cx) else {
             return;
         };
@@ -2827,9 +2950,119 @@ impl AppShell {
             }
             let _ = rt.scheduler().queue_cancel(&ob_id, &delivery_id);
         }
+        if self.bot_fusion.expanded_queue_delivery_id.as_deref() == Some(delivery_id.as_str()) {
+            self.bot_fusion.expanded_queue_delivery_id = None;
+        }
         self.push_bot_fusion_step("Queue", "canceled", delivery_id);
         self.refresh_active_bot_fusion_snapshot(cx);
         cx.notify();
+    }
+
+    pub fn bot_fusion_queue_clear_all(&mut self, cx: &mut Context<Self>) {
+        let Some((rt, ob_id, _)) = self.ensure_active_openbot_agent(cx) else {
+            return;
+        };
+        let Ok(list) = rt.scheduler().queue_list(&ob_id) else {
+            return;
+        };
+        let mut cleared = 0usize;
+        if let Some(turn_id) = list.active_turn_id.clone() {
+            let _ = rt.scheduler().complete_active_turn(&ob_id, &turn_id);
+        }
+        for it in list.items {
+            if matches!(
+                it.status,
+                openbot_contracts::queue::QueueDeliveryStatus::Queued
+                    | openbot_contracts::queue::QueueDeliveryStatus::Starting
+                    | openbot_contracts::queue::QueueDeliveryStatus::Running
+            ) && rt.scheduler().queue_cancel(&ob_id, &it.delivery_id).is_ok()
+            {
+                cleared += 1;
+            }
+        }
+        self.bot_fusion.expanded_queue_delivery_id = None;
+        self.bot_fusion.queue_tray_collapsed = false;
+        if cleared > 0 {
+            self.push_bot_fusion_step("Queue", "cleared", format!("cleared {cleared} items"));
+            self.enqueue_localized_toast(
+                "已清空待发送队列",
+                "Cleared queued messages",
+                1800,
+                cx,
+            );
+        }
+        self.refresh_active_bot_fusion_snapshot(cx);
+        cx.notify();
+    }
+
+    pub fn bot_fusion_queue_move(
+        &mut self,
+        delivery_id: String,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        if delta == 0 {
+            return;
+        }
+        let Some((rt, ob_id, _)) = self.ensure_active_openbot_agent(cx) else {
+            return;
+        };
+        let Ok(list) = rt.scheduler().queue_list(&ob_id) else {
+            return;
+        };
+        let mut ids: Vec<String> = list
+            .items
+            .into_iter()
+            .filter(|it| it.status == openbot_contracts::queue::QueueDeliveryStatus::Queued)
+            .map(|it| it.delivery_id)
+            .collect();
+        let Some(pos) = ids.iter().position(|id| id == &delivery_id) else {
+            return;
+        };
+        let target = pos as isize + delta;
+        if target < 0 || (target as usize) >= ids.len() {
+            return;
+        }
+        ids.swap(pos, target as usize);
+        if rt.scheduler().queue_reorder(&ob_id, &ids, None).is_ok() {
+            self.push_bot_fusion_step("Queue", "reordered", delivery_id);
+            self.refresh_active_bot_fusion_snapshot(cx);
+            cx.notify();
+        }
+    }
+
+    /// Automatically dispatches the next user-authored queued message once a local bot turn
+    /// finishes cleanly (matching Antigravity's queued follow-up drain behavior). Workflow /
+    /// routine deliveries remain user-controlled so stale canvas runs never fire unexpectedly.
+    pub fn drain_next_user_queued_message_if_idle(
+        &mut self,
+        chat_id: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.stage.read(cx).active_chat_id != Some(chat_id)
+            || self.has_running_local_turn(chat_id)
+            || self.bot_fusion.snapshot.queue_paused
+        {
+            return false;
+        }
+        let Some((rt, ob_id, _)) = self.ensure_active_openbot_agent(cx) else {
+            return false;
+        };
+        let Ok(list) = rt.scheduler().queue_list(&ob_id) else {
+            return false;
+        };
+        if list.paused {
+            return false;
+        }
+        let next_user_id = list.items.into_iter().find_map(|it| {
+            (it.status == openbot_contracts::queue::QueueDeliveryStatus::Queued
+                && matches!(it.sender, openbot_contracts::queue::QueueSender::User))
+            .then_some(it.delivery_id)
+        });
+        let Some(delivery_id) = next_user_id else {
+            return false;
+        };
+        self.bot_fusion_queue_dispatch_item(delivery_id, cx)
     }
 
     pub fn bot_fusion_ask_side_question(&mut self, question: String, cx: &mut Context<Self>) {
@@ -2985,11 +3218,13 @@ impl AppShell {
         false
     }
 
-    /// Renders OpenBot's tucked `.composer-stack` above `CanonicalComposer` (`UI-F14`):
-    /// - Zero idle clutter when no tucked sections are active in OpenBot mode!
-    /// - Renders `ask_ui` approval cards, ephemeral Side-Question, `QueuedMessages` (Steer/Edit/Remove),
-    ///   `AwaitingReplies` (`Subtasks`), `ChannelStoppedTasks`, `BrowserLiveNotice`,
-    ///   `CompactingStatus`, and `ContextUsageMeter` (`>= 70%`) inside a `#121212` tucked stack.
+    /// Renders the Antigravity-style harness tray stack above `CanonicalComposer`:
+    /// - Zero idle clutter when no sections are active!
+    /// - Renders `ask_ui` approval cards, ephemeral Side-Question, collapsible & expandable
+    ///   `QueuedMessages` (Workflow/Routine/Agent/User badges, strictly single-line sanitized
+    ///   previews, Run Next / Steer / Move Up / Edit / Clear / Remove), `AwaitingReplies`
+    ///   (`Subtasks`), `ChannelStoppedTasks`, `BrowserLiveNotice`, `CompactingStatus`, and
+    ///   `ContextUsageMeter` (`>= 70%`) inside an elevated Antigravity-aligned card.
     pub fn render_bot_fusion_composer_strip(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let pal = self.theme_state.palette;
         let is_apple = pal.is_apple_style();
@@ -3001,9 +3236,32 @@ impl AppShell {
         if is_apple {
             let ob = pal.openbot_palette();
             let is_dark = pal.mode.is_dark();
-            let tucked_bg: Rgba = if is_dark { rgb(0x121212).into() } else { rgb(0xF8F8FA).into() };
-            let tucked_border: Rgba = if is_dark { rgb(0x222222).into() } else { rgb(0xE6E6EA).into() };
-            let hover_bg = ob.hover();
+            let tucked_bg: Rgba = if is_dark {
+                rgb(0x18191D).into()
+            } else {
+                rgb(0xFFFFFF).into()
+            };
+            let tucked_border: Rgba = if is_dark {
+                rgb(0x2B2D35).into()
+            } else {
+                rgb(0xE2E4EA).into()
+            };
+            let divider_col: Rgba = if is_dark {
+                rgb(0x252730).into()
+            } else {
+                rgb(0xEAECF1).into()
+            };
+            let row_hover: Rgba = if is_dark {
+                rgb(0x23252C).into()
+            } else {
+                rgb(0xF2F4F8).into()
+            };
+            let inset_bg: Rgba = if is_dark {
+                rgb(0x121317).into()
+            } else {
+                rgb(0xF6F7FA).into()
+            };
+            let hover_bg = row_hover;
 
             let mut sections: Vec<AnyElement> = Vec::new();
 
@@ -3015,12 +3273,15 @@ impl AppShell {
                 let wf_no = card.workflow_id.clone();
                 let run_no = card.run_id.clone();
                 let node_no = card.node_id.clone();
+                let card_title = collapse_single_line(&card.title);
+                let card_prompt = collapse_single_line(&card.prompt);
                 sections.push(
                     div()
                         .id(SharedString::from(format!("bot-ask-ui-card-{idx}")))
                         .w_full()
                         .px(px(13.0))
                         .py(px(9.0))
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -3029,27 +3290,30 @@ impl AppShell {
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
                                 .child(
                                     div()
+                                        .w_full()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(ob.text_primary())
-                                        .child(card.title.clone()),
+                                        .child(card_title),
                                 )
                                 .child(
                                     div()
+                                        .w_full()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
                                         .text_size(px(11.5))
                                         .text_color(ob.text_muted())
-                                        .child(card.prompt.clone()),
+                                        .child(card_prompt),
                                 ),
                         )
                         .child(
@@ -3118,12 +3382,14 @@ impl AppShell {
 
             // 2. Ephemeral Side-Question bubble
             if let Some((q, a)) = snap.side_question_last.clone() {
+                let clean_q = collapse_single_line(&q);
                 sections.push(
                     div()
                         .id("bot-side-question-card")
                         .w_full()
                         .px(px(13.0))
                         .py(px(8.0))
+                        .overflow_hidden()
                         .flex()
                         .items_start()
                         .justify_between()
@@ -3132,11 +3398,13 @@ impl AppShell {
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
                                 .child(
                                     div()
+                                        .w_full()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
@@ -3144,7 +3412,7 @@ impl AppShell {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(ob.text_muted())
                                         .child(format!(
-                                            "{} · {q}",
+                                            "{} · {clean_q}",
                                             tr_str(lang, "旁问", "Side question")
                                         )),
                                 )
@@ -3181,153 +3449,849 @@ impl AppShell {
                 );
             }
 
-            // 3. QueuedMessages (29px rows with Pause/Resume, Steer ⚡, Edit ✎, Remove ×)
+            // 3. Antigravity-style Harness Queued Messages Tray
+            //    - Strictly single-line sanitized text (zero multi-line overlap/bleed!)
+            //    - Structured Workflow / Routine / Agent / User badges & metadata subtitles
+            //    - Collapsible tray header, scrollable list, click-to-expand inline detail card
+            //    - Run Next (idle) / Steer (busy) / Move Up / Edit / Pause-Resume / Clear All
             if !snap.queue_items.is_empty() {
+                let active_chat_id = self.stage.read(cx).active_chat_id;
+                let is_bot_busy =
+                    active_chat_id.is_some_and(|cid| self.has_running_local_turn(cid));
+                let can_dispatch_locally = !is_bot_busy
+                    && !snap.queue_paused
+                    && active_chat_id.is_some_and(|cid| {
+                        self.can_run_local_fabushi_turn(cx)
+                            && self.resolve_fabushi_bot_target(cid, cx).is_some()
+                    });
+                let presented_items: Vec<_> = snap
+                    .queue_items
+                    .iter()
+                    .map(|it| present_bot_fusion_queue_item(it, is_zh))
+                    .collect();
+                let total_count = snap.queue_items.len();
+                let workflow_count = presented_items
+                    .iter()
+                    .filter(|p| p.origin == QueueItemOriginKind::Workflow)
+                    .count();
+                let has_running = is_bot_busy
+                    || presented_items
+                        .iter()
+                        .any(|p| p.status != QueueItemStatusKind::Queued);
+                let first_queued_id = snap
+                    .queue_items
+                    .iter()
+                    .zip(presented_items.iter())
+                    .find_map(|(it, p)| {
+                        (p.status == QueueItemStatusKind::Queued).then(|| it.delivery_id.clone())
+                    });
+                let collapsed = self.bot_fusion.queue_tray_collapsed;
+                let expanded_id = self.bot_fusion.expanded_queue_delivery_id.clone();
+
+                let status_dot_col: Rgba = if snap.queue_paused {
+                    ob.warning()
+                } else if has_running {
+                    ob.success()
+                } else if workflow_count > 0 {
+                    if is_dark {
+                        rgb(0xA78BFA).into()
+                    } else {
+                        rgb(0x7C3AED).into()
+                    }
+                } else {
+                    ob.accent()
+                };
+                let count_pill_bg: Rgba = if is_dark {
+                    rgb(0x252730).into()
+                } else {
+                    rgb(0xECEEF4).into()
+                };
+                let wf_pill_bg: Rgba = if is_dark {
+                    TdesktopThemePalette::rgba_with_alpha(0x8B5CF6, 0.18)
+                } else {
+                    TdesktopThemePalette::rgba_with_alpha(0x7C3AED, 0.12)
+                };
+                let wf_pill_fg: Rgba = if is_dark {
+                    rgb(0xC4B5FD).into()
+                } else {
+                    rgb(0x6D28D9).into()
+                };
+                let routine_pill_bg: Rgba = TdesktopThemePalette::rgba_with_alpha(0xF59E0B, 0.16);
+                let routine_pill_fg: Rgba = if is_dark {
+                    rgb(0xFCD34D).into()
+                } else {
+                    rgb(0xB45309).into()
+                };
+                let agent_pill_bg: Rgba = TdesktopThemePalette::rgba_with_alpha(0x06B6D4, 0.16);
+                let agent_pill_fg: Rgba = if is_dark {
+                    rgb(0x67E8F9).into()
+                } else {
+                    rgb(0x0E7490).into()
+                };
+                let accent_soft_bg: Rgba =
+                    TdesktopThemePalette::rgba_with_alpha(pal.accent, if is_dark { 0.18 } else { 0.12 });
+                let accent_soft_hover: Rgba =
+                    TdesktopThemePalette::rgba_with_alpha(pal.accent, if is_dark { 0.28 } else { 0.20 });
+                let danger_soft_hover: Rgba = TdesktopThemePalette::rgba_with_alpha(0xEF4444, 0.14);
+
+                let header_title = if snap.queue_paused {
+                    tr_str(lang, "队列已暂停", "Queue paused")
+                } else if workflow_count == total_count && workflow_count > 0 {
+                    tr_str(lang, "工作流队列", "Workflow queue")
+                } else {
+                    tr_str(lang, "排队消息", "Queued")
+                };
+                let collapsed_preview = presented_items
+                    .first()
+                    .map(|p| p.primary_line.clone())
+                    .unwrap_or_default();
+
                 let mut q_col = div()
                     .id("bot-queue-steer-bar")
                     .w_full()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .child(
                         div()
-                            .h(px(28.0))
-                            .px(px(13.0))
+                            .h(px(34.0))
+                            .px(px(12.0))
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ob.text_muted())
-                                    .child(format!(
-                                        "{} ({})",
-                                        tr_str(lang, "待发送队列", "Queued"),
-                                        snap.queue_items.len()
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("bot-queue-pause-btn")
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .hover(move |s| s.bg(hover_bg))
+                                    .id("bot-queue-collapse-toggle")
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .h(px(26.0))
+                                    .px(px(4.0))
+                                    .rounded(px(6.0))
+                                    .hover(move |s| s.bg(row_hover))
                                     .cursor_pointer()
-                                    .text_size(px(11.0))
-                                    .text_color(ob.text_muted())
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.bot_fusion_queue_toggle_pause(cx);
+                                            this.bot_fusion.queue_tray_collapsed =
+                                                !this.bot_fusion.queue_tray_collapsed;
+                                            cx.notify();
                                         }),
                                     )
-                                    .child(if snap.queue_paused {
-                                        tr_str(lang, "恢复", "Resume")
-                                    } else {
-                                        tr_str(lang, "暂停", "Pause")
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .w(px(6.5))
+                                            .h(px(6.5))
+                                            .rounded_full()
+                                            .bg(status_dot_col),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(ob.text_primary())
+                                            .child(header_title),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(count_pill_bg)
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ob.text_secondary())
+                                            .child(format!("{total_count}")),
+                                    )
+                                    .when(!collapsed && workflow_count > 0 && workflow_count < total_count, |hdr| {
+                                        hdr.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(5.0))
+                                                .bg(wf_pill_bg)
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(wf_pill_fg)
+                                                .child(if is_zh {
+                                                    format!("含 {workflow_count} 个工作流")
+                                                } else {
+                                                    format!("{workflow_count} workflow")
+                                                }),
+                                        )
+                                    })
+                                    .when(collapsed && !collapsed_preview.is_empty(), |hdr| {
+                                        hdr.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(11.5))
+                                                .text_color(ob.text_muted())
+                                                .child(collapsed_preview.clone()),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .child(openbot_stage_icon(
+                                                if collapsed {
+                                                    OpenBotStageIcon::ChevronRight
+                                                } else {
+                                                    OpenBotStageIcon::ChevronDown
+                                                },
+                                                11.5,
+                                                ob.text_muted(),
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .when_some(
+                                        can_dispatch_locally.then_some(()).and(first_queued_id),
+                                        |acts, next_id| {
+                                            acts.child(
+                                                div()
+                                                    .id("bot-queue-run-next-btn")
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(accent_soft_bg)
+                                                    .hover(move |s| s.bg(accent_soft_hover))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.bot_fusion_queue_dispatch_item(
+                                                                next_id.clone(),
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(openbot_stage_icon(
+                                                        OpenBotStageIcon::Play,
+                                                        10.0,
+                                                        ob.accent(),
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(ob.accent())
+                                                            .child(tr_str(lang, "运行下一条", "Run next")),
+                                                    ),
+                                            )
+                                        },
+                                    )
+                                    .child(
+                                        div()
+                                            .id("bot-queue-pause-btn")
+                                            .px(px(7.5))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .hover(move |s| s.bg(row_hover))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.bot_fusion_queue_toggle_pause(cx);
+                                                }),
+                                            )
+                                            .child(openbot_stage_icon(
+                                                if snap.queue_paused {
+                                                    OpenBotStageIcon::Play
+                                                } else {
+                                                    OpenBotStageIcon::Pause
+                                                },
+                                                10.0,
+                                                ob.text_muted(),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(ob.text_secondary())
+                                                    .child(if snap.queue_paused {
+                                                        tr_str(lang, "恢复", "Resume")
+                                                    } else {
+                                                        tr_str(lang, "暂停", "Pause")
+                                                    }),
+                                            ),
+                                    )
+                                    .when(total_count > 1, |acts| {
+                                        acts.child(
+                                            div()
+                                                .id("bot-queue-clear-btn")
+                                                .px(px(7.0))
+                                                .py(px(3.0))
+                                                .rounded(px(6.0))
+                                                .hover(move |s| s.bg(danger_soft_hover))
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .text_color(ob.text_muted())
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.bot_fusion_queue_clear_all(cx);
+                                                    }),
+                                                )
+                                                .child(tr_str(lang, "清空", "Clear")),
+                                        )
                                     }),
                             ),
                     );
-                for (idx, item) in snap.queue_items.iter().take(7).enumerate() {
-                    let steer_id = item.delivery_id.clone();
-                    let edit_id = item.delivery_id.clone();
-                    let edit_txt = item.text.clone();
-                    let cancel_id = item.delivery_id.clone();
-                    q_col = q_col.child(
-                        div()
+
+                if !collapsed {
+                    q_col = q_col.child(div().w_full().h(px(1.0)).bg(divider_col));
+                    let mut rows_scroll = div()
+                        .id("bot-queue-rows-scroll")
+                        .w_full()
+                        .max_h(px(236.0))
+                        .overflow_y_scroll()
+                        .p(px(6.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0));
+
+                    for (idx, (item, presented)) in
+                        snap.queue_items.iter().zip(presented_items.into_iter()).enumerate()
+                    {
+                        let is_expanded =
+                            expanded_id.as_deref() == Some(item.delivery_id.as_str());
+                        let toggle_id = item.delivery_id.clone();
+                        let move_up_id = item.delivery_id.clone();
+                        let steer_id = item.delivery_id.clone();
+                        let steer_id_detail = item.delivery_id.clone();
+                        let edit_id = item.delivery_id.clone();
+                        let edit_id_detail = item.delivery_id.clone();
+                        let edit_txt = presented.editable_text.clone();
+                        let edit_txt_detail = presented.editable_text.clone();
+                        let cancel_id = item.delivery_id.clone();
+                        let cancel_id_detail = item.delivery_id.clone();
+                        let copy_raw = item.text.clone();
+                        let is_running_row = presented.status != QueueItemStatusKind::Queued;
+                        let can_move_up = idx > 0 && !is_running_row;
+
+                        let badge_style: Option<(Rgba, Rgba, Option<OpenBotStageIcon>, String)> =
+                            presented.badge_label.clone().map(|lbl| match presented.origin {
+                                QueueItemOriginKind::Workflow => (
+                                    wf_pill_bg,
+                                    wf_pill_fg,
+                                    Some(OpenBotStageIcon::Workflow),
+                                    lbl,
+                                ),
+                                QueueItemOriginKind::Routine => (
+                                    routine_pill_bg,
+                                    routine_pill_fg,
+                                    Some(OpenBotStageIcon::CalendarClock),
+                                    lbl,
+                                ),
+                                QueueItemOriginKind::Agent => {
+                                    (agent_pill_bg, agent_pill_fg, None, lbl)
+                                }
+                                QueueItemOriginKind::User if is_running_row => (
+                                    TdesktopThemePalette::rgba_with_alpha(0x22C55E, 0.16),
+                                    ob.success(),
+                                    None,
+                                    lbl,
+                                ),
+                                QueueItemOriginKind::User => (
+                                    TdesktopThemePalette::rgba_with_alpha(0xF59E0B, 0.16),
+                                    ob.warning(),
+                                    None,
+                                    lbl,
+                                ),
+                            });
+
+                        let mut row_card = div()
                             .id(("bot-queue-row", idx))
-                            .h(px(29.0))
-                            .px(px(13.0))
+                            .w_full()
+                            .rounded(px(8.0))
+                            .overflow_hidden()
+                            .when(is_expanded, |d| {
+                                d.bg(inset_bg).border_1().border_color(divider_col)
+                            })
+                            .flex()
+                            .flex_col();
+
+                        let main_row = div()
+                            .id(("bot-queue-row-main", idx))
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .when(!is_expanded, |d| d.hover(move |s| s.bg(row_hover)))
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.bot_fusion.expanded_queue_delivery_id.as_deref()
+                                        == Some(toggle_id.as_str())
+                                    {
+                                        this.bot_fusion.expanded_queue_delivery_id = None;
+                                    } else {
+                                        this.bot_fusion.expanded_queue_delivery_id =
+                                            Some(toggle_id.clone());
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(18.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(if is_running_row {
+                                        div()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded_full()
+                                            .bg(ob.success())
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .font_family("monospace")
+                                            .text_size(px(11.0))
+                                            .text_color(ob.text_muted())
+                                            .child(format!("{}", idx + 1))
+                                            .into_any_element()
+                                    }),
+                            )
+                            .when_some(badge_style, |r, (bg_col, fg_col, icon_opt, lbl)| {
+                                r.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(bg_col)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.5))
+                                        .when_some(icon_opt, |b, ic| {
+                                            b.child(openbot_stage_icon(ic, 10.0, fg_col))
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(fg_col)
+                                                .child(lbl),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_size(px(12.5))
-                                    .text_color(ob.text_primary())
-                                    .child(item.text.clone()),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(12.5))
+                                            .line_height(px(17.0))
+                                            .text_color(ob.text_primary())
+                                            .child(presented.primary_line.clone()),
+                                    )
+                                    .when_some(presented.subtitle_line.clone(), |col, sub| {
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(11.0))
+                                                .line_height(px(15.0))
+                                                .text_color(ob.text_muted())
+                                                .child(sub),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
-                                    .id(if idx == 0 {
-                                        SharedString::from("bot-queue-steer-btn")
-                                    } else {
-                                        SharedString::from(format!("bot-queue-steer-btn-{idx}"))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .when(can_move_up, |acts| {
+                                        acts.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "bot-queue-up-btn-{idx}"
+                                                )))
+                                                .w(px(22.0))
+                                                .h(px(22.0))
+                                                .rounded(px(5.0))
+                                                .hover(move |s| s.bg(row_hover))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.bot_fusion_queue_move(
+                                                            move_up_id.clone(),
+                                                            -1,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(openbot_stage_icon(
+                                                    OpenBotStageIcon::ChevronUp,
+                                                    11.5,
+                                                    ob.text_muted(),
+                                                )),
+                                        )
                                     })
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(5.0))
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.bot_fusion_queue_steer(steer_id.clone(), cx);
-                                        }),
+                                    .child(
+                                        div()
+                                            .id(if idx == 0 {
+                                                SharedString::from("bot-queue-steer-btn")
+                                            } else {
+                                                SharedString::from(format!(
+                                                    "bot-queue-steer-btn-{idx}"
+                                                ))
+                                            })
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .rounded(px(6.0))
+                                            .hover(move |s| {
+                                                s.bg(if is_bot_busy {
+                                                    row_hover
+                                                } else {
+                                                    accent_soft_bg
+                                                })
+                                            })
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.bot_fusion_queue_steer(
+                                                        steer_id.clone(),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(openbot_stage_icon(
+                                                if is_bot_busy {
+                                                    OpenBotStageIcon::SteerZap
+                                                } else {
+                                                    OpenBotStageIcon::ArrowUp
+                                                },
+                                                12.5,
+                                                if is_bot_busy {
+                                                    ob.text_primary()
+                                                } else {
+                                                    ob.accent()
+                                                },
+                                            )),
                                     )
-                                    .child(openbot_stage_icon(OpenBotStageIcon::SteerZap, 12.5, ob.text_primary())),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("bot-queue-edit-btn-{idx}")))
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(5.0))
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.bot_fusion_queue_cancel(edit_id.clone(), cx);
-                                            this.composer.update(cx, |c, ccx| {
-                                                c.set_text(edit_txt.clone());
-                                                c.is_input_focused = true;
-                                                ccx.notify();
-                                            });
-                                        }),
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "bot-queue-edit-btn-{idx}"
+                                            )))
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .rounded(px(6.0))
+                                            .hover(move |s| s.bg(row_hover))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.bot_fusion_queue_cancel(
+                                                        edit_id.clone(),
+                                                        cx,
+                                                    );
+                                                    this.composer.update(cx, |c, ccx| {
+                                                        c.set_text(edit_txt.clone());
+                                                        c.is_input_focused = true;
+                                                        ccx.notify();
+                                                    });
+                                                }),
+                                            )
+                                            .child(openbot_stage_icon(
+                                                OpenBotStageIcon::Edit,
+                                                12.0,
+                                                ob.text_muted(),
+                                            )),
                                     )
-                                    .child(openbot_stage_icon(OpenBotStageIcon::Edit, 12.0, ob.text_muted())),
-                            )
-                            .child(
-                                div()
-                                    .id(if idx == 0 {
-                                        SharedString::from("bot-queue-cancel-btn")
-                                    } else {
-                                        SharedString::from(format!("bot-queue-cancel-btn-{idx}"))
-                                    })
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(5.0))
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.bot_fusion_queue_cancel(cancel_id.clone(), cx);
-                                        }),
+                                    .child(
+                                        div()
+                                            .id(if idx == 0 {
+                                                SharedString::from("bot-queue-cancel-btn")
+                                            } else {
+                                                SharedString::from(format!(
+                                                    "bot-queue-cancel-btn-{idx}"
+                                                ))
+                                            })
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .rounded(px(6.0))
+                                            .hover(move |s| s.bg(danger_soft_hover))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.bot_fusion_queue_cancel(
+                                                        cancel_id.clone(),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(openbot_stage_icon(
+                                                OpenBotStageIcon::Close,
+                                                12.0,
+                                                ob.text_muted(),
+                                            )),
+                                    ),
+                            );
+
+                        row_card = row_card.child(main_row);
+
+                        if is_expanded {
+                            let detail_panel = div()
+                                .id(("bot-queue-row-detail", idx))
+                                .w_full()
+                                .border_t_1()
+                                .border_color(divider_col)
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .when_some(presented.source_title.clone(), |panel, src| {
+                                    panel.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(ob.text_muted())
+                                                    .child(src),
+                                            ),
                                     )
-                                    .child(openbot_stage_icon(OpenBotStageIcon::Close, 12.0, ob.text_muted())),
-                            ),
-                    );
+                                })
+                                .child(
+                                    div()
+                                        .id(("bot-queue-detail-scroll", idx))
+                                        .w_full()
+                                        .max_h(px(128.0))
+                                        .overflow_y_scroll()
+                                        .text_size(px(12.0))
+                                        .line_height(px(18.0))
+                                        .text_color(ob.text_secondary())
+                                        .child(presented.detail_body.clone()),
+                                )
+                                .when_some(presented.detail_input.clone(), |panel, inp| {
+                                    panel.child(
+                                        div()
+                                            .w_full()
+                                            .px(px(8.0))
+                                            .py(px(5.0))
+                                            .rounded(px(6.0))
+                                            .bg(tucked_bg)
+                                            .border_1()
+                                            .border_color(divider_col)
+                                            .text_size(px(11.0))
+                                            .line_height(px(16.0))
+                                            .text_color(ob.text_muted())
+                                            .child(format!(
+                                                "{}: {}",
+                                                tr_str(lang, "输入", "Input"),
+                                                collapse_single_line(&inp)
+                                            )),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id(("bot-queue-detail-copy", idx))
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(6.0))
+                                                .bg(tucked_bg)
+                                                .border_1()
+                                                .border_color(divider_col)
+                                                .hover(move |s| s.bg(row_hover))
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .text_color(ob.text_secondary())
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        cx.write_to_clipboard(
+                                                            gpui::ClipboardItem::new_string(
+                                                                copy_raw.clone(),
+                                                            ),
+                                                        );
+                                                        this.enqueue_localized_toast(
+                                                            "已复制队列内容",
+                                                            "Copied queued prompt",
+                                                            1500,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(tr_str(lang, "复制", "Copy")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("bot-queue-detail-edit", idx))
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(6.0))
+                                                .bg(tucked_bg)
+                                                .border_1()
+                                                .border_color(divider_col)
+                                                .hover(move |s| s.bg(row_hover))
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .text_color(ob.text_secondary())
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.bot_fusion_queue_cancel(
+                                                            edit_id_detail.clone(),
+                                                            cx,
+                                                        );
+                                                        this.composer.update(cx, |c, ccx| {
+                                                            c.set_text(edit_txt_detail.clone());
+                                                            c.is_input_focused = true;
+                                                            ccx.notify();
+                                                        });
+                                                    }),
+                                                )
+                                                .child(tr_str(lang, "编辑", "Edit")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("bot-queue-detail-run", idx))
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(6.0))
+                                                .bg(accent_soft_bg)
+                                                .hover(move |s| s.bg(accent_soft_hover))
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ob.accent())
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.bot_fusion_queue_steer(
+                                                            steer_id_detail.clone(),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(if is_bot_busy {
+                                                    tr_str(lang, "插队引导", "Steer")
+                                                } else {
+                                                    tr_str(lang, "立即运行", "Run now")
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("bot-queue-detail-remove", idx))
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(6.0))
+                                                .hover(move |s| s.bg(danger_soft_hover))
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .text_color(ob.danger())
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.bot_fusion_queue_cancel(
+                                                            cancel_id_detail.clone(),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(tr_str(lang, "移除", "Remove")),
+                                        ),
+                                );
+                            row_card = row_card.child(detail_panel);
+                        }
+
+                        rows_scroll = rows_scroll.child(row_card);
+                    }
+                    q_col = q_col.child(rows_scroll);
                 }
                 sections.push(q_col.into_any_element());
             }
@@ -3751,17 +4715,20 @@ impl AppShell {
                     .reference
                     .clone()
                     .unwrap_or_else(|| notice.body.clone());
-                let notice_msg = notice
-                    .title
-                    .clone()
-                    .filter(|t| !t.trim().is_empty())
-                    .unwrap_or_else(|| notice.body.clone());
+                let notice_msg = collapse_single_line(
+                    &notice
+                        .title
+                        .clone()
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| notice.body.clone()),
+                );
                 sections.push(
                     div()
                         .id("composer-stack-notice-bar")
                         .min_h(px(28.0))
                         .px(px(13.0))
                         .py(px(4.0))
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -3770,7 +4737,9 @@ impl AppShell {
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .truncate()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_size(px(12.0))
                                 .text_color(ob.warning())
                                 .child(notice_msg),
@@ -3862,21 +4831,18 @@ impl AppShell {
                     let mut tucked = div()
                         .id("bot-fusion-composer-strip")
                         .w_full()
-                        .rounded_tl(px(stack_layout.radius_px))
-                        .rounded_tr(px(stack_layout.radius_px))
-                        .rounded_bl(px(10.0))
-                        .rounded_br(px(10.0))
-                        .pb(px(stack_layout.overlap_bottom_px))
+                        .rounded(px(12.0))
                         .bg(tucked_bg)
                         .border_1()
                         .border_color(tucked_border)
+                        .shadow_sm()
                         .overflow_hidden()
                         .flex()
                         .flex_col();
 
                     for (i, sec) in sections.into_iter().enumerate() {
                         if i > 0 {
-                            tucked = tucked.child(div().w_full().h(px(1.0)).bg(tucked_border));
+                            tucked = tucked.child(div().w_full().h(px(1.0)).bg(divider_col));
                         }
                         tucked = tucked.child(sec);
                     }
@@ -3885,11 +4851,7 @@ impl AppShell {
                     None
                 };
 
-            let overlap_mb = if tucked_opt.is_some() {
-                -stack_layout.overlap_bottom_px
-            } else {
-                0.0
-            };
+            let strip_mb = if tucked_opt.is_some() { 6.0 } else { 2.0 };
 
             return Some(
                 div()
@@ -3897,7 +4859,7 @@ impl AppShell {
                     .bg(ob.bg_canvas())
                     .px(px(16.0))
                     .pt(px(2.0))
-                    .mb(px(overlap_mb))
+                    .mb(px(strip_mb))
                     .flex()
                     .justify_center()
                     .child(
@@ -4413,6 +5375,7 @@ impl AppShell {
                 col.into_any_element()
             }
             BotCompanionTab::Activity => {
+                let is_zh = lang.starts_with("zh");
                 let mut col = div().flex().flex_col().gap(px(10.0));
                 col = col.child(
                     div()
@@ -4426,30 +5389,56 @@ impl AppShell {
                                 .text_color(rgb(pal.text_primary))
                                 .child(format!(
                                     "{} ({})",
-                                    tr_str(lang, "消息队列 & 转向", "Queue & Steer"),
+                                    tr_str(lang, "排队消息 & 转向", "Queue & Steer"),
                                     snap.queue_items.len()
                                 )),
                         )
                         .child(
                             div()
-                                .id("bot-comp-queue-pause")
-                                .cursor_pointer()
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded_full()
-                                .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.14))
-                                .text_size(px(10.5))
-                                .text_color(rgb(pal.accent))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.bot_fusion_queue_toggle_pause(cx);
-                                    }),
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id("bot-comp-queue-pause")
+                                        .cursor_pointer()
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.14))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(pal.accent))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.bot_fusion_queue_toggle_pause(cx);
+                                            }),
+                                        )
+                                        .child(if snap.queue_paused {
+                                            tr_str(lang, "恢复队列", "Resume")
+                                        } else {
+                                            tr_str(lang, "暂停队列", "Pause")
+                                        }),
                                 )
-                                .child(if snap.queue_paused {
-                                    tr_str(lang, "恢复队列", "Resume")
-                                } else {
-                                    tr_str(lang, "暂停队列", "Pause")
+                                .when(snap.queue_items.len() > 1, |row| {
+                                    row.child(
+                                        div()
+                                            .id("bot-comp-queue-clear")
+                                            .cursor_pointer()
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .rounded_full()
+                                            .bg(rgb(pal.input_bg))
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(pal.text_secondary))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.bot_fusion_queue_clear_all(cx);
+                                                }),
+                                            )
+                                            .child(tr_str(lang, "清空", "Clear")),
+                                    )
                                 }),
                         ),
                 );
@@ -4471,28 +5460,79 @@ impl AppShell {
                     for (idx, q) in snap.queue_items.iter().enumerate() {
                         let sid = q.delivery_id.clone();
                         let cid = q.delivery_id.clone();
+                        let presented = present_bot_fusion_queue_item(q, is_zh);
                         col = col.child(
                             div()
                                 .id(SharedString::from(format!("bot-comp-q-{idx}")))
+                                .w_full()
                                 .px(px(9.0))
                                 .py(px(7.0))
                                 .rounded(px(8.0))
                                 .bg(rgb(pal.input_bg))
+                                .overflow_hidden()
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(6.0))
+                                .gap(px(8.0))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w(px(0.0))
-                                        .truncate()
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(pal.text_primary))
-                                        .child(q.text.clone()),
+                                        .overflow_hidden()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .overflow_hidden()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .when_some(presented.badge_label.clone(), |r, lbl| {
+                                                    r.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(TdesktopThemePalette::rgba_with_alpha(
+                                                                pal.accent, 0.14,
+                                                            ))
+                                                            .text_size(px(9.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(pal.accent))
+                                                            .child(lbl),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .text_size(px(11.5))
+                                                        .text_color(rgb(pal.text_primary))
+                                                        .child(presented.primary_line),
+                                                ),
+                                        )
+                                        .when_some(presented.subtitle_line, |c, sub| {
+                                            c.child(
+                                                div()
+                                                    .w_full()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(pal.text_secondary))
+                                                    .child(sub),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .gap(px(4.0))
@@ -12090,38 +13130,67 @@ impl AppShell {
                                 .text_color(ob.text_muted())
                                 .child(format!(
                                     "{} ({})",
-                                    tr_str(lang, "消息队列", "Queue"),
+                                    tr_str(lang, "排队消息", "Queue"),
                                     snap.queue_items.len()
                                 )),
                         )
                         .child(
                             div()
-                                .id("openbot-sp-q-pause")
-                                .cursor_pointer()
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(6.0))
-                                .bg(ob.bg_surface())
-                                .border_1()
-                                .border_color(ob.border_hairline())
-                                .text_size(px(11.5))
-                                .text_color(ob.text_secondary())
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.bot_fusion_queue_toggle_pause(cx);
-                                    }),
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id("openbot-sp-q-pause")
+                                        .cursor_pointer()
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(6.0))
+                                        .bg(ob.bg_surface())
+                                        .border_1()
+                                        .border_color(ob.border_hairline())
+                                        .text_size(px(11.5))
+                                        .text_color(ob.text_secondary())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.bot_fusion_queue_toggle_pause(cx);
+                                            }),
+                                        )
+                                        .child(if snap.queue_paused {
+                                            tr_str(lang, "恢复队列", "Resume")
+                                        } else {
+                                            tr_str(lang, "暂停队列", "Pause")
+                                        }),
                                 )
-                                .child(if snap.queue_paused {
-                                    tr_str(lang, "恢复队列", "Resume")
-                                } else {
-                                    tr_str(lang, "暂停队列", "Pause")
+                                .when(snap.queue_items.len() > 1, |row| {
+                                    row.child(
+                                        div()
+                                            .id("openbot-sp-q-clear")
+                                            .cursor_pointer()
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .bg(ob.bg_surface())
+                                            .border_1()
+                                            .border_color(ob.border_hairline())
+                                            .text_size(px(11.5))
+                                            .text_color(ob.text_muted())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.bot_fusion_queue_clear_all(cx);
+                                                }),
+                                            )
+                                            .child(tr_str(lang, "清空", "Clear")),
+                                    )
                                 }),
                         ),
                 );
                 for (idx, q) in snap.queue_items.iter().enumerate() {
                     let sid = q.delivery_id.clone();
                     let cid = q.delivery_id.clone();
+                    let presented = present_bot_fusion_queue_item(q, is_zh);
                     col = col.child(
                         div()
                             .id(("openbot-sp-q-row", idx))
@@ -12132,20 +13201,68 @@ impl AppShell {
                             .bg(ob.bg_surface())
                             .border_1()
                             .border_color(ob.border_hairline())
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
                             .child(
                                 div()
                                     .flex_1()
-                                    .truncate()
-                                    .text_size(px(12.0))
-                                    .text_color(ob.text_primary())
-                                    .child(q.text.clone()),
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .when_some(presented.badge_label.clone(), |r, lbl| {
+                                                r.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(ob.bg_control_hover())
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(ob.text_secondary())
+                                                        .child(lbl),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .text_size(px(12.0))
+                                                    .text_color(ob.text_primary())
+                                                    .child(presented.primary_line),
+                                            ),
+                                    )
+                                    .when_some(presented.subtitle_line, |c, sub| {
+                                        c.child(
+                                            div()
+                                                .w_full()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(11.0))
+                                                .text_color(ob.text_muted())
+                                                .child(sub),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .gap(px(4.0))

@@ -458,15 +458,24 @@ impl PromptQueueBar {
         }
         let is_zh = lang_id.starts_with("zh");
         let is_apple = palette.is_apple_style();
+        let is_dark = palette.mode.is_dark();
         let ob = palette.openbot_palette();
         let pal = *palette;
         let bg: Rgba = if is_apple {
-            ob.bg_surface_raised()
+            if is_dark {
+                rgb(0x18191D).into()
+            } else {
+                rgb(0xFFFFFF).into()
+            }
         } else {
             rgb(pal.card_bg).into()
         };
         let border: Rgba = if is_apple {
-            ob.border_hairline()
+            if is_dark {
+                rgb(0x2B2D35).into()
+            } else {
+                rgb(0xE2E4EA).into()
+            }
         } else {
             rgb(pal.border_fg).into()
         };
@@ -689,12 +698,15 @@ impl PromptQueueBar {
                         rgb(pal.input_bg).into()
                     };
 
+                    let preview_text =
+                        crate::views::composer::format_compact_queue_preview(&item.text, is_zh);
                     div()
                         .id(SharedString::from(format!("prompt-queue-row-{idx}")))
                         .px(px(8.0))
                         .py(px(5.0))
                         .rounded(px(8.0))
                         .bg(row_bg)
+                        .overflow_hidden()
                         .when(is_row_editing, |d| d.border_1().border_color(rgb(pal.accent)))
                         .flex()
                         .items_center()
@@ -724,10 +736,12 @@ impl PromptQueueBar {
                                     div()
                                         .flex_1()
                                         .min_w(px(0.0))
-                                        .truncate()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
                                         .text_size(px(12.0))
                                         .text_color(primary)
-                                        .child(item.text),
+                                        .child(preview_text),
                                 ),
                         )
                         .child(

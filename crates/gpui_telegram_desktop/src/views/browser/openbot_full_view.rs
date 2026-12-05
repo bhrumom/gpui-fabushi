@@ -1833,8 +1833,8 @@ impl BrowserWorkspace {
                 .dock
                 .queued_messages
                 .first()
-                .map(|(_, t)| t.as_str())
-                .unwrap_or("");
+                .map(|(_, t)| crate::views::composer::format_compact_queue_preview(t, is_zh))
+                .unwrap_or_default();
             stack = stack.child(
                 div()
                     .w_full()
@@ -1848,11 +1848,13 @@ impl BrowserWorkspace {
                             .bg(glass_bg)
                             .border_1()
                             .border_color(glass_border)
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(ob.text_secondary())
@@ -1866,10 +1868,12 @@ impl BrowserWorkspace {
                                 div()
                                     .flex_1()
                                     .min_w(px(0.0))
-                                    .truncate()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .text_size(px(11.5))
                                     .text_color(ob.text_muted())
-                                    .child(first.to_string()),
+                                    .child(first),
                             ),
                     ),
             );

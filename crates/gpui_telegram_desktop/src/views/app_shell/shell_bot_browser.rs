@@ -6005,6 +6005,8 @@ impl AppShell {
                                 .and_then(|q| q.pop_front())
                             {
                                 shell.handle_watch_wakeup_event(next_wakeup, cx);
+                            } else {
+                                let _ = shell.drain_next_user_queued_message_if_idle(chat_id, cx);
                             }
                             cx.notify();
                         });

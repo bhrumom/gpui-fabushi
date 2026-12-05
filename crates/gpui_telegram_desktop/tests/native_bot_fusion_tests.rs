@@ -218,6 +218,9 @@ fn dispatch_native_fusion_headless(target: &str) -> ! {
                         "test_native_bot_fusion_full_e2e_lifecycle_on_app_shell" => {
                             body_native_bot_fusion_full_e2e_lifecycle_on_app_shell(cx);
                         }
+                        "test_antigravity_queue_tray_multiline_workflow_reorder_and_clear_on_app_shell" => {
+                            body_antigravity_queue_tray_multiline_workflow_reorder_and_clear_on_app_shell(cx);
+                        }
                         other => panic!("unknown native bot fusion headless target: {other}"),
                     }
                 }));
@@ -484,6 +487,31 @@ fn body_native_bot_fusion_full_e2e_lifecycle_on_app_shell(cx: &mut App) {
                 s.bot_fusion_queue_cancel(del_id, scx);
                 assert!(s.bot_fusion.snapshot.queue_items.is_empty());
 
+                // 6b. Multi-line workflow/user queue presentation, reorder, collapse/expand & clear-all
+                let multiline_wf = "The workflow \"广西谛曦 · 月度报税核查与审批申报\" gives you one step.\n\n只办理广西谛曦人工智能应用软件有限公司。\n先通过 skill_view 加载 guangxi-monthly-tax-check。\n\n--- input ---\nManual run from Workflows canvas";
+                s.bot_fusion_queue_add(multiline_wf.to_string(), scx);
+                s.bot_fusion_queue_add("第二条多行排队消息\n包含补充核查说明".to_string(), scx);
+                assert_eq!(s.bot_fusion.snapshot.queue_items.len(), 2);
+                let first_id = s.bot_fusion.snapshot.queue_items[0].delivery_id.clone();
+                let second_id = s.bot_fusion.snapshot.queue_items[1].delivery_id.clone();
+
+                // Reorder second item up to first slot
+                s.bot_fusion_queue_move(second_id.clone(), -1, scx);
+                assert_eq!(s.bot_fusion.snapshot.queue_items[0].delivery_id, second_id);
+                assert_eq!(s.bot_fusion.snapshot.queue_items[1].delivery_id, first_id);
+
+                // Render expanded detail card and collapsed summary bar without panic
+                s.bot_fusion.expanded_queue_delivery_id = Some(first_id.clone());
+                assert!(s.render_bot_fusion_composer_strip(scx).is_some());
+                s.bot_fusion.queue_tray_collapsed = true;
+                assert!(s.render_bot_fusion_composer_strip(scx).is_some());
+                s.bot_fusion.queue_tray_collapsed = false;
+
+                // Clear all queued deliveries in one action
+                s.bot_fusion_queue_clear_all(scx);
+                assert!(s.bot_fusion.snapshot.queue_items.is_empty());
+                assert!(s.bot_fusion.expanded_queue_delivery_id.is_none());
+
                 let msgs_before = s.stage.read(scx).messages.len();
                 assert!(s.try_handle_bot_fusion_dollar_command("$side 什么是 Rust 所有权？", scx));
                 assert!(s.bot_fusion.side_question_last.is_some());
@@ -506,5 +534,117 @@ fn body_native_bot_fusion_full_e2e_lifecycle_on_app_shell(cx: &mut App) {
                 s.toggle_bot_companion_panel(Some(BotCompanionTab::Workflow), scx);
                 assert!(s.render_bot_fusion_composer_strip(scx).is_some());
                 let _panel = s.render_bot_companion_sidepanel(scx);
+    });
+}
+
+#[test]
+fn test_antigravity_queue_tray_multiline_workflow_reorder_and_clear_on_app_shell() {
+    run_native_fusion_headless_subprocess(
+        "test_antigravity_queue_tray_multiline_workflow_reorder_and_clear_on_app_shell",
+    );
+}
+
+fn body_antigravity_queue_tray_multiline_workflow_reorder_and_clear_on_app_shell(cx: &mut App) {
+    let tmp = TempDir::new().expect("tempdir for isolated queue tray test");
+    let openbot_prefs_dir = tmp.path().to_path_buf();
+
+    let client = Arc::new(TelegramClient::new(ClientConfig::default()));
+    let shell = cx.new(|cx| {
+        let mut s = AppShell::new_with_client(client, cx);
+        s.preferences_dir = openbot_prefs_dir.clone();
+        s.is_authenticated = true;
+        s.session_sync.user_id = Some(42);
+        s
+    });
+
+    let bot = sample_fabushi_bot();
+    shell.update(cx, |s, scx| {
+        s.miniapps.fabushi_bots.push(bot.clone());
+        s.stage.update(scx, |st, _| {
+            st.active_chat_id = Some(777);
+            st.is_bot_chat = true;
+            st.set_active_fabushi_bot(Some(bot.clone()));
+        });
+        let ob_id = s
+            .provision_openbot_agent_for_fabushi(&bot, &[])
+            .expect("provision agent");
+        s.sync_fabushi_bots_to_views(scx);
+
+        let rt = s
+            .ensure_native_openbot_runtime()
+            .expect("native runtime initialized");
+        let multiline_wf = "The workflow \"广西谛曦 · 月度报税核查与审批申报\" gives you one step.\n\n只办理广西谛曦人工智能应用软件有限公司，纳税人识别号 91450981MAEW9NT597。\n先通过 skill_view 加载 guangxi-monthly-tax-check。\n\n--- input ---\nManual run from Workflows canvas";
+        rt.scheduler()
+            .queue_add(openbot_runtime::drain_scheduler::QueueAddInput {
+                agent_id: ob_id.clone(),
+                text: multiline_wf.to_string(),
+                task_id: None,
+                attachments: Vec::new(),
+                welcome: false,
+                sender: Some(openbot_contracts::queue::QueueSender::Routine {
+                    routine_id: "wf-tax-1".to_string(),
+                    run_id: "run-tax-1".to_string(),
+                    routine_name: "广西谛曦 · 月度报税核查与审批申报".to_string(),
+                    scheduled_for: "2026-12-05T13:30:00Z".to_string(),
+                }),
+                sender_member: None,
+                idempotency_key: None,
+            })
+            .expect("enqueue workflow delivery");
+        s.bot_fusion_queue_add("第二条多行排队消息\n包含补充核查说明".to_string(), scx);
+
+        assert_eq!(s.bot_fusion.snapshot.queue_items.len(), 2);
+        let wf_item = &s.bot_fusion.snapshot.queue_items[0];
+        let user_item = &s.bot_fusion.snapshot.queue_items[1];
+        assert_eq!(
+            wf_item.sender_kind,
+            gpui_telegram_desktop::views::drawer::BotFusionQueueSenderKind::Workflow
+        );
+        assert_eq!(
+            wf_item.source_name.as_deref(),
+            Some("广西谛曦 · 月度报税核查与审批申报")
+        );
+        assert_eq!(
+            user_item.sender_kind,
+            gpui_telegram_desktop::views::drawer::BotFusionQueueSenderKind::User
+        );
+
+        let presented_wf = gpui_telegram_desktop::views::composer::present_bot_fusion_queue_item(
+            wf_item, true,
+        );
+        assert!(!presented_wf.primary_line.contains('\n'));
+        assert!(!presented_wf.primary_line.contains("gives you one step"));
+        assert_eq!(
+            presented_wf.subtitle_line.as_deref(),
+            Some("广西谛曦 · 月度报税核查与审批申报 · 画布手动运行")
+        );
+
+        let wf_id = wf_item.delivery_id.clone();
+        let user_id = user_item.delivery_id.clone();
+
+        // Reorder second queued item up to slot 0
+        s.bot_fusion_queue_move(user_id.clone(), -1, scx);
+        assert_eq!(s.bot_fusion.snapshot.queue_items[0].delivery_id, user_id);
+        assert_eq!(s.bot_fusion.snapshot.queue_items[1].delivery_id, wf_id);
+
+        // Render expanded row detail card, collapsed tray bar, and Activity panel
+        s.bot_fusion.expanded_queue_delivery_id = Some(wf_id.clone());
+        assert!(s.render_bot_fusion_composer_strip(scx).is_some());
+        s.bot_fusion.queue_tray_collapsed = true;
+        assert!(s.render_bot_fusion_composer_strip(scx).is_some());
+        s.bot_fusion.queue_tray_collapsed = false;
+        s.toggle_bot_companion_panel(Some(BotCompanionTab::Activity), scx);
+        let _panel = s.render_bot_companion_sidepanel(scx);
+
+        // Pause / resume and clear-all
+        s.bot_fusion_queue_toggle_pause(scx);
+        assert!(s.bot_fusion.snapshot.queue_paused);
+        assert!(s.render_bot_fusion_composer_strip(scx).is_some());
+        s.bot_fusion_queue_toggle_pause(scx);
+        assert!(!s.bot_fusion.snapshot.queue_paused);
+
+        s.bot_fusion_queue_clear_all(scx);
+        assert!(s.bot_fusion.snapshot.queue_items.is_empty());
+        assert!(s.bot_fusion.expanded_queue_delivery_id.is_none());
     });
 }

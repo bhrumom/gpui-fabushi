@@ -61,9 +61,10 @@ pub mod inspector_panels;
 pub mod inspector_tabs;
 pub use inspector_tabs::{
     BotCompanionTab, BotConfigFocusField, BotFusionAskCard, BotFusionDollarCandidate,
-    BotFusionMcpItem, BotFusionMemoryItem, BotFusionQueueItem, BotFusionRoutineItem,
-    BotFusionSkillItem, BotFusionSnapshot, BotFusionStepItem, BotFusionWorkflowItem,
-    InspectorAction, InspectorAiModelCatalog, InspectorSubpage, InspectorTab, InspectorTabsView,
-    MemberItem, MembersTabModel, ProfileTabModel, SharedFileItem, SharedLinkItem, SharedMediaItem,
-    SharedMediaSubTab, SharedMediaTabModel, SharedVoiceItem, SettingsTabModel,
+    BotFusionMcpItem, BotFusionMemoryItem, BotFusionQueueItem, BotFusionQueueSenderKind,
+    BotFusionRoutineItem, BotFusionSkillItem, BotFusionSnapshot, BotFusionStepItem,
+    BotFusionWorkflowItem, InspectorAction, InspectorAiModelCatalog, InspectorSubpage,
+    InspectorTab, InspectorTabsView, MemberItem, MembersTabModel, ProfileTabModel, SharedFileItem,
+    SharedLinkItem, SharedMediaItem, SharedMediaSubTab, SharedMediaTabModel, SharedVoiceItem,
+    SettingsTabModel,
 };

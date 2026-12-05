@@ -1603,7 +1603,16 @@ impl AppShell {
         }
         if let Some(text) = submitted {
             if !self.try_handle_bot_fusion_dollar_command(&text, cx) {
-                self.append_outgoing_text(text, cx);
+                let should_queue_while_busy = active_chat.is_some_and(|cid| {
+                    self.has_running_local_turn(cid)
+                        && self.inspector.read(cx).bot_busy_mode == "queue"
+                        && self.active_fabushi_bot_for_fusion(cx).is_some()
+                });
+                if should_queue_while_busy {
+                    self.bot_fusion_queue_add(text, cx);
+                } else {
+                    self.append_outgoing_text(text, cx);
+                }
             }
         }
         if let Some(text) = silent_text {

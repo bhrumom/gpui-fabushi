@@ -272,3 +272,41 @@
 3. **macOS `/var -> /private/var` 软链导致 LSP 诊断路径比对失败**：修复 `crates/gpui_telegram_agent/src/opencode/lsp_format.rs` 的 `scope_and_cap_diagnostics`，在校验通过后将 `d.path` 同步规范化为 canonical path，`opencode_tools_runtime_tests` 8/8 全绿。
 4. **macOS 下 `opencode_browser_refactor_tests` headless GPUI 主线程入口缺失**：参照 `desktop_views_tests.rs` 补齐 `__DATA,__mod_init_func` 主线程入口并增加 `GPUIWindow` ObjC 类注册守卫，使 `opencode_browser_refactor_tests` 在 macOS 上 3/3 全绿。
 5. **宿主机磁盘写满（`No space left on device`）**：编译 Desktop 测试阶段因多代旧哈希缓存再次占满磁盘，通过 `scripts/clean_build_garbage.py` + 陈旧哈希 `.rlib`/`.rmeta` 与已执行测试二进制去重回收释放 7.35 GiB 后全部测试顺利通过。
+
+
+---
+
+## 11. `v2.3.0` 深度融合、8 大历史 Crate 彻底退役、P0 安全闭环与实测性能基准验收
+
+> 执行周期：Wave 1–5 端到端全仓重构与发布收口（基线 `1,940,234` 非 `inherited` Rust LOC + `99,021` Python E2E LOC = `2,039,255` LOC，42 个 Workspace 成员；交付版本 **`v2.3.0`**）。
+
+### 11.1 架构收口：8 个历史并行 Crate 彻底退役 + 唯一内核闭环
+1. **彻底删除 8 个历史并行 Crate**（Workspace 成员 `42 -> 34` = 30 非继承 + 4 `inherited/*`）：
+   - `crates/openbot_contracts`、`crates/openbot_storage`、`crates/openbot_runtime`、`crates/orca_core`、`crates/orca_bots`、`crates/gpui_telegram_coding`、`crates/magpie_gateway`、`tests/e2e_magpie_gateway`。
+   - `crates/orca_ide` 精简为 44 行零外部依赖的 H3/H4 Fail-Closed 护栏锚点（保留 `src/facade.rs` 与 `src/system_services.rs`）。
+2. **唯一内核与纯契约沉淀**：
+   - `crates/fabushi_harness`（106 个模块文件，单文件上限 `787L <= 800L`，H1–H7 strict 全绿）统一承载安全策略/连接期防 DNS 重绑定 `SafeHttpClient`、原语化 0600 原子 I/O、Loopback Relay、`brand_preamble`、`group_coord`、`opencode_ops`、本地编程 CLI 驱动 `drivers`、统一代理与 OAuth 网关 `gateway`、`runtime_downloads`、`marketplace` 及单库 `server_ops`（移除未用 `tower`/`tower-http`/`futures` 依赖）。
+   - `crates/fabushi_ui_specs`（零 GPUI 依赖，单文件 `<= 790L`）沉淀纯 Rust `contracts/`、`avatar/`、`theme/`、`ui_probe/`，彻底消除桌面端与 CLI 的拷贝分叉；`cargo tree -p gpui_telegram_cli --offline -e normal` 验证 **0** `gpui_telegram_desktop` 与 **0** 旧栈依赖；`apps/browser-engine/Cargo.toml` 独立 `cargo metadata` PASS（Red Line #6 完好）。
+3. **测试与资产收口**：
+   - 7 套历史 Python E2E 套件与 5 个旧运行器统一收口至 `tests/e2e/` + `scripts/run_fabushi_e2e.py`（`-92,532` Python LOC / `-93.45%`），清理 26.1 MB 非门禁历史验证截图与死代码 `gpui_telegram_common`、`gpui_telegram_test_harness` 20 项冗余重依赖；`.github/workflows/{ci,deploy-backend}.yml` 同步切至 `fabushi_harness` / `fabushi_ui_specs` / `fabushi_subscription` / 护栏脚本与统一 Python E2E。
+
+### 11.2 P0 安全、计费与稳定性闭环
+- **计费与认证**：修复钱包充值未验单无限铸币、实现单事务原子 Webhook/IAP 去重与履约、严格校验 Stripe/Alipay/WeChat/Apple/Google IAP（缺状态/未知 SKU/Sandbox 均 fail-closed）、BYOK ChaCha20-Poly1305 静态加密、`SelfKeys` 所有权校验、从生产路由移除 `/api/v1/auth/alipay/simulate-scan`、去重 `server.rs` Alipay RSA2 至 `fabushi_subscription`、可信代理白名单限流。
+- **隔离与防护**：`/v1/chat/completions` 与 OpenCode 会话按租户隔离、规范化 `DELETE /api/v1/fabushi/worktrees/{id}` 消除脑裂、统一 `SafeHttpClient` 防 DNS 重绑定 SSRF 与有界流式读、清空子进程环境变量并强制 Unix `process_group(0)`/`killpg`、清理 12+ 生产 `simulate_*` 开关、修复 HTTP chunked 解码溢出与 10+ UTF-8 字符边界/下溢崩溃风险。
+
+### 11.3 实测性能基准（Wave 4 `--nocapture` 未优化 Debug 实测）
+| 基准测试 | 覆盖场景 | 实测耗时 | 阈值 / 提升 |
+|---|---|---:|---|
+| `fabushi_harness::perf_proof_kv_list_prefix_btree_range_scan_5000_keys_and_wildcard_safety` | 5,000 键 B-Tree 范围扫描 + `_`/`%` 通配符安全 | **`157 µs/scan`** | `< 25,000 µs`（159x 余量） |
+| `fabushi_harness::perf_proof_memory_fts5_rowid_1000_facts_rebuild_and_forget` | 1,000 条记忆 rowid FTS5 插入/检索/遗忘/重建 | 检索 **`6 ms`** / 遗忘 **`0 ms`** / 重建 `137 ms` | 消除全表扫描与 O(N) 重建 |
+| `fabushi_harness::perf_proof_tool_catalog_bm25_progressive_search_120_tools` | 120 工具 × 100 次 BM25 渐进检索 | **`225 µs/query`** | `< 5,000 µs`（22x 余量） |
+| `gpui_telegram_agent::perf_proof_chunked_output_ring_10000_chunks_o1_throughput` | `10,000 × 256B = 2.56 MiB` 流经 `64 KiB` O(1) 环形缓冲 | **`2 ms`** | `< 250 ms`（125x 余量） |
+| `gpui_telegram_community::batched_feed_and_sql_search_200_posts_sub_50ms_perf_proof` | 200 帖批量 SQLite 水合 + 零分配 FNV-1a/SplitMix64 推荐特征（现场捕获并消除每次请求 ~20,000 次 SHA-256 热点） | `get_feed_conn` `196.30 ms ->` **`22.98 ms`**（**8.5x**）；`search_posts_sql` **`10.92 ms`** | 双项 `< 50 ms` |
+
+### 11.4 质量底线审计与诚实最终度量（Wave 4 恢复 51 个完整桌面 UI 视图 + 全量 `rustfmt`）
+- 在 Wave 4 质量审计中，明确禁止行压缩与空 `div()` 占位，**100% 恢复全部 51 个活跃桌面 GPUI 视图完整实现**（同时保持零旧栈 Crate 依赖），并在全仓 496+ 修改文件上执行 `rustfmt --edition 2024` 保证代码可读性与工程规范。
+- **诚实最终代码规模（`rustfmt --edition 2024` 标准格式化后）**：
+  - 非 `inherited` Rust 总量：**`1,288,747 LOC`**（3,344 文件：`crates/` 1,247,574L + `tests/` 5,636L + `apps/browser-engine/` 35,537L），较基线 `1,940,234` 净减 **`-651,487 LOC (-33.58%)`**。
+  - Fabushi Python E2E 总量：**`6,489 LOC`**（17 文件），较基线 `99,021` 净减 **`-92,532 LOC (-93.45%)`**。
+  - 合计非 `inherited` 代码：**`1,295,236 LOC`**，净减 **`-744,019 LOC (-36.48%)`**，另清理 `26.1 MB` 陈旧验证图，Workspace Crate 从 **42 缩减至 34**。
+- **交付门禁总览**：全仓 23 个核心 Crate 实测 **`809 / 809 PASS`**（0 失败），`desktop --tests` + `fabushi_app` + `fabushi_miniapp` + `e2e_suite` 编译 0 错误；`check_opencode_guardrails.py` **6/6 PASS**（`--self-test` 7/7）、`check_fabushi_harness_guardrails.py` **7/7 strict PASS**（`--self-test` 8/8）、`verify_ledger_closure.py --ci-without-upstream --skip-cargo` **Gates 1–6.6 100% PASS**，`TEST_INFRA.md` / `TEST_READY.md` 严格 append-only 零删行。

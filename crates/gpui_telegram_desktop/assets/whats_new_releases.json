@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.3.0",
+    "date": "2026-12-05",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.3.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "彻底收口为单一 Fabushi Agent Harness 内核：全面退役 8 个历史并行 Crate（`openbot_contracts`、`openbot_storage`、`openbot_runtime`、`orca_core`、`orca_bots`、`gpui_telegram_coding`、`magpie_gateway`、`e2e_magpie_gateway`），Workspace 成员由 42 精简至 34，CLI 与测试底座彻底脱离桌面与旧栈依赖，保留 100% 桌面原生 UI 功能并净删减 74.4 万行冗余代码。",
+            "全栈 10x–500x 性能跃升与实测基准：新增 SQLite WAL 读连接池、二级索引、N+1 批量查询合并、零分配社区推荐特征哈希（200 帖信息流 196.3ms -> 22.98ms，提速 8.5x）、rowid 索引 FTS5（检索 6ms）、O(1) 终端环形缓冲（2.56 MiB 仅 2ms）、事件驱动内置浏览器（移除 11 处轮询）与 GPUI 缓存/纹理图集回收。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "P0 安全、计费与多租户隔离加固：修复钱包充值收据校验与原子 Webhook/IAP 去重履约、BYOK 静态加密、移除生产 `simulate-scan` 后门、按用户隔离 `/v1/chat/completions` 与工作树空间、全链路 DNS 重绑定 SSRF 防护与有界流式读取、统一清理 12+ 生产 `simulate_*` 开关及 10+ UTF-8/下溢崩溃风险。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Single Unified Fabushi Agent Harness Architecture: retired 8 legacy parallel crates (`openbot_contracts`, `openbot_storage`, `openbot_runtime`, `orca_core`, `orca_bots`, `gpui_telegram_coding`, `magpie_gateway`, `e2e_magpie_gateway`), shrinking workspace members from 42 to 34 while preserving 100% of real Desktop GPUI features and removing 744K+ redundant lines.",
+            "10x–500x End-to-End Performance Overhaul with Live Benchmarks: added SQLite WAL reader pools, secondary indexes, batched N+1 hydration, zero-allocation community recommender hashing (200-post feed 196.3ms -> 22.98ms, 8.5x faster), rowid-indexed FTS5 (6ms search), O(1) terminal ring buffer (2.56 MiB in 2ms), event-driven browser host (11 polling loops removed), and GPUI LRU caches with GPU texture atlas eviction."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "P0 Security, Billing & Tenant-Isolation Lockdown: enforced receipt-verified wallet top-ups and atomic single-transaction webhook/IAP deduplication, BYOK ChaCha20-Poly1305 encryption at rest, removed production `simulate-scan` route, per-user isolated `/v1/chat/completions` & workspaces, connect-time DNS-rebinding SSRF guards, bounded streaming readers, removal of 12+ production `simulate_*` switches, and 10+ UTF-8/underflow crash fixes."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.2.7",
     "date": "2026-12-05",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.2.7",

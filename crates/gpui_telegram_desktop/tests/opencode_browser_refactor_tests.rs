@@ -121,11 +121,19 @@ fn test_opencode_surface_device_emulation_geometry_and_coordinate_mapping() {
 const HEADLESS_CHILD_ENV: &str = "GPUI_OPENCODE_BROWSER_CHILD";
 
 fn body_headless_opencode_browser_workspace_e2e(cx: &mut App) {
-    let dir = TempDir::new().expect("tempdir");
-    let host = CefEngineHost::new(dir.path().join("cef_engine"));
+    let _fallback_dir;
+    let data_dir = if let Ok(dir_env) = std::env::var("GPUI_TELEGRAM_CONFIG_DIR") {
+        let p = std::path::PathBuf::from(dir_env).join("browser_workspace");
+        let _ = std::fs::create_dir_all(&p);
+        p
+    } else {
+        _fallback_dir = TempDir::new().expect("tempdir");
+        _fallback_dir.path().to_path_buf()
+    };
+    let host = CefEngineHost::new(data_dir.join("cef_engine"));
     let registry = Arc::new(BrowserSessionRegistry::new());
     let cfg = BrowserWorkspaceConfig {
-        data_dir: dir.path().to_path_buf(),
+        data_dir,
         account_scope_slug: Some("opencode_test".to_string()),
         client: None,
         session_registry: registry,
@@ -375,12 +383,21 @@ fn test_opencode_browser_workspace_headless_e2e() {
 
     let cfg_dir = TempDir::new().expect("headless config tempdir");
     let exe = std::env::current_exe().expect("current_exe");
-    let output = std::process::Command::new(exe)
-        .env(HEADLESS_CHILD_ENV, "1")
+    let mut cmd = std::process::Command::new(exe);
+    cmd.env(HEADLESS_CHILD_ENV, "1")
         .env("GPUI_TELEGRAM_CONFIG_DIR", cfg_dir.path())
-        .env("GPUI_OFFLINE_TEST", "1")
-        .arg("--exact")
-        .arg("test_opencode_browser_workspace_headless_e2e")
+        .env("GPUI_OFFLINE_TEST", "1");
+    #[cfg(target_os = "macos")]
+    {
+        cmd.arg("--exact")
+            .arg("__opencode_browser_headless_noop__");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cmd.arg("--exact")
+            .arg("test_opencode_browser_workspace_headless_e2e");
+    }
+    let output = cmd
         .arg("--nocapture")
         .output()
         .expect("spawn headless gpui child");

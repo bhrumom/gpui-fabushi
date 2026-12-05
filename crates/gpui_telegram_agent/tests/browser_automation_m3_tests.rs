@@ -2397,7 +2397,7 @@ async fn test_m3_request_takeover_step_budget_and_replay_control_mode_and_abort_
         )
         .await
     });
-    for _ in 0..50 {
+    for _ in 0..600 {
         if matches!(
             sess.control_mode(),
             BrowserControlMode::WaitingForTakeover { .. }
@@ -2406,6 +2406,13 @@ async fn test_m3_request_takeover_step_budget_and_replay_control_mode_and_abort_
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    assert!(
+        matches!(
+            sess.control_mode(),
+            BrowserControlMode::WaitingForTakeover { .. }
+        ),
+        "expected browser_navigate on high-sensitivity origin to enter WaitingForTakeover before cancel"
+    );
     sess.user_cancel_ai();
     let sens_res = sens_task.await.unwrap();
     assert!(!sens_res.success);

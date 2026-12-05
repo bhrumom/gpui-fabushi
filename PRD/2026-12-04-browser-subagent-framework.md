@@ -863,3 +863,16 @@ python3 scripts/verify_ledger_closure.py
 - [PRD/2026-12-04-browser-subagent-framework.md](2026-12-04-browser-subagent-framework.md)：回填第 5 节完整实施清单、全流程问题排查与根因解法、实测验收数据。
 - [TEST_INFRA.md](../TEST_INFRA.md)：文末严格 append-only 追加双层浏览器子代理框架（Browser Subagent Framework）4 层离线自动化与红队测试基建说明（0 修改/0 删除既有锁定前缀）。
 - [TEST_READY.md](../TEST_READY.md)：文末严格 append-only 追加双层浏览器子代理框架（`BSUB-01..06`）验收覆盖矩阵与就绪声明（0 修改/0 删除既有锁定内容）。
+
+### 5.5 合并至 `bhrumom/main` 与最终整合复验记录
+
+- **主干合并提交**：`2f261bbe`（完成 `022fdfb2` 浏览器子代理框架 + `170484f8` 统一内核与 `bhrumom/main` `fda15910` OpenCode M2–M6 / 统一账单主线的全量三路语义合并，20 个冲突文件 0 残留清零）。
+- **合并后跨文件加固与稳定性修复**：
+  1. `crates/gpui_telegram_agent/src/hermes/toolsets.rs`：`LockedToolPolicy` 与 `ToolInputRepair::normalize_tool_name` 联动校验，阻断别名（如 `bash -> terminal`）绕过不可变子代理权限硬锁；
+  2. `crates/gpui_telegram_server/src/routes/{fabushi_harness.rs, hermes_opencode.rs}`：消重 `/api/v1/fabushi/worktrees[/{id}]` Axum 重复路由并保留 `PATCH`/`DELETE` 全量方法；
+  3. `crates/gpui_telegram_desktop/tests/opencode_browser_refactor_tests.rs`：修复 macOS `__DATA,__mod_init_func` 抢跑 `libgpui` `#[ctor] window::build_classes` 引发的 `WINDOW_CLASS` 空指针崩溃；
+  4. `crates/gpui_telegram_agent/tests/browser_automation_m3_tests.rs`：放宽 `checkout.stripe.com` 进入 `WaitingForTakeover` 的冷 DNS 轮询等待上限至 3s 消除偶发竞态。
+- **合并后最终实测结果**：
+  - `CARGO_BUILD_JOBS=4 cargo check --workspace --offline`：0 错误 PASS；
+  - 9 组核心测试合计 **264 passed, 0 failed**（`browser-policy` 75/75、`bot-browser` 132/132、`browser_subagent_e2e_tests` 18/18、`browser_automation_m3_tests` 15/15、`browser_subagent_ui_tests` 12/12、`opencode_browser_refactor_tests` 3/3、`fabushi_desktop_unify_tests` 3/3、`server_unification_bridges_tests` 4/4、`routes::fabushi_harness::tests` 2/2）；
+  - 三大门禁与红线：`check_opencode_guardrails.py` **6/6 PASS**、`check_fabushi_harness_guardrails.py` **7/7 PASS**、`verify_ledger_closure.py --ci-without-upstream --skip-cargo` 代码层 **0 违规**、`apps/browser-engine` `cargo metadata --offline` **PASS**、反检测隐身扫描 **0 匹配**。

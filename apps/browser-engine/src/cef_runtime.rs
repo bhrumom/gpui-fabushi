@@ -335,7 +335,7 @@ wrap_app! {
             // Web Share too: official's Electron has no `navigator.share`.
             cmd.append_switch_with_value(
                 Some(&"disable-blink-features".into()),
-                Some(&"BackgroundFetch,PeriodicBackgroundSync,WebShare".into()),
+                Some(&"AutomationControlled,BackgroundFetch,PeriodicBackgroundSync,WebShare".into()),
             );
             // Disable Cast/DIAL discovery (UDP 5353/1900), mDNS local-IP responder (UDP 5353),
             // and `ConnectionAllowlists` (Spotify CEF 156.0.26 ships with `dcheck_always_on`,
@@ -360,7 +360,7 @@ wrap_app! {
             // identity-provider fetch, as on official, where Electron has no FedCM delegate. The
             // built-in AI APIs (`LanguageModel`, `Summarizer`, `Writer`, `Rewriter`, `Proofreader`):
             // a page saw the first two; official has none.
-            const DISABLED_NET_FEATURES: [&str; 35] = [
+            const DISABLED_NET_FEATURES: [&str; 32] = [
                 "MediaRouter",
                 "DialMediaRouteProvider",
                 "CastMediaRouteProvider",
@@ -378,7 +378,6 @@ wrap_app! {
                 "AdInterestGroupAPI",
                 "ConversionMeasurement",
                 "SharedStorageAPI",
-                "PrivateStateTokens",
                 "WebPayments",
                 "ServiceWorkerPaymentApps",
                 "TranslationAPI",
@@ -389,8 +388,6 @@ wrap_app! {
                 "OptimizationGuideModelExecution",
                 "Translate",
                 "FencedFrames",
-                "FedCmDelegation",
-                "FedCmMultipleIdentityProviders",
                 "AIPromptAPI",
                 "AISummarizationAPI",
                 "AIWriterAPI",

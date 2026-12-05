@@ -149,6 +149,9 @@ pub struct EngineCdpLedger {
     /// frame/context change, overflow, or `Unprepared`) so unrelated background ad/analytics
     /// subframes reloading do not cause false `InputGuard` refusals.
     pub exclusion_revision: u64,
+    /// When `true` (e.g. during human login takeover), keep `Runtime.enable` disabled on web
+    /// sessions so anti-bot checks (X / Cloudflare / Arkose) do not detect an active CDP Runtime.
+    runtime_suppressed: bool,
 }
 
 impl EngineCdpLedger {
@@ -948,7 +951,9 @@ impl EngineCdpLedger {
                 WebTarget { target, parent_session: parent.map(str::to_owned), attach: params.clone(), announced },
             );
             obs.send.push(self.msg("Page.enable", json!({}), Some(child), None));
-            obs.send.push(self.msg("Runtime.enable", json!({}), Some(child), None));
+            if !self.runtime_suppressed {
+                obs.send.push(self.msg("Runtime.enable", json!({}), Some(child), None));
+            }
             let tree = Some(Internal::Tree { session: Some(child.to_owned()) });
             obs.send.push(self.msg("Page.getFrameTree", json!({}), Some(child), tree));
             obs.new_web_session = Some(child.to_owned());
@@ -1114,6 +1119,24 @@ impl EngineCdpLedger {
     /// An internal `Runtime.disable` on `session`, sent before the app's own `Runtime.enable`.
     pub fn runtime_disable(&mut self, session: Option<&str>) -> String {
         self.msg("Runtime.disable", json!({}), session, None)
+    }
+
+    /// Toggles `Runtime` domain suppression across root and attached web child sessions.
+    /// Disabling `Runtime` during human takeover avoids CDP `Runtime.enable` leak detection
+    /// on strict login flows (e.g. X.com / Cloudflare / Arkose).
+    pub fn set_runtime_suppressed(&mut self, suppressed: bool) -> Vec<String> {
+        if self.runtime_suppressed == suppressed {
+            return Vec::new();
+        }
+        self.runtime_suppressed = suppressed;
+        let method = if suppressed { "Runtime.disable" } else { "Runtime.enable" };
+        let sessions: Vec<String> = self.web_sessions.keys().cloned().collect();
+        let mut out = Vec::with_capacity(1 + sessions.len());
+        out.push(self.msg(method, json!({}), None, None));
+        for sid in sessions {
+            out.push(self.msg(method, json!({}), Some(&sid), None));
+        }
+        out
     }
 
     /// Returns announced web OOPIFs ordered parents-before-children so nested clean OOPIFs attach

@@ -1106,6 +1106,12 @@ impl EngineManager {
             t.snap.lock().unwrap().agent_driven = agent_driven;
             sync_file_choosers(t);
             sync_clipboard_gate(t);
+            // Suppress CDP `Runtime.enable` while a human owns the tab (e.g. X / OAuth login
+            // takeover) so anti-bot probes cannot fingerprint an active DevTools Runtime domain.
+            let runtime_msgs = t.cdp_ledger.lock().unwrap().set_runtime_suppressed(!agent_driven);
+            for raw in runtime_msgs {
+                t.host.send_dev_tools_message(Some(raw.as_bytes()));
+            }
             if agent_driven {
                 // The person's unused media-gate Allow is theirs: the agent never inherits it.
                 t.prompts.clear_media_gate_allows();

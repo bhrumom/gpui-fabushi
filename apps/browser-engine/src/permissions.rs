@@ -170,13 +170,7 @@ pub fn block_device_permission_guards(ctx: &RequestContext) {
 /// - `BACKGROUND_FETCH` and `PERIODIC_BACKGROUND_SYNC`: set to `BLOCK` at the default scope, each
 ///   crashes CEF 156 before `Ready` (access violation in `libcef.dll`, offset `0xa99a84b`); their
 ///   Blink features are off in `cef_runtime.rs` instead.
-const CHROME_SERVICE_SETTINGS: [(sys::cef_content_setting_types_t, &str); 15] = [
-    (sys::cef_content_setting_types_t::CEF_CONTENT_SETTING_TYPE_FEDERATED_IDENTITY_API, "webid_api"),
-    (
-        sys::cef_content_setting_types_t::CEF_CONTENT_SETTING_TYPE_FEDERATED_IDENTITY_AUTO_REAUTHN_PERMISSION,
-        "webid_auto_reauthn",
-    ),
-    (sys::cef_content_setting_types_t::CEF_CONTENT_SETTING_TYPE_ANTI_ABUSE, "anti_abuse"),
+const CHROME_SERVICE_SETTINGS: [(sys::cef_content_setting_types_t, &str); 12] = [
     (sys::cef_content_setting_types_t::CEF_CONTENT_SETTING_TYPE_PAYMENT_HANDLER, "payment_handler"),
     (sys::cef_content_setting_types_t::CEF_CONTENT_SETTING_TYPE_WINDOW_MANAGEMENT, "window_placement"),
     (sys::cef_content_setting_types_t::CEF_CONTENT_SETTING_TYPE_IDLE_DETECTION, "idle_detection"),

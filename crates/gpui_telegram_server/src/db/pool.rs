@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const DEFAULT_READER_CAPACITY: usize = 16;
-const MAX_EPHEMERAL_READERS: usize = 64;
+const DEFAULT_READER_CAPACITY: usize = 8;
+const DEFAULT_INMEM_READER_CAPACITY: usize = 4;
+const MAX_EPHEMERAL_READERS: usize = 32;
 
 /// Thread-safe SQLite connection pool configured for WAL persistence with 1 exclusive writer
-/// and N concurrent readers.
+/// and N lazily-initialized concurrent readers.
 #[derive(Clone)]
 pub struct SqlitePool {
     path: Option<PathBuf>,
@@ -19,6 +20,7 @@ pub struct SqlitePool {
     writer: Arc<Mutex<Connection>>,
     readers: Arc<ArrayQueue<Connection>>,
     reader_capacity: usize,
+    pooled_created: Arc<AtomicUsize>,
     ephemeral_active: Arc<AtomicUsize>,
     reader_wakeup: Arc<(Mutex<()>, Condvar)>,
     // Declared LAST so writer and reader Connections close before TempDir is removed on Drop.
@@ -31,6 +33,7 @@ impl std::fmt::Debug for SqlitePool {
             .field("path", &self.path)
             .field("connect_path", &self.connect_path)
             .field("reader_capacity", &self.reader_capacity)
+            .field("pooled_created", &self.pooled_created.load(Ordering::Relaxed))
             .field("available_readers", &self.readers.len())
             .field("ephemeral_active", &self.ephemeral_active.load(Ordering::Relaxed))
             .finish()
@@ -82,7 +85,7 @@ impl SqlitePool {
 
     /// Opens an ephemeral WAL-backed SQLite database instance with concurrent multi-reader support.
     pub fn open_in_memory() -> Result<Self> {
-        Self::open_in_memory_with_capacity(DEFAULT_READER_CAPACITY)
+        Self::open_in_memory_with_capacity(DEFAULT_INMEM_READER_CAPACITY)
     }
 
     /// Opens an ephemeral WAL-backed SQLite database instance with custom reader capacity.
@@ -118,17 +121,15 @@ impl SqlitePool {
         let cap = reader_capacity.max(1);
         let queue = ArrayQueue::new(cap);
 
-        for _ in 0..cap {
-            let r_conn = Self::open_readonly_connection(&connect_path)?;
-            let _ = queue.push(r_conn);
-        }
-
+        // Readers are opened lazily on first read to avoid opening N idle connections/FDs
+        // and allocating N page caches on startup or in ephemeral tests.
         Ok(Self {
             path: public_path,
             connect_path,
             writer: Arc::new(Mutex::new(writer_conn)),
             readers: Arc::new(queue),
             reader_capacity: cap,
+            pooled_created: Arc::new(AtomicUsize::new(0)),
             ephemeral_active: Arc::new(AtomicUsize::new(0)),
             reader_wakeup: Arc::new((Mutex::new(()), Condvar::new())),
             _ephemeral_dir: ephemeral_dir,
@@ -159,13 +160,13 @@ impl SqlitePool {
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             PRAGMA temp_store = MEMORY;
-            PRAGMA cache_size = -64000;
+            PRAGMA cache_size = -8000;
             "#,
         )
         .map_err(|e| TelegramError::Database(format!("Failed to apply writer pragmas: {}", e)))?;
 
         let integrity: String = conn
-            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
             .map_err(|e| TelegramError::Database(format!("SQLite integrity check failed: {}", e)))?;
         if !integrity.eq_ignore_ascii_case("ok") {
             return Err(TelegramError::Database(format!(
@@ -184,7 +185,7 @@ impl SqlitePool {
             PRAGMA query_only = ON;
             PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
-            PRAGMA cache_size = -64000;
+            PRAGMA cache_size = -8000;
             "#,
         )
         .map_err(|e| TelegramError::Database(format!("Failed to apply reader pragmas: {}", e)))?;
@@ -197,9 +198,27 @@ impl SqlitePool {
         Self::apply_writer_pragmas(conn)
     }
 
-    /// Creates an ephemeral read-only reader connection when the reader queue is saturated.
+    /// Creates a read-only reader connection.
     fn create_reader_connection(&self) -> Result<Connection> {
         Self::open_readonly_connection(&self.connect_path)
+    }
+
+    fn try_reserve_pooled_slot(&self) -> bool {
+        let mut cur = self.pooled_created.load(Ordering::Acquire);
+        loop {
+            if cur >= self.reader_capacity {
+                return false;
+            }
+            match self.pooled_created.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     fn try_acquire_ephemeral_slot(&self) -> bool {
@@ -220,6 +239,11 @@ impl SqlitePool {
         }
     }
 
+    fn notify_reader_waiter(&self) {
+        let _guard = self.reader_wakeup.0.lock();
+        self.reader_wakeup.1.notify_one();
+    }
+
     /// Acquires a lock on the exclusive writer connection.
     pub fn acquire(&self) -> MutexGuard<'_, Connection> {
         self.writer.lock()
@@ -232,12 +256,21 @@ impl SqlitePool {
     {
         let (conn, should_return) = if let Some(c) = self.readers.pop() {
             (c, true)
+        } else if self.try_reserve_pooled_slot() {
+            match self.create_reader_connection() {
+                Ok(pooled) => (pooled, true),
+                Err(e) => {
+                    self.pooled_created.fetch_sub(1, Ordering::Release);
+                    self.notify_reader_waiter();
+                    return Err(e);
+                }
+            }
         } else if self.try_acquire_ephemeral_slot() {
             match self.create_reader_connection() {
                 Ok(ephemeral) => (ephemeral, false),
                 Err(e) => {
                     self.ephemeral_active.fetch_sub(1, Ordering::Release);
-                    self.reader_wakeup.1.notify_one();
+                    self.notify_reader_waiter();
                     return Err(e);
                 }
             }
@@ -251,6 +284,20 @@ impl SqlitePool {
                     acquired = Some((c, true));
                     break;
                 }
+                if self.try_reserve_pooled_slot() {
+                    drop(guard);
+                    match self.create_reader_connection() {
+                        Ok(pooled) => {
+                            acquired = Some((pooled, true));
+                            break;
+                        }
+                        Err(e) => {
+                            self.pooled_created.fetch_sub(1, Ordering::Release);
+                            self.notify_reader_waiter();
+                            return Err(e);
+                        }
+                    }
+                }
                 if self.try_acquire_ephemeral_slot() {
                     drop(guard);
                     match self.create_reader_connection() {
@@ -260,7 +307,7 @@ impl SqlitePool {
                         }
                         Err(e) => {
                             self.ephemeral_active.fetch_sub(1, Ordering::Release);
-                            cvar.notify_one();
+                            self.notify_reader_waiter();
                             return Err(e);
                         }
                     }
@@ -300,13 +347,16 @@ impl SqlitePool {
                             let _ = self.pool.readers.push(c);
                         } else if let Ok(fresh) = self.pool.create_reader_connection() {
                             let _ = self.pool.readers.push(fresh);
+                        } else {
+                            self.pool.pooled_created.fetch_sub(1, Ordering::Release);
                         }
                     }
                 } else {
                     drop(self.conn.take());
                     self.pool.ephemeral_active.fetch_sub(1, Ordering::Release);
                 }
-                self.pool.reader_wakeup.1.notify_one();
+                // Synchronize with waiter mutex to eliminate lost-wakeup 5-second stalls.
+                self.pool.notify_reader_waiter();
             }
         }
 

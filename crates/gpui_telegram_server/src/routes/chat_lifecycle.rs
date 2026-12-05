@@ -224,26 +224,384 @@ fn resolve_group_lead_user_id(state: &AppState, chat: &ChatRecord, members: &[Us
     None
 }
 
+#[derive(Default)]
+struct ChatListBatch {
+    members_by_chat: std::collections::HashMap<i64, Vec<UserId>>,
+    lead_by_chat: std::collections::HashMap<i64, u64>,
+    users_by_id: std::collections::HashMap<u64, UserRecord>,
+    settings_by_chat: std::collections::HashMap<i64, (bool, bool, bool, Option<i64>, bool)>,
+    read_states_by_chat: std::collections::HashMap<i64, (i64, i64, u32)>,
+    drafts_by_chat: std::collections::HashMap<i64, gpui_telegram_proto::contracts::DraftDto>,
+    chat_extras_by_chat: std::collections::HashMap<i64, (u32, u32)>,
+    blocked_user_ids: std::collections::HashSet<u64>,
+    latest_msg_by_chat: std::collections::HashMap<i64, String>,
+}
+
+fn load_chat_list_batch(
+    db: &crate::db::ServerDatabase,
+    viewer_id: UserId,
+    chats: &[ChatRecord],
+) -> ChatListBatch {
+    use rusqlite::params_from_iter;
+    use std::collections::{HashMap, HashSet};
+
+    let mut batch = ChatListBatch::default();
+    if chats.is_empty() {
+        return batch;
+    }
+
+    let chat_ids: Vec<i64> = chats.iter().map(|c| c.chat_id.0).collect();
+    let placeholders = (1..=chat_ids.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let shifted_placeholders = (2..=chat_ids.len() + 1)
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let chat_type_by_id: HashMap<i64, u8> = chats
+        .iter()
+        .map(|c| (c.chat_id.0, c.chat_type))
+        .collect();
+    let creator_by_id: HashMap<i64, UserId> = chats
+        .iter()
+        .map(|c| (c.chat_id.0, c.creator_id))
+        .collect();
+
+    let _ = db.pool().with_reader(|conn| {
+        // 1. Batched active members + group lead resolution (replaces N + N*M queries with ONE query!)
+        {
+            let sql = format!(
+                "SELECT chat_id, user_id, role, admin_title
+                 FROM chat_members
+                 WHERE chat_id IN ({placeholders})
+                   AND LOWER(TRIM(role)) NOT IN ('kicked', 'banned', 'left')
+                 ORDER BY chat_id ASC, joined_at_ms ASC"
+            );
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                if let Ok(mut rows) = stmt.query(params_from_iter(chat_ids.iter().copied())) {
+                    while let Ok(Some(r)) = rows.next() {
+                        let cid: i64 = r.get(0).unwrap_or(0);
+                        let uid = UserId(r.get::<_, i64>(1).unwrap_or(0) as u64);
+                        let role: String = r.get(2).unwrap_or_default();
+                        let admin_title: Option<String> = r.get(3).ok().flatten();
+                        let list = batch.members_by_chat.entry(cid).or_default();
+                        if !list.contains(&uid) {
+                            list.push(uid);
+                        }
+                        if matches!(chat_type_by_id.get(&cid).copied(), Some(1 | 2 | 3))
+                            && !batch.lead_by_chat.contains_key(&cid)
+                            && !crate::db::ServerDatabase::is_inactive_member_role(&role)
+                            && admin_title
+                                .as_deref()
+                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("lead"))
+                        {
+                            batch.lead_by_chat.insert(cid, uid.0);
+                        }
+                    }
+                }
+            }
+            for (&cid, &creator) in &creator_by_id {
+                let list = batch.members_by_chat.entry(cid).or_default();
+                if !list.contains(&creator) {
+                    list.push(creator);
+                }
+            }
+        }
+
+        // 2. Batched direct/bot peer user records
+        {
+            let mut peer_uids: Vec<i64> = Vec::new();
+            let mut seen_uids: HashSet<u64> = HashSet::new();
+            for c in chats {
+                let is_direct_or_bot =
+                    matches!(c.chat_type, 0 | 4) || is_welcome_bot_chat(c.chat_id);
+                if !is_direct_or_bot {
+                    continue;
+                }
+                if let Some(members) = batch.members_by_chat.get(&c.chat_id.0) {
+                    for &uid in members {
+                        if uid != viewer_id && seen_uids.insert(uid.0) {
+                            peer_uids.push(uid.0 as i64);
+                        }
+                    }
+                }
+                if is_welcome_bot_chat(c.chat_id) && seen_uids.insert(777_000) {
+                    peer_uids.push(777_000);
+                }
+            }
+            if !peer_uids.is_empty() {
+                let u_ph = (1..=peer_uids.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT user_id, username, phone, first_name, last_name, bio,
+                            password_hash, is_bot, is_verified, is_support, is_scam, is_fake,
+                            profile_photo_file_id, account_generation, created_at_ms, updated_at_ms
+                     FROM users WHERE user_id IN ({u_ph})"
+                );
+                if let Ok(mut stmt) = conn.prepare(&sql) {
+                    if let Ok(mut rows) = stmt.query(params_from_iter(peer_uids.iter().copied())) {
+                        while let Ok(Some(row)) = rows.next() {
+                            if let Ok(uid_raw) = row.get::<_, i64>(0) {
+                                let rec = UserRecord {
+                                    user_id: UserId(uid_raw as u64),
+                                    username: row.get(1).ok().flatten(),
+                                    phone: row.get(2).ok().flatten(),
+                                    first_name: row.get(3).unwrap_or_default(),
+                                    last_name: row.get(4).ok().flatten(),
+                                    bio: row.get(5).ok().flatten(),
+                                    password_hash: row.get(6).unwrap_or_default(),
+                                    is_bot: row.get::<_, i64>(7).unwrap_or(0) != 0,
+                                    is_verified: row.get::<_, i64>(8).unwrap_or(0) != 0,
+                                    is_support: row.get::<_, i64>(9).unwrap_or(0) != 0,
+                                    is_scam: row.get::<_, i64>(10).unwrap_or(0) != 0,
+                                    is_fake: row.get::<_, i64>(11).unwrap_or(0) != 0,
+                                    profile_photo_file_id: row.get(12).ok().flatten(),
+                                    account_generation: row.get::<_, i64>(13).unwrap_or(1) as u64,
+                                    created_at_ms: row.get(14).unwrap_or(0),
+                                    updated_at_ms: row.get(15).unwrap_or(0),
+                                };
+                                batch.users_by_id.insert(rec.user_id.0, rec);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Batched user_chat_settings (archived/pinned/muted/mute_until_ms/marked_unread)
+        {
+            let sql = format!(
+                "SELECT chat_id, is_archived, is_pinned, is_muted, mute_until_ms, COALESCE(marked_unread, 0)
+                 FROM user_chat_settings
+                 WHERE user_id = ?1 AND chat_id IN ({shifted_placeholders})"
+            );
+            let mut p: Vec<i64> = Vec::with_capacity(chat_ids.len() + 1);
+            p.push(viewer_id.0 as i64);
+            p.extend_from_slice(&chat_ids);
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                if let Ok(mut rows) = stmt.query(params_from_iter(p.iter().copied())) {
+                    while let Ok(Some(r)) = rows.next() {
+                        let cid: i64 = r.get(0).unwrap_or(0);
+                        batch.settings_by_chat.insert(
+                            cid,
+                            (
+                                r.get::<_, i64>(1).unwrap_or(0) != 0,
+                                r.get::<_, i64>(2).unwrap_or(0) != 0,
+                                r.get::<_, i64>(3).unwrap_or(0) != 0,
+                                r.get(4).ok().flatten(),
+                                r.get::<_, i64>(5).unwrap_or(0) != 0,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Batched read_states for topic_id = 0
+        {
+            let sql = format!(
+                "SELECT chat_id, inbox_max_id, outbox_max_id, unread_count
+                 FROM read_states
+                 WHERE user_id = ?1 AND topic_id = 0 AND chat_id IN ({shifted_placeholders})"
+            );
+            let mut p: Vec<i64> = Vec::with_capacity(chat_ids.len() + 1);
+            p.push(viewer_id.0 as i64);
+            p.extend_from_slice(&chat_ids);
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                if let Ok(mut rows) = stmt.query(params_from_iter(p.iter().copied())) {
+                    while let Ok(Some(r)) = rows.next() {
+                        let cid: i64 = r.get(0).unwrap_or(0);
+                        batch.read_states_by_chat.insert(
+                            cid,
+                            (
+                                r.get::<_, i64>(1).unwrap_or(0),
+                                r.get::<_, i64>(2).unwrap_or(0),
+                                r.get::<_, i64>(3).unwrap_or(0).max(0) as u32,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5. Batched drafts for topic_id = 0
+        {
+            let sql = format!(
+                "SELECT chat_id, text, entities_json, reply_to_msg_id, date_ms
+                 FROM drafts
+                 WHERE user_id = ?1 AND topic_id = 0 AND chat_id IN ({shifted_placeholders})"
+            );
+            let mut p: Vec<i64> = Vec::with_capacity(chat_ids.len() + 1);
+            p.push(viewer_id.0 as i64);
+            p.extend_from_slice(&chat_ids);
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                if let Ok(mut rows) = stmt.query(params_from_iter(p.iter().copied())) {
+                    while let Ok(Some(r)) = rows.next() {
+                        let cid: i64 = r.get(0).unwrap_or(0);
+                        let entities_raw: String = r.get(2).unwrap_or_else(|_| "[]".to_string());
+                        batch.drafts_by_chat.insert(
+                            cid,
+                            gpui_telegram_proto::contracts::DraftDto {
+                                chat_id: cid,
+                                topic_id: None,
+                                text: r.get(1).unwrap_or_default(),
+                                entities: serde_json::from_str(&entities_raw).unwrap_or_default(),
+                                reply_to_msg_id: r.get(3).ok().flatten(),
+                                date_ms: r.get(4).unwrap_or(0),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // 6. Batched chats TTL/banned_rights + viewer's blocked_users set
+        {
+            let sql = format!(
+                "SELECT chat_id, COALESCE(message_ttl_seconds, 0), COALESCE(default_banned_rights, 0)
+                 FROM chats WHERE chat_id IN ({placeholders})"
+            );
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                if let Ok(mut rows) = stmt.query(params_from_iter(chat_ids.iter().copied())) {
+                    while let Ok(Some(r)) = rows.next() {
+                        let cid: i64 = r.get(0).unwrap_or(0);
+                        let ttl = r.get::<_, i64>(1).unwrap_or(0).max(0) as u32;
+                        let rights = r.get::<_, i64>(2).unwrap_or(0) as u32;
+                        batch.chat_extras_by_chat.insert(cid, (ttl, rights));
+                    }
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "SELECT blocked_user_id FROM blocked_users WHERE owner_user_id = ?1",
+            ) {
+                if let Ok(mut rows) = stmt.query(rusqlite::params![viewer_id.0 as i64]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let Ok(bid) = r.get::<_, i64>(0) {
+                            batch.blocked_user_ids.insert(bid as u64);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7. Batched latest visible message per chat (window function replaces N per-chat queries!)
+        {
+            let chats_with_msgs: Vec<i64> = chats
+                .iter()
+                .filter(|c| c.last_message_id.0 > 0)
+                .map(|c| c.chat_id.0)
+                .collect();
+            if !chats_with_msgs.is_empty() {
+                let msg_ph = (2..=chats_with_msgs.len() + 1)
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT chat_id, content_json FROM (
+                         SELECT m.chat_id, m.content_json,
+                                ROW_NUMBER() OVER (PARTITION BY m.chat_id ORDER BY m.message_id DESC) AS rn
+                         FROM messages m
+                         WHERE m.chat_id IN ({msg_ph})
+                           AND m.deleted_at_ms IS NULL
+                           AND NOT EXISTS(
+                               SELECT 1 FROM message_hidden_for_user h
+                               WHERE h.user_id = ?1 AND h.chat_id = m.chat_id AND h.message_id = m.message_id
+                           )
+                     ) WHERE rn = 1"
+                );
+                let mut p: Vec<i64> = Vec::with_capacity(chats_with_msgs.len() + 1);
+                p.push(viewer_id.0 as i64);
+                p.extend_from_slice(&chats_with_msgs);
+                if let Ok(mut stmt) = conn.prepare(&sql) {
+                    if let Ok(mut rows) = stmt.query(params_from_iter(p.iter().copied())) {
+                        while let Ok(Some(r)) = rows.next() {
+                            let cid: i64 = r.get(0).unwrap_or(0);
+                            let content_json: String = r.get(1).unwrap_or_default();
+                            if let Ok(content) = serde_json::from_str::<
+                                gpui_telegram_proto::message::MessageContent,
+                            >(&content_json)
+                            {
+                                let txt = extract_message_content_text(&content);
+                                if !txt.is_empty() {
+                                    batch.latest_msg_by_chat.insert(cid, txt);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    });
+
+    batch
+}
+
 pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
     crate::routes::enforce_ttl_expiry(&state).await;
     let chats = match state.db.list_user_chats(auth.user_id) {
         Ok(c) => c,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &e.to_string()),
     };
+    let batch = load_chat_list_batch(&state.db, auth.user_id, &chats);
     let summaries: Vec<Value> = chats.into_iter().map(|c| {
-        let members = state.db.get_chat_members(c.chat_id).unwrap_or_default();
-        let (peer, is_bot_chat) = resolve_direct_peer_and_bot(&state, auth.user_id, &c, &members);
+        let members = batch
+            .members_by_chat
+            .get(&c.chat_id.0)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let is_direct_or_bot = matches!(c.chat_type, 0 | 4) || is_welcome_bot_chat(c.chat_id);
+        let (peer, is_bot_chat) = if is_direct_or_bot {
+            let mut candidates: Vec<&UserRecord> = members
+                .iter()
+                .filter(|&&uid| uid != auth.user_id)
+                .filter_map(|uid| batch.users_by_id.get(&uid.0))
+                .collect();
+            if candidates.is_empty() && is_welcome_bot_chat(c.chat_id) {
+                if let Some(u) = batch.users_by_id.get(&777_000) {
+                    candidates.push(u);
+                }
+            }
+            let peer = candidates
+                .iter()
+                .copied()
+                .find(|u| u.is_bot)
+                .or_else(|| candidates.into_iter().next())
+                .cloned();
+            let peer_is_bot = peer.as_ref().is_some_and(|u| u.is_bot);
+            let peer_username_bot = peer
+                .as_ref()
+                .and_then(|u| u.username.as_deref())
+                .is_some_and(|un| un.to_ascii_lowercase().ends_with("bot"));
+            let chat_username_bot = c
+                .username
+                .as_deref()
+                .is_some_and(|un| un.to_ascii_lowercase().ends_with("bot"));
+            let is_bot = is_welcome_bot_chat(c.chat_id)
+                || c.chat_type == 4
+                || peer_is_bot
+                || peer_username_bot
+                || chat_username_bot;
+            (peer, is_bot)
+        } else {
+            (None, false)
+        };
         let (peer_agent_id, peer_avatar_shape, peer_avatar_color) =
             resolve_bot_cloud_avatar(&state, peer.as_ref(), is_bot_chat);
-        let lead_user_id = resolve_group_lead_user_id(&state, &c, &members);
-        let (is_archived, is_pinned, is_muted, mute_until_ms) = state.db.get_user_chat_setting(auth.user_id, c.chat_id).unwrap_or((false, false, false, None));
-        let rs = state.db.get_read_state(c.chat_id, auth.user_id, TopicId(0)).ok().flatten();
-        let draft = state.db.get_draft(auth.user_id, c.chat_id, 0).ok().flatten();
-        let latest_msg = if c.last_message_id.0 > 0 {
-            state.db.list_messages_with_topic_for_user(c.chat_id, None, None, 1, Some(auth.user_id)).ok().and_then(|mut l| l.pop()).and_then(|rec| {
-                crate::messaging::pipeline::MessagePipeline::record_to_item(&rec).ok().map(|item| extract_message_content_text(&item.content))
-            }).filter(|s| !s.is_empty())
-        } else { None };
+        let lead_user_id = batch.lead_by_chat.get(&c.chat_id.0).copied();
+        let (is_archived, is_pinned, is_muted, mute_until_ms, marked_unread) = batch
+            .settings_by_chat
+            .get(&c.chat_id.0)
+            .cloned()
+            .unwrap_or((false, false, false, None, false));
+        let rs = batch.read_states_by_chat.get(&c.chat_id.0).copied();
+        let draft = batch.drafts_by_chat.get(&c.chat_id.0);
+        let latest_msg = batch.latest_msg_by_chat.get(&c.chat_id.0).cloned();
         let peer_user_id = peer.as_ref().map(|u| u.user_id.0);
         let peer_username = peer.as_ref().and_then(|u| u.username.clone());
         let peer_display_name = peer.as_ref().map(format_peer_display_name);
@@ -277,14 +635,15 @@ pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState
         });
         let is_blocked = peer
             .as_ref()
-            .and_then(|u| state.db.is_user_blocked(auth.user_id, u.user_id).ok())
-            .unwrap_or(false);
-        let ttl_seconds = state.db.get_chat_ttl(c.chat_id).unwrap_or(0);
-        let marked_unread = state.db.get_chat_marked_unread(auth.user_id, c.chat_id).unwrap_or(false);
-        let rs_unread = rs.as_ref().map(|r| r.unread_count).unwrap_or(0);
+            .is_some_and(|u| batch.blocked_user_ids.contains(&u.user_id.0));
+        let (ttl_seconds, default_banned_rights) = batch
+            .chat_extras_by_chat
+            .get(&c.chat_id.0)
+            .copied()
+            .unwrap_or((0, 0));
+        let rs_unread = rs.map(|(_, _, u)| u).unwrap_or(0);
         let effective_unread = if marked_unread { rs_unread.max(1) } else { rs_unread };
         let no_forwards = (c.flags & gpui_telegram_core::types::ChatFlags::BIT_NO_FORWARDS) != 0;
-        let default_banned_rights = state.db.get_chat_default_banned_rights(c.chat_id).unwrap_or(0);
         let mut obj = Map::new();
         obj.insert("chat_id".into(), json!(c.chat_id.0));
         obj.insert("id".into(), json!(c.chat_id.0));
@@ -323,8 +682,8 @@ pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState
         obj.insert("last_message_id".into(), json!(c.last_message_id.0));
         obj.insert("last_message_date_ms".into(), json!(c.last_message_date_ms));
         obj.insert("unread_count".into(), json!(effective_unread));
-        obj.insert("read_inbox_max_id".into(), json!(rs.as_ref().map(|r| r.inbox_max_id.0).unwrap_or(0)));
-        obj.insert("read_outbox_max_id".into(), json!(rs.as_ref().map(|r| r.outbox_max_id.0).unwrap_or(0)));
+        obj.insert("read_inbox_max_id".into(), json!(rs.map(|(in_id, _, _)| in_id).unwrap_or(0)));
+        obj.insert("read_outbox_max_id".into(), json!(rs.map(|(_, out_id, _)| out_id).unwrap_or(0)));
         obj.insert("member_count".into(), json!(members.len()));
         obj.insert("pinned_message_id".into(), json!(c.pinned_message_id.map(|m| m.0)));
         if let Some(txt) = latest_msg { obj.insert("last_message".into(), json!(txt)); }

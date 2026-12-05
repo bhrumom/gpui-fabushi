@@ -70,6 +70,8 @@ where
 }
 
 /// Reads a 4-byte Big-Endian length-prefixed JSON payload (`Ok(None)` on clean EOF at frame boundary).
+/// Streams the bounded frame body with a 30s read deadline so stalled peers cannot pre-allocate 16 MiB
+/// or pin handler tasks indefinitely.
 pub async fn read_length_prefixed_json<R, T>(reader: &mut R) -> EngineResult<Option<T>>
 where
     R: AsyncRead + Unpin,
@@ -87,8 +89,21 @@ where
             "invalid IPC frame length: {frame_len}"
         )));
     }
-    let mut payload = vec![0u8; frame_len];
-    reader.read_exact(&mut payload).await?;
+    let mut payload = Vec::with_capacity(frame_len.min(64 * 1024));
+    let mut limited = reader.take(frame_len as u64);
+    let read_res = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        limited.read_to_end(&mut payload),
+    )
+    .await
+    .map_err(|_| RemoteEngineError::Ipc("timed out reading IPC frame payload".to_string()))?;
+    read_res?;
+    if payload.len() != frame_len {
+        return Err(RemoteEngineError::Ipc(format!(
+            "truncated IPC frame: expected {frame_len} bytes, got {}",
+            payload.len()
+        )));
+    }
     let parsed = serde_json::from_slice::<T>(&payload)
         .map_err(|e| RemoteEngineError::Ipc(format!("invalid JSON-RPC IPC payload: {e}")))?;
     Ok(Some(parsed))

@@ -726,21 +726,37 @@ pub fn render_agent_flat_svg(
 }
 
 pub(crate) fn cached_custom_url_render_image(url: &str) -> Option<Arc<RenderImage>> {
-    static URL_CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<RenderImage>>>>> = OnceLock::new();
+    const MAX_URL_IMAGE_CACHE: usize = 128;
+    static URL_CACHE: OnceLock<Mutex<std::collections::VecDeque<(String, Option<Arc<RenderImage>>)>>> =
+        OnceLock::new();
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let cache = URL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().get(trimmed).cloned() {
-        return hit;
+    let cache = URL_CACHE.get_or_init(|| Mutex::new(std::collections::VecDeque::with_capacity(MAX_URL_IMAGE_CACHE)));
+    {
+        let mut guard = cache.lock();
+        if let Some(pos) = guard.iter().position(|(k, _)| k == trimmed) {
+            if let Some(entry) = guard.remove(pos) {
+                let hit = entry.1.clone();
+                guard.push_back(entry);
+                return hit;
+            }
+        }
     }
     let decoded = decode_url_to_render_image(trimmed);
     let mut guard = cache.lock();
-    if guard.len() >= 128 {
-        guard.clear();
+    if let Some(pos) = guard.iter().position(|(k, _)| k == trimmed) {
+        if let Some((_, Some(old_img))) = guard.remove(pos) {
+            crate::ui::enqueue_evicted_render_image(old_img);
+        }
     }
-    guard.insert(trimmed.to_string(), decoded.clone());
+    while guard.len() >= MAX_URL_IMAGE_CACHE {
+        if let Some((_, Some(evicted))) = guard.pop_front() {
+            crate::ui::enqueue_evicted_render_image(evicted);
+        }
+    }
+    guard.push_back((trimmed.to_string(), decoded.clone()));
     decoded
 }
 

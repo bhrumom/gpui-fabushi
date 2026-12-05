@@ -191,9 +191,12 @@ pub fn parse_rich_blocks_cached(
     explicit: &[RichEntity],
 ) -> std::sync::Arc<Vec<RichBlock>> {
     use std::collections::hash_map::DefaultHasher;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::hash::{Hash, Hasher};
     use std::sync::{Arc, OnceLock};
+
+    const MAX_RICH_BLOCK_CACHE_ENTRIES: usize = 512;
+    type RichCacheKey = (u64, usize, usize);
 
     struct CachedRichEntry {
         text: String,
@@ -201,30 +204,70 @@ pub fn parse_rich_blocks_cached(
         blocks: Arc<Vec<RichBlock>>,
     }
 
-    static RICH_BLOCK_CACHE: OnceLock<parking_lot::Mutex<HashMap<(u64, usize, usize), CachedRichEntry>>> =
-        OnceLock::new();
+    struct RichBlockLru {
+        entries: HashMap<RichCacheKey, CachedRichEntry>,
+        order: VecDeque<RichCacheKey>,
+    }
+
+    impl RichBlockLru {
+        fn new() -> Self {
+            Self {
+                entries: HashMap::with_capacity(256),
+                order: VecDeque::with_capacity(256),
+            }
+        }
+
+        fn touch(&mut self, key: RichCacheKey) {
+            if let Some(pos) = self.order.iter().rposition(|k| *k == key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key);
+        }
+
+        fn get(&mut self, key: RichCacheKey, text: &str, explicit: &[RichEntity]) -> Option<Arc<Vec<RichBlock>>> {
+            let hit = self.entries.get(&key).and_then(|entry| {
+                if entry.text == text && entry.explicit.as_slice() == explicit {
+                    Some(Arc::clone(&entry.blocks))
+                } else {
+                    None
+                }
+            })?;
+            self.touch(key);
+            Some(hit)
+        }
+
+        fn insert(&mut self, key: RichCacheKey, entry: CachedRichEntry) {
+            if self.entries.contains_key(&key) {
+                self.entries.insert(key, entry);
+                self.touch(key);
+                return;
+            }
+            while self.entries.len() >= MAX_RICH_BLOCK_CACHE_ENTRIES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.entries.insert(key, entry);
+            self.order.push_back(key);
+        }
+    }
+
+    static RICH_BLOCK_CACHE: OnceLock<parking_lot::Mutex<RichBlockLru>> = OnceLock::new();
 
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
     explicit.hash(&mut hasher);
     let key = (hasher.finish(), text.len(), explicit.len());
 
-    let cache = RICH_BLOCK_CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::with_capacity(256)));
-    {
-        let guard = cache.lock();
-        if let Some(entry) = guard.get(&key) {
-            if entry.text == text && entry.explicit.as_slice() == explicit {
-                return Arc::clone(&entry.blocks);
-            }
-        }
+    let cache = RICH_BLOCK_CACHE.get_or_init(|| parking_lot::Mutex::new(RichBlockLru::new()));
+    if let Some(hit) = cache.lock().get(key, text, explicit) {
+        return hit;
     }
 
     let blocks = Arc::new(parse_rich_blocks(text, explicit));
-    let mut guard = cache.lock();
-    if guard.len() >= 512 {
-        guard.clear();
-    }
-    guard.insert(
+    cache.lock().insert(
         key,
         CachedRichEntry {
             text: text.to_owned(),

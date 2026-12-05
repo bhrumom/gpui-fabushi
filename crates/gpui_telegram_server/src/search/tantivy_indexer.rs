@@ -22,18 +22,13 @@ impl Drop for TantivyWriterGuard {
             match tx.try_send(IndexCommand::Shutdown { reply: reply_tx }) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(cmd)) => {
-                    if tokio::runtime::Handle::try_current().is_err() {
-                        let _ = tx.blocking_send(cmd);
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let tx_bg = tx.clone();
+                        handle.spawn(async move {
+                            let _ = tx_bg.send(cmd).await;
+                        });
                     } else {
-                        let mut cmd = cmd;
-                        for _ in 0..50 {
-                            std::thread::sleep(std::time::Duration::from_millis(2));
-                            match tx.try_send(cmd) {
-                                Ok(()) => break,
-                                Err(mpsc::error::TrySendError::Full(ret)) => cmd = ret,
-                                Err(_) => break,
-                            }
-                        }
+                        let _ = tx.blocking_send(cmd);
                     }
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {}
@@ -102,7 +97,7 @@ impl TantivyIndexer {
             .try_into()
             .map_err(|e| TelegramError::Internal(format!("Failed to create Tantivy reader: {e}")))?;
 
-        // Allocate 50MB for writer buffer; retry briefly if a closing writer handle is still releasing its dir lock.
+        // Allocate 50MB for writer buffer; yield briefly if a closing writer handle is releasing its dir lock.
         let mut last_err = None;
         let mut writer_opt = None;
         for attempt in 0..25 {
@@ -114,7 +109,7 @@ impl TantivyIndexer {
                 Err(e) => {
                     last_err = Some(e);
                     if attempt < 24 {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        std::thread::yield_now();
                     }
                 }
             }
@@ -207,30 +202,27 @@ impl TantivyIndexer {
             .map_err(|_| TelegramError::Internal("Tantivy writer actor channel closed".into()))
     }
 
-    /// Synchronously queues a message for background indexing without panicking inside Tokio.
+    /// Synchronously queues a message for background indexing without blocking Tokio workers via sleep.
     pub fn index_message_sync(&self, doc: SearchDocument) -> Result<()> {
         let tx = self.writer_sender()?;
-        if tokio::runtime::Handle::try_current().is_err() {
-            return tx
-                .blocking_send(IndexCommand::IndexMessage(doc))
-                .map_err(|_| TelegramError::Internal("Tantivy writer actor channel closed".into()));
-        }
-        let mut cmd = IndexCommand::IndexMessage(doc);
-        for _ in 0..500 {
-            match tx.try_send(cmd) {
-                Ok(()) => return Ok(()),
-                Err(mpsc::error::TrySendError::Full(returned)) => {
-                    cmd = returned;
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            match tx.try_send(IndexCommand::IndexMessage(doc)) {
+                Ok(()) => Ok(()),
+                Err(mpsc::error::TrySendError::Full(cmd)) => {
+                    // Dispatch asynchronously on the active runtime instead of sleeping on the worker thread.
+                    handle.spawn(async move {
+                        let _ = tx.send(cmd).await;
+                    });
+                    Ok(())
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    return Err(TelegramError::Internal("Tantivy writer actor channel closed".into()));
-                }
+                Err(mpsc::error::TrySendError::Closed(_)) => Err(TelegramError::Internal(
+                    "Tantivy writer actor channel closed".into(),
+                )),
             }
+        } else {
+            tx.blocking_send(IndexCommand::IndexMessage(doc))
+                .map_err(|_| TelegramError::Internal("Tantivy writer actor channel closed".into()))
         }
-        Err(TelegramError::Internal(
-            "Tantivy writer actor backpressure timeout".into(),
-        ))
     }
 
     /// Queues a message deletion.

@@ -184,11 +184,13 @@ impl<V: Clone> BoundedCache<V> {
     }
 }
 
+const MAX_BASE_PLUSH_CACHE_ENTRIES: usize = 128;
+
 /// Resolves and caches the 73 bundled `.webp` plush/felt assets (`+ fishing.webm`).
 pub struct BundledPlushAssets {
     root_dir: PathBuf,
-    decoded_rgba: Mutex<HashMap<String, Arc<image::RgbaImage>>>,
-    untinted_render: Mutex<HashMap<String, Arc<gpui::RenderImage>>>,
+    decoded_rgba: Mutex<BoundedCache<Arc<image::RgbaImage>>>,
+    untinted_render: Mutex<BoundedCache<Arc<gpui::RenderImage>>>,
     tinted_rgba_cache: Mutex<BoundedCache<Arc<image::RgbaImage>>>,
     tinted_render_cache: Mutex<BoundedCache<Arc<gpui::RenderImage>>>,
 }
@@ -212,8 +214,8 @@ impl BundledPlushAssets {
     pub fn with_root(root_dir: impl Into<PathBuf>) -> Self {
         Self {
             root_dir: root_dir.into(),
-            decoded_rgba: Mutex::new(HashMap::new()),
-            untinted_render: Mutex::new(HashMap::new()),
+            decoded_rgba: Mutex::new(BoundedCache::new(MAX_BASE_PLUSH_CACHE_ENTRIES)),
+            untinted_render: Mutex::new(BoundedCache::new(MAX_BASE_PLUSH_CACHE_ENTRIES)),
             tinted_rgba_cache: Mutex::new(BoundedCache::new(MAX_TINT_CACHE_ENTRIES)),
             tinted_render_cache: Mutex::new(BoundedCache::new(MAX_TINT_CACHE_ENTRIES)),
         }
@@ -321,7 +323,7 @@ impl BundledPlushAssets {
             .resolve_asset_path(rel_path)
             .ok_or_else(|| format!("plush asset not found: {rel_path}"))?;
         let canonical_key = path.to_string_lossy().into_owned();
-        if let Some(cached) = self.decoded_rgba.lock().get(&canonical_key).cloned() {
+        if let Some(cached) = self.decoded_rgba.lock().get(&canonical_key) {
             return Ok(cached);
         }
         let bytes = std::fs::read(&path)
@@ -339,14 +341,16 @@ impl BundledPlushAssets {
             .resolve_asset_path(rel_path)
             .ok_or_else(|| format!("plush asset not found: {rel_path}"))?;
         let canonical_key = path.to_string_lossy().into_owned();
-        if let Some(cached) = self.untinted_render.lock().get(&canonical_key).cloned() {
+        if let Some(cached) = self.untinted_render.lock().get(&canonical_key) {
             return Ok(cached);
         }
         let rgba = self.decode_rgba(rel_path)?;
         let render_img = rgba_to_gpui_render_image((*rgba).clone());
-        self.untinted_render
+        let evicted = self
+            .untinted_render
             .lock()
-            .insert(canonical_key, render_img.clone());
+            .insert_returning_evicted(canonical_key, render_img.clone());
+        crate::ui::enqueue_evicted_render_images(evicted);
         Ok(render_img)
     }
 
@@ -413,9 +417,11 @@ impl BundledPlushAssets {
         }
         let tinted = self.tinted_rgba(rel_path, &resolved_hex, target_px)?;
         let render_img = rgba_to_gpui_render_image((*tinted).clone());
-        self.tinted_render_cache
+        let evicted = self
+            .tinted_render_cache
             .lock()
-            .insert(cache_key, render_img.clone());
+            .insert_returning_evicted(cache_key, render_img.clone());
+        crate::ui::enqueue_evicted_render_images(evicted);
         Ok(render_img)
     }
 

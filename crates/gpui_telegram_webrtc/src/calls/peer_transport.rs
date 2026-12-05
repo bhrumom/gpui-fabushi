@@ -1188,18 +1188,21 @@ impl WebRtcPeerTransport {
     pub async fn create_offer_live(&self) -> Result<String, WebRtcTransportError> {
         if self.mode == TransportMode::Live {
             let pc_opt = self.peer_connection.read().clone();
-            if let Some(pc) = pc_opt {
-                let offer = pc
-                    .create_offer(None)
-                    .await
-                    .map_err(|e| WebRtcTransportError::Internal(e.to_string()))?;
-                pc.set_local_description(offer.clone())
-                    .await
-                    .map_err(|e| WebRtcTransportError::Internal(e.to_string()))?;
-                *self.local_sdp_cache.write() = Some(offer.sdp.clone());
-                self.set_state(PeerConnectionState::Connecting);
-                return Ok(offer.sdp);
-            }
+            let Some(pc) = pc_opt else {
+                return Err(WebRtcTransportError::InvalidState(
+                    "Live RTCPeerConnection is not initialized".into(),
+                ));
+            };
+            let offer = pc
+                .create_offer(None)
+                .await
+                .map_err(|e| WebRtcTransportError::Internal(e.to_string()))?;
+            pc.set_local_description(offer.clone())
+                .await
+                .map_err(|e| WebRtcTransportError::Internal(e.to_string()))?;
+            *self.local_sdp_cache.write() = Some(offer.sdp.clone());
+            self.set_state(PeerConnectionState::Connecting);
+            return Ok(offer.sdp);
         }
 
         // MockLoopback offer synthesis (RFC 4566 0.0.0.0)
@@ -1219,18 +1222,21 @@ impl WebRtcPeerTransport {
     pub async fn create_answer_live(&self) -> Result<String, WebRtcTransportError> {
         if self.mode == TransportMode::Live {
             let pc_opt = self.peer_connection.read().clone();
-            if let Some(pc) = pc_opt {
-                let answer = pc
-                    .create_answer(None)
-                    .await
-                    .map_err(|e| WebRtcTransportError::Internal(e.to_string()))?;
-                pc.set_local_description(answer.clone())
-                    .await
-                    .map_err(|e| WebRtcTransportError::Internal(e.to_string()))?;
-                *self.local_sdp_cache.write() = Some(answer.sdp.clone());
-                self.set_state(PeerConnectionState::Connecting);
-                return Ok(answer.sdp);
-            }
+            let Some(pc) = pc_opt else {
+                return Err(WebRtcTransportError::InvalidState(
+                    "Live RTCPeerConnection is not initialized".into(),
+                ));
+            };
+            let answer = pc
+                .create_answer(None)
+                .await
+                .map_err(|e| WebRtcTransportError::Internal(e.to_string()))?;
+            pc.set_local_description(answer.clone())
+                .await
+                .map_err(|e| WebRtcTransportError::Internal(e.to_string()))?;
+            *self.local_sdp_cache.write() = Some(answer.sdp.clone());
+            self.set_state(PeerConnectionState::Connecting);
+            return Ok(answer.sdp);
         }
 
         // MockLoopback answer synthesis (RFC 4566 0.0.0.0)
@@ -1255,19 +1261,22 @@ impl WebRtcPeerTransport {
         *self.remote_sdp_cache.write() = Some(sdp.to_string());
         if self.mode == TransportMode::Live {
             let pc_opt = self.peer_connection.read().clone();
-            if let Some(pc) = pc_opt {
-                let desc = if is_offer {
-                    RTCSessionDescription::offer(sdp.to_string())
-                        .map_err(|e| WebRtcTransportError::Internal(e.to_string()))?
-                } else {
-                    RTCSessionDescription::answer(sdp.to_string())
-                        .map_err(|e| WebRtcTransportError::Internal(e.to_string()))?
-                };
-                pc.set_remote_description(desc)
-                    .await
-                    .map_err(|e| WebRtcTransportError::Internal(e.to_string()))?;
-                return Ok(());
-            }
+            let Some(pc) = pc_opt else {
+                return Err(WebRtcTransportError::InvalidState(
+                    "Live RTCPeerConnection is not initialized".into(),
+                ));
+            };
+            let desc = if is_offer {
+                RTCSessionDescription::offer(sdp.to_string())
+                    .map_err(|e| WebRtcTransportError::Internal(e.to_string()))?
+            } else {
+                RTCSessionDescription::answer(sdp.to_string())
+                    .map_err(|e| WebRtcTransportError::Internal(e.to_string()))?
+            };
+            pc.set_remote_description(desc)
+                .await
+                .map_err(|e| WebRtcTransportError::Internal(e.to_string()))?;
+            return Ok(());
         }
 
         // MockLoopback state transition

@@ -18,7 +18,7 @@ use crate::cdp::{
 };
 use crate::types::{BotBrowserError, ElementRect, SemanticLocator};
 
-pub use orca_core::orchestration_protocol::{
+pub use browser_policy::design_mode::{
     DesignCaptureContract, DesignDiffMode, DesignModeError, DesignModeSpec, DesignOverlaySpec,
     DesignPin, DesignSourceMapRef, DesignViewport,
 };

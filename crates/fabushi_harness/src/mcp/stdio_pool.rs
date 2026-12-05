@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
@@ -174,7 +174,8 @@ impl StderrRingBuffer {
             return;
         }
         let line = if trimmed.len() > 1024 {
-            format!("{}...[truncated]", &trimmed[..1024])
+            let safe = crate::atomic_io::truncate_utf8_bytes(trimmed, 1024);
+            format!("{safe}...[truncated]")
         } else {
             trimmed.to_string()
         };
@@ -297,33 +298,34 @@ impl LiveStdioProcess {
             writer_alive.store(false, Ordering::SeqCst);
         });
 
-        // Stderr bounded ring reader task
+        // Stderr true byte-bounded ring reader task (never allocates unbounded line buffers).
         let stderr_ring_c = Arc::clone(&stderr_ring);
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
-            let mut line = String::new();
             loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => stderr_ring_c.lock().push_line(&line),
+                match crate::mcp::read_line_bounded_or_discard(&mut reader, 2048).await {
+                    Ok(Some((bytes, _))) => {
+                        let line = String::from_utf8_lossy(&bytes);
+                        stderr_ring_c.lock().push_line(&line);
+                    }
+                    Ok(None) | Err(_) => break,
                 }
             }
         });
 
-        // Stdout JSON-RPC dispatcher task
+        // Stdout true byte-bounded JSON-RPC dispatcher task (enforces MAX_JSONRPC_LINE_BYTES before alloc).
         let pending_c = Arc::clone(&pending);
         let stderr_for_eof = Arc::clone(&stderr_ring);
         let reader_alive = Arc::clone(&alive);
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
-            let mut buf = Vec::with_capacity(1024);
             loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        if buf.len() > MAX_JSONRPC_LINE_BYTES {
+                match crate::mcp::read_line_bounded_or_discard(&mut reader, MAX_JSONRPC_LINE_BYTES)
+                    .await
+                {
+                    Ok(None) | Err(_) => break,
+                    Ok(Some((buf, overflowed))) => {
+                        if overflowed {
                             continue;
                         }
                         let Ok(text) = std::str::from_utf8(&buf) else {

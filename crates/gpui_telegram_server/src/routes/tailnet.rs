@@ -25,13 +25,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+const DERP_OUTBOUND_QUEUE_CAP: usize = 256;
+
 #[derive(Clone)]
 struct DerpSessionEntry {
     session_gen: u64,
     owner_user_id: u64,
     device_id: String,
     node_public_key: String,
-    tx: mpsc::UnboundedSender<DerpServerFrame>,
+    tx: mpsc::Sender<DerpServerFrame>,
 }
 
 #[derive(Default)]
@@ -94,7 +96,7 @@ impl TailnetCoordService {
         owner_user_id: u64,
         device_id: String,
         node_public_key: String,
-        tx: mpsc::UnboundedSender<DerpServerFrame>,
+        tx: mpsc::Sender<DerpServerFrame>,
     ) {
         let mut reg = self.registry.write();
         if let Some(prev) = reg.by_device.get(&(owner_user_id, device_id.clone())) {
@@ -217,23 +219,32 @@ impl TailnetCoordService {
     }
 
     fn broadcast_netmap_for_user_except(&self, owner_user_id: u64, except_gen: Option<u64>) {
-        let targets: Vec<(String, mpsc::UnboundedSender<DerpServerFrame>)> = {
+        let targets: Vec<(u64, String, String, mpsc::Sender<DerpServerFrame>)> = {
             let reg = self.registry.read();
             reg.by_device
                 .values()
                 .filter(|e| {
                     e.owner_user_id == owner_user_id && Some(e.session_gen) != except_gen
                 })
-                .map(|e| (e.device_id.clone(), e.tx.clone()))
+                .map(|e| {
+                    (
+                        e.session_gen,
+                        e.device_id.clone(),
+                        e.node_public_key.clone(),
+                        e.tx.clone(),
+                    )
+                })
                 .collect()
         };
         if targets.is_empty() {
             return;
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
-        for (dev_id, tx) in targets {
+        for (session_gen, dev_id, nk, tx) in targets {
             if let Ok(netmap) = self.build_netmap_for_user(owner_user_id, Some(&dev_id), now_ms) {
-                let _ = tx.send(DerpServerFrame::NetMapUpdate { netmap });
+                if tx.try_send(DerpServerFrame::NetMapUpdate { netmap }).is_err() {
+                    self.unregister_session(session_gen, owner_user_id, &dev_id, &nk);
+                }
             }
         }
     }
@@ -248,17 +259,30 @@ impl TailnetCoordService {
         if trimmed.is_empty() {
             return false;
         }
-        let tx_opt = {
+        let entry_opt = {
             let reg = self.registry.read();
             reg.by_device
                 .get(&(owner_user_id, trimmed.to_string()))
-                .map(|e| e.tx.clone())
+                .cloned()
         };
-        let Some(tx) = tx_opt else {
+        let Some(entry) = entry_opt else {
             return false;
         };
-        tx.send(DerpServerFrame::ServerCommandDispatch { command: cmd })
+        if entry
+            .tx
+            .try_send(DerpServerFrame::ServerCommandDispatch { command: cmd })
             .is_ok()
+        {
+            true
+        } else {
+            self.unregister_session(
+                entry.session_gen,
+                owner_user_id,
+                &entry.device_id,
+                &entry.node_public_key,
+            );
+            false
+        }
     }
 
     pub fn forward_packet_to_peer(
@@ -272,20 +296,33 @@ impl TailnetCoordService {
         if dst.is_empty() {
             return false;
         }
-        let tx_opt = {
+        let entry_opt = {
             let reg = self.registry.read();
             reg.by_node_key
                 .get(&(owner_user_id, dst.to_string()))
-                .map(|e| e.tx.clone())
+                .cloned()
         };
-        let Some(tx) = tx_opt else {
+        let Some(entry) = entry_opt else {
             return false;
         };
-        tx.send(DerpServerFrame::RecvPacket {
-            src_node_key: src_node_key.to_string(),
-            packet_b64,
-        })
-        .is_ok()
+        if entry
+            .tx
+            .try_send(DerpServerFrame::RecvPacket {
+                src_node_key: src_node_key.to_string(),
+                packet_b64,
+            })
+            .is_ok()
+        {
+            true
+        } else {
+            self.unregister_session(
+                entry.session_gen,
+                owner_user_id,
+                &entry.device_id,
+                &entry.node_public_key,
+            );
+            false
+        }
     }
 }
 
@@ -527,7 +564,7 @@ async fn handle_derp_socket(
     state: Arc<AppState>,
 ) {
     let (mut ws_sender, mut ws_receiver) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<DerpServerFrame>();
+    let (tx, mut rx) = mpsc::channel::<DerpServerFrame>(DERP_OUTBOUND_QUEUE_CAP);
 
     let forward_task = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
@@ -573,7 +610,7 @@ async fn handle_derp_socket(
                 let frame = match parsed_frame {
                     Ok(f) => f,
                     Err(e) => {
-                        let _ = tx.send(DerpServerFrame::Error {
+                        let _ = tx.try_send(DerpServerFrame::Error {
                             code: "invalid_frame".to_string(),
                             message: format!("Malformed DerpClientFrame: {e}"),
                         });
@@ -592,7 +629,7 @@ async fn handle_derp_socket(
                         let node_key = node_public_key.trim().to_string();
                         let disco_key = disco_public_key.trim().to_string();
                         if dev_id.is_empty() {
-                            let _ = tx.send(DerpServerFrame::Error {
+                            let _ = tx.try_send(DerpServerFrame::Error {
                                 code: "invalid_hello".to_string(),
                                 message: "device_id must not be empty".to_string(),
                             });
@@ -629,14 +666,14 @@ async fn handle_derp_socket(
                             .build_netmap_for_user(owner_user_id, Some(&dev_id), now_ms)
                         {
                             Ok(netmap) => {
-                                let _ = tx.send(DerpServerFrame::Welcome {
+                                let _ = tx.try_send(DerpServerFrame::Welcome {
                                     derp_region: "primary".to_string(),
                                     server_time_ms: now_ms,
                                     netmap,
                                 });
                             }
                             Err(e) => {
-                                let _ = tx.send(DerpServerFrame::Error {
+                                let _ = tx.try_send(DerpServerFrame::Error {
                                     code: "netmap_error".to_string(),
                                     message: e.to_string(),
                                 });
@@ -652,7 +689,7 @@ async fn handle_derp_socket(
                         packet_b64,
                     } => {
                         let Some((_, ref src_node_key)) = registered else {
-                            let _ = tx.send(DerpServerFrame::Error {
+                            let _ = tx.try_send(DerpServerFrame::Error {
                                 code: "not_registered".to_string(),
                                 message: "Must send Hello before SendPacket".to_string(),
                             });
@@ -664,7 +701,7 @@ async fn handle_derp_socket(
                             &dst_node_key,
                             packet_b64,
                         ) {
-                            let _ = tx.send(DerpServerFrame::Error {
+                            let _ = tx.try_send(DerpServerFrame::Error {
                                 code: "peer_unavailable".to_string(),
                                 message: "Target peer is not connected in your tailnet".to_string(),
                             });
@@ -685,7 +722,7 @@ async fn handle_derp_socket(
                                 now_ms,
                             );
                         }
-                        let _ = tx.send(DerpServerFrame::KeepAliveAck {
+                        let _ = tx.try_send(DerpServerFrame::KeepAliveAck {
                             client_time_ms,
                             server_time_ms: now_ms,
                         });
@@ -696,7 +733,7 @@ async fn handle_derp_socket(
                             &command_id,
                             result,
                         ) {
-                            let _ = tx.send(DerpServerFrame::Error {
+                            let _ = tx.try_send(DerpServerFrame::Error {
                                 code: "command_result_error".to_string(),
                                 message: e.to_string(),
                             });
@@ -892,9 +929,9 @@ mod tests {
         let db = Arc::new(ServerDatabase::open_in_memory().expect("db"));
         let svc = TailnetCoordService::new(db);
 
-        let (tx_old, _rx_old) = mpsc::unbounded_channel();
-        let (tx_new, mut rx_new) = mpsc::unbounded_channel();
-        let (tx_other_user, mut rx_other) = mpsc::unbounded_channel();
+        let (tx_old, _rx_old) = mpsc::channel(DERP_OUTBOUND_QUEUE_CAP);
+        let (tx_new, mut rx_new) = mpsc::channel(DERP_OUTBOUND_QUEUE_CAP);
+        let (tx_other_user, mut rx_other) = mpsc::channel(DERP_OUTBOUND_QUEUE_CAP);
 
         let g1 = svc.next_conn_generation();
         let g2 = svc.next_conn_generation();

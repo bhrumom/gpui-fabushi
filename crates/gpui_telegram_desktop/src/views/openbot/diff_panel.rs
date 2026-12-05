@@ -21,7 +21,7 @@ use crate::theme::openbot_palette::{OpenBotColorScheme, OpenBotPalette};
 use crate::theme::TdesktopThemePalette;
 use crate::views::stage::syntax_diff_render::{
     DiffViewMode, SYNTAX_CHUNK_LINES, is_binary_text, parse_unified_diff,
-    render_binary_placeholder, render_diff_card,
+    render_binary_placeholder, render_diff_card_from_str_window,
 };
 
 /// Scope tab controlling which diff source is inspected in the Review / Changes panel.
@@ -614,12 +614,13 @@ pub fn render_diff_panel(state: &DiffPanelState, palette: &OpenBotPalette, is_zh
         if entry.is_binary {
             render_binary_placeholder(Some(&entry.path), &td_palette)
         } else {
-            let mut parsed = parse_unified_diff(&entry.raw_diff);
-            let start = state.visible_start_line.min(parsed.total_lines());
-            let end = start
-                .saturating_add(state.visible_window_lines.max(1))
-                .min(parsed.total_lines());
-            render_diff_card(&mut parsed, state.view_mode, start..end, &td_palette)
+            render_diff_card_from_str_window(
+                &entry.raw_diff,
+                state.view_mode,
+                state.visible_start_line,
+                state.visible_window_lines,
+                &td_palette,
+            )
         }
     } else if state.load_state.is_failed() {
         div()
@@ -916,12 +917,13 @@ pub fn render_diff_panel_interactive<V: 'static>(
         if entry.is_binary {
             render_binary_placeholder(Some(&entry.path), palette)
         } else {
-            let mut parsed = parse_unified_diff(&entry.raw_diff);
-            let start = state.visible_start_line.min(parsed.total_lines());
-            let end = start
-                .saturating_add(state.visible_window_lines.max(1))
-                .min(parsed.total_lines());
-            render_diff_card(&mut parsed, state.view_mode, start..end, palette)
+            render_diff_card_from_str_window(
+                &entry.raw_diff,
+                state.view_mode,
+                state.visible_start_line,
+                state.visible_window_lines,
+                palette,
+            )
         }
     } else {
         div()

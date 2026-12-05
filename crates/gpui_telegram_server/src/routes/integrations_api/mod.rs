@@ -18,7 +18,6 @@ pub mod wellknown;
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::{
     extract::{Path, State},
@@ -354,8 +353,9 @@ pub(crate) fn is_loopback_host(url: &Url) -> bool {
 pub use crate::routes::magpie_api::sync_active_integration_to_magpie;
 
 /// Validates a user-provided form URL (`server`, `enterpriseUrl`, `instanceUrl`, well-known origin)
-/// to block non-HTTP schemes, embedded credentials, link-local cloud metadata endpoints
-/// (169.254.* / fe80::), and insecure plain HTTP for non-loopback hosts.
+/// to block non-HTTP schemes, embedded credentials, RFC 1918 private IPs, CGNAT, link-local cloud
+/// metadata endpoints (`169.254.*` / `fe80::`), internal hostnames, and insecure plain HTTP for
+/// non-loopback hosts.
 pub(crate) fn validate_safe_upstream_url(raw: &str, allow_http_loopback: bool) -> Result<Url, String> {
     let parsed = Url::parse(raw.trim()).map_err(|e| format!("invalid URL '{raw}': {e}"))?;
     let loopback = is_loopback_host(&parsed);
@@ -372,40 +372,21 @@ pub(crate) fn validate_safe_upstream_url(raw: &str, allow_http_loopback: bool) -
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("embedded credentials in upstream URL are forbidden".to_string());
     }
-    let Some(host) = parsed.host_str() else {
-        return Err("URL must include a host".to_string());
-    };
-    let clean_host = host.trim_matches(['[', ']']);
-    if let Ok(ip) = clean_host.parse::<IpAddr>() {
-        match ip {
-            IpAddr::V4(v4) => {
-                if v4.is_link_local() || v4.is_unspecified() {
-                    return Err(format!("disallowed link-local or unspecified IP '{v4}'"));
-                }
-            }
-            IpAddr::V6(v6) => {
-                let segs = v6.segments();
-                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-                if is_link_local || v6.is_unspecified() {
-                    return Err(format!("disallowed link-local or unspecified IPv6 '{v6}'"));
-                }
-            }
-        }
+    if !(allow_http_loopback && loopback) {
+        crate::security::ssrf::validate_url_syntax(raw, false)?;
     }
     Ok(parsed)
 }
 
 pub(crate) fn build_http_client(target_url: Option<&str>) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
     if target_url
         .and_then(|u| Url::parse(u).ok())
         .is_some_and(|u| is_loopback_host(&u))
     {
-        builder = builder.no_proxy();
+        Ok(crate::security::ssrf::shared_loopback_http_client().clone())
+    } else {
+        Ok(crate::security::ssrf::shared_http_client().clone())
     }
-    builder
-        .build()
-        .map_err(|e| format!("failed to build HTTP client: {e}"))
 }
 
 pub(crate) fn attach_user_connections(

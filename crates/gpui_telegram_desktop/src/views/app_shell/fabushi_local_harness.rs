@@ -78,6 +78,14 @@ pub fn is_supported_workflow_export_format(format_tag: &str) -> bool {
     trimmed == FABUSHI_WORKFLOW_EXPORT_FORMAT || trimmed == LEGACY_WORKFLOW_EXPORT_FORMAT
 }
 
+struct EphemeralHarnessDir(PathBuf);
+
+impl Drop for EphemeralHarnessDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Single local desktop runtime anchor owned by [`crate::views::shell::AppShell`].
 ///
 /// All local desktop subsystems (`shell_bot_browser`, `shell_bot_fusion`, `shell_orca`,
@@ -92,6 +100,8 @@ pub struct FabushiLocalHarness {
     storage_root: PathBuf,
     account_scope_slug: Option<String>,
     ephemeral_state_db: bool,
+    // Declared LAST so `state_db` drops and releases SQLite/WAL handles before temp dir removal.
+    _ephemeral_dir_guard: Option<EphemeralHarnessDir>,
 }
 
 impl std::fmt::Debug for FabushiLocalHarness {
@@ -185,6 +195,13 @@ impl FabushiLocalHarness {
         db_path: PathBuf,
         ephemeral_state_db: bool,
     ) -> Result<Self, StorageError> {
+        let ephemeral_dir_guard = if ephemeral_state_db {
+            db_path
+                .parent()
+                .map(|dir| EphemeralHarnessDir(dir.to_path_buf()))
+        } else {
+            None
+        };
         let (state_db, _recovery) = FabushiStateDb::open_with_recovery(db_path)?;
         let keyring_policy = KeyringServicePolicy::for_component(
             "desktop",
@@ -203,6 +220,7 @@ impl FabushiLocalHarness {
             storage_root,
             account_scope_slug,
             ephemeral_state_db,
+            _ephemeral_dir_guard: ephemeral_dir_guard,
         };
         let _ = harness.record_harness_anchor();
         Ok(harness)

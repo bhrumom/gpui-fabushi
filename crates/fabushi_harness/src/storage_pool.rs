@@ -1,0 +1,225 @@
+//! Concurrent read-only SQLite WAL reader pool and exact UTF-8 prefix range-scan helper
+//! for [`crate::storage::FabushiStateDb`].
+
+use std::path::{Path, PathBuf};
+
+use parking_lot::Mutex;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+
+use crate::storage::{CURRENT_SCHEMA_VERSION, StorageError};
+
+struct SchemaMigration {
+    version: u32,
+    sql: &'static str,
+}
+
+const MIGRATIONS: &[SchemaMigration] = &[
+    SchemaMigration {
+        version: 1,
+        sql: "
+            CREATE TABLE IF NOT EXISTS harness_tasks (
+                task_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                recovery_note TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_harness_tasks_status
+                ON harness_tasks(status);
+            CREATE INDEX IF NOT EXISTS idx_harness_tasks_session
+                ON harness_tasks(session_id);
+
+            CREATE TABLE IF NOT EXISTS idempotency_receipts (
+                caller_scope TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                response_json TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (caller_scope, request_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_idempotency_status
+                ON idempotency_receipts(status);
+
+            CREATE TABLE IF NOT EXISTS kv_state (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+        ",
+    },
+    SchemaMigration {
+        version: 2,
+        sql: "
+            CREATE TABLE IF NOT EXISTS scheduled_jobs (
+                job_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                schedule_json TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                next_run_at_ms INTEGER,
+                lease_owner TEXT,
+                lease_until_ms INTEGER,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_next_run
+                ON scheduled_jobs(enabled, next_run_at_ms);
+
+            CREATE TABLE IF NOT EXISTS job_runs (
+                run_id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                started_at_ms INTEGER NOT NULL,
+                finished_at_ms INTEGER,
+                error TEXT,
+                output_json TEXT,
+                FOREIGN KEY(job_id) REFERENCES scheduled_jobs(job_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_job_runs_status
+                ON job_runs(status);
+            CREATE INDEX IF NOT EXISTS idx_job_runs_job_id
+                ON job_runs(job_id);
+        ",
+    },
+];
+
+pub(crate) fn configure_connection(conn: &Connection) -> Result<(), StorageError> {
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "busy_timeout", 5_000i64)?;
+    conn.pragma_update(None, "cache_size", -8_000i64)?;
+    Ok(())
+}
+
+pub(crate) fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
+    let current: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if current > CURRENT_SCHEMA_VERSION {
+        return Err(StorageError::UnsupportedFutureVersion {
+            found: current,
+            supported: CURRENT_SCHEMA_VERSION,
+        });
+    }
+
+    for migration in MIGRATIONS {
+        if migration.version > current {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(migration.sql)?;
+            tx.pragma_update(None, "user_version", migration.version)?;
+            tx.commit()?;
+        }
+    }
+    Ok(())
+}
+
+/// Maximum idle read-only WAL connections retained per [`WalReaderPool`].
+pub(crate) const MAX_WAL_READERS: usize = 4;
+
+/// Bounded pool of read-only SQLite WAL connections enabling concurrent reads alongside
+/// the single serialized writer connection.
+pub(crate) struct WalReaderPool {
+    path: PathBuf,
+    in_memory: bool,
+    idle: Mutex<Vec<Connection>>,
+}
+
+impl WalReaderPool {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        let in_memory = path.as_os_str() == ":memory:"
+            || path
+                .to_str()
+                .is_some_and(|s| s.starts_with("file::memory:"));
+        Self {
+            path,
+            in_memory,
+            idle: Mutex::new(Vec::with_capacity(MAX_WAL_READERS)),
+        }
+    }
+
+    pub(crate) fn is_in_memory(&self) -> bool {
+        self.in_memory
+    }
+
+    /// Borrows a read-only WAL connection from the pool (or opens a fresh one if empty)
+    /// and returns it when the closure completes.
+    pub(crate) fn with_reader<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        E: From<rusqlite::Error>,
+        F: FnOnce(&Connection) -> Result<T, E>,
+    {
+        let conn = match self.idle.lock().pop() {
+            Some(c) => c,
+            None => open_readonly_wal_conn(&self.path)?,
+        };
+        let res = f(&conn);
+        let mut idle = self.idle.lock();
+        if idle.len() < MAX_WAL_READERS {
+            idle.push(conn);
+        }
+        res
+    }
+}
+
+fn open_readonly_wal_conn(path: &Path) -> Result<Connection, rusqlite::Error> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    conn.pragma_update(None, "busy_timeout", 5_000i64)?;
+    conn.pragma_update(None, "cache_size", -8_000i64)?;
+    Ok(conn)
+}
+
+/// Computes the exact exclusive UTF-8 lexicographic upper bound for `WHERE key >= ?1 AND key < ?2`.
+///
+/// Because UTF-8 byte order (SQLite `BINARY` collation) is strictly order-preserving with Unicode
+/// scalar values, incrementing the last scalar value `< char::MAX` yields the tightest valid UTF-8
+/// string strictly greater than every string having `prefix` as a prefix.
+pub(crate) fn prefix_range_upper_bound(prefix: &str) -> Option<String> {
+    if prefix.is_empty() {
+        return None;
+    }
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        if let Some(next) = next_unicode_scalar(last) {
+            chars.push(next);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
+fn next_unicode_scalar(c: char) -> Option<char> {
+    let code = c as u32;
+    let next = if code == 0xD7FF {
+        0xE000
+    } else {
+        code.checked_add(1)?
+    };
+    char::from_u32(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_upper_bound_is_exact_for_ascii_wildcards_and_cjk() {
+        assert_eq!(prefix_range_upper_bound(""), None);
+        assert_eq!(
+            prefix_range_upper_bound("memory:fact:").as_deref(),
+            Some("memory:fact;")
+        );
+        // Underscore and percent are treated as literal bytes, not SQL LIKE wildcards.
+        let ub = prefix_range_upper_bound("sess_1%").expect("upper");
+        assert!("sess_1%abc".as_bytes() >= "sess_1%".as_bytes());
+        assert!("sess_1%abc".as_bytes() < ub.as_bytes());
+        assert!("sessX1Y".as_bytes() < "sess_1%".as_bytes());
+        // CJK prefix produces valid UTF-8 upper bound.
+        let cjk_ub = prefix_range_upper_bound("记忆").expect("cjk upper");
+        assert!("记忆测试".as_bytes() >= "记忆".as_bytes());
+        assert!("记忆测试".as_bytes() < cjk_ub.as_bytes());
+    }
+}

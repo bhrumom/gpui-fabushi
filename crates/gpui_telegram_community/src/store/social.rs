@@ -2,7 +2,7 @@
 
 use super::actors::{bump_affinity_conn, get_actor_conn};
 use super::communities::enqueue_mod_item_tx;
-use super::posts::hydrate_post_row_conn;
+use super::posts::hydrate_post_rows_conn;
 use super::{CommunityStore, db_err};
 use crate::identity::ActorGraph;
 use crate::model::{extract_entities, parse_search_operators};
@@ -13,7 +13,7 @@ use crate::recommender::signals::{
 use crate::recommender::{CommunityRecommender, TrendingEngine};
 use gpui_telegram_core::{Result, TelegramError};
 use gpui_telegram_proto::community_contracts::{
-    ActorKind, AlgoPreferencesDto, AlgoPreset, CommunityListDto, CommunityListKind,
+    ActorFilter, ActorKind, AlgoPreferencesDto, AlgoPreset, CommunityListDto, CommunityListKind,
     CommunityNotificationDto, CommunityNotificationKind, CommunityPostDto,
     CreateCommunityListRequest, EngagementSignalKind, FeedRequestDto, FeedResponseDto, FeedTab,
     NotificationsListResponse, PostFormat, RecordSignalRequest, RecordSignalResponse,
@@ -502,12 +502,7 @@ pub fn get_trending_conn(conn: &Connection, now_ms: i64, limit: usize) -> Result
         .map_err(|e| db_err("query trending posts", e))?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| db_err("collect trending posts", e))?;
-    let mut posts = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(p) = hydrate_post_row_conn(conn, &id, None)? {
-            posts.push(p);
-        }
-    }
+    let posts = hydrate_post_rows_conn(conn, &ids, None)?;
     Ok(TrendingEngine::compute(&posts, now_ms, limit))
 }
 
@@ -782,33 +777,93 @@ pub fn get_feed_conn(
         }
     }
 
-    // Gather candidate posts
+    // Gather candidate posts with SQL WHERE pushdown before batch hydration
+    let mut sql = String::from(
+        "SELECT p.post_id FROM community_posts p
+         JOIN community_actors a ON a.actor_id = p.author_actor_id
+         LEFT JOIN communities c ON c.community_id = p.community_id
+         WHERE p.status != 'deleted' AND p.is_removed = 0",
+    );
+    let mut bind_params: Vec<rusqlite::types::Value> = Vec::new();
+    let mut push_text = |s: String| -> usize {
+        bind_params.push(rusqlite::types::Value::Text(s));
+        bind_params.len()
+    };
+
+    match &req.tab {
+        FeedTab::Community(slug) => {
+            let target_slug = normalize_slug_key(slug);
+            let idx = push_text(target_slug);
+            sql.push_str(&format!(" AND LOWER(c.slug) = ?{idx}"));
+        }
+        FeedTab::Saved => {
+            let idx = push_text(viewer_actor_id.to_string());
+            sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM community_bookmarks bm WHERE bm.post_id = p.post_id AND bm.actor_id = ?{idx})"
+            ));
+        }
+        FeedTab::ActorPosts(handle_or_id) => {
+            let target = handle_or_id.trim();
+            let target_handle = target.trim_start_matches('@').trim();
+            if target.is_empty() {
+                sql.push_str(" AND 1 = 0");
+            } else {
+                let i1 = push_text(target.to_string());
+                if target_handle.is_empty() {
+                    sql.push_str(&format!(" AND LOWER(p.author_actor_id) = LOWER(?{i1})"));
+                } else {
+                    let i2 = push_text(target_handle.to_string());
+                    sql.push_str(&format!(
+                        " AND (LOWER(p.author_actor_id) = LOWER(?{i1}) OR LOWER(a.handle) = LOWER(?{i2}))"
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(req_flair) = req.flair.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+        let idx = push_text(req_flair.to_string());
+        sql.push_str(&format!(
+            " AND LOWER(COALESCE(p.flair_text, '')) = LOWER(?{idx})"
+        ));
+    }
+
+    match req.actor_filter {
+        ActorFilter::AllCitizens | ActorFilter::HumanBotDebates => {}
+        ActorFilter::HumansOnly => {
+            sql.push_str(" AND a.actor_kind = 'human'");
+        }
+        ActorFilter::BotsOnly => {
+            sql.push_str(" AND a.actor_kind IN ('bot', 'hybrid_agent')");
+        }
+    }
+
+    sql.push_str(" ORDER BY p.created_at_ms DESC LIMIT 400");
+
     let mut stmt = conn
-        .prepare(
-            "SELECT post_id FROM community_posts
-             WHERE status != 'deleted' AND is_removed = 0
-             ORDER BY created_at_ms DESC LIMIT 400",
-        )
+        .prepare(&sql)
         .map_err(|e| db_err("load candidate post ids", e))?;
     let post_ids: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(0))
+        .query_map(rusqlite::params_from_iter(bind_params), |r| {
+            r.get::<_, String>(0)
+        })
         .map_err(|e| db_err("query candidate post ids", e))?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| db_err("collect candidate post ids", e))?;
 
-    let mut candidates = Vec::with_capacity(post_ids.len());
-    for pid in post_ids {
-        if let Some(post) = hydrate_post_row_conn(conn, &pid, Some(viewer_actor_id))? {
-            let mut cand = PostCandidate::from_post(post);
-            if let Some(&trust) = trust_map.get(&cand.post.author_actor_id) {
-                cand.author_trust_score = trust;
-            }
-            if let Some(&(has_h, has_b)) = participants.get(&cand.post.post_id) {
-                cand.has_human_participants = cand.has_human_participants || has_h;
-                cand.has_bot_participants = cand.has_bot_participants || has_b;
-            }
-            candidates.push(cand);
+    let hydrated_posts = hydrate_post_rows_conn(conn, &post_ids, Some(viewer_actor_id))?;
+    let mut candidates = Vec::with_capacity(hydrated_posts.len());
+    for post in hydrated_posts {
+        let mut cand = PostCandidate::from_post(post);
+        if let Some(&trust) = trust_map.get(&cand.post.author_actor_id) {
+            cand.author_trust_score = trust;
         }
+        if let Some(&(has_h, has_b)) = participants.get(&cand.post.post_id) {
+            cand.has_human_participants = cand.has_human_participants || has_h;
+            cand.has_bot_participants = cand.has_bot_participants || has_b;
+        }
+        candidates.push(cand);
     }
 
     let mut req_with_now = req.clone();
@@ -860,44 +915,113 @@ impl CommunityStore {
         let parsed = parse_search_operators(query);
         let free_lower = parsed.free_text.to_lowercase();
         let terms: Vec<&str> = free_lower.split_whitespace().collect();
+        let seen_empty_query = terms.is_empty()
+            && parsed.community.is_none()
+            && parsed.author.is_none()
+            && parsed.flair.is_none()
+            && parsed.actor_kind.is_none()
+            && parsed.has_media.is_none()
+            && parsed.has_poll.is_none()
+            && parsed.has_link.is_none();
+        if seen_empty_query {
+            return Ok(Vec::new());
+        }
+
+        let max_out = limit.clamp(1, 100);
         self.with_conn(|conn| {
+            let mut sql = String::from(
+                "SELECT p.post_id
+                 FROM community_posts p
+                 JOIN community_actors a ON a.actor_id = p.author_actor_id
+                 LEFT JOIN communities c ON c.community_id = p.community_id
+                 WHERE p.status = 'published' AND p.is_removed = 0",
+            );
+            let mut bind_params: Vec<rusqlite::types::Value> = Vec::new();
+            let mut push_text = |s: String| -> usize {
+                bind_params.push(rusqlite::types::Value::Text(s));
+                bind_params.len()
+            };
+
+            if let Some(ref comm) = parsed.community {
+                let idx = push_text(comm.clone());
+                sql.push_str(&format!(" AND LOWER(c.slug) = LOWER(?{idx})"));
+            }
+            if let Some(ref author) = parsed.author {
+                let idx = push_text(author.clone());
+                sql.push_str(&format!(" AND LOWER(a.handle) = LOWER(?{idx})"));
+            }
+            if let Some(ref flair) = parsed.flair {
+                let idx = push_text(flair.clone());
+                sql.push_str(&format!(
+                    " AND LOWER(COALESCE(p.flair_text, '')) = LOWER(?{idx})"
+                ));
+            }
+            if let Some(k) = parsed.actor_kind {
+                match k {
+                    ActorKind::Bot => {
+                        sql.push_str(" AND a.actor_kind IN ('bot', 'hybrid_agent')");
+                    }
+                    ActorKind::Human => {
+                        sql.push_str(" AND a.actor_kind = 'human'");
+                    }
+                    ActorKind::HybridAgent => {
+                        sql.push_str(" AND a.actor_kind = 'hybrid_agent'");
+                    }
+                }
+            }
+            if parsed.has_media == Some(true) {
+                sql.push_str(" AND p.media_json != '[]' AND LENGTH(TRIM(p.media_json)) > 2");
+            }
+            if parsed.has_poll == Some(true) {
+                sql.push_str(" AND p.poll_json IS NOT NULL AND LENGTH(TRIM(p.poll_json)) > 0");
+            }
+            if parsed.has_link == Some(true) {
+                sql.push_str(
+                    " AND (p.post_format = 'link' OR p.link_preview_json IS NOT NULL \
+                     OR INSTR(p.body_markdown, 'http://') > 0 OR INSTR(p.body_markdown, 'https://') > 0)",
+                );
+            }
+            let mut has_non_ascii_term = false;
+            for t in &terms {
+                if t.is_ascii() {
+                    let idx = push_text((*t).to_string());
+                    sql.push_str(&format!(
+                        " AND INSTR(LOWER(COALESCE(p.title, '') || ' ' || p.body_markdown || ' ' || p.hashtags_json || ' ' || a.handle), ?{idx}) > 0"
+                    ));
+                } else {
+                    has_non_ascii_term = true;
+                }
+            }
+
+            let sql_limit = if has_non_ascii_term || parsed.has_link == Some(true) {
+                400_i64
+            } else {
+                (max_out as i64).saturating_mul(2).min(400)
+            };
+            bind_params.push(rusqlite::types::Value::Integer(sql_limit));
+            let lim_idx = bind_params.len();
+            sql.push_str(&format!(" ORDER BY p.hot_score DESC LIMIT ?{lim_idx}"));
+
             let mut stmt = conn
-                .prepare("SELECT post_id FROM community_posts WHERE status = 'published' AND is_removed = 0 ORDER BY hot_score DESC LIMIT 400")
+                .prepare(&sql)
                 .map_err(|e| db_err("prepare sql search", e))?;
             let ids: Vec<String> = stmt
-                .query_map([], |r| r.get::<_, String>(0))
+                .query_map(rusqlite::params_from_iter(bind_params), |r| {
+                    r.get::<_, String>(0)
+                })
                 .map_err(|e| db_err("query sql search", e))?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(|e| db_err("collect sql search", e))?;
-            let mut out = Vec::new();
-            let seen_empty_query = terms.is_empty()
-                && parsed.community.is_none()
-                && parsed.author.is_none()
-                && parsed.flair.is_none()
-                && parsed.actor_kind.is_none()
-                && parsed.has_media.is_none()
-                && parsed.has_poll.is_none()
-                && parsed.has_link.is_none();
-            if seen_empty_query {
-                return Ok(out);
-            }
-            for id in ids {
-                let Some(p) = hydrate_post_row_conn(conn, &id, viewer_actor_id)? else { continue };
-                if let Some(ref c) = parsed.community {
-                    if !p.community_slug.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(c)) { continue; }
+
+            let hydrated = hydrate_post_rows_conn(conn, &ids, viewer_actor_id)?;
+            let mut out = Vec::with_capacity(max_out.min(hydrated.len()));
+            for p in hydrated {
+                if parsed.has_media == Some(true) && p.media.is_empty() {
+                    continue;
                 }
-                if let Some(ref a) = parsed.author {
-                    if !p.author_handle.eq_ignore_ascii_case(a) { continue; }
+                if parsed.has_poll == Some(true) && p.poll.is_none() {
+                    continue;
                 }
-                if let Some(ref f) = parsed.flair {
-                    if !p.flair.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(f)) { continue; }
-                }
-                if let Some(k) = parsed.actor_kind {
-                    let ok = if k == ActorKind::Bot { p.author_kind.is_bot_like() } else { p.author_kind == k };
-                    if !ok { continue; }
-                }
-                if parsed.has_media == Some(true) && p.media.is_empty() { continue; }
-                if parsed.has_poll == Some(true) && p.poll.is_none() { continue; }
                 if parsed.has_link == Some(true) {
                     let has_link = p.format == PostFormat::Link
                         || p.link_preview.is_some()
@@ -907,11 +1031,20 @@ impl CommunityStore {
                     }
                 }
                 if !terms.is_empty() {
-                    let hay = format!("{} {} {} {}", p.title.as_deref().unwrap_or(""), p.body, p.tags.join(" "), p.author_handle).to_lowercase();
-                    if !terms.iter().all(|t| hay.contains(t)) { continue; }
+                    let hay = format!(
+                        "{} {} {} {}",
+                        p.title.as_deref().unwrap_or(""),
+                        p.body,
+                        p.tags.join(" "),
+                        p.author_handle
+                    )
+                    .to_lowercase();
+                    if !terms.iter().all(|t| hay.contains(t)) {
+                        continue;
+                    }
                 }
                 out.push(p);
-                if out.len() >= limit.clamp(1, 100) {
+                if out.len() >= max_out {
                     break;
                 }
             }

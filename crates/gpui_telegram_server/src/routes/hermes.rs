@@ -115,11 +115,14 @@ pub(crate) fn resolve_hermes_for_user_scope(
         caller_owns_bot_or_admin(state, user_id, bid)?;
         return Ok(resolve_hermes_for_bot(state, Some(bid)));
     }
-    Ok(state.hermes_core_for_user(user_id))
+    state.try_harness_agent_for_user(user_id)
 }
 
 fn engines_owned_by_user(state: &AppState, user_id: UserId) -> Vec<Arc<HermesEngine>> {
-    let mut out = vec![state.hermes_core_for_user(user_id)];
+    let mut out = Vec::new();
+    if let Ok(core) = state.try_harness_agent_for_user(user_id) {
+        out.push(core);
+    }
     let is_admin = caller_is_admin(state, user_id);
     for (bid_opt, eng) in state.fabushi_bots.all_engines() {
         let Some(bid) = bid_opt else {
@@ -4741,7 +4744,11 @@ pub async fn hermes_soul_get(
         }
     }
 
-    match state.hermes_core_for_user(auth.user_id).memory().read_soul() {
+    let core = match state.try_harness_agent_for_user(auth.user_id) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match core.memory().read_soul() {
         Ok(profile) => (
             StatusCode::OK,
             Json(json!({
@@ -4877,7 +4884,10 @@ pub async fn hermes_soul_put(
         return (StatusCode::OK, Json(dto)).into_response();
     }
 
-    let core = state.hermes_core_for_user(auth.user_id);
+    let core = match state.try_harness_agent_for_user(auth.user_id) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     let profile = if !content.trim().is_empty() {
         match core.memory().write_soul_raw(&content) {
             Ok(p) => p,
@@ -6374,7 +6384,7 @@ fn resolve_engine_for_kanban_board(
             return Ok(eng);
         }
     }
-    Ok(state.hermes_core_for_user(user_id))
+    state.try_harness_agent_for_user(user_id)
 }
 
 fn resolve_engine_for_kanban_card(
@@ -6391,7 +6401,7 @@ fn resolve_engine_for_kanban_card(
             return Ok(eng);
         }
     }
-    Ok(state.hermes_core_for_user(user_id))
+    state.try_harness_agent_for_user(user_id)
 }
 
 pub async fn hermes_kanban_boards_list(
@@ -8175,7 +8185,10 @@ pub async fn openai_chat_completions(
         }
         eng
     } else {
-        state.fabushi_core()
+        match state.try_harness_agent_for_user(caller_uid) {
+            Ok(eng) => eng,
+            Err(resp) => return resp,
+        }
     };
     let session_id = explicit_session_id
         .unwrap_or_else(|| format!("openai_{}", Uuid::new_v4().simple()));
@@ -9025,12 +9038,14 @@ mod tests {
         });
 
         let (_dir, state) = test_state("openai_abort");
-        let (_user, _sess, tok) = state
+        let (user, _sess, tok) = state
             .session_manager
             .register("abort_user", "Pass123456!", "AbortUser", None, "CLI")
             .unwrap();
         {
-            let core = state.fabushi_core();
+            let core = state
+                .try_harness_agent_for_user(user.user_id)
+                .expect("user core");
             let provs = core.providers();
             for p in provs.list_providers() {
                 if p.id != "local_hermes" {

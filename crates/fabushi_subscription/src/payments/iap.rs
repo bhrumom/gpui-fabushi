@@ -229,3 +229,75 @@ pub fn verify_google_play_purchase(
     }
     Ok(purchase)
 }
+
+/// Enforcement policy for validating a cryptographically verified Apple StoreKit 2 transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppleIapPolicy<'a> {
+    pub expected_bundle_id: &'a str,
+    pub allow_sandbox: bool,
+    pub now_ms: i64,
+}
+
+/// Validates business-level invariants on a verified [`AppleStoreKitTransaction`]:
+/// - exact `bundle_id` match against the configured app bundle identifier,
+/// - rejection of revoked transactions (`revocation_date.is_some()`),
+/// - rejection of `Sandbox`/`Xcode`/non-`Production` environments unless `allow_sandbox == true`,
+/// - rejection of expired subscription receipts (`expires_date <= now_ms`).
+pub fn validate_apple_storekit_policy(
+    tx: &AppleStoreKitTransaction,
+    policy: &AppleIapPolicy<'_>,
+) -> Result<(), SubscriptionError> {
+    let expected = policy.expected_bundle_id.trim();
+    if expected.is_empty() || !tx.bundle_id.trim().eq_ignore_ascii_case(expected) {
+        return Err(SubscriptionError::InvalidInput(format!(
+            "Apple IAP bundle_id `{}` does not match expected `{expected}`",
+            tx.bundle_id
+        )));
+    }
+    if tx.revocation_date.is_some() {
+        return Err(SubscriptionError::InvalidInput(
+            "Apple StoreKit transaction has been revoked".to_string(),
+        ));
+    }
+    if let Some(env_raw) = tx.environment.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let is_prod = env_raw.eq_ignore_ascii_case("Production");
+        let is_sandbox =
+            env_raw.eq_ignore_ascii_case("Sandbox") || env_raw.eq_ignore_ascii_case("Xcode");
+        if !is_prod && !(policy.allow_sandbox && is_sandbox) {
+            return Err(SubscriptionError::InvalidInput(format!(
+                "Apple StoreKit environment `{env_raw}` is not permitted"
+            )));
+        }
+    }
+    if let Some(exp_ms) = tx.expires_date {
+        if exp_ms <= policy.now_ms {
+            return Err(SubscriptionError::InvalidInput(format!(
+                "Apple StoreKit transaction expired at {exp_ms}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates business-level invariants on a verified [`GooglePlayPurchase`]:
+/// - `purchase_state == 0` (Purchased),
+/// - exact `package_name` match against the configured Android package identifier.
+pub fn validate_google_play_policy(
+    purchase: &GooglePlayPurchase,
+    expected_package_name: &str,
+) -> Result<(), SubscriptionError> {
+    if purchase.purchase_state != 0 {
+        return Err(SubscriptionError::InvalidInput(
+            "Google Play purchase_state must be 0 (purchased)".to_string(),
+        ));
+    }
+    let expected = expected_package_name.trim();
+    if expected.is_empty() || !purchase.package_name.trim().eq_ignore_ascii_case(expected) {
+        return Err(SubscriptionError::InvalidInput(format!(
+            "Google Play package_name `{}` does not match expected `{expected}`",
+            purchase.package_name
+        )));
+    }
+    Ok(())
+}
+

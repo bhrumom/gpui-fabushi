@@ -284,8 +284,7 @@ impl AudioPlaybackEngine {
         if let Some(mut child) = self.child.take() {
             #[cfg(unix)]
             {
-                let pid = child.id().to_string();
-                let _ = Command::new("/bin/kill").args(["-CONT", &pid]).status();
+                let _ = send_unix_signal(child.id(), libc::SIGCONT);
             }
             let _ = child.kill();
             let _ = child.wait();
@@ -514,8 +513,7 @@ impl AudioPlaybackEngine {
         }
         #[cfg(unix)]
         if let Some(child) = &self.child {
-            let pid = child.id().to_string();
-            let _ = Command::new("/bin/kill").args(["-STOP", &pid]).status();
+            let _ = send_unix_signal(child.id(), libc::SIGSTOP);
         }
         #[cfg(target_os = "windows")]
         {
@@ -531,9 +529,7 @@ impl AudioPlaybackEngine {
         }
         #[cfg(unix)]
         if let Some(child) = &self.child {
-            let pid = child.id().to_string();
-            let status = Command::new("/bin/kill").args(["-CONT", &pid]).status()?;
-            if !status.success() {
+            if !send_unix_signal(child.id(), libc::SIGCONT) {
                 return Err(TelegramError::Internal(
                     "Failed to resume audio playback".into(),
                 ));
@@ -630,4 +626,13 @@ impl Drop for AudioPlaybackEngine {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+#[cfg(unix)]
+fn send_unix_signal(pid: u32, sig: libc::c_int) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: `libc::kill` is an async-signal-safe POSIX syscall for valid positive PIDs.
+    unsafe { libc::kill(pid as libc::pid_t, sig) == 0 }
 }

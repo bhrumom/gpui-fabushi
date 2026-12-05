@@ -69,120 +69,124 @@ pub struct RepoListRow {
 impl PdsStore {
     /// Reads the current repository root pointer for `did`.
     pub fn get_repo_root(&self, did: &Did) -> PdsResult<Option<RepoRootRow>> {
-        let conn = self.lock_conn();
-        conn.query_row(
-            "SELECT did, rev, commit_cid, data_cid FROM repo_roots WHERE did = ?1",
-            params![did.as_str()],
-            |row| {
-                let did_s: String = row.get(0)?;
-                let rev_s: String = row.get(1)?;
-                let commit_s: String = row.get(2)?;
-                let data_s: String = row.get(3)?;
-                let did = Did::parse(&did_s).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?;
-                let rev = Tid::parse(&rev_s).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        1,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?;
-                let commit_cid = CidV1::from_str(&commit_s).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        2,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?;
-                let data_cid = CidV1::from_str(&data_s).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        3,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?;
-                Ok(RepoRootRow {
-                    did,
-                    rev,
-                    commit_cid,
-                    data_cid,
-                })
-            },
-        )
-        .optional()
-        .map_err(Into::into)
+        self.with_reader(|conn| {
+            conn.query_row(
+                "SELECT did, rev, commit_cid, data_cid FROM repo_roots WHERE did = ?1",
+                params![did.as_str()],
+                |row| {
+                    let did_s: String = row.get(0)?;
+                    let rev_s: String = row.get(1)?;
+                    let commit_s: String = row.get(2)?;
+                    let data_s: String = row.get(3)?;
+                    let did = Did::parse(&did_s).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+                    let rev = Tid::parse(&rev_s).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            1,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+                    let commit_cid = CidV1::from_str(&commit_s).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            2,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+                    let data_cid = CidV1::from_str(&data_s).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            3,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+                    Ok(RepoRootRow {
+                        did,
+                        rev,
+                        commit_cid,
+                        data_cid,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })
     }
 
     /// Loads all persisted repository blocks for `did`.
     pub fn load_all_repo_blocks(&self, did: &Did) -> PdsResult<BTreeMap<CidV1, Vec<u8>>> {
-        let conn = self.lock_conn();
-        let mut stmt = conn.prepare("SELECT cid, bytes FROM repo_blocks WHERE did = ?1")?;
-        let mut map = BTreeMap::new();
-        let rows = stmt.query_map(params![did.as_str()], |row| {
-            let cid_s: String = row.get(0)?;
-            let bytes: Vec<u8> = row.get(1)?;
-            Ok((cid_s, bytes))
-        })?;
-        for item in rows {
-            let (cid_s, bytes) = item?;
-            let cid = CidV1::from_str(&cid_s)?;
-            map.insert(cid, bytes);
-        }
-        Ok(map)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached("SELECT cid, bytes FROM repo_blocks WHERE did = ?1")?;
+            let mut map = BTreeMap::new();
+            let rows = stmt.query_map(params![did.as_str()], |row| {
+                let cid_s: String = row.get(0)?;
+                let bytes: Vec<u8> = row.get(1)?;
+                Ok((cid_s, bytes))
+            })?;
+            for item in rows {
+                let (cid_s, bytes) = item?;
+                let cid = CidV1::from_str(&cid_s)?;
+                map.insert(cid, bytes);
+            }
+            Ok(map)
+        })
     }
 
     /// Fetches a specific repository block by `(did, cid)`.
     pub fn get_repo_block(&self, did: &Did, cid: &CidV1) -> PdsResult<Option<Vec<u8>>> {
-        let conn = self.lock_conn();
-        conn.query_row(
-            "SELECT bytes FROM repo_blocks WHERE did = ?1 AND cid = ?2",
-            params![did.as_str(), cid.to_string()],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(Into::into)
+        self.with_reader(|conn| {
+            conn.query_row(
+                "SELECT bytes FROM repo_blocks WHERE did = ?1 AND cid = ?2",
+                params![did.as_str(), cid.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
     }
 
     /// Counts repository blocks, indexed records, preferences, and blobs for `checkAccountStatus`.
     pub fn get_account_repo_counts(&self, did: &Did) -> PdsResult<(u64, u64, u64, u64, u64)> {
-        let conn = self.lock_conn();
-        let repo_blocks: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM repo_blocks WHERE did = ?1",
-            params![did.as_str()],
-            |r| r.get(0),
-        )?;
-        let indexed_records: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM repo_records WHERE did = ?1",
-            params![did.as_str()],
-            |r| r.get(0),
-        )?;
-        let private_state: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM preferences WHERE did = ?1",
-            params![did.as_str()],
-            |r| r.get(0),
-        )?;
-        let expected_blobs: i64 = conn.query_row(
-            "SELECT COUNT(DISTINCT cid) FROM record_blobs WHERE did = ?1",
-            params![did.as_str()],
-            |r| r.get(0),
-        )?;
-        let imported_blobs: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM blobs WHERE did = ?1 AND ref_count > 0",
-            params![did.as_str()],
-            |r| r.get(0),
-        )?;
-        Ok((
-            repo_blocks as u64,
-            indexed_records as u64,
-            private_state as u64,
-            expected_blobs as u64,
-            imported_blobs as u64,
-        ))
+        self.with_reader(|conn| {
+            let repo_blocks: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM repo_blocks WHERE did = ?1",
+                params![did.as_str()],
+                |r| r.get(0),
+            )?;
+            let indexed_records: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM repo_records WHERE did = ?1",
+                params![did.as_str()],
+                |r| r.get(0),
+            )?;
+            let private_state: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM preferences WHERE did = ?1",
+                params![did.as_str()],
+                |r| r.get(0),
+            )?;
+            let expected_blobs: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT cid) FROM record_blobs WHERE did = ?1",
+                params![did.as_str()],
+                |r| r.get(0),
+            )?;
+            let imported_blobs: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM blobs WHERE did = ?1 AND ref_count > 0",
+                params![did.as_str()],
+                |r| r.get(0),
+            )?;
+            Ok((
+                repo_blocks as u64,
+                indexed_records as u64,
+                private_state as u64,
+                expected_blobs as u64,
+                imported_blobs as u64,
+            ))
+        })
     }
 
     /// Persists an initial empty repository root and its blocks atomically.
@@ -222,29 +226,31 @@ impl PdsStore {
         collection: &Nsid,
         rkey: &RecordKey,
     ) -> PdsResult<Option<RepoRecordRow>> {
-        let conn = self.lock_conn();
-        conn.query_row(
-            "SELECT did, collection, rkey, cid, record_json, indexed_at
-             FROM repo_records WHERE did = ?1 AND collection = ?2 AND rkey = ?3",
-            params![did.as_str(), collection.as_str(), rkey.as_str()],
-            map_record_row,
-        )
-        .optional()
-        .map_err(Into::into)
+        self.with_reader(|conn| {
+            conn.query_row(
+                "SELECT did, collection, rkey, cid, record_json, indexed_at
+                 FROM repo_records WHERE did = ?1 AND collection = ?2 AND rkey = ?3",
+                params![did.as_str(), collection.as_str(), rkey.as_str()],
+                map_record_row,
+            )
+            .optional()
+            .map_err(Into::into)
+        })
     }
 
     /// Lists distinct collection NSIDs present in `did`'s repository.
     pub fn list_collections(&self, did: &Did) -> PdsResult<Vec<Nsid>> {
-        let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT collection FROM repo_records WHERE did = ?1 ORDER BY collection ASC",
-        )?;
-        let raw = stmt
-            .query_map(params![did.as_str()], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        raw.into_iter()
-            .map(|s| Nsid::parse(&s).map_err(Into::into))
-            .collect()
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT DISTINCT collection FROM repo_records WHERE did = ?1 ORDER BY collection ASC",
+            )?;
+            let raw = stmt
+                .query_map(params![did.as_str()], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            raw.into_iter()
+                .map(|s| Nsid::parse(&s).map_err(Into::into))
+                .collect()
+        })
     }
 }
 
@@ -313,23 +319,24 @@ impl PdsStore {
     ) -> PdsResult<(Vec<RepoRecordRow>, Option<String>)> {
         let capped = limit.clamp(1, 100);
         let fetch = capped + 1;
-        let conn = self.lock_conn();
-
-        let rows: Vec<RepoRecordRow> = match (reverse, cursor) {
+        let rows: Vec<RepoRecordRow> = self.with_reader(|conn| match (reverse, cursor) {
             (false, None) => {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT did, collection, rkey, cid, record_json, indexed_at
                      FROM repo_records
                      WHERE did = ?1 AND collection = ?2
                      ORDER BY rkey DESC LIMIT ?3",
                 )?;
                 let mapped = stmt
-                    .query_map(params![did.as_str(), collection.as_str(), fetch as i64], map_record_row)?
+                    .query_map(
+                        params![did.as_str(), collection.as_str(), fetch as i64],
+                        map_record_row,
+                    )?
                     .collect::<Result<Vec<_>, _>>()?;
-                mapped
+                Ok(mapped)
             }
             (false, Some(cur)) => {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT did, collection, rkey, cid, record_json, indexed_at
                      FROM repo_records
                      WHERE did = ?1 AND collection = ?2 AND rkey < ?3
@@ -341,22 +348,25 @@ impl PdsStore {
                         map_record_row,
                     )?
                     .collect::<Result<Vec<_>, _>>()?;
-                mapped
+                Ok(mapped)
             }
             (true, None) => {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT did, collection, rkey, cid, record_json, indexed_at
                      FROM repo_records
                      WHERE did = ?1 AND collection = ?2
                      ORDER BY rkey ASC LIMIT ?3",
                 )?;
                 let mapped = stmt
-                    .query_map(params![did.as_str(), collection.as_str(), fetch as i64], map_record_row)?
+                    .query_map(
+                        params![did.as_str(), collection.as_str(), fetch as i64],
+                        map_record_row,
+                    )?
                     .collect::<Result<Vec<_>, _>>()?;
-                mapped
+                Ok(mapped)
             }
             (true, Some(cur)) => {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT did, collection, rkey, cid, record_json, indexed_at
                      FROM repo_records
                      WHERE did = ?1 AND collection = ?2 AND rkey > ?3
@@ -368,9 +378,9 @@ impl PdsStore {
                         map_record_row,
                     )?
                     .collect::<Result<Vec<_>, _>>()?;
-                mapped
+                Ok(mapped)
             }
-        };
+        })?;
 
         let mut records = rows;
         let next_cursor = if records.len() > capped {
@@ -384,15 +394,16 @@ impl PdsStore {
 
     /// Lists all indexed records for `did` across all collections (used for Read-After-Write overlay).
     pub fn list_all_records_for_did(&self, did: &Did) -> PdsResult<Vec<RepoRecordRow>> {
-        let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT did, collection, rkey, cid, record_json, indexed_at
-             FROM repo_records WHERE did = ?1 ORDER BY indexed_at DESC",
-        )?;
-        let rows = stmt
-            .query_map(params![did.as_str()], map_record_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT did, collection, rkey, cid, record_json, indexed_at
+                 FROM repo_records WHERE did = ?1 ORDER BY indexed_at DESC",
+            )?;
+            let rows = stmt
+                .query_map(params![did.as_str()], map_record_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 
     /// Atomically applies repository blocks, root pointer update, record index changes, and blob ref-counting.
@@ -545,7 +556,7 @@ fn sync_record_blobs_tx(
     new_cids: &[CidV1],
 ) -> PdsResult<()> {
     let old_cids: Vec<String> = {
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare_cached(
             "SELECT cid FROM record_blobs WHERE did = ?1 AND record_uri = ?2",
         )?;
         let rows = stmt
@@ -609,9 +620,28 @@ impl PdsStore {
                     PdsError::Internal(format!("failed to create blob dir: {e}"))
                 })?;
                 let file_path = acct_dir.join(&cid_str);
-                std::fs::write(&file_path, bytes).map_err(|e| {
-                    PdsError::Internal(format!("failed to write blob to disk: {e}"))
-                })?;
+                let tmp_path = acct_dir.join(format!(
+                    ".{cid_str}.tmp.{}.{}",
+                    std::process::id(),
+                    now_ts
+                ));
+                let write_res = (|| -> std::io::Result<()> {
+                    use std::io::Write as _;
+                    let mut f = std::fs::File::create(&tmp_path)?;
+                    f.write_all(bytes)?;
+                    f.sync_all()?;
+                    Ok(())
+                })();
+                if let Err(e) = write_res {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(PdsError::Internal(format!("failed to write blob to disk: {e}")));
+                }
+                if let Err(e) = std::fs::rename(&tmp_path, &file_path) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(PdsError::Internal(format!(
+                        "failed to persist blob atomically: {e}"
+                    )));
+                }
                 (None, Some(file_path.to_string_lossy().into_owned()))
             } else {
                 (Some(bytes), None)
@@ -647,8 +677,7 @@ impl PdsStore {
         did: &Did,
         cid: &CidV1,
     ) -> PdsResult<Option<(BlobRow, Vec<u8>)>> {
-        let row = {
-            let conn = self.lock_conn();
+        let row = self.with_reader(|conn| {
             conn.query_row(
                 "SELECT did, cid, mime_type, size, data, disk_path, temp_uploaded_at, ref_count
                  FROM blobs WHERE did = ?1 AND cid = ?2",
@@ -682,8 +711,9 @@ impl PdsStore {
                     })
                 },
             )
-            .optional()?
-        };
+            .optional()
+            .map_err(Into::into)
+        })?;
 
         let Some(blob) = row else {
             return Ok(None);
@@ -709,10 +739,9 @@ impl PdsStore {
     ) -> PdsResult<(Vec<CidV1>, Option<String>)> {
         let capped = limit.clamp(1, 1000);
         let fetch = capped + 1;
-        let conn = self.lock_conn();
-        let raw: Vec<String> = match cursor {
+        let raw: Vec<String> = self.with_reader(|conn| match cursor {
             Some(cur) => {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT cid FROM blobs WHERE did = ?1 AND ref_count > 0 AND cid > ?2
                      ORDER BY cid ASC LIMIT ?3",
                 )?;
@@ -721,10 +750,10 @@ impl PdsStore {
                         r.get::<_, String>(0)
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
-                rows
+                Ok(rows)
             }
             None => {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT cid FROM blobs WHERE did = ?1 AND ref_count > 0
                      ORDER BY cid ASC LIMIT ?2",
                 )?;
@@ -733,9 +762,9 @@ impl PdsStore {
                         r.get::<_, String>(0)
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
-                rows
+                Ok(rows)
             }
-        };
+        })?;
         let mut cids: Vec<CidV1> = raw
             .into_iter()
             .map(|s| CidV1::from_str(&s).map_err(Into::into))
@@ -758,10 +787,9 @@ impl PdsStore {
     ) -> PdsResult<(Vec<(CidV1, AtUri)>, Option<String>)> {
         let capped = limit.clamp(1, 1000);
         let fetch = capped + 1;
-        let conn = self.lock_conn();
-        let raw: Vec<(String, String)> = match cursor {
+        let raw: Vec<(String, String)> = self.with_reader(|conn| match cursor {
             Some(cur) => {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT rb.cid, rb.record_uri
                      FROM record_blobs rb
                      LEFT JOIN blobs b ON b.did = rb.did AND b.cid = rb.cid
@@ -773,10 +801,10 @@ impl PdsStore {
                         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
-                rows
+                Ok(rows)
             }
             None => {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT rb.cid, rb.record_uri
                      FROM record_blobs rb
                      LEFT JOIN blobs b ON b.did = rb.did AND b.cid = rb.cid
@@ -788,9 +816,9 @@ impl PdsStore {
                         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
-                rows
+                Ok(rows)
             }
-        };
+        })?;
 
         let mut out = Vec::with_capacity(raw.len());
         for (cid_s, uri_s) in raw {
@@ -808,9 +836,8 @@ impl PdsStore {
     /// Garbage-collects unreferenced temporary blobs older than `max_age_secs`.
     pub fn gc_unreferenced_blobs(&self, max_age_secs: u64) -> PdsResult<usize> {
         let cutoff = Utc::now().timestamp().saturating_sub(max_age_secs as i64);
-        let stale: Vec<(String, String, Option<String>)> = {
-            let conn = self.lock_conn();
-            let mut stmt = conn.prepare(
+        let stale: Vec<(String, String, Option<String>)> = self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
                 "SELECT did, cid, disk_path FROM blobs
                  WHERE ref_count <= 0 AND temp_uploaded_at IS NOT NULL AND temp_uploaded_at <= ?1",
             )?;
@@ -823,8 +850,8 @@ impl PdsStore {
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            rows
-        };
+            Ok(rows)
+        })?;
 
         let count = stale.len();
         if count > 0 {
@@ -854,50 +881,50 @@ impl PdsStore {
     ) -> PdsResult<(Vec<RepoListRow>, Option<String>)> {
         let capped = limit.clamp(1, 1000);
         let fetch = capped + 1;
-        let conn = self.lock_conn();
-        let raw: Vec<(String, String, String, i64, Option<String>)> = match cursor {
-            Some(cur) => {
-                let mut stmt = conn.prepare(
-                    "SELECT a.did, r.commit_cid, r.rev, a.active, a.status
-                     FROM accounts a
-                     JOIN repo_roots r ON r.did = a.did
-                     WHERE a.did > ?1
-                     ORDER BY a.did ASC LIMIT ?2",
-                )?;
-                let rows = stmt
-                    .query_map(params![cur, fetch as i64], |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                rows
-            }
-            None => {
-                let mut stmt = conn.prepare(
-                    "SELECT a.did, r.commit_cid, r.rev, a.active, a.status
-                     FROM accounts a
-                     JOIN repo_roots r ON r.did = a.did
-                     ORDER BY a.did ASC LIMIT ?1",
-                )?;
-                let rows = stmt
-                    .query_map(params![fetch as i64], |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                rows
-            }
-        };
+        let raw: Vec<(String, String, String, i64, Option<String>)> =
+            self.with_reader(|conn| match cursor {
+                Some(cur) => {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT a.did, r.commit_cid, r.rev, a.active, a.status
+                         FROM accounts a
+                         JOIN repo_roots r ON r.did = a.did
+                         WHERE a.did > ?1
+                         ORDER BY a.did ASC LIMIT ?2",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![cur, fetch as i64], |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                            ))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(rows)
+                }
+                None => {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT a.did, r.commit_cid, r.rev, a.active, a.status
+                         FROM accounts a
+                         JOIN repo_roots r ON r.did = a.did
+                         ORDER BY a.did ASC LIMIT ?1",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![fetch as i64], |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                            ))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(rows)
+                }
+            })?;
 
         let mut out = Vec::with_capacity(raw.len());
         for (did_s, commit_s, rev_s, active_i, status_s) in raw {
@@ -963,13 +990,14 @@ impl PdsStore {
 
     /// Returns `(min_retained_seq, latest_seq)` across the sequencer log (both `None` if empty).
     pub fn sequencer_bounds(&self) -> PdsResult<(Option<i64>, Option<i64>)> {
-        let conn = self.lock_conn();
-        let (min_seq, max_seq): (Option<i64>, Option<i64>) = conn.query_row(
-            "SELECT MIN(seq), MAX(seq) FROM sequencer_events",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        Ok((min_seq, max_seq))
+        self.with_reader(|conn| {
+            let (min_seq, max_seq): (Option<i64>, Option<i64>) = conn.query_row(
+                "SELECT MIN(seq), MAX(seq) FROM sequencer_events",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok((min_seq, max_seq))
+        })
     }
 
     /// Fetches up to `limit` sequencer events strictly after `after_seq`, ordered ascending.
@@ -978,25 +1006,27 @@ impl PdsStore {
         after_seq: i64,
         limit: usize,
     ) -> PdsResult<Vec<SequencerEventRow>> {
-        let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT seq, event_type, did, rev, payload_cbor, created_at
-             FROM sequencer_events
-             WHERE seq > ?1
-             ORDER BY seq ASC LIMIT ?2",
-        )?;
-        let raw = stmt
-            .query_map(params![after_seq, limit as i64], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Vec<u8>>(4)?,
-                    r.get::<_, String>(5)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let raw = self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT seq, event_type, did, rev, payload_cbor, created_at
+                 FROM sequencer_events
+                 WHERE seq > ?1
+                 ORDER BY seq ASC LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![after_seq, limit as i64], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Vec<u8>>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
 
         let mut out = Vec::with_capacity(raw.len());
         for (seq, event_type, did_s, rev_s, payload_cbor, created_s) in raw {

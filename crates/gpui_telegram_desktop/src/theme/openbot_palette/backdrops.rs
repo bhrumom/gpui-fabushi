@@ -2371,7 +2371,11 @@ fn parse_meta_name_and_content(attrs: &str) -> (Option<String>, Option<String>) 
 fn with_leading_meta(page: &str, tag: &str) -> String {
     let trimmed = page.trim_start();
     let ws_len = page.len() - trimmed.len();
-    if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("<!doctype") {
+    if trimmed
+        .as_bytes()
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<!doctype"))
+    {
         if let Some(rel_gt) = trimmed.find('>') {
             let end = ws_len + rel_gt + 1;
             return format!("{}{}{}", &page[..end], tag, &page[end..]);
@@ -2622,10 +2626,13 @@ impl CustomBackdropModel {
                     .unwrap_or(0);
                 if let Some(evicted_id) = self.lru_order.remove(evict_pos) {
                     self.entries.remove(&evicted_id);
+                    evict_cached_custom_backdrop_image(&evicted_id);
                 } else {
                     break;
                 }
             }
+        } else {
+            evict_cached_custom_backdrop_image(&entry_id);
         }
 
         let entry = CustomBackdropEntry {
@@ -2659,6 +2666,7 @@ impl CustomBackdropModel {
         if self.active_id.as_deref() == Some(id) {
             self.active_id = None;
         }
+        evict_cached_custom_backdrop_image(id);
         self.entries.remove(id).is_some()
     }
 
@@ -2705,6 +2713,40 @@ impl CustomBackdropModel {
         )])))
     }
 
+    pub fn cached_image_render_image(
+        entry: &CustomBackdropEntry,
+    ) -> Result<Arc<RenderImage>, CustomBackdropError> {
+        let fp = custom_backdrop_fingerprint(entry);
+        let cache = custom_backdrop_image_cache();
+        {
+            let mut guard = cache.lock();
+            if let Some(pos) = guard
+                .iter()
+                .rposition(|(id, cached_fp, _)| id == &entry.id && *cached_fp == fp)
+            {
+                if let Some(hit) = guard.remove(pos) {
+                    let img = Arc::clone(&hit.2);
+                    guard.push_back(hit);
+                    return Ok(img);
+                }
+            }
+        }
+        let decoded = Self::decode_image_render_image(entry)?;
+        let mut guard = cache.lock();
+        if let Some(pos) = guard.iter().rposition(|(id, _, _)| id == &entry.id) {
+            if let Some((_, _, old_img)) = guard.remove(pos) {
+                crate::ui::enqueue_evicted_render_image(old_img);
+            }
+        }
+        while guard.len() >= MAX_CUSTOM_BACKDROP_IMAGE_CACHE {
+            if let Some((_, _, evicted)) = guard.pop_front() {
+                crate::ui::enqueue_evicted_render_image(evicted);
+            }
+        }
+        guard.push_back((entry.id.clone(), fp, Arc::clone(&decoded)));
+        Ok(decoded)
+    }
+
     pub fn render_custom_backdrop(
         &self,
         id: &str,
@@ -2727,13 +2769,52 @@ impl CustomBackdropModel {
 
         if let Some(entry) = self.entries.get(id) {
             if entry.kind == CustomBackdropKind::Image {
-                if let Ok(render_img) = Self::decode_image_render_image(entry) {
+                if let Ok(render_img) = Self::cached_image_render_image(entry) {
                     root = root.child(img(render_img).size_full().object_fit(ObjectFit::Cover));
                 }
             }
         }
 
         root.child(div().absolute().inset_0().bg(rgba(scrim_packed)))
+    }
+}
+
+const MAX_CUSTOM_BACKDROP_IMAGE_CACHE: usize = 16;
+
+type CachedBackdropEntry = (String, (usize, u64, u64), Arc<RenderImage>);
+
+fn custom_backdrop_image_cache() -> &'static parking_lot::Mutex<VecDeque<CachedBackdropEntry>> {
+    static CACHE: OnceLock<parking_lot::Mutex<VecDeque<CachedBackdropEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::Mutex::new(VecDeque::with_capacity(MAX_CUSTOM_BACKDROP_IMAGE_CACHE)))
+}
+
+fn custom_backdrop_fingerprint(entry: &CustomBackdropEntry) -> (usize, u64, u64) {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    let bytes = entry.bytes.as_slice();
+    bytes.len().hash(&mut hasher);
+    let head = bytes.get(..bytes.len().min(64)).unwrap_or(&[]);
+    head.hash(&mut hasher);
+    if bytes.len() > 64 {
+        let tail_start = bytes.len().saturating_sub(64);
+        bytes[tail_start..].hash(&mut hasher);
+    }
+    (bytes.len(), entry.created_at_ms, hasher.finish())
+}
+
+fn evict_cached_custom_backdrop_image(id: &str) {
+    let mut guard = custom_backdrop_image_cache().lock();
+    let mut i = 0;
+    while i < guard.len() {
+        if guard[i].0 == id {
+            if let Some((_, _, evicted)) = guard.remove(i) {
+                crate::ui::enqueue_evicted_render_image(evicted);
+            }
+        } else {
+            i += 1;
+        }
     }
 }
 

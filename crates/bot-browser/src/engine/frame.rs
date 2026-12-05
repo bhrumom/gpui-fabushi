@@ -65,6 +65,7 @@ pub struct TabSurfaceFrame {
     /// Epoch milliseconds of the most recent direct human interaction on this tab (lock-free).
     last_user_activity_ms: AtomicI64,
     waker: Mutex<Option<FrameWaker>>,
+    frame_watch: tokio::sync::watch::Sender<u64>,
 }
 
 impl std::fmt::Debug for TabSurfaceFrame {
@@ -84,6 +85,7 @@ impl Default for TabSurfaceFrame {
 
 impl TabSurfaceFrame {
     pub fn new() -> Self {
+        let (frame_watch, _) = tokio::sync::watch::channel(0u64);
         Self {
             latest: Mutex::new(None),
             generation: AtomicU64::new(0),
@@ -91,7 +93,13 @@ impl TabSurfaceFrame {
             last_frame_at: Mutex::new(None),
             last_user_activity_ms: AtomicI64::new(0),
             waker: Mutex::new(None),
+            frame_watch,
         }
+    }
+
+    /// Subscribes to monotonically increasing frame generation numbers published on every frame update.
+    pub fn subscribe_frames(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.frame_watch.subscribe()
     }
 
     /// Lock-free recording of direct human interaction (click/scroll/key/navigation/reload).
@@ -159,7 +167,8 @@ impl TabSurfaceFrame {
             *ts = Some(now);
         }
         self.frame_count.fetch_add(1, Ordering::Relaxed);
-        self.generation.fetch_add(1, Ordering::Release);
+        let next_gen = self.generation.fetch_add(1, Ordering::Release).wrapping_add(1);
+        let _ = self.frame_watch.send(next_gen);
         let waker = self.waker.lock().ok().and_then(|g| g.clone());
         if let Some(wake) = waker {
             wake();
@@ -170,7 +179,8 @@ impl TabSurfaceFrame {
         if let Ok(mut guard) = self.latest.lock() {
             *guard = None;
         }
-        self.generation.fetch_add(1, Ordering::Release);
+        let next_gen = self.generation.fetch_add(1, Ordering::Release).wrapping_add(1);
+        let _ = self.frame_watch.send(next_gen);
     }
 }
 

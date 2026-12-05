@@ -18,24 +18,57 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
-fn expanded_code_blocks() -> &'static Mutex<HashSet<(u64, usize)>> {
-    static EXPANDED: OnceLock<Mutex<HashSet<(u64, usize)>>> = OnceLock::new();
-    EXPANDED.get_or_init(|| Mutex::new(HashSet::new()))
+const MAX_EXPANDED_CODE_BLOCKS: usize = 512;
+
+struct BoundedExpandedCodeBlocks {
+    set: HashSet<(u64, usize)>,
+    order: std::collections::VecDeque<(u64, usize)>,
+}
+
+impl BoundedExpandedCodeBlocks {
+    fn new() -> Self {
+        Self {
+            set: HashSet::with_capacity(64),
+            order: std::collections::VecDeque::with_capacity(64),
+        }
+    }
+
+    fn contains(&self, key: &(u64, usize)) -> bool {
+        self.set.contains(key)
+    }
+
+    fn toggle(&mut self, key: (u64, usize)) {
+        if self.set.remove(&key) {
+            self.order.retain(|k| k != &key);
+            return;
+        }
+        while self.set.len() >= MAX_EXPANDED_CODE_BLOCKS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.set.insert(key);
+        self.order.push_back(key);
+    }
+}
+
+fn expanded_code_blocks() -> &'static Mutex<BoundedExpandedCodeBlocks> {
+    static EXPANDED: OnceLock<Mutex<BoundedExpandedCodeBlocks>> = OnceLock::new();
+    EXPANDED.get_or_init(|| Mutex::new(BoundedExpandedCodeBlocks::new()))
 }
 
 fn is_code_block_expanded(msg_id: u64, block_idx: usize) -> bool {
     expanded_code_blocks()
         .lock()
-        .map(|set| set.contains(&(msg_id, block_idx)))
+        .map(|state| state.contains(&(msg_id, block_idx)))
         .unwrap_or(false)
 }
 
 fn toggle_code_block_expanded(msg_id: u64, block_idx: usize) {
-    if let Ok(mut set) = expanded_code_blocks().lock() {
-        let key = (msg_id, block_idx);
-        if !set.remove(&key) {
-            set.insert(key);
-        }
+    if let Ok(mut state) = expanded_code_blocks().lock() {
+        state.toggle((msg_id, block_idx));
     }
 }
 

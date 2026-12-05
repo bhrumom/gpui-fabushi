@@ -3940,7 +3940,10 @@ fn mint_byok_actor_jwt(
         })
 }
 
+const MAX_UPSTREAM_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
+
 async fn run_upstream_http_stream(
+    client: reqwest::Client,
     url: String,
     headers: Vec<(String, String)>,
     body: Value,
@@ -3949,11 +3952,6 @@ async fn run_upstream_http_stream(
     wire: GatewayResponseFormat,
     tx: mpsc::Sender<ProviderStreamEvent>,
 ) -> Result<SettledGatewayResponse, ProviderError> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|e| ProviderError::Transport(e.to_string()))?;
-
     let mut req_builder = client.post(&url).json(&body);
     for (k, v) in headers {
         req_builder = req_builder.header(k, v);
@@ -3964,7 +3962,10 @@ async fn run_upstream_http_stream(
         .map_err(|e| ProviderError::Transport(e.to_string()))?;
     let status = resp.status();
     if !status.is_success() {
-        let err_body = resp.text().await.unwrap_or_default();
+        let err_body = crate::security::ssrf::read_response_bytes_bounded(resp, 256 * 1024)
+            .await
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
         return Err(match status.as_u16() {
             401 | 403 => ProviderError::Authentication(format!("HTTP {}: {err_body}", status.as_u16())),
             429 => ProviderError::RateLimited {
@@ -3982,20 +3983,41 @@ async fn run_upstream_http_stream(
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tool_calls: Vec<UnifiedToolCall> = Vec::new();
+    let mut active_anthropic_tool: Option<UnifiedToolCall> = None;
+    let mut current_sse_event = String::new();
     let mut finish_reason = "stop".to_string();
     let mut tokens = OpenCodeTokenBreakdown::default();
     let mut upstream_id: Option<String> = None;
-    let mut buf = String::new();
+    let mut buf: Vec<u8> = Vec::new();
     let mut byte_stream = resp.bytes_stream();
 
     while let Some(chunk_res) = byte_stream.next().await {
         let chunk = chunk_res.map_err(|e| ProviderError::Transport(e.to_string()))?;
-        buf.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim_end_matches('\r').to_string();
-            buf.drain(..=pos);
+        if buf.len().saturating_add(chunk.len()) > MAX_UPSTREAM_SSE_LINE_BYTES {
+            return Err(ProviderError::Transport(
+                "Upstream SSE line exceeded 2 MiB safety cap".to_string(),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let mut line_bytes = buf.drain(..=pos).collect::<Vec<u8>>();
+            if line_bytes.last() == Some(&b'\n') {
+                line_bytes.pop();
+            }
+            if line_bytes.last() == Some(&b'\r') {
+                line_bytes.pop();
+            }
+            let line = String::from_utf8_lossy(&line_bytes);
             let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with(':') || trimmed.starts_with("event:") {
+            if trimmed.is_empty() {
+                current_sse_event.clear();
+                continue;
+            }
+            if trimmed.starts_with(':') {
+                continue;
+            }
+            if let Some(ev_name) = trimmed.strip_prefix("event:") {
+                current_sse_event = ev_name.trim().to_string();
                 continue;
             }
             let data = trimmed.strip_prefix("data:").map(str::trim).unwrap_or(trimmed);
@@ -4029,6 +4051,22 @@ async fn run_upstream_http_stream(
                 }
                 if parsed_tokens.cache_write_1h > 0 {
                     tokens.cache_write_1h = parsed_tokens.cache_write_1h;
+                }
+                if matches!(wire, GatewayResponseFormat::AnthropicMessages)
+                    && (current_sse_event == "content_block_stop"
+                        || raw_val.get("type").and_then(Value::as_str) == Some("content_block_stop"))
+                {
+                    if let Some(tc) = active_anthropic_tool.take() {
+                        tool_calls.push(tc.clone());
+                        let _ = tx
+                            .send(ProviderStreamEvent::ToolCallReady(ProviderToolCall {
+                                id: tc.id,
+                                name: tc.name,
+                                arguments: tc.arguments,
+                                thought_signature: tc.thought_signature,
+                            }))
+                            .await;
+                    }
                 }
             }
 
@@ -4074,7 +4112,7 @@ async fn run_upstream_http_stream(
                     }
                 }
                 GatewayResponseFormat::AnthropicMessages => {
-                    if let Ok(Some(ev)) = parse_anthropic_sse_event("", data) {
+                    if let Ok(Some(ev)) = parse_anthropic_sse_event(&current_sse_event, data) {
                         if !ev.text_delta.is_empty() {
                             content.push_str(&ev.text_delta);
                             let _ = tx.send(ProviderStreamEvent::TextDelta(ev.text_delta)).await;
@@ -4083,6 +4121,26 @@ async fn run_upstream_http_stream(
                             if !r.is_empty() {
                                 reasoning.push_str(&r);
                                 let _ = tx.send(ProviderStreamEvent::ThinkingDelta(r)).await;
+                            }
+                        }
+                        for tc in ev.tool_calls {
+                            if !tc.name.is_empty() {
+                                // New tool_use block started; flush any previous unclosed tool call.
+                                if let Some(prev) = active_anthropic_tool.replace(tc) {
+                                    tool_calls.push(prev.clone());
+                                    let _ = tx
+                                        .send(ProviderStreamEvent::ToolCallReady(ProviderToolCall {
+                                            id: prev.id,
+                                            name: prev.name,
+                                            arguments: prev.arguments,
+                                            thought_signature: prev.thought_signature,
+                                        }))
+                                        .await;
+                                }
+                            } else if let Some(active) = active_anthropic_tool.as_mut() {
+                                active.arguments.push_str(&tc.arguments);
+                            } else {
+                                active_anthropic_tool = Some(tc);
                             }
                         }
                         if let Some(fr) = ev.finish_reason {
@@ -4120,6 +4178,18 @@ async fn run_upstream_http_stream(
                 }
             }
         }
+    }
+
+    if let Some(tc) = active_anthropic_tool.take() {
+        tool_calls.push(tc.clone());
+        let _ = tx
+            .send(ProviderStreamEvent::ToolCallReady(ProviderToolCall {
+                id: tc.id,
+                name: tc.name,
+                arguments: tc.arguments,
+                thought_signature: tc.thought_signature,
+            }))
+            .await;
     }
 
     let total_tokens = tokens.input.saturating_add(tokens.output);
@@ -4160,6 +4230,33 @@ async fn execute_http_upstream_completion(
 ) -> Response {
     let wire = wire_format_for_provider_kind(provider_kind, client_format);
     let url = resolve_upstream_http_url(base_url, wire, &unified.model, unified.stream);
+    let validated = match crate::security::ssrf::validate_outbound_url(
+        &url,
+        state.config.ssrf_allow_private_nets,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(reason) => {
+            return err_resp(StatusCode::BAD_REQUEST, "ssrf_blocked", &reason);
+        }
+    };
+    let client = match crate::security::ssrf::ssrf_http_client_for(
+        &validated,
+        true,
+        Duration::from_secs(10),
+        Duration::from_secs(120),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "http_client_error",
+                &e.to_string(),
+            );
+        }
+    };
+
     let upstream_headers = build_sanitized_upstream_headers(
         incoming_headers,
         wire,
@@ -4173,6 +4270,7 @@ async fn execute_http_upstream_completion(
     if unified.stream {
         let (tx, rx) = mpsc::channel::<ProviderStreamEvent>(64);
         let task = tokio::spawn(run_upstream_http_stream(
+            client,
             url,
             upstream_headers,
             body,
@@ -4183,20 +4281,6 @@ async fn execute_http_upstream_completion(
         ));
         return stream_gateway_sse(state, uid_opt, model, client_format, rx, task, metering);
     }
-
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "http_client_error",
-                &e.to_string(),
-            );
-        }
-    };
 
     let mut req_builder = client.post(&url).json(&body);
     for (k, v) in upstream_headers {
@@ -4209,7 +4293,10 @@ async fn execute_http_upstream_completion(
         }
     };
     let status = resp.status();
-    let body_text = resp.text().await.unwrap_or_default();
+    let body_text = crate::security::ssrf::read_response_bytes_bounded(resp, 16 * 1024 * 1024)
+        .await
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
     if !status.is_success() {
         return match status.as_u16() {
             401 | 403 => err_resp(StatusCode::UNAUTHORIZED, "authentication_error", &body_text),

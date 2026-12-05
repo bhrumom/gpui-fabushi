@@ -1076,7 +1076,6 @@ dependencies = [
  "image",
  "keyring",
  "libc",
- "orca_core",
  "parking_lot",
  "pbkdf2",
  "reqwest",
@@ -3653,6 +3652,7 @@ dependencies = [
  "gpui_telegram_proto",
  "hkdf",
  "image",
+ "libc",
  "magpie_gateway",
  "mahayana-host-protocol",
  "mahayana-host-runtime",
@@ -3879,6 +3879,7 @@ dependencies = [
  "fabushi-messaging-core",
  "gpui_telegram_core",
  "image",
+ "libc",
  "mahayana-node-agent-coordinator",
  "parking_lot",
  "serde",
@@ -6249,6 +6250,7 @@ name = "orca_core"
 version = "2.2.7"
 dependencies = [
  "base64 0.22.1",
+ "browser-policy",
  "chacha20poly1305",
  "chrono",
  "ed25519-dalek",

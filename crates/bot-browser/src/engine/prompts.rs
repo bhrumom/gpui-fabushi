@@ -275,11 +275,8 @@ impl SitePermissions {
         let Some(ref path) = self.storage_path else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string(&self.decisions) {
-            let _ = std::fs::write(path, json);
+            let _ = crate::engine::write_bytes_atomic(path, json.as_bytes());
         }
     }
 }

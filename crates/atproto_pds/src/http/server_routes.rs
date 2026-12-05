@@ -161,8 +161,10 @@ pub async fn delete_account(
         && let Some(raw_auth) = headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-        && raw_auth.len() >= 7
-        && raw_auth[..7].eq_ignore_ascii_case("bearer ")
+        && raw_auth
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"bearer "))
     {
         let auth = require_access_auth(&pds, &headers)?;
         if auth.scope != crate::jwt::SCOPE_ACCESS {

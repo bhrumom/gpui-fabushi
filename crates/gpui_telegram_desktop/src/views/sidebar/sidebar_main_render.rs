@@ -591,55 +591,47 @@ impl Render for ChatSidebar {
         } else {
             let is_apple = palette.is_apple_style();
             let is_default_all = active_folder == "All" && query.trim().is_empty();
-            let active_cf_pinned: Vec<i64> = self
+            let active_cf_pinned: HashSet<i64> = self
                 .custom_folders
                 .iter()
                 .find(|cf| cf.title == active_folder)
-                .map(|cf| cf.pinned_chats.clone())
+                .map(|cf| cf.pinned_chats.iter().copied().collect())
                 .unwrap_or_default();
-            let filtered: Vec<DialogItemModel> =
-                self.filtered_dialogs().into_iter().cloned().collect();
+            let show_pinned_grid = is_apple && query.trim().is_empty();
             let mut archived: Vec<DialogItemModel> = Vec::new();
-            let mut pinned: Vec<DialogItemModel> = Vec::new();
-            let mut regular: Vec<DialogItemModel> = Vec::new();
-            for mut item in filtered {
-                let folder_pinned = active_cf_pinned.contains(&(item.id as i64));
-                if folder_pinned {
-                    item.is_pinned = true;
-                }
-                if is_default_all && self.archived_ids.contains(&item.id) {
+            let mut pinned_grid_items: Vec<(DialogItemModel, SidebarDialogMeta)> = Vec::new();
+            let mut main_pinned: Vec<std::borrow::Cow<'_, DialogItemModel>> = Vec::new();
+            let mut main_regular: Vec<std::borrow::Cow<'_, DialogItemModel>> = Vec::new();
+
+            for d in self.filtered_dialogs() {
+                let folder_pinned = active_cf_pinned.contains(&(d.id as i64));
+                let effective_pinned = d.is_pinned || folder_pinned;
+                let is_archived = self.archived_ids.contains(&d.id);
+                if is_default_all && is_archived {
+                    let mut item = d.clone();
+                    if folder_pinned {
+                        item.is_pinned = true;
+                    }
                     archived.push(item);
-                } else if item.is_pinned {
-                    pinned.push(item);
+                } else if effective_pinned {
+                    if show_pinned_grid && !is_archived && pinned_grid_items.len() < 9 {
+                        let mut item = d.clone();
+                        if folder_pinned {
+                            item.is_pinned = true;
+                        }
+                        let meta = self.dialog_meta(&item);
+                        pinned_grid_items.push((item, meta));
+                    } else if folder_pinned && !d.is_pinned {
+                        let mut item = d.clone();
+                        item.is_pinned = true;
+                        main_pinned.push(std::borrow::Cow::Owned(item));
+                    } else {
+                        main_pinned.push(std::borrow::Cow::Borrowed(d));
+                    }
                 } else {
-                    regular.push(item);
+                    main_regular.push(std::borrow::Cow::Borrowed(d));
                 }
             }
-
-            let pinned_grid_items: Vec<(DialogItemModel, SidebarDialogMeta)> =
-                if is_apple && query.trim().is_empty() {
-                    pinned
-                        .iter()
-                        .filter(|d| !self.archived_ids.contains(&d.id))
-                        .take(9)
-                        .map(|d| (d.clone(), self.dialog_meta(d)))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-            let pinned_grid_ids: HashSet<u64> =
-                pinned_grid_items.iter().map(|(d, _)| d.id).collect();
-
-            let archived_with_meta: Vec<(DialogItemModel, SidebarDialogMeta)> = archived
-                .iter()
-                .map(|d| (d.clone(), self.dialog_meta(d)))
-                .collect();
-            let main_with_meta: Vec<(DialogItemModel, SidebarDialogMeta)> = pinned
-                .into_iter()
-                .filter(|d| !pinned_grid_ids.contains(&d.id))
-                .chain(regular.into_iter())
-                .map(|d| (d.clone(), self.dialog_meta(&d)))
-                .collect();
 
             let mut scroll_sections: Vec<AnyElement> = Vec::new();
             if is_apple {
@@ -752,13 +744,14 @@ impl Render for ChatSidebar {
                 list.push(arch_header);
             }
             if self.is_archived_expanded {
-                for (idx, (item, meta)) in archived_with_meta.iter().enumerate() {
+                for (idx, item) in archived.iter().enumerate() {
+                    let meta = self.dialog_meta(item);
                     list.push(render_sidebar_dialog_row(
                         item,
                         idx,
                         row_active_id,
                         sidebar_width_px,
-                        meta,
+                        &meta,
                         &palette,
                         &lang_id,
                         cx,
@@ -768,7 +761,9 @@ impl Render for ChatSidebar {
 
             let selected_topic = self.selected_topic_id;
             let mut standin_inserted = false;
-            for (idx, (item, meta)) in main_with_meta.iter().enumerate() {
+            for (idx, item_cow) in main_pinned.iter().chain(main_regular.iter()).enumerate() {
+                let item = item_cow.as_ref();
+                let meta = self.dialog_meta(item);
                 if !standin_inserted && !item.is_pinned {
                     if let Some(ref pending) = pending_creation {
                         list.push(render_pending_creation_standin(pending));
@@ -780,7 +775,7 @@ impl Render for ChatSidebar {
                     idx,
                     row_active_id,
                     sidebar_width_px,
-                    meta,
+                    &meta,
                     &palette,
                     &lang_id,
                     cx,
@@ -833,8 +828,9 @@ impl Render for ChatSidebar {
             }
 
             let has_any_dialog = !pinned_grid_items.is_empty()
-                || !archived_with_meta.is_empty()
-                || !main_with_meta.is_empty()
+                || !archived.is_empty()
+                || !main_pinned.is_empty()
+                || !main_regular.is_empty()
                 || pending_creation.is_some();
             if !has_any_dialog {
                 if self.is_loading_dialogs && query.trim().is_empty() {

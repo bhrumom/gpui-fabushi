@@ -15,3 +15,6 @@ chrono = { workspace = true }
 parking_lot = { workspace = true }
 fabushi-messaging-core = { path = "../../inherited/mahayana-messaging" }
 mahayana-node-agent-coordinator = { path = "../../inherited/node-agent-coordinator" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

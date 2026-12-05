@@ -7,11 +7,10 @@
 //! - L3 cross-session transcript FTS5 search (`transcript_fts`).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{Duration as ChronoDuration, Utc};
-use opencode_core::enforce_owner_only_0600;
 use parking_lot::Mutex;
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -19,6 +18,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
+use super::fts::{
+    build_fts5_query, delete_fact_from_fts, index_fact_into_fts, open_search_cache_conn,
+    upsert_transcript_turn_fts,
+};
+use crate::atomic_io::write_file_atomic;
 use crate::storage::{FabushiStateDb, StorageError};
 
 pub const DEFAULT_L1_MEMORY_MAX_LINES: usize = 200;
@@ -28,6 +32,7 @@ pub const DEFAULT_L1_USER_MAX_BYTES: usize = 8 * 1024;
 pub const READD_GUARD_DAYS: i64 = 14;
 
 const KV_FACT_PREFIX: &str = "memory:fact:";
+const KV_HASH_INDEX_PREFIX: &str = "memory:hash:";
 const KV_TOMBSTONE_PREFIX: &str = "memory:readd_guard:";
 const MEMORY_FILENAME: &str = "MEMORY.md";
 const USER_FILENAME: &str = "USER.md";
@@ -43,6 +48,8 @@ pub enum MemoryError {
     Storage(#[from] StorageError),
     #[error("search cache SQLite error: {0}")]
     SearchCacheSqlite(#[from] rusqlite::Error),
+    #[error("failed to enforce 0600 permissions on search cache: {0}")]
+    PermissionHardening(String),
     #[error("JSON serialization error: {0}")]
     Serde(#[from] serde_json::Error),
     #[error("filesystem I/O error: {0}")]
@@ -184,7 +191,8 @@ impl FabushiMemoryService {
             self.limits.memory_max_bytes,
         )?;
         let _guard = self.l1_lock.lock();
-        atomic_write_file(&self.l1_memory_path(), content.as_bytes())
+        write_file_atomic(&self.l1_memory_path(), content.as_bytes(), true)?;
+        Ok(())
     }
 
     /// Atomically updates L1 `USER.md` after enforcing line & byte caps.
@@ -196,7 +204,8 @@ impl FabushiMemoryService {
             self.limits.user_max_bytes,
         )?;
         let _guard = self.l1_lock.lock();
-        atomic_write_file(&self.l1_user_path(), content.as_bytes())
+        write_file_atomic(&self.l1_user_path(), content.as_bytes(), true)?;
+        Ok(())
     }
 
     /// Captures a frozen L1 snapshot (`MEMORY.md` + `USER.md` + combined SHA-256) at session start.
@@ -264,14 +273,24 @@ impl FabushiMemoryService {
             fact_id: fact_id.clone(),
             scope: scope.trim().to_string(),
             content: trimmed.to_string(),
-            normalized_sha256: norm_hash,
+            normalized_sha256: norm_hash.clone(),
             tags,
         };
         let key = format!("{KV_FACT_PREFIX}{fact_id}");
+        let hash_idx_key = format!("{KV_HASH_INDEX_PREFIX}{norm_hash}:{fact_id}");
         self.state_db.kv_set(&key, &serde_json::to_string(&record)?)?;
+        self.state_db
+            .kv_set(&hash_idx_key, &serde_json::to_string(&fact_id)?)?;
 
         let conn = self.search_conn.lock();
-        index_fact_into_fts(&conn, &record)?;
+        index_fact_into_fts(
+            &conn,
+            &record.fact_id,
+            &record.scope,
+            &record.content,
+            &record.tags,
+            true,
+        )?;
         Ok(MemoryAddOutcome::Added { fact_id })
     }
 
@@ -298,19 +317,29 @@ impl FabushiMemoryService {
             &serde_json::to_string(&tombstone)?,
         )?;
 
-        let existing = self.state_db.kv_list_prefix(KV_FACT_PREFIX)?;
-        let mut removed = 0usize;
-        let conn = self.search_conn.lock();
-        for (key, val) in existing {
-            if let Ok(rec) = serde_json::from_str::<StoredMemoryFact>(&val) {
-                if rec.normalized_sha256 == norm_hash {
-                    self.state_db.kv_delete(&key)?;
-                    conn.execute(
-                        "DELETE FROM memory_fts WHERE fact_id = ?1",
-                        params![rec.fact_id],
-                    )?;
-                    removed += 1;
-                }
+        // O(log N + K) lookup via secondary B-tree prefix index instead of scanning all KV facts.
+        let hash_prefix = format!("{KV_HASH_INDEX_PREFIX}{norm_hash}:");
+        let indexed = self.state_db.kv_list_prefix(&hash_prefix)?;
+        let mut matched_fact_ids = Vec::with_capacity(indexed.len());
+        for (idx_key, raw_id) in indexed {
+            let fact_id = serde_json::from_str::<String>(&raw_id).unwrap_or_else(|_| {
+                idx_key
+                    .strip_prefix(&hash_prefix)
+                    .unwrap_or_default()
+                    .to_string()
+            });
+            self.state_db.kv_delete(&idx_key)?;
+            if !fact_id.is_empty() && self.state_db.kv_delete(&format!("{KV_FACT_PREFIX}{fact_id}"))? {
+                matched_fact_ids.push(fact_id);
+            }
+        }
+
+        // Release state_db before acquiring search_conn (strictly non-nested lock ordering).
+        let removed = matched_fact_ids.len();
+        if !matched_fact_ids.is_empty() {
+            let conn = self.search_conn.lock();
+            for fact_id in &matched_fact_ids {
+                delete_fact_from_fts(&conn, fact_id)?;
             }
         }
         Ok(removed)
@@ -334,7 +363,7 @@ impl FabushiMemoryService {
         let conn = self.search_conn.lock();
         let mut out = Vec::new();
         if let Some(scope) = scope_filter.map(str::trim).filter(|s| !s.is_empty()) {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT fact_id, scope, content, tags_json, -bm25(memory_fts) AS rank
                  FROM memory_fts
                  WHERE memory_fts MATCH ?1 AND scope = ?2
@@ -356,7 +385,7 @@ impl FabushiMemoryService {
                 out.push(row?);
             }
         } else {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT fact_id, scope, content, tags_json, -bm25(memory_fts) AS rank
                  FROM memory_fts
                  WHERE memory_fts MATCH ?1
@@ -381,27 +410,41 @@ impl FabushiMemoryService {
         Ok(out)
     }
 
-    /// Rebuilds the disposable `fabushi_search_cache.db` cleanly from durable [`FabushiStateDb`] facts.
+    /// Rebuilds the disposable `fabushi_search_cache.db` cleanly in `O(N)` from durable
+    /// [`FabushiStateDb`] facts.
     pub fn rebuild_search_cache(&self) -> Result<usize, MemoryError> {
         let facts = self.state_db.kv_list_prefix(KV_FACT_PREFIX)?;
+        let mut parsed_facts = Vec::with_capacity(facts.len());
+        for (_, raw) in facts {
+            if let Ok(rec) = serde_json::from_str::<StoredMemoryFact>(&raw) {
+                // Ensure secondary hash index is populated for any legacy records as well.
+                let hash_idx_key = format!(
+                    "{KV_HASH_INDEX_PREFIX}{}:{}",
+                    rec.normalized_sha256, rec.fact_id
+                );
+                let _ = self
+                    .state_db
+                    .kv_set(&hash_idx_key, &serde_json::to_string(&rec.fact_id)?);
+                parsed_facts.push(rec);
+            }
+        }
+
         let mut conn_guard = self.search_conn.lock();
-        // Recreate fresh cache connection in case underlying file was damaged/deleted.
         let mut fresh = open_search_cache_conn(&self.search_cache_path)?;
         let tx = fresh.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM memory_fts", [])?;
+        tx.execute("DELETE FROM memory_fact_rowids", [])?;
         let mut rebuilt = 0usize;
-        for (_, raw) in facts {
-            if let Ok(rec) = serde_json::from_str::<StoredMemoryFact>(&raw) {
-                index_fact_into_fts(&tx, &rec)?;
-                rebuilt += 1;
-            }
+        for rec in &parsed_facts {
+            index_fact_into_fts(&tx, &rec.fact_id, &rec.scope, &rec.content, &rec.tags, true)?;
+            rebuilt += 1;
         }
         tx.commit()?;
         *conn_guard = fresh;
         Ok(rebuilt)
     }
 
-    /// Indexes a single conversation turn into L3 cross-session transcript search (`transcript_fts`).
+    /// Indexes a single conversation turn into L3 cross-session transcript search in `O(log N)`.
     pub fn index_transcript_turn(
         &self,
         session_id: &str,
@@ -414,18 +457,8 @@ impl FabushiMemoryService {
         if trimmed.is_empty() {
             return Ok(());
         }
-        let search_tokens = tokenize_for_fts(trimmed);
         let conn = self.search_conn.lock();
-        conn.execute(
-            "DELETE FROM transcript_fts WHERE session_id = ?1 AND turn_index = ?2",
-            params![session_id, turn_index],
-        )?;
-        conn.execute(
-            "INSERT INTO transcript_fts (session_id, turn_index, role, content, timestamp_ms, search_tokens)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![session_id, turn_index, role, trimmed, timestamp_ms, search_tokens],
-        )?;
-        Ok(())
+        upsert_transcript_turn_fts(&conn, session_id, turn_index, role, trimmed, timestamp_ms)
     }
 
     /// Searches L3 cross-session transcripts using FTS5 + CJK bigrams, optionally excluding a session.
@@ -445,7 +478,7 @@ impl FabushiMemoryService {
         let conn = self.search_conn.lock();
         let mut out = Vec::new();
         if let Some(excluded) = exclude_session_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT session_id, turn_index, role, content, timestamp_ms, -bm25(transcript_fts) AS rank
                  FROM transcript_fts
                  WHERE transcript_fts MATCH ?1 AND session_id != ?2
@@ -466,7 +499,7 @@ impl FabushiMemoryService {
                 out.push(row?);
             }
         } else {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT session_id, turn_index, role, content, timestamp_ms, -bm25(transcript_fts) AS rank
                  FROM transcript_fts
                  WHERE transcript_fts MATCH ?1
@@ -491,52 +524,6 @@ impl FabushiMemoryService {
     }
 }
 
-fn open_search_cache_conn(path: &Path) -> Result<Connection, MemoryError> {
-    let conn = Connection::open(path)?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
-    conn.pragma_update(None, "busy_timeout", 5_000i64)?;
-    conn.execute_batch(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
-            fact_id UNINDEXED,
-            scope UNINDEXED,
-            content UNINDEXED,
-            tags_json UNINDEXED,
-            search_tokens
-        );
-        CREATE VIRTUAL TABLE IF NOT EXISTS transcript_fts USING fts5(
-            session_id UNINDEXED,
-            turn_index UNINDEXED,
-            role UNINDEXED,
-            content UNINDEXED,
-            timestamp_ms UNINDEXED,
-            search_tokens
-        );",
-    )?;
-    let _ = enforce_owner_only_0600(path);
-    Ok(conn)
-}
-
-fn index_fact_into_fts(conn: &Connection, rec: &StoredMemoryFact) -> Result<(), MemoryError> {
-    let mut combined = rec.content.clone();
-    if !rec.tags.is_empty() {
-        combined.push(' ');
-        combined.push_str(&rec.tags.join(" "));
-    }
-    let search_tokens = tokenize_for_fts(&combined);
-    let tags_json = serde_json::to_string(&rec.tags)?;
-    conn.execute(
-        "DELETE FROM memory_fts WHERE fact_id = ?1",
-        params![rec.fact_id],
-    )?;
-    conn.execute(
-        "INSERT INTO memory_fts (fact_id, scope, content, tags_json, search_tokens)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![rec.fact_id, rec.scope, rec.content, tags_json, search_tokens],
-    )?;
-    Ok(())
-}
-
 fn validate_l1_budget(
     file: &'static str,
     content: &str,
@@ -559,19 +546,6 @@ fn validate_l1_budget(
     Ok(())
 }
 
-fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), MemoryError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let tmp_path = parent.join(format!(
-        ".{}.tmp-{}",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("mem"),
-        Uuid::new_v4().simple()
-    ));
-    fs::write(&tmp_path, bytes)?;
-    fs::rename(&tmp_path, path)?;
-    Ok(())
-}
-
 fn normalized_fact_hash(raw: &str) -> String {
     let normalized = raw
         .split_whitespace()
@@ -579,67 +553,6 @@ fn normalized_fact_hash(raw: &str) -> String {
         .join(" ")
         .to_ascii_lowercase();
     hex::encode(Sha256::digest(normalized.as_bytes()))
-}
-
-fn tokenize_for_fts(text: &str) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut ascii = String::new();
-    let mut cjk: Vec<char> = Vec::new();
-
-    let flush_ascii = |buf: &mut String, dst: &mut Vec<String>| {
-        if !buf.is_empty() {
-            dst.push(buf.to_ascii_lowercase());
-            buf.clear();
-        }
-    };
-    let flush_cjk = |run: &mut Vec<char>, dst: &mut Vec<String>| {
-        if run.is_empty() {
-            return;
-        }
-        for &c in run.iter() {
-            dst.push(c.to_string());
-        }
-        for pair in run.windows(2) {
-            let mut s = String::with_capacity(8);
-            s.push(pair[0]);
-            s.push(pair[1]);
-            dst.push(s);
-        }
-        run.clear();
-    };
-
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() {
-            flush_cjk(&mut cjk, &mut out);
-            ascii.push(ch);
-        } else if is_cjk(ch) {
-            flush_ascii(&mut ascii, &mut out);
-            cjk.push(ch);
-        } else {
-            flush_ascii(&mut ascii, &mut out);
-            flush_cjk(&mut cjk, &mut out);
-        }
-    }
-    flush_ascii(&mut ascii, &mut out);
-    flush_cjk(&mut cjk, &mut out);
-    out.join(" ")
-}
-
-fn build_fts5_query(query: &str) -> String {
-    let tokens = tokenize_for_fts(query);
-    let parts: Vec<String> = tokens
-        .split_whitespace()
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("\"{}\"", t.replace('"', "")))
-        .collect();
-    parts.join(" OR ")
-}
-
-fn is_cjk(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
-    )
 }
 
 #[cfg(test)]

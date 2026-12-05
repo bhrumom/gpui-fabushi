@@ -9,13 +9,13 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::Value;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 #[cfg(windows)]
 use uds_windows::UnixStream;
 
@@ -53,6 +53,10 @@ use crate::engine::site_zoom::{SiteZoomStore, clamp_zoom, zoom_step_in, zoom_ste
 /// How long a freshly spawned engine may take to bind its socket and print `"listening\n"`.
 /// Matches OpenCode's 60s `LISTEN_TIMEOUT` to tolerate cold OS Gatekeeper/Defender first scans.
 const LISTEN_TIMEOUT: Duration = Duration::from_secs(60);
+/// Upper bound on a single stdout handshake line from the browser sidecar (prevents OOM on runaway output).
+const MAX_HANDSHAKE_LINE_BYTES: usize = 64 * 1024;
+/// Upper bound on a single NDJSON engine IPC line (accommodates 4K Retina base64 CpuFrames while capping OOM).
+const MAX_ENGINE_WIRE_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Viewport logical width (in pt) below which narrow split-panel pages automatically scale down
 /// slightly so desktop pages with `min-width: 400px` (such as `google.com`) fit edge-to-edge
@@ -235,6 +239,7 @@ struct ConnectionHandle {
     _generation: u64,
     outbox: mpsc::Sender<HostMsg>,
     child_pid: Option<u32>,
+    child_exited: Option<Arc<(Mutex<bool>, Condvar)>>,
     sock_path: PathBuf,
     stderr_tail: Option<StderrTail>,
     _writer_thread: Option<JoinHandle<()>>,
@@ -366,6 +371,8 @@ pub struct CefEngineHost {
     history: Arc<Mutex<Option<HistoryStore>>>,
     /// Incremented strictly on tab/engine metadata changes (NOT on raw video frames or CDP replies).
     state_generation: AtomicU64,
+    /// Event-driven broadcast of `state_generation` for zero-polling async waiters.
+    state_watch: watch::Sender<u64>,
     next_tab_id: AtomicU64,
     next_req_id: AtomicU64,
     next_notice_token: AtomicU64,
@@ -424,6 +431,7 @@ impl CefEngineHost {
             .or_else(|| HistoryStore::open_in_memory().ok());
         let site_zoom = SiteZoomStore::open(data_dir.join("browser-site-zoom.json"));
         let site_permissions = SitePermissions::open(data_dir.join("browser-site-permissions.json"));
+        let (state_watch, _) = watch::channel(1u64);
 
         Arc::new(Self {
             inner: Arc::new(Mutex::new(InnerState {
@@ -467,6 +475,7 @@ impl CefEngineHost {
             surfaces: Arc::new(Mutex::new(HashMap::new())),
             history: Arc::new(Mutex::new(history)),
             state_generation: AtomicU64::new(1),
+            state_watch,
             next_tab_id: AtomicU64::new(1),
             next_req_id: AtomicU64::new(1),
             next_notice_token: AtomicU64::new(1),
@@ -478,8 +487,17 @@ impl CefEngineHost {
         self.state_generation.load(Ordering::Acquire)
     }
 
+    /// Subscribes to monotonically increasing metadata state generations published on every state change.
+    pub fn subscribe_state(&self) -> watch::Receiver<u64> {
+        self.state_watch.subscribe()
+    }
+
     fn bump_state_generation(&self) {
-        self.state_generation.fetch_add(1, Ordering::Release);
+        let next = self
+            .state_generation
+            .fetch_add(1, Ordering::Release)
+            .wrapping_add(1);
+        let _ = self.state_watch.send(next);
     }
 
     pub fn set_waker(&self, waker: FrameWaker) {
@@ -971,13 +989,11 @@ impl CefEngineHost {
         if let Some(handle) = conn {
             let _ = handle.outbox.send(HostMsg::Shutdown);
             if let Some(pid) = handle.child_pid {
-                let deadline = Instant::now() + Duration::from_millis(800);
-                while Instant::now() < deadline && pid_alive(pid) {
-                    thread::sleep(Duration::from_millis(25));
-                }
-                if pid_alive(pid) {
-                    kill_pid(pid);
-                }
+                wait_child_exit_or_kill(
+                    pid,
+                    handle.child_exited.as_ref(),
+                    Duration::from_millis(800),
+                );
             }
             let _ = std::fs::remove_file(&handle.sock_path);
         }
@@ -1205,16 +1221,16 @@ impl CefEngineHost {
                     .name("fabushi-browser-handshake".into())
                     .spawn(move || {
                         let mut reader = BufReader::new(stdout);
-                        let mut line = String::new();
+                        let mut buf = Vec::with_capacity(256);
                         loop {
-                            line.clear();
-                            match reader.read_line(&mut line) {
-                                Ok(0) => {
+                            match read_line_bounded(&mut reader, &mut buf, MAX_HANDSHAKE_LINE_BYTES)
+                            {
+                                Ok(None) => {
                                     let _ = ready_tx
                                         .send(Err("browser engine exited before listening".into()));
                                     break;
                                 }
-                                Ok(_) => {
+                                Ok(Some(line)) => {
                                     if line.trim() == "listening" {
                                         let _ = ready_tx.send(Ok(()));
                                         break;
@@ -1370,18 +1386,17 @@ impl CefEngineHost {
             })
             .ok();
 
-        // Reader thread
+        // Reader thread (byte-bounded NDJSON streaming prevents OOM on malformed sidecar output)
         let host_for_reader = Arc::clone(self);
         let reader_thread = thread::Builder::new()
             .name("fabushi-browser-reader".into())
             .spawn(move || {
                 let mut reader = BufReader::new(reader_stream);
-                let mut line = String::new();
+                let mut buf = Vec::with_capacity(4096);
                 loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
-                        Ok(0) => break,
-                        Ok(_) => {
+                    match read_line_bounded(&mut reader, &mut buf, MAX_ENGINE_WIRE_LINE_BYTES) {
+                        Ok(None) => break,
+                        Ok(Some(line)) => {
                             let trimmed = line.trim();
                             if trimmed.is_empty() {
                                 continue;
@@ -1393,7 +1408,10 @@ impl CefEngineHost {
                                 }
                             }
                         }
-                        Err(_) => break,
+                        Err(err) => {
+                            tracing::warn!(%err, "browser engine IPC reader terminating");
+                            break;
+                        }
                     }
                 }
                 host_for_reader.handle_disconnect(generation, None);
@@ -1401,6 +1419,9 @@ impl CefEngineHost {
             .ok();
 
         let child_pid = child.as_ref().map(Child::id);
+        let child_exited = child
+            .as_ref()
+            .map(|_| Arc::new((Mutex::new(false), Condvar::new())));
 
         // Process watcher thread: reaps child cleanly and records exit code/signal + stderr tail on crash.
         if let Some(mut watched_child) = child {
@@ -1408,10 +1429,17 @@ impl CefEngineHost {
             let watch_profile = profile_dir.to_path_buf();
             let watch_sock = sock_path.clone();
             let watch_tail = stderr_tail.clone();
+            let watch_exited = child_exited.clone();
             let _ = thread::Builder::new()
                 .name("fabushi-browser-watch".into())
                 .spawn(move || {
                     let ended = wait_child_ended(&mut watched_child);
+                    if let Some(ref pair) = watch_exited {
+                        let (lock, cvar) = &**pair;
+                        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *done = true;
+                        cvar.notify_all();
+                    }
                     let tail = watch_tail.as_ref().and_then(StderrTail::brief);
                     engine_log::log(
                         Some(&watch_profile),
@@ -1440,6 +1468,7 @@ impl CefEngineHost {
                 _generation: generation,
                 outbox: outbox_tx,
                 child_pid,
+                child_exited,
                 sock_path,
                 stderr_tail,
                 _writer_thread: writer_thread,
@@ -4321,9 +4350,11 @@ impl CefEngineHost {
 
     /// Restarts the browser engine sidecar and waits up to 15s for it to become Ready again.
     pub async fn restart_engine_async(self: &Arc<Self>) -> Result<(), String> {
+        let mut state_rx = self.subscribe_state();
         self.restart_engine();
         let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline {
+        loop {
+            let _ = state_rx.borrow_and_update();
             let status = self.status();
             if status.is_ready() {
                 return Ok(());
@@ -4334,7 +4365,18 @@ impl CefEngineHost {
                     failure.describe_full(false)
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            if !matches!(
+                tokio::time::timeout(rem, state_rx.changed()).await,
+                Ok(Ok(()))
+            ) {
+                break;
+            }
         }
         Err("browser engine restart timed out after 15s".to_string())
     }
@@ -5019,13 +5061,7 @@ impl CefEngineHost {
         if let Some(handle) = conn {
             let _ = handle.outbox.send(HostMsg::Shutdown);
             if let Some(pid) = handle.child_pid {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < deadline && pid_alive(pid) {
-                    thread::sleep(Duration::from_millis(25));
-                }
-                if pid_alive(pid) {
-                    kill_pid(pid);
-                }
+                wait_child_exit_or_kill(pid, handle.child_exited.as_ref(), Duration::from_secs(2));
             }
             let _ = std::fs::remove_file(&handle.sock_path);
         }
@@ -5036,6 +5072,84 @@ impl Drop for CefEngineHost {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Waits for a child process to exit via its watcher `Condvar` signal (zero polling) up to `grace`,
+/// force-killing the PID only if it is still alive after the grace period expires.
+fn wait_child_exit_or_kill(
+    pid: u32,
+    exited_signal: Option<&Arc<(Mutex<bool>, Condvar)>>,
+    grace: Duration,
+) {
+    if !pid_alive(pid) {
+        return;
+    }
+    if let Some(pair) = exited_signal {
+        let (lock, cvar) = &**pair;
+        let deadline = Instant::now() + grace;
+        let mut exited = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*exited {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            let (guard, timeout_res) = cvar
+                .wait_timeout(exited, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            exited = guard;
+            if timeout_res.timed_out() {
+                break;
+            }
+        }
+    }
+    if pid_alive(pid) {
+        kill_pid(pid);
+    }
+}
+
+/// Reads a single newline-delimited IPC line from `reader`, enforcing `max_bytes` BEFORE
+/// allocating unbounded memory into `buf`. Returns `Ok(None)` on clean EOF.
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    buf.clear();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("IPC line exceeded {max_bytes} byte limit"),
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let avail_len = available.len();
+        if buf.len().saturating_add(avail_len) > max_bytes {
+            reader.consume(avail_len);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("IPC line exceeded {max_bytes} byte limit"),
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
 }
 
 fn clear_offline_profile_storage(profile_dir: &Path) {

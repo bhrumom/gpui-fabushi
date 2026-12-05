@@ -38,6 +38,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+const MAX_OPENCODE_SESSION_MAP_ENTRIES: usize = 4_096;
+
 /// Shared per-server runtime state backing all OpenCode agentic HTTP endpoints.
 pub struct OpenCodeHttpRuntime {
     pub snapshots: SnapshotEngineRegistry,
@@ -45,9 +47,10 @@ pub struct OpenCodeHttpRuntime {
     pub goals: GoalLoopManager,
     pub btw: BtwEngine,
     pub session_modes: RwLock<HashMap<String, SessionAgentModeState>>,
-    pub permissions: RwLock<PermissionPolicyEngine>,
+    pub permissions: RwLock<HashMap<u64, PermissionPolicyEngine>>,
     pub session_workspaces: RwLock<HashMap<String, PathBuf>>,
     pub session_prompts: RwLock<HashMap<String, String>>,
+    pub share_token_owners: RwLock<HashMap<String, u64>>,
     /// Server process boot UUID for `/goal` crash-pause guard (`processBoot`).
     pub process_boot: String,
 }
@@ -62,22 +65,55 @@ impl OpenCodeHttpRuntime {
             goals,
             btw: BtwEngine::new(),
             session_modes: RwLock::new(HashMap::new()),
-            permissions: RwLock::new(PermissionPolicyEngine::new()),
+            permissions: RwLock::new(HashMap::new()),
             session_workspaces: RwLock::new(HashMap::new()),
             session_prompts: RwLock::new(HashMap::new()),
+            share_token_owners: RwLock::new(HashMap::new()),
             process_boot,
         }
     }
 
     pub fn remember_workspace(&self, session_id: &str, workspace_dir: &Path) {
         if let Ok(mut guard) = self.session_workspaces.write() {
+            if guard.len() >= MAX_OPENCODE_SESSION_MAP_ENTRIES && !guard.contains_key(session_id) {
+                if let Some(evict) = guard.keys().next().cloned() {
+                    guard.remove(&evict);
+                }
+            }
             guard.insert(session_id.to_string(), workspace_dir.to_path_buf());
         }
     }
 
     pub fn remember_prompt(&self, session_id: &str, prompt: &str) {
         if let Ok(mut guard) = self.session_prompts.write() {
+            if guard.len() >= MAX_OPENCODE_SESSION_MAP_ENTRIES && !guard.contains_key(session_id) {
+                if let Some(evict) = guard.keys().next().cloned() {
+                    guard.remove(&evict);
+                }
+            }
             guard.insert(session_id.to_string(), prompt.to_string());
+        }
+    }
+
+    fn remember_mode(&self, session_id: &str, mode_state: SessionAgentModeState) {
+        if let Ok(mut guard) = self.session_modes.write() {
+            if guard.len() >= MAX_OPENCODE_SESSION_MAP_ENTRIES && !guard.contains_key(session_id) {
+                if let Some(evict) = guard.keys().next().cloned() {
+                    guard.remove(&evict);
+                }
+            }
+            guard.insert(session_id.to_string(), mode_state);
+        }
+    }
+
+    fn remember_share_owner(&self, token: &str, user_id: u64) {
+        if let Ok(mut guard) = self.share_token_owners.write() {
+            if guard.len() >= MAX_OPENCODE_SESSION_MAP_ENTRIES && !guard.contains_key(token) {
+                if let Some(evict) = guard.keys().next().cloned() {
+                    guard.remove(&evict);
+                }
+            }
+            guard.insert(token.to_string(), user_id);
         }
     }
 }
@@ -180,15 +216,20 @@ fn ensure_authorized_session(
     state: &AppState,
     auth: &AuthBearer,
     session_id: &str,
-) -> Result<SessionRecord, Response> {
-    let store = state.fabushi_core().store().clone();
+) -> Result<(Arc<gpui_telegram_agent::hermes::HermesEngine>, SessionRecord), Response> {
+    let engine = state.try_harness_agent_for_user(auth.user_id)?;
+    let store = engine.store().clone();
     match store.get_session(session_id) {
         Ok(Some(sess)) => {
             authorize_opencode_session(state, auth, &sess)?;
-            Ok(sess)
+            Ok((engine, sess))
         }
-        Ok(None) => ensure_session_record(&store, session_id, Some(&auth.user_id.0.to_string()))
-            .map_err(map_session_ops_err),
+        Ok(None) => {
+            let sess =
+                ensure_session_record(&store, session_id, Some(&auth.user_id.0.to_string()))
+                    .map_err(map_session_ops_err)?;
+            Ok((engine, sess))
+        }
         Err(err) => Err(err_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
             "storage_error",
@@ -197,8 +238,110 @@ fn ensure_authorized_session(
     }
 }
 
+/// Strictly confines a caller-supplied path inside `auth.user_id`'s isolated workspace root
+/// (`<harness_workspace_root>/users/u_<uid>`), rejecting `..` traversal, symlinks escaping
+/// the root, and arbitrary host filesystem paths.
+fn confine_user_workspace_path(
+    state: &AppState,
+    user_id: gpui_telegram_core::types::UserId,
+    raw_path: &str,
+) -> Result<PathBuf, Response> {
+    use std::path::Component;
+    let user_root = state.harness.user_workspace_root(user_id);
+    std::fs::create_dir_all(&user_root).map_err(|e| {
+        err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "workspace_error",
+            &format!("Failed to prepare user workspace root: {e}"),
+        )
+    })?;
+    let canon_root = std::fs::canonicalize(&user_root).map_err(|e| {
+        err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "workspace_error",
+            &format!("Failed to canonicalize user workspace root: {e}"),
+        )
+    })?;
+
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_workspace_path",
+            "Workspace path must be non-empty and contain no NUL bytes",
+        ));
+    }
+    let input = Path::new(trimmed);
+    for comp in input.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(err_resp(
+                StatusCode::FORBIDDEN,
+                "workspace_path_escape",
+                "Parent directory traversal (`..`) is forbidden",
+            ));
+        }
+    }
+    let candidate = if input.is_absolute() {
+        input.to_path_buf()
+    } else {
+        canon_root.join(input)
+    };
+    let resolved = if candidate.exists() {
+        std::fs::canonicalize(&candidate).map_err(|e| {
+            err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_workspace_path",
+                &format!("Failed to resolve workspace path: {e}"),
+            )
+        })?
+    } else {
+        // Canonicalize the nearest existing ancestor so symlink escapes cannot bypass containment.
+        let mut ancestor = candidate.as_path();
+        let mut tail = Vec::new();
+        while !ancestor.exists() {
+            let Some(name) = ancestor.file_name() else {
+                return Err(err_resp(
+                    StatusCode::FORBIDDEN,
+                    "workspace_path_escape",
+                    "Requested path escapes user workspace root",
+                ));
+            };
+            tail.push(name.to_os_string());
+            ancestor = ancestor.parent().unwrap_or_else(|| Path::new(""));
+            if ancestor.as_os_str().is_empty() {
+                return Err(err_resp(
+                    StatusCode::FORBIDDEN,
+                    "workspace_path_escape",
+                    "Requested path escapes user workspace root",
+                ));
+            }
+        }
+        let mut rebuilt = std::fs::canonicalize(ancestor).map_err(|e| {
+            err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_workspace_path",
+                &format!("Failed to resolve workspace ancestor: {e}"),
+            )
+        })?;
+        for seg in tail.into_iter().rev() {
+            rebuilt.push(seg);
+        }
+        rebuilt
+    };
+
+    if !resolved.starts_with(&canon_root) {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "workspace_path_escape",
+            "Requested workspace/repository path is outside the caller's isolated workspace root",
+        ));
+    }
+    Ok(resolved)
+}
+
 fn resolve_workspace_dir(
     state: &AppState,
+    user_id: gpui_telegram_core::types::UserId,
     session_id: &str,
     payload: &Value,
 ) -> Result<PathBuf, Response> {
@@ -210,18 +353,24 @@ fn resolve_workspace_dir(
         .filter(|s| !s.is_empty());
 
     if let Some(dir_str) = raw {
-        let p = PathBuf::from(dir_str);
-        state.opencode_runtime.remember_workspace(session_id, &p);
-        return Ok(p);
+        let confined = confine_user_workspace_path(state, user_id, dir_str)?;
+        state.opencode_runtime.remember_workspace(session_id, &confined);
+        return Ok(confined);
     }
 
     if let Ok(guard) = state.opencode_runtime.session_workspaces.read() {
         if let Some(cached) = guard.get(session_id) {
-            return Ok(cached.clone());
+            if let Ok(confined) =
+                confine_user_workspace_path(state, user_id, &cached.to_string_lossy())
+            {
+                return Ok(confined);
+            }
         }
     }
 
-    Ok(state.fabushi_core().config().workspace_root.clone())
+    let user_root = state.harness.user_workspace_root(user_id);
+    let _ = std::fs::create_dir_all(&user_root);
+    Ok(user_root)
 }
 
 fn map_snapshot_err(err: SnapshotError) -> Response {
@@ -318,7 +467,7 @@ pub async fn session_diff_post(
         return resp;
     }
     let body = payload.map(|Json(v)| v).unwrap_or_else(|| json!({}));
-    let ws_dir = match resolve_workspace_dir(&state, &session_id, &body) {
+    let ws_dir = match resolve_workspace_dir(&state, auth.user_id, &session_id, &body) {
         Ok(dir) => dir,
         Err(resp) => return resp,
     };
@@ -389,7 +538,7 @@ pub async fn session_revert_post(
         return resp;
     }
     let body = payload.map(|Json(v)| v).unwrap_or_else(|| json!({}));
-    let ws_dir = match resolve_workspace_dir(&state, &session_id, &body) {
+    let ws_dir = match resolve_workspace_dir(&state, auth.user_id, &session_id, &body) {
         Ok(dir) => dir,
         Err(resp) => return resp,
     };
@@ -431,7 +580,7 @@ pub async fn session_unrevert_post(
         return resp;
     }
     let body = payload.map(|Json(v)| v).unwrap_or_else(|| json!({}));
-    let ws_dir = match resolve_workspace_dir(&state, &session_id, &body) {
+    let ws_dir = match resolve_workspace_dir(&state, auth.user_id, &session_id, &body) {
         Ok(dir) => dir,
         Err(resp) => return resp,
     };
@@ -454,11 +603,12 @@ pub async fn session_take_back_post(
     AxumPath(session_id): AxumPath<String>,
     payload: Option<Json<Value>>,
 ) -> Response {
-    if let Err(resp) = ensure_authorized_session(&state, &auth, &session_id) {
-        return resp;
-    }
+    let (engine, _sess) = match ensure_authorized_session(&state, &auth, &session_id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let body = payload.map(|Json(v)| v).unwrap_or_else(|| json!({}));
-    let ws_dir = match resolve_workspace_dir(&state, &session_id, &body) {
+    let ws_dir = match resolve_workspace_dir(&state, auth.user_id, &session_id, &body) {
         Ok(dir) => dir,
         Err(resp) => return resp,
     };
@@ -482,8 +632,7 @@ pub async fn session_take_back_post(
                 .and_then(|g| g.get(&session_id).cloned())
         })
         .or_else(|| {
-            state
-                .fabushi_core()
+            engine
                 .store()
                 .get_messages(&session_id, None)
                 .ok()
@@ -519,9 +668,10 @@ pub async fn session_fork_post(
     AxumPath(session_id): AxumPath<String>,
     payload: Option<Json<Value>>,
 ) -> Response {
-    if let Err(resp) = ensure_authorized_session(&state, &auth, &session_id) {
-        return resp;
-    }
+    let (engine, _sess) = match ensure_authorized_session(&state, &auth, &session_id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let body = payload.map(|Json(v)| v).unwrap_or_else(|| json!({}));
     let before_message_id = body
         .get("before_message_id")
@@ -535,7 +685,7 @@ pub async fn session_fork_post(
         .and_then(Value::as_str)
         .map(ToString::to_string);
 
-    let store = state.fabushi_core().store().clone();
+    let store = engine.store().clone();
     let req = ForkSessionRequest {
         source_session_id: session_id,
         before_message_id,
@@ -557,11 +707,12 @@ pub async fn session_export_get(
     State(state): State<Arc<AppState>>,
     AxumPath(session_id): AxumPath<String>,
 ) -> Response {
-    if let Err(resp) = ensure_authorized_session(&state, &auth, &session_id) {
-        return resp;
-    }
+    let (engine, _sess) = match ensure_authorized_session(&state, &auth, &session_id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let _export_ladder = (EXPORT_PAGE_LIMITS, MAX_INLINE_EXPORT_BYTES);
-    let store = state.fabushi_core().store().clone();
+    let store = engine.store().clone();
     match export_session(&store, &session_id) {
         Ok(doc) => (StatusCode::OK, Json(doc)).into_response(),
         Err(err) => map_session_ops_err(err),
@@ -581,7 +732,11 @@ pub async fn session_import_post(
             "Session import payload must be valid UTF-8 JSON",
         );
     };
-    let store = state.fabushi_core().store().clone();
+    let engine = match state.try_harness_agent_for_user(auth.user_id) {
+        Ok(eng) => eng,
+        Err(resp) => return resp,
+    };
+    let store = engine.store().clone();
     match import_session_json_str(&store, raw_str, Some(&auth.user_id.0.to_string())) {
         Ok(res) => (StatusCode::CREATED, Json(res)).into_response(),
         Err(err) => map_session_ops_err(err),
@@ -596,9 +751,10 @@ pub async fn session_share_post(
     AxumPath(session_id): AxumPath<String>,
     _payload: Option<Json<Value>>,
 ) -> Response {
-    if let Err(resp) = ensure_authorized_session(&state, &auth, &session_id) {
-        return resp;
-    }
+    let (engine, _sess) = match ensure_authorized_session(&state, &auth, &session_id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let mut extra_secrets = Vec::new();
     if let Some(auth_hdr) = headers
         .get(header::AUTHORIZATION)
@@ -614,9 +770,14 @@ pub async fn session_share_post(
             extra_secrets.push(raw_tok.to_string());
         }
     }
-    let store = state.fabushi_core().store().clone();
+    let store = engine.store().clone();
     match share_session(&store, &session_id, &extra_secrets) {
-        Ok(res) => (StatusCode::CREATED, Json(res)).into_response(),
+        Ok(res) => {
+            state
+                .opencode_runtime
+                .remember_share_owner(&res.share_token, auth.user_id.0);
+            (StatusCode::CREATED, Json(res)).into_response()
+        }
         Err(err) => map_session_ops_err(err),
     }
 }
@@ -627,10 +788,11 @@ pub async fn session_share_delete(
     State(state): State<Arc<AppState>>,
     AxumPath(session_id): AxumPath<String>,
 ) -> Response {
-    if let Err(resp) = ensure_authorized_session(&state, &auth, &session_id) {
-        return resp;
-    }
-    let store = state.fabushi_core().store().clone();
+    let (engine, _sess) = match ensure_authorized_session(&state, &auth, &session_id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let store = engine.store().clone();
     match unshare_session(&store, &session_id) {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(err) => map_session_ops_err(err),
@@ -642,6 +804,31 @@ pub async fn shared_session_public_get(
     State(state): State<Arc<AppState>>,
     AxumPath(token): AxumPath<String>,
 ) -> Response {
+    let owner_uid = state
+        .opencode_runtime
+        .share_token_owners
+        .read()
+        .ok()
+        .and_then(|g| g.get(&token).copied());
+    if let Some(uid) = owner_uid {
+        if let Ok(eng) = state.try_harness_agent_for_user(gpui_telegram_core::types::UserId(uid)) {
+            if let Ok(snapshot) = get_shared_snapshot(eng.store(), &token) {
+                return (StatusCode::OK, Json(snapshot)).into_response();
+            }
+        }
+    }
+    let cached_engines: Vec<Arc<gpui_telegram_agent::hermes::HermesEngine>> = state
+        .harness
+        .user_agents()
+        .read()
+        .values()
+        .cloned()
+        .collect();
+    for eng in cached_engines {
+        if let Ok(snapshot) = get_shared_snapshot(eng.store(), &token) {
+            return (StatusCode::OK, Json(snapshot)).into_response();
+        }
+    }
     let store = state.fabushi_core().store().clone();
     match get_shared_snapshot(&store, &token) {
         Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
@@ -660,9 +847,10 @@ pub async fn session_mode_post(
     AxumPath(session_id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(resp) = ensure_authorized_session(&state, &auth, &session_id) {
-        return resp;
-    }
+    let (engine, _sess) = match ensure_authorized_session(&state, &auth, &session_id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let raw_mode = body
         .get("mode")
         .or_else(|| body.get("agent"))
@@ -684,13 +872,11 @@ pub async fn session_mode_post(
         _ => Delivery::Steer,
     };
 
-    let result = state
-        .fabushi_core()
-        .set_session_agent_mode(&session_id, next_mode, delivery);
-    let synced_state = state.fabushi_core().session_agent_mode_state(&session_id);
-    if let Ok(mut guard) = state.opencode_runtime.session_modes.write() {
-        guard.insert(session_id.clone(), synced_state);
-    }
+    let result = engine.set_session_agent_mode(&session_id, next_mode, delivery);
+    let synced_state = engine.session_agent_mode_state(&session_id);
+    state
+        .opencode_runtime
+        .remember_mode(&session_id, synced_state);
     (StatusCode::OK, Json(result)).into_response()
 }
 
@@ -740,14 +926,24 @@ pub async fn session_permission_reply_post(
         .and_then(Value::as_str)
         .map(ToString::to_string);
 
-    let Ok(mut perms) = state.opencode_runtime.permissions.write() else {
+    let Ok(mut perms_map) = state.opencode_runtime.permissions.write() else {
         return err_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
             "lock_error",
             "permission engine lock unavailable",
         );
     };
-    let outcome = perms.apply_reply(
+    if perms_map.len() >= MAX_OPENCODE_SESSION_MAP_ENTRIES
+        && !perms_map.contains_key(&auth.user_id.0)
+    {
+        if let Some(evict) = perms_map.keys().next().copied() {
+            perms_map.remove(&evict);
+        }
+    }
+    let user_perms = perms_map
+        .entry(auth.user_id.0)
+        .or_insert_with(PermissionPolicyEngine::new);
+    let outcome = user_perms.apply_reply(
         &session_id,
         PermissionReplyRequest {
             request_id,
@@ -771,9 +967,10 @@ pub async fn session_btw_post(
     AxumPath(session_id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(resp) = ensure_authorized_session(&state, &auth, &session_id) {
-        return resp;
-    }
+    let (engine, _sess) = match ensure_authorized_session(&state, &auth, &session_id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let question = body
         .get("question")
         .or_else(|| body.get("prompt"))
@@ -790,8 +987,7 @@ pub async fn session_btw_post(
     }
 
     // Read-only snapshot of main session messages; `/btw` NEVER appends to main transcript.
-    let context_snapshot: Vec<BtwContextMessage> = state
-        .fabushi_core()
+    let context_snapshot: Vec<BtwContextMessage> = engine
         .store()
         .get_messages(&session_id, None)
         .unwrap_or_default()
@@ -927,6 +1123,10 @@ pub async fn worktrees_create_post(
             "repo_path or directory is required",
         );
     };
+    let confined_repo = match confine_user_workspace_path(&state, auth.user_id, repo_str) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let branch = body.get("branch").and_then(Value::as_str);
     let base_ref = body.get("base_ref").and_then(Value::as_str);
     let owner_id = auth.user_id.0.to_string();
@@ -934,7 +1134,7 @@ pub async fn worktrees_create_post(
     match state
         .opencode_runtime
         .worktrees
-        .create_worktree(&owner_id, Path::new(repo_str), branch, base_ref)
+        .create_worktree(&owner_id, &confined_repo, branch, base_ref)
     {
         Ok(rec) => (
             StatusCode::CREATED,
@@ -963,13 +1163,19 @@ pub async fn worktrees_list_get(
     Query(q): Query<WorktreeListQuery>,
 ) -> Response {
     let owner_id = auth.user_id.0.to_string();
-    let repo_filter = q
+    let repo_filter = match q
         .repo_path
         .as_deref()
         .or(q.directory.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    {
+        Some(raw) => match confine_user_workspace_path(&state, auth.user_id, raw) {
+            Ok(p) => Some(p),
+            Err(resp) => return resp,
+        },
+        None => None,
+    };
     let branch_query = q.branch.as_deref().or(q.q.as_deref());
 
     let items = state.opencode_runtime.worktrees.list_worktrees(

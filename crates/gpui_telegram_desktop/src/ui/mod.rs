@@ -3,9 +3,59 @@
 pub use crate::components::ui::*;
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gpui::{App, RenderImage, Rgba, Window};
+
+const MAX_PENDING_EVICTED_IMAGES: usize = 512;
+
+fn evicted_render_image_queue() -> &'static parking_lot::Mutex<Vec<Arc<RenderImage>>> {
+    static EVICTED: OnceLock<parking_lot::Mutex<Vec<Arc<RenderImage>>>> = OnceLock::new();
+    EVICTED.get_or_init(|| parking_lot::Mutex::new(Vec::new()))
+}
+
+/// Enqueues an evicted `RenderImage` so the next desktop frame releases its GPU atlas texture
+/// via [`Window::drop_image`]. Capped to avoid unbounded growth in headless test runs.
+pub fn enqueue_evicted_render_image(img: Arc<RenderImage>) {
+    let mut guard = evicted_render_image_queue().lock();
+    if guard.len() >= MAX_PENDING_EVICTED_IMAGES {
+        let excess = guard.len() + 1 - MAX_PENDING_EVICTED_IMAGES;
+        guard.drain(..excess);
+    }
+    guard.push(img);
+}
+
+/// Enqueues multiple evicted `RenderImage` handles for deferred GPU atlas release.
+pub fn enqueue_evicted_render_images(images: impl IntoIterator<Item = Arc<RenderImage>>) {
+    let mut iter = images.into_iter().peekable();
+    if iter.peek().is_none() {
+        return;
+    }
+    let mut guard = evicted_render_image_queue().lock();
+    guard.extend(iter);
+    if guard.len() > MAX_PENDING_EVICTED_IMAGES {
+        let excess = guard.len() - MAX_PENDING_EVICTED_IMAGES;
+        guard.drain(..excess);
+    }
+}
+
+/// Drains all queued evicted `RenderImage` handles.
+pub fn drain_evicted_render_images() -> Vec<Arc<RenderImage>> {
+    let mut guard = evicted_render_image_queue().lock();
+    if guard.is_empty() {
+        Vec::new()
+    } else {
+        std::mem::take(&mut *guard)
+    }
+}
+
+/// Drains the global evicted-image queue and schedules exclusive GPU atlas drops on `window`.
+pub fn defer_drop_evicted_render_images(window: &Window) {
+    let drained = drain_evicted_render_images();
+    if !drained.is_empty() {
+        defer_drop_exclusive_images(window, drained);
+    }
+}
 
 /// Deduplicates `RenderImage` handles by [`gpui::ImageId`] (dropping duplicate `Arc` clones before
 /// checking `Arc::strong_count`) and retains only images whose caller holds the sole remaining

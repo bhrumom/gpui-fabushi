@@ -81,6 +81,7 @@ fn boot_test_server() -> (TempDir, Arc<AppState>, Router) {
     cfg.host = "127.0.0.1".to_string();
     cfg.port = 0;
     cfg.public_base_url = "https://billing.fabushi.test".to_string();
+    cfg.ssrf_allow_private_nets = true;
     let state = Arc::new(AppState::try_new(cfg).expect("boot AppState"));
     let router = build_router_with_state(state.clone());
     (dir, state, router)
@@ -774,7 +775,16 @@ async fn multi_rail_webhooks_crypto_and_replay_protection() {
     let stripe_body = json!({
         "id": "evt_stripe_valid_001",
         "type": "checkout.session.completed",
-        "data": { "object": { "id": "cs_live_1", "client_reference_id": stripe_order, "metadata": { "workspace_id": ws_id } } }
+        "data": {
+            "object": {
+                "id": "cs_live_1",
+                "client_reference_id": stripe_order,
+                "payment_status": "paid",
+                "amount_total": 5261,
+                "currency": "usd",
+                "metadata": { "workspace_id": ws_id }
+            }
+        }
     })
     .to_string();
     let now_secs = chrono::Utc::now().timestamp();
@@ -868,7 +878,7 @@ async fn multi_rail_webhooks_crypto_and_replay_protection() {
 
     // 5. Apple StoreKit 2 JWS & Google Play IAP verify + replay deduplication
     let a_hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","typ":"JWT"}"#);
-    let a_pay = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"transactionId":"apple_tx_1","originalTransactionId":"apple_tx_1","productId":"fabushi.credits_10","bundleId":"com.fabushi.app"}"#);
+    let a_pay = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"transactionId":"apple_tx_1","originalTransactionId":"apple_tx_1","productId":"fabushi.credits_10","bundleId":"com.fabushi.app","environment":"Production"}"#);
     let a_input = format!("{a_hdr}.{a_pay}");
     let a_sig: p256::ecdsa::Signature = apple_sk.sign(a_input.as_bytes());
     let a_jws = format!("{a_input}.{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(a_sig.to_bytes()));

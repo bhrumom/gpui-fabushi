@@ -5,11 +5,11 @@ mod hosts_repos;
 
 pub use events::NewJetstreamEventRow;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use atproto_core::cid::CidV1;
@@ -19,6 +19,21 @@ use atproto_core::syntax::{Datetime, Did, Handle, Tid};
 
 use crate::config::HostRateLimits;
 use crate::error::{RelayError, RelayResult};
+
+const MAX_WAL_READERS: usize = 4;
+
+fn open_readonly_wal_connection(db_path: &Path) -> RelayResult<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags)?;
+    conn.execute_batch(
+        "PRAGMA query_only = ON;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -8000;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    Ok(conn)
+}
 
 /// Persisted upstream PDS host metadata and rate limits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,16 +135,21 @@ pub struct DomainBanRecord {
     pub created_at: String,
 }
 
-/// Thread-safe SQLite WAL storage engine for `atproto_relay`.
+/// Thread-safe SQLite WAL storage engine for `atproto_relay` with exclusive writer and lazy WAL readers.
 #[derive(Clone)]
 pub struct RelayStore {
     conn: Arc<Mutex<Connection>>,
+    readers: Option<Arc<Mutex<Vec<Connection>>>>,
+    db_path: Option<Arc<PathBuf>>,
 }
 
 impl RelayStore {
     /// Opens (or initializes) the Relay SQLite WAL database at `db_path`.
     pub fn open(db_path: &Path) -> RelayResult<Self> {
-        if let Some(parent) = db_path.parent()
+        let is_memory = db_path.as_os_str() == ":memory:"
+            || db_path.to_string_lossy().starts_with("file::memory:");
+        if !is_memory
+            && let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -139,31 +159,74 @@ impl RelayStore {
                 ))
             })?;
         }
-        let conn = Connection::open(db_path)?;
+        let conn = if is_memory {
+            Connection::open_in_memory()?
+        } else {
+            Connection::open(db_path)?
+        };
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA busy_timeout = 5000;
+             PRAGMA cache_size = -8000;
+             PRAGMA temp_store = MEMORY;",
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
+        let (readers, stored_path) = if is_memory {
+            (None, None)
+        } else {
+            (
+                Some(Arc::new(Mutex::new(Vec::with_capacity(MAX_WAL_READERS)))),
+                Some(Arc::new(db_path.to_path_buf())),
+            )
+        };
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers,
+            db_path: stored_path,
         })
+    }
+
+    /// Executes a read-only query on a pooled WAL reader connection (falling back to the main
+    /// connection for `:memory:` databases).
+    pub(crate) fn with_reader<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> RelayResult<T>,
+    ) -> RelayResult<T> {
+        let (Some(pool), Some(db_path)) = (&self.readers, &self.db_path) else {
+            let conn = self.conn.lock();
+            return f(&conn);
+        };
+        let reader = pool.lock().pop();
+        let conn = match reader {
+            Some(c) => c,
+            None => open_readonly_wal_connection(db_path)?,
+        };
+        let res = f(&conn);
+        {
+            let mut guard = pool.lock();
+            if guard.len() < MAX_WAL_READERS {
+                guard.push(conn);
+            }
+        }
+        res
     }
 
     /// Executes `SELECT 1` to verify database liveness for `/xrpc/_health` and `/_health`.
     pub fn health_check(&self) -> RelayResult<()> {
-        let conn = self.conn.lock();
-        let val: i64 = conn
-            .query_row("SELECT 1", [], |row| row.get(0))
-            .map_err(|e| RelayError::ServiceUnavailable(format!("database check failed: {e}")))?;
-        if val == 1 {
-            Ok(())
-        } else {
-            Err(RelayError::ServiceUnavailable(
-                "unexpected health check result".to_owned(),
-            ))
-        }
+        self.with_reader(|conn| {
+            let val: i64 = conn
+                .query_row("SELECT 1", [], |row| row.get(0))
+                .map_err(|e| RelayError::ServiceUnavailable(format!("database check failed: {e}")))?;
+            if val == 1 {
+                Ok(())
+            } else {
+                Err(RelayError::ServiceUnavailable(
+                    "unexpected health check result".to_owned(),
+                ))
+            }
+        })
     }
 
     /// Inserts or updates a domain ban rule.
@@ -197,47 +260,50 @@ impl RelayStore {
 
     /// Lists all banned domains sorted alphabetically.
     pub fn list_domain_bans(&self) -> RelayResult<Vec<DomainBanRecord>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT domain, reason, created_at FROM domain_bans ORDER BY domain ASC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(DomainBanRecord {
-                domain: row.get(0)?,
-                reason: row.get(1)?,
-                created_at: row.get(2)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT domain, reason, created_at FROM domain_bans ORDER BY domain ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(DomainBanRecord {
+                    domain: row.get(0)?,
+                    reason: row.get(1)?,
+                    created_at: row.get(2)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
     }
 
     /// Returns all banned domain strings for fast ban checks.
     pub fn banned_domain_names(&self) -> RelayResult<Vec<String>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT domain FROM domain_bans")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached("SELECT domain FROM domain_bans")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
     }
 
     /// Looks up a single cached DID document JSON string from the `repos` table.
     pub fn get_cached_did_doc(&self, did: &Did) -> RelayResult<Option<String>> {
-        let conn = self.conn.lock();
-        let raw: Option<Option<String>> = conn
-            .query_row(
-                "SELECT did_doc_json FROM repos WHERE did = ?1",
-                params![did.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(raw.flatten())
+        self.with_reader(|conn| {
+            let raw: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT did_doc_json FROM repos WHERE did = ?1",
+                    params![did.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(raw.flatten())
+        })
     }
 }
 
@@ -296,6 +362,7 @@ CREATE TABLE IF NOT EXISTS hosts (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_hosts_status ON hosts(status);
 
 CREATE TABLE IF NOT EXISTS repos (
     did TEXT PRIMARY KEY,
@@ -310,6 +377,7 @@ CREATE TABLE IF NOT EXISTS repos (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_repos_host ON repos(host);
+CREATE INDEX IF NOT EXISTS idx_repos_handle ON repos(handle COLLATE NOCASE);
 
 CREATE TABLE IF NOT EXISTS sequenced_events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -321,6 +389,8 @@ CREATE TABLE IF NOT EXISTS sequenced_events (
     time_us INTEGER NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_sequenced_events_did_seq ON sequenced_events(did, seq);
+CREATE INDEX IF NOT EXISTS idx_sequenced_events_host_seq ON sequenced_events(host, seq);
 
 CREATE TABLE IF NOT EXISTS jetstream_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -332,6 +402,8 @@ CREATE TABLE IF NOT EXISTS jetstream_events (
     payload_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_jetstream_events_time_us ON jetstream_events(time_us, id);
+CREATE INDEX IF NOT EXISTS idx_jetstream_events_did_time ON jetstream_events(did, time_us);
+CREATE INDEX IF NOT EXISTS idx_jetstream_events_col_time ON jetstream_events(collection, time_us);
 
 CREATE TABLE IF NOT EXISTS domain_bans (
     domain TEXT PRIMARY KEY,

@@ -1094,11 +1094,28 @@ async fn revoke_api_key(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    match state
+    let is_workspace_owner = state
         .db
-        .billing_revoke_api_key(&caller.workspace_id, &key_id, now_ms)
-    {
+        .billing_get_workspace(&caller.workspace_id)
+        .ok()
+        .flatten()
+        .is_some_and(|ws| ws.owner_user_id == caller.user_id);
+    let key_is_all_privileged = caller
+        .scoped_key
+        .as_ref()
+        .is_some_and(|k| k.permission_level == ApiKeyPermissionLevel::All);
+    let can_revoke_any_workspace_key = caller.is_admin
+        || (is_workspace_owner && (caller.scoped_key.is_none() || key_is_all_privileged));
+    let require_owner = !can_revoke_any_workspace_key;
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    match state.db.billing_revoke_api_key_for_caller(
+        &caller.workspace_id,
+        &key_id,
+        caller.user_id,
+        require_owner,
+        now_ms,
+    ) {
         Ok(true) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "key_id": key_id, "revoked_at_ms": now_ms })),
@@ -1166,6 +1183,14 @@ async fn upsert_byok_provider(
         Ok(c) => c,
         Err(resp) => return resp,
     };
+    if let Err(reason) = crate::security::ssrf::validate_outbound_url(
+        &body.base_url,
+        state.config.ssrf_allow_private_nets,
+    )
+    .await
+    {
+        return err_resp(StatusCode::BAD_REQUEST, "ssrf_blocked", &reason);
+    }
     let custom_cost = body.custom_cost.map(|c| ModelCostOverride {
         input_per_million_micros: c.input_per_million_micros,
         output_per_million_micros: c.output_per_million_micros,

@@ -124,6 +124,92 @@ pub struct RichTextSpan {
     pub kind: RichSpanKind,
 }
 
+pub fn parse_markdown_spans_cached(line: &str) -> std::sync::Arc<Vec<RichTextSpan>> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::collections::{HashMap, VecDeque};
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Arc, OnceLock};
+
+    const MAX_MARKDOWN_SPAN_CACHE: usize = 512;
+    type SpanCacheKey = (u64, usize);
+
+    struct CachedSpanEntry {
+        line: String,
+        spans: Arc<Vec<RichTextSpan>>,
+    }
+
+    struct SpanLru {
+        entries: HashMap<SpanCacheKey, CachedSpanEntry>,
+        order: VecDeque<SpanCacheKey>,
+    }
+
+    impl SpanLru {
+        fn new() -> Self {
+            Self {
+                entries: HashMap::with_capacity(128),
+                order: VecDeque::with_capacity(128),
+            }
+        }
+
+        fn touch(&mut self, key: SpanCacheKey) {
+            if let Some(pos) = self.order.iter().rposition(|k| *k == key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key);
+        }
+
+        fn get(&mut self, key: SpanCacheKey, line: &str) -> Option<Arc<Vec<RichTextSpan>>> {
+            let hit = self.entries.get(&key).and_then(|e| {
+                if e.line == line {
+                    Some(Arc::clone(&e.spans))
+                } else {
+                    None
+                }
+            })?;
+            self.touch(key);
+            Some(hit)
+        }
+
+        fn insert(&mut self, key: SpanCacheKey, entry: CachedSpanEntry) {
+            if self.entries.contains_key(&key) {
+                self.entries.insert(key, entry);
+                self.touch(key);
+                return;
+            }
+            while self.entries.len() >= MAX_MARKDOWN_SPAN_CACHE {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.entries.insert(key, entry);
+            self.order.push_back(key);
+        }
+    }
+
+    static SPAN_CACHE: OnceLock<parking_lot::Mutex<SpanLru>> = OnceLock::new();
+
+    let mut hasher = DefaultHasher::new();
+    line.hash(&mut hasher);
+    let key = (hasher.finish(), line.len());
+
+    let cache = SPAN_CACHE.get_or_init(|| parking_lot::Mutex::new(SpanLru::new()));
+    if let Some(hit) = cache.lock().get(key, line) {
+        return hit;
+    }
+
+    let spans = Arc::new(parse_markdown_spans(line));
+    cache.lock().insert(
+        key,
+        CachedSpanEntry {
+            line: line.to_owned(),
+            spans: Arc::clone(&spans),
+        },
+    );
+    spans
+}
+
 pub fn parse_markdown_spans(line: &str) -> Vec<RichTextSpan> {
     let mut spans = Vec::new();
     let n = line.len();
@@ -341,41 +427,41 @@ impl TextMessageView {
                 if line.is_empty() {
                     return div().h(px(14.0)).into_any_element();
                 }
-                let spans = parse_markdown_spans(line);
+                let spans = parse_markdown_spans_cached(line);
                 div()
                     .flex()
                     .flex_wrap()
                     .items_baseline()
                     .gap_x(px(0.0))
-                    .children(spans.into_iter().map(|span| {
+                    .children(spans.iter().map(|span| {
                         let mut el = div().text_size(px(14.0)).line_height(px(19.0));
-                        match span.kind {
+                        match &span.kind {
                             RichSpanKind::Plain => {
-                                el = el.text_color(rgb(0xFFFFFF)).child(span.text);
+                                el = el.text_color(rgb(0xFFFFFF)).child(span.text.clone());
                             }
                             RichSpanKind::Bold => {
                                 el = el
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(0xFFFFFF))
-                                    .child(span.text);
+                                    .child(span.text.clone());
                             }
                             RichSpanKind::Italic => {
                                 el = el
                                     .italic()
                                     .text_color(rgb(0xFFFFFF))
-                                    .child(span.text);
+                                    .child(span.text.clone());
                             }
                             RichSpanKind::Underline => {
                                 el = el
                                     .underline()
                                     .text_color(rgb(0xFFFFFF))
-                                    .child(span.text);
+                                    .child(span.text.clone());
                             }
                             RichSpanKind::Strikethrough => {
                                 el = el
                                     .line_through()
                                     .text_color(rgb(0x8A9AA8))
-                                    .child(span.text);
+                                    .child(span.text.clone());
                             }
                             RichSpanKind::Code => {
                                 el = el
@@ -385,14 +471,14 @@ impl TextMessageView {
                                     .py(px(1.0))
                                     .rounded(px(3.0))
                                     .text_color(rgb(0xF8F9FA))
-                                    .child(span.text);
+                                    .child(span.text.clone());
                             }
                             RichSpanKind::Link(_url) => {
                                 el = el
                                     .text_color(rgb(0x40A7E3))
                                     .hover(|s| s.underline())
                                     .cursor_pointer()
-                                    .child(span.text);
+                                    .child(span.text.clone());
                             }
                             RichSpanKind::Spoiler => {
                                 el = el
@@ -400,7 +486,7 @@ impl TextMessageView {
                                     .px(px(4.0))
                                     .rounded(px(3.0))
                                     .text_color(rgb(0x8A9AA8))
-                                    .child(span.text);
+                                    .child(span.text.clone());
                             }
                         }
                         el.into_any_element()

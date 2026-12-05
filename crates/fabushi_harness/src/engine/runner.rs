@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -16,11 +17,8 @@ use crate::engine::dag::{
     AgentMailbox, DagError, DagExecutionPlan, DagTaskNode, DagTaskSpec, DagTaskStatus,
     MailboxMessage, MailboxMessageKind,
 };
-use crate::runtime_core::{
-    Attempt, Delivery, HarnessTurnFence, LineReveal, LineRevealConfig, QueueEffect, QueueEvent,
-    QueueMachine, QueuedPrompt, RunSignals, SessionRunState, StepTiming, Ticket,
-    TurnTpsCalculator,
-};
+pub use crate::engine::session::SessionTurnContext;
+use crate::runtime_core::{RunSignals, SessionRunState, Ticket};
 use crate::security::approval::{ApprovalCheckResult, ApprovalLedger, sanitize_tool_arguments};
 use crate::security::capability::{
     CapabilityError, CapabilityToken, SubagentCapabilityRequest,
@@ -68,64 +66,6 @@ pub struct ToolDispatchOutcome {
     pub hydrated_tool: Option<String>,
 }
 
-/// Per-session runtime state integrating `opencode_core` primitives and hydrated progressive tools.
-pub struct SessionTurnContext {
-    pub fence: HarnessTurnFence,
-    pub queue: QueueMachine,
-    pub reveal: LineReveal,
-    pub step_timings: Vec<StepTiming>,
-    pub active_scenes: HashSet<String>,
-    pub hydrated_tools: HashSet<String>,
-}
-
-impl SessionTurnContext {
-    pub fn new(session_id: impl Into<String>) -> Self {
-        Self {
-            fence: HarnessTurnFence::new(session_id),
-            queue: QueueMachine::new(),
-            reveal: LineReveal::new(LineRevealConfig::default()),
-            step_timings: Vec::new(),
-            active_scenes: HashSet::new(),
-            hydrated_tools: HashSet::new(),
-        }
-    }
-
-    /// Enqueues a user prompt into `opencode_core::QueueMachine` and returns emitted effects.
-    pub fn enqueue_prompt(
-        &mut self,
-        prompt_id: impl Into<String>,
-        text: impl Into<String>,
-        delivery: Delivery,
-        now_ms: u64,
-    ) -> Vec<QueueEffect> {
-        let prompt = QueuedPrompt {
-            id: prompt_id.into(),
-            text: text.into(),
-            delivery,
-            agent: None,
-            model: None,
-            enqueued_at_ms: now_ms,
-        };
-        self.queue.step(QueueEvent::Enqueue { prompt, now_ms })
-    }
-
-    /// Marks the latest queue mutation attempt as succeeded.
-    pub fn confirm_queue_mutation(&mut self, attempt: Attempt) -> Vec<QueueEffect> {
-        self.queue.step(QueueEvent::MutationSucceeded { attempt })
-    }
-
-    /// Feeds a streamed assistant text delta into `LineReveal` and returns the safe visible slice.
-    pub fn push_stream_delta(&mut self, delta: &str, dt_ms: f32) -> &str {
-        self.reveal.push_delta(delta, Some(dt_ms));
-        self.reveal.tick(dt_ms)
-    }
-
-    /// Computes accurate weighted tokens/sec across completed steps via `TurnTpsCalculator`.
-    pub fn compute_turn_tps(&self) -> Option<f64> {
-        TurnTpsCalculator::compute(&self.step_timings)
-    }
-}
-
 /// Isolated execution context handed to each real DAG worker.
 pub struct DagWorkerContext {
     pub run_id: String,
@@ -153,12 +93,15 @@ pub struct DagRunReport {
     pub mailbox_messages: Vec<MailboxMessage>,
 }
 
+const MAX_TRACKED_SESSIONS: usize = 1_024;
+
 /// Unified Fabushi Agent Engine coordinating sessions, progressive tool discovery,
 /// security approvals, and isolated DAG multi-agent runs.
 pub struct FabushiAgentEngine {
     catalog: Mutex<FabushiToolCatalog>,
     approvals: Arc<ApprovalLedger>,
-    sessions: Mutex<HashMap<String, SessionTurnContext>>,
+    sessions: Mutex<HashMap<String, (u64, SessionTurnContext)>>,
+    session_seq: AtomicU64,
     mailbox: Arc<AgentMailbox>,
     worktrees_root: PathBuf,
 }
@@ -173,6 +116,7 @@ impl FabushiAgentEngine {
             catalog: Mutex::new(catalog),
             approvals,
             sessions: Mutex::new(HashMap::new()),
+            session_seq: AtomicU64::new(1),
             mailbox: Arc::new(AgentMailbox::new()),
             worktrees_root: worktrees_root.into(),
         }
@@ -186,16 +130,30 @@ impl FabushiAgentEngine {
         &self.mailbox
     }
 
-    /// Executes a closure against the session's [`SessionTurnContext`], creating it if absent.
+    /// Executes a closure against the session's [`SessionTurnContext`], creating it if absent
+    /// and evicting the oldest idle session when `MAX_TRACKED_SESSIONS` is reached.
     pub fn with_session<R, F>(&self, session_id: &str, f: F) -> R
     where
         F: FnOnce(&mut SessionTurnContext) -> R,
     {
+        let seq = self.session_seq.fetch_add(1, Ordering::Relaxed);
         let mut sessions = self.sessions.lock();
-        let ctx = sessions
+        if !sessions.contains_key(session_id) && sessions.len() >= MAX_TRACKED_SESSIONS {
+            let victim = sessions
+                .iter()
+                .filter(|(_, (_, ctx))| matches!(ctx.fence.state(), SessionRunState::Idle))
+                .min_by_key(|(_, (ts, _))| *ts)
+                .or_else(|| sessions.iter().min_by_key(|(_, (ts, _))| *ts))
+                .map(|(k, _)| k.clone());
+            if let Some(k) = victim {
+                sessions.remove(&k);
+            }
+        }
+        let entry = sessions
             .entry(session_id.to_string())
-            .or_insert_with(|| SessionTurnContext::new(session_id));
-        f(ctx)
+            .or_insert_with(|| (seq, SessionTurnContext::new(session_id)));
+        entry.0 = seq;
+        f(&mut entry.1)
     }
 
     /// Starts a fenced turn using `opencode_core::AttemptCounter` + `SessionRunState`.
@@ -208,20 +166,27 @@ impl FabushiAgentEngine {
         self.with_session(session_id, |ctx| ctx.fence.request_stop(now_ms))
     }
 
-    /// Returns the authoritative [`SessionRunState`] for `session_id`.
+    /// Returns the authoritative [`SessionRunState`] for `session_id` without mutating state.
     pub fn session_state(&self, session_id: &str) -> SessionRunState {
-        self.with_session(session_id, |ctx| ctx.fence.state().clone())
+        self.sessions
+            .lock()
+            .get(session_id)
+            .map(|(_, ctx)| ctx.fence.state().clone())
+            .unwrap_or(SessionRunState::Idle)
     }
 
-    /// Builds the progressive two-tier prompt payload for `session_id`, injecting full JSON
-    /// schemas ONLY for core tools, active scenes, and dynamically hydrated tools.
+    /// Builds the progressive two-tier prompt payload for `session_id` without mutating state.
     pub fn build_session_tool_payload(&self, session_id: &str) -> ToolPromptPayload {
-        let (scenes, hydrated) = self.with_session(session_id, |ctx| {
-            (
-                ctx.active_scenes.iter().cloned().collect::<Vec<_>>(),
-                ctx.hydrated_tools.clone(),
-            )
-        });
+        let (scenes, hydrated) = {
+            let sessions = self.sessions.lock();
+            match sessions.get(session_id) {
+                Some((_, ctx)) => (
+                    ctx.active_scenes.iter().cloned().collect::<Vec<_>>(),
+                    ctx.hydrated_tools.clone(),
+                ),
+                None => (Vec::new(), HashSet::new()),
+            }
+        };
         let scene_refs: Vec<&str> = scenes.iter().map(String::as_str).collect();
         self.catalog
             .lock()
@@ -424,24 +389,35 @@ impl FabushiAgentEngine {
                 let child_cap =
                     parent_capability.derive_child(&SubagentCapabilityRequest::default())?;
 
-                let lease = if node.requires_write {
-                    let slug = format!("{run_id}-{task_id}");
-                    match WorkspaceManager::acquire_git_worktree(
-                        workspace_root,
-                        &self.worktrees_root,
-                        &slug,
-                        node.preferred_branch.as_deref(),
-                        true,
-                    ) {
-                        Ok(wt_lease) => wt_lease,
-                        Err(WorkspaceError::NotAGitRepository { .. }) => {
-                            WorkspaceManager::acquire_temp_sandbox(&slug)?
+                let ws_root_owned = workspace_root.to_path_buf();
+                let wt_root_owned = self.worktrees_root.clone();
+                let slug = format!("{run_id}-{task_id}");
+                let requires_write = node.requires_write;
+                let preferred_branch = node.preferred_branch.clone();
+                let lease = tokio::task::spawn_blocking(move || -> Result<WorkspaceLease, WorkspaceError> {
+                    if requires_write {
+                        match WorkspaceManager::acquire_git_worktree(
+                            &ws_root_owned,
+                            &wt_root_owned,
+                            &slug,
+                            preferred_branch.as_deref(),
+                            true,
+                        ) {
+                            Ok(wt_lease) => Ok(wt_lease),
+                            Err(WorkspaceError::NotAGitRepository { .. }) => {
+                                WorkspaceManager::acquire_temp_sandbox(&slug)
+                            }
+                            Err(err) => Err(err),
                         }
-                        Err(err) => return Err(EngineError::Workspace(err)),
+                    } else {
+                        WorkspaceManager::acquire_read_only_inherit(&ws_root_owned)
                     }
-                } else {
-                    WorkspaceManager::acquire_read_only_inherit(workspace_root)?
-                };
+                })
+                .await
+                .map_err(|e| EngineError::ToolExecutionFailed {
+                    name: "workspace_lease".into(),
+                    reason: format!("blocking workspace task failed: {e}"),
+                })??;
 
                 let mut dep_outputs = BTreeMap::new();
                 for dep in &node.dependencies {
@@ -560,6 +536,7 @@ impl FabushiAgentEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_core::{Delivery, StepTiming};
     use crate::tools::catalog::{ToolDefinition, ToolExposureTier, ToolSource};
     use crate::workspace::WorkspaceLeaseKind;
     use std::process::Command;

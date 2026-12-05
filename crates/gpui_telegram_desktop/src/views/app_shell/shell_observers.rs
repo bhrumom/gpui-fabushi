@@ -3005,7 +3005,6 @@ impl AppShell {
                                             });
                                         }
                                     });
-                                    cx.notify();
                                     still_testing
                                 })
                                 .unwrap_or(false);

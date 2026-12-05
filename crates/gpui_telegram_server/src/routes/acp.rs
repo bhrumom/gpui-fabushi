@@ -155,7 +155,28 @@ pub async fn tasks_create(auth: AuthBearer, State(state): State<Arc<AppState>>, 
         obj.insert("owner_user_id".into(), Value::from(auth.user_id.0));
     }
     let _ = state.db.upsert_acp_task_for_user(auth.user_id.0, &task_id, &val, task.state.as_str());
-    state.task_registry.write().await.insert(task_id.clone(), task.clone());
+    {
+        const MAX_TASK_REGISTRY_ENTRIES: usize = 4_096;
+        let mut tasks = state.task_registry.write().await;
+        if tasks.len() >= MAX_TASK_REGISTRY_ENTRIES && !tasks.contains_key(&task_id) {
+            if let Some(evict) = tasks
+                .iter()
+                .find(|(_, t)| {
+                    matches!(
+                        t.state,
+                        gpui_telegram_agent::tasks::TaskState::Completed
+                            | gpui_telegram_agent::tasks::TaskState::Failed
+                            | gpui_telegram_agent::tasks::TaskState::Cancelled
+                    )
+                })
+                .map(|(k, _)| k.clone())
+                .or_else(|| tasks.keys().next().cloned())
+            {
+                tasks.remove(&evict);
+            }
+        }
+        tasks.insert(task_id.clone(), task.clone());
+    }
     let mut resp = json!({
         "task_id": task_id,
         "owner_user_id": auth.user_id.0,
@@ -242,6 +263,12 @@ pub async fn tasks_approve(auth: AuthBearer, State(state): State<Arc<AppState>>,
         let mut g = gpui_telegram_agent::ApprovalGate::new(gid.clone(), task_id.clone(), "task_approval".into(), "API triggered task approval".into());
         let _ = g.decide(decision.clone());
         let _ = state.db.upsert_approval_gate_for_user(task_owner_uid, &gid, &task_id, Some(decision_str), &serde_json::to_value(&g).unwrap_or(Value::Null));
+        const MAX_APPROVAL_GATE_ENTRIES: usize = 4_096;
+        if gates.len() >= MAX_APPROVAL_GATE_ENTRIES && !gates.contains_key(&gid) {
+            if let Some(evict) = gates.keys().next().cloned() {
+                gates.remove(&evict);
+            }
+        }
         gates.insert(gid.clone(), g);
         gid
     };

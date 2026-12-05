@@ -847,7 +847,8 @@ async fn test_alipay_oauth_simulate_scan_and_atomic_destruction() {
     let json_start: Value = serde_json::from_slice(&body_start).unwrap();
     let attempt_id = json_start["attempt_id"].as_str().unwrap();
 
-    // 2. Simulate scan
+    // 2. Verify simulated scan endpoint is NOT mounted on production router (404),
+    //    then complete the attempt directly through server state for atomic poll testing.
     let sim_body = json!({
         "attempt_id": attempt_id,
         "mock_alipay_user_id": "alipay_scan_user_1",
@@ -860,7 +861,26 @@ async fn test_alipay_oauth_simulate_scan_and_atomic_destruction() {
         .body(Body::from(serde_json::to_vec(&sim_body).unwrap()))
         .unwrap();
     let res_sim = app.clone().oneshot(req_sim).await.unwrap();
-    assert_eq!(res_sim.status(), StatusCode::OK);
+    assert_eq!(res_sim.status(), StatusCode::NOT_FOUND);
+
+    let (user, session, token) = state.session_manager.login_or_register_alipay(
+        "alipay_scan_user_1",
+        "支付宝扫码用户",
+        None,
+        "GPUI Desktop Client",
+    );
+    let session_json = json!({
+        "user_id": user.user_id.raw(),
+        "username": user.username,
+        "first_name": user.first_name,
+        "session_id": session.session_id,
+        "token": token,
+        "expires_at": session.expires_at
+    });
+    state
+        .db
+        .complete_oauth_attempt(attempt_id, &session_json.to_string())
+        .expect("complete oauth attempt in test");
 
     // 3. First poll: completed with session delivery
     let req_poll1 = Request::builder()

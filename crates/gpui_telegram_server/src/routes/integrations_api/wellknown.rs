@@ -16,7 +16,7 @@ use crate::routes::{err_resp, map_telegram_err};
 use crate::server::{AppState, AuthBearer};
 
 use super::store::{derive_credential_key, list_credentials};
-use super::{attach_user_connections, build_http_client, validate_safe_upstream_url};
+use super::{attach_user_connections, validate_safe_upstream_url};
 
 #[derive(Debug, Deserialize)]
 pub struct RegisterWellKnownRequest {
@@ -50,14 +50,33 @@ pub async fn register_wellknown(
             );
         }
     };
-    if let Err(msg) = validate_safe_upstream_url(&normalized, true) {
+    if let Err(msg) = validate_safe_upstream_url(&normalized, state.config.ssrf_allow_private_nets) {
         return err_resp(StatusCode::BAD_REQUEST, "unsafe_wellknown_origin", &msg);
     }
-
-    let client = match build_http_client(Some(&normalized)) {
-        Ok(c) => c,
+    let validated = match crate::security::ssrf::validate_outbound_url(
+        &normalized,
+        state.config.ssrf_allow_private_nets,
+    )
+    .await
+    {
+        Ok(v) => v,
         Err(msg) => {
-            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "http_client_error", &msg);
+            return err_resp(StatusCode::BAD_REQUEST, "unsafe_wellknown_origin", &msg);
+        }
+    };
+    let client = match crate::security::ssrf::ssrf_http_client_for(
+        &validated,
+        false,
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(15),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "http_client_error",
+                &err.to_string(),
+            );
         }
     };
     let env_lookup = |var: &str| std::env::var(var).ok();

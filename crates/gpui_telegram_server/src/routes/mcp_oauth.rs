@@ -21,7 +21,7 @@ use parking_lot::RwLock;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use url::{Host, Url};
 
@@ -414,24 +414,6 @@ pub fn validate_target_resource(raw: Option<&str>, base_url: &str) -> std::resul
     ))
 }
 
-fn is_non_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()
-                || ((v6.segments()[0] & 0xfe00) == 0xfc00)
-                || ((v6.segments()[0] & 0xffc0) == 0xfe80)
-        }
-    }
-}
-
 async fn resolve_oauth_client(
     state: &AppState,
     client_id: &str,
@@ -449,47 +431,40 @@ async fn resolve_oauth_client(
         if parsed.fragment().is_some() || !parsed.username().is_empty() || parsed.password().is_some() {
             return Err("CIMD URL must not contain fragments or userinfo".to_string());
         }
-        match parsed.host() {
-            Some(Host::Domain(d)) => {
-                if d.eq_ignore_ascii_case("localhost") || d.ends_with(".local") || d.ends_with(".internal") {
-                    return Err("CIMD URL cannot point to internal hostnames".to_string());
-                }
-            }
-            Some(Host::Ipv4(ip)) if is_non_public_ip(IpAddr::V4(ip)) => {
-                return Err("CIMD URL cannot point to private/loopback IP".to_string());
-            }
-            Some(Host::Ipv6(ip)) if is_non_public_ip(IpAddr::V6(ip)) => {
-                return Err("CIMD URL cannot point to private/loopback IP".to_string());
-            }
-            None => return Err("CIMD URL missing host".to_string()),
-            _ => {}
-        }
+        // Syntactic check first so offline mode still rejects private/internal hosts deterministically.
+        crate::security::ssrf::validate_url_syntax(trimmed, state.config.ssrf_allow_private_nets)
+            .map_err(|e| format!("CIMD URL blocked by SSRF policy: {e}"))?;
 
         if cfg!(test) || std::env::var_os("GPUI_OFFLINE_TEST").is_some() {
             return Err("Unknown CIMD client in offline mode".to_string());
         }
 
-        let client = reqwest::Client::builder()
-            .user_agent("Fabushi-MCP-OAuth/1.0")
-            .timeout(std::time::Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| format!("HTTP client error: {e}"))?;
+        // Full DNS-resolved SSRF validation + DNS-pinned client (defeats DNS rebinding & redirect SSRF).
+        let validated = crate::security::ssrf::validate_outbound_url(
+            trimmed,
+            state.config.ssrf_allow_private_nets,
+        )
+        .await
+        .map_err(|e| format!("CIMD URL blocked by SSRF policy: {e}"))?;
+        let client = crate::security::ssrf::ssrf_http_client_for(
+            &validated,
+            false,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(5),
+        )
+        .map_err(|e| format!("HTTP client error: {e}"))?;
         let resp = client
             .get(trimmed)
+            .header(axum::http::header::USER_AGENT, "Fabushi-MCP-OAuth/1.0")
             .send()
             .await
             .map_err(|e| format!("Failed fetching CIMD metadata: {e}"))?;
         if !resp.status().is_success() {
             return Err(format!("CIMD endpoint returned HTTP {}", resp.status()));
         }
-        let body = resp
-            .bytes()
+        let body = crate::security::ssrf::read_response_bytes_bounded(resp, 64 * 1024)
             .await
-            .map_err(|e| format!("Failed reading CIMD body: {e}"))?;
-        if body.len() > 64 * 1024 {
-            return Err("CIMD metadata document exceeds 64KB limit".to_string());
-        }
+            .map_err(|_| "CIMD metadata document exceeds 64KB limit".to_string())?;
         let meta: Value = serde_json::from_slice(&body)
             .map_err(|e| format!("Malformed CIMD JSON document: {e}"))?;
         let doc_cid = meta.get("client_id").and_then(|v| v.as_str()).unwrap_or("");

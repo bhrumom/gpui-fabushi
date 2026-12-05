@@ -7,6 +7,7 @@
 //!   and a 14-day tombstoned Re-Add Guard preventing forgotten facts from silently reappearing.
 //! - **L3 Cross-Session Transcript Search**: full-text CJK/ASCII search across prior sessions.
 
+mod fts;
 pub mod service;
 
 pub use service::{

@@ -9,13 +9,16 @@
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use reqwest::header::{HeaderMap, LOCATION, USER_AGENT};
+use reqwest::header::{HeaderMap, USER_AGENT};
 use reqwest::redirect::Policy as RedirectPolicy;
 use reqwest::{Client, StatusCode};
 use thiserror::Error;
 use url::Url;
+
+use crate::security::http_client::{SafeHttpClient, SafePublicDnsResolver};
 
 const DEFAULT_MAX_REDIRECTS: usize = 5;
 const DEFAULT_TIMEOUT_SECS: u64 = 15;
@@ -92,15 +95,30 @@ pub struct SafeHttpResponse {
 #[derive(Debug, Clone, Default)]
 pub struct SafeHttpPolicy {
     config: SafeHttpConfig,
+    pooled_client: Arc<OnceLock<Result<SafeHttpClient, String>>>,
 }
 
 impl SafeHttpPolicy {
     pub fn new(config: SafeHttpConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            pooled_client: Arc::new(OnceLock::new()),
+        }
     }
 
     pub fn config(&self) -> &SafeHttpConfig {
         &self.config
+    }
+
+    /// Returns (or lazily initializes) the connection-pooled [`SafeHttpClient`] for this policy.
+    pub fn pooled_client(&self) -> Result<&SafeHttpClient, HttpPolicyError> {
+        match self
+            .pooled_client
+            .get_or_init(|| SafeHttpClient::new(self.config.clone()).map_err(|e| e.to_string()))
+        {
+            Ok(client) => Ok(client),
+            Err(reason) => Err(HttpPolicyError::ClientBuild(reason.clone())),
+        }
     }
 
     /// Statically validates URL syntax, scheme (`http`/`https`), absence of credentials,
@@ -205,7 +223,7 @@ impl SafeHttpPolicy {
         })
     }
 
-    /// Builds a `reqwest::Client` with automatic redirects strictly disabled.
+    /// Builds a `reqwest::Client` with automatic redirects disabled and connect-time public-IP DNS validation.
     pub fn build_no_redirect_client(&self) -> Result<Client, HttpPolicyError> {
         let mut default_headers = HeaderMap::new();
         if let Ok(ua) = self.config.user_agent.parse() {
@@ -213,6 +231,8 @@ impl SafeHttpPolicy {
         }
         Client::builder()
             .redirect(RedirectPolicy::none())
+            .dns_resolver(Arc::new(SafePublicDnsResolver))
+            .connect_timeout(self.config.timeout.min(Duration::from_secs(10)))
             .timeout(self.config.timeout)
             .default_headers(default_headers)
             .build()
@@ -231,6 +251,7 @@ impl SafeHttpPolicy {
         }
         let mut builder = Client::builder()
             .redirect(RedirectPolicy::none())
+            .connect_timeout(self.config.timeout.min(Duration::from_secs(10)))
             .timeout(self.config.timeout)
             .default_headers(default_headers);
         if endpoint.host.parse::<IpAddr>().is_err() && !endpoint.resolved_addrs.is_empty() {
@@ -241,76 +262,11 @@ impl SafeHttpPolicy {
             .map_err(|e| HttpPolicyError::ClientBuild(e.to_string()))
     }
 
-    /// Performs an SSRF-safe HTTP GET with per-hop URL + DNS re-validation on every 3xx redirect
-    /// and bounded streaming body collection.
+    /// Performs an SSRF-safe pooled HTTP GET with per-hop URL + DNS re-validation on every 3xx
+    /// redirect and bounded streaming body collection.
     pub async fn safe_get(&self, raw_url: &str) -> Result<SafeHttpResponse, HttpPolicyError> {
-        let mut current_url = raw_url.trim().to_string();
-        let mut redirects_followed = 0usize;
-
-        loop {
-            let endpoint = self.validate_url_and_resolved_ips(&current_url).await?;
-            let client = self.build_pinned_no_redirect_client(&endpoint)?;
-            let mut resp = client
-                .get(endpoint.url.clone())
-                .send()
-                .await
-                .map_err(|e| HttpPolicyError::RequestFailed(e.to_string()))?;
-
-            let status = resp.status();
-            if is_redirect_status(status) {
-                if redirects_followed >= self.config.max_redirects {
-                    return Err(HttpPolicyError::TooManyRedirects {
-                        max_redirects: self.config.max_redirects,
-                    });
-                }
-                let location = resp
-                    .headers()
-                    .get(LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                    .ok_or(HttpPolicyError::InvalidRedirectLocation {
-                        status: status.as_u16(),
-                    })?;
-                let next_url = Self::resolve_and_validate_redirect(&endpoint.url, location)?;
-                current_url = next_url.into();
-                redirects_followed += 1;
-                continue;
-            }
-
-            let headers = resp.headers().clone();
-            let mut body = Vec::new();
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| HttpPolicyError::RequestFailed(e.to_string()))?
-            {
-                if body.len().saturating_add(chunk.len()) > self.config.max_response_bytes {
-                    return Err(HttpPolicyError::ResponseTooLarge {
-                        max_bytes: self.config.max_response_bytes,
-                    });
-                }
-                body.extend_from_slice(&chunk);
-            }
-
-            return Ok(SafeHttpResponse {
-                final_url: endpoint.url,
-                status,
-                headers,
-                body,
-                redirects_followed,
-            });
-        }
+        self.pooled_client()?.get(raw_url).await
     }
-}
-
-fn is_redirect_status(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::MOVED_PERMANENTLY
-            | StatusCode::FOUND
-            | StatusCode::SEE_OTHER
-            | StatusCode::TEMPORARY_REDIRECT
-            | StatusCode::PERMANENT_REDIRECT
-    )
 }
 
 /// Escape-resistant wrapper enclosing untrusted external or tool output with a random nonce.

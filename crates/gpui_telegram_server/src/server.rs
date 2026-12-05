@@ -349,12 +349,13 @@ impl AppState {
         self.fabushi_bots.core_engine()
     }
 
-    /// Canonical accessor returning a strictly account-isolated Fabushi agent core for `user_id`.
-    pub fn harness_agent_for_user(
+    /// Canonical fallible accessor returning a strictly account-isolated Fabushi agent core
+    /// for `user_id`, returning HTTP 503 on initialization failure instead of panicking.
+    pub fn try_harness_agent_for_user(
         &self,
         user_id: UserId,
-    ) -> Arc<gpui_telegram_agent::hermes::HermesEngine> {
-        self.harness.agent_for_user(
+    ) -> Result<Arc<gpui_telegram_agent::hermes::HermesEngine>, Response> {
+        self.harness.try_agent_for_user(
             user_id,
             &self.config.default_agent_model,
             self.computers.clone(),
@@ -362,16 +363,6 @@ impl AppState {
             Arc::clone(&self.permission_dock),
             Arc::clone(&self.mcp_registry),
         )
-    }
-
-    /// Returns a strictly account-isolated core agent instance for `user_id` so unscoped
-    /// studio calls (`bot_id == None`: Kanban, Memory, Soul, Skills, Toolsets, Processes)
-    /// never leak across accounts. Delegates to [`FabushiHarnessService`].
-    pub fn hermes_core_for_user(
-        &self,
-        user_id: UserId,
-    ) -> Arc<gpui_telegram_agent::hermes::HermesEngine> {
-        self.harness_agent_for_user(user_id)
     }
 
     /// Canonical accessor returning a strictly account-isolated Fabushi workspace context
@@ -460,6 +451,7 @@ impl AppState {
         let computers = Arc::new(crate::routes::computers::ComputerControlService::new(
             db.clone(),
         ));
+        computers.set_ssrf_allow_private_nets(config.ssrf_allow_private_nets);
         let tailnet = Arc::new(crate::routes::tailnet::TailnetCoordService::new(
             db.clone(),
         ));
@@ -1411,6 +1403,16 @@ pub fn build_router() -> Router {
 }
 
 /// Build the production Axum router mounting all public, protected, and WebSocket routes
+#[cfg(test)]
+fn alipay_test_only_router() -> Router<Arc<AppState>> {
+    Router::new().route("/api/v1/auth/alipay/simulate-scan", post(auth_alipay_simulate_scan))
+}
+
+#[cfg(not(test))]
+fn alipay_test_only_router() -> Router<Arc<AppState>> {
+    Router::new()
+}
+
 pub fn build_router_with_state(state: Arc<AppState>) -> Router {
     use crate::routes;
 
@@ -1491,7 +1493,7 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .route("/api/v1/auth/alipay/start", post(auth_alipay_start))
         .route("/api/v1/auth/alipay/poll/{attempt_id}", get(auth_alipay_poll))
         .route("/api/v1/auth/alipay/callback", post(auth_alipay_callback).get(auth_alipay_callback))
-        .route("/api/v1/auth/alipay/simulate-scan", post(auth_alipay_simulate_scan))
+        .merge(alipay_test_only_router())
         .route("/api/v1/auth/alipay/portal", get(auth_alipay_portal))
         .route("/api/v1/auth/alipay/login", post(auth_alipay_direct_login))
         .route("/api/v1/auth/alipay/sdk-login", post(auth_alipay_direct_login))
@@ -2361,37 +2363,67 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
 // Public Route Handlers & Production Observability Middleware
 // ============================================================================
 
-fn extract_client_ip(req: &axum::http::Request<axum::body::Body>) -> String {
-    let headers = req.headers();
-    if let Some(ip) = headers
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return ip.to_string();
-    }
-    if let Some(xff) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
-            return first.to_string();
+fn is_trusted_proxy_peer(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || ((v6.segments()[0] & 0xfe00) == 0xfc00)
         }
     }
-    if let Some(ip) = headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return ip.to_string();
-    }
-    if let Some(ci) = req
+}
+
+fn extract_client_ip(req: &axum::http::Request<axum::body::Body>) -> String {
+    let peer_ip = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-    {
-        return ci.0.ip().to_string();
+        .map(|ci| ci.0.ip());
+    let trust_proxy_env = std::env::var("FABUSHI_TRUST_PROXY_HEADERS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let trust_forwarded = match peer_ip {
+        Some(ip) => trust_proxy_env || is_trusted_proxy_peer(ip),
+        // In unit/integration oneshot routers without ConnectInfo, honor headers only if configured or fallback to "local".
+        None => trust_proxy_env,
+    };
+
+    if trust_forwarded {
+        let headers = req.headers();
+        if let Some(ip) = headers
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return ip.to_string();
+        }
+        if let Some(xff) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+        {
+            // Take the right-most untrusted client hop when behind a single trusted reverse proxy,
+            // falling back to the left-most entry when all hops are internal.
+            if let Some(hop) = xff
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .rev()
+                .find(|s| s.parse::<std::net::IpAddr>().map(|ip| !is_trusted_proxy_peer(ip)).unwrap_or(true))
+                .or_else(|| xff.split(',').map(str::trim).find(|s| !s.is_empty()))
+            {
+                return hop.to_string();
+            }
+        }
+        if let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return ip.to_string();
+        }
+    }
+    if let Some(ip) = peer_ip {
+        return ip.to_string();
     }
     "local".to_string()
 }
@@ -2719,13 +2751,27 @@ async fn auth_register(
     }
 
     // Register user in memory (for v2, hashes `auth_verifier_b64`, never raw password)
-    match state.session_manager.register(
-        username_clean,
-        &resolved_auth.secret_to_hash,
-        &req.first_name,
-        req.last_name.clone(),
-        &req.device_name,
-    ) {
+    let sm = Arc::clone(&state.session_manager);
+    let username_bg = username_clean.to_string();
+    let secret_bg = resolved_auth.secret_to_hash.clone();
+    let first_bg = req.first_name.clone();
+    let last_bg = req.last_name.clone();
+    let dev_bg = req.device_name.clone();
+    let reg_result = match tokio::task::spawn_blocking(move || {
+        sm.register(&username_bg, &secret_bg, &first_bg, last_bg, &dev_bg)
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "internal_error", "message": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    match reg_result {
         Ok((user, session, token)) => {
             // Persist user record to SQLite database
             let now_ms = user.created_at.timestamp_millis();
@@ -2876,23 +2922,27 @@ async fn auth_login(State(state): State<Arc<AppState>>, Json(req): Json<LoginReq
     // 1. Check authoritative SQLite user store first (supports username or email & multi-node login)
     match state.db.get_user_split_key_auth_by_identifier(&req.username) {
         Ok(Some(db_user)) => {
-            let verified = if db_user.auth_version == 2 {
-                let verifier_opt = req
-                    .auth_verifier_b64
+            let verify_pair: Option<(String, String)> = if db_user.auth_version == 2 {
+                req.auth_verifier_b64
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                match (verifier_opt, db_user.password_hash.as_deref()) {
-                    (Some(verifier), Some(hash)) => crate::auth::verify_password(verifier, hash),
-                    _ => false,
-                }
+                    .filter(|s| !s.is_empty())
+                    .and_then(|v| db_user.password_hash.as_deref().map(|h| (v.to_string(), h.to_string())))
+            } else if !req.password.is_empty() {
+                db_user
+                    .password_hash
+                    .as_deref()
+                    .map(|h| (req.password.clone(), h.to_string()))
             } else {
-                match db_user.password_hash.as_deref() {
-                    Some(hash) if !req.password.is_empty() => {
-                        crate::auth::verify_password(&req.password, hash)
-                    }
-                    _ => false,
-                }
+                None
+            };
+            let verified = match verify_pair {
+                Some((secret, hash)) => tokio::task::spawn_blocking(move || {
+                    crate::auth::verify_password(&secret, &hash)
+                })
+                .await
+                .unwrap_or(false),
+                None => false,
             };
 
             if verified {
@@ -2990,10 +3040,21 @@ async fn auth_login(State(state): State<Arc<AppState>>, Json(req): Json<LoginReq
     }
 
     // 2. Fallback to in-memory session manager (legacy in-memory-only unit test users)
-    match state
-        .session_manager
-        .login(&req.username, &req.password, &req.device_name)
-    {
+    let sm = Arc::clone(&state.session_manager);
+    let u_bg = req.username.clone();
+    let p_bg = req.password.clone();
+    let d_bg = req.device_name.clone();
+    let login_res = match tokio::task::spawn_blocking(move || sm.login(&u_bg, &p_bg, &d_bg)).await {
+        Ok(res) => res,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "internal_error", "message": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    match login_res {
         Ok((user, session, token)) => {
             if let Ok(tfa) = state.db.get_two_factor_status(user.user_id) {
                 if tfa.has_password {
@@ -3392,14 +3453,36 @@ async fn auth_email_register(
 
     let _ = state.db.delete_email_challenge(&challenge.challenge_id);
 
-    match state.session_manager.register_with_email(
-        &email_clean,
-        username_clean,
-        &resolved_auth.secret_to_hash,
-        &req.first_name,
-        req.last_name.clone(),
-        &req.device_name,
-    ) {
+    let sm = Arc::clone(&state.session_manager);
+    let email_bg = email_clean.clone();
+    let username_bg = username_clean.to_string();
+    let secret_bg = resolved_auth.secret_to_hash.clone();
+    let first_bg = req.first_name.clone();
+    let last_bg = req.last_name.clone();
+    let dev_bg = req.device_name.clone();
+    let reg_result = match tokio::task::spawn_blocking(move || {
+        sm.register_with_email(
+            &email_bg,
+            &username_bg,
+            &secret_bg,
+            &first_bg,
+            last_bg,
+            &dev_bg,
+        )
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "internal_error", "message": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    match reg_result {
         Ok((user, session, token)) => {
             let now_ms = user.created_at.timestamp_millis();
             let db_user = crate::db::schema::UserRecord {
@@ -3675,6 +3758,9 @@ async fn auth_alipay_start(
         auth_url = upstream_url;
         state_token = upstream_state;
         let mut map = state.alipay_upstream_attempts.write();
+        if map.len() >= 4_096 {
+            map.clear();
+        }
         map.insert(attempt_id.clone(), upstream_id.clone());
         map.insert(state_token.clone(), upstream_id);
     }
@@ -3989,6 +4075,7 @@ async fn auth_alipay_callback(
         .into_response()
 }
 
+#[cfg(test)]
 async fn auth_alipay_simulate_scan(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AlipaySimulateScanRequest>,
@@ -4080,6 +4167,9 @@ async fn auth_alipay_login_url(
         auth_url = upstream_url;
         state_token = upstream_state;
         let mut map = state.alipay_upstream_attempts.write();
+        if map.len() >= 4_096 {
+            map.clear();
+        }
         map.insert(attempt_id.clone(), upstream_id.clone());
         map.insert(state_token.clone(), upstream_id);
     }
@@ -7891,23 +7981,31 @@ async fn alipay_notify(
         );
     }
 
-    if let Some(trade_status) = params
+    let trade_status = match params
         .get("trade_status")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
-        match trade_status {
-            "TRADE_SUCCESS" | "TRADE_FINISHED" => {}
-            "WAIT_BUYER_PAY" | "TRADE_CLOSED" => {
-                return (StatusCode::OK, "success").into_response();
-            }
-            _ => {
-                return crate::routes::err_resp(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_trade_status",
-                    "Unsupported trade_status",
-                );
-            }
+        Some(ts) => ts,
+        None => {
+            return crate::routes::err_resp(
+                StatusCode::BAD_REQUEST,
+                "missing_trade_status",
+                "Missing required trade_status",
+            );
+        }
+    };
+    match trade_status {
+        "TRADE_SUCCESS" | "TRADE_FINISHED" => {}
+        "WAIT_BUYER_PAY" | "TRADE_CLOSED" => {
+            return (StatusCode::OK, "success").into_response();
+        }
+        _ => {
+            return crate::routes::err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_trade_status",
+                "Unsupported trade_status",
+            );
         }
     }
 
@@ -9123,7 +9221,13 @@ async fn talk_barge_in(
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    const MAX_TALK_SESSIONS: usize = 1_024;
     let mut sessions = state.talk_sessions.write();
+    if sessions.len() >= MAX_TALK_SESSIONS && !sessions.contains_key(&sid) {
+        if let Some(evict) = sessions.keys().next().cloned() {
+            sessions.remove(&evict);
+        }
+    }
     let coord = sessions.entry(sid.clone()).or_insert_with(|| {
         let mut c = gpui_telegram_agent::TalkCoordinator::new();
         c.session_id = sid.clone();
@@ -9161,7 +9265,13 @@ async fn talk_audio_enqueue(
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    const MAX_TALK_SESSIONS: usize = 1_024;
     let mut sessions = state.talk_sessions.write();
+    if sessions.len() >= MAX_TALK_SESSIONS && !sessions.contains_key(&sid) {
+        if let Some(evict) = sessions.keys().next().cloned() {
+            sessions.remove(&evict);
+        }
+    }
     let coord = sessions.entry(sid.clone()).or_insert_with(|| {
         let mut c = gpui_telegram_agent::TalkCoordinator::new();
         c.session_id = sid.clone();

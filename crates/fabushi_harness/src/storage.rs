@@ -14,93 +14,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
-use opencode_core::enforce_owner_only_0600;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use crate::atomic_io::write_file_atomic;
+use crate::atomic_io::harden_sqlite_permissions;
+use crate::storage_pool::{
+    WalReaderPool, configure_connection, prefix_range_upper_bound, run_migrations,
+};
+
 /// Current schema version tracked via SQLite `PRAGMA user_version`.
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
-
-struct SchemaMigration {
-    version: u32,
-    sql: &'static str,
-}
-
-const MIGRATIONS: &[SchemaMigration] = &[
-    SchemaMigration {
-        version: 1,
-        sql: "
-            CREATE TABLE IF NOT EXISTS harness_tasks (
-                task_id TEXT PRIMARY KEY,
-                session_id TEXT NOT NULL,
-                status TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                recovery_note TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_harness_tasks_status
-                ON harness_tasks(status);
-            CREATE INDEX IF NOT EXISTS idx_harness_tasks_session
-                ON harness_tasks(session_id);
-
-            CREATE TABLE IF NOT EXISTS idempotency_receipts (
-                caller_scope TEXT NOT NULL,
-                request_id TEXT NOT NULL,
-                status TEXT NOT NULL,
-                response_json TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (caller_scope, request_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_idempotency_status
-                ON idempotency_receipts(status);
-
-            CREATE TABLE IF NOT EXISTS kv_state (
-                key TEXT PRIMARY KEY,
-                value_json TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-        ",
-    },
-    SchemaMigration {
-        version: 2,
-        sql: "
-            CREATE TABLE IF NOT EXISTS scheduled_jobs (
-                job_id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                schedule_json TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                next_run_at_ms INTEGER,
-                lease_owner TEXT,
-                lease_until_ms INTEGER,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_next_run
-                ON scheduled_jobs(enabled, next_run_at_ms);
-
-            CREATE TABLE IF NOT EXISTS job_runs (
-                run_id TEXT PRIMARY KEY,
-                job_id TEXT NOT NULL,
-                status TEXT NOT NULL,
-                started_at_ms INTEGER NOT NULL,
-                finished_at_ms INTEGER,
-                error TEXT,
-                output_json TEXT,
-                FOREIGN KEY(job_id) REFERENCES scheduled_jobs(job_id) ON DELETE CASCADE
-            );
-            CREATE INDEX IF NOT EXISTS idx_job_runs_status
-                ON job_runs(status);
-            CREATE INDEX IF NOT EXISTS idx_job_runs_job_id
-                ON job_runs(job_id);
-        ",
-    },
-];
 
 /// Errors produced by [`FabushiStateDb`].
 #[derive(Debug, Error)]
@@ -196,17 +123,18 @@ impl<T> IdempotentOutcome<T> {
 }
 
 /// Unified WAL SQLite state store with 0600 permissions, versioned migrations, crash recovery,
-/// and atomic idempotency.
+/// concurrent read-only WAL reader pool, and atomic idempotency.
 pub struct FabushiStateDb {
     path: PathBuf,
     conn: Mutex<Connection>,
+    reader_pool: WalReaderPool,
     key_gates: Mutex<HashMap<(String, String), Arc<Mutex<()>>>>,
     startup_recovery: CrashRecoveryReport,
 }
 
 impl FabushiStateDb {
     /// Opens (or initializes) `fabushi_state.db`, applies versioned migrations, hardens file
-    /// permissions to `0600`, and recovers any crashed `in_progress` tasks.
+    /// permissions to `0600` (including `-wal`/`-shm` sidecars), and recovers crashed rows.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let (db, _) = Self::open_with_recovery(path)?;
         Ok(db)
@@ -231,9 +159,11 @@ impl FabushiStateDb {
         let report = recover_crashed_rows(&mut conn)?;
         harden_permissions(&path)?;
 
+        let reader_pool = WalReaderPool::new(path.clone());
         let db = Self {
             path,
             conn: Mutex::new(conn),
+            reader_pool,
             key_gates: Mutex::new(HashMap::new()),
             startup_recovery: report.clone(),
         };
@@ -249,15 +179,17 @@ impl FabushiStateDb {
     }
 
     pub fn schema_version(&self) -> Result<u32, StorageError> {
-        let conn = self.conn.lock();
-        let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        Ok(version)
+        self.with_reader(|conn| {
+            let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            Ok(version)
+        })
     }
 
     pub fn journal_mode(&self) -> Result<String, StorageError> {
-        let conn = self.conn.lock();
-        let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
-        Ok(mode)
+        self.with_reader(|conn| {
+            let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+            Ok(mode)
+        })
     }
 
     /// Explicitly runs crash recovery for any stale `in_progress` tasks and `in_flight` receipts.
@@ -276,7 +208,7 @@ impl FabushiStateDb {
     ) -> Result<(), StorageError> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock();
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO harness_tasks (task_id, session_id, status, payload_json, recovery_note, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?5)
              ON CONFLICT(task_id) DO UPDATE SET
@@ -284,20 +216,20 @@ impl FabushiStateDb {
                status = excluded.status,
                payload_json = excluded.payload_json,
                updated_at = excluded.updated_at",
-            params![task_id, session_id, status.as_str(), payload_json, now],
         )?;
+        stmt.execute(params![task_id, session_id, status.as_str(), payload_json, now])?;
         Ok(())
     }
 
-    /// Fetches a task record by ID.
+    /// Fetches a task record by ID using the concurrent read-only WAL reader pool.
     pub fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>, StorageError> {
-        let conn = self.conn.lock();
-        let row = conn
-            .query_row(
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
                 "SELECT task_id, session_id, status, payload_json, recovery_note, created_at, updated_at
                  FROM harness_tasks WHERE task_id = ?1",
-                params![task_id],
-                |r| {
+            )?;
+            let row = stmt
+                .query_row(params![task_id], |r| {
                     let status_raw: String = r.get(2)?;
                     Ok(TaskRecord {
                         task_id: r.get(0)?,
@@ -308,18 +240,14 @@ impl FabushiStateDb {
                         created_at: r.get(5)?,
                         updated_at: r.get(6)?,
                     })
-                },
-            )
-            .optional()?;
-        Ok(row)
+                })
+                .optional()?;
+            Ok(row)
+        })
     }
 
     /// Executes `op(&tx)` and commits its idempotency receipt inside a single SQLite `IMMEDIATE`
     /// transaction, completely eliminating check-then-act TOCTOU races.
-    ///
-    /// - If `(caller_scope, request_id)` already has a committed receipt, returns
-    ///   [`IdempotentOutcome::Replayed`] without invoking `op`.
-    /// - If `op` fails, the entire SQLite transaction rolls back so callers may safely retry.
     pub fn execute_idempotent_tx<T, F>(
         &self,
         caller_scope: &str,
@@ -339,16 +267,16 @@ impl FabushiStateDb {
         let mut conn = self.conn.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        if let Some(cached_json) = tx
-            .query_row(
+        let cached_opt = {
+            let mut stmt = tx.prepare_cached(
                 "SELECT response_json FROM idempotency_receipts
                  WHERE caller_scope = ?1 AND request_id = ?2 AND status = 'committed'",
-                params![scope, req_id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten()
-        {
+            )?;
+            stmt.query_row(params![scope, req_id], |row| row.get::<_, Option<String>>(0))
+                .optional()?
+                .flatten()
+        };
+        if let Some(cached_json) = cached_opt {
             let value: T = serde_json::from_str(&cached_json)?;
             return Ok(IdempotentOutcome::Replayed(value));
         }
@@ -356,22 +284,23 @@ impl FabushiStateDb {
         let result = op(&tx).map_err(StorageError::OperationFailed)?;
         let encoded = serde_json::to_string(&result)?;
         let now = Utc::now().to_rfc3339();
-        tx.execute(
-            "INSERT INTO idempotency_receipts (caller_scope, request_id, status, response_json, created_at, updated_at)
-             VALUES (?1, ?2, 'committed', ?3, ?4, ?4)
-             ON CONFLICT(caller_scope, request_id) DO UPDATE SET
-               status = 'committed',
-               response_json = excluded.response_json,
-               updated_at = excluded.updated_at",
-            params![scope, req_id, encoded, now],
-        )?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO idempotency_receipts (caller_scope, request_id, status, response_json, created_at, updated_at)
+                 VALUES (?1, ?2, 'committed', ?3, ?4, ?4)
+                 ON CONFLICT(caller_scope, request_id) DO UPDATE SET
+                   status = 'committed',
+                   response_json = excluded.response_json,
+                   updated_at = excluded.updated_at",
+            )?;
+            stmt.execute(params![scope, req_id, encoded, now])?;
+        }
         tx.commit()?;
         Ok(IdempotentOutcome::Executed(result))
     }
 
     /// Executes an external side-effecting closure guarded by a per-key gate and a durable
-    /// `in_flight` reservation row, ensuring concurrent calls for the same `(caller_scope, request_id)`
-    /// execute `op` strictly once without holding the global SQLite connection lock during `op`.
+    /// `in_flight` reservation row, evicting idle per-key gates automatically on completion.
     pub fn execute_idempotent_gated<T, F>(
         &self,
         caller_scope: &str,
@@ -388,35 +317,59 @@ impl FabushiStateDb {
             return Err(StorageError::InvalidIdempotencyKey);
         }
 
-        let key_lock = self.gate_for(scope, req_id);
-        let _key_guard = key_lock.lock();
+        let gate_key = (scope.to_string(), req_id.to_string());
+        // Declared BEFORE `_key_guard` so `_key_guard` drops first, then `_evict` prunes idle gates.
+        struct KeyGateEvict<'a> {
+            gates: &'a Mutex<HashMap<(String, String), Arc<Mutex<()>>>>,
+            key: (String, String),
+            gate: Arc<Mutex<()>>,
+        }
+        impl Drop for KeyGateEvict<'_> {
+            fn drop(&mut self) {
+                let mut map = self.gates.lock();
+                if map
+                    .get(&self.key)
+                    .is_some_and(|arc| Arc::ptr_eq(arc, &self.gate) && Arc::strong_count(arc) == 2)
+                {
+                    map.remove(&self.key);
+                }
+            }
+        }
+        let _evict = KeyGateEvict {
+            gates: &self.key_gates,
+            gate: self.gate_for(&gate_key),
+            key: gate_key,
+        };
+        let _key_guard = _evict.gate.lock();
 
         // Phase 1: check committed receipt or atomically reserve `in_flight` slot.
         {
             let mut conn = self.conn.lock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if let Some(cached_json) = tx
-                .query_row(
+            let cached_opt = {
+                let mut stmt = tx.prepare_cached(
                     "SELECT response_json FROM idempotency_receipts
                      WHERE caller_scope = ?1 AND request_id = ?2 AND status = 'committed'",
-                    params![scope, req_id],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .optional()?
-                .flatten()
-            {
+                )?;
+                stmt.query_row(params![scope, req_id], |row| row.get::<_, Option<String>>(0))
+                    .optional()?
+                    .flatten()
+            };
+            if let Some(cached_json) = cached_opt {
                 let value: T = serde_json::from_str(&cached_json)?;
                 return Ok(IdempotentOutcome::Replayed(value));
             }
             let now = Utc::now().to_rfc3339();
-            tx.execute(
-                "INSERT INTO idempotency_receipts (caller_scope, request_id, status, response_json, created_at, updated_at)
-                 VALUES (?1, ?2, 'in_flight', NULL, ?3, ?3)
-                 ON CONFLICT(caller_scope, request_id) DO UPDATE SET
-                   status = 'in_flight',
-                   updated_at = excluded.updated_at",
-                params![scope, req_id, now],
-            )?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO idempotency_receipts (caller_scope, request_id, status, response_json, created_at, updated_at)
+                     VALUES (?1, ?2, 'in_flight', NULL, ?3, ?3)
+                     ON CONFLICT(caller_scope, request_id) DO UPDATE SET
+                       status = 'in_flight',
+                       updated_at = excluded.updated_at",
+                )?;
+                stmt.execute(params![scope, req_id, now])?;
+            }
             tx.commit()?;
         }
 
@@ -427,23 +380,25 @@ impl FabushiStateDb {
                 let now = Utc::now().to_rfc3339();
                 let mut conn = self.conn.lock();
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                tx.execute(
-                    "UPDATE idempotency_receipts
-                     SET status = 'committed', response_json = ?3, updated_at = ?4
-                     WHERE caller_scope = ?1 AND request_id = ?2",
-                    params![scope, req_id, encoded, now],
-                )?;
+                {
+                    let mut stmt = tx.prepare_cached(
+                        "UPDATE idempotency_receipts
+                         SET status = 'committed', response_json = ?3, updated_at = ?4
+                         WHERE caller_scope = ?1 AND request_id = ?2",
+                    )?;
+                    stmt.execute(params![scope, req_id, encoded, now])?;
+                }
                 tx.commit()?;
                 Ok(IdempotentOutcome::Executed(result))
             }
             Err(err) => {
-                // Clean up `in_flight` reservation so caller may retry safely.
                 let conn = self.conn.lock();
-                let _ = conn.execute(
+                if let Ok(mut stmt) = conn.prepare_cached(
                     "DELETE FROM idempotency_receipts
                      WHERE caller_scope = ?1 AND request_id = ?2 AND status = 'in_flight'",
-                    params![scope, req_id],
-                );
+                ) {
+                    let _ = stmt.execute(params![scope, req_id]);
+                }
                 Err(StorageError::OperationFailed(err))
             }
         }
@@ -453,52 +408,78 @@ impl FabushiStateDb {
     pub fn kv_set(&self, key: &str, value_json: &str) -> Result<(), StorageError> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock();
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO kv_state (key, value_json, updated_at)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET
                value_json = excluded.value_json,
                updated_at = excluded.updated_at",
-            params![key, value_json, now],
         )?;
+        stmt.execute(params![key, value_json, now])?;
         Ok(())
     }
 
-    /// Reads a JSON value from `kv_state`.
+    /// Reads a JSON value from `kv_state` using the concurrent WAL reader pool.
     pub fn kv_get(&self, key: &str) -> Result<Option<String>, StorageError> {
-        let conn = self.conn.lock();
-        let value = conn
-            .query_row(
-                "SELECT value_json FROM kv_state WHERE key = ?1",
-                params![key],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        Ok(value)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached("SELECT value_json FROM kv_state WHERE key = ?1")?;
+            let value = stmt
+                .query_row(params![key], |row| row.get::<_, String>(0))
+                .optional()?;
+            Ok(value)
+        })
     }
 
     /// Deletes a key from `kv_state`.
     pub fn kv_delete(&self, key: &str) -> Result<bool, StorageError> {
         let conn = self.conn.lock();
-        let affected = conn.execute("DELETE FROM kv_state WHERE key = ?1", params![key])?;
+        let mut stmt = conn.prepare_cached("DELETE FROM kv_state WHERE key = ?1")?;
+        let affected = stmt.execute(params![key])?;
         Ok(affected > 0)
     }
 
-    /// Lists all `(key, value_json)` rows whose key starts with `prefix`.
+    /// Lists all `(key, value_json)` rows whose key starts with `prefix` via an exact
+    /// B-tree primary-key range scan (`key >= ?1 AND key < ?2`), immune to SQL `LIKE` wildcards.
     pub fn kv_list_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, StorageError> {
-        let conn = self.conn.lock();
-        let like_pattern = format!("{prefix}%");
-        let mut stmt = conn.prepare(
-            "SELECT key, value_json FROM kv_state WHERE key LIKE ?1 ORDER BY key ASC",
-        )?;
-        let rows = stmt.query_map(params![like_pattern], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        let upper = prefix_range_upper_bound(prefix);
+        self.with_reader(|conn| {
+            let mut out = Vec::new();
+            if let Some(ref upper_bound) = upper {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT key, value_json FROM kv_state WHERE key >= ?1 AND key < ?2 ORDER BY key ASC",
+                )?;
+                let rows = stmt.query_map(params![prefix, upper_bound], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    out.push(row?);
+                }
+            } else {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT key, value_json FROM kv_state WHERE key >= ?1 ORDER BY key ASC",
+                )?;
+                let rows = stmt.query_map(params![prefix], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Runs a read-only closure on the concurrent WAL reader pool (falling back to the writer
+    /// connection for `:memory:` databases).
+    pub(crate) fn with_reader<T, F>(&self, f: F) -> Result<T, StorageError>
+    where
+        F: FnOnce(&Connection) -> Result<T, StorageError>,
+    {
+        if self.reader_pool.is_in_memory() {
+            let conn = self.conn.lock();
+            return f(&conn);
         }
-        Ok(out)
+        self.reader_pool.with_reader(f)
     }
 
     /// Runs a closure with exclusive mutable access to the underlying WAL SQLite connection.
@@ -510,42 +491,14 @@ impl FabushiStateDb {
         f(&mut conn)
     }
 
-    fn gate_for(&self, scope: &str, req_id: &str) -> Arc<Mutex<()>> {
+    fn gate_for(&self, key: &(String, String)) -> Arc<Mutex<()>> {
         let mut gates = self.key_gates.lock();
         Arc::clone(
             gates
-                .entry((scope.to_string(), req_id.to_string()))
+                .entry(key.clone())
                 .or_insert_with(|| Arc::new(Mutex::new(()))),
         )
     }
-}
-
-fn configure_connection(conn: &Connection) -> Result<(), StorageError> {
-    conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
-    conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.pragma_update(None, "busy_timeout", 5_000i64)?;
-    Ok(())
-}
-
-fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
-    let current: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if current > CURRENT_SCHEMA_VERSION {
-        return Err(StorageError::UnsupportedFutureVersion {
-            found: current,
-            supported: CURRENT_SCHEMA_VERSION,
-        });
-    }
-
-    for migration in MIGRATIONS {
-        if migration.version > current {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute_batch(migration.sql)?;
-            tx.pragma_update(None, "user_version", migration.version)?;
-            tx.commit()?;
-        }
-    }
-    Ok(())
 }
 
 fn recover_crashed_rows(conn: &mut Connection) -> Result<CrashRecoveryReport, StorageError> {
@@ -604,9 +557,9 @@ fn recover_crashed_rows(conn: &mut Connection) -> Result<CrashRecoveryReport, St
 }
 
 fn harden_permissions(db_path: &Path) -> Result<(), StorageError> {
-    enforce_owner_only_0600(db_path).map_err(|e| StorageError::PermissionHardening {
+    harden_sqlite_permissions(db_path).map_err(|reason| StorageError::PermissionHardening {
         path: db_path.to_path_buf(),
-        reason: e.to_string(),
+        reason,
     })
 }
 

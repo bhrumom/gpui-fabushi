@@ -521,10 +521,13 @@ impl CredentialEntry {
 
     pub fn masked_key(&self) -> String {
         let trimmed = self.api_key.trim();
-        if trimmed.len() <= 8 {
+        let char_count = trimmed.chars().count();
+        if char_count <= 8 {
             "***".to_string()
         } else {
-            format!("{}...{}", &trimmed[..4], &trimmed[trimmed.len() - 4..])
+            let prefix: String = trimmed.chars().take(4).collect();
+            let suffix: String = trimmed.chars().skip(char_count - 4).collect();
+            format!("{prefix}...{suffix}")
         }
     }
 }
@@ -6610,52 +6613,83 @@ fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+const MAX_SYNC_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+
 fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
     while cursor < raw.len() {
         let rel_end = raw[cursor..].windows(2).position(|w| w == b"\r\n")?;
-        let size_line = std::str::from_utf8(&raw[cursor..cursor + rel_end]).ok()?;
+        let size_end = cursor.checked_add(rel_end)?;
+        let size_line = std::str::from_utf8(&raw[cursor..size_end]).ok()?;
         let hex_part = size_line.split(';').next()?.trim();
         let size = usize::from_str_radix(hex_part, 16).ok()?;
-        cursor += rel_end + 2;
+        cursor = size_end.checked_add(2)?;
         if size == 0 {
             return Some(out);
         }
-        if raw.len() < cursor + size + 2 {
+        let chunk_end = cursor.checked_add(size)?;
+        let next_cursor = chunk_end.checked_add(2)?;
+        if raw.len() < next_cursor {
             return None;
         }
-        out.extend_from_slice(&raw[cursor..cursor + size]);
-        cursor += size + 2;
+        if out.len().checked_add(size)? > MAX_SYNC_HTTP_BODY_BYTES {
+            return None;
+        }
+        out.extend_from_slice(&raw[cursor..chunk_end]);
+        cursor = next_cursor;
     }
     None
 }
 
-fn http_get_json_sync(url: &str, headers: &[(String, String)], timeout: Duration) -> Option<Value> {
-    if url.starts_with("https://") {
-        let url_owned = url.to_string();
-        let headers_owned = headers.to_vec();
-        return std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
+fn shared_sync_https_runtime() -> Option<&'static (tokio::runtime::Runtime, reqwest::Client)> {
+    static SHARED: std::sync::OnceLock<Option<(tokio::runtime::Runtime, reqwest::Client)>> =
+        std::sync::OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("hermes-sync-http")
                 .enable_all()
                 .build()
                 .ok()?;
-            rt.block_on(async move {
-                let client = reqwest::Client::builder().timeout(timeout).build().ok()?;
-                let mut req = client.get(&url_owned);
+            let client = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .pool_idle_timeout(Duration::from_secs(30))
+                .tcp_keepalive(Duration::from_secs(15))
+                .build()
+                .ok()?;
+            Some((rt, client))
+        })
+        .as_ref()
+}
+
+fn http_get_json_sync(url: &str, headers: &[(String, String)], timeout: Duration) -> Option<Value> {
+    if url.starts_with("https://") {
+        let (rt, client) = shared_sync_https_runtime()?;
+        let client = client.clone();
+        let url_owned = url.to_string();
+        let headers_owned = headers.to_vec();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        rt.handle().spawn(async move {
+            let res = async {
+                let mut req = client.get(&url_owned).timeout(timeout);
                 for (k, v) in headers_owned {
                     req = req.header(k.as_str(), v.as_str());
                 }
-                let resp = req.send().await.ok()?;
+                let mut resp = req.send().await.ok()?;
                 if !resp.status().is_success() {
                     return None;
                 }
-                resp.json::<Value>().await.ok()
-            })
-        })
-        .join()
-        .ok()
-        .flatten();
+                let body = fabushi_harness::read_body_bounded(&mut resp, MAX_SYNC_HTTP_BODY_BYTES)
+                    .await
+                    .ok()?;
+                serde_json::from_slice::<Value>(&body).ok()
+            }
+            .await;
+            let _ = tx.send(res);
+        });
+        return rx.recv_timeout(timeout + Duration::from_secs(2)).ok().flatten();
     }
 
     let (host, port, authority, path) = parse_http_url_parts(url)?;

@@ -213,21 +213,28 @@ mod unix_impl {
             }
             if !has_path {
                 let default_path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-                env_cstrings.push(CString::new(format!("PATH={default_path}")).expect("valid cstr"));
+                if let Ok(entry) = CString::new(format!("PATH={default_path}")) {
+                    env_cstrings.push(entry);
+                }
             }
             if !has_term {
-                env_cstrings.push(CString::new("TERM=xterm-256color").expect("valid cstr"));
+                if let Ok(entry) = CString::new("TERM=xterm-256color") {
+                    env_cstrings.push(entry);
+                }
             }
             if !has_colorterm {
-                env_cstrings.push(CString::new("COLORTERM=truecolor").expect("valid cstr"));
+                if let Ok(entry) = CString::new("COLORTERM=truecolor") {
+                    env_cstrings.push(entry);
+                }
             }
             if !has_lang {
-                env_cstrings.push(CString::new("LANG=en_US.UTF-8").expect("valid cstr"));
+                if let Ok(entry) = CString::new("LANG=en_US.UTF-8") {
+                    env_cstrings.push(entry);
+                }
             }
-            env_cstrings.push(
-                CString::new(format!("{}=1", crate::terminal::FABUSHI_IN_MUX_ENV))
-                    .expect("valid cstr"),
-            );
+            if let Ok(entry) = CString::new(format!("{}=1", crate::terminal::FABUSHI_IN_MUX_ENV)) {
+                env_cstrings.push(entry);
+            }
 
             let mut argv_ptrs: Vec<*const libc::c_char> = vec![arg0_cstr.as_ptr(), ptr::null()];
             let mut envp_ptrs: Vec<*const libc::c_char> =
@@ -301,7 +308,10 @@ mod unix_impl {
                 let err = std::io::Error::last_os_error();
                 unsafe {
                     libc::close(master_fd);
-                    libc::kill(pid, libc::SIGKILL);
+                    if pid > 0 {
+                        let _ = libc::kill(-pid, libc::SIGKILL);
+                        let _ = libc::kill(pid, libc::SIGKILL);
+                    }
                     libc::waitpid(pid, ptr::null_mut(), 0);
                 }
                 return Err(RemoteEngineError::Io(err));
@@ -404,10 +414,14 @@ mod unix_impl {
         }
 
         pub fn kill(&self) -> EngineResult<()> {
-            if self.alive.load(Ordering::SeqCst) {
+            if self.alive.load(Ordering::SeqCst) && self.child_pid > 0 {
+                // Child called `setsid()`, making `child_pid` the process group leader;
+                // signal `-child_pid` first so grandchild processes never leak as orphans.
                 unsafe {
-                    libc::kill(self.child_pid, libc::SIGHUP);
-                    libc::kill(self.child_pid, libc::SIGKILL);
+                    let _ = libc::kill(-self.child_pid, libc::SIGHUP);
+                    let _ = libc::kill(self.child_pid, libc::SIGHUP);
+                    let _ = libc::kill(-self.child_pid, libc::SIGKILL);
+                    let _ = libc::kill(self.child_pid, libc::SIGKILL);
                 }
             }
             let mut fd_guard = self.write_fd.lock();

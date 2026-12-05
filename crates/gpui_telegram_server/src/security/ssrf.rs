@@ -237,3 +237,101 @@ pub fn build_ssrf_safe_http_client(
     }
     builder.build()
 }
+
+/// Shared pooled HTTP client (30s total timeout, 10s connect timeout, redirects disabled) for
+/// trusted fixed-host upstream APIs (Stripe, WeChat Pay, translate, marketplace) and literal-IP
+/// validated requests — avoids per-request TLS/CA/pool re-initialization overhead.
+pub fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(16)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Shared pooled HTTP client with 120s timeout for streaming LLM inference proxy calls.
+pub fn shared_streaming_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120))
+            .pool_max_idle_per_host(32)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Shared pooled HTTP client with no proxy for loopback targets (used in local dev/test OAuth).
+pub fn shared_loopback_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(8)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Returns a pooled SSRF-safe client for literal IP targets or a DNS-pinned client for hostnames.
+pub fn ssrf_http_client_for(
+    validated: &ValidatedOutboundUrl,
+    streaming: bool,
+    connect_timeout: Duration,
+    total_timeout: Duration,
+) -> Result<reqwest::Client, reqwest::Error> {
+    if validated.host.parse::<IpAddr>().is_ok() {
+        let base = if streaming {
+            shared_streaming_http_client()
+        } else {
+            shared_http_client()
+        };
+        return Ok(base.clone());
+    }
+    build_ssrf_safe_http_client(validated, connect_timeout, total_timeout)
+}
+
+/// Reads a `reqwest::Response` body in streaming chunks while strictly enforcing `max_bytes`
+/// BEFORE allocating unbounded memory (defeats OOM DoS from malicious upstream responses).
+pub async fn read_response_bytes_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(format!(
+                "Upstream response body ({cl} bytes) exceeds limit of {max_bytes} bytes"
+            ));
+        }
+    }
+    let cap = resp
+        .content_length()
+        .and_then(|c| usize::try_from(c).ok())
+        .map(|c| c.min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed reading upstream response stream: {e}"))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "Upstream response body exceeded limit of {max_bytes} bytes"
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+

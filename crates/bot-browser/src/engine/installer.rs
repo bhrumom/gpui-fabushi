@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -906,7 +906,8 @@ pub async fn fetch_engine_index(
     source_url: &str,
 ) -> Result<EngineIndex, Fault> {
     if let Some(local_path) = source_url.strip_prefix("file://") {
-        let raw = fs::read_to_string(local_path)
+        let raw = tokio::fs::read_to_string(local_path)
+            .await
             .map_err(|e| Fault::Write(format!("read local index {local_path}: {e}")))?;
         return serde_json::from_str::<EngineIndex>(&raw)
             .map_err(|_| Fault::Unexpected { host: "local".into() });
@@ -1162,7 +1163,9 @@ where
         .ok_or(Fault::NotPublished)?;
 
     let artifact_url = resolve_artifact_url(source_url, &artifact.url);
-    fs::create_dir_all(engine_root).map_err(|e| Fault::Write(e.to_string()))?;
+    tokio::fs::create_dir_all(engine_root)
+        .await
+        .map_err(|e| Fault::Write(e.to_string()))?;
 
     let file_ext = if artifact_url.ends_with(".tar.zst") {
         "tar.zst"
@@ -1177,17 +1180,25 @@ where
 
     if let Some(local_src) = artifact_url.strip_prefix("file://") {
         let local_path = PathBuf::from(local_src);
-        let len = fs::metadata(&local_path)
+        let len = tokio::fs::metadata(&local_path)
+            .await
             .map_err(|e| Fault::Write(e.to_string()))?
             .len();
         on_status(EngineStatus::Downloading {
             downloaded_bytes: len,
             total_bytes: total_bytes.or(Some(len)),
         });
-        fs::copy(&local_path, &part_path).map_err(|e| Fault::Write(e.to_string()))?;
+        tokio::fs::copy(&local_path, &part_path)
+            .await
+            .map_err(|e| Fault::Write(e.to_string()))?;
     } else {
+        use tokio::io::AsyncWriteExt as _;
+
         let host = host_of_url(&artifact_url);
-        let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        let existing_len = tokio::fs::metadata(&part_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
         let mut req = client.get(&artifact_url);
         let resuming = existing_len > 0 && total_bytes.is_none_or(|tot| existing_len < tot);
         if resuming {
@@ -1225,12 +1236,15 @@ where
         });
 
         let mut file = if append_mode {
-            fs::OpenOptions::new()
+            tokio::fs::OpenOptions::new()
                 .append(true)
                 .open(&part_path)
+                .await
                 .map_err(|e| Fault::Write(e.to_string()))?
         } else {
-            File::create(&part_path).map_err(|e| Fault::Write(e.to_string()))?
+            tokio::fs::File::create(&part_path)
+                .await
+                .map_err(|e| Fault::Write(e.to_string()))?
         };
 
         let mut stream = resp.bytes_stream();
@@ -1240,6 +1254,7 @@ where
                 total: effective_total.unwrap_or(downloaded),
             })?;
             file.write_all(&chunk)
+                .await
                 .map_err(|e| Fault::Write(e.to_string()))?;
             downloaded = downloaded.saturating_add(chunk.len() as u64);
             on_status(EngineStatus::Downloading {
@@ -1247,54 +1262,74 @@ where
                 total_bytes: effective_total,
             });
         }
-        file.flush().map_err(|e| Fault::Write(e.to_string()))?;
+        file.flush()
+            .await
+            .map_err(|e| Fault::Write(e.to_string()))?;
     }
 
     on_status(EngineStatus::Verifying);
-    if let Err(err) = verify_file_sha256(&part_path, &artifact.sha256) {
-        let _ = fs::remove_file(&part_path);
-        return Err(err);
-    }
 
-    let seq = DISCARD_SEQ.fetch_add(1, Ordering::Relaxed);
-    let stage_dir = engine_root.join(format!(".stage-{expected_dot}-{}-{seq}", std::process::id()));
-    let _ = fs::remove_dir_all(&stage_dir);
-    let unpack_archive = engine_root.join(format!(".download-{expected_dot}.{file_ext}"));
-    let _ = fs::rename(&part_path, &unpack_archive);
+    let engine_root_owned = engine_root.to_path_buf();
+    let expected_sha256 = artifact.sha256.clone();
+    let file_ext_owned = file_ext.to_string();
+    let expected_dot_owned = expected_dot.clone();
+    let (final_dir, executable) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, PathBuf), Fault> {
+        if let Err(err) = verify_file_sha256(&part_path, &expected_sha256) {
+            let _ = fs::remove_file(&part_path);
+            return Err(err);
+        }
 
-    if let Err(err) = unpack_engine_archive(&unpack_archive, &stage_dir) {
-        let _ = fs::remove_file(&unpack_archive);
+        let seq = DISCARD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_dir = engine_root_owned.join(format!(
+            ".stage-{expected_dot_owned}-{}-{seq}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&stage_dir);
-        return Err(err);
-    }
-    let _ = fs::remove_file(&unpack_archive);
+        let unpack_archive =
+            engine_root_owned.join(format!(".download-{expected_dot_owned}.{file_ext_owned}"));
+        let _ = fs::rename(&part_path, &unpack_archive);
 
-    // Stamp verified unpack before atomic swap into place.
-    let _ = fs::write(stage_dir.join(VERIFIED_INSTALL_STAMP), format!("{}\n", artifact.sha256));
+        if let Err(err) = unpack_engine_archive(&unpack_archive, &stage_dir) {
+            let _ = fs::remove_file(&unpack_archive);
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(err);
+        }
+        let _ = fs::remove_file(&unpack_archive);
 
-    #[cfg(windows)]
-    if let Some(exec) = find_executable_in_dir(&stage_dir) {
-        if let Some(bundle_dir) = exec.parent() {
-            if let Err(e) = grant_windows_sandbox_rx(bundle_dir) {
-                let _ = fs::remove_dir_all(&stage_dir);
-                return Err(Fault::Write(format!("sandbox permissions: {e}")));
+        // Atomically stamp verified unpack before swap into place.
+        let _ = crate::engine::write_bytes_atomic(
+            &stage_dir.join(VERIFIED_INSTALL_STAMP),
+            format!("{expected_sha256}\n").as_bytes(),
+        );
+
+        #[cfg(windows)]
+        if let Some(exec) = find_executable_in_dir(&stage_dir) {
+            if let Some(bundle_dir) = exec.parent() {
+                if let Err(e) = grant_windows_sandbox_rx(bundle_dir) {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    return Err(Fault::Write(format!("sandbox permissions: {e}")));
+                }
             }
         }
-    }
 
-    if !is_complete_engine_dir(&stage_dir) {
-        let _ = fs::remove_dir_all(&stage_dir);
-        return Err(Fault::Corrupt);
-    }
+        if !is_complete_engine_dir(&stage_dir) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(Fault::Corrupt);
+        }
 
-    let final_dir = expected_engine_dir_in_root(engine_root);
-    if final_dir.exists() {
-        discard_engine_version(engine_root, &expected_dot);
-    }
-    fs::rename(&stage_dir, &final_dir).map_err(|e| Fault::Write(e.to_string()))?;
+        let final_dir = expected_engine_dir_in_root(&engine_root_owned);
+        if final_dir.exists() {
+            discard_engine_version(&engine_root_owned, &expected_dot_owned);
+        }
+        fs::rename(&stage_dir, &final_dir).map_err(|e| Fault::Write(e.to_string()))?;
 
-    let executable = find_executable_in_dir(&final_dir).ok_or(Fault::Corrupt)?;
-    gc_old_engine_versions_in_root(engine_root);
+        let executable = find_executable_in_dir(&final_dir).ok_or(Fault::Corrupt)?;
+        gc_old_engine_versions_in_root(&engine_root_owned);
+        Ok((final_dir, executable))
+    })
+    .await
+    .map_err(|e| Fault::Write(format!("engine install task join: {e}")))??;
+
     on_status(EngineStatus::Installed);
 
     Ok(InstalledEngine {

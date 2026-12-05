@@ -14,8 +14,11 @@ pub struct TonBalanceCard {
 
 impl TonBalanceCard {
     pub fn new(balance_nano: i64, address: &str) -> Self {
-        let addr_short = if address.len() > 8 {
-            format!("{}...{}", &address[..4], &address[address.len() - 4..])
+        let chars: Vec<char> = address.chars().collect();
+        let addr_short = if chars.len() > 8 {
+            let prefix: String = chars[..4].iter().collect();
+            let suffix: String = chars[chars.len() - 4..].iter().collect();
+            format!("{prefix}...{suffix}")
         } else {
             address.to_string()
         };

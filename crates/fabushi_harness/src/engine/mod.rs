@@ -12,6 +12,7 @@
 
 pub mod dag;
 pub mod runner;
+mod session;
 
 pub use dag::{
     AgentMailbox, DagError, DagExecutionPlan, DagTaskNode, DagTaskSpec, DagTaskStatus,

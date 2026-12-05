@@ -84,10 +84,10 @@ impl BrowserSubagentDownloadItem {
 /// Formats a SHA-256 hex digest into a compact truncated string (e.g. `a1b2c3d4e5f6…`).
 pub fn format_sha256_short(sha256: &str) -> String {
     let trimmed = sha256.trim();
-    if trimmed.len() <= 12 {
-        trimmed.to_string()
+    if let Some((idx, _)) = trimmed.char_indices().nth(12) {
+        format!("{}…", &trimmed[..idx])
     } else {
-        format!("{}…", &trimmed[..12])
+        trimmed.to_string()
     }
 }
 

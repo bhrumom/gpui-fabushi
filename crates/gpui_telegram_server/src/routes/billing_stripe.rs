@@ -138,7 +138,7 @@ pub(crate) async fn create_stripe_checkout(
             .idempotency_key
             .clone()
             .unwrap_or_else(|| order_id.clone());
-        let client = reqwest::Client::new();
+        let client = crate::security::ssrf::shared_http_client();
         let resp = match client
             .post(format!("{api_base}/v1/checkout/sessions"))
             .bearer_auth(&secret_key)
@@ -230,7 +230,7 @@ pub async fn billing_portal(
             .unwrap_or_else(|| "https://api.stripe.com".to_string())
             .trim_end_matches('/')
             .to_string();
-        let client = reqwest::Client::new();
+        let client = crate::security::ssrf::shared_http_client();
         let resp = match client
             .post(format!("{api_base}/v1/billing_portal/sessions"))
             .bearer_auth(&secret_key)
@@ -278,7 +278,8 @@ pub async fn billing_portal(
 }
 
 /// `POST /api/v1/billing/webhooks/stripe` — verifies `Stripe-Signature` HMAC-SHA256 with 300s
-/// tolerance, enforces `billing_webhook_events` replay guard, and atomically fulfills invoices.
+/// tolerance, checks `payment_status`, `amount_total`, and `currency`, and atomically records
+/// the replay guard + fulfills the invoice in ONE SQLite transaction.
 pub async fn stripe_webhook(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -359,26 +360,6 @@ pub async fn stripe_webhook(
         .to_string();
 
     let payload_sha256 = sha256_hex(&body);
-    let is_fresh = match state
-        .db
-        .billing_record_webhook_event_once("stripe", &event_id, &payload_sha256)
-    {
-        Ok(fresh) => fresh,
-        Err(e) => return map_telegram_err(e),
-    };
-    if !is_fresh {
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "received": true,
-                "deduplicated": true,
-                "event_id": event_id,
-                "event_type": event_type,
-            })),
-        )
-            .into_response();
-    }
-
     let now_ms = chrono::Utc::now().timestamp_millis();
     let obj = event.pointer("/data/object");
     let metadata = obj.and_then(|o| o.get("metadata"));
@@ -403,58 +384,209 @@ pub async fn stripe_webhook(
         let _ = state.db.billing_set_stripe_customer_id(ws, cust);
     }
 
-    let mut fulfilled_invoice_id: Option<String> = None;
     match event_type.as_str() {
         "checkout.session.completed"
+        | "checkout.session.async_payment_succeeded"
         | "payment_intent.succeeded"
         | "invoice.paid"
         | "invoice.payment_succeeded" => {
-            if let Some(inv_ref) = invoice_ref {
-                let external_id = obj.and_then(|o| o.get("id")).and_then(|v| v.as_str());
-                match state.db.billing_fulfill_invoice_atomic(
-                    inv_ref,
-                    external_id,
-                    BillingPaymentRail::Stripe,
-                    now_ms,
-                ) {
-                    Ok(inv) => fulfilled_invoice_id = Some(inv.invoice_id),
-                    Err(e) => return map_telegram_err(e),
+            // For checkout.session.completed, verify payment_status == "paid" before fulfillment
+            // so async/unpaid sessions cannot activate subscriptions or mint credits prematurely.
+            if event_type == "checkout.session.completed" {
+                let payment_status = obj
+                    .and_then(|o| o.get("payment_status"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !payment_status.eq_ignore_ascii_case("paid") {
+                    return err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "payment_not_paid",
+                        "Stripe checkout.session.completed requires payment_status == `paid`",
+                    );
                 }
+            }
+
+            let Some(inv_ref) = invoice_ref else {
+                let is_fresh = match state
+                    .db
+                    .billing_record_webhook_event_once("stripe", &event_id, &payload_sha256)
+                {
+                    Ok(fresh) => fresh,
+                    Err(e) => return map_telegram_err(e),
+                };
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "received": true,
+                        "deduplicated": !is_fresh,
+                        "event_id": event_id,
+                        "event_type": event_type,
+                        "fulfilled_invoice_id": Value::Null,
+                    })),
+                )
+                    .into_response();
+            };
+
+            let invoice = match state.db.billing_get_invoice_by_order_id(inv_ref) {
+                Ok(Some(inv)) => inv,
+                Ok(None) => {
+                    return err_resp(
+                        StatusCode::NOT_FOUND,
+                        "invoice_not_found",
+                        "No billing invoice matches Stripe event reference",
+                    );
+                }
+                Err(e) => return map_telegram_err(e),
+            };
+
+            // Verify amount_total / amount_received / amount_paid and currency against invoice.
+            let paid_cents = obj.and_then(|o| {
+                o.get("amount_total")
+                    .or_else(|| o.get("amount_received"))
+                    .or_else(|| o.get("amount_paid"))
+                    .and_then(|v| v.as_i64())
+            });
+            let Some(paid_cents) = paid_cents else {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "missing_amount",
+                    "Stripe payment event missing amount_total/amount_received/amount_paid",
+                );
+            };
+            let expected_cents = invoice
+                .total_micros
+                .saturating_add(5_000)
+                / 10_000;
+            if paid_cents != expected_cents {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "amount_mismatch",
+                    "Stripe event amount does not match invoice total",
+                );
+            }
+            let event_currency = obj
+                .and_then(|o| o.get("currency"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(event_currency) = event_currency else {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "missing_currency",
+                    "Stripe payment event missing currency",
+                );
+            };
+            if !event_currency.eq_ignore_ascii_case(&invoice.currency) {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "currency_mismatch",
+                    "Stripe event currency does not match invoice currency",
+                );
+            }
+
+            let external_id = obj.and_then(|o| o.get("id")).and_then(|v| v.as_str());
+            match state.db.billing_record_webhook_and_fulfill_invoice_atomic(
+                "stripe",
+                &event_id,
+                &payload_sha256,
+                &invoice.invoice_id,
+                external_id,
+                BillingPaymentRail::Stripe,
+                now_ms,
+            ) {
+                Ok((is_fresh, fulfilled)) => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "received": true,
+                        "deduplicated": !is_fresh,
+                        "event_id": event_id,
+                        "event_type": event_type,
+                        "fulfilled_invoice_id": fulfilled.invoice_id,
+                    })),
+                )
+                    .into_response(),
+                Err(e) => map_telegram_err(e),
             }
         }
         "invoice.payment_failed" | "payment_intent.payment_failed" => {
-            let is_auto = metadata
-                .and_then(|m| m.get("auto_recharge"))
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case("true"));
-            if is_auto && let Some(ws) = ws_id {
-                let reason = obj
-                    .and_then(|o| o.pointer("/last_payment_error/message"))
+            let is_fresh = match state
+                .db
+                .billing_record_webhook_event_once("stripe", &event_id, &payload_sha256)
+            {
+                Ok(fresh) => fresh,
+                Err(e) => return map_telegram_err(e),
+            };
+            if is_fresh {
+                let is_auto = metadata
+                    .and_then(|m| m.get("auto_recharge"))
                     .and_then(|v| v.as_str())
-                    .unwrap_or("Stripe automatic recharge payment failed");
-                let _ = state.db.billing_process_auto_recharge_failure(ws, reason);
+                    .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+                if is_auto && let Some(ws) = ws_id {
+                    let reason = obj
+                        .and_then(|o| o.pointer("/last_payment_error/message"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Stripe automatic recharge payment failed");
+                    let _ = state.db.billing_process_auto_recharge_failure(ws, reason);
+                }
+                if let Some(inv_ref) = invoice_ref {
+                    let _ = state.db.billing_mark_invoice_failed(inv_ref);
+                }
             }
-            if let Some(inv_ref) = invoice_ref {
-                let _ = state.db.billing_mark_invoice_failed(inv_ref);
-            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "received": true,
+                    "deduplicated": !is_fresh,
+                    "event_id": event_id,
+                    "event_type": event_type,
+                    "fulfilled_invoice_id": Value::Null,
+                })),
+            )
+                .into_response()
         }
         "customer.subscription.deleted" => {
-            if let Some(ws) = ws_id {
+            let is_fresh = match state
+                .db
+                .billing_record_webhook_event_once("stripe", &event_id, &payload_sha256)
+            {
+                Ok(fresh) => fresh,
+                Err(e) => return map_telegram_err(e),
+            };
+            if is_fresh && let Some(ws) = ws_id {
                 let _ = state.db.billing_cancel_subscription(ws, true, now_ms);
             }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "received": true,
+                    "deduplicated": !is_fresh,
+                    "event_id": event_id,
+                    "event_type": event_type,
+                    "fulfilled_invoice_id": Value::Null,
+                })),
+            )
+                .into_response()
         }
-        _ => {}
+        _ => {
+            let is_fresh = match state
+                .db
+                .billing_record_webhook_event_once("stripe", &event_id, &payload_sha256)
+            {
+                Ok(fresh) => fresh,
+                Err(e) => return map_telegram_err(e),
+            };
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "received": true,
+                    "deduplicated": !is_fresh,
+                    "event_id": event_id,
+                    "event_type": event_type,
+                    "fulfilled_invoice_id": Value::Null,
+                })),
+            )
+                .into_response()
+        }
     }
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "received": true,
-            "deduplicated": false,
-            "event_id": event_id,
-            "event_type": event_type,
-            "fulfilled_invoice_id": fulfilled_invoice_id,
-        })),
-    )
-        .into_response()
 }

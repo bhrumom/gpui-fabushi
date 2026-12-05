@@ -416,8 +416,13 @@ mod enigo_input {
                 "alt" | "option" => Key::Alt,
                 "shift" => Key::Shift,
                 "cmd" | "command" | "meta" | "super" => Key::Meta,
-                s if s.chars().count() == 1 => Key::Unicode(s.chars().next().unwrap()),
-                _ => return None,
+                s => {
+                    let mut chars = s.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(ch), None) => Key::Unicode(ch),
+                        _ => return None,
+                    }
+                }
             })
         }
     }

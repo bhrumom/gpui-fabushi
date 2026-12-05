@@ -19,10 +19,43 @@ use tracing::{debug, error, info, warn};
 pub type WsMessageSentHandler =
     Arc<dyn Fn(ChatId, UserId, MsgId, String, Option<MsgId>, Option<TopicId>, i64) + Send + Sync>;
 
+const WS_CLIENT_OUTBOUND_QUEUE_CAP: usize = 256;
+const BUS_OUTBOUND_QUEUE_CAP: usize = 1024;
+
+#[derive(Clone)]
+enum ClientFrameSender {
+    Bounded(mpsc::Sender<WsServerFrame>),
+    Unbounded(mpsc::UnboundedSender<WsServerFrame>),
+}
+
+impl ClientFrameSender {
+    fn send(&self, frame: WsServerFrame) -> std::result::Result<(), ()> {
+        match self {
+            Self::Bounded(tx) => tx.try_send(frame).map_err(|_| ()),
+            Self::Unbounded(tx) => tx.send(frame).map_err(|_| ()),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Bounded(tx) => tx.is_closed(),
+            Self::Unbounded(tx) => tx.is_closed(),
+        }
+    }
+
+    fn same_channel(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Bounded(a), Self::Bounded(b)) => a.same_channel(b),
+            (Self::Unbounded(a), Self::Unbounded(b)) => a.same_channel(b),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct WsSubscriberEntry {
     session_id: Option<String>,
-    sender: mpsc::UnboundedSender<WsServerFrame>,
+    sender: ClientFrameSender,
 }
 
 struct BusTaskGuard {
@@ -81,8 +114,8 @@ pub struct GatewayHub {
     coding_agent_broker: Arc<RwLock<Option<Arc<crate::coding_agent_broker::CodingAgentBroker>>>>,
     /// Optional CrossNodeEventBus for cluster-wide stateless event fan-out
     event_bus: Arc<RwLock<Option<Arc<dyn crate::bus::CrossNodeEventBus>>>>,
-    /// Ordered outbound bus publisher channel
-    outbound_bus_tx: Arc<RwLock<Option<mpsc::UnboundedSender<(String, crate::bus::ServerEvent)>>>>,
+    /// Ordered bounded outbound bus publisher channel
+    outbound_bus_tx: Arc<RwLock<Option<mpsc::Sender<(String, crate::bus::ServerEvent)>>>>,
     /// Background task abort handles for active event bus tasks
     bus_tasks: Arc<RwLock<Vec<tokio::task::AbortHandle>>>,
     /// Guard that aborts background event bus tasks when all GatewayHub handles drop
@@ -117,7 +150,7 @@ struct WeakGatewayHub {
     webmcp_broker: std::sync::Weak<RwLock<Option<Arc<crate::miniapp_webmcp::MiniAppWebMcpBroker>>>>,
     coding_agent_broker: std::sync::Weak<RwLock<Option<Arc<crate::coding_agent_broker::CodingAgentBroker>>>>,
     event_bus: std::sync::Weak<RwLock<Option<Arc<dyn crate::bus::CrossNodeEventBus>>>>,
-    outbound_bus_tx: std::sync::Weak<RwLock<Option<mpsc::UnboundedSender<(String, crate::bus::ServerEvent)>>>>,
+    outbound_bus_tx: std::sync::Weak<RwLock<Option<mpsc::Sender<(String, crate::bus::ServerEvent)>>>>,
     bus_tasks: std::sync::Weak<RwLock<Vec<tokio::task::AbortHandle>>>,
     bus_guard: std::sync::Weak<BusTaskGuard>,
     ws_tasks: std::sync::Weak<RwLock<HashMap<u64, Vec<tokio::task::AbortHandle>>>>,
@@ -441,7 +474,8 @@ impl GatewayHub {
             handle.abort();
         }
 
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(String, crate::bus::ServerEvent)>();
+        let (out_tx, mut out_rx) =
+            mpsc::channel::<(String, crate::bus::ServerEvent)>(BUS_OUTBOUND_QUEUE_CAP);
         *self.outbound_bus_tx.write() = Some(out_tx);
 
         let bus_out = bus.clone();
@@ -566,7 +600,7 @@ impl GatewayHub {
         self.event_bus.read().clone()
     }
 
-    /// Register an active WebSocket connection sender for a user
+    /// Register an active WebSocket connection sender for a user (legacy unbounded API for test harnesses)
     pub fn register(&self, user_id: UserId, sender: mpsc::UnboundedSender<WsServerFrame>) {
         self.register_session(user_id, None, sender);
     }
@@ -577,6 +611,26 @@ impl GatewayHub {
         user_id: UserId,
         session_id: Option<String>,
         sender: mpsc::UnboundedSender<WsServerFrame>,
+    ) {
+        self.register_sender_inner(user_id, session_id, ClientFrameSender::Unbounded(sender));
+    }
+
+    /// Register a bounded WebSocket connection sender (`mpsc::channel(256)`) that evicts slow consumers
+    /// instead of allowing unbounded RAM growth.
+    pub fn register_bounded_session(
+        &self,
+        user_id: UserId,
+        session_id: Option<String>,
+        sender: mpsc::Sender<WsServerFrame>,
+    ) {
+        self.register_sender_inner(user_id, session_id, ClientFrameSender::Bounded(sender));
+    }
+
+    fn register_sender_inner(
+        &self,
+        user_id: UserId,
+        session_id: Option<String>,
+        sender: ClientFrameSender,
     ) {
         if self.is_shutdown() {
             return;
@@ -590,11 +644,22 @@ impl GatewayHub {
         info!("Registered new WebSocket connection for {}", user_id);
     }
 
-    /// Unregister a specific connection sender for a user
+    /// Unregister a specific unbounded connection sender for a user
     pub fn unregister_sender(&self, user_id: UserId, sender: &mpsc::UnboundedSender<WsServerFrame>) {
+        let target = ClientFrameSender::Unbounded(sender.clone());
+        self.unregister_sender_inner(user_id, &target);
+    }
+
+    /// Unregister a specific bounded connection sender for a user
+    pub fn unregister_bounded_sender(&self, user_id: UserId, sender: &mpsc::Sender<WsServerFrame>) {
+        let target = ClientFrameSender::Bounded(sender.clone());
+        self.unregister_sender_inner(user_id, &target);
+    }
+
+    fn unregister_sender_inner(&self, user_id: UserId, target: &ClientFrameSender) {
         let mut subs = self.subscribers.write();
         if let Some(entries) = subs.get_mut(&user_id) {
-            entries.retain(|e| !e.sender.is_closed() && !e.sender.same_channel(sender));
+            entries.retain(|e| !e.sender.is_closed() && !e.sender.same_channel(target));
             if entries.is_empty() {
                 subs.remove(&user_id);
             }
@@ -767,7 +832,7 @@ impl GatewayHub {
         };
         let event = crate::bus::ServerEvent::new(&channel, bus.node_id(), payload);
         if let Some(tx) = self.outbound_bus_tx.read().clone() {
-            let _ = tx.send((channel, event));
+            let _ = tx.try_send((channel, event));
         } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
                 let _ = bus.publish(&channel, &event).await;
@@ -1180,6 +1245,17 @@ impl GatewayHub {
         session_id: Option<&str>,
         frame: WsClientFrame,
         reply_tx: &mpsc::UnboundedSender<WsServerFrame>,
+    ) {
+        let sender = ClientFrameSender::Unbounded(reply_tx.clone());
+        self.handle_client_frame_with_sender(user_id, session_id, frame, &sender);
+    }
+
+    fn handle_client_frame_with_sender(
+        &self,
+        user_id: UserId,
+        session_id: Option<&str>,
+        frame: WsClientFrame,
+        reply_tx: &ClientFrameSender,
     ) {
         match frame {
             WsClientFrame::Ping { nonce } => {
@@ -2126,10 +2202,11 @@ pub async fn handle_ws_socket_with_session_weak(
     }
 
     let (mut ws_sender, mut ws_receiver) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<WsServerFrame>();
+    let (tx_raw, mut rx) = mpsc::channel::<WsServerFrame>(WS_CLIENT_OUTBOUND_QUEUE_CAP);
+    let tx = ClientFrameSender::Bounded(tx_raw.clone());
     let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<()>();
 
-    hub.register_session(user_id, session_id.clone(), tx.clone());
+    hub.register_bounded_session(user_id, session_id.clone(), tx_raw.clone());
     hub.broadcast_user_status(user_id, true);
     hub.notify_user_online(user_id);
     let sig_task = if let Some(sh) = hub.signaling_hub() {
@@ -2317,7 +2394,7 @@ pub async fn handle_ws_socket_with_session_weak(
                                 if hub.is_shutdown() {
                                     break;
                                 }
-                                hub.handle_client_frame_with_session(
+                                hub.handle_client_frame_with_sender(
                                     user_id,
                                     session_id.as_deref(),
                                     client_frame,
@@ -2354,7 +2431,7 @@ pub async fn handle_ws_socket_with_session_weak(
 
     drop(cleanup_guard);
     if let Some(hub) = hub_weak.upgrade() {
-        hub.unregister_sender(user_id, &tx);
+        hub.unregister_bounded_sender(user_id, &tx_raw);
         if let Some(ref sid) = session_id {
             if !hub.has_user_session(user_id, sid) {
                 if let Some(broker) = hub.coding_agent_broker.read().clone() {

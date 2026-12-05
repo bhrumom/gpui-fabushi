@@ -3287,36 +3287,60 @@ impl AppShell {
         self.start_usage_machine_metrics_poller(cx);
 
         let Some(fence) = self.capture_client_fence() else {
-            let local_analytics = load_openbot_host_analytics_scoped(
-                &data_dir,
-                range_days,
-                selected_agent.as_deref(),
-                None,
-            );
-            let local_fab_dto = Self::collect_local_fabushi_usage_dto(
-                local_fabushi_opt.as_deref(),
-                fabushi_dir.as_deref(),
-                &known_bot_names,
-                range_days,
-                selected_agent.as_deref(),
-            );
-            let machine = crate::views::openbot::machine_metrics::sample_host_machine_metrics(&pref_dir);
-            let storage = crate::views::openbot::machine_metrics::sample_local_storage_metrics(&pref_dir);
-            if let Some(ws) = self.openbot_workspace.clone() {
-                ws.update(cx, |w, wcx| {
-                    w.usage_credits.sync_known_agents(known_agents);
-                    w.usage_credits.apply_machine_metrics(machine);
-                    w.library_panel.resources = machine;
-                    w.library_panel.storage = storage;
-                    w.usage_credits.apply_live_sources_with_local_fabushi(
-                        None,
-                        local_fab_dto.as_ref(),
-                        local_analytics.as_ref(),
-                        range_days,
-                    );
-                    wcx.notify();
+            let runtime = self.client.runtime().clone();
+            let agent_for_local = selected_agent.clone();
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                let (local_analytics, local_fab_dto, machine, storage) = runtime
+                    .spawn_blocking(move || {
+                        let ob = load_openbot_host_analytics_scoped(
+                            &data_dir,
+                            range_days,
+                            agent_for_local.as_deref(),
+                            None,
+                        );
+                        let lf = Self::collect_local_fabushi_usage_dto(
+                            local_fabushi_opt.as_deref(),
+                            fabushi_dir.as_deref(),
+                            &known_bot_names,
+                            range_days,
+                            agent_for_local.as_deref(),
+                        );
+                        let m = crate::views::openbot::machine_metrics::sample_host_machine_metrics(
+                            &pref_dir,
+                        );
+                        let st = crate::views::openbot::machine_metrics::sample_local_storage_metrics(
+                            &pref_dir,
+                        );
+                        (ob, lf, m, st)
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        (
+                            None,
+                            None,
+                            crate::views::openbot::secondary_pages::MachineResourcesMetrics::default(),
+                            crate::views::openbot::secondary_pages::StorageUsageMetrics::default(),
+                        )
+                    });
+                let _ = weak.update(app, |shell, cx| {
+                    if let Some(ws) = shell.openbot_workspace.clone() {
+                        ws.update(cx, |w, wcx| {
+                            w.usage_credits.sync_known_agents(known_agents);
+                            w.usage_credits.apply_machine_metrics(machine);
+                            w.library_panel.resources = machine;
+                            w.library_panel.storage = storage;
+                            w.usage_credits.apply_live_sources_with_local_fabushi(
+                                None,
+                                local_fab_dto.as_ref(),
+                                local_analytics.as_ref(),
+                                range_days,
+                            );
+                            wcx.notify();
+                        });
+                    }
                 });
-            }
+            })
+            .detach();
             return;
         };
 
@@ -4388,8 +4412,33 @@ impl AppShell {
                 (None, false)
             }
         };
-        let needs_defensive_reset =
-            is_isolated_mode && !self.composer.read(cx).is_compose_isolated;
+        let normalized_placeholder = placeholder_override.filter(|s| !s.trim().is_empty());
+        let (needs_defensive_reset, needs_update) = {
+            let c = self.composer.read(cx);
+            let defensive = is_isolated_mode && !c.is_compose_isolated;
+            let isolated_dirty = is_isolated_mode
+                && (c.bot_menu_controls.is_active
+                    || !c.bot_slash_commands.is_empty()
+                    || c.hermes_slash_enabled
+                    || !c.send_as_options.is_empty()
+                    || c.selected_send_as_peer_id.is_some()
+                    || c.bot_keyboard.has_markup()
+                    || c.is_bot_keyboard_open
+                    || ((hide_composer || send_disabled || !chats_unoccluded)
+                        && (c.is_input_focused || c.ime_machine.is_composing())));
+            let unfocus_dirty = !is_isolated_mode
+                && cannot_focus
+                && (c.is_input_focused || c.ime_machine.is_composing());
+            let prop_dirty = c.compose_placeholder_override != normalized_placeholder
+                || c.compose_send_disabled != send_disabled;
+            (
+                defensive,
+                notify_composer || defensive || isolated_dirty || unfocus_dirty || prop_dirty,
+            )
+        };
+        if !needs_update {
+            return;
+        }
         self.composer.update(cx, |c, ccx| {
             if needs_defensive_reset {
                 if notify_composer {
@@ -4461,7 +4510,7 @@ impl AppShell {
                     self.prev_composer_focused.set(false);
                 }
             }
-            c.set_compose_placeholder_override(placeholder_override);
+            c.set_compose_placeholder_override(normalized_placeholder);
             c.set_compose_send_disabled(send_disabled);
             if notify_composer {
                 ccx.notify();
@@ -4837,6 +4886,7 @@ impl AppShell {
 
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::defer_drop_evicted_render_images(window);
         let scale_factor = (self.preferences.interface_scale_pct.clamp(50, 300) as f32) / 100.0;
         window.set_rem_size(px(16.0 * scale_factor));
 
@@ -5014,30 +5064,41 @@ impl Render for AppShell {
         }
 
         if self.is_authenticated {
-            let (acc_name, acc_initials, is_conn) = {
+            let apple_sb_dirty = {
                 let r = self.nav_rail.read(cx);
-                (
-                    r.account_name.clone(),
-                    r.account_initials.clone(),
-                    r.is_connected,
-                )
-            };
-            self.apple_sidebar.update(cx, |sb, _| {
-                if sb.account_name != acc_name
-                    || sb.account_initials != acc_initials
-                    || sb.is_connected != is_conn
-                {
-                    sb.set_account_info(acc_name, acc_initials, is_conn);
-                }
-                if sb.narrow_hidden != is_narrow_viewport {
-                    sb.set_narrow_hidden(is_narrow_viewport);
-                }
-                if sb.has_update_notice != has_update_notice {
-                    sb.set_update_notice(has_update_notice);
-                }
+                let sb = self.apple_sidebar.read(cx);
                 rail_more_open = sb.more_menu_open;
                 rail_help_open = sb.help_menu_open;
-            });
+                sb.account_name != r.account_name
+                    || sb.account_initials != r.account_initials
+                    || sb.is_connected != r.is_connected
+                    || sb.narrow_hidden != is_narrow_viewport
+                    || sb.has_update_notice != has_update_notice
+            };
+            if apple_sb_dirty {
+                let (acc_name, acc_initials, is_conn) = {
+                    let r = self.nav_rail.read(cx);
+                    (
+                        r.account_name.clone(),
+                        r.account_initials.clone(),
+                        r.is_connected,
+                    )
+                };
+                self.apple_sidebar.update(cx, |sb, _| {
+                    if sb.account_name != acc_name
+                        || sb.account_initials != acc_initials
+                        || sb.is_connected != is_conn
+                    {
+                        sb.set_account_info(acc_name, acc_initials, is_conn);
+                    }
+                    if sb.narrow_hidden != is_narrow_viewport {
+                        sb.set_narrow_hidden(is_narrow_viewport);
+                    }
+                    if sb.has_update_notice != has_update_notice {
+                        sb.set_update_notice(has_update_notice);
+                    }
+                });
+            }
             let contacts_modal_active = self.sidebar.read(cx).is_contacts_modal_open
                 || matches!(
                     self.modal_container.read(cx).dialog.kind,
@@ -5058,7 +5119,14 @@ impl Render for AppShell {
                 || rail_help_open
                 || global_search_open;
             if let Some(cw) = self.community_workspace.clone() {
-                if occluded && cw.read(cx).has_focused_text_input() {
+                let (has_focused, width_changed) = {
+                    let w = cw.read(cx);
+                    (
+                        w.has_focused_text_input(),
+                        (w.host_sidebar_width_px - sb_w).abs() >= 0.5,
+                    )
+                };
+                if occluded && has_focused {
                     if self.community_ime_preedit_input_gen.is_some() {
                         self.ime.clear_preedit();
                         self.community_ime_preedit_input_gen = None;
@@ -5067,13 +5135,10 @@ impl Render for AppShell {
                         w.set_host_sidebar_width(sb_w);
                         w.blur_active_input(wcx);
                     });
-                } else {
+                } else if width_changed {
                     cw.update(cx, |w, wcx| {
-                        let changed = (w.host_sidebar_width_px - sb_w).abs() >= 0.5;
                         w.set_host_sidebar_width(sb_w);
-                        if changed {
-                            wcx.notify();
-                        }
+                        wcx.notify();
                     });
                 }
             }

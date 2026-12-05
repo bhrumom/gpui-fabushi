@@ -23,8 +23,8 @@ use gpui_telegram_proto::fabushi_harness_contracts::{
 use serde::Deserialize;
 
 use crate::routes::{
-    hermes_opencode, magpie_api, orca_bots, orca_bots_groups, orca_bots_items, orca_ide,
-    orca_orchestration, orca_rpc, orca_share_wake, orca_telegram_bridge, orca_webhooks,
+    magpie_api, orca_bots, orca_bots_groups, orca_bots_items, orca_ide, orca_orchestration,
+    orca_rpc, orca_share_wake, orca_telegram_bridge, orca_webhooks,
 };
 use crate::server::{AppState, AuthBearer};
 
@@ -75,7 +75,10 @@ pub async fn harness_status(_auth: AuthBearer, State(state): State<Arc<AppState>
 /// `GET /api/v1/fabushi/harness/overview` — full capability, brand path, progressive tool
 /// catalog, MCP health, and approval-policy overview of the unified `FabushiHarnessService`.
 pub async fn harness_overview(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
-    let user_engine = state.harness_agent_for_user(auth.user_id);
+    let user_engine = match state.try_harness_agent_for_user(auth.user_id) {
+        Ok(eng) => eng,
+        Err(resp) => return resp,
+    };
     let pending_db = user_engine.store().list_approvals(None, true).map(|v| v.len()).unwrap_or(0);
     let pending_mem = user_engine.security().read().map(|s| s.approvals.pending.len()).unwrap_or(0);
     let gate_pending = state.approval_gates.read().await.len();
@@ -125,13 +128,11 @@ pub fn canonical_router() -> Router<Arc<AppState>> {
         .route("/api/v1/fabushi/orchestration/gates/{id}/resolve", post(orca_orchestration::resolve_gate))
         .route("/api/v1/fabushi/orchestration/hosts", get(orca_orchestration::list_hosts).post(orca_orchestration::register_host))
         .route("/api/v1/fabushi/orchestration/hosts/select", post(orca_orchestration::select_host))
-        // Canonical Git Worktrees & Artifacts
-        // (`DELETE /api/v1/fabushi/worktrees/{id}` attaches `hermes_opencode::worktree_delete`
-        // on the single canonical route to avoid duplicate-route panics in Axum.)
+        // Canonical Git Worktrees & Artifacts (CRUD unified on per-user `orca_ide::worktrees`)
         .route("/api/v1/fabushi/worktrees", get(orca_ide::list_worktrees).post(orca_ide::create_worktree))
         .route(
             "/api/v1/fabushi/worktrees/{id}",
-            patch(orca_ide::patch_worktree).delete(hermes_opencode::worktree_delete),
+            patch(orca_ide::patch_worktree).delete(orca_ide::delete_worktree),
         )
         .route("/api/v1/fabushi/worktrees/include-copy", post(orca_ide::worktree_include_copy))
         .route("/api/v1/fabushi/worktrees/ports", get(orca_ide::worktree_ports))

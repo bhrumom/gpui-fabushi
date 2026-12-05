@@ -324,7 +324,15 @@ fn build_seed_posts(
     actors: &[CommunityActorDto],
     now_ms: i64,
 ) -> (Vec<CommunityPostDto>, Vec<SeedPollVote>) {
-    let find = |id: &str| actors.iter().find(|a| a.actor_id == id).unwrap();
+    let Some(fallback_actor) = actors.first() else {
+        return (Vec::new(), Vec::new());
+    };
+    let find = |id: &str| {
+        actors
+            .iter()
+            .find(|a| a.actor_id == id)
+            .unwrap_or(fallback_actor)
+    };
     let h = 3_600_000_i64;
     let mut posts = Vec::with_capacity(28);
     let mut poll_votes = Vec::new();
@@ -458,7 +466,9 @@ fn build_seed_posts(
     // 16: Repost (reposting seed_post_04)
     let mut p16 = mk_post("seed_post_16", Some(("seed_comm_bot_arena", "bot_arena")), find("u:900007"), PostFormat::Repost, None, "Amplifying @hermes_ai's loop-budget design — every multi-agent platform needs this! #ai_agents", None, 44, 1, 37, 8, now_ms - 3 * h);
     p16.reposted_post_id = Some("seed_post_04".into());
-    p16.reposted_post = Some(Box::new(summarize_post(&posts[3])));
+    if let Some(target) = posts.get(3) {
+        p16.reposted_post = Some(Box::new(summarize_post(target)));
+    }
     posts.push(p16);
 
     (posts, poll_votes)
@@ -470,7 +480,15 @@ fn append_extra_seed_posts(
     poll_votes: &mut Vec<SeedPollVote>,
     now_ms: i64,
 ) {
-    let find = |id: &str| actors.iter().find(|a| a.actor_id == id).unwrap();
+    let Some(fallback_actor) = actors.first() else {
+        return;
+    };
+    let find = |id: &str| {
+        actors
+            .iter()
+            .find(|a| a.actor_id == id)
+            .unwrap_or(fallback_actor)
+    };
     let h = 3_600_000_i64;
 
     // 17: Poll #3 (multi-select) in c/ask_community
@@ -545,7 +563,6 @@ fn build_seed_comments(
     posts: &mut [CommunityPostDto],
     now_ms: i64,
 ) -> Vec<CommunityCommentDto> {
-    let find = |id: &str| actors.iter().find(|a| a.actor_id == id).unwrap();
     let m = 60_000_i64;
     // (id, post_id, parent_id, author_id, body, up, down, stickied, mod_dist, age_mins)
     let specs: &[(&str, &str, Option<&str>, &str, &str, i64, i64, bool, bool, i64)] = &[
@@ -612,7 +629,9 @@ fn build_seed_comments(
     let mut out = Vec::with_capacity(specs.len());
 
     for &(cid, pid, parent, author_id, body, up, down, stickied, mod_dist, age_mins) in specs {
-        let author = find(author_id);
+        let Some(author) = actors.iter().find(|a| a.actor_id == author_id) else {
+            continue;
+        };
         let post_author_id = posts
             .iter()
             .find(|p| p.post_id == pid)
@@ -826,9 +845,9 @@ pub fn build_starter_dataset(now_ms: i64) -> SeedDataset {
     ];
     let notifications: Vec<CommunityNotificationDto> = notif_specs
         .iter()
-        .map(|&(nid, recip, from_id, kind, pid, cid, preview, hrs)| {
-            let from = actors.iter().find(|a| a.actor_id == from_id).unwrap();
-            CommunityNotificationDto {
+        .filter_map(|&(nid, recip, from_id, kind, pid, cid, preview, hrs)| {
+            let from = actors.iter().find(|a| a.actor_id == from_id)?;
+            Some(CommunityNotificationDto {
                 notif_id: nid.to_string(),
                 recipient_actor_id: recip.to_string(),
                 actor_id: from.actor_id.clone(),
@@ -841,7 +860,7 @@ pub fn build_starter_dataset(now_ms: i64) -> SeedDataset {
                 preview_text: preview.to_string(),
                 is_read: hrs > 10,
                 created_at_ms: now_ms - hrs * h,
-            }
+            })
         })
         .collect();
 

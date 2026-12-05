@@ -1578,7 +1578,10 @@ impl HttpClient {
                                                 .or_else(|| v.as_u64().map(|n| n.to_string()))
                                         })
                                 })
-                                .unwrap_or_else(|| format!("alipay_{}", &upstream_id[..upstream_id.len().min(12)]));
+                                .unwrap_or_else(|| {
+                                    let prefix: String = upstream_id.chars().take(12).collect();
+                                    format!("alipay_{prefix}")
+                                });
                             let nickname = user_obj
                                 .and_then(|u| {
                                     u.get("alipayNickname")

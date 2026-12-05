@@ -12,6 +12,7 @@
 //!   SSRF enforcement.
 
 pub mod registry;
+mod relay_http;
 pub mod stdio_pool;
 pub mod tool_relay;
 
@@ -19,9 +20,50 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use thiserror::Error;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 use crate::security::approval::ApprovalLedger;
 use crate::tools::catalog::{CatalogError, FabushiToolCatalog};
+
+/// Reads one `\n`-delimited line via `fill_buf()`/`consume()` without ever allocating beyond
+/// `max_bytes`. If a line exceeds `max_bytes`, drains and discards the remainder until `\n` or EOF
+/// so the underlying pipe stays synchronized and never stalls or OOMs.
+pub(crate) async fn read_line_bounded_or_discard<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<(Vec<u8>, bool)>> {
+    let mut out = Vec::with_capacity(max_bytes.min(1024));
+    let mut saw_any = false;
+    let mut overflowed = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return if saw_any {
+                Ok(Some((out, overflowed)))
+            } else {
+                Ok(None)
+            };
+        }
+        saw_any = true;
+        let (consume_len, found_nl) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if !overflowed {
+            let remaining = max_bytes.saturating_sub(out.len());
+            if consume_len <= remaining {
+                out.extend_from_slice(&available[..consume_len]);
+            } else {
+                out.extend_from_slice(&available[..remaining]);
+                overflowed = true;
+            }
+        }
+        reader.consume(consume_len);
+        if found_nl {
+            return Ok(Some((out, overflowed)));
+        }
+    }
+}
 
 pub use registry::{
     McpAuthorizationOutcome, McpRegisteredTool, McpRegistry, McpServerDescriptor, McpServerHealth,

@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -84,21 +84,20 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 }
 
 /// Force-terminates an entire Unix process group (`-pid`) created via `Command::process_group(0)`
-/// so background/grandchild processes are never leaked as orphans.
+/// directly via `libc::kill` so background/grandchild processes are never leaked and no `/bin/kill`
+/// subprocess is forked inside async tasks.
 fn kill_process_group_unix(pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pid {
-        let kill_bin = if Path::new("/bin/kill").is_file() {
-            "/bin/kill"
-        } else {
-            "kill"
-        };
-        let _ = std::process::Command::new(kill_bin)
-            .args(["-KILL", "--", &format!("-{pid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        if let Ok(pgid) = libc::pid_t::try_from(pid) {
+            if pgid > 0 {
+                // SAFETY: Background children are spawned with `Command::process_group(0)`,
+                // so `-pgid` signals only this child's process group.
+                unsafe {
+                    let _ = libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
     }
     #[cfg(not(unix))]
     let _ = pid;
@@ -708,12 +707,169 @@ pub struct ProcessFullSnapshot {
     pub stderr: String,
 }
 
-fn tail_chars_owned(text: &str, max_chars: usize) -> String {
-    let total = text.chars().count();
-    if total <= max_chars {
-        return text.to_owned();
+/// Decodes a raw pipe byte chunk into UTF-8 while buffering any trailing incomplete multi-byte
+/// UTF-8 sequence (1-3 bytes) in `pending` until the next read, preventing `U+FFFD` corruption
+/// when CJK/emoji characters straddle 4096-byte pipe read boundaries.
+fn decode_utf8_stream_chunk(pending: &mut Vec<u8>, chunk: &[u8], flush_eof: bool) -> String {
+    if pending.is_empty() && !flush_eof {
+        if let Ok(valid) = std::str::from_utf8(chunk) {
+            return valid.to_owned();
+        }
     }
-    text.chars().skip(total - max_chars).collect()
+    let mut combined = Vec::with_capacity(pending.len() + chunk.len());
+    combined.extend_from_slice(pending);
+    combined.extend_from_slice(chunk);
+    pending.clear();
+
+    let mut out = String::with_capacity(combined.len());
+    let mut idx = 0usize;
+    while idx < combined.len() {
+        match std::str::from_utf8(&combined[idx..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&combined[idx..idx + valid_up_to]) {
+                        out.push_str(valid);
+                    }
+                }
+                idx += valid_up_to;
+                match err.error_len() {
+                    Some(bad_len) => {
+                        out.push('\u{FFFD}');
+                        idx += bad_len;
+                    }
+                    None => {
+                        if flush_eof {
+                            out.push('\u{FFFD}');
+                        } else {
+                            pending.extend_from_slice(&combined[idx..]);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// O(1)-eviction chunked ring buffer replacing O(N) `String::drain(..)` memmoves on 512KB logs.
+#[derive(Default)]
+struct ChunkedOutputRing {
+    chunks: VecDeque<String>,
+    total_bytes: usize,
+    dropped_bytes: usize,
+    read_cursor: usize,
+}
+
+impl ChunkedOutputRing {
+    fn push(&mut self, text: &str, cap: usize) {
+        if text.is_empty() || cap == 0 {
+            return;
+        }
+        if text.len() > cap {
+            let mut start = text.len() - cap;
+            while start < text.len() && !text.is_char_boundary(start) {
+                start += 1;
+            }
+            let tail = &text[start..];
+            self.dropped_bytes = self
+                .dropped_bytes
+                .saturating_add(self.total_bytes)
+                .saturating_add(start);
+            self.chunks.clear();
+            self.total_bytes = tail.len();
+            if !tail.is_empty() {
+                self.chunks.push_back(tail.to_owned());
+            }
+        } else {
+            self.total_bytes = self.total_bytes.saturating_add(text.len());
+            self.chunks.push_back(text.to_owned());
+            while self.total_bytes > cap && self.chunks.len() > 1 {
+                if let Some(evicted) = self.chunks.pop_front() {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+                    self.dropped_bytes = self.dropped_bytes.saturating_add(evicted.len());
+                } else {
+                    break;
+                }
+            }
+        }
+        if self.read_cursor < self.dropped_bytes {
+            self.read_cursor = self.dropped_bytes;
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.total_bytes
+    }
+
+    fn to_full_string(&self) -> String {
+        let mut out = String::with_capacity(self.total_bytes);
+        for chunk in &self.chunks {
+            out.push_str(chunk);
+        }
+        out
+    }
+
+    fn tail_chars(&self, max_chars: usize) -> String {
+        if max_chars == 0 || self.chunks.is_empty() {
+            return String::new();
+        }
+        let mut rev_parts: Vec<&str> = Vec::new();
+        let mut remaining = max_chars;
+        for chunk in self.chunks.iter().rev() {
+            let count = chunk.chars().count();
+            if count <= remaining {
+                rev_parts.push(chunk.as_str());
+                remaining -= count;
+                if remaining == 0 {
+                    break;
+                }
+            } else {
+                let skip = count - remaining;
+                if let Some((byte_idx, _)) = chunk.char_indices().nth(skip) {
+                    rev_parts.push(&chunk[byte_idx..]);
+                }
+                break;
+            }
+        }
+        let cap: usize = rev_parts.iter().map(|s| s.len()).sum();
+        let mut out = String::with_capacity(cap);
+        for part in rev_parts.into_iter().rev() {
+            out.push_str(part);
+        }
+        out
+    }
+
+    fn take_delta(&mut self) -> String {
+        let end_cursor = self.dropped_bytes.saturating_add(self.total_bytes);
+        let start_cursor = self.read_cursor.max(self.dropped_bytes).min(end_cursor);
+        if start_cursor >= end_cursor {
+            self.read_cursor = end_cursor;
+            return String::new();
+        }
+        let mut out = String::with_capacity(end_cursor - start_cursor);
+        let mut offset = self.dropped_bytes;
+        for chunk in &self.chunks {
+            let chunk_end = offset.saturating_add(chunk.len());
+            if chunk_end > start_cursor {
+                let mut rel_start = start_cursor.saturating_sub(offset);
+                while rel_start < chunk.len() && !chunk.is_char_boundary(rel_start) {
+                    rel_start += 1;
+                }
+                if rel_start < chunk.len() {
+                    out.push_str(&chunk[rel_start..]);
+                }
+            }
+            offset = chunk_end;
+        }
+        self.read_cursor = end_cursor;
+        out
+    }
 }
 
 /// Live background process state tracked in `ProcessRegistry`.
@@ -733,41 +889,21 @@ struct ManagedProcess {
 
 #[derive(Default)]
 struct ProcessIoBuffer {
-    stdout: String,
-    stderr: String,
+    stdout: ChunkedOutputRing,
+    stderr: ChunkedOutputRing,
     running: bool,
     exit_code: Option<i32>,
-    read_cursor_out: usize,
-    read_cursor_err: usize,
 }
 
 impl ProcessIoBuffer {
     fn push_out(&mut self, chunk: &str) {
-        self.stdout.push_str(chunk);
         const CAP: usize = 512 * 1024;
-        if self.stdout.len() > CAP {
-            let drop_bytes = self.stdout.len() - CAP;
-            let mut cut = drop_bytes;
-            while cut < self.stdout.len() && !self.stdout.is_char_boundary(cut) {
-                cut += 1;
-            }
-            self.stdout.drain(..cut);
-            self.read_cursor_out = self.read_cursor_out.saturating_sub(cut);
-        }
+        self.stdout.push(chunk, CAP);
     }
 
     fn push_err(&mut self, chunk: &str) {
-        self.stderr.push_str(chunk);
         const CAP: usize = 256 * 1024;
-        if self.stderr.len() > CAP {
-            let drop_bytes = self.stderr.len() - CAP;
-            let mut cut = drop_bytes;
-            while cut < self.stderr.len() && !self.stderr.is_char_boundary(cut) {
-                cut += 1;
-            }
-            self.stderr.drain(..cut);
-            self.read_cursor_err = self.read_cursor_err.saturating_sub(cut);
-        }
+        self.stderr.push(chunk, CAP);
     }
 }
 
@@ -894,11 +1030,15 @@ impl ProcessRegistry {
             let ts_ref = Arc::clone(&last_output_at_ms);
             tokio::spawn(async move {
                 let mut tmp = [0u8; 4096];
+                let mut utf8_pending = Vec::new();
                 while let Ok(n) = out_reader.read(&mut tmp).await {
                     if n == 0 {
                         break;
                     }
-                    let text = String::from_utf8_lossy(&tmp[..n]).into_owned();
+                    let text = decode_utf8_stream_chunk(&mut utf8_pending, &tmp[..n], false);
+                    if text.is_empty() {
+                        continue;
+                    }
                     ts_ref.store(Utc::now().timestamp_millis(), Ordering::Relaxed);
                     if let Ok(mut b) = buf_ref.lock() {
                         b.push_out(&text);
@@ -907,6 +1047,18 @@ impl ProcessRegistry {
                         process_id: pid_str.clone(),
                         chunk: text,
                     });
+                }
+                if !utf8_pending.is_empty() {
+                    let tail = decode_utf8_stream_chunk(&mut utf8_pending, &[], true);
+                    if !tail.is_empty() {
+                        if let Ok(mut b) = buf_ref.lock() {
+                            b.push_out(&tail);
+                        }
+                        let _ = ev_tx.send(ProcessEvent::StdoutChunk {
+                            process_id: pid_str,
+                            chunk: tail,
+                        });
+                    }
                 }
             })
         });
@@ -918,11 +1070,15 @@ impl ProcessRegistry {
             let ts_ref = Arc::clone(&last_output_at_ms);
             tokio::spawn(async move {
                 let mut tmp = [0u8; 4096];
+                let mut utf8_pending = Vec::new();
                 while let Ok(n) = err_reader.read(&mut tmp).await {
                     if n == 0 {
                         break;
                     }
-                    let text = String::from_utf8_lossy(&tmp[..n]).into_owned();
+                    let text = decode_utf8_stream_chunk(&mut utf8_pending, &tmp[..n], false);
+                    if text.is_empty() {
+                        continue;
+                    }
                     ts_ref.store(Utc::now().timestamp_millis(), Ordering::Relaxed);
                     if let Ok(mut b) = buf_ref.lock() {
                         b.push_err(&text);
@@ -931,6 +1087,18 @@ impl ProcessRegistry {
                         process_id: pid_str.clone(),
                         chunk: text,
                     });
+                }
+                if !utf8_pending.is_empty() {
+                    let tail = decode_utf8_stream_chunk(&mut utf8_pending, &[], true);
+                    if !tail.is_empty() {
+                        if let Ok(mut b) = buf_ref.lock() {
+                            b.push_err(&tail);
+                        }
+                        let _ = ev_tx.send(ProcessEvent::StderrChunk {
+                            process_id: pid_str,
+                            chunk: tail,
+                        });
+                    }
                 }
             })
         });
@@ -966,10 +1134,7 @@ impl ProcessRegistry {
                 let (stdout_tail, stderr_tail) = if let Ok(mut b) = buf_ref.lock() {
                     b.running = false;
                     b.exit_code = exit_code;
-                    (
-                        tail_chars_owned(&b.stdout, 3500),
-                        tail_chars_owned(&b.stderr, 2000),
-                    )
+                    (b.stdout.tail_chars(3500), b.stderr.tail_chars(2000))
                 } else {
                     (String::new(), String::new())
                 };
@@ -1061,8 +1226,8 @@ impl ProcessRegistry {
             exit_code: buf.exit_code,
             started_at: entry.started_at,
             last_output_at_ms: entry.last_output_at_ms.load(Ordering::Relaxed),
-            stdout: buf.stdout.clone(),
-            stderr: buf.stderr.clone(),
+            stdout: buf.stdout.to_full_string(),
+            stderr: buf.stderr.to_full_string(),
         })
     }
 
@@ -1110,12 +1275,8 @@ impl ProcessRegistry {
             .buffer
             .lock()
             .map_err(|_| "Process buffer lock poisoned".to_string())?;
-        let out_start = buf.read_cursor_out.min(buf.stdout.len());
-        let err_start = buf.read_cursor_err.min(buf.stderr.len());
-        let stdout_delta = buf.stdout[out_start..].to_string();
-        let stderr_delta = buf.stderr[err_start..].to_string();
-        buf.read_cursor_out = buf.stdout.len();
-        buf.read_cursor_err = buf.stderr.len();
+        let stdout_delta = buf.stdout.take_delta();
+        let stderr_delta = buf.stderr.take_delta();
 
         Ok(ProcessPollResult {
             process_id: entry.process_id.clone(),

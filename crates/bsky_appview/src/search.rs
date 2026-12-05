@@ -9,9 +9,9 @@
 
 use std::ops::Bound;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use parking_lot::Mutex;
@@ -30,6 +30,12 @@ const WRITER_HEAP_BYTES: usize = 15_000_000;
 
 /// Maximum number of retry attempts when acquiring a Tantivy `IndexWriter` lock.
 const WRITER_LOCK_RETRIES: usize = 10;
+
+/// Number of buffered index mutations before triggering an automatic batched commit.
+const BATCH_COMMIT_OPS: usize = 128;
+
+/// Maximum time mutations remain buffered before an automatic batched commit triggers.
+const BATCH_COMMIT_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Document kind discriminator stored in `doc_type`.
 pub const DOC_TYPE_POST: &str = "post";
@@ -158,7 +164,7 @@ struct SearchFields {
     f_engagement: Field,
 }
 
-/// Thread-safe Tantivy 0.22 search index with synchronous Read-After-Write commits.
+/// Thread-safe Tantivy 0.22 search index with batched writes and lazy flush-on-read visibility.
 #[derive(Clone)]
 pub struct AppViewSearchIndex {
     inner: Arc<SearchIndexInner>,
@@ -168,9 +174,22 @@ struct SearchIndexInner {
     index: Index,
     reader: IndexReader,
     writer: Mutex<IndexWriter<TantivyDocument>>,
+    dirty_ops: AtomicUsize,
+    last_commit: Mutex<Instant>,
     fields: SearchFields,
     // Kept LAST so Tantivy index/writer/reader drop before any ephemeral directory cleanup.
     _ephemeral_dir: Option<tempfile::TempDir>,
+}
+
+impl Drop for SearchIndexInner {
+    fn drop(&mut self) {
+        if self.dirty_ops.load(Ordering::Acquire) > 0 {
+            let mut writer = self.writer.lock();
+            if self.dirty_ops.swap(0, Ordering::AcqRel) > 0 {
+                let _ = writer.commit();
+            }
+        }
+    }
 }
 
 impl AppViewSearchIndex {
@@ -198,13 +217,54 @@ impl AppViewSearchIndex {
                 index,
                 reader,
                 writer: Mutex::new(writer),
+                dirty_ops: AtomicUsize::new(0),
+                last_commit: Mutex::new(Instant::now()),
                 fields,
                 _ephemeral_dir: ephemeral_dir,
             }),
         })
     }
 
-    /// Upserts a post document and immediately reloads the reader for Read-After-Write visibility.
+    /// Commits any pending buffered mutations and reloads the search reader.
+    pub fn flush(&self) -> AppViewResult<()> {
+        if self.inner.dirty_ops.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        let mut writer = self.inner.writer.lock();
+        if self.inner.dirty_ops.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        writer.commit()?;
+        self.inner.dirty_ops.store(0, Ordering::Release);
+        *self.inner.last_commit.lock() = Instant::now();
+        drop(writer);
+        self.inner.reader.reload()?;
+        Ok(())
+    }
+
+    /// Explicit alias for [`Self::flush`] for callers/tests forcing an immediate Tantivy commit.
+    pub fn commit_now(&self) -> AppViewResult<()> {
+        self.flush()
+    }
+
+    fn record_mutation_and_maybe_commit(
+        &self,
+        mut writer: parking_lot::MutexGuard<'_, IndexWriter<TantivyDocument>>,
+    ) -> AppViewResult<()> {
+        let pending = self.inner.dirty_ops.fetch_add(1, Ordering::AcqRel) + 1;
+        let should_commit = pending >= BATCH_COMMIT_OPS
+            || self.inner.last_commit.lock().elapsed() >= BATCH_COMMIT_INTERVAL;
+        if should_commit {
+            writer.commit()?;
+            self.inner.dirty_ops.store(0, Ordering::Release);
+            *self.inner.last_commit.lock() = Instant::now();
+            drop(writer);
+            self.inner.reader.reload()?;
+        }
+        Ok(())
+    }
+
+    /// Upserts a post document into the batched Tantivy writer.
     pub fn upsert_post(&self, doc: &SearchPostDoc) -> AppViewResult<()> {
         let f = self.inner.fields;
         let mut tdoc = TantivyDocument::default();
@@ -259,16 +319,13 @@ impl AppViewSearchIndex {
         tdoc.add_i64(f.f_created_at_ms, doc.created_at_ms);
         tdoc.add_i64(f.f_engagement, doc.engagement);
 
-        let mut writer = self.inner.writer.lock();
+        let writer = self.inner.writer.lock();
         writer.delete_term(Term::from_field_text(f.f_key, &doc.uri));
         writer.add_document(tdoc)?;
-        writer.commit()?;
-        drop(writer);
-        self.inner.reader.reload()?;
-        Ok(())
+        self.record_mutation_and_maybe_commit(writer)
     }
 
-    /// Upserts an actor document and reloads the reader immediately.
+    /// Upserts an actor document into the batched Tantivy writer.
     pub fn upsert_actor(&self, doc: &SearchActorDoc) -> AppViewResult<()> {
         let f = self.inner.fields;
         let combined = format!("{} {} {}", doc.handle, doc.display_name, doc.description);
@@ -282,16 +339,13 @@ impl AppViewSearchIndex {
         tdoc.add_i64(f.f_created_at_ms, 0);
         tdoc.add_i64(f.f_engagement, doc.followers_count);
 
-        let mut writer = self.inner.writer.lock();
+        let writer = self.inner.writer.lock();
         writer.delete_term(Term::from_field_text(f.f_key, &doc.did));
         writer.add_document(tdoc)?;
-        writer.commit()?;
-        drop(writer);
-        self.inner.reader.reload()?;
-        Ok(())
+        self.record_mutation_and_maybe_commit(writer)
     }
 
-    /// Upserts a starter pack document and reloads the reader immediately.
+    /// Upserts a starter pack document into the batched Tantivy writer.
     pub fn upsert_starter_pack(&self, doc: &SearchStarterPackDoc) -> AppViewResult<()> {
         let f = self.inner.fields;
         let combined = format!("{} {}", doc.name, doc.description);
@@ -303,16 +357,13 @@ impl AppViewSearchIndex {
         tdoc.add_i64(f.f_created_at_ms, doc.created_at_ms);
         tdoc.add_i64(f.f_engagement, 0);
 
-        let mut writer = self.inner.writer.lock();
+        let writer = self.inner.writer.lock();
         writer.delete_term(Term::from_field_text(f.f_key, &doc.uri));
         writer.add_document(tdoc)?;
-        writer.commit()?;
-        drop(writer);
-        self.inner.reader.reload()?;
-        Ok(())
+        self.record_mutation_and_maybe_commit(writer)
     }
 
-    /// Upserts a feed generator document and reloads the reader immediately.
+    /// Upserts a feed generator document into the batched Tantivy writer.
     pub fn upsert_feed_generator(&self, doc: &SearchFeedGenDoc) -> AppViewResult<()> {
         let f = self.inner.fields;
         let combined = format!("{} {}", doc.display_name, doc.description);
@@ -324,28 +375,23 @@ impl AppViewSearchIndex {
         tdoc.add_i64(f.f_created_at_ms, 0);
         tdoc.add_i64(f.f_engagement, doc.like_count);
 
-        let mut writer = self.inner.writer.lock();
+        let writer = self.inner.writer.lock();
         writer.delete_term(Term::from_field_text(f.f_key, &doc.uri));
         writer.add_document(tdoc)?;
-        writer.commit()?;
-        drop(writer);
-        self.inner.reader.reload()?;
-        Ok(())
+        self.record_mutation_and_maybe_commit(writer)
     }
 
-    /// Deletes any document by unique key (`uri` or `did`) and reloads immediately (zero ghost hits).
+    /// Deletes any document by unique key (`uri` or `did`) in the batched Tantivy writer.
     pub fn delete_by_key(&self, key: &str) -> AppViewResult<()> {
         let f = self.inner.fields;
-        let mut writer = self.inner.writer.lock();
+        let writer = self.inner.writer.lock();
         writer.delete_term(Term::from_field_text(f.f_key, key));
-        writer.commit()?;
-        drop(writer);
-        self.inner.reader.reload()?;
-        Ok(())
+        self.record_mutation_and_maybe_commit(writer)
     }
 
     /// Searches indexed posts with BM25 + structured filters, returning `(uris, hits_total)`.
     pub fn search_posts(&self, filter: &PostSearchFilter) -> AppViewResult<(Vec<String>, u64)> {
+        self.flush()?;
         let f = self.inner.fields;
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(
             Occur::Must,
@@ -557,6 +603,7 @@ impl AppViewSearchIndex {
         limit: usize,
         offset: usize,
     ) -> AppViewResult<Vec<String>> {
+        self.flush()?;
         let f = self.inner.fields;
         let sanitized = sanitize_free_text_terms(q);
         if sanitized.is_empty() && !only_bots {
@@ -673,7 +720,7 @@ fn acquire_writer_with_retry(index: &Index) -> AppViewResult<IndexWriter<Tantivy
                         "failed to acquire tantivy writer lock: {err}"
                     )));
                 }
-                thread::sleep(Duration::from_millis(20));
+                std::thread::yield_now();
             }
         }
     }

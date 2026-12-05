@@ -107,26 +107,30 @@ pub struct ComputerControlService {
     pending_commands: Mutex<HashMap<String, PendingLocalCommandEntry>>,
     waiters: Mutex<HashMap<String, oneshot::Sender<RemoteComputerCommandResult>>>,
     master_key: Zeroizing<Vec<u8>>,
-    http_client: reqwest::Client,
+    ssrf_allow_private_nets: std::sync::atomic::AtomicBool,
     agent_exec_token: RwLock<Option<String>>,
     tailnet: RwLock<Option<Arc<crate::routes::tailnet::TailnetCoordService>>>,
 }
 
 impl ComputerControlService {
     pub fn new(db: Arc<ServerDatabase>) -> Self {
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             db,
             pending_commands: Mutex::new(HashMap::new()),
             waiters: Mutex::new(HashMap::new()),
             master_key: resolve_computer_master_key(),
-            http_client,
+            ssrf_allow_private_nets: std::sync::atomic::AtomicBool::new(false),
             agent_exec_token: RwLock::new(None),
             tailnet: RwLock::new(None),
         }
+    }
+
+    pub fn set_ssrf_allow_private_nets(&self, allow: bool) {
+        self.ssrf_allow_private_nets.store(allow, Ordering::Relaxed);
+    }
+
+    pub fn ssrf_allow_private_nets(&self) -> bool {
+        self.ssrf_allow_private_nets.load(Ordering::Relaxed)
     }
 
     pub fn set_tailnet_service(&self, svc: Arc<crate::routes::tailnet::TailnetCoordService>) {
@@ -514,7 +518,7 @@ impl ComputerControlService {
 
         let secret_for_redaction = secret.clone();
         let res = execute_cloud_operation_with_secret(
-            &self.http_client,
+            self.ssrf_allow_private_nets(),
             &temp_dto,
             Some(secret),
             "verify-conn",
@@ -840,7 +844,7 @@ impl ComputerControlService {
                     _ => None,
                 };
                 let mut res = execute_cloud_operation_with_secret(
-                    &self.http_client,
+                    self.ssrf_allow_private_nets(),
                     &node_rec.dto,
                     decrypted,
                     &command_id,
@@ -1964,28 +1968,27 @@ async fn execute_local_fs_and_shell_op(
             if let Some(dir) = effective_cwd {
                 cmd.current_dir(dir);
             }
-            cmd.kill_on_drop(true);
             let wait_ms = timeout_ms
                 .unwrap_or(REMOTE_EXEC_TIMEOUT_MS_DEFAULT)
                 .clamp(500, REMOTE_EXEC_TIMEOUT_MS_MAX);
 
-            match tokio::time::timeout(Duration::from_millis(wait_ms), cmd.output()).await {
-                Ok(Ok(out)) => {
-                    let exit_code = out.status.code().unwrap_or(if out.status.success() { 0 } else { 1 });
+            match run_command_bounded(cmd, wait_ms, MAX_OUTPUT_BYTES, true).await {
+                Ok((status, out_bytes, err_bytes)) => {
+                    let exit_code = status.code().unwrap_or(if status.success() { 0 } else { 1 });
                     RemoteComputerCommandResult {
                         command_id: command_id.to_string(),
                         node_id: node_id.to_string(),
-                        ok: out.status.success(),
+                        ok: status.success(),
                         exit_code,
-                        stdout: truncate_output_utf8(&out.stdout, MAX_OUTPUT_BYTES),
-                        stderr: truncate_output_utf8(&out.stderr, MAX_OUTPUT_BYTES),
+                        stdout: truncate_output_utf8(&out_bytes, MAX_OUTPUT_BYTES),
+                        stderr: truncate_output_utf8(&err_bytes, MAX_OUTPUT_BYTES),
                         entries: Vec::new(),
                         frame_data_url: None,
                         executed_by: executed_by.to_string(),
                         duration_ms: started.elapsed().as_millis() as u64,
                     }
                 }
-                Ok(Err(e)) => RemoteComputerCommandResult {
+                Err(BoundedCmdError::Spawn(e)) => RemoteComputerCommandResult {
                     command_id: command_id.to_string(),
                     node_id: node_id.to_string(),
                     ok: false,
@@ -1997,7 +2000,7 @@ async fn execute_local_fs_and_shell_op(
                     executed_by: executed_by.to_string(),
                     duration_ms: started.elapsed().as_millis() as u64,
                 },
-                Err(_) => RemoteComputerCommandResult {
+                Err(BoundedCmdError::TimedOut) => RemoteComputerCommandResult {
                     command_id: command_id.to_string(),
                     node_id: node_id.to_string(),
                     ok: false,
@@ -2045,39 +2048,38 @@ async fn execute_local_fs_and_shell_op(
                 if let Some(dir) = base_canon {
                     cmd.current_dir(dir);
                 }
-                cmd.kill_on_drop(true);
                 let wait_ms = timeout_ms
                     .unwrap_or(REMOTE_EXEC_TIMEOUT_MS_DEFAULT)
                     .clamp(500, REMOTE_EXEC_TIMEOUT_MS_MAX);
-                match tokio::time::timeout(Duration::from_millis(wait_ms), cmd.output()).await {
-                    Ok(Ok(out)) => {
-                        let exit_code = out.status.code().unwrap_or(if out.status.success() { 0 } else { 1 });
+                match run_command_bounded(cmd, wait_ms, MAX_OUTPUT_BYTES, true).await {
+                    Ok((status, out_bytes, err_bytes)) => {
+                        let exit_code = status.code().unwrap_or(if status.success() { 0 } else { 1 });
                         RemoteComputerCommandResult {
                             command_id: command_id.to_string(),
                             node_id: node_id.to_string(),
-                            ok: out.status.success(),
+                            ok: status.success(),
                             exit_code,
-                            stdout: truncate_output_utf8(&out.stdout, MAX_OUTPUT_BYTES),
-                            stderr: truncate_output_utf8(&out.stderr, MAX_OUTPUT_BYTES),
+                            stdout: truncate_output_utf8(&out_bytes, MAX_OUTPUT_BYTES),
+                            stderr: truncate_output_utf8(&err_bytes, MAX_OUTPUT_BYTES),
                             entries: Vec::new(),
                             frame_data_url: None,
                             executed_by: executed_by.to_string(),
                             duration_ms: started.elapsed().as_millis() as u64,
                         }
                     }
-                    Ok(Err(e)) => RemoteComputerCommandResult {
+                    Err(BoundedCmdError::Spawn(e)) => RemoteComputerCommandResult {
                         command_id: command_id.to_string(),
                         node_id: node_id.to_string(),
                         ok: false,
                         exit_code: 1,
                         stdout: String::new(),
-                        stderr: format!("Failed to spawn terminal command: {e}"),
+                        stderr: format!("Failed to spawn terminal exec command: {e}"),
                         entries: Vec::new(),
                         frame_data_url: None,
                         executed_by: executed_by.to_string(),
                         duration_ms: started.elapsed().as_millis() as u64,
                     },
-                    Err(_) => RemoteComputerCommandResult {
+                    Err(BoundedCmdError::TimedOut) => RemoteComputerCommandResult {
                         command_id: command_id.to_string(),
                         node_id: node_id.to_string(),
                         ok: false,
@@ -2367,8 +2369,146 @@ fn build_remote_posix_script(op: &RemoteComputerOp, workdir: Option<&str>) -> St
     }
 }
 
+enum BoundedCmdError {
+    Spawn(std::io::Error),
+    TimedOut,
+}
+
+#[cfg(unix)]
+fn kill_process_group_unix(pid: u32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if let Ok(pgid) = i32::try_from(pid) {
+        if pgid > 1 {
+            // SIGKILL (9) to entire child process group (`-pgid`) so grandchildren cannot outlive timeout.
+            unsafe {
+                let _ = kill(-pgid, 9);
+            }
+        }
+    }
+}
+
+async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(max_bytes.min(8192));
+    let mut chunk = [0u8; 4096];
+    let limit = max_bytes.saturating_add(1);
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.len() < limit {
+                    let take = (limit - out.len()).min(n);
+                    out.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Spawns `cmd` with optional secret-stripping minimal env, Unix process-group isolation
+/// (`process_group(0)` + `killpg` on timeout), and strictly bounded stdout/stderr streaming
+/// capture (never buffers unbounded process output into RAM).
+async fn run_command_bounded(
+    mut cmd: Command,
+    timeout_ms: u64,
+    max_bytes: usize,
+    strip_server_env: bool,
+) -> std::result::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), BoundedCmdError> {
+    if strip_server_env {
+        cmd.env_clear();
+        const SAFE_ENV_KEYS: &[&str] = &[
+            "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR",
+            "TEMP", "TMP", "SYSTEMROOT", "WINDIR", "COMSPEC",
+        ];
+        for key in SAFE_ENV_KEYS {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+        if std::env::var_os("PATH").is_none() {
+            cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        }
+    }
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(BoundedCmdError::Spawn)?;
+    let child_pid = child.id();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let wait_fut = async {
+        let out_fut = async {
+            match stdout_pipe {
+                Some(r) => read_pipe_bounded(r, max_bytes).await,
+                None => Vec::new(),
+            }
+        };
+        let err_fut = async {
+            match stderr_pipe {
+                Some(r) => read_pipe_bounded(r, max_bytes).await,
+                None => Vec::new(),
+            }
+        };
+        let (stdout_buf, stderr_buf, status_res) = tokio::join!(out_fut, err_fut, child.wait());
+        let status = status_res.map_err(BoundedCmdError::Spawn)?;
+        Ok((status, stdout_buf, stderr_buf))
+    };
+
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), wait_fut).await {
+        Ok(res) => res,
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = child_pid {
+                kill_process_group_unix(pid);
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(BoundedCmdError::TimedOut)
+        }
+    }
+}
+
+fn resolve_managed_ssh_known_hosts_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("FABUSHI_SSH_KNOWN_HOSTS") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            return p;
+        }
+    }
+    let base = std::env::var("FABUSHI_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|h| PathBuf::from(h).join(".fabushi"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("fabushi_ssh"));
+    let _ = std::fs::create_dir_all(&base);
+    base.join("ssh_known_hosts")
+}
+
 async fn execute_cloud_operation_with_secret(
-    http_client: &reqwest::Client,
+    ssrf_allow_private_nets: bool,
     node: &ComputerNodeDto,
     secret: Option<Zeroizing<String>>,
     command_id: &str,
@@ -2396,6 +2536,47 @@ async fn execute_cloud_operation_with_secret(
                     exit_code: 400,
                     stdout: String::new(),
                     stderr: e.to_string(),
+                    entries: Vec::new(),
+                    frame_data_url: None,
+                    executed_by,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                };
+            }
+        };
+        let validated =
+            match crate::security::ssrf::validate_outbound_url(&url, ssrf_allow_private_nets).await
+            {
+                Ok(v) => v,
+                Err(reason) => {
+                    return RemoteComputerCommandResult {
+                        command_id: command_id.to_string(),
+                        node_id: node.node_id.clone(),
+                        ok: false,
+                        exit_code: 403,
+                        stdout: String::new(),
+                        stderr: format!("Cloud agent endpoint blocked by SSRF policy: {reason}"),
+                        entries: Vec::new(),
+                        frame_data_url: None,
+                        executed_by,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    };
+                }
+            };
+        let http_client = match crate::security::ssrf::ssrf_http_client_for(
+            &validated,
+            false,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                return RemoteComputerCommandResult {
+                    command_id: command_id.to_string(),
+                    node_id: node.node_id.clone(),
+                    ok: false,
+                    exit_code: 500,
+                    stdout: String::new(),
+                    stderr: format!("Failed to build SSRF-safe HTTP client: {e}"),
                     entries: Vec::new(),
                     frame_data_url: None,
                     executed_by,
@@ -2434,7 +2615,13 @@ async fn execute_cloud_operation_with_secret(
         {
             Ok(resp) => {
                 let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
+                let text = crate::security::ssrf::read_response_bytes_bounded(
+                    resp,
+                    MAX_OUTPUT_BYTES.saturating_mul(2),
+                )
+                .await
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
                 if status.is_success() {
                     if let Ok(mut parsed) = serde_json::from_str::<RemoteComputerCommandResult>(&text) {
                         if parsed.command_id.is_empty() {
@@ -2453,7 +2640,7 @@ async fn execute_cloud_operation_with_secret(
                         node_id: node.node_id.clone(),
                         ok: true,
                         exit_code: 0,
-                        stdout: text,
+                        stdout: truncate_output_utf8(text.as_bytes(), MAX_OUTPUT_BYTES),
                         stderr: String::new(),
                         entries: Vec::new(),
                         frame_data_url: None,
@@ -2467,7 +2654,10 @@ async fn execute_cloud_operation_with_secret(
                     ok: false,
                     exit_code: status.as_u16() as i32,
                     stdout: String::new(),
-                    stderr: format!("Remote HTTP agent error ({status}): {text}"),
+                    stderr: format!(
+                        "Remote HTTP agent error ({status}): {}",
+                        truncate_output_utf8(text.as_bytes(), MAX_OUTPUT_BYTES)
+                    ),
                     entries: Vec::new(),
                     frame_data_url: None,
                     executed_by,
@@ -2560,13 +2750,14 @@ async fn execute_cloud_operation_with_secret(
             }
         };
 
+        let known_hosts_path = resolve_managed_ssh_known_hosts_path();
         let mut cmd = Command::new("ssh");
         cmd.arg("-o")
             .arg("ConnectTimeout=10")
             .arg("-o")
-            .arg("StrictHostKeyChecking=no")
+            .arg("StrictHostKeyChecking=accept-new")
             .arg("-o")
-            .arg("UserKnownHostsFile=/dev/null")
+            .arg(format!("UserKnownHostsFile={}", known_hosts_path.display()))
             .arg("-p")
             .arg(port.to_string());
 
@@ -2648,8 +2839,9 @@ async fn execute_cloud_operation_with_secret(
 
         let remote_script = build_remote_posix_script(op, node.workdir.as_deref());
         let remote_cmd = format!("sh -lc {}", shell_quote_posix(&remote_script));
-        cmd.arg(format!("{username}@{host}")).arg(remote_cmd);
-        cmd.kill_on_drop(true);
+        cmd.arg("--")
+            .arg(format!("{username}@{host}"))
+            .arg(remote_cmd);
 
         let timeout_ms = match op {
             RemoteComputerOp::ShellExec { timeout_ms, .. } => timeout_ms
@@ -2658,14 +2850,14 @@ async fn execute_cloud_operation_with_secret(
             _ => REMOTE_EXEC_TIMEOUT_MS_DEFAULT,
         };
 
-        let result = tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output()).await;
+        let result = run_command_bounded(cmd, timeout_ms, MAX_OUTPUT_BYTES, false).await;
         drop(temp_guard);
 
         match result {
-            Ok(Ok(out)) => {
-                let exit_code = out.status.code().unwrap_or(if out.status.success() { 0 } else { 1 });
-                let stdout = truncate_output_utf8(&out.stdout, MAX_OUTPUT_BYTES);
-                let entries = if matches!(op, RemoteComputerOp::ListDir { .. }) && out.status.success() {
+            Ok((status, out_bytes, err_bytes)) => {
+                let exit_code = status.code().unwrap_or(if status.success() { 0 } else { 1 });
+                let stdout = truncate_output_utf8(&out_bytes, MAX_OUTPUT_BYTES);
+                let entries = if matches!(op, RemoteComputerOp::ListDir { .. }) && status.success() {
                     stdout
                         .lines()
                         .map(str::trim)
@@ -2678,17 +2870,17 @@ async fn execute_cloud_operation_with_secret(
                 RemoteComputerCommandResult {
                     command_id: command_id.to_string(),
                     node_id: node.node_id.clone(),
-                    ok: out.status.success(),
+                    ok: status.success(),
                     exit_code,
                     stdout,
-                    stderr: truncate_output_utf8(&out.stderr, MAX_OUTPUT_BYTES),
+                    stderr: truncate_output_utf8(&err_bytes, MAX_OUTPUT_BYTES),
                     entries,
                     frame_data_url: None,
                     executed_by,
                     duration_ms: started.elapsed().as_millis() as u64,
                 }
             }
-            Ok(Err(e)) => RemoteComputerCommandResult {
+            Err(BoundedCmdError::Spawn(e)) => RemoteComputerCommandResult {
                 command_id: command_id.to_string(),
                 node_id: node.node_id.clone(),
                 ok: false,
@@ -2700,7 +2892,7 @@ async fn execute_cloud_operation_with_secret(
                 executed_by,
                 duration_ms: started.elapsed().as_millis() as u64,
             },
-            Err(_) => RemoteComputerCommandResult {
+            Err(BoundedCmdError::TimedOut) => RemoteComputerCommandResult {
                 command_id: command_id.to_string(),
                 node_id: node.node_id.clone(),
                 ok: false,
@@ -3689,6 +3881,7 @@ mod tests {
         assert_eq!(unauth_st, StatusCode::UNAUTHORIZED);
 
         // Bind TCP listener serving the real router for CloudServer AgentHttpToken verification.
+        state.computers.set_ssrf_allow_private_nets(true);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let srv_app = app.clone();

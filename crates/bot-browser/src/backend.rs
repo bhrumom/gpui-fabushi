@@ -3536,9 +3536,9 @@ pub(crate) async fn spawn_chrome_cdp_process(
         })?,
     };
 
-    std::fs::create_dir_all(&config.user_data_dir)?;
+    tokio::fs::create_dir_all(&config.user_data_dir).await?;
     let active_port_file = config.user_data_dir.join("DevToolsActivePort");
-    let _ = std::fs::remove_file(&active_port_file);
+    let _ = tokio::fs::remove_file(&active_port_file).await;
 
     let mut cmd = Command::new(&binary);
     cmd.args(build_chrome_launch_args(config));
@@ -3572,11 +3572,16 @@ pub(crate) async fn spawn_chrome_cdp_process(
     }
 
     let deadline = tokio::time::Instant::now() + config.startup_timeout;
+    let mut ws_rx_closed = false;
     let ws_endpoint = loop {
-        if let Ok(url) = ws_rx.try_recv() {
-            break url;
+        if !ws_rx_closed {
+            match ws_rx.try_recv() {
+                Ok(url) => break url,
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => ws_rx_closed = true,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+            }
         }
-        if let Ok(contents) = std::fs::read_to_string(&active_port_file) {
+        if let Ok(contents) = tokio::fs::read_to_string(&active_port_file).await {
             let mut lines = contents.lines();
             if let (Some(port_str), Some(path_str)) = (lines.next(), lines.next()) {
                 if let Ok(port) = port_str.trim().parse::<u16>() {
@@ -3592,14 +3597,28 @@ pub(crate) async fn spawn_chrome_cdp_process(
                 "Chrome exited prematurely with status {status}"
             )));
         }
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             let _ = child.start_kill();
             return Err(BotBrowserError::SidecarTimeout {
                 method: "launch_chrome".to_string(),
                 timeout_ms: config.startup_timeout.as_millis() as u64,
             });
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let step = (deadline - now).min(Duration::from_millis(50));
+        if !ws_rx_closed {
+            tokio::select! {
+                res = &mut ws_rx => {
+                    match res {
+                        Ok(url) => break url,
+                        Err(_) => ws_rx_closed = true,
+                    }
+                }
+                _ = tokio::time::sleep(step) => {}
+            }
+        } else {
+            tokio::time::sleep(step).await;
+        }
     };
 
     Ok((child, ws_endpoint))

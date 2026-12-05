@@ -36,7 +36,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct GroupCallRoomState {
@@ -1469,10 +1468,7 @@ async fn messages_translate(auth: AuthBearer, State(state): State<Arc<AppState>>
         return err_resp(StatusCode::BAD_REQUEST, "invalid_text", "Text to translate must be 1..=4096 chars");
     }
 
-    let client = match reqwest::Client::builder().timeout(Duration::from_secs(15)).build() {
-        Ok(c) => c,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "http_client_error", &e.to_string()),
-    };
+    let client = crate::security::ssrf::shared_http_client();
 
     if let Some(lt_url) = std::env::var("TRANSLATE_API_URL").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
         let mut req_body = json!({ "q": source_text, "source": from_lang, "target": to_lang, "format": "text" });

@@ -1904,6 +1904,9 @@ impl BloubBotEngine {
 
 fn parse_hex_u32(raw: &str, fallback: u32) -> u32 {
     let s = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if !s.is_ascii() {
+        return fallback;
+    }
     match s.len() {
         6 | 8 => u32::from_str_radix(&s[..6], 16).unwrap_or(fallback),
         3 => {

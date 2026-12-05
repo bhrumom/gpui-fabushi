@@ -102,6 +102,7 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             51,
             crate::db::billing_store::MIGRATION_V51_AI_BILLING_SUBSCRIPTIONS,
         ),
+        (52, MIGRATION_V52_HOT_TABLE_INDEXES),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {
@@ -115,6 +116,19 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
 
     Ok(())
 }
+
+const MIGRATION_V52_HOT_TABLE_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_payment_receipts_trade_no ON payment_receipts(provider_trade_no);
+CREATE INDEX IF NOT EXISTS idx_contacts_contact_user ON contacts(contact_user_id);
+CREATE INDEX IF NOT EXISTS idx_drafts_chat_date ON drafts(chat_id, date_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_pinned_messages_chat_time ON pinned_messages(chat_id, pinned_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_e2ee_devices_device_id ON e2ee_devices(device_id);
+CREATE INDEX IF NOT EXISTS idx_mini_app_cloud_storage_bot_user ON mini_app_cloud_storage(bot_user_id, user_id);
+CREATE INDEX IF NOT EXISTS idx_mcp_oauth_clients_created ON mcp_oauth_clients(created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_hermes_approvals_session_status ON hermes_approvals(session_id, status);
+CREATE INDEX IF NOT EXISTS idx_hermes_approvals_status_created ON hermes_approvals(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_members_chat_role ON chat_members(chat_id, role);
+"#;
 
 fn apply_single_migration(conn: &Connection, version: i64, migration_sql: &str) -> Result<()> {
     let already_applied: bool = conn

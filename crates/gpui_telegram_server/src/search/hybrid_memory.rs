@@ -5,11 +5,12 @@ use parking_lot::Mutex;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 
 pub const DEFAULT_EMBEDDING_DIMS: usize = 64;
 pub const RRF_K: f32 = 60.0;
+const MAX_IN_MEMORY_DOCS: usize = 5_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryDocument {
@@ -18,6 +19,21 @@ pub struct MemoryDocument {
     pub content: String,
     pub embedding: Vec<f32>,
     pub linked_entities: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct IndexedMemoryDoc {
+    doc: MemoryDocument,
+    token_set: HashSet<String>,
+}
+
+impl IndexedMemoryDoc {
+    fn new(doc: MemoryDocument) -> Self {
+        let token_set: HashSet<String> = HybridMemoryEngine::tokenize(&doc.content)
+            .into_iter()
+            .collect();
+        Self { doc, token_set }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,7 +59,7 @@ pub struct EntityRelationEdge {
 
 #[derive(Debug)]
 pub struct HybridMemoryEngine {
-    docs: Mutex<Vec<MemoryDocument>>,
+    docs: Mutex<VecDeque<IndexedMemoryDoc>>,
     db: Option<Arc<ServerDatabase>>,
     tantivy: Option<Weak<TantivyIndexer>>,
 }
@@ -57,7 +73,7 @@ impl Default for HybridMemoryEngine {
 impl HybridMemoryEngine {
     pub fn new() -> Self {
         Self {
-            docs: Mutex::new(Vec::new()),
+            docs: Mutex::new(VecDeque::new()),
             db: None,
             tantivy: None,
         }
@@ -65,7 +81,7 @@ impl HybridMemoryEngine {
 
     pub fn with_db_and_tantivy(db: Arc<ServerDatabase>, tantivy: Weak<TantivyIndexer>) -> Self {
         let engine = Self {
-            docs: Mutex::new(Vec::new()),
+            docs: Mutex::new(VecDeque::new()),
             db: Some(db),
             tantivy: Some(tantivy),
         };
@@ -73,13 +89,26 @@ impl HybridMemoryEngine {
         engine
     }
 
+    fn push_bounded(docs: &mut VecDeque<IndexedMemoryDoc>, entry: IndexedMemoryDoc) {
+        if let Some(pos) = docs
+            .iter()
+            .position(|d| d.doc.chat_id == entry.doc.chat_id && d.doc.message_id == entry.doc.message_id)
+        {
+            docs.remove(pos);
+        }
+        while docs.len() >= MAX_IN_MEMORY_DOCS {
+            docs.pop_front();
+        }
+        docs.push_back(entry);
+    }
+
     fn hydrate_from_db(&self) {
         let Some(ref db) = self.db else { return };
-        let loaded: Vec<MemoryDocument> = db
+        let loaded: Vec<IndexedMemoryDoc> = db
             .pool()
             .with_reader(|conn| {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT doc_id, chat_id, content, embedding_json, linked_entities_json FROM memory_embeddings ORDER BY updated_at_ms DESC LIMIT 5000",
                     )
                     .map_db()?;
@@ -90,20 +119,24 @@ impl HybridMemoryEngine {
                     let ent_raw: String = r.get(4).map_db()?;
                     let embedding: Vec<f32> = serde_json::from_str(&emb_raw).unwrap_or_default();
                     let linked_entities: Vec<String> = serde_json::from_str(&ent_raw).unwrap_or_default();
-                    out.push(MemoryDocument {
+                    out.push(IndexedMemoryDoc::new(MemoryDocument {
                         message_id: r.get(0).map_db()?,
                         chat_id: r.get(1).map_db()?,
                         content: r.get(2).map_db()?,
                         embedding,
                         linked_entities,
-                    });
+                    }));
                 }
                 Ok(out)
             })
             .unwrap_or_default();
         if !loaded.is_empty() {
             let mut docs = self.docs.lock();
-            *docs = loaded;
+            docs.clear();
+            // Hydrate oldest-to-newest so pop_front evicts oldest entries first.
+            for item in loaded.into_iter().rev() {
+                docs.push_back(item);
+            }
         }
     }
 
@@ -163,16 +196,11 @@ impl HybridMemoryEngine {
     }
 
     pub fn index_document(&self, doc: MemoryDocument) {
-        let mut docs = self.docs.lock();
-        if let Some(existing) = docs
-            .iter_mut()
-            .find(|d| d.chat_id == doc.chat_id && d.message_id == doc.message_id)
+        let entry = IndexedMemoryDoc::new(doc.clone());
         {
-            *existing = doc.clone();
-        } else {
-            docs.push(doc.clone());
+            let mut docs = self.docs.lock();
+            Self::push_bounded(&mut docs, entry);
         }
-        drop(docs);
         self.persist_document(&doc, "message");
     }
 
@@ -202,22 +230,16 @@ impl HybridMemoryEngine {
             embedding: Self::embed_text(trimmed, DEFAULT_EMBEDDING_DIMS),
             linked_entities: entities,
         };
+        let entry = IndexedMemoryDoc::new(doc.clone());
         {
             let mut docs = self.docs.lock();
-            if let Some(existing) = docs
-                .iter_mut()
-                .find(|d| d.chat_id == doc.chat_id && d.message_id == doc.message_id)
-            {
-                *existing = doc.clone();
-            } else {
-                docs.push(doc.clone());
-            }
+            Self::push_bounded(&mut docs, entry);
         }
         self.persist_document(&doc, source_kind);
     }
 
     pub fn remove_document(&self, doc_id: &str) {
-        self.docs.lock().retain(|d| d.message_id != doc_id);
+        self.docs.lock().retain(|d| d.doc.message_id != doc_id);
         if let Some(ref db) = self.db {
             let _ = db.pool().with_transaction(|tx| {
                 tx.execute("DELETE FROM memory_embeddings WHERE doc_id = ?1", params![doc_id])
@@ -232,7 +254,7 @@ impl HybridMemoryEngine {
     pub fn remove_document_in_chat(&self, chat_id: i64, doc_id: &str) {
         self.docs
             .lock()
-            .retain(|d| !(d.chat_id == chat_id && d.message_id == doc_id));
+            .retain(|d| !(d.doc.chat_id == chat_id && d.doc.message_id == doc_id));
         if let Some(ref db) = self.db {
             let _ = db.pool().with_transaction(|tx| {
                 tx.execute(
@@ -363,57 +385,21 @@ impl HybridMemoryEngine {
         }
         let allowed_set: HashSet<i64> = allowed_chat_ids.iter().copied().collect();
 
-        let lock = self.docs.lock();
-        let filtered: Vec<MemoryDocument> = lock
-            .iter()
-            .filter(|d| allowed_set.contains(&d.chat_id))
-            .cloned()
-            .collect();
-        drop(lock);
-
-        if filtered.is_empty() {
-            // Still check permission-filtered Tantivy if attached
-            if let Some(t_weak) = &self.tantivy {
-                if let Some(tantivy) = t_weak.upgrade() {
-                    if let Ok(t_hits) = tantivy.search_hits_for_chats(query_text, allowed_chat_ids, limit) {
-                        return t_hits
-                            .into_iter()
-                            .enumerate()
-                            .filter_map(|(idx, h)| {
-                                let cid = h.chat_id.parse::<i64>().ok()?;
-                                if !allowed_set.contains(&cid) {
-                                    return None;
-                                }
-                                let rank = Some(idx + 1);
-                                Some(HybridSearchHit {
-                                    message_id: h.message_id,
-                                    chat_id: cid,
-                                    content: h.snippet_html,
-                                    rrf_score: Self::compute_rrf_score(&[rank, None, None], RRF_K),
-                                    text_rank: rank,
-                                    vector_rank: None,
-                                    graph_rank: None,
-                                })
-                            })
-                            .take(limit)
-                            .collect();
-                    }
-                }
-            }
-            return Vec::new();
-        }
-
-        // Channel 1: Full-text search (permission-filtered Tantivy + tokenized term frequency)
+        // Channel 1a: Tantivy query outside the in-memory lock.
         let mut text_ranks: HashMap<(i64, String), usize> = HashMap::new();
         let mut tantivy_candidates: Vec<(i64, String, String, usize)> = Vec::new();
         if let Some(t_weak) = &self.tantivy {
             if let Some(tantivy) = t_weak.upgrade() {
-                if let Ok(t_hits) = tantivy.search_hits_for_chats(query_text, allowed_chat_ids, limit * 3) {
+                if let Ok(t_hits) =
+                    tantivy.search_hits_for_chats(query_text, allowed_chat_ids, limit * 3)
+                {
                     for (rank, h) in t_hits.into_iter().enumerate() {
                         if let Ok(cid) = h.chat_id.parse::<i64>() {
                             if allowed_set.contains(&cid) {
                                 let composite_id = format!("{}:{}", cid, h.message_id);
-                                text_ranks.entry((cid, h.message_id.clone())).or_insert(rank + 1);
+                                text_ranks
+                                    .entry((cid, h.message_id.clone()))
+                                    .or_insert(rank + 1);
                                 text_ranks.entry((cid, composite_id)).or_insert(rank + 1);
                                 tantivy_candidates.push((cid, h.message_id, h.snippet_html, rank + 1));
                             }
@@ -422,33 +408,8 @@ impl HybridMemoryEngine {
                 }
             }
         }
-        let q_terms = Self::tokenize(query_text);
-        let mut text_scored: Vec<(&MemoryDocument, f32)> = filtered
-            .iter()
-            .map(|d| {
-                if q_terms.is_empty() {
-                    return (d, 0.0);
-                }
-                let doc_terms: HashSet<String> = Self::tokenize(&d.content).into_iter().collect();
-                let matched = q_terms.iter().filter(|t| doc_terms.contains(*t)).count();
-                let score = if matched > 0 {
-                    matched as f32 / q_terms.len() as f32
-                } else {
-                    0.0
-                };
-                (d, score)
-            })
-            .filter(|(_, s)| !s.is_nan() && *s > 0.0)
-            .collect();
-        text_scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (rank, (d, _)) in text_scored.iter().enumerate() {
-            text_ranks
-                .entry((d.chat_id, d.message_id.clone()))
-                .or_insert(rank + 1);
-        }
 
-        // Channel 2: Vector embedding cosine similarity (NaN-safe, zero-norm-safe)
-        let mut vector_ranks: HashMap<(i64, String), usize> = HashMap::new();
+        let q_terms = Self::tokenize(query_text);
         let auto_vec;
         let effective_q_vec: Option<&[f32]> = if let Some(v) = query_embedding {
             Some(v)
@@ -458,17 +419,115 @@ impl HybridMemoryEngine {
         } else {
             None
         };
-        if let Some(q_vec) = effective_q_vec {
-            let mut vec_scored: Vec<(&MemoryDocument, f32)> = filtered
+
+        // Score pre-tokenized in-memory documents by reference (zero per-query cloning/re-tokenization).
+        let (has_in_mem, filtered_meta, vector_ranks): (
+            bool,
+            Vec<(i64, String, String, Vec<String>)>,
+            HashMap<(i64, String), usize>,
+        ) = {
+            let lock = self.docs.lock();
+            let matching: Vec<&IndexedMemoryDoc> = lock
                 .iter()
-                .map(|d| (d, Self::cosine_similarity(q_vec, &d.embedding)))
-                .filter(|(_, s)| !s.is_nan() && *s > 0.1)
+                .filter(|d| allowed_set.contains(&d.doc.chat_id))
                 .collect();
-            vec_scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-            for (rank, (d, _)) in vec_scored.iter().enumerate() {
-                vector_ranks.insert((d.chat_id, d.message_id.clone()), rank + 1);
+            if matching.is_empty() {
+                (false, Vec::new(), HashMap::new())
+            } else {
+                // Channel 1b: Precomputed token-set overlap (O(len(q_terms)) per doc, no tokenization!)
+                if !q_terms.is_empty() {
+                    let mut text_scored: Vec<((i64, &str), f32)> = matching
+                        .iter()
+                        .filter_map(|d| {
+                            let matched = q_terms
+                                .iter()
+                                .filter(|t| d.token_set.contains(t.as_str()))
+                                .count();
+                            if matched > 0 {
+                                Some((
+                                    (d.doc.chat_id, d.doc.message_id.as_str()),
+                                    matched as f32 / q_terms.len() as f32,
+                                ))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    text_scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    for (rank, ((cid, mid), _)) in text_scored.into_iter().take(limit * 4).enumerate()
+                    {
+                        text_ranks.entry((cid, mid.to_string())).or_insert(rank + 1);
+                    }
+                }
+
+                // Channel 2: Vector cosine similarity
+                let mut v_ranks: HashMap<(i64, String), usize> = HashMap::new();
+                if let Some(q_vec) = effective_q_vec {
+                    let mut vec_scored: Vec<((i64, &str), f32)> = matching
+                        .iter()
+                        .filter_map(|d| {
+                            let sim = Self::cosine_similarity(q_vec, &d.doc.embedding);
+                            if !sim.is_nan() && sim > 0.1 {
+                                Some(((d.doc.chat_id, d.doc.message_id.as_str()), sim))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    vec_scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    for (rank, ((cid, mid), _)) in vec_scored.into_iter().take(limit * 4).enumerate()
+                    {
+                        v_ranks.insert((cid, mid.to_string()), rank + 1);
+                    }
+                }
+
+                // Collect lightweight metadata only for docs that matched text/vector or carry entities.
+                let meta: Vec<(i64, String, String, Vec<String>)> = matching
+                    .iter()
+                    .filter(|d| {
+                        let key = (d.doc.chat_id, d.doc.message_id.clone());
+                        text_ranks.contains_key(&key)
+                            || v_ranks.contains_key(&key)
+                            || !d.doc.linked_entities.is_empty()
+                    })
+                    .map(|d| {
+                        (
+                            d.doc.chat_id,
+                            d.doc.message_id.clone(),
+                            d.doc.content.clone(),
+                            d.doc.linked_entities.clone(),
+                        )
+                    })
+                    .collect();
+                (true, meta, v_ranks)
             }
+        };
+
+        if !has_in_mem {
+            return tantivy_candidates
+                .into_iter()
+                .map(|(cid, mid, snippet, rank)| HybridSearchHit {
+                    message_id: mid,
+                    chat_id: cid,
+                    content: snippet,
+                    rrf_score: Self::compute_rrf_score(&[Some(rank), None, None], RRF_K),
+                    text_rank: Some(rank),
+                    vector_rank: None,
+                    graph_rank: None,
+                })
+                .take(limit)
+                .collect();
         }
+        let filtered: Vec<MemoryDocument> = filtered_meta
+            .into_iter()
+            .map(|(chat_id, message_id, content, linked_entities)| MemoryDocument {
+                message_id,
+                chat_id,
+                content,
+                embedding: Vec::new(),
+                linked_entities,
+            })
+            .collect();
 
         // Channel 3: Entity Relationship Graph (direct + 1-hop entity expansion)
         let mut graph_ranks: HashMap<(i64, String), usize> = HashMap::new();

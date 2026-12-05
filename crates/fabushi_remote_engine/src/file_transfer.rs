@@ -138,14 +138,28 @@ impl FileTransferManager {
     }
 
     fn persist_state(&self, st: &PersistedTransferState) -> EngineResult<()> {
+        use std::io::Write as _;
+
         let final_path = self.state_dir.join(format!("{}.json", st.dto.transfer_id));
         let tmp_path = self
             .state_dir
             .join(format!(".{}.{}.tmp", st.dto.transfer_id, uuid::Uuid::new_v4()));
         let bytes = serde_json::to_vec_pretty(st)
             .map_err(|e| RemoteEngineError::Other(format!("failed to serialize transfer state: {e}")))?;
-        std::fs::write(&tmp_path, bytes)?;
-        std::fs::rename(&tmp_path, &final_path)?;
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp_path)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
         Ok(())
     }
 

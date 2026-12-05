@@ -2,12 +2,12 @@
 
 mod moderation;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use atproto_core::cbor::AtBytes;
 use atproto_core::cid::CidV1;
@@ -20,37 +20,63 @@ use crate::error::{OzoneError, OzoneResult};
 use crate::labels::uri_matches_pattern;
 use crate::types::{RecordSnapshot, RepoSnapshot};
 
-/// Thread-safe SQLite WAL store backing [`crate::OzoneService`].
+const MAX_WAL_READERS: usize = 4;
+
+fn open_readonly_wal_connection(db_path: &Path) -> OzoneResult<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags)?;
+    conn.execute_batch(
+        "PRAGMA query_only = ON;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -8000;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    Ok(conn)
+}
+
+/// Thread-safe SQLite WAL store backing [`crate::OzoneService`] with exclusive writer and lazy WAL readers.
 #[derive(Clone)]
 pub struct OzoneStore {
     conn: Arc<Mutex<Connection>>,
+    readers: Option<Arc<Mutex<Vec<Connection>>>>,
+    db_path: Option<Arc<PathBuf>>,
 }
 
 impl OzoneStore {
     /// Opens (or creates) a WAL-enabled SQLite database at `path` and initializes all tables.
     pub fn open(path: &Path) -> OzoneResult<Self> {
-        if let Some(parent) = path.parent()
+        let is_memory = path.as_os_str() == ":memory:"
+            || path.to_string_lossy().starts_with("file::memory:");
+        if !is_memory
+            && let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)
                 .map_err(|e| OzoneError::Internal(format!("create db dir failed: {e}")))?;
         }
-        let conn = Connection::open(path)?;
-        Self::from_connection(conn)
+        let conn = if is_memory {
+            Connection::open_in_memory()?
+        } else {
+            Connection::open(path)?
+        };
+        Self::from_connection(conn, (!is_memory).then(|| path.to_path_buf()))
     }
 
     /// Opens an ephemeral in-memory SQLite database initialized with all Ozone tables.
     pub fn open_in_memory() -> OzoneResult<Self> {
         let conn = Connection::open_in_memory()?;
-        Self::from_connection(conn)
+        Self::from_connection(conn, None)
     }
 
-    fn from_connection(conn: Connection) -> OzoneResult<Self> {
+    fn from_connection(conn: Connection, db_path: Option<PathBuf>) -> OzoneResult<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
+             PRAGMA cache_size = -8000;
+             PRAGMA temp_store = MEMORY;
 
              CREATE TABLE IF NOT EXISTS labels (
                  seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -66,6 +92,7 @@ impl OzoneStore {
              );
              CREATE INDEX IF NOT EXISTS idx_labels_uri_seq ON labels(uri, seq);
              CREATE INDEX IF NOT EXISTS idx_labels_src_seq ON labels(src, seq);
+             CREATE INDEX IF NOT EXISTS idx_labels_val_seq ON labels(val, seq);
 
              CREATE TABLE IF NOT EXISTS mod_events (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -108,6 +135,7 @@ impl OzoneStore {
              );
              CREATE INDEX IF NOT EXISTS idx_subject_statuses_state ON subject_statuses(review_state, updated_at);
              CREATE INDEX IF NOT EXISTS idx_subject_statuses_takendown ON subject_statuses(takendown, updated_at);
+             CREATE INDEX IF NOT EXISTS idx_subject_statuses_handle ON subject_statuses(subject_repo_handle);
 
              CREATE TABLE IF NOT EXISTS team_members (
                  did TEXT PRIMARY KEY,
@@ -127,6 +155,8 @@ impl OzoneStore {
                  created_at TEXT NOT NULL,
                  mod_event_id INTEGER
              );
+             CREATE INDEX IF NOT EXISTS idx_reports_reporter ON reports(reported_by, id);
+             CREATE INDEX IF NOT EXISTS idx_reports_mod_event ON reports(mod_event_id);
 
              CREATE TABLE IF NOT EXISTS repo_snapshots (
                  did TEXT PRIMARY KEY,
@@ -135,6 +165,7 @@ impl OzoneStore {
                  indexed_at TEXT NOT NULL,
                  repo_json TEXT NOT NULL
              );
+             CREATE INDEX IF NOT EXISTS idx_repo_snapshots_handle ON repo_snapshots(handle COLLATE NOCASE);
 
              CREATE TABLE IF NOT EXISTS record_snapshots (
                  uri TEXT PRIMARY KEY,
@@ -145,15 +176,48 @@ impl OzoneStore {
                  record_json TEXT NOT NULL,
                  indexed_at TEXT NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_record_snapshots_did ON record_snapshots(did);",
+             CREATE INDEX IF NOT EXISTS idx_record_snapshots_did ON record_snapshots(did);
+             CREATE INDEX IF NOT EXISTS idx_record_snapshots_did_col_rkey ON record_snapshots(did, collection, rkey);",
         )?;
+        let (readers, stored_path) = match db_path {
+            Some(path) => (
+                Some(Arc::new(Mutex::new(Vec::with_capacity(MAX_WAL_READERS)))),
+                Some(Arc::new(path)),
+            ),
+            None => (None, None),
+        };
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers,
+            db_path: stored_path,
         })
     }
 
     pub(crate) fn conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
         self.conn.lock()
+    }
+
+    pub(crate) fn with_reader<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> OzoneResult<T>,
+    ) -> OzoneResult<T> {
+        let (Some(pool), Some(db_path)) = (&self.readers, &self.db_path) else {
+            let conn = self.conn.lock();
+            return f(&conn);
+        };
+        let reader = pool.lock().pop();
+        let conn = match reader {
+            Some(c) => c,
+            None => open_readonly_wal_connection(db_path)?,
+        };
+        let res = f(&conn);
+        {
+            let mut guard = pool.lock();
+            if guard.len() < MAX_WAL_READERS {
+                guard.push(conn);
+            }
+        }
+        res
     }
 
     /// Seeds the bootstrap admin DID with `#roleAdmin` if not already present.
@@ -200,11 +264,12 @@ impl OzoneStore {
 
     /// Returns `(min_seq, max_seq)` currently persisted in the `labels` table.
     pub fn label_seq_bounds(&self) -> OzoneResult<(Option<i64>, Option<i64>)> {
-        let conn = self.conn();
-        let row = conn.query_row("SELECT MIN(seq), MAX(seq) FROM labels", [], |r| {
-            Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
-        })?;
-        Ok(row)
+        self.with_reader(|conn| {
+            let row = conn.query_row("SELECT MIN(seq), MAX(seq) FROM labels", [], |r| {
+                Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
+            })?;
+            Ok(row)
+        })
     }
 
     /// Loads up to `limit` labels strictly after `after_seq` in ascending `seq` order.
@@ -213,17 +278,18 @@ impl OzoneStore {
         after_seq: i64,
         limit: usize,
     ) -> OzoneResult<Vec<(i64, Label)>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT seq, src, uri, cid, val, neg, cts, exp, sig, ver
-             FROM labels WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![after_seq, limit as i64], decode_label_row)?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item??);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT seq, src, uri, cid, val, neg, cts, exp, sig, ver
+                 FROM labels WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![after_seq, limit as i64], decode_label_row)?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item??);
+            }
+            Ok(out)
+        })
     }
 
     /// Queries labels matching `uri_patterns` and optional `sources` with ascending `seq` cursor pagination.
@@ -234,67 +300,78 @@ impl OzoneStore {
         limit: usize,
         cursor: Option<i64>,
     ) -> OzoneResult<(Vec<Label>, Option<String>)> {
-        let conn = self.conn();
-        let start_seq = cursor.unwrap_or(0);
-        let mut stmt = conn.prepare(
-            "SELECT seq, src, uri, cid, val, neg, cts, exp, sig, ver
-             FROM labels WHERE seq > ?1 ORDER BY seq ASC",
-        )?;
-        let rows = stmt.query_map(params![start_seq], decode_label_row)?;
+        self.with_reader(|conn| {
+            let start_seq = cursor.unwrap_or(0);
+            let mut stmt = conn.prepare_cached(
+                "SELECT seq, src, uri, cid, val, neg, cts, exp, sig, ver
+                 FROM labels WHERE seq > ?1 ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map(params![start_seq], decode_label_row)?;
 
-        let mut matched = Vec::new();
-        let mut last_seq: Option<i64> = None;
-        let mut has_more = false;
-        for row in rows {
-            let (seq, label) = row??;
-            if !sources.is_empty() && !sources.iter().any(|s| s == &label.src) {
-                continue;
+            let mut matched = Vec::new();
+            let mut last_seq: Option<i64> = None;
+            let mut has_more = false;
+            for row in rows {
+                let (seq, label) = row??;
+                if !sources.is_empty() && !sources.iter().any(|s| s == &label.src) {
+                    continue;
+                }
+                if !uri_patterns
+                    .iter()
+                    .any(|pat| uri_matches_pattern(&label.uri, pat))
+                {
+                    continue;
+                }
+                if matched.len() == limit {
+                    has_more = true;
+                    break;
+                }
+                last_seq = Some(seq);
+                matched.push(label);
             }
-            if !uri_patterns
-                .iter()
-                .any(|pat| uri_matches_pattern(&label.uri, pat))
-            {
-                continue;
-            }
-            if matched.len() == limit {
-                has_more = true;
-                break;
-            }
-            last_seq = Some(seq);
-            matched.push(label);
-        }
 
-        let next_cursor = if has_more {
-            last_seq.map(|s| s.to_string())
-        } else {
-            None
-        };
-        Ok((matched, next_cursor))
+            let next_cursor = if has_more {
+                last_seq.map(|s| s.to_string())
+            } else {
+                None
+            };
+            Ok((matched, next_cursor))
+        })
     }
 
-    /// Loads all historical labels (ordered by `seq ASC`) for an exact set of subject URIs.
+    /// Loads all historical labels (ordered by `seq ASC`) for an exact set of subject URIs
+    /// using indexed `WHERE uri IN (...)` lookups instead of scanning the full `labels` table.
     pub fn load_labels_for_uris(&self, uris: &[String], sources: &[Did]) -> OzoneResult<Vec<Label>> {
         if uris.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT seq, src, uri, cid, val, neg, cts, exp, sig, ver
-             FROM labels ORDER BY seq ASC",
-        )?;
-        let rows = stmt.query_map([], decode_label_row)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (_, label) = row??;
-            if !uris.iter().any(|u| u == &label.uri) {
-                continue;
+        self.with_reader(|conn| {
+            let mut collected: Vec<(i64, Label)> = Vec::new();
+            for chunk in uris.chunks(500) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT seq, src, uri, cid, val, neg, cts, exp, sig, ver
+                     FROM labels WHERE uri IN ({placeholders}) ORDER BY seq ASC"
+                );
+                let mut stmt = conn.prepare_cached(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), decode_label_row)?;
+                for row in rows {
+                    let (seq, label) = row??;
+                    if !sources.is_empty() && !sources.iter().any(|s| s == &label.src) {
+                        continue;
+                    }
+                    collected.push((seq, label));
+                }
             }
-            if !sources.is_empty() && !sources.iter().any(|s| s == &label.src) {
-                continue;
+            if uris.len() > 500 {
+                collected.sort_by_key(|(seq, _)| *seq);
+                collected.dedup_by_key(|(seq, _)| *seq);
             }
-            out.push(label);
-        }
-        Ok(out)
+            Ok(collected.into_iter().map(|(_, label)| label).collect())
+        })
     }
 
     /// Inserts a new team member. Rejects duplicates with [`OzoneError::MemberAlreadyExists`].
@@ -377,19 +454,20 @@ impl OzoneStore {
 
     /// Looks up a single team member by DID.
     pub fn get_member(&self, did: &Did) -> OzoneResult<Option<TeamMember>> {
-        let conn = self.conn();
-        let row = conn
-            .query_row(
-                "SELECT did, role, disabled, created_at, updated_at, last_updated_by
-                 FROM team_members WHERE did = ?1",
-                params![did.as_str()],
-                decode_member_row,
-            )
-            .optional()?;
-        match row {
-            Some(parsed) => Ok(Some(parsed?)),
-            None => Ok(None),
-        }
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT did, role, disabled, created_at, updated_at, last_updated_by
+                     FROM team_members WHERE did = ?1",
+                    params![did.as_str()],
+                    decode_member_row,
+                )
+                .optional()?;
+            match row {
+                Some(parsed) => Ok(Some(parsed?)),
+                None => Ok(None),
+            }
+        })
     }
 
     /// Lists team members ordered deterministically by `did ASC` with cursor pagination.
@@ -398,35 +476,36 @@ impl OzoneStore {
         limit: usize,
         cursor: Option<&str>,
     ) -> OzoneResult<(Vec<TeamMember>, Option<String>)> {
-        let conn = self.conn();
-        let fetch = (limit + 1) as i64;
-        let mut members = Vec::new();
-        if let Some(after_did) = cursor {
-            let mut stmt = conn.prepare(
-                "SELECT did, role, disabled, created_at, updated_at, last_updated_by
-                 FROM team_members WHERE did > ?1 ORDER BY did ASC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![after_did, fetch], decode_member_row)?;
-            for item in rows {
-                members.push(item??);
+        self.with_reader(|conn| {
+            let fetch = (limit + 1) as i64;
+            let mut members = Vec::new();
+            if let Some(after_did) = cursor {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT did, role, disabled, created_at, updated_at, last_updated_by
+                     FROM team_members WHERE did > ?1 ORDER BY did ASC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![after_did, fetch], decode_member_row)?;
+                for item in rows {
+                    members.push(item??);
+                }
+            } else {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT did, role, disabled, created_at, updated_at, last_updated_by
+                     FROM team_members ORDER BY did ASC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![fetch], decode_member_row)?;
+                for item in rows {
+                    members.push(item??);
+                }
             }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT did, role, disabled, created_at, updated_at, last_updated_by
-                 FROM team_members ORDER BY did ASC LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![fetch], decode_member_row)?;
-            for item in rows {
-                members.push(item??);
-            }
-        }
-        let next_cursor = if members.len() > limit {
-            members.truncate(limit);
-            members.last().map(|m| m.did.as_str().to_owned())
-        } else {
-            None
-        };
-        Ok((members, next_cursor))
+            let next_cursor = if members.len() > limit {
+                members.truncate(limit);
+                members.last().map(|m| m.did.as_str().to_owned())
+            } else {
+                None
+            };
+            Ok((members, next_cursor))
+        })
     }
 
     /// Inserts or updates a repository snapshot for `getRepo` / `searchRepos`.
@@ -454,18 +533,19 @@ impl OzoneStore {
 
     /// Retrieves a repository snapshot by DID.
     pub fn get_repo_snapshot(&self, did: &Did) -> OzoneResult<Option<RepoSnapshot>> {
-        let conn = self.conn();
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT repo_json FROM repo_snapshots WHERE did = ?1",
-                params![did.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match raw {
-            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
-            None => Ok(None),
-        }
+        self.with_reader(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT repo_json FROM repo_snapshots WHERE did = ?1",
+                    params![did.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match raw {
+                Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+                None => Ok(None),
+            }
+        })
     }
 
     /// Searches repository snapshots by DID or handle substring (case-insensitive).
@@ -475,38 +555,50 @@ impl OzoneStore {
         limit: usize,
         cursor: Option<&str>,
     ) -> OzoneResult<(Vec<RepoSnapshot>, Option<String>)> {
-        let conn = self.conn();
-        let needle = q.unwrap_or("").trim().to_ascii_lowercase();
-        let mut stmt = conn.prepare("SELECT did, repo_json FROM repo_snapshots ORDER BY did ASC")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        let mut matched = Vec::new();
-        let mut has_more = false;
-        for row in rows {
-            let (did_str, json) = row?;
-            if let Some(after) = cursor
-                && did_str.as_str() <= after
-            {
-                continue;
+        self.with_reader(|conn| {
+            let needle = q.unwrap_or("").trim().to_ascii_lowercase();
+            let mut matched = Vec::new();
+            let mut has_more = false;
+            let collect = |rows: &mut rusqlite::Rows<'_>,
+                           matched: &mut Vec<RepoSnapshot>,
+                           has_more: &mut bool|
+             -> OzoneResult<()> {
+                while let Some(row) = rows.next()? {
+                    let json: String = row.get(1)?;
+                    let snap: RepoSnapshot = serde_json::from_str(&json)?;
+                    if !needle.is_empty()
+                        && !snap.did.as_str().to_ascii_lowercase().contains(&needle)
+                        && !snap.handle.as_str().to_ascii_lowercase().contains(&needle)
+                    {
+                        continue;
+                    }
+                    if matched.len() == limit {
+                        *has_more = true;
+                        break;
+                    }
+                    matched.push(snap);
+                }
+                Ok(())
+            };
+            if let Some(after) = cursor {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT did, repo_json FROM repo_snapshots WHERE did > ?1 ORDER BY did ASC",
+                )?;
+                let mut rows = stmt.query(params![after])?;
+                collect(&mut rows, &mut matched, &mut has_more)?;
+            } else {
+                let mut stmt =
+                    conn.prepare_cached("SELECT did, repo_json FROM repo_snapshots ORDER BY did ASC")?;
+                let mut rows = stmt.query([])?;
+                collect(&mut rows, &mut matched, &mut has_more)?;
             }
-            let snap: RepoSnapshot = serde_json::from_str(&json)?;
-            if !needle.is_empty()
-                && !snap.did.as_str().to_ascii_lowercase().contains(&needle)
-                && !snap.handle.as_str().to_ascii_lowercase().contains(&needle)
-            {
-                continue;
-            }
-            if matched.len() == limit {
-                has_more = true;
-                break;
-            }
-            matched.push(snap);
-        }
-        let next_cursor = if has_more {
-            matched.last().map(|r| r.did.as_str().to_owned())
-        } else {
-            None
-        };
-        Ok((matched, next_cursor))
+            let next_cursor = if has_more {
+                matched.last().map(|r| r.did.as_str().to_owned())
+            } else {
+                None
+            };
+            Ok((matched, next_cursor))
+        })
     }
 
     /// Inserts or updates a record snapshot for `getRecord`.
@@ -546,59 +638,61 @@ impl OzoneStore {
         uri: &AtUri,
         expected_cid: Option<CidV1>,
     ) -> OzoneResult<Option<RecordSnapshot>> {
-        let conn = self.conn();
-        let row = conn
-            .query_row(
-                "SELECT uri, cid, did, collection, rkey, record_json, indexed_at
-                 FROM record_snapshots WHERE uri = ?1",
-                params![uri.as_str()],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((uri_s, cid_s, did_s, collection, rkey, record_json, indexed_s)) = row else {
-            return Ok(None);
-        };
-        let cid = CidV1::from_str(&cid_s)?;
-        if let Some(exp) = expected_cid
-            && exp != cid
-        {
-            return Ok(None);
-        }
-        Ok(Some(RecordSnapshot {
-            uri: AtUri::parse(&uri_s)?,
-            cid,
-            did: Did::parse(&did_s)?,
-            collection,
-            rkey,
-            record: serde_json::from_str(&record_json)?,
-            indexed_at: Datetime::parse(&indexed_s)?,
-        }))
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT uri, cid, did, collection, rkey, record_json, indexed_at
+                     FROM record_snapshots WHERE uri = ?1",
+                    params![uri.as_str()],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, String>(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((uri_s, cid_s, did_s, collection, rkey, record_json, indexed_s)) = row else {
+                return Ok(None);
+            };
+            let cid = CidV1::from_str(&cid_s)?;
+            if let Some(exp) = expected_cid
+                && exp != cid
+            {
+                return Ok(None);
+            }
+            Ok(Some(RecordSnapshot {
+                uri: AtUri::parse(&uri_s)?,
+                cid,
+                did: Did::parse(&did_s)?,
+                collection,
+                rkey,
+                record: serde_json::from_str(&record_json)?,
+                indexed_at: Datetime::parse(&indexed_s)?,
+            }))
+        })
     }
 
     /// Looks up the latest handle known for a DID from `repo_snapshots`.
     pub fn lookup_handle_for_did(&self, did: &Did) -> OzoneResult<Option<Handle>> {
-        let conn = self.conn();
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT handle FROM repo_snapshots WHERE did = ?1",
-                params![did.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match raw {
-            Some(h) => Ok(Handle::parse(&h).ok()),
-            None => Ok(None),
-        }
+        self.with_reader(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT handle FROM repo_snapshots WHERE did = ?1",
+                    params![did.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match raw {
+                Some(h) => Ok(Handle::parse(&h).ok()),
+                None => Ok(None),
+            }
+        })
     }
 }
 

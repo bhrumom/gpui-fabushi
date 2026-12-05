@@ -163,42 +163,43 @@ impl OzoneStore {
 
     /// Retrieves a single moderation event detail by ID.
     pub fn get_event(&self, id: i64) -> OzoneResult<Option<ModEventViewDetail>> {
-        let conn = self.conn();
-        let row = conn
-            .query_row(
-                "SELECT id, event_json, subject_json, subject_blob_cids_json, created_by, created_at, mod_tool_json
-                 FROM mod_events WHERE id = ?1",
-                params![id],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, Option<String>>(6)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((id, event_json, subject_json, _blobs_json, created_by_s, created_at_s, mod_tool_s)) =
-            row
-        else {
-            return Ok(None);
-        };
-        let event: ModEvent = serde_json::from_str(&event_json)?;
-        let subject: serde_json::Value = serde_json::from_str(&subject_json)?;
-        let mod_tool: Option<ModTool> = mod_tool_s.as_deref().map(serde_json::from_str).transpose()?;
-        Ok(Some(ModEventViewDetail {
-            id,
-            event,
-            subject,
-            subject_blobs: Vec::new(),
-            created_by: Did::parse(&created_by_s)?,
-            created_at: Datetime::parse(&created_at_s)?,
-            mod_tool,
-        }))
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT id, event_json, subject_json, subject_blob_cids_json, created_by, created_at, mod_tool_json
+                     FROM mod_events WHERE id = ?1",
+                    params![id],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((id, event_json, subject_json, _blobs_json, created_by_s, created_at_s, mod_tool_s)) =
+                row
+            else {
+                return Ok(None);
+            };
+            let event: ModEvent = serde_json::from_str(&event_json)?;
+            let subject: serde_json::Value = serde_json::from_str(&subject_json)?;
+            let mod_tool: Option<ModTool> = mod_tool_s.as_deref().map(serde_json::from_str).transpose()?;
+            Ok(Some(ModEventViewDetail {
+                id,
+                event,
+                subject,
+                subject_blobs: Vec::new(),
+                created_by: Did::parse(&created_by_s)?,
+                created_at: Datetime::parse(&created_at_s)?,
+                mod_tool,
+            }))
+        })
     }
 
     /// Queries moderation events with filtering and deterministic ID cursor pagination.
@@ -207,109 +208,110 @@ impl OzoneStore {
         filter: &QueryEventsFilter,
     ) -> OzoneResult<(Vec<ModEventView>, Option<String>)> {
         let limit = filter.limit.clamp(1, 100);
-        let conn = self.conn();
-        let sql = if filter.sort_asc {
-            "SELECT id, event_type, event_json, subject_key, subject_json, subject_blob_cids_json,
-                    created_by, created_at, creator_handle, subject_handle, mod_tool_json
-             FROM mod_events ORDER BY id ASC"
-        } else {
-            "SELECT id, event_type, event_json, subject_key, subject_json, subject_blob_cids_json,
-                    created_by, created_at, creator_handle, subject_handle, mod_tool_json
-             FROM mod_events ORDER BY id DESC"
-        };
-        let mut stmt = conn.prepare(sql)?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, Option<String>>(8)?,
-                r.get::<_, Option<String>>(9)?,
-                r.get::<_, Option<String>>(10)?,
-            ))
-        })?;
+        self.with_reader(|conn| {
+            let sql = if filter.sort_asc {
+                "SELECT id, event_type, event_json, subject_key, subject_json, subject_blob_cids_json,
+                        created_by, created_at, creator_handle, subject_handle, mod_tool_json
+                 FROM mod_events ORDER BY id ASC"
+            } else {
+                "SELECT id, event_type, event_json, subject_key, subject_json, subject_blob_cids_json,
+                        created_by, created_at, creator_handle, subject_handle, mod_tool_json
+                 FROM mod_events ORDER BY id DESC"
+            };
+            let mut stmt = conn.prepare_cached(sql)?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                ))
+            })?;
 
-        let mut matched = Vec::new();
-        let mut has_more = false;
-        for row in rows {
-            let (
-                id,
-                event_type,
-                event_json,
-                subj_key,
-                subject_json,
-                blob_cids_json,
-                created_by_s,
-                created_at_s,
-                creator_h,
-                subject_h,
-                mod_tool_s,
-            ) = row?;
+            let mut matched = Vec::new();
+            let mut has_more = false;
+            for row in rows {
+                let (
+                    id,
+                    event_type,
+                    event_json,
+                    subj_key,
+                    subject_json,
+                    blob_cids_json,
+                    created_by_s,
+                    created_at_s,
+                    creator_h,
+                    subject_h,
+                    mod_tool_s,
+                ) = row?;
 
-            if let Some(cur) = filter.cursor {
-                if filter.sort_asc && id <= cur {
+                if let Some(cur) = filter.cursor {
+                    if filter.sort_asc && id <= cur {
+                        continue;
+                    }
+                    if !filter.sort_asc && id >= cur {
+                        continue;
+                    }
+                }
+                if let Some(subj) = &filter.subject
+                    && subj_key != *subj
+                {
                     continue;
                 }
-                if !filter.sort_asc && id >= cur {
+                if !filter.types.is_empty()
+                    && !filter
+                        .types
+                        .iter()
+                        .any(|t| t == &event_type || event_type.ends_with(&format!("#{t}")))
+                {
                     continue;
                 }
-            }
-            if let Some(subj) = &filter.subject
-                && subj_key != *subj
-            {
-                continue;
-            }
-            if !filter.types.is_empty()
-                && !filter
-                    .types
-                    .iter()
-                    .any(|t| t == &event_type || event_type.ends_with(&format!("#{t}")))
-            {
-                continue;
-            }
-            if let Some(cb) = &filter.created_by
-                && created_by_s != cb.as_str()
-            {
-                continue;
+                if let Some(cb) = &filter.created_by
+                    && created_by_s != cb.as_str()
+                {
+                    continue;
+                }
+
+                let event: ModEvent = serde_json::from_str(&event_json)?;
+                if filter.has_comment == Some(true) && !event_has_comment(&event) {
+                    continue;
+                }
+                if matched.len() == limit {
+                    has_more = true;
+                    break;
+                }
+
+                let subject: OzoneSubject = serde_json::from_str(&subject_json)?;
+                let subject_blob_cids: Vec<String> = serde_json::from_str(&blob_cids_json)?;
+                let mod_tool: Option<ModTool> =
+                    mod_tool_s.as_deref().map(serde_json::from_str).transpose()?;
+                matched.push(ModEventView {
+                    id,
+                    event,
+                    subject,
+                    subject_blob_cids,
+                    created_by: Did::parse(&created_by_s)?,
+                    created_at: Datetime::parse(&created_at_s)?,
+                    creator_handle: creator_h.as_deref().and_then(|h| Handle::parse(h).ok()),
+                    subject_handle: subject_h.as_deref().and_then(|h| Handle::parse(h).ok()),
+                    mod_tool,
+                });
             }
 
-            let event: ModEvent = serde_json::from_str(&event_json)?;
-            if filter.has_comment == Some(true) && !event_has_comment(&event) {
-                continue;
-            }
-            if matched.len() == limit {
-                has_more = true;
-                break;
-            }
-
-            let subject: OzoneSubject = serde_json::from_str(&subject_json)?;
-            let subject_blob_cids: Vec<String> = serde_json::from_str(&blob_cids_json)?;
-            let mod_tool: Option<ModTool> =
-                mod_tool_s.as_deref().map(serde_json::from_str).transpose()?;
-            matched.push(ModEventView {
-                id,
-                event,
-                subject,
-                subject_blob_cids,
-                created_by: Did::parse(&created_by_s)?,
-                created_at: Datetime::parse(&created_at_s)?,
-                creator_handle: creator_h.as_deref().and_then(|h| Handle::parse(h).ok()),
-                subject_handle: subject_h.as_deref().and_then(|h| Handle::parse(h).ok()),
-                mod_tool,
-            });
-        }
-
-        let next_cursor = if has_more {
-            matched.last().map(|e| e.id.to_string())
-        } else {
-            None
-        };
-        Ok((matched, next_cursor))
+            let next_cursor = if has_more {
+                matched.last().map(|e| e.id.to_string())
+            } else {
+                None
+            };
+            Ok((matched, next_cursor))
+        })
     }
 
     /// Queries subject moderation queue statuses with filtering and ID cursor pagination.
@@ -319,90 +321,90 @@ impl OzoneStore {
     ) -> OzoneResult<(Vec<SubjectStatusView>, Option<String>)> {
         let limit = filter.limit.clamp(1, 100);
         let now_utc = Utc::now();
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, subject_key, subject_json, subject_repo_handle, review_state, comment,
-                    priority_score, mute_until, mute_reporting_until, last_reviewed_by,
-                    last_reviewed_at, last_reported_at, last_appealed_at, takendown, appealed,
-                    suspend_until, tags_json, created_at, updated_at
-             FROM subject_statuses ORDER BY id DESC",
-        )?;
-        let rows = stmt.query_map([], decode_status_row)?;
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, subject_key, subject_json, subject_repo_handle, review_state, comment,
+                        priority_score, mute_until, mute_reporting_until, last_reviewed_by,
+                        last_reviewed_at, last_reported_at, last_appealed_at, takendown, appealed,
+                        suspend_until, tags_json, created_at, updated_at
+                 FROM subject_statuses ORDER BY id DESC",
+            )?;
+            let rows = stmt.query_map([], decode_status_row)?;
 
-        let mut matched = Vec::new();
-        let mut has_more = false;
-        for row in rows {
-            let (subj_key, status) = row??;
-            if let Some(cur) = filter.cursor
-                && status.id >= cur
-            {
-                continue;
-            }
-            if let Some(subj) = &filter.subject
-                && subj_key != *subj
-            {
-                continue;
-            }
-            if let Some(rs) = filter.review_state
-                && status.review_state != rs
-            {
-                continue;
-            }
-            if let Some(td) = filter.takendown
-                && status.takendown.unwrap_or(false) != td
-            {
-                continue;
-            }
-            if let Some(ap) = filter.appealed
-                && status.appealed.unwrap_or(false) != ap
-            {
-                continue;
-            }
-            if let Some(min_prio) = filter.min_priority_score
-                && status.priority_score.unwrap_or(0) < min_prio
-            {
-                continue;
-            }
-            if filter.only_muted == Some(true) {
-                let is_muted = status
-                    .mute_until
-                    .as_ref()
-                    .is_some_and(|m| m.to_utc_chrono() > now_utc);
-                if !is_muted {
+            let mut matched = Vec::new();
+            let mut has_more = false;
+            for row in rows {
+                let (subj_key, status) = row??;
+                if let Some(cur) = filter.cursor
+                    && status.id >= cur
+                {
                     continue;
                 }
+                if let Some(subj) = &filter.subject
+                    && subj_key != *subj
+                {
+                    continue;
+                }
+                if let Some(rs) = filter.review_state
+                    && status.review_state != rs
+                {
+                    continue;
+                }
+                if let Some(td) = filter.takendown
+                    && status.takendown.unwrap_or(false) != td
+                {
+                    continue;
+                }
+                if let Some(ap) = filter.appealed
+                    && status.appealed.unwrap_or(false) != ap
+                {
+                    continue;
+                }
+                if let Some(min_prio) = filter.min_priority_score
+                    && status.priority_score.unwrap_or(0) < min_prio
+                {
+                    continue;
+                }
+                if filter.only_muted == Some(true) {
+                    let is_muted = status
+                        .mute_until
+                        .as_ref()
+                        .is_some_and(|m| m.to_utc_chrono() > now_utc);
+                    if !is_muted {
+                        continue;
+                    }
+                }
+                let tags = status.tags.as_deref().unwrap_or(&[]);
+                if !filter.tags.is_empty() && !filter.tags.iter().all(|t| tags.iter().any(|x| x == t)) {
+                    continue;
+                }
+                if !filter.exclude_tags.is_empty()
+                    && filter
+                        .exclude_tags
+                        .iter()
+                        .any(|t| tags.iter().any(|x| x == t))
+                {
+                    continue;
+                }
+                if matched.len() == limit {
+                    has_more = true;
+                    break;
+                }
+                matched.push(status);
             }
-            let tags = status.tags.as_deref().unwrap_or(&[]);
-            if !filter.tags.is_empty() && !filter.tags.iter().all(|t| tags.iter().any(|x| x == t)) {
-                continue;
-            }
-            if !filter.exclude_tags.is_empty()
-                && filter
-                    .exclude_tags
-                    .iter()
-                    .any(|t| tags.iter().any(|x| x == t))
-            {
-                continue;
-            }
-            if matched.len() == limit {
-                has_more = true;
-                break;
-            }
-            matched.push(status);
-        }
 
-        let next_cursor = if has_more {
-            matched.last().map(|s| s.id.to_string())
-        } else {
-            None
-        };
-        Ok((matched, next_cursor))
+            let next_cursor = if has_more {
+                matched.last().map(|s| s.id.to_string())
+            } else {
+                None
+            };
+            Ok((matched, next_cursor))
+        })
     }
 
     /// Fetches the current [`SubjectStatusView`] for `subj_key` if one exists.
     pub fn get_subject_status(&self, subj_key: &str) -> OzoneResult<Option<SubjectStatusView>> {
-        let conn = self.conn();
-        load_status_conn(&conn, subj_key)
+        self.with_reader(|conn| load_status_conn(conn, subj_key))
     }
 }
 

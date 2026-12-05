@@ -4515,6 +4515,7 @@ impl Render for ConversationStage {
         if !evicted_assist_images.is_empty() {
             crate::ui::defer_drop_exclusive_images(window, evicted_assist_images);
         }
+        crate::ui::defer_drop_evicted_render_images(window);
         if self.focus_handle.is_none() {
             self.focus_handle = Some(cx.focus_handle());
         }

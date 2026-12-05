@@ -11,7 +11,6 @@ on:
       - "crates/bsky_feedgen/**"
       - "crates/bsky_ozone/**"
       - "crates/gpui_telegram_core/**"
-      - "crates/gpui_telegram_common/**"
       - "crates/gpui_telegram_proto/**"
       - "crates/gpui_telegram_media/**"
       - "crates/gpui_telegram_webrtc/**"

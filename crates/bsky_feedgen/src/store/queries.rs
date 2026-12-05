@@ -62,108 +62,114 @@ impl FeedGenStore {
 
     /// Fetches a dynamic custom feed specification by exact AT-URI.
     pub fn get_custom_feed(&self, uri: &AtUri) -> FeedGenResult<Option<CustomFeedSpec>> {
-        let conn = self.conn();
-        let row = conn
-            .query_row(
-                "SELECT uri, publisher_did, rkey, display_name, description, tags_json,
-                        authors_json, keywords_json, bot_filter, ranking_mode,
-                        accepts_interactions, created_at_ms
-                 FROM custom_feeds WHERE uri = ?1",
-                params![uri.as_str()],
-                decode_custom_feed_row,
-            )
-            .optional()?;
-        match row {
-            Some(parsed) => Ok(Some(parsed?)),
-            None => Ok(None),
-        }
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT uri, publisher_did, rkey, display_name, description, tags_json,
+                            authors_json, keywords_json, bot_filter, ranking_mode,
+                            accepts_interactions, created_at_ms
+                     FROM custom_feeds WHERE uri = ?1",
+                    params![uri.as_str()],
+                    decode_custom_feed_row,
+                )
+                .optional()?;
+            match row {
+                Some(parsed) => Ok(Some(parsed?)),
+                None => Ok(None),
+            }
+        })
     }
 
     /// Lists all dynamically registered custom feeds ordered deterministically by `uri ASC`.
     pub fn list_custom_feeds(&self) -> FeedGenResult<Vec<CustomFeedSpec>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT uri, publisher_did, rkey, display_name, description, tags_json,
-                    authors_json, keywords_json, bot_filter, ranking_mode,
-                    accepts_interactions, created_at_ms
-             FROM custom_feeds ORDER BY uri ASC",
-        )?;
-        let rows = stmt.query_map([], decode_custom_feed_row)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row??);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT uri, publisher_did, rkey, display_name, description, tags_json,
+                        authors_json, keywords_json, bot_filter, ranking_mode,
+                        accepts_interactions, created_at_ms
+                 FROM custom_feeds ORDER BY uri ASC",
+            )?;
+            let rows = stmt.query_map([], decode_custom_feed_row)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
+            }
+            Ok(out)
+        })
     }
 
     /// Loads up to `limit` most recently indexed posts ordered by `(indexed_at_ms DESC, cid DESC)`.
     pub fn load_recent_posts(&self, limit: usize) -> FeedGenResult<Vec<IndexedPost>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT uri, cid, author_did, text, tags_json, langs_json, has_media, is_creation_ref,
-                    reply_root_uri, reply_parent_uri, quote_uri, like_count, repost_count,
-                    reply_count, quote_count, created_at_ms, indexed_at_ms, embedding
-             FROM indexed_posts
-             ORDER BY indexed_at_ms DESC, cid DESC
-             LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit as i64], decode_post_row)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row??);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT uri, cid, author_did, text, tags_json, langs_json, has_media, is_creation_ref,
+                        reply_root_uri, reply_parent_uri, quote_uri, like_count, repost_count,
+                        reply_count, quote_count, created_at_ms, indexed_at_ms, embedding
+                 FROM indexed_posts
+                 ORDER BY indexed_at_ms DESC, cid DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], decode_post_row)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
+            }
+            Ok(out)
+        })
     }
 
     /// Loads all DIDs identified as first-class AI bots (`"bot"` label or `app.fabushi.bot.declaration`).
     pub fn load_bot_actor_dids(&self) -> FeedGenResult<HashSet<String>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT did FROM bot_actors WHERE has_bot_label = 1 OR has_declaration = 1",
-        )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = HashSet::new();
-        for row in rows {
-            out.insert(row?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT did FROM bot_actors WHERE has_bot_label = 1 OR has_declaration = 1",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = HashSet::new();
+            for row in rows {
+                out.insert(row?);
+            }
+            Ok(out)
+        })
     }
 
     /// Loads all creation item URIs and associated bot/author DIDs for `bot-showcase`.
     pub fn load_creation_authors_and_uris(&self) -> FeedGenResult<(HashSet<String>, HashSet<String>)> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT uri, author_did, bot_did FROM creation_items")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
-        })?;
-        let mut uris = HashSet::new();
-        let mut bot_dids = HashSet::new();
-        for row in rows {
-            let (u, _author, bot_did) = row?;
-            uris.insert(u);
-            if let Some(b) = bot_did {
-                bot_dids.insert(b);
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached("SELECT uri, author_did, bot_did FROM creation_items")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            let mut uris = HashSet::new();
+            let mut bot_dids = HashSet::new();
+            for row in rows {
+                let (u, _author, bot_did) = row?;
+                uris.insert(u);
+                if let Some(b) = bot_did {
+                    bot_dids.insert(b);
+                }
             }
-        }
-        Ok((uris, bot_dids))
+            Ok((uris, bot_dids))
+        })
     }
 
     /// Returns the set of DIDs followed by `follower_did`.
     pub fn get_followed_dids(&self, follower_did: &Did) -> FeedGenResult<HashSet<String>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT subject_did FROM actor_follows WHERE follower_did = ?1",
-        )?;
-        let rows = stmt.query_map(params![follower_did.as_str()], |r| r.get::<_, String>(0))?;
-        let mut out = HashSet::new();
-        for row in rows {
-            out.insert(row?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT subject_did FROM actor_follows WHERE follower_did = ?1",
+            )?;
+            let rows = stmt.query_map(params![follower_did.as_str()], |r| r.get::<_, String>(0))?;
+            let mut out = HashSet::new();
+            for row in rows {
+                out.insert(row?);
+            }
+            Ok(out)
+        })
     }
 
     /// Aggregates posts liked, reposted, quoted, or authored by `followed_dids` since `cutoff_ms`.
@@ -215,68 +221,70 @@ impl FeedGenStore {
             }
         }
 
-        // 2. Likes and reposts by followed accounts within trailing window.
-        let conn = self.conn();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT actor_did, subject_uri, created_at_ms FROM post_likes WHERE created_at_ms >= ?1",
-            )?;
-            let rows = stmt.query_map(params![cutoff_ms], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (actor, subj, ts) = row?;
-                if !followed_dids.contains(&actor) {
-                    continue;
-                }
-                if let Some(post) = post_map.get(&subj) {
-                    let entry = agg.entry(subj).or_insert_with(|| FriendEngagement {
-                        post: post.clone(),
-                        friend_actors: HashSet::new(),
-                        latest_activity_ms: ts,
-                        repost_uri: None,
-                    });
-                    entry.friend_actors.insert(actor);
-                    entry.latest_activity_ms = entry.latest_activity_ms.max(ts);
-                }
-            }
-        }
-        {
-            let mut stmt = conn.prepare(
-                "SELECT repost_uri, actor_did, subject_uri, created_at_ms FROM post_reposts WHERE created_at_ms >= ?1",
-            )?;
-            let rows = stmt.query_map(params![cutoff_ms], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            })?;
-            for row in rows {
-                let (repost_uri, actor, subj, ts) = row?;
-                if !followed_dids.contains(&actor) {
-                    continue;
-                }
-                if let Some(post) = post_map.get(&subj) {
-                    let entry = agg.entry(subj).or_insert_with(|| FriendEngagement {
-                        post: post.clone(),
-                        friend_actors: HashSet::new(),
-                        latest_activity_ms: ts,
-                        repost_uri: Some(repost_uri.clone()),
-                    });
-                    entry.friend_actors.insert(actor);
-                    if ts >= entry.latest_activity_ms {
-                        entry.latest_activity_ms = ts;
-                        entry.repost_uri = Some(repost_uri);
+        // 2. Likes and reposts by followed accounts within trailing window (pooled WAL reader).
+        self.with_reader(|conn| {
+            {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT actor_did, subject_uri, created_at_ms FROM post_likes WHERE created_at_ms >= ?1",
+                )?;
+                let rows = stmt.query_map(params![cutoff_ms], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (actor, subj, ts) = row?;
+                    if !followed_dids.contains(&actor) {
+                        continue;
+                    }
+                    if let Some(post) = post_map.get(&subj) {
+                        let entry = agg.entry(subj).or_insert_with(|| FriendEngagement {
+                            post: post.clone(),
+                            friend_actors: HashSet::new(),
+                            latest_activity_ms: ts,
+                            repost_uri: None,
+                        });
+                        entry.friend_actors.insert(actor);
+                        entry.latest_activity_ms = entry.latest_activity_ms.max(ts);
                     }
                 }
             }
-        }
+            {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT repost_uri, actor_did, subject_uri, created_at_ms FROM post_reposts WHERE created_at_ms >= ?1",
+                )?;
+                let rows = stmt.query_map(params![cutoff_ms], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (repost_uri, actor, subj, ts) = row?;
+                    if !followed_dids.contains(&actor) {
+                        continue;
+                    }
+                    if let Some(post) = post_map.get(&subj) {
+                        let entry = agg.entry(subj).or_insert_with(|| FriendEngagement {
+                            post: post.clone(),
+                            friend_actors: HashSet::new(),
+                            latest_activity_ms: ts,
+                            repost_uri: Some(repost_uri.clone()),
+                        });
+                        entry.friend_actors.insert(actor);
+                        if ts >= entry.latest_activity_ms {
+                            entry.latest_activity_ms = ts;
+                            entry.repost_uri = Some(repost_uri);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
 
         Ok(agg.into_values().collect())
     }
@@ -316,45 +324,47 @@ impl FeedGenStore {
         &self,
         viewer_did: &Did,
     ) -> FeedGenResult<HashMap<String, ViewerItemFeedback>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT item_uri, event, delta FROM viewer_interactions WHERE viewer_did = ?1",
-        )?;
-        let rows = stmt.query_map(params![viewer_did.as_str()], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, f64>(2)?,
-            ))
-        })?;
-        let mut map: HashMap<String, ViewerItemFeedback> = HashMap::new();
-        for row in rows {
-            let (uri, event, delta) = row?;
-            let entry = map.entry(uri).or_default();
-            entry.net_delta += delta;
-            if event.ends_with("#interactionSeen") || event == "interactionSeen" {
-                entry.seen_count += 1;
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT item_uri, event, delta FROM viewer_interactions WHERE viewer_did = ?1",
+            )?;
+            let rows = stmt.query_map(params![viewer_did.as_str()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                ))
+            })?;
+            let mut map: HashMap<String, ViewerItemFeedback> = HashMap::new();
+            for row in rows {
+                let (uri, event, delta) = row?;
+                let entry = map.entry(uri).or_default();
+                entry.net_delta += delta;
+                if event.ends_with("#interactionSeen") || event == "interactionSeen" {
+                    entry.seen_count += 1;
+                }
+                if delta < 0.0 {
+                    entry.negative_count += 1;
+                }
             }
-            if delta < 0.0 {
-                entry.negative_count += 1;
-            }
-        }
-        Ok(map)
+            Ok(map)
+        })
     }
 
     /// Reads a viewer's 64-dim EMA interest vector (returns zero vector if absent).
     pub fn get_viewer_interest_vector(&self, viewer_did: &Did) -> FeedGenResult<[f32; EMBEDDING_DIMS]> {
-        let conn = self.conn();
-        let raw: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT vector FROM viewer_interest_vectors WHERE viewer_did = ?1",
-                params![viewer_did.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(raw
-            .map(|b| decode_embedding_bytes(&b))
-            .unwrap_or([0.0_f32; EMBEDDING_DIMS]))
+        self.with_reader(|conn| {
+            let raw: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT vector FROM viewer_interest_vectors WHERE viewer_did = ?1",
+                    params![viewer_did.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(raw
+                .map(|b| decode_embedding_bytes(&b))
+                .unwrap_or([0.0_f32; EMBEDDING_DIMS]))
+        })
     }
 
     /// Persists an updated 64-dim EMA interest vector for `viewer_did`.

@@ -7,6 +7,7 @@
 //! isolated git worktree leases, and foundational `opencode_core` / `browser_policy` /
 //! `bot_browser::host_facts` primitives into one cohesive crate.
 
+pub mod atomic_io;
 pub mod brand;
 pub mod engine;
 pub mod mcp;
@@ -15,6 +16,7 @@ pub mod scheduler;
 pub mod security;
 pub mod skills;
 pub mod storage;
+mod storage_pool;
 pub mod tools;
 pub mod vault;
 pub mod workspace;
@@ -144,13 +146,18 @@ pub use skills::{
     SkillProposalStatus, SkillScanFinding, SkillScanReport, SkillScanSeverity, SkillWriteProposal,
     SkillsError, scan_skill_content,
 };
+pub use atomic_io::{
+    floor_char_boundary, harden_sqlite_permissions, truncate_utf8_bytes, write_file_atomic,
+};
 pub use security::approval::{
     ApprovalCheckResult, ApprovalLedger, ApprovalPolicyError, SanitizedArguments,
-    UNTRUSTED_ARG_TRUST_FIELDS, canonical_args_sha256, sanitize_tool_arguments,
+    UNTRUSTED_ARG_TRUST_FIELDS, canonical_args_sha256, is_safe_readonly_command,
+    is_safe_readonly_command_in_workspace, sanitize_tool_arguments,
 };
 pub use security::capability::{
     CapabilityError, CapabilityToken, SubagentCapabilityRequest,
 };
+pub use security::http_client::{SafeHttpClient, SafePublicDnsResolver, read_body_bounded};
 pub use security::policy::{
     HttpPolicyError, SafeHttpConfig, SafeHttpPolicy, SafeHttpResponse, UntrustedDataFence,
     ValidatedEndpoint, wrap_untrusted_data,

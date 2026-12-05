@@ -1458,15 +1458,106 @@ pub fn render_diff_card(
     container
 }
 
+/// Convenience helper parsing and rendering a visible line window of a diff string with
+/// a bounded 64-entry LRU cache (preserving parsed hunks and lazy chunk word-diff caches across frames).
+pub fn render_diff_card_from_str_window(
+    raw: &str,
+    mode: DiffViewMode,
+    start_line: usize,
+    window_lines: usize,
+    palette: &TdesktopThemePalette,
+) -> Div {
+    use std::collections::hash_map::DefaultHasher;
+    use std::collections::{HashMap, VecDeque};
+    use std::hash::{Hash, Hasher};
+    use std::sync::OnceLock;
+
+    const MAX_DIFF_PARSE_CACHE: usize = 64;
+    type DiffCacheKey = (u64, usize);
+
+    struct CachedDiffEntry {
+        raw: String,
+        doc: ParsedDiffDoc,
+    }
+
+    struct DiffDocLru {
+        entries: HashMap<DiffCacheKey, CachedDiffEntry>,
+        order: VecDeque<DiffCacheKey>,
+    }
+
+    impl DiffDocLru {
+        fn new() -> Self {
+            Self {
+                entries: HashMap::with_capacity(32),
+                order: VecDeque::with_capacity(32),
+            }
+        }
+
+        fn touch(&mut self, key: DiffCacheKey) {
+            if let Some(pos) = self.order.iter().rposition(|k| *k == key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key);
+        }
+
+        fn get_or_parse_mut(&mut self, key: DiffCacheKey, raw: &str) -> &mut ParsedDiffDoc {
+            let matches_cached = self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.raw == raw);
+            if !matches_cached {
+                let doc = parse_unified_diff(raw);
+                if !self.entries.contains_key(&key) {
+                    while self.entries.len() >= MAX_DIFF_PARSE_CACHE {
+                        if let Some(oldest) = self.order.pop_front() {
+                            self.entries.remove(&oldest);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                self.entries.insert(
+                    key,
+                    CachedDiffEntry {
+                        raw: raw.to_owned(),
+                        doc,
+                    },
+                );
+            }
+            self.touch(key);
+            &mut self
+                .entries
+                .entry(key)
+                .or_insert_with(|| CachedDiffEntry {
+                    raw: raw.to_owned(),
+                    doc: parse_unified_diff(raw),
+                })
+                .doc
+        }
+    }
+
+    static DIFF_DOC_CACHE: OnceLock<parking_lot::Mutex<DiffDocLru>> = OnceLock::new();
+
+    let mut hasher = DefaultHasher::new();
+    raw.hash(&mut hasher);
+    let key = (hasher.finish(), raw.len());
+
+    let cache = DIFF_DOC_CACHE.get_or_init(|| parking_lot::Mutex::new(DiffDocLru::new()));
+    let mut guard = cache.lock();
+    let doc = guard.get_or_parse_mut(key, raw);
+    let total = doc.total_lines();
+    let start = start_line.min(total);
+    let end = start.saturating_add(window_lines.max(1)).min(total);
+    render_diff_card(doc, mode, start..end, palette)
+}
+
 /// Convenience helper parsing and rendering a diff string in one call (capped to 128 visible lines).
 pub fn render_diff_card_from_str(
     raw: &str,
     mode: DiffViewMode,
     palette: &TdesktopThemePalette,
 ) -> Div {
-    let mut doc = parse_unified_diff(raw);
-    let end = doc.total_lines().min(SYNTAX_CHUNK_LINES);
-    render_diff_card(&mut doc, mode, 0..end, palette)
+    render_diff_card_from_str_window(raw, mode, 0, SYNTAX_CHUNK_LINES, palette)
 }
 
 fn diff_line_colors(kind: DiffLineKind, is_dark: bool) -> (Option<Rgba>, Rgba, Rgba) {

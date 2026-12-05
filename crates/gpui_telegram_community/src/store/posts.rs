@@ -186,6 +186,110 @@ pub fn list_post_edits_conn(conn: &Connection, post_id: &str) -> Result<Vec<Post
     Ok(out)
 }
 
+const HYDRATE_POST_SELECT_COLS: &str = "
+    p.post_id, p.community_id, c.slug, p.author_actor_id,
+    a.handle, a.display_name, a.actor_kind, a.verified_tier, a.bot_badge,
+    a.avatar_media_id, a.avatar_shape, a.avatar_color,
+    p.co_author_actor_id, p.post_format, p.status, p.title, p.body_markdown, p.flair_text,
+    p.hashtags_json, p.mentions_json, p.media_json, p.link_preview_json, p.poll_json,
+    p.poll_is_closed, p.quote_post_id, p.repost_of_post_id, p.crosspost_of_post_id,
+    p.thread_root_id, p.parent_post_id, p.thread_index, p.thread_total,
+    p.is_nsfw, p.is_spoiler, p.is_pinned, p.is_locked, p.is_removed, p.is_distinguished_mod,
+    p.upvotes, p.downvotes, p.score, p.likes_count, p.reposts_count, p.quotes_count,
+    p.comments_count, p.bookmarks_count, p.views_count, p.scheduled_at_ms,
+    p.created_at_ms, p.updated_at_ms";
+
+fn row_to_raw_post(r: &rusqlite::Row<'_>) -> rusqlite::Result<(CommunityPostDto, Option<String>, bool)> {
+    let kind_str: String = r.get(6)?;
+    let tier_str: String = r.get(7)?;
+    let fmt_str: String = r.get(13)?;
+    let st_str: String = r.get(14)?;
+    let tags_json: String = r.get(18)?;
+    let mentions_json: String = r.get(19)?;
+    let media_json: String = r.get(20)?;
+    let lp_json: Option<String> = r.get(21)?;
+    let poll_json: Option<String> = r.get(22)?;
+    let poll_closed: bool = r.get::<_, i64>(23)? != 0;
+    let link_preview: Option<LinkPreviewDto> = lp_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    let media: Vec<PostMediaAttachmentDto> =
+        serde_json::from_str(&media_json).unwrap_or_default();
+    let post = CommunityPostDto {
+        post_id: r.get(0)?,
+        community_id: r.get(1)?,
+        community_slug: r.get(2)?,
+        author_actor_id: r.get(3)?,
+        author_handle: r.get(4)?,
+        author_display_name: r.get(5)?,
+        author_kind: ActorKind::parse(&kind_str).unwrap_or(ActorKind::Human),
+        author_verified_tier: VerifiedTier::parse(&tier_str).unwrap_or(VerifiedTier::None),
+        author_bot_badge: r.get(8)?,
+        author_avatar_media_id: r.get(9)?,
+        author_avatar_shape: r.get(10)?,
+        author_avatar_color: r.get(11)?,
+        co_author_actor_id: r.get(12)?,
+        format: PostFormat::parse(&fmt_str).unwrap_or(PostFormat::Micro),
+        status: PostStatus::parse(&st_str).unwrap_or(PostStatus::Published),
+        title: r.get(15)?,
+        body: r.get(16)?,
+        flair: r.get(17)?,
+        tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+        mentions: serde_json::from_str(&mentions_json).unwrap_or_default(),
+        media,
+        link_preview,
+        poll: None,
+        quoted_post_id: r.get(24)?,
+        quoted_post: None,
+        reposted_post_id: r.get(25)?,
+        reposted_post: None,
+        crosspost_of_id: r.get(26)?,
+        crosspost_origin: None,
+        thread_root_id: r.get(27)?,
+        parent_post_id: r.get(28)?,
+        thread_index: r.get::<_, i64>(29)?.max(0) as u32,
+        thread_total: r.get::<_, i64>(30)?.max(1) as u32,
+        is_nsfw: r.get::<_, i64>(31)? != 0,
+        is_spoiler: r.get::<_, i64>(32)? != 0,
+        is_pinned: r.get::<_, i64>(33)? != 0,
+        is_locked: r.get::<_, i64>(34)? != 0,
+        is_removed: r.get::<_, i64>(35)? != 0,
+        is_mod_distinguished: r.get::<_, i64>(36)? != 0,
+        upvotes: r.get(37)?,
+        downvotes: r.get(38)?,
+        score: r.get(39)?,
+        likes_count: r.get::<_, i64>(40)?.max(0) as u64,
+        reposts_count: r.get::<_, i64>(41)?.max(0) as u64,
+        quotes_count: r.get::<_, i64>(42)?.max(0) as u64,
+        comments_count: r.get::<_, i64>(43)?.max(0) as u64,
+        bookmarks_count: r.get::<_, i64>(44)?.max(0) as u64,
+        views_count: r.get::<_, i64>(45)?.max(0) as u64,
+        awards: Vec::new(),
+        viewer_vote: 0,
+        viewer_liked: false,
+        viewer_reposted: false,
+        viewer_bookmarked: false,
+        viewer_bookmark_folder: None,
+        edit_history: Vec::new(),
+        scheduled_at_ms: r.get(46)?,
+        created_at_ms: r.get(47)?,
+        updated_at_ms: r.get(48)?,
+    };
+    Ok((post, poll_json, poll_closed))
+}
+
+fn sql_in_placeholders(start_idx: usize, count: usize) -> String {
+    let mut out = String::with_capacity(count * 4);
+    for i in 0..count {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('?');
+        out.push_str(&(start_idx + i).to_string());
+    }
+    out
+}
+
 pub(crate) fn hydrate_post_row_conn(
     conn: &Connection,
     post_id: &str,
@@ -193,101 +297,15 @@ pub(crate) fn hydrate_post_row_conn(
 ) -> Result<Option<CommunityPostDto>> {
     let raw = conn
         .query_row(
-            "SELECT
-                p.post_id, p.community_id, c.slug, p.author_actor_id,
-                a.handle, a.display_name, a.actor_kind, a.verified_tier, a.bot_badge,
-                a.avatar_media_id, a.avatar_shape, a.avatar_color,
-                p.co_author_actor_id, p.post_format, p.status, p.title, p.body_markdown, p.flair_text,
-                p.hashtags_json, p.mentions_json, p.media_json, p.link_preview_json, p.poll_json,
-                p.poll_is_closed, p.quote_post_id, p.repost_of_post_id, p.crosspost_of_post_id,
-                p.thread_root_id, p.parent_post_id, p.thread_index, p.thread_total,
-                p.is_nsfw, p.is_spoiler, p.is_pinned, p.is_locked, p.is_removed, p.is_distinguished_mod,
-                p.upvotes, p.downvotes, p.score, p.likes_count, p.reposts_count, p.quotes_count,
-                p.comments_count, p.bookmarks_count, p.views_count, p.scheduled_at_ms,
-                p.created_at_ms, p.updated_at_ms
-             FROM community_posts p
-             JOIN community_actors a ON a.actor_id = p.author_actor_id
-             LEFT JOIN communities c ON c.community_id = p.community_id
-             WHERE p.post_id = ?1",
+            &format!(
+                "SELECT {HYDRATE_POST_SELECT_COLS}
+                 FROM community_posts p
+                 JOIN community_actors a ON a.actor_id = p.author_actor_id
+                 LEFT JOIN communities c ON c.community_id = p.community_id
+                 WHERE p.post_id = ?1"
+            ),
             params![post_id],
-            |r| {
-                let kind_str: String = r.get(6)?;
-                let tier_str: String = r.get(7)?;
-                let fmt_str: String = r.get(13)?;
-                let st_str: String = r.get(14)?;
-                let tags_json: String = r.get(18)?;
-                let mentions_json: String = r.get(19)?;
-                let media_json: String = r.get(20)?;
-                let lp_json: Option<String> = r.get(21)?;
-                let poll_json: Option<String> = r.get(22)?;
-                let poll_closed: bool = r.get::<_, i64>(23)? != 0;
-                let link_preview: Option<LinkPreviewDto> = lp_json
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok());
-                let media: Vec<PostMediaAttachmentDto> =
-                    serde_json::from_str(&media_json).unwrap_or_default();
-                let post = CommunityPostDto {
-                    post_id: r.get(0)?,
-                    community_id: r.get(1)?,
-                    community_slug: r.get(2)?,
-                    author_actor_id: r.get(3)?,
-                    author_handle: r.get(4)?,
-                    author_display_name: r.get(5)?,
-                    author_kind: ActorKind::parse(&kind_str).unwrap_or(ActorKind::Human),
-                    author_verified_tier: VerifiedTier::parse(&tier_str).unwrap_or(VerifiedTier::None),
-                    author_bot_badge: r.get(8)?,
-                    author_avatar_media_id: r.get(9)?,
-                    author_avatar_shape: r.get(10)?,
-                    author_avatar_color: r.get(11)?,
-                    co_author_actor_id: r.get(12)?,
-                    format: PostFormat::parse(&fmt_str).unwrap_or(PostFormat::Micro),
-                    status: PostStatus::parse(&st_str).unwrap_or(PostStatus::Published),
-                    title: r.get(15)?,
-                    body: r.get(16)?,
-                    flair: r.get(17)?,
-                    tags: serde_json::from_str(&tags_json).unwrap_or_default(),
-                    mentions: serde_json::from_str(&mentions_json).unwrap_or_default(),
-                    media,
-                    link_preview,
-                    poll: None,
-                    quoted_post_id: r.get(24)?,
-                    quoted_post: None,
-                    reposted_post_id: r.get(25)?,
-                    reposted_post: None,
-                    crosspost_of_id: r.get(26)?,
-                    crosspost_origin: None,
-                    thread_root_id: r.get(27)?,
-                    parent_post_id: r.get(28)?,
-                    thread_index: r.get::<_, i64>(29)?.max(0) as u32,
-                    thread_total: r.get::<_, i64>(30)?.max(1) as u32,
-                    is_nsfw: r.get::<_, i64>(31)? != 0,
-                    is_spoiler: r.get::<_, i64>(32)? != 0,
-                    is_pinned: r.get::<_, i64>(33)? != 0,
-                    is_locked: r.get::<_, i64>(34)? != 0,
-                    is_removed: r.get::<_, i64>(35)? != 0,
-                    is_mod_distinguished: r.get::<_, i64>(36)? != 0,
-                    upvotes: r.get(37)?,
-                    downvotes: r.get(38)?,
-                    score: r.get(39)?,
-                    likes_count: r.get::<_, i64>(40)?.max(0) as u64,
-                    reposts_count: r.get::<_, i64>(41)?.max(0) as u64,
-                    quotes_count: r.get::<_, i64>(42)?.max(0) as u64,
-                    comments_count: r.get::<_, i64>(43)?.max(0) as u64,
-                    bookmarks_count: r.get::<_, i64>(44)?.max(0) as u64,
-                    views_count: r.get::<_, i64>(45)?.max(0) as u64,
-                    awards: Vec::new(),
-                    viewer_vote: 0,
-                    viewer_liked: false,
-                    viewer_reposted: false,
-                    viewer_bookmarked: false,
-                    viewer_bookmark_folder: None,
-                    edit_history: Vec::new(),
-                    scheduled_at_ms: r.get(46)?,
-                    created_at_ms: r.get(47)?,
-                    updated_at_ms: r.get(48)?,
-                };
-                Ok((post, poll_json, poll_closed))
-            },
+            row_to_raw_post,
         )
         .optional()
         .map_err(|e| db_err("query post", e))?;
@@ -353,6 +371,437 @@ pub(crate) fn hydrate_post_row_conn(
     }
 
     Ok(Some(post))
+}
+
+/// Batched post hydration using chunked `IN (...)` queries so feed, trending, search, and
+/// thread loads execute a constant number of queries (~4-8 per 200-post batch) instead of
+/// 10-13 sequential queries per post.
+pub(crate) fn hydrate_post_rows_conn(
+    conn: &Connection,
+    post_ids: &[String],
+    viewer_actor_id: Option<&str>,
+) -> Result<Vec<CommunityPostDto>> {
+    if post_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    const HYDRATE_BATCH_SIZE: usize = 200;
+
+    let mut ordered_unique: Vec<&str> = Vec::with_capacity(post_ids.len());
+    let mut seen_ids = std::collections::HashSet::with_capacity(post_ids.len());
+    for id in post_ids {
+        if seen_ids.insert(id.as_str()) {
+            ordered_unique.push(id.as_str());
+        }
+    }
+
+    let mut hydrated_map: HashMap<String, CommunityPostDto> =
+        HashMap::with_capacity(ordered_unique.len());
+
+    for chunk in ordered_unique.chunks(HYDRATE_BATCH_SIZE) {
+        let ph = sql_in_placeholders(1, chunk.len());
+
+        // 1. Batch-load base posts + authors + communities
+        let mut raw_posts: HashMap<String, (CommunityPostDto, Option<String>, bool)> =
+            HashMap::with_capacity(chunk.len());
+        {
+            let sql = format!(
+                "SELECT {HYDRATE_POST_SELECT_COLS}
+                 FROM community_posts p
+                 JOIN community_actors a ON a.actor_id = p.author_actor_id
+                 LEFT JOIN communities c ON c.community_id = p.community_id
+                 WHERE p.post_id IN ({ph})"
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| db_err("prepare batch posts", e))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(chunk.iter().copied()), row_to_raw_post)
+                .map_err(|e| db_err("query batch posts", e))?;
+            for r in rows {
+                let (post, poll_json, poll_closed) =
+                    r.map_err(|e| db_err("read batch post", e))?;
+                raw_posts.insert(post.post_id.clone(), (post, poll_json, poll_closed));
+            }
+        }
+        if raw_posts.is_empty() {
+            continue;
+        }
+
+        let present_ids: Vec<&str> = chunk
+            .iter()
+            .copied()
+            .filter(|id| raw_posts.contains_key(*id))
+            .collect();
+        let present_ph = sql_in_placeholders(1, present_ids.len());
+
+        // 2. Batch-load poll tallies & viewer poll votes (only for posts that actually have polls)
+        let poll_post_ids: Vec<&str> = present_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                raw_posts
+                    .get(*id)
+                    .and_then(|(_, pj, _)| pj.as_deref())
+                    .is_some_and(|s| !s.trim().is_empty())
+            })
+            .collect();
+        if !poll_post_ids.is_empty() {
+            let poll_ph = sql_in_placeholders(1, poll_post_ids.len());
+            let mut tallies: HashMap<String, Vec<(String, String, u64)>> = HashMap::new();
+            {
+                let sql = format!(
+                    "SELECT post_id, option_id, actor_kind, COUNT(*)
+                     FROM community_poll_votes
+                     WHERE post_id IN ({poll_ph})
+                     GROUP BY post_id, option_id, actor_kind"
+                );
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| db_err("prepare batch poll tallies", e))?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(poll_post_ids.iter().copied()), |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?.max(0) as u64,
+                        ))
+                    })
+                    .map_err(|e| db_err("query batch poll tallies", e))?;
+                for r in rows {
+                    let (pid, opt_id, kind_str, cnt) =
+                        r.map_err(|e| db_err("read batch poll tally", e))?;
+                    tallies.entry(pid).or_default().push((opt_id, kind_str, cnt));
+                }
+            }
+
+            let mut viewer_poll_votes: HashMap<String, Vec<String>> = HashMap::new();
+            if let Some(vid) = viewer_actor_id {
+                let v_ph = sql_in_placeholders(2, poll_post_ids.len());
+                let sql = format!(
+                    "SELECT post_id, option_id
+                     FROM community_poll_votes
+                     WHERE actor_id = ?1 AND post_id IN ({v_ph})"
+                );
+                let mut bind: Vec<&str> = Vec::with_capacity(1 + poll_post_ids.len());
+                bind.push(vid);
+                bind.extend(poll_post_ids.iter().copied());
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| db_err("prepare batch viewer poll votes", e))?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(bind), |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(|e| db_err("query batch viewer poll votes", e))?;
+                for r in rows {
+                    let (pid, opt_id) =
+                        r.map_err(|e| db_err("read batch viewer poll vote", e))?;
+                    viewer_poll_votes.entry(pid).or_default().push(opt_id);
+                }
+            }
+
+            for pid in poll_post_ids {
+                if let Some((post, poll_json, poll_closed)) = raw_posts.get_mut(pid) {
+                    if let Some(raw) = poll_json.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let mut poll: PollDto = serde_json::from_str(raw)?;
+                        poll.is_closed = poll.is_closed || *poll_closed;
+                        for opt in &mut poll.options {
+                            opt.all_votes = 0;
+                            opt.human_votes = 0;
+                            opt.bot_votes = 0;
+                        }
+                        if let Some(post_tallies) = tallies.get(pid) {
+                            for (opt_id, kind_str, cnt) in post_tallies {
+                                if let Some(opt) =
+                                    poll.options.iter_mut().find(|o| &o.option_id == opt_id)
+                                {
+                                    opt.all_votes = opt.all_votes.saturating_add(*cnt);
+                                    if kind_str == "human" {
+                                        opt.human_votes = opt.human_votes.saturating_add(*cnt);
+                                    } else {
+                                        opt.bot_votes = opt.bot_votes.saturating_add(*cnt);
+                                    }
+                                }
+                            }
+                        }
+                        poll.total_votes = poll
+                            .options
+                            .iter()
+                            .fold(0u64, |acc, o| acc.saturating_add(o.all_votes));
+                        poll.total_human_votes = poll
+                            .options
+                            .iter()
+                            .fold(0u64, |acc, o| acc.saturating_add(o.human_votes));
+                        poll.total_bot_votes = poll
+                            .options
+                            .iter()
+                            .fold(0u64, |acc, o| acc.saturating_add(o.bot_votes));
+                        poll.viewer_voted_option_ids =
+                            viewer_poll_votes.remove(pid).unwrap_or_default();
+                        post.poll = Some(poll);
+                    }
+                }
+            }
+        }
+
+        // 3. Batch-load awards for all posts in batch
+        {
+            let sql = format!(
+                "SELECT aw.target_id, aw.award_id, aw.award_kind, aw.icon_emoji,
+                        aw.giver_actor_id, a.handle, aw.message, aw.created_at_ms
+                 FROM community_awards aw
+                 JOIN community_actors a ON a.actor_id = aw.giver_actor_id
+                 WHERE aw.target_kind = 'post' AND aw.target_id IN ({present_ph})
+                 ORDER BY aw.created_at_ms ASC"
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| db_err("prepare batch awards", e))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(present_ids.iter().copied()), |r| {
+                    let target_id: String = r.get(0)?;
+                    let msg: String = r.get(6)?;
+                    Ok((
+                        target_id,
+                        PostAwardDto {
+                            award_id: r.get(1)?,
+                            award_kind: r.get(2)?,
+                            icon_emoji: r.get(3)?,
+                            giver_actor_id: r.get(4)?,
+                            giver_handle: r.get(5)?,
+                            message: (!msg.is_empty()).then_some(msg),
+                            created_at_ms: r.get(7)?,
+                        },
+                    ))
+                })
+                .map_err(|e| db_err("query batch awards", e))?;
+            for r in rows {
+                let (tid, award) = r.map_err(|e| db_err("read batch award", e))?;
+                if let Some((post, _, _)) = raw_posts.get_mut(&tid) {
+                    post.awards.push(award);
+                }
+            }
+        }
+
+        // 4. Batch-load edit histories for all posts in batch
+        {
+            let sql = format!(
+                "SELECT post_id, revision, previous_title, previous_body_markdown, edited_at_ms
+                 FROM community_post_edits
+                 WHERE post_id IN ({present_ph})
+                 ORDER BY revision ASC"
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| db_err("prepare batch post edits", e))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(present_ids.iter().copied()), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        PostEditRevisionDto {
+                            revision: r.get::<_, i64>(1)?.max(1) as u32,
+                            title: r.get(2)?,
+                            body: r.get(3)?,
+                            edited_at_ms: r.get(4)?,
+                        },
+                    ))
+                })
+                .map_err(|e| db_err("query batch post edits", e))?;
+            for r in rows {
+                let (pid, rev) = r.map_err(|e| db_err("read batch post edit", e))?;
+                if let Some((post, _, _)) = raw_posts.get_mut(&pid) {
+                    post.edit_history.push(rev);
+                }
+            }
+        }
+
+        // 5. Batch-load embedded quote/repost/crosspost summaries (only when present)
+        let mut embedded_ids: Vec<String> = Vec::new();
+        {
+            let mut seen_emb = std::collections::HashSet::new();
+            for (post, _, _) in raw_posts.values() {
+                for opt_id in [
+                    post.quoted_post_id.as_deref(),
+                    post.reposted_post_id.as_deref(),
+                    post.crosspost_of_id.as_deref(),
+                ] {
+                    if let Some(eid) = opt_id {
+                        if seen_emb.insert(eid.to_string()) {
+                            embedded_ids.push(eid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if !embedded_ids.is_empty() {
+            let mut summaries: HashMap<String, EmbeddedPostSummaryDto> =
+                HashMap::with_capacity(embedded_ids.len());
+            for emb_chunk in embedded_ids.chunks(HYDRATE_BATCH_SIZE) {
+                let emb_ph = sql_in_placeholders(1, emb_chunk.len());
+                let sql = format!(
+                    "SELECT p.post_id, c.slug, p.author_actor_id, a.handle, a.display_name, a.actor_kind,
+                            a.avatar_shape, a.avatar_color, p.title, p.body_markdown, p.post_format,
+                            p.score, p.comments_count, p.created_at_ms
+                     FROM community_posts p
+                     JOIN community_actors a ON a.actor_id = p.author_actor_id
+                     LEFT JOIN communities c ON c.community_id = p.community_id
+                     WHERE p.post_id IN ({emb_ph})"
+                );
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| db_err("prepare batch embedded summaries", e))?;
+                let rows = stmt
+                    .query_map(
+                        rusqlite::params_from_iter(emb_chunk.iter().map(String::as_str)),
+                        |r| {
+                            let kind_str: String = r.get(5)?;
+                            let body: String = r.get(9)?;
+                            let fmt_str: String = r.get(10)?;
+                            Ok(EmbeddedPostSummaryDto {
+                                post_id: r.get(0)?,
+                                community_slug: r.get(1)?,
+                                author_actor_id: r.get(2)?,
+                                author_handle: r.get(3)?,
+                                author_display_name: r.get(4)?,
+                                author_kind: ActorKind::parse(&kind_str).unwrap_or(ActorKind::Human),
+                                author_avatar_shape: r.get(6)?,
+                                author_avatar_color: r.get(7)?,
+                                title: r.get(8)?,
+                                body_preview: body.chars().take(200).collect(),
+                                format: PostFormat::parse(&fmt_str).unwrap_or(PostFormat::Micro),
+                                score: r.get(11)?,
+                                comments_count: r.get::<_, i64>(12)?.max(0) as u64,
+                                created_at_ms: r.get(13)?,
+                            })
+                        },
+                    )
+                    .map_err(|e| db_err("query batch embedded summaries", e))?;
+                for r in rows {
+                    let summary = r.map_err(|e| db_err("read batch embedded summary", e))?;
+                    summaries.insert(summary.post_id.clone(), summary);
+                }
+            }
+            for (post, _, _) in raw_posts.values_mut() {
+                if let Some(qid) = post.quoted_post_id.as_deref() {
+                    post.quoted_post = summaries.get(qid).cloned().map(Box::new);
+                }
+                if let Some(rid) = post.reposted_post_id.as_deref() {
+                    post.reposted_post = summaries.get(rid).cloned().map(Box::new);
+                }
+                if let Some(xid) = post.crosspost_of_id.as_deref() {
+                    post.crosspost_origin = summaries.get(xid).cloned().map(Box::new);
+                }
+            }
+        }
+
+        // 6. Batch-load viewer interaction state (votes, likes, reposts, bookmarks)
+        if let Some(vid) = viewer_actor_id {
+            let v_ph = sql_in_placeholders(2, present_ids.len());
+            let mut bind: Vec<&str> = Vec::with_capacity(1 + present_ids.len());
+            bind.push(vid);
+            bind.extend(present_ids.iter().copied());
+
+            {
+                let sql = format!(
+                    "SELECT target_id, direction
+                     FROM community_votes
+                     WHERE target_kind = 'post' AND actor_id = ?1 AND target_id IN ({v_ph})"
+                );
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| db_err("prepare batch viewer votes", e))?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(bind.iter().copied()), |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    })
+                    .map_err(|e| db_err("query batch viewer votes", e))?;
+                for r in rows {
+                    let (tid, dir) = r.map_err(|e| db_err("read batch viewer vote", e))?;
+                    if let Some((post, _, _)) = raw_posts.get_mut(&tid) {
+                        post.viewer_vote = dir.clamp(-1, 1) as i8;
+                    }
+                }
+            }
+            {
+                let sql = format!(
+                    "SELECT target_id
+                     FROM community_likes
+                     WHERE target_kind = 'post' AND actor_id = ?1 AND target_id IN ({v_ph})"
+                );
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| db_err("prepare batch viewer likes", e))?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(bind.iter().copied()), |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .map_err(|e| db_err("query batch viewer likes", e))?;
+                for r in rows {
+                    let tid = r.map_err(|e| db_err("read batch viewer like", e))?;
+                    if let Some((post, _, _)) = raw_posts.get_mut(&tid) {
+                        post.viewer_liked = true;
+                    }
+                }
+            }
+            {
+                let sql = format!(
+                    "SELECT original_post_id
+                     FROM community_reposts
+                     WHERE actor_id = ?1 AND original_post_id IN ({v_ph})"
+                );
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| db_err("prepare batch viewer reposts", e))?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(bind.iter().copied()), |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .map_err(|e| db_err("query batch viewer reposts", e))?;
+                for r in rows {
+                    let pid = r.map_err(|e| db_err("read batch viewer repost", e))?;
+                    if let Some((post, _, _)) = raw_posts.get_mut(&pid) {
+                        post.viewer_reposted = true;
+                    }
+                }
+            }
+            {
+                let sql = format!(
+                    "SELECT post_id, folder_name
+                     FROM community_bookmarks
+                     WHERE actor_id = ?1 AND post_id IN ({v_ph})"
+                );
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| db_err("prepare batch viewer bookmarks", e))?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(bind.iter().copied()), |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(|e| db_err("query batch viewer bookmarks", e))?;
+                for r in rows {
+                    let (pid, folder) = r.map_err(|e| db_err("read batch viewer bookmark", e))?;
+                    if let Some((post, _, _)) = raw_posts.get_mut(&pid) {
+                        post.viewer_bookmarked = true;
+                        post.viewer_bookmark_folder = Some(folder);
+                    }
+                }
+            }
+        }
+
+        for (pid, (post, _, _)) in raw_posts {
+            hydrated_map.insert(pid, post);
+        }
+    }
+
+    let mut out = Vec::with_capacity(ordered_unique.len());
+    for id in ordered_unique {
+        if let Some(post) = hydrated_map.remove(id) {
+            out.push(post);
+        }
+    }
+    Ok(out)
 }
 
 pub fn get_post_conn(
@@ -1506,16 +1955,7 @@ impl CommunityStore {
                     .map_err(|e| db_err("walk quote chain", e))?
                     .flatten();
             }
-            let mut out = Vec::new();
-            let mut dedup = HashMap::<String, bool>::new();
-            for id in ids {
-                if dedup.insert(id.clone(), true).is_none() {
-                    if let Some(p) = hydrate_post_row_conn(conn, &id, viewer_actor_id)? {
-                        out.push(p);
-                    }
-                }
-            }
-            Ok(out)
+            hydrate_post_rows_conn(conn, &ids, viewer_actor_id)
         })
     }
 }

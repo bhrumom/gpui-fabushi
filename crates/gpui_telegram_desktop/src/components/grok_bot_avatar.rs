@@ -620,6 +620,8 @@ fn engine_epoch() -> Instant {
     *EPOCH.get_or_init(Instant::now)
 }
 
+const MAX_AVATAR_IMPULSE_ENTRIES: usize = 256;
+
 fn prune_expired_impulses(map: &mut HashMap<String, AvatarImpulse>, now: Instant) {
     let max_age = Duration::from_secs(2);
     map.retain(|_, imp| {
@@ -631,6 +633,18 @@ fn prune_expired_impulses(map: &mut HashMap<String, AvatarImpulse>, now: Instant
             .is_some_and(|t| now.saturating_duration_since(t) <= max_age);
         spin_alive || bounce_alive
     });
+    while map.len() >= MAX_AVATAR_IMPULSE_ENTRIES {
+        let oldest_key = map
+            .iter()
+            .min_by_key(|(_, imp)| imp.spin_started_at.max(imp.bounce_started_at))
+            .map(|(k, _)| k.clone());
+        match oldest_key {
+            Some(k) => {
+                map.remove(&k);
+            }
+            None => break,
+        }
+    }
 }
 
 /// Triggers a 1000ms 360-degree spin impulse on any live avatar sharing `source_id`.

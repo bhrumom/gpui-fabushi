@@ -27,10 +27,9 @@ impl TtlIconEffects {
 
     /// C++: `ttl_icon.cpp:L25`: `(text.size() > 2) ? text.mid(0, 2) : text`
     pub fn display_badge_text(&self) -> &str {
-        if self.duration_text.len() > 2 {
-            &self.duration_text[..2]
-        } else {
-            &self.duration_text
+        match self.duration_text.char_indices().nth(2) {
+            Some((idx, _)) => &self.duration_text[..idx],
+            None => &self.duration_text,
         }
     }
 

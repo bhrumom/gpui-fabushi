@@ -739,6 +739,69 @@ pub async fn cleanup_worktree(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct DeleteWorktreeQuery {
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// `DELETE /api/v1/fabushi/worktrees/{id}` (`200 OK`) — deletes a worktree from the same
+/// per-user `orca_ctx.ide.worktrees()` store used by `GET`/`POST`/`PATCH /api/v1/fabushi/worktrees`,
+/// falling back to `opencode_runtime.worktrees` only if not found in the primary store.
+pub async fn delete_worktree(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Query(query): Query<DeleteWorktreeQuery>,
+) -> Response {
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+    let cleanup = CleanupWorktreeRequest {
+        worktree_id: id.clone(),
+        unsaved_editor_tabs: Vec::new(),
+        force_discard_unsaved: query.force,
+        remove_directory_on_disk: true,
+        now_ms: now_epoch_ms(),
+    };
+    match orca_ctx.ide.worktrees().cleanup_worktree(&cleanup) {
+        Ok(outcome) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "deleted": true,
+                "worktree_id": id,
+                "id": id,
+                "outcome": outcome,
+            })),
+        )
+            .into_response(),
+        Err(err) => {
+            // Backward-compatible fallback for worktrees created via legacy `/api/v1/hermes/worktrees`.
+            let owner_id = auth.user_id.0.to_string();
+            if let Ok(rec) = state
+                .opencode_runtime
+                .worktrees
+                .delete_worktree(&owner_id, &id, query.force)
+            {
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "deleted": true,
+                        "worktree_id": rec.worktree_id,
+                        "id": rec.id,
+                        "branch": rec.branch,
+                    })),
+                )
+                    .into_response();
+            }
+            map_ide_err(err)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. Diff Annotations & Single-Batch Agent Prompt
 // ---------------------------------------------------------------------------

@@ -20,10 +20,13 @@ fn dt_from_ms(ms: i64) -> DateTime<Utc> {
 
 fn mask_secret_value(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() <= 8 {
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
         "***".to_string()
     } else {
-        format!("{}***{}", &trimmed[..4], &trimmed[trimmed.len() - 4..])
+        let prefix: String = chars[..4].iter().collect();
+        let suffix: String = chars[chars.len() - 4..].iter().collect();
+        format!("{prefix}***{suffix}")
     }
 }
 

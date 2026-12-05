@@ -567,6 +567,9 @@ pub struct ApprovalQueue {
     pub audit_trail: Vec<ApprovalAuditEntry>,
 }
 
+const MAX_RESOLVED_APPROVALS: usize = 512;
+const MAX_AUDIT_TRAIL_ENTRIES: usize = 2_048;
+
 impl ApprovalQueue {
     pub fn new(default_mode: ApprovalMode) -> Self {
         Self {
@@ -586,12 +589,12 @@ impl ApprovalQueue {
             .unwrap_or(self.default_mode)
     }
 
-    fn approval_key(tool_name: &str, command: &str, rule_id: Option<&str>) -> String {
-        if let Some(rid) = rule_id {
-            format!("{tool_name}:rule:{rid}")
-        } else {
-            format!("{tool_name}:cmd:{}", command.trim())
-        }
+    /// Binds approvals strictly to the exact normalized command/args SHA-256 digest rather than a
+    /// broad `rule_id` (so approving `rm -rf ./build` can never auto-approve `rm -rf /`).
+    fn approval_key(tool_name: &str, command: &str, _rule_id: Option<&str>) -> String {
+        let normalized = command.split_whitespace().collect::<Vec<_>>().join(" ");
+        let digest = compute_content_sha256(normalized.as_bytes());
+        format!("{tool_name}:sha256:{digest}")
     }
 
     /// Returns `Ok(true)` if execution may proceed immediately, `Ok(false)` if approval is needed,
@@ -808,7 +811,7 @@ impl ApprovalQueue {
         };
 
         let mode = self.get_session_mode(&item.session_id);
-        self.audit_trail.push(ApprovalAuditEntry {
+        self.push_audit_entry(ApprovalAuditEntry {
             timestamp: now,
             session_id: item.session_id.clone(),
             tool_name: item.tool_name.clone(),
@@ -821,6 +824,10 @@ impl ApprovalQueue {
         });
 
         self.resolved.push(item.clone());
+        if self.resolved.len() > MAX_RESOLVED_APPROVALS {
+            let excess = self.resolved.len() - MAX_RESOLVED_APPROVALS;
+            self.resolved.drain(..excess);
+        }
         Ok(item)
     }
 
@@ -852,6 +859,14 @@ impl ApprovalQueue {
         &self.audit_trail
     }
 
+    fn push_audit_entry(&mut self, entry: ApprovalAuditEntry) {
+        self.audit_trail.push(entry);
+        if self.audit_trail.len() > MAX_AUDIT_TRAIL_ENTRIES {
+            let excess = self.audit_trail.len() - MAX_AUDIT_TRAIL_ENTRIES;
+            self.audit_trail.drain(..excess);
+        }
+    }
+
     fn record_audit(
         &mut self,
         session_id: &str,
@@ -862,7 +877,7 @@ impl ApprovalQueue {
         mode: ApprovalMode,
         actor: &str,
     ) {
-        self.audit_trail.push(ApprovalAuditEntry {
+        self.push_audit_entry(ApprovalAuditEntry {
             timestamp: Utc::now(),
             session_id: session_id.into(),
             tool_name: tool_name.into(),
@@ -1625,9 +1640,53 @@ impl AutoReviewPolicy {
     }
 
     pub fn synthesize_allow_rule(tool_name: &str, args: &Value) -> String {
+        const FORBIDDEN_PREFIX_BINARIES: &[&str] = &[
+            "sh",
+            "bash",
+            "zsh",
+            "dash",
+            "fish",
+            "ksh",
+            "ash",
+            "cmd",
+            "cmd.exe",
+            "powershell",
+            "powershell.exe",
+            "pwsh",
+            "python",
+            "python3",
+            "node",
+            "ruby",
+            "perl",
+            "php",
+            "env",
+            "sudo",
+            "doas",
+            "su",
+            "xargs",
+            "eval",
+            "exec",
+        ];
         if let Some(cmd) = args.get("command").and_then(Value::as_str) {
-            let first_words: Vec<&str> = cmd.split_whitespace().take(3).collect();
-            if !first_words.is_empty() {
+            let trimmed = cmd.trim();
+            let first_words: Vec<&str> = trimmed.split_whitespace().take(3).collect();
+            if let Some(first) = first_words.first() {
+                let raw_bin = first.trim_matches(|c| c == '"' || c == '\'');
+                let base = raw_bin
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(raw_bin)
+                    .to_ascii_lowercase();
+                let is_forbidden_shell_or_interp = FORBIDDEN_PREFIX_BINARIES.contains(&base.as_str())
+                    || base.starts_with("python3.")
+                    || base.starts_with("python2.");
+                let has_metachar = [";", "|", "&", ">", "<", "`", "$(", "${", "\n", "\r"]
+                    .iter()
+                    .any(|m| trimmed.contains(m));
+                if is_forbidden_shell_or_interp || has_metachar {
+                    let digest = compute_content_sha256(trimmed.as_bytes());
+                    return format!("allow {tool_name} exact sha256:{}", &digest[..16]);
+                }
                 return format!("allow {tool_name} {}", first_words.join(" "));
             }
         }
@@ -2136,6 +2195,14 @@ mod tests {
             .unwrap();
         assert_eq!(decided.status, ApprovalStatus::ApprovedSession);
         assert!(queue.check_execution("sess1", "terminal", "rm -rf ./build", &risk).unwrap());
+        // Different command under the same rule_id MUST still require fresh approval!
+        let risk_root = evaluate_command_risk_detailed("rm -rf /");
+        assert!(!queue.check_execution("sess1", "terminal", "rm -rf /", &risk_root).unwrap());
+        let synth_bash = AutoReviewPolicy::synthesize_allow_rule(
+            "terminal",
+            &serde_json::json!({"command": "bash -c 'echo hi'"}),
+        );
+        assert!(synth_bash.contains("exact sha256:"), "unexpected bash rule: {synth_bash}");
 
         // YOLO mode
         queue.set_session_mode("sess2", ApprovalMode::Yolo);

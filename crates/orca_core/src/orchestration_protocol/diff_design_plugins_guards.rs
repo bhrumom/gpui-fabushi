@@ -239,117 +239,14 @@ impl FileAttributionMap {
 
 // ---------------------------------------------------------------------------
 // Browser Design Mode Domain Contracts (F18 / F22 / F23)
+// Canonical definitions live in `browser_policy::design_mode` so `bot-browser`
+// and `fabushi_harness` do not depend on `orca_core`.
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DesignViewport {
-    pub width_px: u32,
-    pub height_px: u32,
-    /// Device scale factor scaled by 100 (e.g., `200` == 2.0x Retina).
-    pub device_scale_factor_x100: u16,
-    pub is_mobile: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DesignPin {
-    pub pin_id: String,
-    /// Normalized X coordinate in basis points (`0..=10_000`).
-    pub x_norm_bp: u16,
-    /// Normalized Y coordinate in basis points (`0..=10_000`).
-    pub y_norm_bp: u16,
-    pub selector: String,
-    pub note: String,
-    pub resolved: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DesignDiffMode {
-    Overlay,
-    SplitSwipe,
-    OnionSkin,
-    SideBySide,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DesignSourceMapRef {
-    pub file_path: String,
-    pub line: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub column: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub component_name: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DesignCaptureContract {
-    pub url: String,
-    pub viewport: DesignViewport,
-    pub outer_html: String,
-    #[serde(default)]
-    pub computed_styles: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub screenshot_sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_map: Option<DesignSourceMapRef>,
-    pub captured_at_ms: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DesignOverlaySpec {
-    pub enabled: bool,
-    pub diff_mode: DesignDiffMode,
-    pub opacity_percent: u8,
-    pub show_spacing_guides: bool,
-    #[serde(default)]
-    pub pins: Vec<DesignPin>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DesignModeSpec {
-    pub workspace_id: String,
-    pub viewport: DesignViewport,
-    pub overlay: DesignOverlaySpec,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_capture: Option<DesignCaptureContract>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
-pub enum DesignModeError {
-    #[error("viewport dimensions and scale factor must be non-zero")]
-    InvalidViewport,
-    #[error("overlay opacity {0} exceeds 100%")]
-    InvalidOpacity(u8),
-    #[error("design pin '{0}' has normalized coordinate outside 0..=10000")]
-    PinOutOfBounds(String),
-    #[error("design capture URL cannot be empty")]
-    EmptyCaptureUrl,
-}
-
-impl DesignModeSpec {
-    pub fn validate(&self) -> Result<(), DesignModeError> {
-        if self.viewport.width_px == 0
-            || self.viewport.height_px == 0
-            || self.viewport.device_scale_factor_x100 == 0
-        {
-            return Err(DesignModeError::InvalidViewport);
-        }
-        if self.overlay.opacity_percent > 100 {
-            return Err(DesignModeError::InvalidOpacity(self.overlay.opacity_percent));
-        }
-        for pin in &self.overlay.pins {
-            if pin.x_norm_bp > 10_000 || pin.y_norm_bp > 10_000 {
-                return Err(DesignModeError::PinOutOfBounds(pin.pin_id.clone()));
-            }
-        }
-        if let Some(cap) = &self.last_capture
-            && cap.url.trim().is_empty()
-        {
-            return Err(DesignModeError::EmptyCaptureUrl);
-        }
-        Ok(())
-    }
-}
+pub use browser_policy::design_mode::{
+    DesignCaptureContract, DesignDiffMode, DesignModeError, DesignModeSpec, DesignOverlaySpec,
+    DesignPin, DesignSourceMapRef, DesignViewport,
+};
 
 // ---------------------------------------------------------------------------
 // 4-Tier Plugin System V2 Manifest & Capability Guard

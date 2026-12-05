@@ -88,21 +88,26 @@ use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 use parking_lot::Mutex;
 
-/// Thread-safe registry mapping uploaded/downloaded `file_id` -> local cached file path
+/// Thread-safe bounded LRU registry mapping uploaded/downloaded `file_id` -> local cached file path
 /// so optimistic photo bubbles, PTS echo messages, and reloaded history render crisply on Frame 1.
-static LOCAL_MEDIA_PATH_CACHE: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+const MAX_LOCAL_MEDIA_PATH_ENTRIES: usize = 512;
+static LOCAL_MEDIA_PATH_CACHE: OnceLock<Mutex<VecDeque<(String, PathBuf)>>> = OnceLock::new();
 
 pub fn register_local_media_path(file_id: &str, path: PathBuf) {
     let trimmed = file_id.trim();
     if trimmed.is_empty() {
         return;
     }
-    let cache = LOCAL_MEDIA_PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = LOCAL_MEDIA_PATH_CACHE
+        .get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_LOCAL_MEDIA_PATH_ENTRIES)));
     let mut guard = cache.lock();
-    if guard.len() >= 512 {
-        guard.clear();
+    if let Some(pos) = guard.iter().position(|(k, _)| k == trimmed) {
+        guard.remove(pos);
     }
-    guard.insert(trimmed.to_string(), path);
+    while guard.len() >= MAX_LOCAL_MEDIA_PATH_ENTRIES {
+        guard.pop_front();
+    }
+    guard.push_back((trimmed.to_string(), path));
 }
 
 pub fn lookup_local_media_path(file_id: &str) -> Option<PathBuf> {
@@ -110,8 +115,16 @@ pub fn lookup_local_media_path(file_id: &str) -> Option<PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
-    let cache = LOCAL_MEDIA_PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let path = cache.lock().get(trimmed).cloned()?;
+    let cache = LOCAL_MEDIA_PATH_CACHE
+        .get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_LOCAL_MEDIA_PATH_ENTRIES)));
+    let path = {
+        let mut guard = cache.lock();
+        let pos = guard.iter().rposition(|(k, _)| k == trimmed)?;
+        let entry = guard.remove(pos)?;
+        let p = entry.1.clone();
+        guard.push_back(entry);
+        p
+    };
     if path.is_file() {
         Some(path)
     } else {
@@ -120,6 +133,7 @@ pub fn lookup_local_media_path(file_id: &str) -> Option<PathBuf> {
 }
 
 type CachedFileImageEntry = (PathBuf, u64, Arc<gpui::RenderImage>);
+const MAX_LOCAL_FILE_RENDER_IMAGES: usize = 64;
 static LOCAL_FILE_RENDER_IMAGE_CACHE: OnceLock<Mutex<VecDeque<CachedFileImageEntry>>> =
     OnceLock::new();
 
@@ -133,16 +147,19 @@ pub fn cached_local_file_render_image(path: &std::path::Path) -> Option<Arc<gpui
     }
     let size_key = meta.len();
     let path_buf = path.to_path_buf();
-    let cache =
-        LOCAL_FILE_RENDER_IMAGE_CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(64)));
+    let cache = LOCAL_FILE_RENDER_IMAGE_CACHE
+        .get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_LOCAL_FILE_RENDER_IMAGES)));
     {
-        let guard = cache.lock();
-        if let Some((_, _, img)) = guard
+        let mut guard = cache.lock();
+        if let Some(pos) = guard
             .iter()
-            .rev()
-            .find(|(p, sz, _)| *p == path_buf && *sz == size_key)
+            .rposition(|(p, sz, _)| *p == path_buf && *sz == size_key)
         {
-            return Some(Arc::clone(img));
+            if let Some(entry) = guard.remove(pos) {
+                let hit = Arc::clone(&entry.2);
+                guard.push_back(entry);
+                return Some(hit);
+            }
         }
     }
 
@@ -158,8 +175,18 @@ pub fn cached_local_file_render_image(path: &std::path::Path) -> Option<Arc<gpui
     }
     let render_img = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(rgba)]));
     let mut guard = cache.lock();
-    if guard.len() >= 64 {
-        guard.pop_front();
+    if let Some(pos) = guard
+        .iter()
+        .rposition(|(p, sz, _)| *p == path_buf && *sz == size_key)
+    {
+        if let Some((_, _, old_img)) = guard.remove(pos) {
+            crate::ui::enqueue_evicted_render_image(old_img);
+        }
+    }
+    while guard.len() >= MAX_LOCAL_FILE_RENDER_IMAGES {
+        if let Some((_, _, evicted)) = guard.pop_front() {
+            crate::ui::enqueue_evicted_render_image(evicted);
+        }
     }
     guard.push_back((path_buf, size_key, Arc::clone(&render_img)));
     Some(render_img)

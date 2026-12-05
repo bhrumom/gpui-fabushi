@@ -16,21 +16,31 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use reqwest::Method;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::security::policy::SafeHttpPolicy;
+pub use super::relay_http::read_line_bounded;
+use super::relay_http::{
+    is_valid_loopback_host_header, read_http_request_head, write_simple_response,
+};
+use crate::security::http_client::SafeHttpClient;
+use crate::security::policy::{HttpPolicyError, SafeHttpConfig, SafeHttpPolicy};
 
 pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_REQUEST_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_REQUEST_HEADERS: usize = 128;
 pub const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const MCP_SESSION_MAP_CAP: usize = 1_000;
+const MAX_TRACKED_OWNERS: usize = 4_096;
 
 /// Errors returned by [`LoopbackToolRelay`].
 #[derive(Debug, Error)]
@@ -57,15 +67,20 @@ pub enum RelayToolAuth {
 }
 
 /// Registered upstream tool behind the loopback relay.
+///
+/// Empty `allowed_folders` is FAIL-CLOSED unless trusted host code explicitly sets `allow_all_folders = true`.
 #[derive(Debug, Clone)]
 pub struct RelayToolRegistration {
     pub tool_handle: String,
     pub upstream_url: String,
     pub allowed_folders: HashSet<String>,
+    pub allow_all_folders: bool,
     pub auth: RelayToolAuth,
 }
 
 /// Per-bot authentication and authorization grant.
+///
+/// Empty `allowed_tools` is FAIL-CLOSED unless trusted host code explicitly sets `allow_all_tools = true`.
 #[derive(Debug, Clone)]
 pub struct BotRelayGrant {
     pub bot_id: String,
@@ -73,12 +88,14 @@ pub struct BotRelayGrant {
     pub token: String,
     pub folder: String,
     pub allowed_tools: HashSet<String>,
+    pub allow_all_tools: bool,
 }
 
 /// Configuration for [`LoopbackToolRelay`].
 #[derive(Debug, Clone)]
 pub struct LoopbackToolRelayConfig {
     pub header_read_timeout: Duration,
+    pub body_read_timeout: Duration,
     pub max_header_bytes: usize,
     pub max_body_bytes: usize,
     pub per_owner_max_concurrent: usize,
@@ -90,48 +107,13 @@ impl Default for LoopbackToolRelayConfig {
     fn default() -> Self {
         Self {
             header_read_timeout: DEFAULT_HEADER_READ_TIMEOUT,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
             max_header_bytes: MAX_REQUEST_HEADER_BYTES,
             max_body_bytes: MAX_REQUEST_BODY_BYTES,
             per_owner_max_concurrent: 16,
             per_owner_rate_limit: 120,
             rate_window: Duration::from_secs(60),
         }
-    }
-}
-
-/// True bounded line reader that scans buffer slices without ever calling unbounded `read_until`.
-///
-/// Immediately returns [`RelayError::LineTooLong`] if the line exceeds `max_bytes`, preventing OOM.
-pub async fn read_line_bounded<R: AsyncBufRead + Unpin>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> Result<Option<Vec<u8>>, RelayError> {
-    let mut out = Vec::with_capacity(max_bytes.min(1024));
-    loop {
-        let chunk = reader.fill_buf().await?;
-        if chunk.is_empty() {
-            if out.is_empty() {
-                return Ok(None);
-            }
-            return Ok(Some(out));
-        }
-
-        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
-            let take = pos + 1;
-            if out.len().saturating_add(take) > max_bytes {
-                return Err(RelayError::LineTooLong { limit: max_bytes });
-            }
-            out.extend_from_slice(&chunk[..take]);
-            reader.consume(take);
-            return Ok(Some(out));
-        }
-
-        let len = chunk.len();
-        if out.len().saturating_add(len) > max_bytes {
-            return Err(RelayError::LineTooLong { limit: max_bytes });
-        }
-        out.extend_from_slice(chunk);
-        reader.consume(len);
     }
 }
 
@@ -152,12 +134,13 @@ struct RelayState {
 
 impl RelayState {
     fn authenticate_token(&self, bearer: &str) -> Option<(BotRelayGrant, CancellationToken)> {
-        let presented = bearer.as_bytes();
+        let presented_hash = Sha256::digest(bearer.as_bytes());
         let mut matched: Option<(BotRelayGrant, CancellationToken)> = None;
         for (grant, cancel) in self.grants.values() {
-            let expected = grant.token.as_bytes();
-            let same_len = expected.len() == presented.len();
-            if same_len && bool::from(expected.ct_eq(presented)) && matched.is_none() {
+            let expected_hash = Sha256::digest(grant.token.as_bytes());
+            if bool::from(expected_hash.as_slice().ct_eq(presented_hash.as_slice()))
+                && matched.is_none()
+            {
                 matched = Some((grant.clone(), cancel.clone()));
             }
         }
@@ -186,8 +169,45 @@ impl RelayState {
         true
     }
 
+    fn prune_idle_owners(&mut self, now: Instant, rate_window: Duration) {
+        self.owner_rate_windows.retain(|owner, window| {
+            while let Some(&front) = window.front() {
+                if now.duration_since(front) >= rate_window {
+                    window.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if !window.is_empty() {
+                return true;
+            }
+            // Drop rate window and idle semaphore together once no active request holds a clone.
+            if let Some(sem) = self.owner_semaphores.get(owner) {
+                if Arc::strong_count(sem) == 1 {
+                    self.owner_semaphores.remove(owner);
+                    return false;
+                }
+                return true;
+            }
+            false
+        });
+        self.owner_semaphores.retain(|owner, sem| {
+            Arc::strong_count(sem) > 1 || self.owner_rate_windows.contains_key(owner)
+        });
+    }
+
     fn admit_owner(&mut self, owner_id: &str, cfg: &LoopbackToolRelayConfig) -> Option<Arc<Semaphore>> {
         let now = Instant::now();
+        if self.owner_rate_windows.len() >= MAX_TRACKED_OWNERS
+            || self.owner_semaphores.len() >= MAX_TRACKED_OWNERS
+        {
+            self.prune_idle_owners(now, cfg.rate_window);
+            if !self.owner_rate_windows.contains_key(owner_id)
+                && self.owner_rate_windows.len() >= MAX_TRACKED_OWNERS
+            {
+                return None;
+            }
+        }
         let window = self
             .owner_rate_windows
             .entry(owner_id.to_string())
@@ -221,7 +241,7 @@ pub struct LoopbackToolRelay {
 }
 
 impl LoopbackToolRelay {
-    /// Starts the loopback relay bound strictly to `127.0.0.1:0`.
+    /// Starts the loopback relay bound strictly to `127.0.0.1:0` with a shared pooled [`SafeHttpClient`].
     pub async fn start(config: LoopbackToolRelayConfig) -> Result<Self, RelayError> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -231,7 +251,14 @@ impl LoopbackToolRelay {
             .map_err(|e| RelayError::BindFailed(e.to_string()))?;
         let state = Arc::new(Mutex::new(RelayState::default()));
         let shutdown = CancellationToken::new();
-        let http_policy = Arc::new(SafeHttpPolicy::default());
+        let http_client = Arc::new(
+            SafeHttpClient::new(SafeHttpConfig {
+                max_redirects: 0,
+                max_response_bytes: config.max_body_bytes,
+                ..SafeHttpConfig::default()
+            })
+            .map_err(|e| RelayError::BindFailed(e.to_string()))?,
+        );
 
         let loop_state = Arc::clone(&state);
         let loop_shutdown = shutdown.clone();
@@ -246,9 +273,9 @@ impl LoopbackToolRelay {
                         };
                         let s = Arc::clone(&loop_state);
                         let c = Arc::clone(&cfg);
-                        let p = Arc::clone(&http_policy);
+                        let client = Arc::clone(&http_client);
                         tokio::spawn(async move {
-                            let _ = handle_connection(stream, s, c, p).await;
+                            let _ = handle_connection(stream, s, c, client).await;
                         });
                     }
                 }
@@ -296,15 +323,32 @@ impl LoopbackToolRelay {
         Ok(())
     }
 
-    /// Immediately revokes `bot_id`, cancels its in-flight token, and drops its session bindings.
+    /// Immediately revokes `bot_id`, cancels its in-flight token, drops its session bindings,
+    /// and prunes idle owner rate/concurrency entries when no grants remain for that owner.
     pub fn revoke_bot(&self, bot_id: &str) {
         let mut guard = self.state.lock();
-        if let Some((_, cancel)) = guard.grants.remove(bot_id) {
+        let revoked_owner = if let Some((grant, cancel)) = guard.grants.remove(bot_id) {
             cancel.cancel();
-        }
+            Some(grant.owner_id)
+        } else {
+            None
+        };
         guard.sessions.retain(|_, b| b.bot_id != bot_id);
         let live: HashSet<String> = guard.sessions.keys().cloned().collect();
         guard.session_order.retain(|id| live.contains(id));
+        if let Some(owner_id) = revoked_owner {
+            let owner_still_granted = guard.grants.values().any(|(g, _)| g.owner_id == owner_id);
+            if !owner_still_granted {
+                guard.owner_rate_windows.remove(&owner_id);
+                if guard
+                    .owner_semaphores
+                    .get(&owner_id)
+                    .is_some_and(|s| Arc::strong_count(s) == 1)
+                {
+                    guard.owner_semaphores.remove(&owner_id);
+                }
+            }
+        }
     }
 
     pub async fn shutdown(self) {
@@ -318,7 +362,7 @@ async fn handle_connection(
     stream: TcpStream,
     state: Arc<Mutex<RelayState>>,
     cfg: Arc<LoopbackToolRelayConfig>,
-    policy: Arc<SafeHttpPolicy>,
+    http_client: Arc<SafeHttpClient>,
 ) -> Result<(), RelayError> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -393,13 +437,13 @@ async fn handle_connection(
                 // Gate 5: Cross-bot `mcp-session-id` ownership isolation.
                 Err((403, "Forbidden", "mcp-session-id belongs to another bot"))
             } else {
-                // Gate 6: Tool grant & folder authorization.
+                // Gate 6: Fail-closed tool grant & folder authorization.
                 let tool_allowed =
-                    grant.allowed_tools.is_empty() || grant.allowed_tools.contains(&tool_handle);
+                    grant.allow_all_tools || grant.allowed_tools.contains(&tool_handle);
                 match guard.tools.get(&tool_handle).cloned() {
                     Some(tool_reg)
                         if tool_allowed
-                            && (tool_reg.allowed_folders.is_empty()
+                            && (tool_reg.allow_all_folders
                                 || tool_reg.allowed_folders.contains(&grant.folder)) =>
                     {
                         // Gate 7: Per-owner rate & concurrency admission (using real owner_id).
@@ -429,181 +473,96 @@ async fn handle_connection(
         return Ok(());
     };
 
-    // Bounded body read.
+    // Bounded, timed streaming body read (avoids upfront 4 MiB allocation & Slowloris hangs).
     if head.content_length > cfg.max_body_bytes {
         write_simple_response(&mut write_half, 413, "Payload Too Large", "Body too large").await?;
         return Ok(());
     }
-    let mut body = vec![0u8; head.content_length];
+    let mut body = Vec::with_capacity(head.content_length.min(16 * 1024));
     if head.content_length > 0 {
-        reader.read_exact(&mut body).await?;
+        let mut limited = (&mut reader).take(head.content_length as u64);
+        match tokio::time::timeout(cfg.body_read_timeout, limited.read_to_end(&mut body)).await {
+            Ok(Ok(n)) if n == head.content_length => {}
+            Ok(Ok(_)) => {
+                write_simple_response(&mut write_half, 400, "Bad Request", "Incomplete body").await?;
+                return Ok(());
+            }
+            Ok(Err(_)) => {
+                write_simple_response(&mut write_half, 400, "Bad Request", "Body read failed").await?;
+                return Ok(());
+            }
+            Err(_) => {
+                write_simple_response(&mut write_half, 408, "Request Timeout", "Body read timeout").await?;
+                return Ok(());
+            }
+        }
     }
 
-    // Gate 8: Re-verify upstream URL + resolved IPs via SafeHttpPolicy before connecting.
-    let endpoint = match policy.validate_url_and_resolved_ips(&tool_reg.upstream_url).await {
-        Ok(ep) => ep,
-        Err(_) => {
-            write_simple_response(&mut write_half, 403, "Forbidden", "Upstream blocked by SafeHttpPolicy").await?;
-            return Ok(());
-        }
+    // Gate 8: Forward via shared pooled SafeHttpClient (connect-time DNS SSRF validation + bounded body stream).
+    let method = match head.method.as_str() {
+        "GET" => Method::GET,
+        "DELETE" => Method::DELETE,
+        _ => Method::POST,
     };
-
-    let client = match policy.build_pinned_no_redirect_client(&endpoint) {
-        Ok(c) => c,
-        Err(_) => {
-            write_simple_response(&mut write_half, 502, "Bad Gateway", "Upstream client error").await?;
-            return Ok(());
-        }
-    };
-
-    let mut req_builder = match head.method.as_str() {
-        "GET" => client.get(endpoint.url.clone()),
-        "DELETE" => client.delete(endpoint.url.clone()),
-        _ => client.post(endpoint.url.clone()).body(body),
-    };
+    let mut upstream_headers = HeaderMap::new();
     if let RelayToolAuth::StaticHeaders(headers) = &tool_reg.auth {
         for (k, v) in headers {
-            req_builder = req_builder.header(k.as_str(), v.as_str());
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                upstream_headers.insert(name, val);
+            }
         }
     }
     if let Some(sess_id) = head.mcp_session_id {
-        req_builder = req_builder.header("mcp-session-id", sess_id);
+        if let Ok(val) = HeaderValue::from_str(&sess_id) {
+            upstream_headers.insert(HeaderName::from_static("mcp-session-id"), val);
+        }
     }
+    let body_opt = if matches!(method, Method::POST) {
+        Some(body)
+    } else {
+        None
+    };
 
     let upstream_res = tokio::select! {
         _ = cancel.cancelled() => {
             write_simple_response(&mut write_half, 499, "Client Closed Request", "Bot revoked").await?;
             return Ok(());
         }
-        res = req_builder.send() => res,
+        res = http_client.send_once(
+            method,
+            &tool_reg.upstream_url,
+            Some(upstream_headers),
+            body_opt,
+            cfg.max_body_bytes,
+        ) => res,
     };
 
     let _ = grant.bot_id;
     match upstream_res {
         Ok(resp) => {
-            let status = resp.status().as_u16();
-            let reason = resp.status().canonical_reason().unwrap_or("OK");
-            let bytes = resp.bytes().await.unwrap_or_default();
-            let capped = &bytes[..bytes.len().min(cfg.max_body_bytes)];
+            let status = resp.status.as_u16();
+            let reason = resp.status.canonical_reason().unwrap_or("OK");
             let header = format!(
                 "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                capped.len()
+                resp.body.len()
             );
             write_half.write_all(header.as_bytes()).await?;
-            write_half.write_all(capped).await?;
+            write_half.write_all(&resp.body).await?;
             write_half.flush().await?;
+        }
+        Err(HttpPolicyError::UrlNotPublic { .. } | HttpPolicyError::NonPublicResolvedIp { .. }) => {
+            write_simple_response(&mut write_half, 403, "Forbidden", "Upstream blocked by SafeHttpPolicy").await?;
+        }
+        Err(HttpPolicyError::ResponseTooLarge { .. }) => {
+            write_simple_response(&mut write_half, 502, "Bad Gateway", "Upstream response exceeded size limit").await?;
         }
         Err(_) => {
             write_simple_response(&mut write_half, 502, "Bad Gateway", "Upstream request failed").await?;
         }
     }
-    Ok(())
-}
-
-struct ParsedRequestHead {
-    method: String,
-    path: String,
-    host: Option<String>,
-    host_count: usize,
-    has_origin: bool,
-    authorization: Option<String>,
-    mcp_session_id: Option<String>,
-    content_length: usize,
-}
-
-async fn read_http_request_head<R: AsyncBufRead + Unpin>(
-    reader: &mut R,
-    max_total_bytes: usize,
-) -> Result<ParsedRequestHead, RelayError> {
-    let mut remaining = max_total_bytes;
-    let first_line = read_line_bounded(reader, remaining)
-        .await?
-        .ok_or(RelayError::UnexpectedEof)?;
-    remaining = remaining.saturating_sub(first_line.len());
-
-    let req_line = std::str::from_utf8(&first_line)
-        .map_err(|_| RelayError::UnexpectedEof)?
-        .trim_end_matches(['\r', '\n']);
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().ok_or(RelayError::UnexpectedEof)?.to_string();
-    let path = parts.next().ok_or(RelayError::UnexpectedEof)?.to_string();
-    let _version = parts.next().ok_or(RelayError::UnexpectedEof)?;
-
-    let mut head = ParsedRequestHead {
-        method,
-        path,
-        host: None,
-        host_count: 0,
-        has_origin: false,
-        authorization: None,
-        mcp_session_id: None,
-        content_length: 0,
-    };
-
-    for _ in 0..MAX_REQUEST_HEADERS {
-        let line = read_line_bounded(reader, remaining)
-            .await?
-            .ok_or(RelayError::UnexpectedEof)?;
-        remaining = remaining.saturating_sub(line.len());
-        let text = std::str::from_utf8(&line)
-            .map_err(|_| RelayError::UnexpectedEof)?
-            .trim_end_matches(['\r', '\n']);
-        if text.is_empty() {
-            return Ok(head);
-        }
-        let Some((name, value)) = text.split_once(':') else {
-            return Err(RelayError::UnexpectedEof);
-        };
-        let lower = name.trim().to_ascii_lowercase();
-        let val = value.trim().to_string();
-        match lower.as_str() {
-            "origin" => head.has_origin = true,
-            "host" => {
-                head.host_count += 1;
-                head.host = Some(val);
-            }
-            "authorization" => head.authorization = Some(val),
-            "mcp-session-id" => head.mcp_session_id = Some(val),
-            "content-length" => {
-                head.content_length = val.parse::<usize>().map_err(|_| RelayError::UnexpectedEof)?;
-            }
-            _ => {}
-        }
-    }
-
-    Err(RelayError::LineTooLong {
-        limit: max_total_bytes,
-    })
-}
-
-fn is_valid_loopback_host_header(host: &str) -> bool {
-    let trimmed = host.trim();
-    if trimmed.is_empty() || trimmed.contains('@') || trimmed.contains('/') {
-        return false;
-    }
-    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
-        let Some((v6, _)) = rest.split_once(']') else {
-            return false;
-        };
-        format!("[{v6}]")
-    } else {
-        trimmed.split(':').next().unwrap_or("").to_string()
-    };
-    browser_policy::is_strict_loopback_ip(&host_only) || host_only.eq_ignore_ascii_case("localhost")
-}
-
-async fn write_simple_response<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    status: u16,
-    reason: &str,
-    body: &str,
-) -> Result<(), RelayError> {
-    let payload = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    writer.write_all(payload.as_bytes()).await?;
-    writer.flush().await?;
     Ok(())
 }
 
@@ -631,7 +590,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_enforces_origin_host_bearer_session_isolation_and_ssrf_gates() {
+    async fn relay_enforces_origin_host_bearer_session_isolation_fail_closed_and_ssrf_gates() {
         let relay = LoopbackToolRelay::start(LoopbackToolRelayConfig {
             max_header_bytes: 2048,
             ..Default::default()
@@ -645,6 +604,7 @@ mod tests {
                 tool_handle: "internal".into(),
                 upstream_url: "http://169.254.169.254/latest/meta-data/".into(),
                 allowed_folders: HashSet::new(),
+                allow_all_folders: false,
                 auth: RelayToolAuth::None,
             })
             .expect_err("SSRF upstream must fail");
@@ -655,6 +615,7 @@ mod tests {
                 tool_handle: "github".into(),
                 upstream_url: "https://api.github.com/mcp".into(),
                 allowed_folders: ["ws-a".to_string()].into_iter().collect(),
+                allow_all_folders: false,
                 auth: RelayToolAuth::None,
             })
             .expect("register public tool");
@@ -665,7 +626,8 @@ mod tests {
                 owner_id: "owner-a".into(),
                 token: "tok-secret-a".into(),
                 folder: "ws-a".into(),
-                allowed_tools: HashSet::new(),
+                allowed_tools: ["github".to_string()].into_iter().collect(),
+                allow_all_tools: false,
             })
             .expect("grant bot-a");
         relay
@@ -674,14 +636,28 @@ mod tests {
                 owner_id: "owner-b".into(),
                 token: "tok-secret-b".into(),
                 folder: "ws-a".into(),
-                allowed_tools: HashSet::new(),
+                allowed_tools: ["github".to_string()].into_iter().collect(),
+                allow_all_tools: false,
             })
             .expect("grant bot-b");
+        relay
+            .register_bot_grant(BotRelayGrant {
+                bot_id: "bot-empty".into(),
+                owner_id: "owner-empty".into(),
+                token: "tok-secret-empty".into(),
+                folder: "ws-a".into(),
+                allowed_tools: HashSet::new(),
+                allow_all_tools: false,
+            })
+            .expect("grant bot-empty");
 
         let addr = relay.addr();
 
         // 1. Oversized header rejected with 413.
-        let huge_hdr = format!("POST /github HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {}\r\n\r\n", "X".repeat(4096));
+        let huge_hdr = format!(
+            "POST /github HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {}\r\n\r\n",
+            "X".repeat(4096)
+        );
         let r_413 = raw_http_call(addr, huge_hdr.as_bytes()).await;
         assert!(r_413.starts_with("HTTP/1.1 413"), "expected 413, got: {r_413}");
 
@@ -701,7 +677,15 @@ mod tests {
         .await;
         assert!(r_401.starts_with("HTTP/1.1 401"));
 
-        // 4. Cross-bot mcp-session-id hijacking blocked with 403.
+        // 4. Empty allowed_tools is FAIL-CLOSED (returns 404 CREDENTIAL_ENDED).
+        let r_empty = raw_http_call(
+            addr,
+            b"POST /github HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-secret-empty\r\n\r\n",
+        )
+        .await;
+        assert!(r_empty.starts_with("HTTP/1.1 404"), "expected 404 fail-closed, got: {r_empty}");
+
+        // 5. Cross-bot mcp-session-id hijacking blocked with 403.
         {
             let mut guard = relay.state.lock();
             assert!(guard.verify_or_bind_session("sess-shared-1", "bot-a", "github"));

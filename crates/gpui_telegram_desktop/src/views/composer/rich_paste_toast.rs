@@ -47,21 +47,28 @@ pub fn replace_text_with_tags(
     till: usize,
     with: &TaggedText,
 ) -> TaggedText {
-    let prefix = &original.text[..from.min(original.text.len())];
-    let suffix = if till < original.text.len() {
-        &original.text[till..]
-    } else {
-        ""
-    };
+    let len = original.text.len();
+    let mut safe_from = from.min(len);
+    while safe_from > 0 && !original.text.is_char_boundary(safe_from) {
+        safe_from -= 1;
+    }
+    let mut safe_till = till.max(safe_from).min(len);
+    while safe_till < len && !original.text.is_char_boundary(safe_till) {
+        safe_till += 1;
+    }
+
+    let prefix = &original.text[..safe_from];
+    let suffix = &original.text[safe_till..];
     let new_text = format!("{}{}{}", prefix, with.text, suffix);
 
-    let shift = (with.text.len() as isize) - ((till - from) as isize);
+    let removed_len = safe_till.saturating_sub(safe_from);
+    let shift = (with.text.len() as isize) - (removed_len as isize);
     let mut new_tags = Vec::new();
 
-    // 1. Tags before 'from'
+    // 1. Tags before 'safe_from'
     for tag in &original.tags {
-        if tag.offset < from {
-            let end = (tag.offset + tag.length).min(from);
+        if tag.offset < safe_from {
+            let end = tag.offset.saturating_add(tag.length).min(safe_from);
             new_tags.push(TextTag {
                 offset: tag.offset,
                 length: end.saturating_sub(tag.offset),
@@ -73,17 +80,17 @@ pub fn replace_text_with_tags(
     // 2. Tags from inserted 'with'
     for tag in &with.tags {
         new_tags.push(TextTag {
-            offset: from + tag.offset,
+            offset: safe_from.saturating_add(tag.offset),
             length: tag.length,
             id: tag.id.clone(),
         });
     }
 
-    // 3. Tags after 'till'
+    // 3. Tags after 'safe_till'
     for tag in &original.tags {
-        let end = tag.offset + tag.length;
-        if end > till {
-            let start = tag.offset.max(till);
+        let end = tag.offset.saturating_add(tag.length);
+        if end > safe_till {
+            let start = tag.offset.max(safe_till);
             let shifted_start = ((start as isize) + shift).max(0) as usize;
             new_tags.push(TextTag {
                 offset: shifted_start,

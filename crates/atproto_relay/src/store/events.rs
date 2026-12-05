@@ -84,13 +84,14 @@ impl RelayStore {
 
     /// Returns `(min_seq, max_seq)` currently retained in `sequenced_events`.
     pub fn sequencer_bounds(&self) -> RelayResult<(Option<i64>, Option<i64>)> {
-        let conn = self.conn.lock();
-        let bounds = conn.query_row(
-            "SELECT MIN(seq), MAX(seq) FROM sequenced_events",
-            [],
-            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
-        )?;
-        Ok(bounds)
+        self.with_reader(|conn| {
+            let bounds = conn.query_row(
+                "SELECT MIN(seq), MAX(seq) FROM sequenced_events",
+                [],
+                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )?;
+            Ok(bounds)
+        })
     }
 
     /// Loads up to `limit` firehose events strictly after `cursor_seq` in ascending `seq` order.
@@ -99,20 +100,21 @@ impl RelayStore {
         cursor_seq: i64,
         limit: usize,
     ) -> RelayResult<Vec<SequencedEventRow>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT seq, event_type, did, host, rev, cbor_frame, time_us, created_at
-             FROM sequenced_events
-             WHERE seq > ?1
-             ORDER BY seq ASC
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![cursor_seq, limit as i64], row_to_sequenced)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT seq, event_type, did, host, rev, cbor_frame, time_us, created_at
+                 FROM sequenced_events
+                 WHERE seq > ?1
+                 ORDER BY seq ASC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![cursor_seq, limit as i64], row_to_sequenced)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
     }
 
     /// Deletes firehose events strictly older than `min_seq`; returns deleted count.
@@ -133,31 +135,33 @@ impl RelayStore {
         after_id: i64,
         limit: usize,
     ) -> RelayResult<Vec<JetstreamEventRow>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, seq, time_us, did, kind, collection, payload_json
-             FROM jetstream_events
-             WHERE time_us >= ?1 AND id > ?2
-             ORDER BY time_us ASC, id ASC
-             LIMIT ?3",
-        )?;
-        let rows = stmt.query_map(
-            params![cursor_us, after_id, limit as i64],
-            row_to_jetstream,
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, seq, time_us, did, kind, collection, payload_json
+                 FROM jetstream_events
+                 WHERE time_us >= ?1 AND id > ?2
+                 ORDER BY time_us ASC, id ASC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![cursor_us, after_id, limit as i64],
+                row_to_jetstream,
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
     }
 
     /// Returns the maximum persisted Jetstream row `id` (or `0` if empty).
     pub fn latest_jetstream_id(&self) -> RelayResult<i64> {
-        let conn = self.conn.lock();
-        let max_id: Option<i64> =
-            conn.query_row("SELECT MAX(id) FROM jetstream_events", [], |r| r.get(0))?;
-        Ok(max_id.unwrap_or(0))
+        self.with_reader(|conn| {
+            let max_id: Option<i64> =
+                conn.query_row("SELECT MAX(id) FROM jetstream_events", [], |r| r.get(0))?;
+            Ok(max_id.unwrap_or(0))
+        })
     }
 }
 

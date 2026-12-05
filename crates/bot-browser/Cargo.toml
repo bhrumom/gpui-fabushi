@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 browser-policy = { workspace = true }
-orca_core = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
 futures = { workspace = true }

@@ -146,7 +146,7 @@ impl MediaViewPlaybackControlsView {
                 position,
                 label: label.into(),
             });
-            self.timestamps.sort_by(|a, b| a.position.partial_cmp(&b.position).unwrap());
+            self.timestamps.sort_by(|a, b| a.position.total_cmp(&b.position));
         }
     }
 

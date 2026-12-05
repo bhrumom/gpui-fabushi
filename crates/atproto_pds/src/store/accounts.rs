@@ -199,44 +199,46 @@ impl PdsStore {
 
     /// Looks up an account by DID.
     pub fn get_account_by_did(&self, did: &Did) -> PdsResult<Option<AccountRow>> {
-        let conn = self.lock_conn();
-        let sql = format!("SELECT {ACCOUNT_SELECT_COLS} FROM accounts WHERE did = ?1");
-        Ok(conn
-            .query_row(&sql, params![did.as_str()], map_account_row)
-            .optional()?)
+        self.with_reader(|conn| {
+            let sql = format!("SELECT {ACCOUNT_SELECT_COLS} FROM accounts WHERE did = ?1");
+            let mut stmt = conn.prepare_cached(&sql)?;
+            Ok(stmt.query_row(params![did.as_str()], map_account_row).optional()?)
+        })
     }
 
-    /// Looks up an account by handle (case-insensitive).
+    /// Looks up an account by handle (case-insensitive via `UNIQUE COLLATE NOCASE` B-tree index).
     pub fn get_account_by_handle(&self, handle: &str) -> PdsResult<Option<AccountRow>> {
-        let conn = self.lock_conn();
-        let sql = format!(
-            "SELECT {ACCOUNT_SELECT_COLS} FROM accounts WHERE LOWER(handle) = LOWER(?1)"
-        );
-        Ok(conn
-            .query_row(&sql, params![handle.trim()], map_account_row)
-            .optional()?)
+        self.with_reader(|conn| {
+            let sql = format!(
+                "SELECT {ACCOUNT_SELECT_COLS} FROM accounts WHERE handle = ?1 COLLATE NOCASE"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            Ok(stmt
+                .query_row(params![handle.trim()], map_account_row)
+                .optional()?)
+        })
     }
 
     /// Looks up an account by handle, DID, or email identifier.
     pub fn get_account_by_identifier(&self, identifier: &str) -> PdsResult<Option<AccountRow>> {
         let ident = identifier.trim();
-        let conn = self.lock_conn();
-        let sql = format!(
-            "SELECT {ACCOUNT_SELECT_COLS} FROM accounts \
-             WHERE did = ?1 OR LOWER(handle) = LOWER(?1) OR LOWER(email) = LOWER(?1) LIMIT 1"
-        );
-        Ok(conn
-            .query_row(&sql, params![ident], map_account_row)
-            .optional()?)
+        self.with_reader(|conn| {
+            let sql = format!(
+                "SELECT {ACCOUNT_SELECT_COLS} FROM accounts \
+                 WHERE did = ?1 OR handle = ?1 COLLATE NOCASE OR LOWER(email) = LOWER(?1) LIMIT 1"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            Ok(stmt.query_row(params![ident], map_account_row).optional()?)
+        })
     }
 
     /// Looks up an account by external `user_id` mapping.
     pub fn get_account_by_user_id(&self, user_id: &str) -> PdsResult<Option<AccountRow>> {
-        let conn = self.lock_conn();
-        let sql = format!("SELECT {ACCOUNT_SELECT_COLS} FROM accounts WHERE user_id = ?1");
-        Ok(conn
-            .query_row(&sql, params![user_id], map_account_row)
-            .optional()?)
+        self.with_reader(|conn| {
+            let sql = format!("SELECT {ACCOUNT_SELECT_COLS} FROM accounts WHERE user_id = ?1");
+            let mut stmt = conn.prepare_cached(&sql)?;
+            Ok(stmt.query_row(params![user_id], map_account_row).optional()?)
+        })
     }
 }
 
@@ -311,7 +313,7 @@ impl PdsStore {
     pub fn delete_account(&self, did: &Did) -> PdsResult<bool> {
         let disk_paths: Vec<String> = {
             let conn = self.lock_conn();
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT disk_path FROM blobs WHERE did = ?1 AND disk_path IS NOT NULL",
             )?;
             let rows = stmt
@@ -362,32 +364,33 @@ impl PdsStore {
 
     /// Loads a session row by its JTI.
     pub fn get_session(&self, jti: &str) -> PdsResult<Option<SessionRow>> {
-        let conn = self.lock_conn();
-        conn.query_row(
-            "SELECT jti, did, app_password_name, scope, revoked, expires_at
-             FROM sessions WHERE jti = ?1",
-            params![jti],
-            |row| {
-                let did_str: String = row.get(1)?;
-                let did = Did::parse(&did_str).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        1,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?;
-                Ok(SessionRow {
-                    jti: row.get(0)?,
-                    did,
-                    app_password_name: row.get(2)?,
-                    scope: row.get(3)?,
-                    revoked: row.get::<_, i64>(4)? != 0,
-                    expires_at: row.get(5)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(Into::into)
+        self.with_reader(|conn| {
+            conn.query_row(
+                "SELECT jti, did, app_password_name, scope, revoked, expires_at
+                 FROM sessions WHERE jti = ?1",
+                params![jti],
+                |row| {
+                    let did_str: String = row.get(1)?;
+                    let did = Did::parse(&did_str).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            1,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+                    Ok(SessionRow {
+                        jti: row.get(0)?,
+                        did,
+                        app_password_name: row.get(2)?,
+                        scope: row.get(3)?,
+                        revoked: row.get::<_, i64>(4)? != 0,
+                        expires_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })
     }
 
     /// Atomically revokes a session JTI. Returns `true` if the session existed and was not previously revoked.
@@ -435,30 +438,31 @@ impl PdsStore {
 
     /// Lists all app passwords belonging to `did`.
     pub fn list_app_passwords(&self, did: &Did) -> PdsResult<Vec<AppPasswordRow>> {
-        let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT name, password_hash, privileged, created_at
-             FROM app_passwords WHERE did = ?1 ORDER BY created_at ASC",
-        )?;
-        let rows = stmt
-            .query_map(params![did.as_str()], |row| {
-                let created_str: String = row.get(3)?;
-                let created_at = Datetime::parse(&created_str).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        3,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?;
-                Ok(AppPasswordRow {
-                    name: row.get(0)?,
-                    password_hash: row.get(1)?,
-                    privileged: row.get::<_, i64>(2)? != 0,
-                    created_at,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT name, password_hash, privileged, created_at
+                 FROM app_passwords WHERE did = ?1 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![did.as_str()], |row| {
+                    let created_str: String = row.get(3)?;
+                    let created_at = Datetime::parse(&created_str).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            3,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+                    Ok(AppPasswordRow {
+                        name: row.get(0)?,
+                        password_hash: row.get(1)?,
+                        privileged: row.get::<_, i64>(2)? != 0,
+                        created_at,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 
     /// Deletes an app password and revokes all sessions created with it.
@@ -497,35 +501,36 @@ impl PdsStore {
 
     /// Validates an invite code is active and has remaining uses.
     pub fn validate_invite_code(&self, code: &str) -> PdsResult<()> {
-        let conn = self.lock_conn();
-        let row: Option<(i64, i64)> = conn
-            .query_row(
-                "SELECT available, disabled FROM invite_codes WHERE code = ?1",
+        self.with_reader(|conn| {
+            let row: Option<(i64, i64)> = conn
+                .query_row(
+                    "SELECT available, disabled FROM invite_codes WHERE code = ?1",
+                    params![code],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((available, disabled)) = row else {
+                return Err(PdsError::InvalidInviteCode(format!(
+                    "invite code '{code}' does not exist"
+                )));
+            };
+            if disabled != 0 {
+                return Err(PdsError::InvalidInviteCode(format!(
+                    "invite code '{code}' is disabled"
+                )));
+            }
+            let used: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM invite_code_uses WHERE code = ?1",
                 params![code],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((available, disabled)) = row else {
-            return Err(PdsError::InvalidInviteCode(format!(
-                "invite code '{code}' does not exist"
-            )));
-        };
-        if disabled != 0 {
-            return Err(PdsError::InvalidInviteCode(format!(
-                "invite code '{code}' is disabled"
-            )));
-        }
-        let used: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM invite_code_uses WHERE code = ?1",
-            params![code],
-            |r| r.get(0),
-        )?;
-        if used >= available {
-            return Err(PdsError::InvalidInviteCode(format!(
-                "invite code '{code}' has no remaining uses"
-            )));
-        }
-        Ok(())
+                |r| r.get(0),
+            )?;
+            if used >= available {
+                return Err(PdsError::InvalidInviteCode(format!(
+                    "invite code '{code}' has no remaining uses"
+                )));
+            }
+            Ok(())
+        })
     }
 
     /// Records usage of an invite code by `used_by`.
@@ -545,51 +550,53 @@ impl PdsStore {
 
     /// Loads an invite code with all its usage entries.
     pub fn get_invite_code(&self, code: &str) -> PdsResult<Option<InviteCode>> {
-        let conn = self.lock_conn();
-        let row = conn
-            .query_row(
-                "SELECT code, available, disabled, for_account, created_by, created_at
-                 FROM invite_codes WHERE code = ?1",
-                params![code],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((code_s, available, disabled, for_account, created_by, created_at_s)) = row else {
-            return Ok(None);
-        };
-        let mut stmt = conn.prepare(
-            "SELECT used_by, used_at FROM invite_code_uses WHERE code = ?1 ORDER BY used_at ASC",
-        )?;
-        let raw_uses = stmt
-            .query_map(params![&code_s], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut uses = Vec::with_capacity(raw_uses.len());
-        for (by_s, at_s) in raw_uses {
-            uses.push(InviteCodeUse {
-                used_by: Did::parse(&by_s)?,
-                used_at: Datetime::parse(&at_s)?,
-            });
-        }
-        Ok(Some(InviteCode {
-            code: code_s,
-            available: available.max(0) as u64,
-            disabled: disabled != 0,
-            for_account,
-            created_by,
-            created_at: Datetime::parse(&created_at_s)?,
-            uses,
-        }))
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT code, available, disabled, for_account, created_by, created_at
+                     FROM invite_codes WHERE code = ?1",
+                    params![code],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((code_s, available, disabled, for_account, created_by, created_at_s)) = row
+            else {
+                return Ok(None);
+            };
+            let mut stmt = conn.prepare_cached(
+                "SELECT used_by, used_at FROM invite_code_uses WHERE code = ?1 ORDER BY used_at ASC",
+            )?;
+            let raw_uses = stmt
+                .query_map(params![&code_s], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut uses = Vec::with_capacity(raw_uses.len());
+            for (by_s, at_s) in raw_uses {
+                uses.push(InviteCodeUse {
+                    used_by: Did::parse(&by_s)?,
+                    used_at: Datetime::parse(&at_s)?,
+                });
+            }
+            Ok(Some(InviteCode {
+                code: code_s,
+                available: available.max(0) as u64,
+                disabled: disabled != 0,
+                for_account,
+                created_by,
+                created_at: Datetime::parse(&created_at_s)?,
+                uses,
+            }))
+        })
     }
 
     /// Lists all invite codes assigned to `for_account`.
@@ -598,16 +605,15 @@ impl PdsStore {
         did: &Did,
         include_used: bool,
     ) -> PdsResult<Vec<InviteCode>> {
-        let codes: Vec<String> = {
-            let conn = self.lock_conn();
-            let mut stmt = conn.prepare(
+        let codes: Vec<String> = self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
                 "SELECT code FROM invite_codes WHERE for_account = ?1 ORDER BY created_at ASC",
             )?;
             let rows = stmt
                 .query_map(params![did.as_str()], |r| r.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
-            rows
-        };
+            Ok(rows)
+        })?;
         let mut out = Vec::new();
         for code in codes {
             if let Some(inv) = self.get_invite_code(&code)?
@@ -637,18 +643,19 @@ impl PdsStore {
 
     /// Reads raw stored private Bluesky actor preferences for `did`, returning `None` if never set.
     pub fn get_stored_preferences(&self, did: &Did) -> PdsResult<Option<Vec<Preferences>>> {
-        let conn = self.lock_conn();
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT prefs_json FROM preferences WHERE did = ?1",
-                params![did.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match raw {
-            Some(json_str) => Ok(Some(serde_json::from_str(&json_str)?)),
-            None => Ok(None),
-        }
+        self.with_reader(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT prefs_json FROM preferences WHERE did = ?1",
+                    params![did.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match raw {
+                Some(json_str) => Ok(Some(serde_json::from_str(&json_str)?)),
+                None => Ok(None),
+            }
+        })
     }
 
     /// Reads private Bluesky actor preferences for `did`.
@@ -704,36 +711,37 @@ impl PdsStore {
 
     /// Looks up a bot account link by `bot_user_id`.
     pub fn get_bot_account_link(&self, bot_user_id: &str) -> PdsResult<Option<BotAccountLinkRow>> {
-        let conn = self.lock_conn();
-        conn.query_row(
-            "SELECT bot_user_id, owner_did, did FROM bot_account_links WHERE bot_user_id = ?1",
-            params![bot_user_id],
-            |row| {
-                let owner_s: String = row.get(1)?;
-                let did_s: String = row.get(2)?;
-                let owner_did = Did::parse(&owner_s).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        1,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?;
-                let did = Did::parse(&did_s).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        2,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?;
-                Ok(BotAccountLinkRow {
-                    bot_user_id: row.get(0)?,
-                    owner_did,
-                    did,
-                })
-            },
-        )
-        .optional()
-        .map_err(Into::into)
+        self.with_reader(|conn| {
+            conn.query_row(
+                "SELECT bot_user_id, owner_did, did FROM bot_account_links WHERE bot_user_id = ?1",
+                params![bot_user_id],
+                |row| {
+                    let owner_s: String = row.get(1)?;
+                    let did_s: String = row.get(2)?;
+                    let owner_did = Did::parse(&owner_s).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            1,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+                    let did = Did::parse(&did_s).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            2,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+                    Ok(BotAccountLinkRow {
+                        bot_user_id: row.get(0)?,
+                        owner_did,
+                        did,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })
     }
 
     /// Persists a bot user ID -> ATProto DID link.

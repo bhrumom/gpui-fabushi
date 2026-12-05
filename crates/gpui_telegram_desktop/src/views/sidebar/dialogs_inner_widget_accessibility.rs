@@ -58,8 +58,8 @@ impl DialogsInnerWidgetAccessibility {
 
     /// Truncates message body to maximum 100 characters per upstream `kMaxMessageLength`.
     pub fn format_message_snippet(text: &str) -> String {
-        if text.len() > K_MAX_MESSAGE_LENGTH {
-            format!("{}...", &text[..K_MAX_MESSAGE_LENGTH])
+        if let Some((idx, _)) = text.char_indices().nth(K_MAX_MESSAGE_LENGTH) {
+            format!("{}...", &text[..idx])
         } else {
             text.to_string()
         }

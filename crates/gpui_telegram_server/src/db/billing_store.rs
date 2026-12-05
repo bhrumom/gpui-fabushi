@@ -1,6 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
+use std::sync::OnceLock;
 
+use base64::Engine as _;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use chrono::{DateTime, Datelike, NaiveDate};
 use fabushi_subscription::allowance::{
     DAY_MS, compute_allowance_ppm, clamp_non_negative_debit, evaluate_go_windows,
@@ -26,8 +30,10 @@ use gpui_telegram_proto::{
     RedeemCodeResponse, ScopedApiKey, UsageCostEnvelope, UsageLimitsInfo, UsageWorkspaceInfo,
     WorkspaceByokProvider,
 };
-use rusqlite::{OptionalExtension, Transaction, params};
+use parking_lot::Mutex;
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::db::{ServerDatabase, SqliteResultExt};
@@ -36,6 +42,103 @@ const SUBSCRIPTION_PERIOD_DAYS: i64 = 30;
 const SUBSCRIPTION_PERIOD_MS: i64 = SUBSCRIPTION_PERIOD_DAYS * DAY_MS;
 const DEFAULT_FREE_DAILY_REQUESTS: i64 = 50;
 const DEFAULT_FREE_DAILY_TOKENS: i64 = 200_000;
+const API_KEY_TOUCH_DEBOUNCE_MS: i64 = 60_000;
+const API_KEY_TOUCH_CACHE_CAP: usize = 8_192;
+const BYOK_ENC_PREFIX: &str = "enc:v1:";
+
+fn should_flush_api_key_touch(key_id: &str, now_ms: i64) -> bool {
+    static LAST_TOUCH: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+    let cache = LAST_TOUCH.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock();
+    if let Some(&prev) = map.get(key_id) {
+        if now_ms.saturating_sub(prev) < API_KEY_TOUCH_DEBOUNCE_MS {
+            return false;
+        }
+    }
+    if map.len() >= API_KEY_TOUCH_CACHE_CAP {
+        map.retain(|_, ts| now_ms.saturating_sub(*ts) < API_KEY_TOUCH_DEBOUNCE_MS * 5);
+        if map.len() >= API_KEY_TOUCH_CACHE_CAP {
+            map.clear();
+        }
+    }
+    map.insert(key_id.to_string(), now_ms);
+    true
+}
+
+fn derive_byok_master_key() -> [u8; 32] {
+    let seed = [
+        "FABUSHI_BILLING_SECRET_KEY",
+        "FABUSHI_VAULT_MASTER_KEY",
+        "JWT_SECRET",
+        "SERVER_SECRET_KEY",
+    ]
+    .iter()
+    .find_map(|var| {
+        std::env::var(var)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    })
+    .unwrap_or_else(|| "fabushi-byok-at-rest-local-key-v1".to_string());
+    let mut hasher = Sha256::new();
+    hasher.update(b"fabushi:byok:master:v1:");
+    hasher.update(seed.as_bytes());
+    hasher.finalize().into()
+}
+
+fn encrypt_byok_secret(workspace_id: &str, slug: &str, plaintext: &str) -> Result<String> {
+    let key = derive_byok_master_key();
+    let cipher = ChaCha20Poly1305::new_from_slice(&key)
+        .map_err(|e| TelegramError::Internal(format!("BYOK cipher init failed: {e}")))?;
+    let mut nonce_bytes = [0u8; 12];
+    getrandom::getrandom(&mut nonce_bytes)
+        .map_err(|e| TelegramError::Internal(format!("BYOK RNG failed: {e}")))?;
+    let aad = format!("fabushi:byok:v1:{workspace_id}:{slug}");
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext.as_bytes(),
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|e| TelegramError::Internal(format!("BYOK encryption failed: {e}")))?;
+    let mut blob = Vec::with_capacity(12 + ct.len());
+    blob.extend_from_slice(&nonce_bytes);
+    blob.extend_from_slice(&ct);
+    Ok(format!(
+        "{BYOK_ENC_PREFIX}{}",
+        base64::engine::general_purpose::STANDARD.encode(blob)
+    ))
+}
+
+fn decrypt_byok_secret(workspace_id: &str, slug: &str, stored: &str) -> Result<String> {
+    let Some(b64) = stored.strip_prefix(BYOK_ENC_PREFIX) else {
+        // Legacy plaintext row fallback for non-destructive read migration.
+        return Ok(stored.to_string());
+    };
+    let blob = base64::engine::general_purpose::STANDARD
+        .decode(b64.as_bytes())
+        .map_err(|e| TelegramError::Internal(format!("BYOK ciphertext decode failed: {e}")))?;
+    if blob.len() < 13 {
+        return Err(TelegramError::Internal("BYOK ciphertext truncated".into()));
+    }
+    let key = derive_byok_master_key();
+    let cipher = ChaCha20Poly1305::new_from_slice(&key)
+        .map_err(|e| TelegramError::Internal(format!("BYOK cipher init failed: {e}")))?;
+    let aad = format!("fabushi:byok:v1:{workspace_id}:{slug}");
+    let plain = cipher
+        .decrypt(
+            Nonce::from_slice(&blob[..12]),
+            Payload {
+                msg: &blob[12..],
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|e| TelegramError::Internal(format!("BYOK decryption failed: {e}")))?;
+    String::from_utf8(plain)
+        .map_err(|e| TelegramError::Internal(format!("BYOK secret invalid UTF-8: {e}")))
+}
 
 /// Migration V51: Self-hosted AI subscription, credit ledger, atomic reservation,
 /// Go 3-window allowances, workspace budgets, scoped API keys, BYOK providers,
@@ -828,7 +931,11 @@ fn api_key_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScopedApiKey> {
 }
 
 fn byok_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BillingByokProviderRecord> {
+    let workspace_id: String = row.get(0)?;
     let slug: String = row.get(1)?;
+    let stored_secret: String = row.get(4)?;
+    let api_key_secret = decrypt_byok_secret(&workspace_id, &slug, &stored_secret)
+        .unwrap_or(stored_secret);
     let custom_raw: Option<String> = row.get(6)?;
     let custom_cfg: BillingByokCustomConfig = custom_raw
         .as_deref()
@@ -840,12 +947,12 @@ fn byok_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BillingByokProvide
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("console-{slug}"));
     Ok(BillingByokProviderRecord {
-        workspace_id: row.get(0)?,
+        workspace_id,
         slug,
         provider_kind: row.get(2)?,
         display_name,
         base_url: row.get(3)?,
-        api_key_secret: row.get(4)?,
+        api_key_secret,
         send_identity: row.get::<_, i64>(5)? != 0,
         models: custom_cfg.models.clone(),
         custom_cost: custom_cfg.to_cost_override(),
@@ -909,7 +1016,7 @@ fn ensure_personal_workspace_tx(
 }
 
 fn get_workspace_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     workspace_id: &str,
 ) -> Result<Option<BillingWorkspaceRecord>> {
     let sql = format!("SELECT {WORKSPACE_SELECT_COLS} FROM billing_workspaces WHERE workspace_id = ?1");
@@ -919,7 +1026,7 @@ fn get_workspace_tx(
 }
 
 fn get_member_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     workspace_id: &str,
     user_id: UserId,
 ) -> Result<Option<BillingMemberRecord>> {
@@ -944,7 +1051,7 @@ fn get_member_tx(
 }
 
 fn get_active_subscription_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     workspace_id: &str,
     now_ms: i64,
 ) -> Result<Option<BillingSubscriptionInfo>> {
@@ -1080,7 +1187,7 @@ struct GoWindowRow {
 }
 
 fn load_or_init_go_window_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     workspace_id: &str,
     user_id: UserId,
     window_kind: &str,
@@ -1148,7 +1255,7 @@ fn load_or_init_go_window_tx(
 }
 
 fn load_budget_policies_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     workspace_id: &str,
     only_enabled: bool,
 ) -> Result<Vec<(Option<String>, BudgetPolicy)>> {
@@ -1163,7 +1270,7 @@ fn load_budget_policies_tx(
              WHERE workspace_id = ?1 ORDER BY created_at_ms ASC"
         )
     };
-    let mut stmt = tx.prepare(&sql).map_db()?;
+    let mut stmt = tx.prepare_cached(&sql).map_db()?;
     let rows = stmt
         .query_map(params![workspace_id], budget_from_row)
         .map_db()?
@@ -1206,7 +1313,7 @@ fn spend_item_matches_audience(policy: &BudgetPolicy, item: &BillableSpendItem) 
 }
 
 fn evaluate_workspace_budgets_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     actor: &BudgetActorContext,
     now_ms: i64,
     pending_cost_micros: i64,
@@ -1227,7 +1334,7 @@ fn evaluate_workspace_budgets_tx(
         std::collections::HashMap::new();
     {
         let mut stmt = tx
-            .prepare(
+            .prepare_cached(
                 "SELECT user_id, role, tags_json FROM billing_workspace_members WHERE workspace_id = ?1",
             )
             .map_db()?;
@@ -1249,7 +1356,7 @@ fn evaluate_workspace_budgets_tx(
     let mut service_key_ids: HashSet<String> = HashSet::new();
     {
         let mut stmt = tx
-            .prepare(
+            .prepare_cached(
                 "SELECT key_id FROM billing_api_keys WHERE workspace_id = ?1 AND account_kind = 'service_account'",
             )
             .map_db()?;
@@ -1264,7 +1371,7 @@ fn evaluate_workspace_budgets_tx(
     let mut spend_items: Vec<BillableSpendItem> = Vec::new();
     {
         let mut stmt = tx
-            .prepare(
+            .prepare_cached(
                 "SELECT user_id, api_key_id, provider_id, model_id, billing_source, list_cost_micros, charged_micros
                  FROM billing_usage_events
                  WHERE workspace_id = ?1 AND created_at_ms >= ?2 AND created_at_ms < ?3
@@ -1323,7 +1430,7 @@ fn evaluate_workspace_budgets_tx(
     // Include active in-flight reservations so concurrent requests cannot race past budget caps.
     {
         let mut stmt = tx
-            .prepare(
+            .prepare_cached(
                 "SELECT user_id, model_id, reserved_micros
                  FROM billing_usage_reservations
                  WHERE workspace_id = ?1 AND state = 'reserved' AND expires_at_ms > ?2
@@ -1797,11 +1904,19 @@ fn attempt_credit_renewal_tx(
 
 impl ServerDatabase {
     /// Idempotently provisions a personal billing workspace (`ws_user_<uid>`) and owner membership row.
+    /// Uses the lock-free WAL reader pool when the workspace already exists.
     pub fn billing_ensure_personal_workspace(
         &self,
         user_id: UserId,
         display_name: &str,
     ) -> Result<BillingWorkspaceRecord> {
+        let ws_id = personal_workspace_id(user_id);
+        if let Some(existing) = self
+            .pool
+            .with_reader(|conn| get_workspace_tx(conn, &ws_id))?
+        {
+            return Ok(existing);
+        }
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool
             .with_transaction(|tx| ensure_personal_workspace_tx(tx, user_id, display_name, now_ms))
@@ -3074,7 +3189,7 @@ impl ServerDatabase {
                 "SELECT {INVOICE_SELECT_COLS} FROM billing_invoices
                  WHERE workspace_id = ?1 ORDER BY created_at_ms DESC LIMIT ?2"
             );
-            let mut stmt = conn.prepare(&sql).map_db()?;
+            let mut stmt = conn.prepare_cached(&sql).map_db()?;
             let rows = stmt
                 .query_map(params![workspace_id, cap], invoice_from_row)
                 .map_db()?
@@ -3093,94 +3208,199 @@ impl ServerDatabase {
         rail: BillingPaymentRail,
         now_ms: i64,
     ) -> Result<BillingInvoice> {
+        self.pool
+            .with_transaction(|tx| fulfill_invoice_tx(tx, invoice_id, external_id, rail, now_ms))
+    }
+
+    /// Atomically records `(provider, event_id)` in `billing_webhook_events` AND fulfills the
+    /// referenced invoice in ONE SQLite transaction. If fulfillment fails transiently, the webhook
+    /// dedup row rolls back so payment provider retries succeed without losing customer purchases.
+    /// Returns `Ok((true, fulfilled_invoice))` on fresh fulfillment or `Ok((false, existing_invoice))`
+    /// when `event_id` was already processed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn billing_record_webhook_and_fulfill_invoice_atomic(
+        &self,
+        provider: &str,
+        event_id: &str,
+        payload_sha256: &str,
+        invoice_ref: &str,
+        external_id: Option<&str>,
+        rail: BillingPaymentRail,
+        now_ms: i64,
+    ) -> Result<(bool, BillingInvoice)> {
         self.pool.with_transaction(|tx| {
-            let sql = format!(
-                "SELECT {INVOICE_SELECT_COLS} FROM billing_invoices
-                 WHERE invoice_id = ?1 OR order_id = ?1 LIMIT 1"
-            );
-            let mut inv = tx
-                .query_row(&sql, params![invoice_id], invoice_from_row)
-                .optional()
-                .map_db()?
-                .ok_or_else(|| {
-                    TelegramError::NotFound(format!("billing invoice `{invoice_id}` not found"))
-                })?;
-
-            if inv.status == "paid" {
-                return Ok(inv);
-            }
-
-            let ws = get_workspace_tx(tx, &inv.workspace_id)?
-                .ok_or_else(|| TelegramError::NotFound("workspace not found for invoice".into()))?;
-            let owner_uid = ws.owner_user_id;
-
-            tx.execute(
-                "UPDATE billing_invoices
-                 SET status = 'paid',
-                     rail = ?1,
-                     external_invoice_id = COALESCE(?2, external_invoice_id),
-                     paid_at_ms = ?3
-                 WHERE invoice_id = ?4",
-                params![rail.as_str(), external_id, now_ms, inv.invoice_id],
-            )
-            .map_db()?;
-            inv.status = "paid".to_string();
-            inv.rail = rail;
-            if let Some(ext) = external_id {
-                inv.external_invoice_id = Some(ext.to_string());
-            }
-            inv.paid_at_ms = Some(now_ms);
-
-            if let Some(order_id) = inv.order_id.as_deref() {
-                let _ = tx.execute(
-                    "UPDATE orders SET status = 'PAID', updated_at_ms = ?1 WHERE order_id = ?2",
-                    params![now_ms, order_id],
+            let changed = tx
+                .execute(
+                    "INSERT OR IGNORE INTO billing_webhook_events (provider, event_id, payload_sha256, processed_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![provider, event_id, payload_sha256, now_ms],
+                )
+                .map_db()?;
+            if changed == 0 {
+                let sql = format!(
+                    "SELECT {INVOICE_SELECT_COLS} FROM billing_invoices
+                     WHERE invoice_id = ?1 OR order_id = ?1 LIMIT 1"
                 );
-                let trade_no = external_id.unwrap_or(order_id);
-                let amount_str = format!("{:.2}", inv.total_micros as f64 / MICROS_PER_USD as f64);
-                let _ = tx.execute(
-                    "INSERT INTO payment_receipts (order_id, provider, provider_trade_no, amount, received_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(order_id) DO NOTHING",
-                    params![order_id, rail.as_str(), trade_no, amount_str, now_ms],
-                );
+                let existing = tx
+                    .query_row(&sql, params![invoice_ref], invoice_from_row)
+                    .optional()
+                    .map_db()?
+                    .ok_or_else(|| {
+                        TelegramError::NotFound(format!("billing invoice `{invoice_ref}` not found"))
+                    })?;
+                return Ok((false, existing));
             }
-
-            if let Some((plan_id, seat_count)) = parse_subscription_entry_kind(&inv.entry_kind) {
-                activate_subscription_tx(
-                    tx,
-                    &inv.workspace_id,
-                    owner_uid,
-                    plan_id,
-                    seat_count,
-                    rail,
-                    external_id,
-                    SUBSCRIPTION_PERIOD_MS,
-                    now_ms,
-                )?;
-            } else {
-                let lower_kind = inv.entry_kind.to_ascii_lowercase();
-                if lower_kind.contains("top-up")
-                    || lower_kind.contains("topup")
-                    || lower_kind.contains("credit")
-                {
-                    credit_workspace_tx(
-                        tx,
-                        &inv.workspace_id,
-                        owner_uid,
-                        "topup",
-                        inv.subtotal_micros,
-                        inv.fee_micros,
-                        Some(&format!("invoice:{}", inv.invoice_id)),
-                        Some(&inv.invoice_id),
-                        &inv.entry_kind,
-                        now_ms,
-                    )?;
-                }
-            }
-
-            Ok(inv)
+            let fulfilled = fulfill_invoice_tx(tx, invoice_ref, external_id, rail, now_ms)?;
+            Ok((true, fulfilled))
         })
     }
+
+    /// Atomically records an IAP receipt event, inserts the billing invoice, and fulfills it in
+    /// ONE SQLite transaction so transient errors never burn an IAP transaction ID.
+    pub fn billing_record_iap_and_fulfill_atomic(
+        &self,
+        provider_tag: &str,
+        tx_id: &str,
+        payload_sha256: &str,
+        invoice: &BillingInvoice,
+        now_ms: i64,
+    ) -> Result<(bool, Option<BillingInvoice>)> {
+        self.pool.with_transaction(|tx| {
+            let changed = tx
+                .execute(
+                    "INSERT OR IGNORE INTO billing_webhook_events (provider, event_id, payload_sha256, processed_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![provider_tag, tx_id, payload_sha256, now_ms],
+                )
+                .map_db()?;
+            if changed == 0 {
+                return Ok((false, None));
+            }
+            tx.execute(
+                "INSERT INTO billing_invoices (
+                    invoice_id, workspace_id, order_id, entry_kind, rail, external_invoice_id,
+                    currency, subtotal_micros, fee_micros, total_micros, status, pdf_url,
+                    receipt_url, due_at_ms, paid_at_ms, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    invoice.invoice_id,
+                    invoice.workspace_id,
+                    invoice.order_id,
+                    invoice.entry_kind,
+                    invoice.rail.as_str(),
+                    invoice.external_invoice_id,
+                    invoice.currency,
+                    invoice.subtotal_micros,
+                    invoice.fee_micros,
+                    invoice.total_micros,
+                    invoice.status,
+                    invoice.pdf_url,
+                    invoice.receipt_url,
+                    invoice.due_at_ms,
+                    invoice.paid_at_ms,
+                    invoice.created_at_ms,
+                ],
+            )
+            .map_db()?;
+            let fulfilled =
+                fulfill_invoice_tx(tx, &invoice.invoice_id, Some(tx_id), invoice.rail, now_ms)?;
+            Ok((true, Some(fulfilled)))
+        })
+    }
+}
+
+fn fulfill_invoice_tx(
+    tx: &Transaction<'_>,
+    invoice_id: &str,
+    external_id: Option<&str>,
+    rail: BillingPaymentRail,
+    now_ms: i64,
+) -> Result<BillingInvoice> {
+    let sql = format!(
+        "SELECT {INVOICE_SELECT_COLS} FROM billing_invoices
+         WHERE invoice_id = ?1 OR order_id = ?1 LIMIT 1"
+    );
+    let mut inv = tx
+        .query_row(&sql, params![invoice_id], invoice_from_row)
+        .optional()
+        .map_db()?
+        .ok_or_else(|| {
+            TelegramError::NotFound(format!("billing invoice `{invoice_id}` not found"))
+        })?;
+
+    if inv.status == "paid" {
+        return Ok(inv);
+    }
+
+    let ws = get_workspace_tx(tx, &inv.workspace_id)?
+        .ok_or_else(|| TelegramError::NotFound("workspace not found for invoice".into()))?;
+    let owner_uid = ws.owner_user_id;
+
+    tx.execute(
+        "UPDATE billing_invoices
+         SET status = 'paid',
+             rail = ?1,
+             external_invoice_id = COALESCE(?2, external_invoice_id),
+             paid_at_ms = ?3
+         WHERE invoice_id = ?4",
+        params![rail.as_str(), external_id, now_ms, inv.invoice_id],
+    )
+    .map_db()?;
+    inv.status = "paid".to_string();
+    inv.rail = rail;
+    if let Some(ext) = external_id {
+        inv.external_invoice_id = Some(ext.to_string());
+    }
+    inv.paid_at_ms = Some(now_ms);
+
+    if let Some(order_id) = inv.order_id.as_deref() {
+        let _ = tx.execute(
+            "UPDATE orders SET status = 'PAID', updated_at_ms = ?1 WHERE order_id = ?2",
+            params![now_ms, order_id],
+        );
+        let trade_no = external_id.unwrap_or(order_id);
+        let amount_str = format!("{:.2}", inv.total_micros as f64 / MICROS_PER_USD as f64);
+        let _ = tx.execute(
+            "INSERT INTO payment_receipts (order_id, provider, provider_trade_no, amount, received_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(order_id) DO NOTHING",
+            params![order_id, rail.as_str(), trade_no, amount_str, now_ms],
+        );
+    }
+
+    if let Some((plan_id, seat_count)) = parse_subscription_entry_kind(&inv.entry_kind) {
+        activate_subscription_tx(
+            tx,
+            &inv.workspace_id,
+            owner_uid,
+            plan_id,
+            seat_count,
+            rail,
+            external_id,
+            SUBSCRIPTION_PERIOD_MS,
+            now_ms,
+        )?;
+    } else {
+        let lower_kind = inv.entry_kind.to_ascii_lowercase();
+        if lower_kind.contains("top-up")
+            || lower_kind.contains("topup")
+            || lower_kind.contains("credit")
+        {
+            credit_workspace_tx(
+                tx,
+                &inv.workspace_id,
+                owner_uid,
+                "topup",
+                inv.subtotal_micros,
+                inv.fee_micros,
+                Some(&format!("invoice:{}", inv.invoice_id)),
+                Some(&inv.invoice_id),
+                &inv.entry_kind,
+                now_ms,
+            )?;
+        }
+    }
+
+    Ok(inv)
 }
 
 impl ServerDatabase {
@@ -3577,6 +3797,9 @@ impl ServerDatabase {
     }
 
     pub fn billing_touch_api_key_last_used(&self, key_id: &str, now_ms: i64) -> Result<()> {
+        if !should_flush_api_key_touch(key_id, now_ms) {
+            return Ok(());
+        }
         self.pool.with_transaction(|tx| {
             tx.execute(
                 "UPDATE billing_api_keys SET last_used_at_ms = ?1 WHERE key_id = ?2",
@@ -3605,10 +3828,35 @@ impl ServerDatabase {
         })
     }
 
+    /// Revokes an API key within `workspace_id`, optionally enforcing `owner_user_id = caller_user_id`
+    /// when invoked by a non-admin `SelfKeys`-scoped caller.
+    pub fn billing_revoke_api_key_for_caller(
+        &self,
+        workspace_id: &str,
+        key_id: &str,
+        caller_user_id: UserId,
+        require_owner: bool,
+        now_ms: i64,
+    ) -> Result<bool> {
+        if !require_owner {
+            return self.billing_revoke_api_key(workspace_id, key_id, now_ms);
+        }
+        self.pool.with_transaction(|tx| {
+            let changed = tx
+                .execute(
+                    "UPDATE billing_api_keys SET revoked_at_ms = COALESCE(revoked_at_ms, ?1)
+                     WHERE workspace_id = ?2 AND key_id = ?3 AND owner_user_id = ?4",
+                    params![now_ms, workspace_id, key_id, caller_user_id.0 as i64],
+                )
+                .map_db()?;
+            Ok(changed > 0)
+        })
+    }
+
     pub fn billing_list_byok_providers(&self, workspace_id: &str) -> Result<Vec<WorkspaceByokProvider>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT workspace_id, slug, provider_kind, base_url, api_key_secret,
                             send_identity, custom_cost_json, enabled, created_at_ms, updated_at_ms
                      FROM billing_workspace_byok_providers
@@ -3689,15 +3937,21 @@ impl ServerDatabase {
                 .optional()
                 .map_db()?;
 
-            let secret = match input
+            let stored_secret = match input
                 .api_key_secret
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(s) => s.to_string(),
+                Some(plain) => encrypt_byok_secret(&input.workspace_id, &slug, plain)?,
                 None => match &existing {
-                    Some((prev, _)) => prev.clone(),
+                    Some((prev, _)) => {
+                        if prev.starts_with(BYOK_ENC_PREFIX) {
+                            prev.clone()
+                        } else {
+                            encrypt_byok_secret(&input.workspace_id, &slug, prev)?
+                        }
+                    }
                     None => {
                         return Err(TelegramError::Validation(
                             "api_key_secret is required when creating a BYOK provider".into(),
@@ -3725,7 +3979,7 @@ impl ServerDatabase {
                     slug,
                     input.provider_kind.trim(),
                     base_url,
-                    secret,
+                    stored_secret,
                     if input.send_identity { 1i64 } else { 0i64 },
                     custom_json,
                     if input.enabled { 1i64 } else { 0i64 },
@@ -3769,7 +4023,7 @@ impl ServerDatabase {
 }
 
 fn compute_go_windows_snapshot_tx(
-    tx: &Transaction<'_>,
+    conn: &Connection,
     workspace_id: &str,
     user_id: UserId,
     active_sub: Option<&BillingSubscriptionInfo>,
@@ -3785,7 +4039,7 @@ fn compute_go_windows_snapshot_tx(
         .unwrap_or((0, 0));
 
     let rolling = load_or_init_go_window_tx(
-        tx,
+        conn,
         workspace_id,
         user_id,
         "rolling",
@@ -3794,7 +4048,7 @@ fn compute_go_windows_snapshot_tx(
         false,
     )?;
     let weekly = load_or_init_go_window_tx(
-        tx,
+        conn,
         workspace_id,
         user_id,
         "weekly",
@@ -3803,7 +4057,7 @@ fn compute_go_windows_snapshot_tx(
         false,
     )?;
     let monthly = load_or_init_go_window_tx(
-        tx,
+        conn,
         workspace_id,
         user_id,
         "monthly",
@@ -3825,8 +4079,130 @@ fn compute_go_windows_snapshot_tx(
     Ok(Some(eval.windows))
 }
 
+fn has_stale_reservations_conn(conn: &Connection, workspace_id: &str, now_ms: i64) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM billing_usage_reservations
+            WHERE workspace_id = ?1 AND state = 'reserved' AND expires_at_ms <= ?2
+         )",
+        params![workspace_id, now_ms],
+        |r| r.get(0),
+    )
+    .map_db()
+}
+
+fn build_usage_limits_from_conn(
+    conn: &Connection,
+    ws: &BillingWorkspaceRecord,
+    user_id: UserId,
+    is_service_account: bool,
+    public_base_url: &str,
+    now_ms: i64,
+) -> Result<UsageLimitsInfo> {
+    let active_sub = get_active_subscription_tx(conn, &ws.workspace_id, now_ms)?;
+    let go = compute_go_windows_snapshot_tx(
+        conn,
+        &ws.workspace_id,
+        user_id,
+        active_sub.as_ref(),
+        ws.plan_tier,
+        now_ms,
+    )?;
+
+    let member = get_member_tx(conn, &ws.workspace_id, user_id)?;
+    let is_sa = is_service_account
+        || member
+            .as_ref()
+            .is_some_and(|m| m.role.eq_ignore_ascii_case("service_account"));
+    let member_tags = member.map(|m| m.tags).unwrap_or_default();
+
+    let actor = BudgetActorContext {
+        workspace_id: ws.workspace_id.clone(),
+        user_id: user_id.0,
+        is_service_account: is_sa,
+        member_tags,
+        model_id: String::new(),
+        vendor: String::new(),
+        input_price_per_million_micros: i64::MAX,
+    };
+    let named_policies = load_budget_policies_tx(conn, &ws.workspace_id, true)?;
+    let mut summaries = Vec::new();
+    for (name, policy) in named_policies {
+        let mut probe_actor = actor.clone();
+        if let Some(first_model) = policy.models.first() {
+            probe_actor.model_id = first_model.clone();
+        }
+        if let Some(first_vendor) = policy.vendors.first() {
+            probe_actor.vendor = first_vendor.clone();
+        }
+        let eval = evaluate_workspace_budgets_tx(conn, &probe_actor, now_ms, 0)?;
+        if let Some(mut found) = eval
+            .summaries
+            .into_iter()
+            .find(|s| s.policy_id == policy.policy_id)
+        {
+            found.name = name;
+            summaries.push(found);
+        }
+    }
+
+    let base = public_base_url.trim_end_matches('/');
+    Ok(UsageLimitsInfo {
+        workspace: UsageWorkspaceInfo {
+            id: ws.workspace_id.clone(),
+            name: Some(ws.name.clone()),
+            usage_url: format!("{base}/billing/usage?workspace_id={}", ws.workspace_id),
+        },
+        go,
+        budgets: summaries,
+        credit_balance_micros: ws.credit_balance_micros,
+        extra_usage_enabled: ws.extra_usage_enabled,
+    })
+}
+
+fn build_summary_from_conn(
+    conn: &Connection,
+    ws: BillingWorkspaceRecord,
+    user_id: UserId,
+    invoices: Vec<BillingInvoice>,
+    now_ms: i64,
+) -> Result<BillingSummary> {
+    let subscription = get_active_subscription_tx(conn, &ws.workspace_id, now_ms)?;
+    let go_usage = compute_go_windows_snapshot_tx(
+        conn,
+        &ws.workspace_id,
+        user_id,
+        subscription.as_ref(),
+        ws.plan_tier,
+        now_ms,
+    )?;
+    let effective_plan = subscription
+        .as_ref()
+        .map(|s| s.plan_id)
+        .unwrap_or(ws.plan_tier);
+
+    Ok(BillingSummary {
+        workspace_id: ws.workspace_id,
+        workspace_name: Some(ws.name),
+        plan_tier: effective_plan,
+        currency: ws.currency,
+        credit_balance_micros: ws.credit_balance_micros,
+        credit_limit_micros: ws.credit_limit_micros,
+        invoiced_billing: ws.invoiced_billing,
+        extra_usage_enabled: ws.extra_usage_enabled,
+        pay_sub_with_credit: ws.pay_sub_with_credit,
+        auto_recharge: ws.auto_recharge,
+        subscription,
+        go_usage,
+        invoices,
+        catalog: plan_catalog(),
+    })
+}
+
 impl ServerDatabase {
     /// Returns OpenCode-compatible usage limits (`workspace`, optional 3-window `go`, monthly `budgets`).
+    /// Uses the lock-free WAL reader pool on the common path when the workspace already exists
+    /// and no stale reservations require expiration.
     pub fn billing_get_usage_limits(
         &self,
         workspace_id: &str,
@@ -3835,71 +4211,41 @@ impl ServerDatabase {
         public_base_url: &str,
         now_ms: i64,
     ) -> Result<UsageLimitsInfo> {
+        let fast = self.pool.with_reader(|conn| {
+            let Some(ws) = get_workspace_tx(conn, workspace_id)? else {
+                return Ok(None);
+            };
+            if has_stale_reservations_conn(conn, &ws.workspace_id, now_ms)? {
+                return Ok(None);
+            }
+            build_usage_limits_from_conn(
+                conn,
+                &ws,
+                user_id,
+                is_service_account,
+                public_base_url,
+                now_ms,
+            )
+            .map(Some)
+        })?;
+        if let Some(info) = fast {
+            return Ok(info);
+        }
+
         self.pool.with_transaction(|tx| {
             let ws = match get_workspace_tx(tx, workspace_id)? {
                 Some(w) => w,
                 None => ensure_personal_workspace_tx(tx, user_id, "", now_ms)?,
             };
             expire_stale_reservations_tx(tx, &ws.workspace_id, now_ms)?;
-            let active_sub = get_active_subscription_tx(tx, &ws.workspace_id, now_ms)?;
-            let go = compute_go_windows_snapshot_tx(
+            build_usage_limits_from_conn(
                 tx,
-                &ws.workspace_id,
+                &ws,
                 user_id,
-                active_sub.as_ref(),
-                ws.plan_tier,
+                is_service_account,
+                public_base_url,
                 now_ms,
-            )?;
-
-            let member = get_member_tx(tx, &ws.workspace_id, user_id)?;
-            let is_sa = is_service_account
-                || member
-                    .as_ref()
-                    .is_some_and(|m| m.role.eq_ignore_ascii_case("service_account"));
-            let member_tags = member.map(|m| m.tags).unwrap_or_default();
-
-            let actor = BudgetActorContext {
-                workspace_id: ws.workspace_id.clone(),
-                user_id: user_id.0,
-                is_service_account: is_sa,
-                member_tags,
-                model_id: String::new(),
-                vendor: String::new(),
-                input_price_per_million_micros: i64::MAX,
-            };
-            let named_policies = load_budget_policies_tx(tx, &ws.workspace_id, true)?;
-            let mut summaries = Vec::new();
-            for (name, policy) in named_policies {
-                let mut probe_actor = actor.clone();
-                if let Some(first_model) = policy.models.first() {
-                    probe_actor.model_id = first_model.clone();
-                }
-                if let Some(first_vendor) = policy.vendors.first() {
-                    probe_actor.vendor = first_vendor.clone();
-                }
-                let eval = evaluate_workspace_budgets_tx(tx, &probe_actor, now_ms, 0)?;
-                if let Some(mut found) = eval
-                    .summaries
-                    .into_iter()
-                    .find(|s| s.policy_id == policy.policy_id)
-                {
-                    found.name = name;
-                    summaries.push(found);
-                }
-            }
-
-            let base = public_base_url.trim_end_matches('/');
-            Ok(UsageLimitsInfo {
-                workspace: UsageWorkspaceInfo {
-                    id: ws.workspace_id.clone(),
-                    name: Some(ws.name.clone()),
-                    usage_url: format!("{base}/billing/usage?workspace_id={}", ws.workspace_id),
-                },
-                go,
-                budgets: summaries,
-                credit_balance_micros: ws.credit_balance_micros,
-                extra_usage_enabled: ws.extra_usage_enabled,
-            })
+            )
         })
     }
 
@@ -3914,7 +4260,7 @@ impl ServerDatabase {
         let since_ms = now_ms.saturating_sub(clamped_days.saturating_mul(DAY_MS));
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT event_id, created_at_ms, workspace_id, user_id, api_key_id, session_id,
                             provider_id, model_id, billing_source, input_tokens, output_tokens,
                             reasoning_tokens, cache_read_tokens, cache_write_5m_tokens,
@@ -3959,6 +4305,7 @@ impl ServerDatabase {
     }
 
     /// Builds the full workspace `BillingSummary` (plan, balance, auto-recharge, Go meters, invoices, catalog).
+    /// Uses the lock-free WAL reader pool on the common path without acquiring the writer lock.
     pub fn billing_get_summary(
         &self,
         workspace_id: &str,
@@ -3966,42 +4313,26 @@ impl ServerDatabase {
         now_ms: i64,
     ) -> Result<BillingSummary> {
         let invoices = self.billing_list_invoices(workspace_id, 50)?;
+        let fast = self.pool.with_reader(|conn| {
+            let Some(ws) = get_workspace_tx(conn, workspace_id)? else {
+                return Ok(None);
+            };
+            if has_stale_reservations_conn(conn, &ws.workspace_id, now_ms)? {
+                return Ok(None);
+            }
+            build_summary_from_conn(conn, ws, user_id, invoices.clone(), now_ms).map(Some)
+        })?;
+        if let Some(summary) = fast {
+            return Ok(summary);
+        }
+
         self.pool.with_transaction(|tx| {
             let ws = match get_workspace_tx(tx, workspace_id)? {
                 Some(w) => w,
                 None => ensure_personal_workspace_tx(tx, user_id, "", now_ms)?,
             };
             expire_stale_reservations_tx(tx, &ws.workspace_id, now_ms)?;
-            let subscription = get_active_subscription_tx(tx, &ws.workspace_id, now_ms)?;
-            let go_usage = compute_go_windows_snapshot_tx(
-                tx,
-                &ws.workspace_id,
-                user_id,
-                subscription.as_ref(),
-                ws.plan_tier,
-                now_ms,
-            )?;
-            let effective_plan = subscription
-                .as_ref()
-                .map(|s| s.plan_id)
-                .unwrap_or(ws.plan_tier);
-
-            Ok(BillingSummary {
-                workspace_id: ws.workspace_id,
-                workspace_name: Some(ws.name),
-                plan_tier: effective_plan,
-                currency: ws.currency,
-                credit_balance_micros: ws.credit_balance_micros,
-                credit_limit_micros: ws.credit_limit_micros,
-                invoiced_billing: ws.invoiced_billing,
-                extra_usage_enabled: ws.extra_usage_enabled,
-                pay_sub_with_credit: ws.pay_sub_with_credit,
-                auto_recharge: ws.auto_recharge,
-                subscription,
-                go_usage,
-                invoices,
-                catalog: plan_catalog(),
-            })
+            build_summary_from_conn(tx, ws, user_id, invoices, now_ms)
         })
     }
 }

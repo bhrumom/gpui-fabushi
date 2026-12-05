@@ -10,6 +10,7 @@
 //! 3. Untrusted LLM tool arguments are recursively stripped of host trust-claim fields.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -65,23 +66,37 @@ pub const FORBIDDEN_PREFIX_BINARIES: &[&str] = &[
     "find",
 ];
 
-const SAFE_READONLY_SINGLE_CMDS: &[&str] = &[
-    "pwd", "ls", "cat", "head", "tail", "wc", "date", "whoami", "uname", "which", "echo", "stat",
-    "file",
+const SAFE_READONLY_INFO_CMDS: &[&str] = &[
+    "pwd", "date", "whoami", "uname", "which", "echo",
+];
+
+const WORKSPACE_SCOPED_READONLY_FILE_CMDS: &[&str] = &[
+    "ls", "cat", "head", "tail", "wc", "stat", "file",
 ];
 
 const SAFE_READONLY_GIT_SUBCMDS: &[&str] = &[
     "status",
     "log",
     "diff",
-    "branch",
     "rev-parse",
     "show",
     "describe",
     "ls-files",
 ];
 
-const SHELL_METACHAR_SEQS: &[&str] = &[";", "|", "&", ">", "<", "`", "$(", "\n", "\r"];
+const DANGEROUS_GIT_FLAG_PREFIXES: &[&str] = &[
+    "--output",
+    "-o",
+    "--ext-diff",
+    "--textconv",
+    "--exec-path",
+    "--git-dir",
+    "--work-tree",
+    "--config-env",
+    "--paginate",
+];
+
+const SHELL_METACHAR_SEQS: &[&str] = &[";", "|", "&", ">", "<", "`", "$(", "${", "\n", "\r", "\0"];
 
 /// Errors returned when registering an unsafe approval rule.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -253,8 +268,18 @@ fn find_shell_metachar(command: &str) -> Option<&'static str> {
         .find(|seq| command.contains(seq))
 }
 
-/// Returns `true` iff `command` is on the explicit safe read-only allowlist and has no shell chaining.
+/// Returns `true` iff `command` is on the explicit safe read-only allowlist (without arbitrary
+/// host file access, destructive git subcommands, write/exec flags, or shell chaining).
 pub fn is_safe_readonly_command(command: &str) -> bool {
+    is_safe_readonly_command_in_workspace(command, &[])
+}
+
+/// Workspace-confined variant of [`is_safe_readonly_command`].
+///
+/// File-reading commands (`ls`, `cat`, `head`, `tail`, `wc`, `stat`, `file`) are ONLY auto-approved
+/// when `allowed_roots` is non-empty and every non-flag path argument resolves strictly inside one
+/// of the canonicalized `allowed_roots` (rejecting symlinks/traversal/globs/tilde escapes).
+pub fn is_safe_readonly_command_in_workspace(command: &str, allowed_roots: &[PathBuf]) -> bool {
     let trimmed = command.trim();
     if trimmed.is_empty() || find_shell_metachar(trimmed).is_some() {
         return false;
@@ -263,15 +288,101 @@ pub fn is_safe_readonly_command(command: &str) -> bool {
     let Some(binary) = extract_command_binary(trimmed) else {
         return false;
     };
-    if SAFE_READONLY_SINGLE_CMDS.contains(&binary.as_str()) {
+    if SAFE_READONLY_INFO_CMDS.contains(&binary.as_str()) {
         return true;
     }
     if binary == "git" {
-        if let Some(sub) = tokens.get(1) {
-            return SAFE_READONLY_GIT_SUBCMDS.contains(sub);
+        let Some(&sub) = tokens.get(1) else {
+            return false;
+        };
+        if !SAFE_READONLY_GIT_SUBCMDS.contains(&sub) {
+            return false;
+        }
+        return !has_dangerous_git_flags(&tokens[2..]);
+    }
+    if WORKSPACE_SCOPED_READONLY_FILE_CMDS.contains(&binary.as_str()) {
+        if allowed_roots.is_empty() {
+            return false;
+        }
+        return all_readonly_file_args_within_roots(&tokens[1..], allowed_roots, binary == "ls");
+    }
+    false
+}
+
+fn has_dangerous_git_flags(args: &[&str]) -> bool {
+    for raw in args {
+        let lower = raw.trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+        if lower == "-c" || lower.starts_with("-c=") {
+            return true;
+        }
+        if DANGEROUS_GIT_FLAG_PREFIXES
+            .iter()
+            .any(|flag| lower == *flag || lower.starts_with(&format!("{flag}=")))
+        {
+            return true;
         }
     }
     false
+}
+
+fn all_readonly_file_args_within_roots(
+    args: &[&str],
+    allowed_roots: &[PathBuf],
+    allow_no_path_args: bool,
+) -> bool {
+    let canonical_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .collect();
+    if canonical_roots.is_empty() {
+        return false;
+    }
+    let mut saw_path_arg = false;
+    let mut after_double_dash = false;
+    for raw in args {
+        let tok = raw.trim_matches(|c| c == '"' || c == '\'');
+        if tok.is_empty() {
+            return false;
+        }
+        if !after_double_dash && tok == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && tok.starts_with('-') {
+            continue;
+        }
+        // Reject shell globs, tilde expansion, or raw `..` traversal in auto-approved commands.
+        if tok.contains('*') || tok.contains('?') || tok.contains('[') || tok.starts_with('~') {
+            return false;
+        }
+        let candidate = Path::new(tok);
+        if candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return false;
+        }
+        saw_path_arg = true;
+        let resolved = if candidate.is_absolute() {
+            let Ok(canon) = std::fs::canonicalize(candidate) else {
+                return false;
+            };
+            canon
+        } else {
+            // Relative path must resolve cleanly inside at least one allowed root.
+            let Some(matched) = canonical_roots
+                .iter()
+                .find_map(|root| std::fs::canonicalize(root.join(candidate)).ok())
+            else {
+                return false;
+            };
+            matched
+        };
+        if !canonical_roots.iter().any(|root| resolved.starts_with(root)) {
+            return false;
+        }
+    }
+    saw_path_arg || (allow_no_path_args && args.iter().all(|a| a.starts_with('-')))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -607,5 +718,35 @@ mod tests {
                 "items": [{ "label": "ok" }]
             })
         );
+    }
+
+    #[test]
+    fn readonly_allowlist_blocks_destructive_git_and_unconfined_file_reads() {
+        for rejected in [
+            "git branch -D main",
+            "git branch -f main HEAD~5",
+            "git diff --output=/tmp/pwn.txt",
+            "git diff --ext-diff",
+            "git log --textconv",
+            "cat /etc/passwd",
+            "head ~/.ssh/id_rsa",
+            "ls /etc",
+        ] {
+            assert!(
+                !is_safe_readonly_command(rejected),
+                "command must not be globally auto-approved: {rejected}"
+            );
+        }
+
+        let ws = tempfile::tempdir().expect("ws");
+        let inside = ws.path().join("notes.txt");
+        std::fs::write(&inside, "ok").expect("write");
+        let roots = vec![ws.path().to_path_buf()];
+        assert!(is_safe_readonly_command_in_workspace(
+            &format!("cat {}", inside.display()),
+            &roots
+        ));
+        assert!(!is_safe_readonly_command_in_workspace("cat /etc/passwd", &roots));
+        assert!(!is_safe_readonly_command_in_workspace("cat ../secret", &roots));
     }
 }

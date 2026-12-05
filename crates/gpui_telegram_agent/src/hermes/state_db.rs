@@ -184,18 +184,18 @@ CREATE VIRTUAL TABLE IF NOT EXISTS hermes_messages_fts USING fts5(
 );
 
 CREATE TRIGGER IF NOT EXISTS trg_hermes_messages_ai AFTER INSERT ON messages BEGIN
-    INSERT INTO hermes_messages_fts(message_id, session_id, role, content)
-    VALUES (new.id, new.session_id, new.role, new.content);
+    INSERT INTO hermes_messages_fts(rowid, message_id, session_id, role, content)
+    VALUES (new.rowid, new.id, new.session_id, new.role, new.content);
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_hermes_messages_ad AFTER DELETE ON messages BEGIN
-    DELETE FROM hermes_messages_fts WHERE message_id = old.id;
+    DELETE FROM hermes_messages_fts WHERE rowid = old.rowid;
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_hermes_messages_au AFTER UPDATE ON messages BEGIN
-    DELETE FROM hermes_messages_fts WHERE message_id = old.id;
-    INSERT INTO hermes_messages_fts(message_id, session_id, role, content)
-    VALUES (new.id, new.session_id, new.role, new.content);
+    DELETE FROM hermes_messages_fts WHERE rowid = old.rowid;
+    INSERT INTO hermes_messages_fts(rowid, message_id, session_id, role, content)
+    VALUES (new.rowid, new.id, new.session_id, new.role, new.content);
 END;
 "#;
 
@@ -662,13 +662,39 @@ impl HermesStateStore {
 
         Self::run_schema_migrations(&conn)?;
 
-        let fts5_available = conn.execute_batch(FTS5_SCHEMA_SQL).is_ok();
+        let fts5_available = Self::ensure_rowid_aligned_fts5(&conn);
 
         Ok(Self {
             path,
             conn: Arc::new(Mutex::new(conn)),
             fts5_available,
         })
+    }
+
+    fn ensure_rowid_aligned_fts5(conn: &Connection) -> bool {
+        let legacy_trigger: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_hermes_messages_ad'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if legacy_trigger
+            .as_deref()
+            .is_some_and(|sql| sql.contains("message_id = old.id"))
+        {
+            let _ = conn.execute_batch(
+                "DROP TRIGGER IF EXISTS trg_hermes_messages_ai;
+                 DROP TRIGGER IF EXISTS trg_hermes_messages_ad;
+                 DROP TRIGGER IF EXISTS trg_hermes_messages_au;
+                 DELETE FROM hermes_messages_fts;
+                 INSERT INTO hermes_messages_fts(rowid, message_id, session_id, role, content)
+                 SELECT rowid, id, session_id, role, content FROM messages;",
+            );
+        }
+        conn.execute_batch(FTS5_SCHEMA_SQL).is_ok()
     }
 
     fn run_schema_migrations(conn: &Connection) -> Result<()> {

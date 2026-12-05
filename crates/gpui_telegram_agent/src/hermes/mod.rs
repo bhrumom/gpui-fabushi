@@ -601,11 +601,22 @@ struct MessageQueueState {
 #[derive(Clone, Default)]
 pub struct MessageQueueManager {
     inner: Arc<Mutex<MessageQueueState>>,
+    cancel_notify: Arc<tokio::sync::Notify>,
 }
 
 impl MessageQueueManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the shared cancellation notifier signaled whenever a turn is cancelled or finishes.
+    pub fn cancel_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.cancel_notify)
+    }
+
+    /// Wakes any subagent/turn watchers awaiting ancestor cancellation.
+    pub fn notify_cancel(&self) {
+        self.cancel_notify.notify_waiters();
     }
 
     pub fn enqueue(&self, session_id: &str, text: impl Into<String>) -> QueuedMessage {
@@ -675,16 +686,24 @@ impl MessageQueueManager {
     pub fn clear_active_turn(&self, session_id: &str) {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.active_cancellations.remove(session_id);
+        drop(state);
+        self.cancel_notify.notify_waiters();
     }
 
     pub fn cancel_session(&self, session_id: &str) -> bool {
-        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(flag) = state.active_cancellations.get(session_id) {
-            flag.store(true, Ordering::SeqCst);
-            true
-        } else {
-            false
+        let cancelled = {
+            let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(flag) = state.active_cancellations.get(session_id) {
+                flag.store(true, Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        };
+        if cancelled {
+            self.cancel_notify.notify_waiters();
         }
+        cancelled
     }
 
     pub fn is_active(&self, session_id: &str) -> bool {
@@ -1717,12 +1736,19 @@ impl HermesStateBridge for ToolContextBridge {
             let mut handle = tokio::spawn(async move { engine_for_task.run_turn(child_req).await });
             cleanup_guard.abort_handle = Some(handle.abort_handle());
 
+            let cancel_notify = engine.inner.queues.cancel_notify();
             let wait_parent_cancel = async {
                 loop {
+                    let notified = cancel_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
                     if ancestor_cancels.iter().any(|f| f.load(Ordering::SeqCst)) {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    tokio::select! {
+                        _ = &mut notified => {}
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    }
                 }
             };
 
@@ -6364,18 +6390,25 @@ impl HermesEngine {
                     .await;
             };
 
+            let cancel_notify = engine.inner.queues.cancel_notify();
             let wait_parent_cancel = async {
                 if parent_cancel_flags_for_watch.is_empty() {
                     std::future::pending::<()>().await;
                 } else {
                     loop {
+                        let notified = cancel_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
                         if parent_cancel_flags_for_watch
                             .iter()
                             .any(|f| f.load(Ordering::SeqCst))
                         {
                             break;
                         }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        tokio::select! {
+                            _ = &mut notified => {}
+                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        }
                     }
                 }
             };
@@ -6386,9 +6419,11 @@ impl HermesEngine {
                 biased;
                 _ = tx.closed() => {
                     cancel_flag.store(true, Ordering::SeqCst);
+                    engine.inner.queues.notify_cancel();
                 }
                 _ = wait_parent_cancel => {
                     cancel_flag.store(true, Ordering::SeqCst);
+                    engine.inner.queues.notify_cancel();
                     parent_cancelled = true;
                 }
                 _ = run_fut => {}
@@ -7137,6 +7172,7 @@ impl HermesEngine {
             }
         }
 
+        let base_system_tiers = tiers_from_assembled(&assembled);
         for iter in 1..=max_iters {
             if cancel_flag.load(Ordering::SeqCst)
                 || req
@@ -7171,7 +7207,7 @@ impl HermesEngine {
                 chosen_model.clone(),
                 compact_stale_browser_snapshots(&llm_messages, 2),
             );
-            prov_req.system_tiers = tiers_from_assembled(&assembled);
+            prov_req.system_tiers = base_system_tiers.clone();
             if let Some(ref deferred_prompt) = deferred_directory_prompt {
                 prov_req.system_tiers.push(SystemPromptTier {
                     label: "deferred_tools".to_string(),
@@ -9226,12 +9262,33 @@ impl HermesEngine {
 // Private Helpers
 // ============================================================================
 
+const MAX_RECORDED_TURN_EVENTS: usize = 1_024;
+
 async fn emit_event(
     tx: &mpsc::Sender<HermesEvent>,
     log: &mut Vec<HermesEvent>,
     ev: HermesEvent,
 ) {
-    log.push(ev.clone());
+    if log.len() >= MAX_RECORDED_TURN_EVENTS {
+        let is_terminal = matches!(
+            ev,
+            HermesEvent::Done { .. }
+                | HermesEvent::Error { .. }
+                | HermesEvent::ApprovalRequired { .. }
+                | HermesEvent::CommandResult { .. }
+                | HermesEvent::InlineButtons { .. }
+        );
+        if is_terminal {
+            let keep = MAX_RECORDED_TURN_EVENTS.saturating_sub(1);
+            let excess = log.len().saturating_sub(keep);
+            if excess > 0 {
+                log.drain(..excess);
+            }
+            log.push(ev.clone());
+        }
+    } else {
+        log.push(ev.clone());
+    }
     let _ = tx.send(ev).await;
 }
 

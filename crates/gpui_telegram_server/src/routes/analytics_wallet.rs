@@ -647,11 +647,73 @@ enum ReceiptTopupOutcome {
     Forbidden(String),
 }
 
+/// Derives the authoritative star top-up entitlement for a PAID order record.
+/// Rejects membership-only plans (`monthly`, `quarterly`, `yearly`, `go`, `go_plus`, `go_team`, etc.)
+/// so a subscription receipt can never be double-dipped to mint wallet stars.
+fn derive_authoritative_order_stars(plan: &str, amount_str: &str) -> std::result::Result<i64, String> {
+    let plan_norm = plan.trim().to_ascii_lowercase();
+    if let Some(rest) = plan_norm
+        .strip_prefix("stars:")
+        .or_else(|| plan_norm.strip_prefix("stars_"))
+        .or_else(|| plan_norm.strip_prefix("wallet_stars:"))
+        .or_else(|| plan_norm.strip_prefix("wallet_stars_"))
+    {
+        let parsed = rest
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| format!("Invalid star top-up order plan `{plan}`"))?;
+        return Ok(parsed);
+    }
+    let is_wallet_topup_plan = matches!(
+        plan_norm.as_str(),
+        "stars" | "wallet_topup" | "wallet" | "credits_topup"
+    ) || plan_norm.starts_with("stars_")
+        || plan_norm.starts_with("wallet_topup");
+    if !is_wallet_topup_plan {
+        return Err(format!(
+            "Order plan `{plan}` is not eligible for wallet star top-up"
+        ));
+    }
+    // Deterministic conversion: 100 stars per 1.00 currency unit (1 star per cent).
+    let trimmed = amount_str.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err("Invalid order amount for wallet star top-up".to_string());
+    }
+    let (whole_s, frac_s) = match trimmed.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (trimmed, ""),
+    };
+    if whole_s.is_empty()
+        || !whole_s.bytes().all(|b| b.is_ascii_digit())
+        || !frac_s.bytes().all(|b| b.is_ascii_digit())
+        || frac_s.len() > 2
+    {
+        return Err("Malformed decimal order amount for wallet star top-up".to_string());
+    }
+    let whole = whole_s
+        .parse::<i64>()
+        .map_err(|_| "Order amount overflow".to_string())?;
+    let frac = match frac_s.len() {
+        0 => 0i64,
+        1 => frac_s.parse::<i64>().map_err(|_| "Order amount overflow".to_string())? * 10,
+        2 => frac_s.parse::<i64>().map_err(|_| "Order amount overflow".to_string())?,
+        _ => return Err("Malformed decimal order amount".to_string()),
+    };
+    let cents = whole
+        .checked_mul(100)
+        .and_then(|v| v.checked_add(frac))
+        .filter(|&v| v > 0)
+        .ok_or_else(|| "Order amount must be positive".to_string())?;
+    Ok(cents)
+}
+
 fn claim_verified_receipt_wallet_topup(
     db: &crate::db::ServerDatabase,
     user_id: UserId,
     receipt_ref: &str,
-    amount: i64,
+    requested_amount: i64,
     description: &str,
 ) -> gpui_telegram_core::error::Result<ReceiptTopupOutcome> {
     use gpui_telegram_core::error::TelegramError;
@@ -675,16 +737,16 @@ fn claim_verified_receipt_wallet_topup(
             ));
         };
 
-        let order_row: Option<(i64, String)> = tx
+        let order_row: Option<(i64, String, String, String)> = tx
             .query_row(
-                "SELECT user_id, status FROM orders WHERE order_id = ?1",
+                "SELECT user_id, status, plan, amount FROM orders WHERE order_id = ?1",
                 params![&canonical_order_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(|e| TelegramError::Database(e.to_string()))?;
 
-        let Some((order_user_id, order_status)) = order_row else {
+        let Some((order_user_id, order_status, order_plan, order_amount)) = order_row else {
             return Ok(ReceiptTopupOutcome::Forbidden(
                 "Order associated with payment receipt not found".into(),
             ));
@@ -698,6 +760,17 @@ fn claim_verified_receipt_wallet_topup(
             return Ok(ReceiptTopupOutcome::Forbidden(
                 "Payment order is not in PAID status".into(),
             ));
+        }
+
+        let authoritative_stars = match derive_authoritative_order_stars(&order_plan, &order_amount)
+        {
+            Ok(s) => s,
+            Err(reason) => return Ok(ReceiptTopupOutcome::Forbidden(reason)),
+        };
+        if requested_amount != authoritative_stars {
+            return Ok(ReceiptTopupOutcome::Forbidden(format!(
+                "Requested top-up amount ({requested_amount}) does not match verified receipt entitlement ({authoritative_stars})"
+            )));
         }
 
         let receipt_tx_id = format!("receipt:{canonical_order_id}");
@@ -720,12 +793,12 @@ fn claim_verified_receipt_wallet_topup(
         .map_err(|e| TelegramError::Database(e.to_string()))?;
         tx.execute(
             "UPDATE wallet_balances SET stars_balance = stars_balance + ?1, updated_at_ms = ?2 WHERE user_id = ?3",
-            params![amount, now_ms, user_id.0 as i64],
+            params![authoritative_stars, now_ms, user_id.0 as i64],
         )
         .map_err(|e| TelegramError::Database(e.to_string()))?;
         tx.execute(
             "INSERT INTO wallet_transactions (tx_id, user_id, peer_user_id, kind, amount_stars, description, created_at_ms) VALUES (?1, ?2, NULL, 'topup', ?3, ?4, ?5)",
-            params![&receipt_tx_id, user_id.0 as i64, amount, &recorded_desc, now_ms],
+            params![&receipt_tx_id, user_id.0 as i64, authoritative_stars, &recorded_desc, now_ms],
         )
         .map_err(|e| TelegramError::Database(e.to_string()))?;
 
@@ -747,7 +820,7 @@ fn claim_verified_receipt_wallet_topup(
             tx_id: receipt_tx_id,
             peer_user_id: None,
             kind: "topup".into(),
-            amount_stars: amount,
+            amount_stars: authoritative_stars,
             description: recorded_desc,
             created_at_ms: now_ms,
         };
@@ -1035,11 +1108,11 @@ mod wallet_topup_security_tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-        // 4. Verified PAID order with payment_receipts row:
+        // 4a. Membership-only PAID order MUST be rejected (cannot double-dip membership as stars)
         state
             .db
             .create_order(&OrderRecord {
-                order_id: "WALLET_ORD_PAID".into(),
+                order_id: "WALLET_ORD_MEMBERSHIP".into(),
                 user_id: alice.user_id,
                 username: "wallet_alice".into(),
                 plan: "monthly".into(),
@@ -1054,8 +1127,62 @@ mod wallet_topup_security_tests {
             .unwrap();
         state
             .db
+            .fulfill_order_membership("WALLET_ORD_MEMBERSHIP", Some("TRADE_MEM_1"))
+            .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/wallet/topup")
+                    .header("authorization", format!("Bearer {tok_alice}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"amount_stars": 500, "order_id": "WALLET_ORD_MEMBERSHIP"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(state.db.get_wallet_balance(alice.user_id).unwrap().stars_balance, 0);
+
+        // 4b. Verified PAID star top-up order with payment_receipts row:
+        state
+            .db
+            .create_order(&OrderRecord {
+                order_id: "WALLET_ORD_PAID".into(),
+                user_id: alice.user_id,
+                username: "wallet_alice".into(),
+                plan: "stars:500".into(),
+                amount: "5.00".into(),
+                original_amount: Some("5.00".into()),
+                is_admin_order: false,
+                status: "PENDING".into(),
+                platform: "app".into(),
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            })
+            .unwrap();
+        state
+            .db
             .fulfill_order_membership("WALLET_ORD_PAID", Some("TRADE_WALLET_1"))
             .unwrap();
+
+        // Inflated amount_stars MUST be rejected (prevents unlimited star minting)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/wallet/topup")
+                    .header("authorization", format!("Bearer {tok_alice}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"amount_stars": 999999, "order_id": "WALLET_ORD_PAID"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(state.db.get_wallet_balance(alice.user_id).unwrap().stars_balance, 0);
 
         // Bob cannot claim Alice's paid receipt -> 403
         let resp = app
@@ -1073,7 +1200,7 @@ mod wallet_topup_security_tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-        // Alice claims her verified paid receipt -> 200 OK
+        // Alice claims her verified paid receipt with exact matching amount -> 200 OK
         let resp = app
             .clone()
             .oneshot(

@@ -2,16 +2,31 @@
 
 mod queries;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use atproto_core::syntax::Did;
 
 use crate::error::{FeedGenError, FeedGenResult};
 use crate::math::{EMBEDDING_DIMS, decode_embedding_bytes, encode_embedding_bytes};
+
+const MAX_WAL_READERS: usize = 4;
+
+fn open_readonly_wal_connection(db_path: &Path) -> FeedGenResult<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags)?;
+    conn.execute_batch(
+        "PRAGMA query_only = ON;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -8000;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    Ok(conn)
+}
 
 /// Materialized indexed post row used by Feed Generator ranking algorithms.
 #[derive(Clone, Debug)]
@@ -44,37 +59,48 @@ pub struct ViewerItemFeedback {
     pub negative_count: i64,
 }
 
-/// Thread-safe SQLite WAL store backing [`crate::FeedGenService`].
+/// Thread-safe SQLite WAL store backing [`crate::FeedGenService`] with exclusive writer and lazy WAL readers.
 #[derive(Clone)]
 pub struct FeedGenStore {
     conn: Arc<Mutex<Connection>>,
+    readers: Option<Arc<Mutex<Vec<Connection>>>>,
+    db_path: Option<Arc<PathBuf>>,
 }
 
 impl FeedGenStore {
     /// Opens (or creates) a WAL-enabled SQLite database at `path` and initializes all tables.
     pub fn open(path: &Path) -> FeedGenResult<Self> {
-        if let Some(parent) = path.parent()
+        let is_memory = path.as_os_str() == ":memory:"
+            || path.to_string_lossy().starts_with("file::memory:");
+        if !is_memory
+            && let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)
                 .map_err(|e| FeedGenError::Internal(format!("create db dir failed: {e}")))?;
         }
-        let conn = Connection::open(path)?;
-        Self::from_connection(conn)
+        let conn = if is_memory {
+            Connection::open_in_memory()?
+        } else {
+            Connection::open(path)?
+        };
+        Self::from_connection(conn, (!is_memory).then(|| path.to_path_buf()))
     }
 
     /// Opens an in-memory SQLite database initialized with all Feed Generator tables.
     pub fn open_in_memory() -> FeedGenResult<Self> {
         let conn = Connection::open_in_memory()?;
-        Self::from_connection(conn)
+        Self::from_connection(conn, None)
     }
 
-    fn from_connection(conn: Connection) -> FeedGenResult<Self> {
+    fn from_connection(conn: Connection, db_path: Option<PathBuf>) -> FeedGenResult<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
+             PRAGMA cache_size = -8000;
+             PRAGMA temp_store = MEMORY;
 
              CREATE TABLE IF NOT EXISTS indexed_posts (
                  uri TEXT PRIMARY KEY,
@@ -99,6 +125,9 @@ impl FeedGenStore {
              CREATE INDEX IF NOT EXISTS idx_posts_indexed_cid ON indexed_posts(indexed_at_ms DESC, cid DESC);
              CREATE INDEX IF NOT EXISTS idx_posts_author_indexed ON indexed_posts(author_did, indexed_at_ms DESC);
              CREATE INDEX IF NOT EXISTS idx_posts_quote ON indexed_posts(quote_uri);
+             CREATE INDEX IF NOT EXISTS idx_posts_reply_parent ON indexed_posts(reply_parent_uri);
+             CREATE INDEX IF NOT EXISTS idx_posts_reply_root ON indexed_posts(reply_root_uri);
+             CREATE INDEX IF NOT EXISTS idx_posts_creation_indexed ON indexed_posts(is_creation_ref, indexed_at_ms DESC);
 
              CREATE TABLE IF NOT EXISTS post_likes (
                  like_uri TEXT PRIMARY KEY,
@@ -125,6 +154,7 @@ impl FeedGenStore {
                  created_at_ms INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_follows_follower ON actor_follows(follower_did, subject_did);
+             CREATE INDEX IF NOT EXISTS idx_follows_subject ON actor_follows(subject_did);
 
              CREATE TABLE IF NOT EXISTS bot_actors (
                  did TEXT PRIMARY KEY,
@@ -143,6 +173,8 @@ impl FeedGenStore {
                  tags_json TEXT NOT NULL DEFAULT '[]',
                  created_at_ms INTEGER NOT NULL
              );
+             CREATE INDEX IF NOT EXISTS idx_creation_items_author ON creation_items(author_did, created_at_ms DESC);
+             CREATE INDEX IF NOT EXISTS idx_creation_items_bot ON creation_items(bot_did);
 
              CREATE TABLE IF NOT EXISTS custom_feeds (
                  uri TEXT PRIMARY KEY,
@@ -158,6 +190,7 @@ impl FeedGenStore {
                  accepts_interactions INTEGER NOT NULL DEFAULT 1,
                  created_at_ms INTEGER NOT NULL
              );
+             CREATE INDEX IF NOT EXISTS idx_custom_feeds_pub_rkey ON custom_feeds(publisher_did, rkey);
 
              CREATE TABLE IF NOT EXISTS viewer_interactions (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -170,6 +203,7 @@ impl FeedGenStore {
                  created_at_ms INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_interactions_viewer_item ON viewer_interactions(viewer_did, item_uri);
+             CREATE INDEX IF NOT EXISTS idx_interactions_created ON viewer_interactions(created_at_ms);
 
              CREATE TABLE IF NOT EXISTS viewer_interest_vectors (
                  viewer_did TEXT PRIMARY KEY,
@@ -177,13 +211,45 @@ impl FeedGenStore {
                  updated_at_ms INTEGER NOT NULL
              );",
         )?;
+        let (readers, stored_path) = match db_path {
+            Some(path) => (
+                Some(Arc::new(Mutex::new(Vec::with_capacity(MAX_WAL_READERS)))),
+                Some(Arc::new(path)),
+            ),
+            None => (None, None),
+        };
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers,
+            db_path: stored_path,
         })
     }
 
     pub(crate) fn conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
         self.conn.lock()
+    }
+
+    pub(crate) fn with_reader<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> FeedGenResult<T>,
+    ) -> FeedGenResult<T> {
+        let (Some(pool), Some(db_path)) = (&self.readers, &self.db_path) else {
+            let conn = self.conn.lock();
+            return f(&conn);
+        };
+        let reader = pool.lock().pop();
+        let conn = match reader {
+            Some(c) => c,
+            None => open_readonly_wal_connection(db_path)?,
+        };
+        let res = f(&conn);
+        {
+            let mut guard = pool.lock();
+            if guard.len() < MAX_WAL_READERS {
+                guard.push(conn);
+            }
+        }
+        res
     }
 
     /// Upserts an indexed post and updates reply/quote materialized counters on parent/quoted posts.
@@ -483,15 +549,16 @@ impl FeedGenStore {
 
     /// Reads an indexed post's 64-dim embedding vector by AT-URI.
     pub fn get_post_embedding(&self, uri: &str) -> FeedGenResult<Option<[f32; EMBEDDING_DIMS]>> {
-        let conn = self.conn();
-        let raw: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT embedding FROM indexed_posts WHERE uri = ?1",
-                params![uri],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(raw.map(|b| decode_embedding_bytes(&b)))
+        self.with_reader(|conn| {
+            let raw: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT embedding FROM indexed_posts WHERE uri = ?1",
+                    params![uri],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(raw.map(|b| decode_embedding_bytes(&b)))
+        })
     }
 }
 

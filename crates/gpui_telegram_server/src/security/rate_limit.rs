@@ -14,12 +14,29 @@ pub struct RateLimitDecision {
     pub retry_after_secs: u64,
 }
 
-/// Memory-bounded per-IP token-bucket HTTP rate limiter.
+const MAX_RATE_LIMIT_BUCKETS: usize = 10_000;
+const STALE_BUCKET_TTL: Duration = Duration::from_secs(120);
+const SWEEP_MIN_INTERVAL: Duration = Duration::from_secs(5);
+
+struct RateLimitState {
+    buckets: HashMap<String, TokenBucket>,
+    last_sweep: Instant,
+}
+
+/// Memory-bounded per-IP token-bucket HTTP rate limiter with amortized O(1) eviction.
 #[derive(Debug)]
 pub struct IpRateLimiter {
     rps: f64,
     burst: f64,
-    buckets: Mutex<HashMap<String, TokenBucket>>,
+    state: Mutex<RateLimitState>,
+}
+
+impl std::fmt::Debug for RateLimitState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RateLimitState")
+            .field("bucket_count", &self.buckets.len())
+            .finish()
+    }
 }
 
 impl IpRateLimiter {
@@ -27,7 +44,10 @@ impl IpRateLimiter {
         Self {
             rps: rps as f64,
             burst: burst as f64,
-            buckets: Mutex::new(HashMap::new()),
+            state: Mutex::new(RateLimitState {
+                buckets: HashMap::new(),
+                last_sweep: Instant::now(),
+            }),
         }
     }
 
@@ -44,18 +64,33 @@ impl IpRateLimiter {
         }
 
         let now = Instant::now();
-        let mut map = self.buckets.lock();
+        let mut st = self.state.lock();
 
-        // Bound memory against spoofed-IP floods by pruning stale buckets
-        if map.len() > 10_000 {
-            let cutoff = Duration::from_secs(120);
-            map.retain(|_, b| now.saturating_duration_since(b.last_refill) < cutoff);
+        // Amortized periodic sweep: never run O(N) retain on every request under flood.
+        if st.buckets.len() >= MAX_RATE_LIMIT_BUCKETS
+            && now.saturating_duration_since(st.last_sweep) >= SWEEP_MIN_INTERVAL
+        {
+            st.buckets
+                .retain(|_, b| now.saturating_duration_since(b.last_sweep_refill()) < STALE_BUCKET_TTL);
+            st.last_sweep = now;
         }
 
-        let bucket = map.entry(key.to_string()).or_insert_with(|| TokenBucket {
-            tokens: self.burst,
-            last_refill: now,
-        });
+        // Hard memory cap: if all 10k buckets are hot within the TTL window and key is brand-new,
+        // shed new keys cleanly with 429 instead of growing memory unboundedly or scanning O(N).
+        if st.buckets.len() >= MAX_RATE_LIMIT_BUCKETS && !st.buckets.contains_key(key) {
+            return RateLimitDecision {
+                allowed: false,
+                retry_after_secs: 1,
+            };
+        }
+
+        let bucket = st
+            .buckets
+            .entry(key.to_string())
+            .or_insert_with(|| TokenBucket {
+                tokens: self.burst,
+                last_refill: now,
+            });
 
         let elapsed = now.saturating_duration_since(bucket.last_refill).as_secs_f64();
         if elapsed > 0.0 {
@@ -77,5 +112,12 @@ impl IpRateLimiter {
                 retry_after_secs: wait_secs,
             }
         }
+    }
+}
+
+impl TokenBucket {
+    #[inline]
+    fn last_sweep_refill(&self) -> Instant {
+        self.last_refill
     }
 }

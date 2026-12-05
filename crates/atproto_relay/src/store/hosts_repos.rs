@@ -58,17 +58,18 @@ impl RelayStore {
 
     /// Fetches a single upstream PDS host record by normalized hostname.
     pub fn get_host(&self, hostname: &str) -> RelayResult<Option<HostRecord>> {
-        let conn = self.conn.lock();
-        let row = conn
-            .query_row(
-                "SELECT hostname, status, trusted, last_seq, per_sec_limit, per_hour_limit, per_day_limit,
-                        account_count, created_at, updated_at
-                 FROM hosts WHERE hostname = ?1",
-                params![hostname],
-                row_to_host,
-            )
-            .optional()?;
-        Ok(row)
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT hostname, status, trusted, last_seq, per_sec_limit, per_hour_limit, per_day_limit,
+                            account_count, created_at, updated_at
+                     FROM hosts WHERE hostname = ?1",
+                    params![hostname],
+                    row_to_host,
+                )
+                .optional()?;
+            Ok(row)
+        })
     }
 
     /// Lists hosts with optional cursor pagination (`hostname > cursor`).
@@ -79,36 +80,37 @@ impl RelayStore {
     ) -> RelayResult<(Vec<HostRecord>, Option<String>)> {
         let page_limit = limit.clamp(1, 1000);
         let fetch = (page_limit + 1) as i64;
-        let conn = self.conn.lock();
-        let mut out = Vec::new();
-        if let Some(cur) = cursor {
-            let mut stmt = conn.prepare(
-                "SELECT hostname, status, trusted, last_seq, per_sec_limit, per_hour_limit, per_day_limit,
-                        account_count, created_at, updated_at
-                 FROM hosts WHERE hostname > ?1 ORDER BY hostname ASC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![cur, fetch], row_to_host)?;
-            for r in rows {
-                out.push(r?);
+        self.with_reader(|conn| {
+            let mut out = Vec::new();
+            if let Some(cur) = cursor {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT hostname, status, trusted, last_seq, per_sec_limit, per_hour_limit, per_day_limit,
+                            account_count, created_at, updated_at
+                     FROM hosts WHERE hostname > ?1 ORDER BY hostname ASC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![cur, fetch], row_to_host)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            } else {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT hostname, status, trusted, last_seq, per_sec_limit, per_hour_limit, per_day_limit,
+                            account_count, created_at, updated_at
+                     FROM hosts ORDER BY hostname ASC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![fetch], row_to_host)?;
+                for r in rows {
+                    out.push(r?);
+                }
             }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT hostname, status, trusted, last_seq, per_sec_limit, per_hour_limit, per_day_limit,
-                        account_count, created_at, updated_at
-                 FROM hosts ORDER BY hostname ASC LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![fetch], row_to_host)?;
-            for r in rows {
-                out.push(r?);
-            }
-        }
-        let next_cursor = if out.len() > page_limit {
-            out.truncate(page_limit);
-            out.last().map(|h| h.hostname.clone())
-        } else {
-            None
-        };
-        Ok((out, next_cursor))
+            let next_cursor = if out.len() > page_limit {
+                out.truncate(page_limit);
+                out.last().map(|h| h.hostname.clone())
+            } else {
+                None
+            };
+            Ok((out, next_cursor))
+        })
     }
 
     /// Updates host status (`active`, `idle`, `offline`, `throttled`, `banned`).
@@ -160,23 +162,25 @@ impl RelayStore {
 
     /// Counts all registered hosts for Prometheus metrics.
     pub fn count_hosts(&self) -> RelayResult<u64> {
-        let conn = self.conn.lock();
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM hosts", [], |r| r.get(0))?;
-        Ok(count.max(0) as u64)
+        self.with_reader(|conn| {
+            let count: i64 = conn.query_row("SELECT COUNT(*) FROM hosts", [], |r| r.get(0))?;
+            Ok(count.max(0) as u64)
+        })
     }
 
     /// Fetches a tracked repository record by DID.
     pub fn get_repo(&self, did: &Did) -> RelayResult<Option<RepoRecord>> {
-        let conn = self.conn.lock();
-        let row = conn
-            .query_row(
-                "SELECT did, host, handle, active, status, rev, commit_cid, data_cid, did_doc_json, updated_at
-                 FROM repos WHERE did = ?1",
-                params![did.as_str()],
-                row_to_repo,
-            )
-            .optional()?;
-        Ok(row)
+        self.with_reader(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT did, host, handle, active, status, rev, commit_cid, data_cid, did_doc_json, updated_at
+                     FROM repos WHERE did = ?1",
+                    params![did.as_str()],
+                    row_to_repo,
+                )
+                .optional()?;
+            Ok(row)
+        })
     }
 
     /// Upserts repo commit head (`rev`, `commit_cid`, `data_cid`, `did_doc_json`) and updates host `account_count`.
@@ -283,36 +287,37 @@ impl RelayStore {
     ) -> RelayResult<(Vec<RepoRecord>, Option<String>)> {
         let page_limit = limit.clamp(1, 1000);
         let fetch = (page_limit + 1) as i64;
-        let conn = self.conn.lock();
-        let mut out = Vec::new();
-        if let Some(cur) = cursor {
-            let mut stmt = conn.prepare(
-                "SELECT did, host, handle, active, status, rev, commit_cid, data_cid, did_doc_json, updated_at
-                 FROM repos WHERE rev IS NOT NULL AND commit_cid IS NOT NULL AND did > ?1
-                 ORDER BY did ASC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![cur, fetch], row_to_repo)?;
-            for r in rows {
-                out.push(r?);
+        self.with_reader(|conn| {
+            let mut out = Vec::new();
+            if let Some(cur) = cursor {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT did, host, handle, active, status, rev, commit_cid, data_cid, did_doc_json, updated_at
+                     FROM repos WHERE rev IS NOT NULL AND commit_cid IS NOT NULL AND did > ?1
+                     ORDER BY did ASC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![cur, fetch], row_to_repo)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            } else {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT did, host, handle, active, status, rev, commit_cid, data_cid, did_doc_json, updated_at
+                     FROM repos WHERE rev IS NOT NULL AND commit_cid IS NOT NULL
+                     ORDER BY did ASC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![fetch], row_to_repo)?;
+                for r in rows {
+                    out.push(r?);
+                }
             }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT did, host, handle, active, status, rev, commit_cid, data_cid, did_doc_json, updated_at
-                 FROM repos WHERE rev IS NOT NULL AND commit_cid IS NOT NULL
-                 ORDER BY did ASC LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![fetch], row_to_repo)?;
-            for r in rows {
-                out.push(r?);
-            }
-        }
-        let next_cursor = if out.len() > page_limit {
-            out.truncate(page_limit);
-            out.last().map(|r| r.did.as_str().to_owned())
-        } else {
-            None
-        };
-        Ok((out, next_cursor))
+            let next_cursor = if out.len() > page_limit {
+                out.truncate(page_limit);
+                out.last().map(|r| r.did.as_str().to_owned())
+            } else {
+                None
+            };
+            Ok((out, next_cursor))
+        })
     }
 
     /// Persists a cached DID document JSON string on an existing repo row if present.
@@ -328,9 +333,10 @@ impl RelayStore {
 
     /// Counts all tracked repositories for Prometheus metrics.
     pub fn count_repos(&self) -> RelayResult<u64> {
-        let conn = self.conn.lock();
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM repos", [], |r| r.get(0))?;
-        Ok(count.max(0) as u64)
+        self.with_reader(|conn| {
+            let count: i64 = conn.query_row("SELECT COUNT(*) FROM repos", [], |r| r.get(0))?;
+            Ok(count.max(0) as u64)
+        })
     }
 }
 

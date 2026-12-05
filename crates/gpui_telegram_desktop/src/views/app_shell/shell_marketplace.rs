@@ -166,29 +166,22 @@ where
     F: std::future::Future<Output = std::result::Result<T, String>> + Send + 'static,
     T: Send + 'static,
 {
-    // `McpToolHandler` is invoked synchronously (normally inside `tokio::task::spawn_blocking`),
-    // where calling `Runtime::block_on` directly would panic with "Cannot start a runtime from
-    // within a runtime". Spawning onto the existing Tokio runtime and awaiting via `sync_channel`
-    // (or falling back to a dedicated OS thread with a fresh current_thread runtime) is safe from
-    // every thread type.
-    if let Some(rt) = runtime_opt {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        rt.spawn(async move {
-            let _ = tx.send(fut.await);
-        });
-        return rx
-            .recv()
-            .map_err(|_| "Desktop MCP tool async task cancelled".to_string())?;
-    }
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| format!("Failed to construct runtime for MCP tool call: {e}"))?;
-        rt.block_on(fut)
-    })
-    .join()
-    .map_err(|_| "Desktop MCP tool worker thread panicked".to_string())?
+    // `McpToolHandler` is invoked synchronously from blocking worker threads.
+    // Dispatch onto the existing shared Tokio runtime (or current Tokio handle) without ever
+    // spinning up ad-hoc OS threads or throwaway runtimes synchronously.
+    let handle = match runtime_opt {
+        Some(rt) => rt.handle().clone(),
+        None => tokio::runtime::Handle::try_current().map_err(|_| {
+            "Desktop MCP async runtime unavailable; cannot execute tool call without an active Tokio runtime"
+                .to_string()
+        })?,
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    handle.spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+    rx.recv()
+        .map_err(|_| "Desktop MCP tool async task cancelled".to_string())?
 }
 
 fn extract_local_connector_credential(

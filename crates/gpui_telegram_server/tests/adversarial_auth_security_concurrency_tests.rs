@@ -67,7 +67,7 @@ async fn test_challenge_token_single_read_destruction_and_replay_prevention() {
     assert_eq!(pending_json["status"], "pending");
     assert!(pending_json.get("session").is_none());
 
-    // Step 3: Simulate scan to transition to completed
+    // Step 3: Verify simulate-scan is disabled (404) on production router, then complete via DB state
     let sim_req = Request::builder()
         .method("POST")
         .uri("/api/v1/auth/alipay/simulate-scan")
@@ -82,7 +82,8 @@ async fn test_challenge_token_single_read_destruction_and_replay_prevention() {
         ))
         .unwrap();
     let sim_res = app.clone().oneshot(sim_req).await.unwrap();
-    assert_eq!(sim_res.status(), StatusCode::OK);
+    assert_eq!(sim_res.status(), StatusCode::NOT_FOUND);
+    complete_alipay_attempt_for_test(&state, &attempt_id, "adversarial_user_001", "Adversary");
 
     // Step 4: First poll - MUST retrieve the token
     let poll1_req = Request::builder()
@@ -405,13 +406,7 @@ async fn test_challenge_argon2id_enforcement_and_zero_password_hash_leakage() {
     let alipay_start_json: Value = serde_json::from_slice(&alipay_start_body).unwrap();
     let attempt_id = alipay_start_json["attempt_id"].as_str().unwrap();
 
-    let scan_req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/alipay/simulate-scan")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "attempt_id": attempt_id }).to_string()))
-        .unwrap();
-    let _ = app.clone().oneshot(scan_req).await.unwrap();
+    complete_alipay_attempt_for_test(&state, attempt_id, "mock_alipay_user_1001", "支付宝测试用户");
 
     let poll_req = Request::builder()
         .method("GET")
@@ -422,6 +417,32 @@ async fn test_challenge_argon2id_enforcement_and_zero_password_hash_leakage() {
     let poll_body = to_bytes(poll_res.into_body(), usize::MAX).await.unwrap();
     let poll_json: Value = serde_json::from_slice(&poll_body).unwrap();
     assert_no_hash_leakage(&poll_json, "GET /api/v1/auth/alipay/poll/:attempt_id");
+}
+
+fn complete_alipay_attempt_for_test(
+    state: &AppState,
+    attempt_id: &str,
+    alipay_user_id: &str,
+    nickname: &str,
+) {
+    let (user, session, token) = state.session_manager.login_or_register_alipay(
+        alipay_user_id,
+        nickname,
+        None,
+        "GPUI Desktop Client",
+    );
+    let session_json = json!({
+        "user_id": user.user_id.raw(),
+        "username": user.username,
+        "first_name": user.first_name,
+        "session_id": session.session_id,
+        "token": token,
+        "expires_at": session.expires_at
+    });
+    state
+        .db
+        .complete_oauth_attempt(attempt_id, &session_json.to_string())
+        .expect("complete oauth attempt for test");
 }
 
 fn assert_no_hash_leakage(val: &Value, context: &str) {
@@ -476,22 +497,8 @@ async fn test_challenge_100_concurrent_polls_race_condition() {
     let start_json: Value = serde_json::from_slice(&start_body).unwrap();
     let attempt_id = start_json["attempt_id"].as_str().unwrap().to_string();
 
-    // 2. Transition attempt to completed
-    let sim_req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/alipay/simulate-scan")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({
-                "attempt_id": attempt_id,
-                "mock_alipay_user_id": "concurrent_alipay_100",
-                "mock_nickname": "Concurrent Winner"
-            })
-            .to_string(),
-        ))
-        .unwrap();
-    let sim_res = app.clone().oneshot(sim_req).await.unwrap();
-    assert_eq!(sim_res.status(), StatusCode::OK);
+    // 2. Transition attempt to completed via server state (simulate-scan is disabled in prod)
+    complete_alipay_attempt_for_test(&state, &attempt_id, "concurrent_alipay_100", "Concurrent Winner");
 
     // 3. Fire 100 concurrent poll requests using a synchronized barrier
     const CONCURRENCY: usize = 100;

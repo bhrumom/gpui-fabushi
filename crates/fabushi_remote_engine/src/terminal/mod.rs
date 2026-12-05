@@ -173,21 +173,22 @@ impl PtySessionHandle {
     }
 
     fn effective_size(&self) -> Option<(u16, u16)> {
-        if let Some((_, c)) = self
-            .attached
-            .iter()
-            .find(|(_, st)| st.is_remote && !st.ignore_size && st.cols.is_some() && st.rows.is_some())
-        {
-            return Some((c.cols.unwrap(), c.rows.unwrap()));
+        if let Some(size) = self.attached.values().find_map(|st| {
+            if st.is_remote && !st.ignore_size {
+                st.cols.zip(st.rows)
+            } else {
+                None
+            }
+        }) {
+            return Some(size);
         }
-        if let Some((_, c)) = self
-            .attached
-            .iter()
-            .find(|(_, st)| !st.ignore_size && st.cols.is_some() && st.rows.is_some())
-        {
-            return Some((c.cols.unwrap(), c.rows.unwrap()));
-        }
-        None
+        self.attached.values().find_map(|st| {
+            if !st.ignore_size {
+                st.cols.zip(st.rows)
+            } else {
+                None
+            }
+        })
     }
 
     fn read_since(&self, since_offset: u64) -> (u64, Vec<u8>, bool) {
@@ -573,6 +574,7 @@ impl PtyMuxServer {
 
         self.write_input(name_or_id, script.as_bytes())?;
 
+        const MAX_EXEC_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
         let deadline = tokio::time::Instant::now()
             + std::time::Duration::from_millis(timeout_ms.max(100));
         let mut collected = String::new();
@@ -588,6 +590,14 @@ impl PtyMuxServer {
             match tokio::time::timeout(remaining, rx.recv()).await {
                 Ok(Ok(chunk)) => {
                     collected.push_str(&String::from_utf8_lossy(&chunk));
+                    if collected.len() > MAX_EXEC_OUTPUT_BYTES {
+                        let excess = collected.len() - MAX_EXEC_OUTPUT_BYTES;
+                        let mut cut = excess;
+                        while cut < collected.len() && !collected.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        collected.drain(..cut);
+                    }
                     let normalized = normalize_pty_output(&collected);
                     if let Some(pos) = normalized.find(&sentinel_prefix) {
                         let after = &normalized[pos + sentinel_prefix.len()..];

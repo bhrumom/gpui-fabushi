@@ -4,14 +4,15 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::backend::{
     ActionOutcome, BrowserHealthReport, BrowserHealthState, BrowserPerformanceMetrics,
@@ -35,6 +36,17 @@ use crate::types::{
 /// How long an agent-driven CEF tab stays unthrottled after its last CDP command before
 /// automatically releasing back to hidden/throttled (1 FPS) mode if the browser pane is closed.
 const AGENT_UNTHROTTLED_IDLE_LEASE: Duration = Duration::from_secs(6);
+
+/// Awaits the next `watch` notification before `deadline`, returning `false` on timeout or closure.
+async fn wait_watch_until(rx: &mut watch::Receiver<u64>, deadline: Instant) -> bool {
+    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+        return false;
+    };
+    if rem.is_zero() {
+        return false;
+    }
+    matches!(tokio::time::timeout(rem, rx.changed()).await, Ok(Ok(())))
+}
 
 /// Implements [`CdpTransport`] by forwarding CDP commands over [`CefEngineHost`]'s Unix socket,
 /// translating methods that `apps/browser-engine` handles natively (navigation, history, viewport
@@ -89,14 +101,14 @@ impl CefEngineCdpTransport {
         prev_doc: u64,
         prev_url: &str,
         timeout: Duration,
+        mut state_rx: watch::Receiver<u64>,
     ) -> Result<String, BotBrowserError> {
         if target_url.eq_ignore_ascii_case("about:blank") || !self.host.is_connected() {
             return Ok(target_url.to_owned());
         }
         let deadline = Instant::now() + timeout;
-        // Brief yield so CEF receives `HostMsg::Navigate` and updates `loading` / `url`.
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        while Instant::now() < deadline {
+        loop {
+            let _ = state_rx.borrow_and_update();
             if let Some(tab) = self.host.tab(self.tab_id) {
                 if let Some(refusal) = tab.prompts.refusal {
                     return Err(BotBrowserError::Cdp(format!(
@@ -122,7 +134,9 @@ impl CefEngineCdpTransport {
                     return Ok(tab.url);
                 }
             }
-            tokio::time::sleep(Duration::from_millis(45)).await;
+            if !wait_watch_until(&mut state_rx, deadline).await {
+                break;
+            }
         }
         if let Some(tab) = self.host.tab(self.tab_id) {
             let doc_committed = if prev_doc > 0 {
@@ -141,20 +155,47 @@ impl CefEngineCdpTransport {
 
     async fn capture_surface_png_fallback(&self, wait_ms: u64) -> Option<Vec<u8>> {
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        let mut state_rx = self.host.subscribe_state();
         loop {
+            let _ = state_rx.borrow_and_update();
             if let Some(surface) = self.host.tab_surface(self.tab_id) {
-                if let Some(frame) = surface.latest() {
-                    if let Ok(png) = frame.to_png_bytes() {
-                        if !png.is_empty() {
-                            return Some(png);
+                let mut frame_rx = surface.subscribe_frames();
+                loop {
+                    let _ = frame_rx.borrow_and_update();
+                    if let Some(frame) = surface.latest() {
+                        if let Ok(png) = frame.to_png_bytes() {
+                            if !png.is_empty() {
+                                return Some(png);
+                            }
                         }
                     }
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        return None;
+                    };
+                    if rem.is_zero() {
+                        return None;
+                    }
+                    let surface_replaced = tokio::select! {
+                        res = tokio::time::timeout(rem, frame_rx.changed()) => {
+                            match res {
+                                Ok(Ok(())) => false,
+                                Ok(Err(_)) | Err(_) => return None,
+                            }
+                        }
+                        res = state_rx.changed() => {
+                            match res {
+                                Ok(()) => true,
+                                Err(_) => return None,
+                            }
+                        }
+                    };
+                    if surface_replaced {
+                        break;
+                    }
                 }
-            }
-            if Instant::now() >= deadline {
+            } else if !wait_watch_until(&mut state_rx, deadline).await {
                 return None;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 }
@@ -309,6 +350,7 @@ impl CdpTransport for CefEngineCdpTransport {
             let _ = self.host.respawn_tab(self.tab_id, None);
         }
         self.bump_unthrottled_lease(true);
+        let state_rx = self.host.subscribe_state();
         let (prev_doc, prev_url) = self
             .host
             .tab(self.tab_id)
@@ -319,7 +361,13 @@ impl CdpTransport for CefEngineCdpTransport {
             .navigate(self.tab_id, url, false)
             .map_err(|code| BotBrowserError::Cdp(format!("navigation refused: {code}")))?;
         let final_url = self
-            .wait_for_navigation_settle(&target, prev_doc, &prev_url, Duration::from_secs(15))
+            .wait_for_navigation_settle(
+                &target,
+                prev_doc,
+                &prev_url,
+                Duration::from_secs(15),
+                state_rx,
+            )
             .await?;
         Ok(json!({ "frameId": "main", "url": final_url }))
     }
@@ -329,15 +377,18 @@ impl CdpTransport for CefEngineCdpTransport {
             let _ = self.host.respawn_tab(self.tab_id, None);
         }
         self.bump_unthrottled_lease(true);
+        let mut state_rx = self.host.subscribe_state();
         self.host.reload(self.tab_id, ignore_cache);
         if self.host.is_connected() {
             let deadline = Instant::now() + Duration::from_secs(10);
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            while Instant::now() < deadline {
+            loop {
+                let _ = state_rx.borrow_and_update();
                 if self.host.tab(self.tab_id).is_none_or(|t| !t.loading) {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                if !wait_watch_until(&mut state_rx, deadline).await {
+                    break;
+                }
             }
         }
         Ok(json!({}))
@@ -528,20 +579,27 @@ impl CefEngineBackend {
         self.cdp_delegate.host_facts()
     }
 
-    async fn wait_for_cef_history_settle(&self, prev_doc: u64, prev_url: &str) {
+    async fn wait_for_cef_history_settle(
+        &self,
+        prev_doc: u64,
+        prev_url: &str,
+        mut state_rx: watch::Receiver<u64>,
+    ) {
         if !self.host.is_connected() {
             return;
         }
         let deadline = Instant::now() + Duration::from_secs(2);
-        tokio::time::sleep(Duration::from_millis(45)).await;
-        while Instant::now() < deadline {
+        loop {
+            let _ = state_rx.borrow_and_update();
             if let Some(tab) = self.host.tab(self.tab_id) {
                 let changed = tab.document != prev_doc || tab.url != prev_url;
                 if !tab.loading && changed {
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            if !wait_watch_until(&mut state_rx, deadline).await {
+                break;
+            }
         }
     }
 
@@ -676,6 +734,7 @@ impl BrowserSessionBackend for CefEngineBackend {
                 return Err(err);
             }
         }
+        let mut state_rx = self.host.subscribe_state();
         let (prev_doc, prev_url) = self
             .host
             .tab(self.tab_id)
@@ -692,9 +751,8 @@ impl BrowserSessionBackend for CefEngineBackend {
         if canonical_url.eq_ignore_ascii_case("about:blank") {
             resolved_tab = Some(("about:blank".to_string(), String::new()));
         } else {
-            // Brief yield so CEF receives `HostMsg::Navigate` and increments `document`/`loading`.
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            while Instant::now() < deadline {
+            loop {
+                let _ = state_rx.borrow_and_update();
                 if let Some(tab) = self.host.tab(self.tab_id) {
                     if let Some(refusal) = tab.prompts.refusal {
                         return Err(BotBrowserError::Cdp(format!(
@@ -719,7 +777,9 @@ impl BrowserSessionBackend for CefEngineBackend {
                         break;
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                if !wait_watch_until(&mut state_rx, deadline).await {
+                    break;
+                }
             }
         }
 
@@ -729,12 +789,10 @@ impl BrowserSessionBackend for CefEngineBackend {
                 // Fail-Closed: if the new document never committed (e.g., stale pre-nav TabUpdate
                 // or hung redirect), check whether a newly committed document has a non-empty URL;
                 // otherwise reset to about:blank and wipe uploads/.
-                let tab = self.host.tab(self.tab_id);
-                let committed = tab
-                    .as_ref()
-                    .is_some_and(|t| (prev_doc == 0 || t.document > prev_doc) && !t.url.trim().is_empty());
-                if committed {
-                    let t = tab.unwrap();
+                let committed_tab = self.host.tab(self.tab_id).filter(|t| {
+                    (prev_doc == 0 || t.document > prev_doc) && !t.url.trim().is_empty()
+                });
+                if let Some(t) = committed_tab {
                     (t.url, t.title)
                 } else {
                     let _ = self.host.navigate(self.tab_id, "about:blank", false);
@@ -808,36 +866,42 @@ impl BrowserSessionBackend for CefEngineBackend {
     }
 
     async fn go_back(&self) -> Result<(), BotBrowserError> {
+        let state_rx = self.host.subscribe_state();
         let (prev_doc, prev_url) = self
             .host
             .tab(self.tab_id)
             .map(|t| (t.document, t.url))
             .unwrap_or((0, String::new()));
         self.host.back(self.tab_id);
-        self.wait_for_cef_history_settle(prev_doc, &prev_url).await;
+        self.wait_for_cef_history_settle(prev_doc, &prev_url, state_rx)
+            .await;
         self.enforce_cef_post_action_origin_policy("go_back").await
     }
 
     async fn go_forward(&self) -> Result<(), BotBrowserError> {
+        let state_rx = self.host.subscribe_state();
         let (prev_doc, prev_url) = self
             .host
             .tab(self.tab_id)
             .map(|t| (t.document, t.url))
             .unwrap_or((0, String::new()));
         self.host.forward(self.tab_id);
-        self.wait_for_cef_history_settle(prev_doc, &prev_url).await;
+        self.wait_for_cef_history_settle(prev_doc, &prev_url, state_rx)
+            .await;
         self.enforce_cef_post_action_origin_policy("go_forward")
             .await
     }
 
     async fn reload(&self) -> Result<(), BotBrowserError> {
+        let state_rx = self.host.subscribe_state();
         let (prev_doc, prev_url) = self
             .host
             .tab(self.tab_id)
             .map(|t| (t.document, t.url))
             .unwrap_or((0, String::new()));
         self.host.reload(self.tab_id, false);
-        self.wait_for_cef_history_settle(prev_doc, &prev_url).await;
+        self.wait_for_cef_history_settle(prev_doc, &prev_url, state_rx)
+            .await;
         self.enforce_cef_post_action_origin_policy("reload").await
     }
 
@@ -1278,14 +1342,17 @@ pub(crate) async fn cef_tab_recover(
         }
         "reload" | "hard_reload" => {
             let ignore_cache = normalized == "hard_reload";
+            let mut state_rx = host.subscribe_state();
             host.reload(tab_id, ignore_cache);
             let deadline = Instant::now() + Duration::from_secs(5);
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            while Instant::now() < deadline {
+            loop {
+                let _ = state_rx.borrow_and_update();
                 if host.tab(tab_id).is_none_or(|t| !t.loading) {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(60)).await;
+                if !wait_watch_until(&mut state_rx, deadline).await {
+                    break;
+                }
             }
             let report = cef_tab_health_report(host, tab_id).await;
             Ok(format!(
@@ -1299,14 +1366,17 @@ pub(crate) async fn cef_tab_recover(
                 .tab(tab_id)
                 .map(|t| t.url)
                 .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("about:blank"));
+            let mut state_rx = host.subscribe_state();
             if host.respawn_tab(tab_id, cur_url.as_deref()) {
                 let deadline = Instant::now() + Duration::from_secs(5);
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                while Instant::now() < deadline {
+                loop {
+                    let _ = state_rx.borrow_and_update();
                     if host.tab(tab_id).is_none_or(|t| !t.loading) {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    if !wait_watch_until(&mut state_rx, deadline).await {
+                        break;
+                    }
                 }
                 let report = cef_tab_health_report(host, tab_id).await;
                 Ok(format!(
@@ -1374,7 +1444,7 @@ impl CefEngineSessionFactory {
     }
 
     fn resolve_or_create_host(&self, data_dir: &Path) -> Arc<CefEngineHost> {
-        let mut guard = self.host.lock().expect("cef host mutex");
+        let mut guard = self.host.lock();
         if let Some(ref existing) = *guard {
             return Arc::clone(existing);
         }
@@ -1393,7 +1463,8 @@ impl CefEngineSessionFactory {
     /// Checks availability using the shared `CefEngineHost` (including global shared engine root)
     /// when configured, falling back to `data_dir` inspection.
     pub fn is_available_for(&self, data_dir: &Path) -> bool {
-        if let Ok(guard) = self.host.lock() {
+        {
+            let guard = self.host.lock();
             if let Some(ref existing) = *guard {
                 if existing.is_installed() {
                     return true;
@@ -1414,14 +1485,21 @@ impl SessionTransportFactory for CefEngineSessionFactory {
         _event_tx: &broadcast::Sender<BotBrowserEvent>,
     ) -> Result<Arc<dyn CdpTransport>, BotBrowserError> {
         let host = self.resolve_or_create_host(data_dir);
+        let mut state_rx = host.subscribe_state();
         let host_for_connect = Arc::clone(&host);
         tokio::task::spawn_blocking(move || host_for_connect.ensure_connected())
             .await
             .map_err(|e| BotBrowserError::SidecarStartFailed(format!("connect task join: {e}")))?
             .map_err(|f| BotBrowserError::SidecarStartFailed(f.describe(false)))?;
         let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline && !host.status().is_ready() {
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        loop {
+            let _ = state_rx.borrow_and_update();
+            if host.status().is_ready() {
+                break;
+            }
+            if !wait_watch_until(&mut state_rx, deadline).await {
+                break;
+            }
         }
         let tab_id = host.open_tab("about:blank", false, true);
         // Ensure agent-driven tabs stay awake and render live frames under `LifecycleMode::Explicit`
@@ -1440,7 +1518,6 @@ impl SessionTransportFactory for CefEngineSessionFactory {
         }
         self.session_tabs
             .lock()
-            .expect("session tabs mutex")
             .insert(session_id.to_owned(), tab_id);
         let transport = Arc::new(CefEngineCdpTransport::new(host, tab_id));
         transport.bump_unthrottled_lease(false);
@@ -1452,13 +1529,9 @@ impl SessionTransportFactory for CefEngineSessionFactory {
         session_id: &str,
         _transport: Arc<dyn CdpTransport>,
     ) -> Result<(), BotBrowserError> {
-        let removed_tab = self
-            .session_tabs
-            .lock()
-            .expect("session tabs mutex")
-            .remove(session_id);
+        let removed_tab = self.session_tabs.lock().remove(session_id);
         if let Some(tab_id) = removed_tab {
-            let host = self.host.lock().expect("cef host mutex").clone();
+            let host = self.host.lock().clone();
             if let Some(h) = host {
                 h.set_tab_unthrottled(tab_id, false);
                 h.close_tab(tab_id);

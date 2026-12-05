@@ -263,8 +263,8 @@ impl FabushiScheduler {
 
     /// Lists recorded runs for `job_id` ordered newest first.
     pub fn list_job_runs(&self, job_id: &str) -> Result<Vec<JobRunRecord>, SchedulerError> {
-        let rows = self.state_db.with_conn_mut(|conn| {
-            let mut stmt = conn.prepare(
+        let rows = self.state_db.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
                 "SELECT run_id, job_id, status, started_at_ms, finished_at_ms, error, output_json
                  FROM job_runs WHERE job_id = ?1 ORDER BY started_at_ms DESC",
             )?;
@@ -353,34 +353,74 @@ impl FabushiScheduler {
                     break;
                 }
 
-                // 1. Atomically claim and concurrently dispatch all currently due jobs.
-                let now_ms = Utc::now().timestamp_millis();
-                if let Ok(claimed) = claim_due_jobs(&state_db, &config, now_ms) {
-                    for (job, run_id) in claimed {
-                        let db_c = Arc::clone(&state_db);
-                        let exec_c = Arc::clone(&executor);
-                        let wake_c = Arc::clone(&wake);
-                        let sem_c = Arc::clone(&sem);
-                        tokio::spawn(async move {
-                            let Ok(_permit) = sem_c.acquire_owned().await else {
-                                return;
-                            };
-                            let outcome = exec_c.execute(&job, &run_id).await;
-                            let finished_ms = Utc::now().timestamp_millis();
-                            let _ = finalize_job_run(&db_c, &job, &run_id, finished_ms, outcome);
-                            wake_c.notify_one();
-                        });
+                // 1. Only claim up to currently available concurrency permits so claimed jobs
+                //    begin executing immediately and never burn their lease waiting on the semaphore.
+                let available = sem.available_permits();
+                let mut claimed_any = false;
+                let mut claim_errored = false;
+                if available > 0 {
+                    let now_ms = Utc::now().timestamp_millis();
+                    match claim_due_jobs_limited(&state_db, &config, now_ms, available) {
+                        Ok(claimed) => {
+                            claimed_any = !claimed.is_empty();
+                            for (job, run_id) in claimed {
+                                let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                                    // Should not occur because we capped SQL LIMIT to `available`,
+                                    // but guard cleanly if another permit was acquired concurrently.
+                                    let _ = finalize_job_run(
+                                        &state_db,
+                                        &job,
+                                        &run_id,
+                                        Utc::now().timestamp_millis(),
+                                        Err("concurrency permit unavailable".to_string()),
+                                    );
+                                    continue;
+                                };
+                                let db_c = Arc::clone(&state_db);
+                                let exec_c = Arc::clone(&executor);
+                                let wake_c = Arc::clone(&wake);
+                                tokio::spawn(async move {
+                                    let outcome = exec_c.execute(&job, &run_id).await;
+                                    let finished_ms = Utc::now().timestamp_millis();
+                                    let _ = finalize_job_run(&db_c, &job, &run_id, finished_ms, outcome);
+                                    // Release permit BEFORE waking the wheel so the next claim sees it.
+                                    drop(permit);
+                                    wake_c.notify_one();
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            claim_errored = true;
+                        }
                     }
                 }
 
-                // 2. Sleep until the single earliest deadline OR reactive wake/cancel (ZERO polling).
+                // 2. If all concurrency slots are busy, wait reactively for a job completion/cancel.
+                if sem.available_permits() == 0 {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = wake.notified() => continue,
+                    }
+                }
+
+                // 3. Sleep until the earliest pending deadline OR earliest active lease expiry
+                //    (so crashed/abandoned leases automatically recover without polling).
                 let earliest_ms = next_earliest_deadline_ms(&state_db).ok().flatten();
                 match earliest_ms {
                     Some(deadline_ms) => {
                         let now_after = Utc::now().timestamp_millis();
                         let wait_ms = (deadline_ms - now_after).max(0) as u64;
                         if wait_ms == 0 {
-                            tokio::task::yield_now().await;
+                            if !claimed_any || claim_errored {
+                                // Prevent 100% CPU spin when a due row failed claiming or has bad JSON.
+                                tokio::select! {
+                                    _ = cancel.cancelled() => break,
+                                    _ = wake.notified() => {},
+                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {},
+                                }
+                            } else {
+                                tokio::task::yield_now().await;
+                            }
                             continue;
                         }
                         let target = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
@@ -417,16 +457,20 @@ impl FabushiScheduler {
 
 fn next_earliest_deadline_ms(state_db: &FabushiStateDb) -> Result<Option<i64>, SchedulerError> {
     let now_ms = Utc::now().timestamp_millis();
-    let res = state_db.with_conn_mut(|conn| {
-        let next: Option<i64> = conn
-            .query_row(
-                "SELECT MIN(next_run_at_ms) FROM scheduled_jobs
-                 WHERE enabled = 1
-                   AND next_run_at_ms IS NOT NULL
-                   AND (lease_until_ms IS NULL OR lease_until_ms <= ?1)",
-                params![now_ms],
-                |row| row.get::<_, Option<i64>>(0),
-            )
+    let res = state_db.with_reader(|conn| {
+        let mut stmt = conn.prepare_cached(
+            "SELECT MIN(
+                CASE
+                    WHEN lease_until_ms IS NOT NULL AND lease_until_ms > ?1 THEN lease_until_ms
+                    ELSE next_run_at_ms
+                END
+             )
+             FROM scheduled_jobs
+             WHERE enabled = 1
+               AND next_run_at_ms IS NOT NULL",
+        )?;
+        let next: Option<i64> = stmt
+            .query_row(params![now_ms], |row| row.get::<_, Option<i64>>(0))
             .optional()?
             .flatten();
         Ok(next)
@@ -434,11 +478,24 @@ fn next_earliest_deadline_ms(state_db: &FabushiStateDb) -> Result<Option<i64>, S
     Ok(res)
 }
 
+#[cfg(test)]
 fn claim_due_jobs(
     state_db: &FabushiStateDb,
     config: &SchedulerConfig,
     now_ms: i64,
 ) -> Result<Vec<(ScheduledJob, String)>, SchedulerError> {
+    claim_due_jobs_limited(state_db, config, now_ms, config.max_concurrent_jobs.max(1))
+}
+
+fn claim_due_jobs_limited(
+    state_db: &FabushiStateDb,
+    config: &SchedulerConfig,
+    now_ms: i64,
+    limit: usize,
+) -> Result<Vec<(ScheduledJob, String)>, SchedulerError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let lease_until_ms = now_ms.saturating_add(config.lease_ttl_ms.max(1_000));
     let now_iso = Utc::now().to_rfc3339();
 
@@ -446,16 +503,17 @@ fn claim_due_jobs(
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut raw_due = Vec::new();
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT job_id, name, schedule_json, payload_json, next_run_at_ms
                  FROM scheduled_jobs
                  WHERE enabled = 1
                    AND next_run_at_ms IS NOT NULL
                    AND next_run_at_ms <= ?1
                    AND (lease_until_ms IS NULL OR lease_until_ms <= ?1)
-                 ORDER BY next_run_at_ms ASC",
+                 ORDER BY next_run_at_ms ASC
+                 LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![now_ms], |r| {
+            let rows = stmt.query_map(params![now_ms, limit as i64], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -475,17 +533,21 @@ fn claim_due_jobs(
                 continue;
             };
             let run_id = format!("jrun_{}", Uuid::new_v4().simple());
-            tx.execute(
-                "UPDATE scheduled_jobs
-                 SET lease_owner = ?2, lease_until_ms = ?3, updated_at = ?4
-                 WHERE job_id = ?1",
-                params![job_id, config.instance_id, lease_until_ms, now_iso],
-            )?;
-            tx.execute(
-                "INSERT INTO job_runs (run_id, job_id, status, started_at_ms, finished_at_ms, error, output_json)
-                 VALUES (?1, ?2, 'running', ?3, NULL, NULL, NULL)",
-                params![run_id, job_id, now_ms],
-            )?;
+            {
+                let mut upd = tx.prepare_cached(
+                    "UPDATE scheduled_jobs
+                     SET lease_owner = ?2, lease_until_ms = ?3, updated_at = ?4
+                     WHERE job_id = ?1",
+                )?;
+                upd.execute(params![job_id, config.instance_id, lease_until_ms, now_iso])?;
+            }
+            {
+                let mut ins = tx.prepare_cached(
+                    "INSERT INTO job_runs (run_id, job_id, status, started_at_ms, finished_at_ms, error, output_json)
+                     VALUES (?1, ?2, 'running', ?3, NULL, NULL, NULL)",
+                )?;
+                ins.execute(params![run_id, job_id, now_ms])?;
+            }
             claimed.push((
                 ScheduledJob {
                     job_id,
@@ -529,18 +591,22 @@ fn finalize_job_run(
 
     state_db.with_conn_mut(|conn| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE job_runs
-             SET status = ?2, finished_at_ms = ?3, error = ?4, output_json = ?5
-             WHERE run_id = ?1",
-            params![run_id, status_str, finished_ms, error_opt, output_opt],
-        )?;
-        tx.execute(
-            "UPDATE scheduled_jobs
-             SET enabled = ?2, next_run_at_ms = ?3, lease_owner = NULL, lease_until_ms = NULL, updated_at = ?4
-             WHERE job_id = ?1",
-            params![job.job_id, enabled_after, following_run, now_iso],
-        )?;
+        {
+            let mut upd_run = tx.prepare_cached(
+                "UPDATE job_runs
+                 SET status = ?2, finished_at_ms = ?3, error = ?4, output_json = ?5
+                 WHERE run_id = ?1",
+            )?;
+            upd_run.execute(params![run_id, status_str, finished_ms, error_opt, output_opt])?;
+        }
+        {
+            let mut upd_job = tx.prepare_cached(
+                "UPDATE scheduled_jobs
+                 SET enabled = ?2, next_run_at_ms = ?3, lease_owner = NULL, lease_until_ms = NULL, updated_at = ?4
+                 WHERE job_id = ?1",
+            )?;
+            upd_job.execute(params![job.job_id, enabled_after, following_run, now_iso])?;
+        }
         tx.commit()?;
         Ok(())
     })?;

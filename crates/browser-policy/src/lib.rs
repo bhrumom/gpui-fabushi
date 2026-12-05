@@ -17,6 +17,7 @@
 #![cfg_attr(not(target_arch = "wasm32"), deny(unsafe_code))]
 
 mod app_links;
+pub mod design_mode;
 mod download;
 mod local_fs;
 mod local_path;
@@ -28,6 +29,10 @@ mod workspace_root;
 pub use app_links::{
     AppSchemeAction, AppSchemeSource, classify_app_link, is_confirmed_app_scheme_url,
     is_page_only_app_scheme, is_safe_os_external_url, is_strict_rfc3986_uri,
+};
+pub use design_mode::{
+    DesignCaptureContract, DesignDiffMode, DesignModeError, DesignModeSpec, DesignOverlaySpec,
+    DesignPin, DesignSourceMapRef, DesignViewport,
 };
 pub use download::{
     MAX_DOWNLOAD_NAME_CHARS, download_url_allowed, is_bidi_control, is_dangerous_download,

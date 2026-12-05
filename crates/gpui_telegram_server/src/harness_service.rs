@@ -324,8 +324,18 @@ impl FabushiHarnessService {
         added
     }
 
-    /// Returns a strictly account-isolated core agent instance for `user_id`.
-    pub fn agent_for_user(
+    /// Returns the isolated per-user workspace root directory under `bootstrap.workspace_root`.
+    pub fn user_workspace_root(&self, user_id: UserId) -> PathBuf {
+        self.bootstrap
+            .workspace_root
+            .join("users")
+            .join(format!("u_{}", user_id.0))
+    }
+
+    /// Returns a strictly account-isolated core agent instance for `user_id`, failing cleanly with
+    /// HTTP 503 instead of panicking or silently falling back to an ephemeral in-memory core.
+    /// Disk/SQLite initialization happens OUTSIDE the `RwLock::write()` lock to avoid blocking other users.
+    pub fn try_agent_for_user(
         &self,
         user_id: UserId,
         default_model: &str,
@@ -333,53 +343,85 @@ impl FabushiHarnessService {
         db: Arc<crate::db::ServerDatabase>,
         permission_dock: Arc<gpui_telegram_agent::ToolPermissionDock>,
         mcp_registry: Arc<std::sync::RwLock<gpui_telegram_agent::McpRegistry>>,
-    ) -> Arc<gpui_telegram_agent::hermes::HermesEngine> {
+    ) -> Result<Arc<gpui_telegram_agent::hermes::HermesEngine>, Response> {
+        const MAX_CACHED_USER_AGENTS: usize = 256;
         if let Some(existing) = self.user_agents.read().get(&user_id.0) {
-            return Arc::clone(existing);
+            return Ok(Arc::clone(existing));
         }
-        let mut guard = self.user_agents.write();
-        if let Some(existing) = guard.get(&user_id.0) {
-            return Arc::clone(existing);
-        }
-        let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let data_dir = self.bootstrap.agent_users_root.as_ref().map(|root| {
-            let dir = root.join(format!("user_{}", user_id.0)).join("core");
-            let _ = std::fs::create_dir_all(&dir);
-            dir
-        });
+
+        // Confine each tenant strictly to its own workspace root (never server current_dir()).
+        let workspace_root = self.user_workspace_root(user_id);
+        std::fs::create_dir_all(&workspace_root).map_err(|e| {
+            crate::routes::err_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "agent_core_unavailable",
+                &format!("Failed to prepare isolated workspace for user {}: {e}", user_id.0),
+            )
+        })?;
+        let data_dir = match self.bootstrap.agent_users_root.as_ref() {
+            Some(root) => {
+                let dir = root.join(format!("user_{}", user_id.0)).join("core");
+                std::fs::create_dir_all(&dir).map_err(|e| {
+                    crate::routes::err_resp(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "agent_core_unavailable",
+                        &format!("Failed to prepare agent data dir for user {}: {e}", user_id.0),
+                    )
+                })?;
+                Some(dir)
+            }
+            None => None,
+        };
         let cfg = gpui_telegram_agent::hermes::HermesEngineConfig {
             workspace_root,
             data_dir,
             default_model: default_model.to_string(),
             ..Default::default()
         };
-        let engine = Arc::new(
-            gpui_telegram_agent::hermes::HermesEngine::new(cfg)
-                .or_else(|_| gpui_telegram_agent::hermes::HermesEngine::in_memory())
-                .expect("Failed to initialize user-isolated Fabushi agent core"),
-        );
+        let created = gpui_telegram_agent::hermes::HermesEngine::new(cfg).map_err(|e| {
+            tracing::error!(user_id = user_id.0, error = %e, "Failed to initialize user-isolated Fabushi agent core");
+            crate::routes::err_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "agent_core_unavailable",
+                &format!("Failed to initialize user-isolated agent core: {e}"),
+            )
+        })?;
+        let engine = Arc::new(created);
         engine.set_bound_agent_id(format!("user_{}_core", user_id.0));
         engine.set_computer_provider(computers);
         engine.set_agentic_backend(db);
         engine.set_permission_dock(permission_dock);
         engine.set_shared_mcp_registry(mcp_registry);
+
+        let mut guard = self.user_agents.write();
+        if let Some(existing) = guard.get(&user_id.0) {
+            return Ok(Arc::clone(existing));
+        }
+        if guard.len() >= MAX_CACHED_USER_AGENTS {
+            if let Some(evict_key) = guard
+                .iter()
+                .find(|(_, v)| Arc::strong_count(v) == 1)
+                .map(|(k, _)| *k)
+                .or_else(|| guard.keys().next().copied())
+            {
+                guard.remove(&evict_key);
+            }
+        }
         guard.insert(user_id.0, Arc::clone(&engine));
-        engine
+        Ok(engine)
     }
 
     /// Returns a strictly account-isolated workspace context keyed by `user_id`, returning
     /// HTTP 500 on initialization error instead of panicking or falling back to shared state.
+    /// Filesystem and SQLite initialization happens OUTSIDE the `RwLock::write()` lock.
     pub fn try_workspace_for_user(
         &self,
         user_id: UserId,
         public_base_url: &str,
         workspace_root_override: Option<&Path>,
     ) -> Result<Arc<UserOrcaContext>, Response> {
+        const MAX_CACHED_USER_CONTEXTS: usize = 128;
         if let Some(existing) = self.user_orca_contexts.read().get(&user_id.0) {
-            return Ok(Arc::clone(existing));
-        }
-        let mut guard = self.user_orca_contexts.write();
-        if let Some(existing) = guard.get(&user_id.0) {
             return Ok(Arc::clone(existing));
         }
 
@@ -417,6 +459,21 @@ impl FabushiHarnessService {
             webhook_calls: Arc::new(RwLock::new(HashMap::new())),
             telegram_links: Arc::new(RwLock::new(HashMap::new())),
         });
+
+        let mut guard = self.user_orca_contexts.write();
+        if let Some(existing) = guard.get(&user_id.0) {
+            return Ok(Arc::clone(existing));
+        }
+        if guard.len() >= MAX_CACHED_USER_CONTEXTS {
+            if let Some(evict_key) = guard
+                .iter()
+                .find(|(_, v)| Arc::strong_count(v) == 1)
+                .map(|(k, _)| *k)
+                .or_else(|| guard.keys().next().copied())
+            {
+                guard.remove(&evict_key);
+            }
+        }
         guard.insert(user_id.0, Arc::clone(&ctx));
         Ok(ctx)
     }
@@ -459,6 +516,20 @@ impl FabushiHarnessService {
 
     pub async fn shutdown(&self) -> Result<(), String> {
         self.mcp_hub.shutdown().await;
+        let per_user_contexts: Vec<Arc<UserOrcaContext>> = {
+            let mut guard = self.user_orca_contexts.write();
+            guard.drain().map(|(_, ctx)| ctx).collect()
+        };
+        for ctx in per_user_contexts {
+            if let Err(err) = ctx.ide.shutdown().await {
+                tracing::warn!(
+                    user_id = ctx.user_id.0,
+                    error = %err,
+                    "Failed shutting down user-isolated IDE workspace"
+                );
+            }
+        }
+        self.user_agents.write().clear();
         self.default_orca_ide.shutdown().await.map_err(|e| e.to_string())
     }
 

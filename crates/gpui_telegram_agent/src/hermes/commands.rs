@@ -1446,7 +1446,8 @@ impl SlashCommandRegistry {
                 match host.export_session(format, path) {
                     Ok((filename, fmt, content)) => {
                         let preview = if content.len() > 1200 {
-                            format!("{}...\n({} bytes total)", &content[..1200], content.len())
+                            let safe = fabushi_harness::truncate_utf8_bytes(&content, 1200);
+                            format!("{safe}...\n({} bytes total)", content.len())
                         } else {
                             content.clone()
                         };

@@ -1,8 +1,6 @@
 use crate::cache::sqlite_cache::sha256_hex;
 use crate::media_transfer::store::{FileTransferRecord, FileTransferStore, TransferStatus};
-use crate::net::{
-    ChunkedUploadInitRequest, HttpClient, HttpClientError, MediaUploadCompleteResponse,
-};
+use crate::net::{ ChunkedUploadInitRequest, HttpClient, HttpClientError, MediaUploadCompleteResponse, };
 use crate::outbox::TokenProvider;
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_media::chunked_upload::{recommend_part_size, ChunkedUploadSession};
@@ -34,17 +32,11 @@ pub struct TransferControl {
 }
 
 impl TransferControl {
-    pub fn pause(&self) {
-        self.paused.store(true, Ordering::SeqCst);
-    }
+    pub fn pause(&self) { self.paused.store(true, Ordering::SeqCst); }
 
-    pub fn resume(&self) {
-        self.paused.store(false, Ordering::SeqCst);
-    }
+    pub fn resume(&self) { self.paused.store(false, Ordering::SeqCst); }
 
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-    }
+    pub fn cancel(&self) { self.cancelled.store(true, Ordering::SeqCst); }
 }
 
 pub fn index_file_chunks(
@@ -58,10 +50,7 @@ pub fn index_file_chunks(
             "Cannot upload empty 0-byte file via chunked transfer".into(),
         ));
     }
-    let part_size = part_size_override
-        .filter(|&s| s > 0)
-        .unwrap_or_else(|| recommend_part_size(total_size))
-        .max(1);
+    let part_size = part_size_override.filter(|&s| s > 0).unwrap_or_else(|| recommend_part_size(total_size)).max(1);
     let total_parts = total_size.div_ceil(part_size as u64) as u32;
 
     let mut full_hasher = Sha256::new();
@@ -80,19 +69,12 @@ pub fn index_file_chunks(
 
     let digest = full_hasher.finalize();
     let mut file_sha256 = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(&mut file_sha256, "{:02x}", b);
-    }
+    for b in digest { let _ = write!(&mut file_sha256, "{:02x}", b); }
 
     Ok((total_size, part_size, total_parts, file_sha256, chunk_hashes))
 }
 
-pub fn read_chunk_at(
-    path: &Path,
-    part_index: u32,
-    part_size: u32,
-    total_size: u64,
-) -> Result<Vec<u8>> {
+pub fn read_chunk_at(path: &Path, part_index: u32, part_size: u32, total_size: u64) -> Result<Vec<u8>> {
     let offset = (part_index as u64).saturating_mul(part_size as u64);
     if offset >= total_size {
         return Err(TelegramError::Validation(format!(
@@ -120,23 +102,13 @@ pub struct ChunkedTransferManager {
 impl std::fmt::Debug for ChunkedTransferManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChunkedTransferManager")
-            .field("default_part_size", &self.default_part_size)
-            .finish()
+            .field("default_part_size", &self.default_part_size).finish()
     }
 }
 
 impl ChunkedTransferManager {
-    pub fn new(
-        store: FileTransferStore,
-        http_client: HttpClient,
-        token_provider: TokenProvider,
-    ) -> Arc<Self> {
-        Self::new_with_session_epoch(
-            store,
-            http_client,
-            token_provider,
-            Arc::new(AtomicU64::new(0)),
-        )
+    pub fn new(store: FileTransferStore, http_client: HttpClient, token_provider: TokenProvider) -> Arc<Self> {
+        Self::new_with_session_epoch(store, http_client, token_provider, Arc::new(AtomicU64::new(0)),)
     }
 
     pub fn new_with_session_epoch(
@@ -157,49 +129,28 @@ impl ChunkedTransferManager {
         })
     }
 
-    pub fn session_epoch(&self) -> u64 {
-        self.session_epoch.load(Ordering::SeqCst)
-    }
+    pub fn session_epoch(&self) -> u64 { self.session_epoch.load(Ordering::SeqCst) }
 
-    pub fn with_default_part_size(mut self, part_size: Option<u32>) -> Self {
-        self.default_part_size = part_size;
-        self
-    }
 
-    pub fn store(&self) -> &FileTransferStore {
-        &self.store
-    }
+    pub fn store(&self) -> &FileTransferStore { &self.store }
 
-    pub fn subscribe_progress(&self) -> broadcast::Receiver<TransferProgress> {
-        self.progress_tx.subscribe()
-    }
+    pub fn subscribe_progress(&self) -> broadcast::Receiver<TransferProgress> { self.progress_tx.subscribe() }
 
     pub fn control_handle(&self, transfer_id: &str) -> TransferControl {
         let mut guard = self.controls.lock();
-        guard
-            .entry(transfer_id.to_string())
-            .or_default()
-            .clone()
+        guard.entry(transfer_id.to_string()).or_default().clone()
     }
 
-    pub fn pause_transfer(&self, transfer_id: &str) {
-        self.control_handle(transfer_id).pause();
-    }
+    pub fn pause_transfer(&self, transfer_id: &str) { self.control_handle(transfer_id).pause(); }
 
-    pub fn resume_transfer_flag(&self, transfer_id: &str) {
-        self.control_handle(transfer_id).resume();
-    }
+    pub fn resume_transfer_flag(&self, transfer_id: &str) { self.control_handle(transfer_id).resume(); }
 
-    pub fn cancel_transfer(&self, transfer_id: &str) {
-        self.control_handle(transfer_id).cancel();
-    }
+    pub fn cancel_transfer(&self, transfer_id: &str) { self.control_handle(transfer_id).cancel(); }
 
     pub fn clear_session_state(&self) {
         self.session_epoch.fetch_add(1, Ordering::SeqCst);
         let mut guard = self.controls.lock();
-        for ctl in guard.values() {
-            ctl.cancel();
-        }
+        for ctl in guard.values() { ctl.cancel(); }
         guard.clear();
         drop(guard);
         self.store.clear();
@@ -238,12 +189,7 @@ impl ChunkedTransferManager {
         if !allow_paused && control.paused.load(Ordering::SeqCst) {
             if mark_store {
                 let now_ms = chrono::Utc::now().timestamp_millis();
-                self.store.mark_status_with_error(
-                    transfer_id,
-                    TransferStatus::Paused,
-                    None,
-                    now_ms,
-                )?;
+                self.store.mark_status_with_error(transfer_id, TransferStatus::Paused, None, now_ms)?;
             }
             return Err(TelegramError::Validation("Chunked upload paused".into()));
         }
@@ -260,11 +206,8 @@ impl ChunkedTransferManager {
         let start_epoch = self.session_epoch.load(Ordering::SeqCst);
         let start_token = (self.token_provider)();
         async move {
-            let token = start_token
-                .filter(|t| !t.trim().is_empty())
-                .ok_or_else(|| {
-                    TelegramError::Auth("No active session token for chunked upload".into())
-                })?;
+            let token = start_token.filter(|t| !t.trim().is_empty())
+                .ok_or_else(|| { TelegramError::Auth("No active session token for chunked upload".into()) })?;
             self.ensure_session_epoch(start_epoch)?;
 
         let mut record = match existing_transfer_id {
@@ -310,11 +253,7 @@ impl ChunkedTransferManager {
                     if status.uploaded_parts.len() == record.total_parts as usize {
                         record.uploaded_parts = status.uploaded_parts;
                         let now_ms = chrono::Utc::now().timestamp_millis();
-                        self.store.update_uploaded_parts(
-                            &record.transfer_id,
-                            &record.uploaded_parts,
-                            now_ms,
-                        )?;
+                        self.store.update_uploaded_parts(&record.transfer_id, &record.uploaded_parts, now_ms)?;
                     }
                 }
                 Err(HttpClientError::Api { status: 404, .. }) => {
@@ -322,17 +261,8 @@ impl ChunkedTransferManager {
                     record.upload_id = None;
                     record.uploaded_parts = vec![false; record.total_parts as usize];
                     let now_ms = chrono::Utc::now().timestamp_millis();
-                    self.store.update_uploaded_parts(
-                        &record.transfer_id,
-                        &record.uploaded_parts,
-                        now_ms,
-                    )?;
-                    self.store.update_upload_session(
-                        &record.transfer_id,
-                        None,
-                        TransferStatus::Pending,
-                        now_ms,
-                    )?;
+                    self.store.update_uploaded_parts(&record.transfer_id, &record.uploaded_parts, now_ms)?;
+                    self.store.update_upload_session(&record.transfer_id, None, TransferStatus::Pending, now_ms)?;
                 }
                 Err(HttpClientError::Api { status: s, message }) if s == 400 || s == 403 => {
                     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -368,10 +298,7 @@ impl ChunkedTransferManager {
                     chunk_size: Some(record.part_size),
                     expected_sha256: Some(record.file_sha256.clone()),
                 };
-                let init_res = self
-                    .http_client
-                    .init_chunked_upload(&token, &init_req)
-                    .await;
+                let init_res = self.http_client.init_chunked_upload(&token, &init_req).await;
                 self.check_active(&control, start_epoch, false, true, &record.transfer_id)?;
                 let init_resp = match init_res {
                     Ok(resp) => resp,
@@ -380,9 +307,7 @@ impl ChunkedTransferManager {
                         let next_state = match &err {
                             HttpClientError::Api { status, .. }
                                 if matches!(status, 400 | 403 | 404) =>
-                            {
-                                TransferStatus::Failed
-                            }
+                            { TransferStatus::Failed }
                             _ => TransferStatus::Paused,
                         };
                         self.store.mark_status_with_error(
@@ -427,9 +352,7 @@ impl ChunkedTransferManager {
                 )?;
             }
 
-            let upload_id = record
-                .upload_id
-                .clone()
+            let upload_id = record.upload_id.clone()
                 .ok_or_else(|| TelegramError::Internal("Missing upload_id after init".into()))?;
 
             // Build ChunkedUploadSession view from persisted bitmask to compute missing parts
@@ -467,25 +390,18 @@ impl ChunkedTransferManager {
                 let mut uploaded = false;
                 for attempt in 0..3u32 {
                     self.check_active(&control, start_epoch, false, true, &record.transfer_id)?;
-                    let part_res = self
-                        .http_client
-                        .upload_chunk_part(&token, &upload_id, part_index, chunk.clone())
+                    let part_res = self.http_client.upload_chunk_part(&token, &upload_id, part_index, chunk.clone())
                         .await;
                     self.check_active(&control, start_epoch, false, true, &record.transfer_id)?;
                     match part_res {
-                        Ok(()) => {
-                            uploaded = true;
-                            break;
-                        }
+                        Ok(()) => { uploaded = true; break; }
                         Err(e) => {
                             let permanent = matches!(
                                 e,
                                 HttpClientError::Api { status, .. } if matches!(status, 400 | 403 | 404)
                             );
                             last_err = Some(e);
-                            if permanent || attempt == 2 {
-                                break;
-                            }
+                            if permanent || attempt == 2 { break; }
                             tokio::time::sleep(Duration::from_millis(150 * (1u64 << attempt))).await;
                             self.check_active(&control, start_epoch, false, true, &record.transfer_id)?;
                         }
@@ -505,26 +421,15 @@ impl ChunkedTransferManager {
                         record.upload_id = None;
                         record.uploaded_parts = vec![false; record.total_parts as usize];
                         let now_ms = chrono::Utc::now().timestamp_millis();
-                        self.store.update_uploaded_parts(
-                            &record.transfer_id,
-                            &record.uploaded_parts,
-                            now_ms,
-                        )?;
-                        self.store.update_upload_session(
-                            &record.transfer_id,
-                            None,
-                            TransferStatus::Pending,
-                            now_ms,
-                        )?;
+                        self.store.update_uploaded_parts(&record.transfer_id, &record.uploaded_parts, now_ms)?;
+                        self.store.update_upload_session(&record.transfer_id, None, TransferStatus::Pending, now_ms)?;
                         continue 'session_loop;
                     }
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     let next_state = match &err {
                         HttpClientError::Api { status, .. }
                             if matches!(status, 400 | 403 | 404) =>
-                        {
-                            TransferStatus::Failed
-                        }
+                        { TransferStatus::Failed }
                         _ => TransferStatus::Paused,
                     };
                     self.store.mark_status_with_error(
@@ -536,35 +441,21 @@ impl ChunkedTransferManager {
                     return Err(err.into());
                 }
 
-                if let Some(slot) = record.uploaded_parts.get_mut(part_index as usize) {
-                    *slot = true;
-                }
+                if let Some(slot) = record.uploaded_parts.get_mut(part_index as usize) { *slot = true; }
                 let now_ms = chrono::Utc::now().timestamp_millis();
-                self.store
-                    .update_uploaded_parts(&record.transfer_id, &record.uploaded_parts, now_ms)?;
+                self.store.update_uploaded_parts(&record.transfer_id, &record.uploaded_parts, now_ms)?;
                 self.emit_progress(&record, TransferStatus::InProgress);
             }
 
             self.check_active(&control, start_epoch, false, true, &record.transfer_id)?;
-            let complete_res = self
-                .http_client
-                .complete_chunked_upload(
-                    &token,
-                    &upload_id,
-                    Some(&record.filename),
-                    Some(&record.mime_type),
-                    chat_id,
-                )
+            let complete_res = self.http_client
+                .complete_chunked_upload(&token, &upload_id, Some(&record.filename), Some(&record.mime_type), chat_id)
                 .await;
             self.check_active(&control, start_epoch, false, true, &record.transfer_id)?;
             match complete_res {
                 Ok(complete_resp) => {
                     let done_ms = chrono::Utc::now().timestamp_millis();
-                    self.store.mark_completed(
-                        &record.transfer_id,
-                        &complete_resp.file_id,
-                        done_ms,
-                    )?;
+                    self.store.mark_completed(&record.transfer_id, &complete_resp.file_id, done_ms)?;
                     self.emit_progress(&record, TransferStatus::Completed);
                     return Ok(complete_resp);
                 }
@@ -575,26 +466,15 @@ impl ChunkedTransferManager {
                         record.upload_id = None;
                         record.uploaded_parts = vec![false; record.total_parts as usize];
                         let now_ms = chrono::Utc::now().timestamp_millis();
-                        self.store.update_uploaded_parts(
-                            &record.transfer_id,
-                            &record.uploaded_parts,
-                            now_ms,
-                        )?;
-                        self.store.update_upload_session(
-                            &record.transfer_id,
-                            None,
-                            TransferStatus::Pending,
-                            now_ms,
-                        )?;
+                        self.store.update_uploaded_parts(&record.transfer_id, &record.uploaded_parts, now_ms)?;
+                        self.store.update_upload_session(&record.transfer_id, None, TransferStatus::Pending, now_ms)?;
                         continue 'session_loop;
                     }
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     let next_state = match &err {
                         HttpClientError::Api { status, .. }
                             if matches!(status, 400 | 403 | 404) =>
-                        {
-                            TransferStatus::Failed
-                        }
+                        { TransferStatus::Failed }
                         _ => TransferStatus::Paused,
                     };
                     self.store.mark_status_with_error(
@@ -618,11 +498,7 @@ impl ChunkedTransferManager {
     ) -> Result<FileTransferRecord> {
         let (total_size, part_size, total_parts, file_sha256, chunk_hashes) =
             index_file_chunks(file_path, self.default_part_size)?;
-        let filename = file_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("upload.bin")
-            .to_string();
+        let filename = file_path.file_name().and_then(|s| s.to_str()).unwrap_or("upload.bin").to_string();
         let now_ms = chrono::Utc::now().timestamp_millis();
         let rec = FileTransferRecord {
             transfer_id,

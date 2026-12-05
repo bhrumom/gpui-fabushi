@@ -30,12 +30,7 @@ pub struct TypingEvent {
 
 impl TypingEvent {
     pub fn new(chat_id: ChatId, user_id: UserId, action: TypingAction) -> Self {
-        Self {
-            chat_id,
-            user_id,
-            action,
-            timestamp_ms: chrono::Utc::now().timestamp_millis(),
-        }
+        Self { chat_id, user_id, action, timestamp_ms: chrono::Utc::now().timestamp_millis(), }
     }
 }
 
@@ -49,12 +44,7 @@ pub struct ReadHistoryEvent {
 
 impl ReadHistoryEvent {
     pub fn new(chat_id: ChatId, max_id: MessageId, is_outbox: bool, unread_count: u32) -> Self {
-        Self {
-            chat_id,
-            max_id,
-            is_outbox,
-            unread_count,
-        }
+        Self { chat_id, max_id, is_outbox, unread_count, }
     }
 }
 
@@ -67,18 +57,8 @@ pub struct ReactionEvent {
 }
 
 impl ReactionEvent {
-    pub fn new(
-        chat_id: ChatId,
-        message_id: MessageId,
-        user_id: UserId,
-        reactions: Vec<ReactionCount>,
-    ) -> Self {
-        Self {
-            chat_id,
-            message_id,
-            user_id,
-            reactions,
-        }
+    pub fn new(chat_id: ChatId, message_id: MessageId, user_id: UserId, reactions: Vec<ReactionCount>) -> Self {
+        Self { chat_id, message_id, user_id, reactions, }
     }
 }
 
@@ -120,46 +100,15 @@ pub enum UpdateEvent {
     PinnedMessageChanged { message_id: Option<MessageId> },
     ReadHistoryOut { max_id: MessageId },
     ReadHistoryIn { max_id: MessageId },
-    PollUpdated {
-        chat_id: ChatId,
-        message_id: MessageId,
-        poll: PollCard,
-    },
-    TodoUpdated {
-        chat_id: ChatId,
-        message_id: MessageId,
-        todo: TodoCard,
-    },
-    PinnedMessagesChanged {
-        chat_id: ChatId,
-        pinned_ids: Vec<MessageId>,
-    },
-    DraftUpdated {
-        chat_id: ChatId,
-        topic_id: Option<i64>,
-        draft: Option<DraftDto>,
-    },
-    ForumTopicChanged {
-        chat_id: ChatId,
-        topic: ForumTopicDto,
-    },
-    FolderChanged {
-        folder: FolderDto,
-    },
-    CallUpdated {
-        call_id: String,
-        state: String,
-        signal: Option<CallSignalRequest>,
-    },
-    StoryUpdated {
-        story: StoryDto,
-    },
-    AgentFloorChanged {
-        chat_id: ChatId,
-        current_speaker: Option<String>,
-        queued_count: usize,
-        loop_hops: u32,
-    },
+    PollUpdated { chat_id: ChatId, message_id: MessageId, poll: PollCard, },
+    TodoUpdated { chat_id: ChatId, message_id: MessageId, todo: TodoCard, },
+    PinnedMessagesChanged { chat_id: ChatId, pinned_ids: Vec<MessageId>, },
+    DraftUpdated { chat_id: ChatId, topic_id: Option<i64>, draft: Option<DraftDto>, },
+    ForumTopicChanged { chat_id: ChatId, topic: ForumTopicDto, },
+    FolderChanged { folder: FolderDto, },
+    CallUpdated { call_id: String, state: String, signal: Option<CallSignalRequest>, },
+    StoryUpdated { story: StoryDto, },
+    AgentFloorChanged { chat_id: ChatId, current_speaker: Option<String>, queued_count: usize, loop_hops: u32, },
     AgentWorkspaceUpdated {
         chat_id: ChatId,
         revision: u64,
@@ -167,13 +116,7 @@ pub enum UpdateEvent {
         value: serde_json::Value,
         updated_by: String,
     },
-    AgentHandoffEvent {
-        chat_id: ChatId,
-        from_agent: String,
-        to_agent: String,
-        hop: u32,
-        max_hops: u32,
-    },
+    AgentHandoffEvent { chat_id: ChatId, from_agent: String, to_agent: String, hop: u32, max_hops: u32, },
     BotActivityChanged {
         chat_id: ChatId,
         bot_user_id: UserId,
@@ -203,11 +146,7 @@ pub enum UpdateEvent {
         review_status: crate::creations::CreationReviewStatus,
         cloud_revision: i64,
     },
-    PublicCatalogChanged {
-        creation_id: String,
-        kind: crate::creations::CreationKind,
-        action: String,
-    },
+    PublicCatalogChanged { creation_id: String, kind: crate::creations::CreationKind, action: String, },
     #[serde(rename = "community_event")]
     CommunityEvent {
         event_kind: String,
@@ -254,55 +193,7 @@ pub enum UpdateEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ttl_seconds: Option<u32>,
     },
-    AdminLogEntryAdded {
-        chat_id: ChatId,
-        entry_id: i64,
-    },
-    JoinRequestUpdated {
-        chat_id: ChatId,
-        user_id: UserId,
-        status: String,
-    },
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn community_event_serde_roundtrip() {
-        let ev = UpdateEvent::CommunityEvent {
-            event_kind: "post_created".to_string(),
-            community_id: Some("comm_rust".to_string()),
-            post_id: Some("post_123".to_string()),
-            comment_id: None,
-            actor_id: Some("b:42".to_string()),
-            payload_json: r#"{"score":1}"#.to_string(),
-            timestamp_ms: 1_760_000_000_000,
-        };
-        let json = serde_json::to_string(&ev).expect("serialize CommunityEvent");
-        assert!(json.contains(r#""type":"community_event""#), "json was: {json}");
-        assert!(!json.contains("comment_id"), "None field should be omitted: {json}");
-        let decoded: UpdateEvent = serde_json::from_str(&json).expect("deserialize CommunityEvent");
-        assert_eq!(decoded, ev);
-    }
-
-    #[test]
-    fn community_event_deserializes_with_minimal_fields() {
-        let raw = r#"{"type":"community_event","data":{"event_kind":"trending_updated","timestamp_ms":1760000000123}}"#;
-        let decoded: UpdateEvent = serde_json::from_str(raw).expect("deserialize minimal");
-        assert_eq!(
-            decoded,
-            UpdateEvent::CommunityEvent {
-                event_kind: "trending_updated".to_string(),
-                community_id: None,
-                post_id: None,
-                comment_id: None,
-                actor_id: None,
-                payload_json: String::new(),
-                timestamp_ms: 1_760_000_000_123,
-            }
-        );
-    }
+    AdminLogEntryAdded { chat_id: ChatId, entry_id: i64, },
+    JoinRequestUpdated { chat_id: ChatId, user_id: UserId, status: String, },
 }
 

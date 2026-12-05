@@ -1,6 +1,6 @@
 //! Pure-Rust M2 avatar physics, horizon cull, and mid-morph probes (zero GPUI dependency).
 
-use openbot_contracts::avatar::{BloubExpression, BloubParametricState, EngineShapeId};
+use crate::contracts::avatar::{BloubExpression, BloubParametricState, EngineShapeId};
 use serde::{Deserialize, Serialize};
 
 use super::bot_engine::BloubBotEngine;

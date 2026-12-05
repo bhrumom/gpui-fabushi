@@ -1,9 +1,7 @@
 //! Shared contracts, payloads, REST DTOs, and review validation for the
 //! Apple-style Sidebar & Creative Content Ecosystem (Books, Music, Games, App Store).
 
-use gpui_telegram_core::core::deep_links::{
-    format_apple_deep_link, AppleDeepLink, AppleDeepLinkSection,
-};
+use gpui_telegram_core::core::deep_links::{ format_apple_deep_link, AppleDeepLink, AppleDeepLinkSection, };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -21,45 +19,25 @@ pub const MAX_CREATION_AUTHOR_CHARS: usize = 120;
 pub const MAX_CREATION_GENRES: usize = 5;
 pub const MAX_CREATION_TAGS: usize = 12;
 
-fn default_language() -> String {
-    "zh-CN".to_string()
-}
+fn default_language() -> String { "zh-CN".to_string() }
 
-fn default_age_rating() -> String {
-    "4+".to_string()
-}
+fn default_age_rating() -> String { "4+".to_string() }
 
-fn default_version() -> u32 {
-    1
-}
+fn default_version() -> u32 { 1 }
 
-fn default_instrument_gain() -> f32 {
-    0.8
-}
+fn default_instrument_gain() -> f32 { 0.8 }
 
-fn default_note_velocity() -> u8 {
-    96
-}
+fn default_note_velocity() -> u8 { 96 }
 
-fn default_chord_velocity() -> u8 {
-    68
-}
+fn default_chord_velocity() -> u8 { 68 }
 
-fn default_time_signature() -> String {
-    "4/4".to_string()
-}
+fn default_time_signature() -> String { "4/4".to_string() }
 
-fn default_question_points() -> u32 {
-    100
-}
+fn default_question_points() -> u32 { 100 }
 
-fn default_true() -> bool {
-    true
-}
+fn default_true() -> bool { true }
 
-fn default_price_label() -> String {
-    "Free".to_string()
-}
+fn default_price_label() -> String { "Free".to_string() }
 
 /// Content vertical kind for user creations and public catalog entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -75,12 +53,7 @@ impl CreationKind {
     pub const ALL: [Self; 4] = [Self::Book, Self::Music, Self::Game, Self::App];
 
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Book => "book",
-            Self::Music => "music",
-            Self::Game => "game",
-            Self::App => "app",
-        }
+        match self { Self::Book => "book", Self::Music => "music", Self::Game => "game", Self::App => "app", }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
@@ -97,9 +70,6 @@ impl CreationKind {
         }
     }
 
-    pub fn apple_section_slug(self) -> &'static str {
-        self.apple_section().as_slug()
-    }
 
     pub fn apple_section(self) -> AppleDeepLinkSection {
         match self {
@@ -116,9 +86,7 @@ impl CreationKind {
 }
 
 impl fmt::Display for CreationKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
 }
 
 /// Review and publishing lifecycle state for a user cloud creation.
@@ -157,9 +125,7 @@ impl CreationReviewStatus {
 }
 
 impl fmt::Display for CreationReviewStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
 }
 
 /// Visibility setting for a user cloud creation.
@@ -174,11 +140,7 @@ pub enum CreationVisibility {
 
 impl CreationVisibility {
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Private => "private",
-            Self::Unlisted => "unlisted",
-            Self::Public => "public",
-        }
+        match self { Self::Private => "private", Self::Unlisted => "unlisted", Self::Public => "public", }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
@@ -192,9 +154,7 @@ impl CreationVisibility {
 }
 
 impl fmt::Display for CreationVisibility {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
 }
 
 /// Sort order for public catalog queries.
@@ -230,9 +190,7 @@ impl CatalogSortMode {
 }
 
 impl fmt::Display for CatalogSortMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
 }
 
 /// Moderation decision when reviewing a `PendingReview` creation.
@@ -244,12 +202,7 @@ pub enum ReviewDecision {
 }
 
 impl ReviewDecision {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Approve => "approve",
-            Self::Reject => "reject",
-        }
-    }
+    pub fn as_str(self) -> &'static str { match self { Self::Approve => "approve", Self::Reject => "reject", } }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
@@ -261,9 +214,7 @@ impl ReviewDecision {
 }
 
 impl fmt::Display for ReviewDecision {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
 }
 
 /// Procedural gradient / artwork metadata for a creation card or cover.
@@ -385,22 +336,14 @@ pub struct UserCreationDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BookRichBlock {
-    Heading {
-        level: u8,
-        text: String,
-    },
-    Paragraph {
-        text: String,
-    },
+    Heading { level: u8, text: String, },
+    Paragraph { text: String, },
     BlockQuote {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attribution: Option<String>,
     },
-    Callout {
-        title: String,
-        text: String,
-    },
+    Callout { title: String, text: String, },
     Illustration {
         caption: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -781,20 +724,13 @@ pub struct CardPair {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GameSpec {
-    GridPuzzle {
-        rows: u8,
-        cols: u8,
-        levels: Vec<GridPuzzleLevel>,
-    },
+    GridPuzzle { rows: u8, cols: u8, levels: Vec<GridPuzzleLevel>, },
     TriviaQuiz {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         time_limit_secs: Option<u32>,
         questions: Vec<TriviaQuestion>,
     },
-    InteractiveFiction {
-        start_node_id: String,
-        nodes: Vec<StoryNode>,
-    },
+    InteractiveFiction { start_node_id: String, nodes: Vec<StoryNode>, },
     #[serde(alias = "arcade_runner")]
     ArcadeDodge {
         tick_ms: u32,
@@ -1295,22 +1231,14 @@ pub fn validate_creation_for_review(creation: &UserCreationDto) -> Result<(), Ve
                 let mut catch_all = Vec::new();
                 check_safe_json_value(&mut catch_all, "creation", &val);
                 if !catch_all.is_empty()
-                    && !errors
-                        .iter()
-                        .any(|e| e.contains("disallowed script") || e.contains("script URI"))
-                {
-                    errors.extend(catch_all);
-                }
+                    && !errors.iter().any(|e| e.contains("disallowed script") || e.contains("script URI"))
+                { errors.extend(catch_all); }
             }
         }
         Err(e) => errors.push(format!("creation payload cannot be serialized as JSON: {e}")),
     }
 
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors)
-    }
+    if errors.is_empty() { Ok(()) } else { Err(errors) }
 }
 
 fn is_valid_hex_color(value: &str) -> bool {
@@ -1323,12 +1251,8 @@ fn contains_xss_pattern(value: &str) -> bool {
     if lower.contains("<script")
         || lower.contains("javascript:")
         || lower.contains("vbscript:")
-    {
-        return true;
-    }
-    let stripped: String = lower
-        .chars()
-        .filter(|&c| {
+    { return true; }
+    let stripped: String = lower.chars().filter(|&c| {
             !c.is_control()
                 && !matches!(
                     c,
@@ -1337,21 +1261,14 @@ fn contains_xss_pattern(value: &str) -> bool {
                         | '\u{2066}'..='\u{2069}'
                         | '\u{FEFF}'
                 )
-        })
-        .collect();
+        }).collect();
     stripped.contains("<script")
         || stripped.contains("javascript:")
         || stripped.contains("vbscript:")
 }
 
 fn has_disallowed_url_chars(value: &str) -> bool {
-    value.chars().any(|c| {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-            )
-    })
+    value.chars().any(|c| { c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') })
 }
 
 fn check_safe_text(errors: &mut Vec<String>, field: &str, value: &str) {
@@ -1361,9 +1278,7 @@ fn check_safe_text(errors: &mut Vec<String>, field: &str, value: &str) {
 }
 
 fn check_safe_optional_text(errors: &mut Vec<String>, field: &str, value: Option<&str>) {
-    if let Some(v) = value {
-        check_safe_text(errors, field, v);
-    }
+    if let Some(v) = value { check_safe_text(errors, field, v); }
 }
 
 fn check_safe_web_url(errors: &mut Vec<String>, field: &str, value: &str) {
@@ -1372,9 +1287,7 @@ fn check_safe_web_url(errors: &mut Vec<String>, field: &str, value: &str) {
         return;
     }
     let trimmed = value.trim_matches(' ');
-    if trimmed.is_empty() {
-        return;
-    }
+    if trimmed.is_empty() { return; }
     let lower = trimmed.to_ascii_lowercase();
     if !(lower.starts_with("https://") || lower.starts_with("http://")) {
         errors.push(format!("{field} must use https:// or http://"));
@@ -1387,20 +1300,14 @@ fn check_safe_thumbnail_url(errors: &mut Vec<String>, field: &str, value: &str) 
         return;
     }
     let trimmed = value.trim_matches(' ');
-    if trimmed.is_empty() {
-        return;
-    }
+    if trimmed.is_empty() { return; }
     let lower = trimmed.to_ascii_lowercase();
     let allowed = lower.starts_with("https://")
         || lower.starts_with("http://")
         || lower.starts_with("data:image/png;")
         || lower.starts_with("data:image/jpeg;")
         || lower.starts_with("data:image/webp;");
-    if !allowed {
-        errors.push(format!(
-            "{field} must be an https/http URL or png/jpeg/webp data URL"
-        ));
-    }
+    if !allowed { errors.push(format!("{field} must be an https/http URL or png/jpeg/webp data URL")); }
 }
 
 fn check_safe_json_value(errors: &mut Vec<String>, field: &str, value: &serde_json::Value) {
@@ -1423,19 +1330,13 @@ fn check_safe_json_value(errors: &mut Vec<String>, field: &str, value: &serde_js
 
 fn validate_common_fields(creation: &UserCreationDto, errors: &mut Vec<String>) {
     check_safe_text(errors, "creation_id", &creation.creation_id);
-    check_safe_optional_text(
-        errors,
-        "rejection_reason",
-        creation.rejection_reason.as_deref(),
-    );
+    check_safe_optional_text(errors, "rejection_reason", creation.rejection_reason.as_deref(),);
     check_safe_optional_text(errors, "review_notes", creation.review_notes.as_deref());
 
     let title_trimmed = creation.title.trim();
     let title_chars = title_trimmed.chars().count();
     if title_chars == 0 || title_chars > MAX_CREATION_TITLE_CHARS {
-        errors.push(format!(
-            "title must be 1..={MAX_CREATION_TITLE_CHARS} characters"
-        ));
+        errors.push(format!("title must be 1..={MAX_CREATION_TITLE_CHARS} characters"));
     }
     check_safe_text(errors, "title", &creation.title);
 
@@ -1456,35 +1357,25 @@ fn validate_common_fields(creation: &UserCreationDto, errors: &mut Vec<String>) 
     let author_trimmed = creation.author_display_name.trim();
     let author_chars = author_trimmed.chars().count();
     if author_chars == 0 || author_chars > MAX_CREATION_AUTHOR_CHARS {
-        errors.push(format!(
-            "author_display_name must be 1..={MAX_CREATION_AUTHOR_CHARS} characters"
-        ));
+        errors.push(format!("author_display_name must be 1..={MAX_CREATION_AUTHOR_CHARS} characters"));
     }
     check_safe_text(errors, "author_display_name", &creation.author_display_name);
     check_safe_text(errors, "language", &creation.language);
     check_safe_text(errors, "age_rating", &creation.age_rating);
 
     if creation.genres.len() > MAX_CREATION_GENRES {
-        errors.push(format!(
-            "genres may contain at most {MAX_CREATION_GENRES} entries"
-        ));
+        errors.push(format!("genres may contain at most {MAX_CREATION_GENRES} entries"));
     }
     for (i, genre) in creation.genres.iter().enumerate() {
-        if genre.trim().is_empty() {
-            errors.push(format!("genres[{i}] must not be blank"));
-        }
+        if genre.trim().is_empty() { errors.push(format!("genres[{i}] must not be blank")); }
         check_safe_text(errors, &format!("genres[{i}]"), genre);
     }
 
     if creation.tags.len() > MAX_CREATION_TAGS {
-        errors.push(format!(
-            "tags may contain at most {MAX_CREATION_TAGS} entries"
-        ));
+        errors.push(format!("tags may contain at most {MAX_CREATION_TAGS} entries"));
     }
     for (i, tag) in creation.tags.iter().enumerate() {
-        if tag.trim().is_empty() {
-            errors.push(format!("tags[{i}] must not be blank"));
-        }
+        if tag.trim().is_empty() { errors.push(format!("tags[{i}] must not be blank")); }
         check_safe_text(errors, &format!("tags[{i}]"), tag);
     }
 
@@ -1498,11 +1389,7 @@ fn validate_common_fields(creation: &UserCreationDto, errors: &mut Vec<String>) 
         errors.push("cover.accent_hex must be a #RRGGBB hex color".to_string());
     }
     check_safe_text(errors, "cover.icon_emoji", &creation.cover.icon_emoji);
-    check_safe_optional_text(
-        errors,
-        "cover.media_file_id",
-        creation.cover.media_file_id.as_deref(),
-    );
+    check_safe_optional_text(errors, "cover.media_file_id", creation.cover.media_file_id.as_deref(),);
     if let Some(thumb) = creation.cover.thumbnail_data_url.as_deref() {
         check_safe_thumbnail_url(errors, "cover.thumbnail_data_url", thumb);
     }
@@ -1512,9 +1399,7 @@ fn validate_common_fields(creation: &UserCreationDto, errors: &mut Vec<String>) 
     }
 }
 
-fn count_non_whitespace_chars(s: &str) -> usize {
-    s.chars().filter(|c| !c.is_whitespace()).count()
-}
+fn count_non_whitespace_chars(s: &str) -> usize { s.chars().filter(|c| !c.is_whitespace()).count() }
 
 fn validate_book_payload(book: &BookPayload, errors: &mut Vec<String>) {
     check_safe_text(errors, "book.author", &book.author);
@@ -1528,25 +1413,13 @@ fn validate_book_payload(book: &BookPayload, errors: &mut Vec<String>) {
 
     let mut readable_chars = 0usize;
     for (ci, chapter) in book.chapters.iter().enumerate() {
-        check_safe_text(
-            errors,
-            &format!("book.chapters[{ci}].chapter_id"),
-            &chapter.chapter_id,
-        );
-        if chapter.title.trim().is_empty() {
-            errors.push(format!("book.chapters[{ci}].title must not be empty"));
-        }
+        check_safe_text(errors, &format!("book.chapters[{ci}].chapter_id"), &chapter.chapter_id);
+        if chapter.title.trim().is_empty() { errors.push(format!("book.chapters[{ci}].title must not be empty")); }
         check_safe_text(errors, &format!("book.chapters[{ci}].title"), &chapter.title);
-        check_safe_optional_text(
-            errors,
-            &format!("book.chapters[{ci}].subtitle"),
-            chapter.subtitle.as_deref(),
-        );
+        check_safe_optional_text(errors, &format!("book.chapters[{ci}].subtitle"), chapter.subtitle.as_deref(),);
 
         if chapter.pages.is_empty() {
-            errors.push(format!(
-                "book.chapters[{ci}] must contain at least 1 page"
-            ));
+            errors.push(format!("book.chapters[{ci}] must contain at least 1 page"));
             continue;
         }
 
@@ -1564,11 +1437,7 @@ fn validate_book_payload(book: &BookPayload, errors: &mut Vec<String>) {
                     }
                     BookRichBlock::BlockQuote { text, attribution } => {
                         check_safe_text(errors, &format!("{prefix}.text"), text);
-                        check_safe_optional_text(
-                            errors,
-                            &format!("{prefix}.attribution"),
-                            attribution.as_deref(),
-                        );
+                        check_safe_optional_text(errors, &format!("{prefix}.attribution"), attribution.as_deref(),);
                         readable_chars += count_non_whitespace_chars(text);
                         if let Some(attr) = attribution.as_deref() {
                             readable_chars += count_non_whitespace_chars(attr);
@@ -1624,37 +1493,22 @@ fn validate_music_payload(music: &MusicPayload, errors: &mut Vec<String>) {
     }
 
     if !(MIN_MUSIC_BPM..=MAX_MUSIC_BPM).contains(&music.bpm) {
-        errors.push(format!(
-            "music.bpm must be within {MIN_MUSIC_BPM}..={MAX_MUSIC_BPM}"
-        ));
+        errors.push(format!("music.bpm must be within {MIN_MUSIC_BPM}..={MAX_MUSIC_BPM}"));
     }
-    if music.tracks.is_empty() {
-        errors.push("music must contain at least 1 track".to_string());
-        return;
-    }
+    if music.tracks.is_empty() { errors.push("music must contain at least 1 track".to_string()); return; }
 
     for (ti, track) in music.tracks.iter().enumerate() {
         let p = format!("music.tracks[{ti}]");
         check_safe_text(errors, &format!("{p}.track_id"), &track.track_id);
-        if track.title.trim().is_empty() {
-            errors.push(format!("{p}.title must not be empty"));
-        }
+        if track.title.trim().is_empty() { errors.push(format!("{p}.title must not be empty")); }
         check_safe_text(errors, &format!("{p}.title"), &track.title);
         check_safe_text(errors, &format!("{p}.musical_key"), &track.musical_key);
-        check_safe_optional_text(
-            errors,
-            &format!("{p}.audio_media_file_id"),
-            track.audio_media_file_id.as_deref(),
-        );
+        check_safe_optional_text(errors, &format!("{p}.audio_media_file_id"), track.audio_media_file_id.as_deref(),);
 
         if !(MIN_MUSIC_BPM..=MAX_MUSIC_BPM).contains(&track.bpm) {
-            errors.push(format!(
-                "{p}.bpm must be within {MIN_MUSIC_BPM}..={MAX_MUSIC_BPM}"
-            ));
+            errors.push(format!("{p}.bpm must be within {MIN_MUSIC_BPM}..={MAX_MUSIC_BPM}"));
         }
-        if track.duration_secs < 3 {
-            errors.push(format!("{p}.duration_secs must be at least 3"));
-        }
+        if track.duration_secs < 3 { errors.push(format!("{p}.duration_secs must be at least 3")); }
 
         for (ii, inst) in track.instruments.iter().enumerate() {
             check_safe_text(errors, &format!("{p}.instruments[{ii}].name"), &inst.name);
@@ -1667,20 +1521,12 @@ fn validate_music_payload(music: &MusicPayload, errors: &mut Vec<String>) {
         }
 
         for (ci, chord) in track.chord_progression.iter().enumerate() {
-            check_safe_text(
-                errors,
-                &format!("{p}.chord_progression[{ci}].symbol"),
-                &chord.symbol,
-            );
+            check_safe_text(errors, &format!("{p}.chord_progression[{ci}].symbol"), &chord.symbol);
             if !chord.start_beat.is_finite() || chord.start_beat < 0.0 {
-                errors.push(format!(
-                    "{p}.chord_progression[{ci}].start_beat must be finite and >= 0.0"
-                ));
+                errors.push(format!("{p}.chord_progression[{ci}].start_beat must be finite and >= 0.0"));
             }
             if !chord.duration_beats.is_finite() || chord.duration_beats <= 0.0 {
-                errors.push(format!(
-                    "{p}.chord_progression[{ci}].duration_beats must be finite and > 0.0"
-                ));
+                errors.push(format!("{p}.chord_progression[{ci}].duration_beats must be finite and > 0.0"));
             }
         }
 
@@ -1689,63 +1535,35 @@ fn validate_music_payload(music: &MusicPayload, errors: &mut Vec<String>) {
         }
 
         for (ni, note) in track.melody_notes.iter().enumerate() {
-            if note.midi_note > 127 {
-                errors.push(format!("{p}.melody_notes[{ni}].midi_note must be <= 127"));
-            }
+            if note.midi_note > 127 { errors.push(format!("{p}.melody_notes[{ni}].midi_note must be <= 127")); }
             if !note.start_beat.is_finite() || note.start_beat < 0.0 {
-                errors.push(format!(
-                    "{p}.melody_notes[{ni}].start_beat must be finite and >= 0.0"
-                ));
+                errors.push(format!("{p}.melody_notes[{ni}].start_beat must be finite and >= 0.0"));
             }
             if !note.duration_beats.is_finite() || note.duration_beats <= 0.0 {
-                errors.push(format!(
-                    "{p}.melody_notes[{ni}].duration_beats must be finite and > 0.0"
-                ));
+                errors.push(format!("{p}.melody_notes[{ni}].duration_beats must be finite and > 0.0"));
             }
         }
 
-        let has_audio_file = track
-            .audio_media_file_id
-            .as_deref()
-            .map(|id| !id.trim().is_empty())
-            .unwrap_or(false);
+        let has_audio_file = track.audio_media_file_id.as_deref().map(|id| !id.trim().is_empty()).unwrap_or(false);
         if !has_audio_file && track.melody_notes.len() < 4 {
-            errors.push(format!(
-                "{p} must provide either an audio_media_file_id or at least 4 melody_notes"
-            ));
+            errors.push(format!("{p} must provide either an audio_media_file_id or at least 4 melody_notes"));
         }
     }
 }
 
 fn validate_game_payload(game: &GamePayload, errors: &mut Vec<String>) {
-    if game.developer.trim().is_empty() {
-        errors.push("game.developer must not be empty".to_string());
-    }
+    if game.developer.trim().is_empty() { errors.push("game.developer must not be empty".to_string()); }
     check_safe_text(errors, "game.developer", &game.developer);
     check_safe_text(errors, "game.controls_hint", &game.controls_hint);
 
-    if game.rules_markdown.trim().is_empty() {
-        errors.push("game.rules_markdown must not be empty".to_string());
-    }
+    if game.rules_markdown.trim().is_empty() { errors.push("game.rules_markdown must not be empty".to_string()); }
     check_safe_text(errors, "game.rules_markdown", &game.rules_markdown);
 
     for (ai, ach) in game.achievements.iter().enumerate() {
-        check_safe_text(
-            errors,
-            &format!("game.achievements[{ai}].achievement_id"),
-            &ach.achievement_id,
-        );
+        check_safe_text(errors, &format!("game.achievements[{ai}].achievement_id"), &ach.achievement_id);
         check_safe_text(errors, &format!("game.achievements[{ai}].title"), &ach.title);
-        check_safe_text(
-            errors,
-            &format!("game.achievements[{ai}].description"),
-            &ach.description,
-        );
-        check_safe_text(
-            errors,
-            &format!("game.achievements[{ai}].icon_emoji"),
-            &ach.icon_emoji,
-        );
+        check_safe_text(errors, &format!("game.achievements[{ai}].description"), &ach.description);
+        check_safe_text(errors, &format!("game.achievements[{ai}].icon_emoji"), &ach.icon_emoji);
     }
 
     if game.engine_kind != game.spec.engine_kind() {
@@ -1761,30 +1579,18 @@ fn validate_game_payload(game: &GamePayload, errors: &mut Vec<String>) {
             if *rows < 2 || *cols < 2 {
                 errors.push("game.spec.grid_puzzle requires rows >= 2 and cols >= 2".to_string());
             }
-            if levels.is_empty() {
-                errors.push("game.spec.grid_puzzle requires at least 1 level".to_string());
-            }
+            if levels.is_empty() { errors.push("game.spec.grid_puzzle requires at least 1 level".to_string()); }
             let expected_rows = usize::from(*rows);
             let expected_cols = usize::from(*cols);
             for (li, lvl) in levels.iter().enumerate() {
-                check_safe_text(
-                    errors,
-                    &format!("game.spec.levels[{li}].level_id"),
-                    &lvl.level_id,
-                );
+                check_safe_text(errors, &format!("game.spec.levels[{li}].level_id"), &lvl.level_id);
                 if lvl.title.trim().is_empty() {
                     errors.push(format!("game.spec.levels[{li}].title must not be empty"));
                 }
                 check_safe_text(errors, &format!("game.spec.levels[{li}].title"), &lvl.title);
-                check_safe_optional_text(
-                    errors,
-                    &format!("game.spec.levels[{li}].hint"),
-                    lvl.hint.as_deref(),
-                );
+                check_safe_optional_text(errors, &format!("game.spec.levels[{li}].hint"), lvl.hint.as_deref(),);
                 if lvl.initial_grid.is_empty() || lvl.initial_grid.iter().any(|r| r.is_empty()) {
-                    errors.push(format!(
-                        "game.spec.levels[{li}].initial_grid must be non-empty"
-                    ));
+                    errors.push(format!("game.spec.levels[{li}].initial_grid must be non-empty"));
                 } else if lvl.initial_grid.len() != expected_rows
                     || lvl.initial_grid.iter().any(|r| r.len() != expected_cols)
                 {
@@ -1794,9 +1600,7 @@ fn validate_game_payload(game: &GamePayload, errors: &mut Vec<String>) {
                 }
                 if let Some(tg) = lvl.target_grid.as_ref() {
                     if tg.is_empty() || tg.iter().any(|r| r.is_empty()) {
-                        errors.push(format!(
-                            "game.spec.levels[{li}].target_grid must be non-empty when present"
-                        ));
+                        errors.push(format!("game.spec.levels[{li}].target_grid must be non-empty when present"));
                     } else if tg.len() != expected_rows
                         || tg.iter().any(|r| r.len() != expected_cols)
                     {
@@ -1808,15 +1612,9 @@ fn validate_game_payload(game: &GamePayload, errors: &mut Vec<String>) {
             }
         }
         GameSpec::TriviaQuiz { questions, .. } => {
-            if questions.is_empty() {
-                errors.push("game.spec.trivia_quiz requires at least 1 question".to_string());
-            }
+            if questions.is_empty() { errors.push("game.spec.trivia_quiz requires at least 1 question".to_string()); }
             for (qi, q) in questions.iter().enumerate() {
-                check_safe_text(
-                    errors,
-                    &format!("game.spec.questions[{qi}].question_id"),
-                    &q.question_id,
-                );
+                check_safe_text(errors, &format!("game.spec.questions[{qi}].question_id"), &q.question_id);
                 if q.prompt.trim().is_empty() {
                     errors.push(format!("game.spec.questions[{qi}].prompt must not be empty"));
                 }
@@ -1827,21 +1625,13 @@ fn validate_game_payload(game: &GamePayload, errors: &mut Vec<String>) {
                     q.explanation.as_deref(),
                 );
                 if q.choices.len() < 2 {
-                    errors.push(format!(
-                        "game.spec.questions[{qi}].choices must have at least 2 entries"
-                    ));
+                    errors.push(format!("game.spec.questions[{qi}].choices must have at least 2 entries"));
                 }
                 for (ci, choice) in q.choices.iter().enumerate() {
                     if choice.trim().is_empty() {
-                        errors.push(format!(
-                            "game.spec.questions[{qi}].choices[{ci}] must not be blank"
-                        ));
+                        errors.push(format!("game.spec.questions[{qi}].choices[{ci}] must not be blank"));
                     }
-                    check_safe_text(
-                        errors,
-                        &format!("game.spec.questions[{qi}].choices[{ci}]"),
-                        choice,
-                    );
+                    check_safe_text(errors, &format!("game.spec.questions[{qi}].choices[{ci}]"), choice);
                 }
                 if (q.correct_index as usize) >= q.choices.len() {
                     errors.push(format!(
@@ -1862,11 +1652,7 @@ fn validate_game_spec_extended(spec: &GameSpec, errors: &mut Vec<String>) {
             start_node_id,
             nodes,
         } => {
-            check_safe_text(
-                errors,
-                "game.spec.interactive_fiction.start_node_id",
-                start_node_id,
-            );
+            check_safe_text(errors, "game.spec.interactive_fiction.start_node_id", start_node_id);
             if nodes.is_empty() {
                 errors.push("game.spec.interactive_fiction requires at least 1 node".to_string());
                 return;
@@ -1888,11 +1674,7 @@ fn validate_game_spec_extended(spec: &GameSpec, errors: &mut Vec<String>) {
                     node.ending_badge.as_deref(),
                 );
                 for (ci, choice) in node.choices.iter().enumerate() {
-                    check_safe_text(
-                        errors,
-                        &format!("game.spec.nodes[{ni}].choices[{ci}].label"),
-                        &choice.label,
-                    );
+                    check_safe_text(errors, &format!("game.spec.nodes[{ni}].choices[{ci}].label"), &choice.label);
                     check_safe_text(
                         errors,
                         &format!("game.spec.nodes[{ni}].choices[{ci}].target_node_id"),
@@ -1903,9 +1685,7 @@ fn validate_game_spec_extended(spec: &GameSpec, errors: &mut Vec<String>) {
 
             let start_key = start_node_id.trim();
             if !node_map.contains_key(start_key) {
-                errors.push(format!(
-                    "game.spec.interactive_fiction start_node_id '{start_node_id}' does not exist"
-                ));
+                errors.push(format!("game.spec.interactive_fiction start_node_id '{start_node_id}' does not exist"));
             }
             for (ni, node) in nodes.iter().enumerate() {
                 for (ci, choice) in node.choices.iter().enumerate() {
@@ -1927,22 +1707,16 @@ fn validate_game_spec_extended(spec: &GameSpec, errors: &mut Vec<String>) {
                 let mut reached_ending = false;
                 while let Some(curr_id) = queue.pop_front() {
                     if let Some(node) = node_map.get(curr_id) {
-                        if node.is_ending {
-                            reached_ending = true;
-                            break;
-                        }
+                        if node.is_ending { reached_ending = true; break; }
                         for choice in &node.choices {
                             let target = choice.target_node_id.trim();
-                            if node_map.contains_key(target) && visited.insert(target) {
-                                queue.push_back(target);
-                            }
+                            if node_map.contains_key(target) && visited.insert(target) { queue.push_back(target); }
                         }
                     }
                 }
                 if !reached_ending {
                     errors.push(
-                        "game.spec.interactive_fiction has no ending reachable from start_node_id"
-                            .to_string(),
+                        "game.spec.interactive_fiction has no ending reachable from start_node_id".to_string(),
                     );
                 }
             }
@@ -1959,28 +1733,17 @@ fn validate_game_spec_extended(spec: &GameSpec, errors: &mut Vec<String>) {
         } => {
             if *arena_width < 100 || *arena_height < 100 {
                 errors.push(
-                    "game.spec.arcade_dodge requires arena_width >= 100 and arena_height >= 100"
-                        .to_string(),
+                    "game.spec.arcade_dodge requires arena_width >= 100 and arena_height >= 100".to_string(),
                 );
             }
-            if *tick_ms < 10 {
-                errors.push("game.spec.arcade_dodge requires tick_ms >= 10".to_string());
-            }
-            if *lives < 1 {
-                errors.push("game.spec.arcade_dodge requires lives >= 1".to_string());
-            }
-            if *target_score < 1 {
-                errors.push("game.spec.arcade_dodge requires target_score >= 1".to_string());
-            }
+            if *tick_ms < 10 { errors.push("game.spec.arcade_dodge requires tick_ms >= 10".to_string()); }
+            if *lives < 1 { errors.push("game.spec.arcade_dodge requires lives >= 1".to_string()); }
+            if *target_score < 1 { errors.push("game.spec.arcade_dodge requires target_score >= 1".to_string()); }
             if !player_speed.is_finite() || *player_speed <= 0.0 {
-                errors.push(
-                    "game.spec.arcade_dodge requires finite player_speed > 0.0".to_string(),
-                );
+                errors.push("game.spec.arcade_dodge requires finite player_speed > 0.0".to_string(),);
             }
             if !obstacle_speed.is_finite() || *obstacle_speed <= 0.0 {
-                errors.push(
-                    "game.spec.arcade_dodge requires finite obstacle_speed > 0.0".to_string(),
-                );
+                errors.push("game.spec.arcade_dodge requires finite obstacle_speed > 0.0".to_string(),);
             }
             if let Some(hex) = theme_accent_hex.as_deref() {
                 if !hex.is_empty() && !is_valid_hex_color(hex) {
@@ -1995,25 +1758,16 @@ fn validate_game_spec_extended(spec: &GameSpec, errors: &mut Vec<String>) {
             grid_width,
             grid_height,
             tick_ms,
-            target_score,
-            ..
+            target_score,..
         } => {
             if *grid_width < 5 || *grid_height < 5 {
-                errors.push(
-                    "game.spec.snake_grid requires grid_width >= 5 and grid_height >= 5".to_string(),
-                );
+                errors.push("game.spec.snake_grid requires grid_width >= 5 and grid_height >= 5".to_string(),);
             }
-            if *tick_ms < 20 {
-                errors.push("game.spec.snake_grid requires tick_ms >= 20".to_string());
-            }
-            if *target_score < 1 {
-                errors.push("game.spec.snake_grid requires target_score >= 1".to_string());
-            }
+            if *tick_ms < 20 { errors.push("game.spec.snake_grid requires tick_ms >= 20".to_string()); }
+            if *target_score < 1 { errors.push("game.spec.snake_grid requires target_score >= 1".to_string()); }
         }
         GameSpec::CardMatch { pairs, .. } => {
-            if pairs.len() < 2 {
-                errors.push("game.spec.card_match requires at least 2 pairs".to_string());
-            }
+            if pairs.len() < 2 { errors.push("game.spec.card_match requires at least 2 pairs".to_string()); }
             let mut seen_ids: HashSet<&str> = HashSet::new();
             for (pi, pair) in pairs.iter().enumerate() {
                 check_safe_text(errors, &format!("game.spec.pairs[{pi}].pair_id"), &pair.pair_id);
@@ -2027,11 +1781,7 @@ fn validate_game_spec_extended(spec: &GameSpec, errors: &mut Vec<String>) {
                     errors.push(format!("game.spec.pairs[{pi}].label must not be empty"));
                 }
                 check_safe_text(errors, &format!("game.spec.pairs[{pi}].label"), &pair.label);
-                check_safe_text(
-                    errors,
-                    &format!("game.spec.pairs[{pi}].symbol"),
-                    &pair.symbol,
-                );
+                check_safe_text(errors, &format!("game.spec.pairs[{pi}].symbol"), &pair.symbol);
                 if let Some(hex) = pair.accent_hex.as_deref() {
                     if !hex.is_empty() && !is_valid_hex_color(hex) {
                         errors.push(format!(
@@ -2054,10 +1804,7 @@ fn validate_game_spec_extended(spec: &GameSpec, errors: &mut Vec<String>) {
                 html_bundle_media_id.as_deref(),
             );
             let has_miniapp = !bot_username.trim().is_empty() && !short_name.trim().is_empty();
-            let has_bundle = html_bundle_media_id
-                .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
+            let has_bundle = html_bundle_media_id.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
             if !has_miniapp && !has_bundle {
                 errors.push(
                     "game.spec.mini_app_html requires (bot_username and short_name) or html_bundle_media_id"
@@ -2070,21 +1817,15 @@ fn validate_game_spec_extended(spec: &GameSpec, errors: &mut Vec<String>) {
 }
 
 fn validate_app_payload(app: &AppStoreListingPayload, errors: &mut Vec<String>) {
-    if app.developer_name.trim().is_empty() {
-        errors.push("app.developer_name must not be empty".to_string());
-    }
+    if app.developer_name.trim().is_empty() { errors.push("app.developer_name must not be empty".to_string()); }
     check_safe_text(errors, "app.developer_name", &app.developer_name);
 
-    if app.version_string.trim().is_empty() {
-        errors.push("app.version_string must not be empty".to_string());
-    }
+    if app.version_string.trim().is_empty() { errors.push("app.version_string must not be empty".to_string()); }
     check_safe_text(errors, "app.version_string", &app.version_string);
     check_safe_text(errors, "app.release_notes", &app.release_notes);
     check_safe_text(errors, "app.category", &app.category);
 
-    if app.long_description.trim().is_empty() {
-        errors.push("app.long_description must not be empty".to_string());
-    }
+    if app.long_description.trim().is_empty() { errors.push("app.long_description must not be empty".to_string()); }
     check_safe_text(errors, "app.long_description", &app.long_description);
     check_safe_text(errors, "app.size_label", &app.size_label);
     check_safe_text(errors, "app.price_label", &app.price_label);
@@ -2094,11 +1835,7 @@ fn validate_app_payload(app: &AppStoreListingPayload, errors: &mut Vec<String>) 
     }
     for (i, shot) in app.screenshots.iter().enumerate() {
         check_safe_text(errors, &format!("app.screenshots[{i}].title"), &shot.title);
-        check_safe_optional_text(
-            errors,
-            &format!("app.screenshots[{i}].caption"),
-            shot.caption.as_deref(),
-        );
+        check_safe_optional_text(errors, &format!("app.screenshots[{i}].caption"), shot.caption.as_deref(),);
         check_safe_optional_text(
             errors,
             &format!("app.screenshots[{i}].media_file_id"),
@@ -2117,46 +1854,27 @@ fn validate_app_payload(app: &AppStoreListingPayload, errors: &mut Vec<String>) 
     if let Some(link) = app.linked_miniapp.as_ref() {
         check_safe_text(errors, "app.linked_miniapp.bot_username", &link.bot_username);
         check_safe_text(errors, "app.linked_miniapp.short_name", &link.short_name);
-        check_safe_optional_text(
-            errors,
-            "app.linked_miniapp.launch_param",
-            link.launch_param.as_deref(),
-        );
+        check_safe_optional_text(errors, "app.linked_miniapp.launch_param", link.launch_param.as_deref(),);
         let url_before = errors.len();
-        if let Some(url) = link.web_url.as_deref() {
-            check_safe_web_url(errors, "app.linked_miniapp.web_url", url);
-        }
+        if let Some(url) = link.web_url.as_deref() { check_safe_web_url(errors, "app.linked_miniapp.web_url", url); }
         let has_bot_pair =
             !link.bot_username.trim().is_empty() && !link.short_name.trim().is_empty();
-        let has_safe_url = link
-            .web_url
-            .as_deref()
-            .map(|u| !u.trim().is_empty())
-            .unwrap_or(false)
+        let has_safe_url = link.web_url.as_deref().map(|u| !u.trim().is_empty()).unwrap_or(false)
             && errors.len() == url_before;
         if has_bot_pair || has_safe_url {
             has_valid_miniapp = true;
         } else {
             errors.push(
-                "app.linked_miniapp must specify (bot_username and short_name) or a valid web_url"
-                    .to_string(),
+                "app.linked_miniapp must specify (bot_username and short_name) or a valid web_url".to_string(),
             );
         }
     }
 
-    if let Some(schema) = app.ui_schema_json.as_ref() {
-        check_safe_json_value(errors, "app.ui_schema_json", schema);
-    }
+    if let Some(schema) = app.ui_schema_json.as_ref() { check_safe_json_value(errors, "app.ui_schema_json", schema); }
 
-    let has_valid_ui_schema = app
-        .ui_schema_json
-        .as_ref()
-        .is_some_and(serde_json::Value::is_object);
+    let has_valid_ui_schema = app.ui_schema_json.as_ref().is_some_and(serde_json::Value::is_object);
 
     if !has_valid_miniapp && !has_valid_ui_schema {
-        errors.push(
-            "app must provide either a valid linked_miniapp or a JSON object ui_schema_json"
-                .to_string(),
-        );
+        errors.push("app must provide either a valid linked_miniapp or a JSON object ui_schema_json".to_string(),);
     }
 }

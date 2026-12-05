@@ -260,30 +260,22 @@ impl ServerDatabase {
         })
     }
 
-    pub fn update_passkey_usage(
-        &self,
-        credential_id: &str,
-        sign_count: i64,
-        last_used_at_ms: i64,
-    ) -> Result<()> {
+    pub fn update_passkey_usage(&self, credential_id: &str, sign_count: i64, last_used_at_ms: i64) -> Result<()> {
         self.pool.with_conn(|conn| {
             conn.execute(
                 "UPDATE passkey_credentials SET sign_count = ?2, last_used_at_ms = ?3 WHERE credential_id = ?1",
                 params![credential_id, sign_count, last_used_at_ms],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
 
     pub fn delete_passkey_credential(&self, user_id: UserId, credential_id: &str) -> Result<bool> {
         self.pool.with_conn(|conn| {
-            let deleted = conn
-                .execute(
+            let deleted = conn.execute(
                     "DELETE FROM passkey_credentials WHERE credential_id = ?1 AND user_id = ?2",
                     params![credential_id, user_id.0 as i64],
-                )
-                .map_db()?;
+                ).map_db()?;
             Ok(deleted > 0)
         })
     }
@@ -299,12 +291,7 @@ impl ServerDatabase {
         })
     }
 
-    pub fn accept_qr_session(
-        &self,
-        pair_token: &str,
-        user_id: UserId,
-        session_json: Option<&str>,
-    ) -> Result<bool> {
+    pub fn accept_qr_session(&self, pair_token: &str, user_id: UserId, session_json: Option<&str>) -> Result<bool> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
             let changed = conn.execute(
@@ -328,24 +315,13 @@ impl ServerDatabase {
                     let uid: Option<i64> = r.get(1)?;
                     let sess_json: Option<String> = r.get(2)?;
                     let exp: i64 = r.get(3)?;
-                    Ok((
-                        status,
-                        uid.filter(|&v| v > 0).map(|v| UserId(v as u64)),
-                        sess_json,
-                        exp,
-                    ))
+                    Ok((status, uid.filter(|&v| v > 0).map(|v| UserId(v as u64)), sess_json, exp))
                 },
-            )
-            .optional()
-            .map_db()
+            ).optional().map_db()
         })
     }
 
-    pub fn attach_qr_session_json_if_empty(
-        &self,
-        pair_token: &str,
-        session_json: &str,
-    ) -> Result<bool> {
+    pub fn attach_qr_session_json_if_empty(&self, pair_token: &str, session_json: &str) -> Result<bool> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
             let changed = conn.execute(
@@ -356,31 +332,6 @@ impl ServerDatabase {
         })
     }
 
-    pub fn get_qr_session(&self, pair_token: &str) -> Result<Option<QrPairStatusResponse>> {
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let Some((status, _uid, sess_json, exp)) = self.get_qr_session_row(pair_token)? else {
-            return Ok(None);
-        };
-        let effective = if status != "verified" && exp <= now_ms {
-            "expired".to_string()
-        } else {
-            status
-        };
-        let auth: Option<gpui_telegram_proto::contracts::AuthResponse> = if effective == "confirmed"
-        {
-            sess_json.and_then(|s| serde_json::from_str(&s).ok())
-        } else {
-            None
-        };
-        let token = auth.as_ref().map(|a| a.token.clone());
-        Ok(Some(QrPairStatusResponse {
-            status: effective,
-            pair_token: Some(pair_token.to_string()),
-            session: auth,
-            token,
-            user: None,
-        }))
-    }
 
     pub fn consume_qr_session(&self, pair_token: &str) -> Result<bool> {
         let now_ms = chrono::Utc::now().timestamp_millis();

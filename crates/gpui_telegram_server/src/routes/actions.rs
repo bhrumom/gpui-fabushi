@@ -22,10 +22,7 @@ pub struct OptionalAuth(pub Option<AuthBearer>);
 impl FromRequestParts<Arc<AppState>> for OptionalAuth {
     type Rejection = Infallible;
 
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &Arc<AppState>,
-    ) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut Parts, state: &Arc<AppState>) -> Result<Self, Self::Rejection> {
         let auth = AuthBearer::from_request_parts(parts, state).await.ok();
         Ok(OptionalAuth(auth))
     }
@@ -35,13 +32,9 @@ fn canonicalize_json(val: &Value) -> Value {
     match val {
         Value::Object(map) => {
             let mut sorted = BTreeMap::new();
-            for (k, v) in map {
-                sorted.insert(k.clone(), canonicalize_json(v));
-            }
+            for (k, v) in map { sorted.insert(k.clone(), canonicalize_json(v)); }
             let mut out = serde_json::Map::new();
-            for (k, v) in sorted {
-                out.insert(k, v);
-            }
+            for (k, v) in sorted { out.insert(k, v); }
             Value::Object(out)
         }
         Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json).collect()),
@@ -61,10 +54,7 @@ fn hmac_sha256_hex(secret: &[u8; 32], message: &[u8]) -> String {
     const BLOCK_SIZE: usize = 64;
     let mut ipad = [0x36u8; BLOCK_SIZE];
     let mut opad = [0x5cu8; BLOCK_SIZE];
-    for i in 0..32 {
-        ipad[i] ^= secret[i];
-        opad[i] ^= secret[i];
-    }
+    for i in 0..32 { ipad[i] ^= secret[i]; opad[i] ^= secret[i]; }
     let mut inner = Sha256::new();
     inner.update(ipad);
     inner.update(message);
@@ -96,41 +86,23 @@ fn verify_approval_signature(
     params_hash: &str,
 ) -> Option<String> {
     let (gate_id, sig_hex) = token.trim().split_once('.')?;
-    if gate_id.is_empty() || sig_hex.len() != 64 {
-        return None;
-    }
+    if gate_id.is_empty() || sig_hex.len() != 64 { return None; }
     let msg = format!("{gate_id}:{user_id}:{action_name}:{params_hash}");
     let expected = hmac_sha256_hex(secret, msg.as_bytes());
     let valid: bool = sig_hex.as_bytes().ct_eq(expected.as_bytes()).into();
-    if valid {
-        Some(gate_id.to_string())
-    } else {
-        None
-    }
+    if valid { Some(gate_id.to_string()) } else { None }
 }
 
-async fn load_gate_cached(
-    state: &AppState,
-    gate_id: &str,
-    refresh_if_undecided: bool,
-) -> Option<ApprovalGate> {
-    let cached = {
-        let gates = state.approval_gates.read().await;
-        gates.get(gate_id).cloned()
-    };
+async fn load_gate_cached(state: &AppState, gate_id: &str, refresh_if_undecided: bool) -> Option<ApprovalGate> {
+    let cached = { let gates = state.approval_gates.read().await; gates.get(gate_id).cloned() };
 
     if let Some(ref gate) = cached {
-        if !(refresh_if_undecided && gate.decision.is_none()) {
-            return Some(gate.clone());
-        }
+        if !(refresh_if_undecided && gate.decision.is_none()) { return Some(gate.clone()); }
     }
 
     let db = state.db.clone();
     let gid = gate_id.to_string();
-    let loaded = tokio::task::spawn_blocking(move || db.get_approval_gate(&gid))
-        .await
-        .ok()
-        .and_then(|res| res.ok())
+    let loaded = tokio::task::spawn_blocking(move || db.get_approval_gate(&gid)).await.ok().and_then(|res| res.ok())
         .flatten();
 
     if let Some(loaded_gate) = loaded {
@@ -143,10 +115,7 @@ async fn load_gate_cached(
                 }
                 return Some(existing.clone());
             }
-            None => {
-                gates.insert(gate_id.to_string(), loaded_gate.clone());
-                return Some(loaded_gate);
-            }
+            None => { gates.insert(gate_id.to_string(), loaded_gate.clone()); return Some(loaded_gate); }
         }
     }
 
@@ -170,8 +139,7 @@ pub async fn handle_action_post(
                     "error": "action_not_found",
                     "message": format!("Action '{action_name}' not found")
                 })),
-            )
-                .into_response();
+            ).into_response();
         }
     };
 
@@ -184,8 +152,7 @@ pub async fn handle_action_post(
                 "error": "unauthorized",
                 "message": format!("Action '{action_name}' requires an authenticated session")
             })),
-        )
-            .into_response();
+        ).into_response();
     }
 
     let input_val = if body.is_empty() {
@@ -201,8 +168,7 @@ pub async fn handle_action_post(
                         "error": "invalid_json",
                         "message": format!("Malformed JSON payload: {e}")
                     })),
-                )
-                    .into_response();
+                ).into_response();
             }
         }
     };
@@ -222,8 +188,7 @@ pub async fn handle_action_post(
                     "error": "unauthorized",
                     "message": format!("Action '{action_name}' requires an authenticated session")
                 })),
-            )
-                .into_response();
+            ).into_response();
         };
 
         let user_id = caller.user_id.0;
@@ -256,8 +221,7 @@ pub async fn handle_action_post(
                                 "gate_id": gate_id,
                                 "message": "Approval gate has already been consumed"
                             })),
-                        )
-                            .into_response();
+                        ).into_response();
                     }
 
                     let valid = gate.is_approved()
@@ -271,32 +235,21 @@ pub async fn handle_action_post(
                         if matches!(gate.decision, Some(ApprovalDecision::ApproveOnce)) {
                             // Atomically consume single-use gate via SQLite conditional UPDATE
                             // outside the global approval_gates write lock.
-                            gate.decision = Some(ApprovalDecision::Deny {
-                                reason: Some("consumed".into()),
-                            });
+                            gate.decision = Some(ApprovalDecision::Deny { reason: Some("consumed".into()), });
                             let gate_val = serde_json::to_value(&gate).unwrap_or(Value::Null);
                             let db = state.db.clone();
                             let gid = gate.gate_id.clone();
                             let consume_res = tokio::task::spawn_blocking(move || {
                                 db.try_consume_approval_gate(&gid, &gate_val)
-                            })
-                            .await;
+                            }).await;
 
                             match consume_res {
                                 Ok(Ok(true)) => {
-                                    state
-                                        .approval_gates
-                                        .write()
-                                        .await
-                                        .insert(gate_id.clone(), gate);
+                                    state.approval_gates.write().await.insert(gate_id.clone(), gate);
                                     approved_gate_valid = true;
                                 }
                                 Ok(Ok(false)) => {
-                                    state
-                                        .approval_gates
-                                        .write()
-                                        .await
-                                        .insert(gate_id.clone(), gate);
+                                    state.approval_gates.write().await.insert(gate_id.clone(), gate);
                                     return (
                                         StatusCode::FORBIDDEN,
                                         Json(json!({
@@ -305,8 +258,7 @@ pub async fn handle_action_post(
                                             "gate_id": gate_id,
                                             "message": "Approval gate has already been consumed"
                                         })),
-                                    )
-                                        .into_response();
+                                    ).into_response();
                                 }
                                 Ok(Err(_)) | Err(_) => {
                                     return (
@@ -316,8 +268,7 @@ pub async fn handle_action_post(
                                             "error": "approval_store_error",
                                             "message": "Failed to verify and consume approval gate"
                                         })),
-                                    )
-                                        .into_response();
+                                    ).into_response();
                                 }
                             }
                         } else {
@@ -330,12 +281,7 @@ pub async fn handle_action_post(
 
         if !approved_gate_valid {
             let gate_id = format!("actgate_{}", Uuid::new_v4().simple());
-            let gate = ApprovalGate::new(
-                gate_id.clone(),
-                expected_task_id.clone(),
-                action_name.clone(),
-                params_hash,
-            );
+            let gate = ApprovalGate::new(gate_id.clone(), expected_task_id.clone(), action_name.clone(), params_hash);
             let expires_at_ms = gate.expires_at_ms;
             let gate_val = serde_json::to_value(&gate).unwrap_or(Value::Null);
             let db = state.db.clone();
@@ -343,8 +289,7 @@ pub async fn handle_action_post(
             let tid = expected_task_id.clone();
             let persist_res = tokio::task::spawn_blocking(move || {
                 db.upsert_approval_gate(&gid, &tid, None, &gate_val)
-            })
-            .await;
+            }).await;
             if !matches!(persist_res, Ok(Ok(()))) {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -353,8 +298,7 @@ pub async fn handle_action_post(
                         "error": "approval_store_error",
                         "message": "Failed to persist approval gate"
                     })),
-                )
-                    .into_response();
+                ).into_response();
             }
             state.approval_gates.write().await.insert(gate_id.clone(), gate);
 
@@ -369,22 +313,14 @@ pub async fn handle_action_post(
                     "expires_at_ms": expires_at_ms,
                     "message": format!("Action '{action_name}' requires explicit approval confirmation")
                 })),
-            )
-                .into_response();
+            ).into_response();
         }
 
         ctx = ctx.with_approval(true);
     }
 
     match action.execute(ctx, input_val).await {
-        Ok(result) => (
-            StatusCode::OK,
-            Json(json!({
-                "success": true,
-                "result": result
-            })),
-        )
-            .into_response(),
+        Ok(result) => (StatusCode::OK, Json(json!({ "success": true, "result": result }))).into_response(),
         Err(err) => {
             let status = match err {
                 ActionError::NotFound(_) => StatusCode::NOT_FOUND,
@@ -404,8 +340,7 @@ pub async fn handle_action_post(
                     "message": err.to_string(),
                     "details": err.details()
                 })),
-            )
-                .into_response()
+            ).into_response()
         }
     }
 }
@@ -418,18 +353,13 @@ async fn sync_gate_and_conflict_response(state: &AppState, gate_id: &str) -> Res
         Ok(Ok(Some(fresh_gate))) => {
             let expired = fresh_gate.is_expired();
             let is_consumed = |g: &ApprovalGate| {
-                matches!(
-                    &g.decision,
-                    Some(ApprovalDecision::Deny { reason: Some(r) }) if r == "consumed"
-                )
+                matches!(&g.decision, Some(ApprovalDecision::Deny { reason: Some(r) }) if r == "consumed")
             };
             {
                 let mut gates = state.approval_gates.write().await;
                 let keep_existing =
                     gates.get(gate_id).is_some_and(is_consumed) && !is_consumed(&fresh_gate);
-                if !keep_existing {
-                    gates.insert(gate_id.to_string(), fresh_gate);
-                }
+                if !keep_existing { gates.insert(gate_id.to_string(), fresh_gate); }
             }
             if expired {
                 (
@@ -439,8 +369,7 @@ async fn sync_gate_and_conflict_response(state: &AppState, gate_id: &str) -> Res
                         "error": "gate_expired",
                         "message": "Approval gate has expired"
                     })),
-                )
-                    .into_response()
+                ).into_response()
             } else {
                 (
                     StatusCode::CONFLICT,
@@ -449,8 +378,7 @@ async fn sync_gate_and_conflict_response(state: &AppState, gate_id: &str) -> Res
                         "error": "already_decided",
                         "message": "Approval gate has already been decided or consumed"
                     })),
-                )
-                    .into_response()
+                ).into_response()
             }
         }
         Ok(Ok(None)) => (
@@ -460,8 +388,7 @@ async fn sync_gate_and_conflict_response(state: &AppState, gate_id: &str) -> Res
                 "error": "gate_not_found",
                 "message": format!("Approval gate '{gate_id}' not found")
             })),
-        )
-            .into_response(),
+        ).into_response(),
         Ok(Err(_)) | Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({
@@ -469,8 +396,7 @@ async fn sync_gate_and_conflict_response(state: &AppState, gate_id: &str) -> Res
                 "error": "approval_store_error",
                 "message": "Failed to refresh approval gate state"
             })),
-        )
-            .into_response(),
+        ).into_response(),
     }
 }
 
@@ -493,8 +419,7 @@ pub async fn handle_action_gate_approve(
                         "error": "invalid_json",
                         "message": format!("Malformed JSON payload: {e}")
                     })),
-                )
-                    .into_response();
+                ).into_response();
             }
         }
     };
@@ -507,8 +432,7 @@ pub async fn handle_action_gate_approve(
                 "error": "gate_not_found",
                 "message": format!("Approval gate '{gate_id}' not found")
             })),
-        )
-            .into_response();
+        ).into_response();
     };
 
     let approved_opt = payload.get("approved").and_then(|v| v.as_bool());
@@ -523,15 +447,11 @@ pub async fn handle_action_gate_approve(
                     "error": "invalid_decision",
                     "message": "Invalid decision. Supported decisions are 'approve_once' or 'deny'"
                 })),
-            )
-                .into_response();
+            ).into_response();
         }
     };
     let decision_str = decision_raw.trim().to_ascii_lowercase();
-    let reason = payload
-        .get("reason")
-        .and_then(|v| v.as_str())
-        .map(String::from);
+    let reason = payload.get("reason").and_then(|v| v.as_str()).map(String::from);
 
     let (decision, db_decision_label) = if decision_str == "always_allow" {
         return (
@@ -541,8 +461,7 @@ pub async fn handle_action_gate_approve(
                 "error": "always_allow_not_permitted",
                 "message": "HTTP action approval tokens are strictly single-use; 'always_allow' is not permitted"
             })),
-        )
-            .into_response();
+        ).into_response();
     } else if !decision_str.is_empty()
         && decision_str != "deny"
         && decision_str != "approve"
@@ -555,8 +474,7 @@ pub async fn handle_action_gate_approve(
                 "error": "invalid_decision",
                 "message": "Invalid decision. Supported decisions are 'approve_once' or 'deny'"
             })),
-        )
-            .into_response();
+        ).into_response();
     } else if decision_str == "deny" || approved_opt == Some(false) {
         (ApprovalDecision::Deny { reason }, "deny")
     } else if decision_str == "approve"
@@ -572,8 +490,7 @@ pub async fn handle_action_gate_approve(
                 "error": "invalid_decision",
                 "message": "Invalid decision. Supported decisions are 'approve_once' or 'deny'"
             })),
-        )
-            .into_response();
+        ).into_response();
     };
 
     let now_ms = Utc::now().timestamp_millis().max(0) as u64;
@@ -587,8 +504,7 @@ pub async fn handle_action_gate_approve(
                 "error": "forbidden",
                 "message": "Caller does not own this approval gate"
             })),
-        )
-            .into_response();
+        ).into_response();
     }
 
     if gate.is_expired() {
@@ -599,8 +515,7 @@ pub async fn handle_action_gate_approve(
                 "error": "gate_expired",
                 "message": "Approval gate has expired"
             })),
-        )
-            .into_response();
+        ).into_response();
     }
 
     if gate.check_expiration(now_ms) {
@@ -609,14 +524,11 @@ pub async fn handle_action_gate_approve(
         let gid = gate.gate_id.clone();
         let timeout_res = tokio::task::spawn_blocking(move || {
             db.try_decide_approval_gate(&gid, "timeout", &gate_val)
-        })
-        .await;
+        }).await;
         return match timeout_res {
             Ok(Ok(true)) => {
                 let mut gates = state.approval_gates.write().await;
-                if gates.get(&gate_id).is_none_or(|g| g.decision.is_none()) {
-                    gates.insert(gate_id.clone(), gate);
-                }
+                if gates.get(&gate_id).is_none_or(|g| g.decision.is_none()) { gates.insert(gate_id.clone(), gate); }
                 (
                     StatusCode::GONE,
                     Json(json!({
@@ -624,8 +536,7 @@ pub async fn handle_action_gate_approve(
                         "error": "gate_expired",
                         "message": "Approval gate has expired"
                     })),
-                )
-                    .into_response()
+                ).into_response()
             }
             Ok(Ok(false)) => sync_gate_and_conflict_response(&state, &gate_id).await,
             Ok(Err(_)) | Err(_) => (
@@ -635,8 +546,7 @@ pub async fn handle_action_gate_approve(
                     "error": "approval_store_error",
                     "message": "Failed to persist approval gate expiration"
                 })),
-            )
-                .into_response(),
+            ).into_response(),
         };
     }
 
@@ -648,17 +558,14 @@ pub async fn handle_action_gate_approve(
                 "error": "already_decided",
                 "message": "Approval gate has already been decided or consumed"
             })),
-        )
-            .into_response();
+        ).into_response();
     }
 
     let gate_val = serde_json::to_value(&gate).unwrap_or(Value::Null);
     let db = state.db.clone();
     let gid = gate.gate_id.clone();
     let label = db_decision_label.to_string();
-    let decide_res = tokio::task::spawn_blocking(move || {
-        db.try_decide_approval_gate(&gid, &label, &gate_val)
-    })
+    let decide_res = tokio::task::spawn_blocking(move || { db.try_decide_approval_gate(&gid, &label, &gate_val) })
     .await;
 
     match decide_res {
@@ -668,9 +575,7 @@ pub async fn handle_action_gate_approve(
                 gates.insert(gate_id.clone(), gate.clone());
             }
         }
-        Ok(Ok(false)) => {
-            return sync_gate_and_conflict_response(&state, &gate_id).await;
-        }
+        Ok(Ok(false)) => { return sync_gate_and_conflict_response(&state, &gate_id).await; }
         Ok(Err(_)) | Err(_) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -679,8 +584,7 @@ pub async fn handle_action_gate_approve(
                     "error": "approval_store_error",
                     "message": "Failed to persist approval gate decision"
                 })),
-            )
-                .into_response();
+            ).into_response();
         }
     }
 
@@ -701,28 +605,17 @@ pub async fn handle_action_gate_approve(
                 "expires_at_ms": gate.expires_at_ms,
                 "approval_token": token
             })),
-        )
-            .into_response()
+        ).into_response()
     } else {
         (
             StatusCode::OK,
-            Json(json!({
-                "approved": false,
-                "denied": true,
-                "gate_id": gate.gate_id,
-                "action": gate.tool_name
-            })),
-        )
-            .into_response()
+            Json(json!({ "approved": false, "denied": true, "gate_id": gate.gate_id, "action": gate.tool_name })),
+        ).into_response()
     }
 }
 
 pub async fn handle_actions_list(State(state): State<Arc<AppState>>) -> Response {
-    let actions = state
-        .action_registry
-        .list()
-        .into_iter()
-        .map(|a| {
+    let actions = state.action_registry.list().into_iter().map(|a| {
             let risk = a.risk_level();
             json!({
                 "name": a.name(),
@@ -732,16 +625,12 @@ pub async fn handle_actions_list(State(state): State<Arc<AppState>>) -> Response
                 "requires_approval": risk.requires_explicit_confirmation(),
                 "read_only": risk.is_read_only(),
             })
-        })
-        .collect::<Vec<_>>();
+        }).collect::<Vec<_>>();
 
     (StatusCode::OK, Json(json!({ "actions": actions }))).into_response()
 }
 
-pub async fn handle_action_schema(
-    State(state): State<Arc<AppState>>,
-    Path(action_name): Path<String>,
-) -> Response {
+pub async fn handle_action_schema(State(state): State<Arc<AppState>>, Path(action_name): Path<String>,) -> Response {
     let action = match state.action_registry.get(&action_name) {
         Some(a) => a,
         None => {
@@ -752,8 +641,7 @@ pub async fn handle_action_schema(
                     "error": "action_not_found",
                     "message": format!("Action '{action_name}' not found")
                 })),
-            )
-                .into_response();
+            ).into_response();
         }
     };
 
@@ -769,6 +657,5 @@ pub async fn handle_action_schema(
             "input_schema": action.input_schema(),
             "output_schema": action.output_schema(),
         })),
-    )
-        .into_response()
+    ).into_response()
 }

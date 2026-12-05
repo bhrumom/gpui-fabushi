@@ -3,7 +3,7 @@
 //! parsing helpers (`OC-F28`).
 
 use gpui_telegram_client::{CredentialSummaryDto, DeleteCredentialResponse};
-use magpie_gateway::{
+use fabushi_harness::gateway::{
     oauth::{normalize_wellknown_origin, parse_legacy_opencode_auth_json},
     parse_magpie_import_link, ImportedProviderSpec,
 };

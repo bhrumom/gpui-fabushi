@@ -4,9 +4,7 @@ use chrono::{DateTime, Utc};
 use gpui_telegram_core::types::{ChatId, MessageFlags, MessageId, PeerId, TopicId, UserId};
 use serde::{Deserialize, Serialize};
 
-fn is_false(v: &bool) -> bool {
-    !*v
-}
+fn is_false(v: &bool) -> bool { !*v }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MessageEnvelopeMeta {
@@ -31,17 +29,10 @@ pub struct ReplyHeader {
 
 impl ReplyHeader {
     pub fn new(reply_to_msg_id: MessageId) -> Self {
-        Self {
-            reply_to_msg_id,
-            reply_to_peer_id: None,
-            quote_text: None,
-        }
+        Self { reply_to_msg_id, reply_to_peer_id: None, quote_text: None, }
     }
 
-    pub fn with_quote(mut self, quote: impl Into<String>) -> Self {
-        self.quote_text = Some(quote.into());
-        self
-    }
+    pub fn with_quote(mut self, quote: impl Into<String>) -> Self { self.quote_text = Some(quote.into()); self }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,11 +56,7 @@ pub struct ReactionCount {
 
 impl ReactionCount {
     pub fn new(emoji: impl Into<String>, count: u32, is_chosen_by_me: bool) -> Self {
-        Self {
-            emoji: emoji.into(),
-            count,
-            is_chosen_by_me,
-        }
+        Self { emoji: emoji.into(), count, is_chosen_by_me, }
     }
 }
 
@@ -114,13 +101,7 @@ pub struct MessageItem {
 }
 
 impl MessageItem {
-    pub fn new(
-        id: MessageId,
-        chat_id: ChatId,
-        sender_id: UserId,
-        to_peer: PeerId,
-        content: MessageContent,
-    ) -> Self {
+    pub fn new(id: MessageId, chat_id: ChatId, sender_id: UserId, to_peer: PeerId, content: MessageContent) -> Self {
         Self {
             id,
             chat_id,
@@ -147,68 +128,29 @@ impl MessageItem {
         }
     }
 
-    pub fn with_reply_to(mut self, reply_header: ReplyHeader) -> Self {
-        self.reply_to = Some(reply_header);
-        self
-    }
+    pub fn with_reply_to(mut self, reply_header: ReplyHeader) -> Self { self.reply_to = Some(reply_header); self }
 
-    pub fn with_flags(mut self, flags: MessageFlags) -> Self {
-        self.flags = flags;
-        self
-    }
+    pub fn with_flags(mut self, flags: MessageFlags) -> Self { self.flags = flags; self }
 
-    pub fn with_client_nonce(mut self, nonce: u64) -> Self {
-        self.client_nonce = Some(nonce);
-        self
-    }
+    pub fn with_client_nonce(mut self, nonce: u64) -> Self { self.client_nonce = Some(nonce); self }
 
-    pub fn with_grouped_id(mut self, grouped_id: i64) -> Self {
-        self.grouped_id = Some(grouped_id);
-        self
-    }
 
-    pub fn with_media_spoiler(mut self, media_spoiler: bool) -> Self {
-        self.media_spoiler = media_spoiler;
-        self
-    }
 
-    pub fn with_invert_caption(mut self, invert_caption: bool) -> Self {
-        self.invert_caption = invert_caption;
-        self
-    }
 
-    pub fn with_ttl_seconds(mut self, ttl_seconds: u32) -> Self {
-        self.ttl_seconds = Some(ttl_seconds);
-        self
-    }
 
     pub fn with_reply_markup(mut self, reply_markup: ReplyMarkup) -> Self {
         self.reply_markup = Some(reply_markup);
         self
     }
 
-    pub fn envelope_meta(&self) -> MessageEnvelopeMeta {
-        MessageEnvelopeMeta {
-            grouped_id: self.grouped_id,
-            media_spoiler: self.media_spoiler,
-            invert_caption: self.invert_caption,
-            ttl_seconds: self.ttl_seconds,
-        }
-    }
 
     pub fn add_reaction(&mut self, emoji: impl Into<String>, by_me: bool) {
         let emoji_str = emoji.into();
         if let Some(r) = self.reactions.iter_mut().find(|r| r.emoji == emoji_str) {
             r.count += 1;
-            if by_me {
-                r.is_chosen_by_me = true;
-            }
+            if by_me { r.is_chosen_by_me = true; }
         } else {
-            self.reactions.push(ReactionCount {
-                emoji: emoji_str,
-                count: 1,
-                is_chosen_by_me: by_me,
-            });
+            self.reactions.push(ReactionCount { emoji: emoji_str, count: 1, is_chosen_by_me: by_me, });
         }
     }
 }

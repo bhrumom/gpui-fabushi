@@ -71,9 +71,7 @@ pub struct BotEventHub {
 }
 
 impl Default for BotEventHub {
-    fn default() -> Self {
-        Self::new()
-    }
+    fn default() -> Self { Self::new() }
 }
 
 impl BotEventHub {
@@ -89,22 +87,13 @@ impl BotEventHub {
     }
 
     pub fn channel_for(&self, bot_user_id: i64) -> Arc<BotChannel> {
-        if let Some(existing) = self.channels.read().get(&bot_user_id).cloned() {
-            return existing;
-        }
+        if let Some(existing) = self.channels.read().get(&bot_user_id).cloned() { return existing; }
         let mut guard = self.channels.write();
-        guard
-            .entry(bot_user_id)
-            .or_insert_with(|| {
+        guard.entry(bot_user_id).or_insert_with(|| {
                 let (tx, _) = broadcast::channel(256);
                 let (disconnect_tx, _) = watch::channel(0u64);
-                Arc::new(BotChannel {
-                    notify: Arc::new(Notify::new()),
-                    tx,
-                    disconnect_tx,
-                })
-            })
-            .clone()
+                Arc::new(BotChannel { notify: Arc::new(Notify::new()), tx, disconnect_tx, })
+            }).clone()
     }
 
     pub fn publish_update(&self, bot_user_id: i64, full_update: Value) {
@@ -121,19 +110,14 @@ impl BotEventHub {
 
     pub fn shutdown_all(&self) {
         let channels: Vec<Arc<BotChannel>> = self.channels.read().values().cloned().collect();
-        for ch in channels {
-            ch.disconnect_tx.send_modify(|v| *v = v.wrapping_add(1));
-            ch.notify.notify_waiters();
-        }
+        for ch in channels { ch.disconnect_tx.send_modify(|v| *v = v.wrapping_add(1)); ch.notify.notify_waiters(); }
         self.pending_inline_queries.write().clear();
     }
 
     pub fn register_callback_query(&self, pending: PendingCallbackQuery) {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut map = self.pending_callbacks.write();
-        if map.len() >= 1024 {
-            map.retain(|_, v| now_ms.saturating_sub(v.created_at_ms) <= CALLBACK_QUERY_TTL_MS);
-        }
+        if map.len() >= 1024 { map.retain(|_, v| now_ms.saturating_sub(v.created_at_ms) <= CALLBACK_QUERY_TTL_MS); }
         map.insert(pending.query_id.clone(), pending);
     }
 
@@ -145,15 +129,9 @@ impl BotEventHub {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut map = self.pending_callbacks.write();
         map.retain(|_, v| now_ms.saturating_sub(v.created_at_ms) <= CALLBACK_QUERY_TTL_MS);
-        let Some(entry) = map.get_mut(query_id) else {
-            return Err(CallbackResolveError::NotFound);
-        };
-        if entry.bot_user_id != bot_user_id {
-            return Err(CallbackResolveError::WrongBot);
-        }
-        if entry.answered {
-            return Err(CallbackResolveError::AlreadyAnswered);
-        }
+        let Some(entry) = map.get_mut(query_id) else { return Err(CallbackResolveError::NotFound); };
+        if entry.bot_user_id != bot_user_id { return Err(CallbackResolveError::WrongBot); }
+        if entry.answered { return Err(CallbackResolveError::AlreadyAnswered); }
         entry.answered = true;
         Ok(entry.clone())
     }
@@ -169,9 +147,7 @@ impl BotEventHub {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let (tx, rx) = oneshot::channel();
         let mut map = self.pending_inline_queries.write();
-        if map.len() >= 1024 {
-            map.retain(|_, v| now_ms.saturating_sub(v.created_at_ms) <= INLINE_QUERY_TTL_MS);
-        }
+        if map.len() >= 1024 { map.retain(|_, v| now_ms.saturating_sub(v.created_at_ms) <= INLINE_QUERY_TTL_MS); }
         map.insert(
             query_id.clone(),
             PendingInlineQuery {
@@ -187,17 +163,10 @@ impl BotEventHub {
         rx
     }
 
-    pub fn register_passive_inline_query(
-        &self,
-        query_id: String,
-        bot_user_id: i64,
-        from_user_id: UserId,
-    ) {
+    pub fn register_passive_inline_query(&self, query_id: String, bot_user_id: i64, from_user_id: UserId) {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut map = self.pending_inline_queries.write();
-        if map.len() >= 1024 {
-            map.retain(|_, v| now_ms.saturating_sub(v.created_at_ms) <= INLINE_QUERY_TTL_MS);
-        }
+        if map.len() >= 1024 { map.retain(|_, v| now_ms.saturating_sub(v.created_at_ms) <= INLINE_QUERY_TTL_MS); }
         map.insert(
             query_id.clone(),
             PendingInlineQuery {
@@ -228,34 +197,19 @@ impl BotEventHub {
         let Some(existing_bot) = map.get(query_id).map(|p| p.bot_user_id) else {
             return Err(InlineResolveError::NotFound);
         };
-        if existing_bot != bot_user_id {
-            return Err(InlineResolveError::WrongBot);
-        }
-        let Some(pending) = map.remove(query_id) else {
-            return Err(InlineResolveError::NotFound);
-        };
+        if existing_bot != bot_user_id { return Err(InlineResolveError::WrongBot); }
+        let Some(pending) = map.remove(query_id) else { return Err(InlineResolveError::NotFound); };
         drop(map);
 
         if answer.cache_time > 0 && (!pending.query.is_empty() || !pending.offset.is_empty()) {
-            let scope_uid = if answer.is_personal {
-                pending.from_user_id.0
-            } else {
-                0
-            };
+            let scope_uid = if answer.is_personal { pending.from_user_id.0 } else { 0 };
             let expires_ms = now_ms.saturating_add(answer.cache_time.saturating_mul(1000));
             let mut cache = self.inline_cache.write();
-            if cache.len() >= 1024 {
-                cache.retain(|_, (exp, _)| *exp > now_ms);
-            }
-            cache.insert(
-                (bot_user_id, pending.query, pending.offset, scope_uid),
-                (expires_ms, answer.clone()),
-            );
+            if cache.len() >= 1024 { cache.retain(|_, (exp, _)| *exp > now_ms); }
+            cache.insert((bot_user_id, pending.query, pending.offset, scope_uid), (expires_ms, answer.clone()),);
         }
 
-        if let Some(tx) = pending.responder {
-            let _ = tx.send(answer);
-        }
+        if let Some(tx) = pending.responder { let _ = tx.send(answer); }
         Ok(())
     }
 
@@ -268,25 +222,11 @@ impl BotEventHub {
     ) -> Option<InlineQueryAnswerPayload> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let cache = self.inline_cache.read();
-        if let Some((exp, payload)) = cache.get(&(
-            bot_user_id,
-            query.to_string(),
-            offset.to_string(),
-            user_id,
-        )) {
-            if *exp > now_ms {
-                return Some(payload.clone());
-            }
+        if let Some((exp, payload)) = cache.get(&(bot_user_id, query.to_string(), offset.to_string(), user_id)) {
+            if *exp > now_ms { return Some(payload.clone()); }
         }
-        if let Some((exp, payload)) = cache.get(&(
-            bot_user_id,
-            query.to_string(),
-            offset.to_string(),
-            0,
-        )) {
-            if *exp > now_ms {
-                return Some(payload.clone());
-            }
+        if let Some((exp, payload)) = cache.get(&(bot_user_id, query.to_string(), offset.to_string(), 0)) {
+            if *exp > now_ms { return Some(payload.clone()); }
         }
         None
     }
@@ -295,41 +235,23 @@ impl BotEventHub {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut hops = self.chat_bot_hops.write();
         let entry = hops.entry(chat_id).or_insert((0, now_ms));
-        if now_ms.saturating_sub(entry.1) > BOT_HOP_WINDOW_MS {
-            entry.0 = 0;
-        }
+        if now_ms.saturating_sub(entry.1) > BOT_HOP_WINDOW_MS { entry.0 = 0; }
         entry.0 = entry.0.saturating_add(1);
         entry.1 = now_ms;
-        if entry.0 > max_hops {
-            Err(entry.0)
-        } else {
-            Ok(entry.0)
-        }
+        if entry.0 > max_hops { Err(entry.0) } else { Ok(entry.0) }
     }
 
-    pub fn reset_chat_hops(&self, chat_id: ChatId) {
-        self.chat_bot_hops.write().remove(&chat_id);
-    }
+    pub fn reset_chat_hops(&self, chat_id: ChatId) { self.chat_bot_hops.write().remove(&chat_id); }
 
-    pub fn upsert_streaming_draft(
-        &self,
-        bot_user_id: i64,
-        chat_id: ChatId,
-        draft_id: i64,
-        text: String,
-    ) -> i64 {
+    pub fn upsert_streaming_draft(&self, bot_user_id: i64, chat_id: ChatId, draft_id: i64, text: String) -> i64 {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut drafts = self.active_drafts.write();
-        if drafts.len() >= 2048 {
-            drafts.retain(|_, (_, ts)| now_ms.saturating_sub(*ts) <= 300_000);
-        }
+        if drafts.len() >= 2048 { drafts.retain(|_, (_, ts)| now_ms.saturating_sub(*ts) <= 300_000); }
         drafts.insert((bot_user_id, chat_id, draft_id), (text, now_ms));
         now_ms
     }
 
     pub fn clear_bot_drafts(&self, bot_user_id: i64, chat_id: ChatId) {
-        self.active_drafts
-            .write()
-            .retain(|(b, c, _), _| *b != bot_user_id || *c != chat_id);
+        self.active_drafts.write().retain(|(b, c, _), _| *b != bot_user_id || *c != chat_id);
     }
 }

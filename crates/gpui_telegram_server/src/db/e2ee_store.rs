@@ -1,9 +1,7 @@
 use crate::db::{ServerDatabase, SqliteResultExt};
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_core::types::UserId;
-use gpui_telegram_proto::e2ee::{
-    DevicePreKeyBundle, OneTimePreKeyDto, PublishPreKeysRequest, SignedPreKeyDto,
-};
+use gpui_telegram_proto::e2ee::{ DevicePreKeyBundle, OneTimePreKeyDto, PublishPreKeysRequest, SignedPreKeyDto, };
 use rusqlite::{params, OptionalExtension};
 
 impl ServerDatabase {
@@ -44,8 +42,7 @@ impl ServerDatabase {
                     req.signed_prekey.created_at_ms,
                     now_ms,
                 ],
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            ).map_err(|e| TelegramError::Database(e.to_string()))?;
 
             for otpk in &req.one_time_prekeys {
                 tx.execute(
@@ -53,18 +50,15 @@ impl ServerDatabase {
                            user_id, device_id, key_id, public_key, created_at_ms
                        ) VALUES (?1, ?2, ?3, ?4, ?5)"#,
                     params![uid, device_id, otpk.key_id as i64, &otpk.public_key, now_ms],
-                )
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
             }
 
-            let count: i64 = tx
-                .query_row(
+            let count: i64 = tx.query_row(
                     r#"SELECT COUNT(*) FROM e2ee_one_time_prekeys
                        WHERE user_id = ?1 AND device_id = ?2 AND consumed_at_ms IS NULL"#,
                     params![uid, device_id],
                     |r| r.get(0),
-                )
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
             Ok(count.max(0) as usize)
         })
     }
@@ -79,17 +73,14 @@ impl ServerDatabase {
         self.pool.with_transaction(|tx| {
             let device_rows: Vec<(String, Option<String>, String, String, u32, String, String, i64)> =
                 if let Some(dev_id) = optional_device_id {
-                    let mut stmt = tx
-                        .prepare(
+                    let mut stmt = tx.prepare(
                             r#"SELECT device_id, device_name, identity_key, identity_signing_key,
                                       signed_prekey_id, signed_prekey_pub, signed_prekey_sig, signed_prekey_ts_ms
                                FROM e2ee_devices
                                WHERE user_id = ?1 AND device_id = ?2 AND is_active = 1
                                ORDER BY updated_at_ms DESC"#,
-                        )
-                        .map_err(|e| TelegramError::Database(e.to_string()))?;
-                    let rows = stmt
-                        .query_map(params![uid, dev_id], |r| {
+                        ).map_err(|e| TelegramError::Database(e.to_string()))?;
+                    let rows = stmt.query_map(params![uid, dev_id], |r| {
                             Ok((
                                 r.get(0)?,
                                 r.get(1)?,
@@ -100,22 +91,18 @@ impl ServerDatabase {
                                 r.get(6)?,
                                 r.get(7)?,
                             ))
-                        })
-                        .map_err(|e| TelegramError::Database(e.to_string()))?;
+                        }).map_err(|e| TelegramError::Database(e.to_string()))?;
                     rows.collect::<std::result::Result<Vec<_>, _>>()
                         .map_err(|e| TelegramError::Database(e.to_string()))?
                 } else {
-                    let mut stmt = tx
-                        .prepare(
+                    let mut stmt = tx.prepare(
                             r#"SELECT device_id, device_name, identity_key, identity_signing_key,
                                       signed_prekey_id, signed_prekey_pub, signed_prekey_sig, signed_prekey_ts_ms
                                FROM e2ee_devices
                                WHERE user_id = ?1 AND is_active = 1
                                ORDER BY updated_at_ms DESC"#,
-                        )
-                        .map_err(|e| TelegramError::Database(e.to_string()))?;
-                    let rows = stmt
-                        .query_map(params![uid], |r| {
+                        ).map_err(|e| TelegramError::Database(e.to_string()))?;
+                    let rows = stmt.query_map(params![uid], |r| {
                             Ok((
                                 r.get(0)?,
                                 r.get(1)?,
@@ -126,8 +113,7 @@ impl ServerDatabase {
                                 r.get(6)?,
                                 r.get(7)?,
                             ))
-                        })
-                        .map_err(|e| TelegramError::Database(e.to_string()))?;
+                        }).map_err(|e| TelegramError::Database(e.to_string()))?;
                     rows.collect::<std::result::Result<Vec<_>, _>>()
                         .map_err(|e| TelegramError::Database(e.to_string()))?
                 };
@@ -144,31 +130,22 @@ impl ServerDatabase {
                 spk_ts_ms,
             ) in device_rows
             {
-                let otpk_row: Option<(i64, u32, String)> = tx
-                    .query_row(
+                let otpk_row: Option<(i64, u32, String)> = tx.query_row(
                         r#"SELECT id, key_id, public_key FROM e2ee_one_time_prekeys
                            WHERE user_id = ?1 AND device_id = ?2 AND consumed_at_ms IS NULL
                            ORDER BY id ASC LIMIT 1"#,
                         params![uid, &device_id],
                         |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u32, r.get(2)?)),
-                    )
-                    .optional()
-                    .map_err(|e| TelegramError::Database(e.to_string()))?;
+                    ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
 
                 let one_time_prekey = if let Some((row_id, key_id, public_key)) = otpk_row {
-                    let updated = tx
-                        .execute(
+                    let updated = tx.execute(
                             r#"UPDATE e2ee_one_time_prekeys
                                SET consumed_at_ms = ?1
                                WHERE id = ?2 AND consumed_at_ms IS NULL"#,
                             params![now_ms, row_id],
-                        )
-                        .map_err(|e| TelegramError::Database(e.to_string()))?;
-                    if updated == 1 {
-                        Some(OneTimePreKeyDto { key_id, public_key })
-                    } else {
-                        None
-                    }
+                        ).map_err(|e| TelegramError::Database(e.to_string()))?;
+                    if updated == 1 { Some(OneTimePreKeyDto { key_id, public_key }) } else { None }
                 } else {
                     None
                 };
@@ -193,52 +170,34 @@ impl ServerDatabase {
         })
     }
 
-    pub fn count_device_one_time_prekeys(
-        &self,
-        user_id: UserId,
-        device_id: &str,
-    ) -> Result<Option<(usize, bool)>> {
+    pub fn count_device_one_time_prekeys(&self, user_id: UserId, device_id: &str) -> Result<Option<(usize, bool)>> {
         let uid = user_id.0 as i64;
         self.pool.with_reader(|conn| {
-            let has_device: Option<i64> = conn
-                .query_row(
+            let has_device: Option<i64> = conn.query_row(
                     "SELECT is_active FROM e2ee_devices WHERE user_id = ?1 AND device_id = ?2",
                     params![uid, device_id],
                     |r| r.get(0),
-                )
-                .optional()
-                .map_db()?;
-            let Some(is_active) = has_device else {
-                return Ok(None);
-            };
-            let count: i64 = conn
-                .query_row(
+                ).optional().map_db()?;
+            let Some(is_active) = has_device else { return Ok(None); };
+            let count: i64 = conn.query_row(
                     r#"SELECT COUNT(*) FROM e2ee_one_time_prekeys
                        WHERE user_id = ?1 AND device_id = ?2 AND consumed_at_ms IS NULL"#,
                     params![uid, device_id],
                     |r| r.get(0),
-                )
-                .map_db()?;
+                ).map_db()?;
             Ok(Some((count.max(0) as usize, is_active != 0)))
         })
     }
 
-    pub fn deactivate_e2ee_device(
-        &self,
-        user_id: UserId,
-        device_id: &str,
-        now_ms: i64,
-    ) -> Result<bool> {
+    pub fn deactivate_e2ee_device(&self, user_id: UserId, device_id: &str, now_ms: i64) -> Result<bool> {
         let uid = user_id.0 as i64;
         self.pool.with_conn(|conn| {
-            let n = conn
-                .execute(
+            let n = conn.execute(
                     r#"UPDATE e2ee_devices
                        SET is_active = 0, updated_at_ms = ?1
                        WHERE user_id = ?2 AND device_id = ?3 AND is_active = 1"#,
                     params![now_ms, uid, device_id],
-                )
-                .map_db()?;
+                ).map_db()?;
             Ok(n > 0)
         })
     }

@@ -101,10 +101,7 @@ pub async fn media_upload_direct(
     let is_voice = q.get("is_voice").map(|s| s == "true" || s == "1").unwrap_or_else(|| mime_type.starts_with("audio/"));
     let is_video_note = q.get("is_video_note").map(|s| s == "true" || s == "1").unwrap_or(false);
 
-    let sha256 = match state.cas.store_blob_sync(&data) {
-        Ok(h) => h,
-        Err(e) => return map_telegram_err(e),
-    };
+    let sha256 = match state.cas.store_blob_sync(&data) { Ok(h) => h, Err(e) => return map_telegram_err(e), };
     let dto = persist_media_meta(&state, &auth, &sha256, &data, &filename, &mime_type, is_voice, is_video_note, chat_id);
     (StatusCode::CREATED, Json(meta_json(&dto, None))).into_response()
 }
@@ -203,8 +200,7 @@ pub async fn media_upload_status(
                     "missing_parts": missing_parts,
                     "is_complete": is_complete,
                 })),
-            )
-                .into_response()
+            ).into_response()
         }
         Err(gpui_telegram_core::error::TelegramError::PermissionDenied(m)) => err_resp(StatusCode::FORBIDDEN, "forbidden", &m),
         Err(gpui_telegram_core::error::TelegramError::Validation(m)) => err_resp(StatusCode::BAD_REQUEST, "invalid_upload_id", &m),

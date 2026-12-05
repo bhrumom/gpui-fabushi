@@ -32,9 +32,7 @@ fn map_telegram_err_to_action(err: TelegramError) -> ActionError {
 }
 
 fn require_user(ctx: &ActionContext) -> Result<UserId, ActionError> {
-    ctx.user_id
-        .map(UserId)
-        .ok_or_else(|| ActionError::Unauthorized("Authenticated session required".into()))
+    ctx.user_id.map(UserId).ok_or_else(|| ActionError::Unauthorized("Authenticated session required".into()))
 }
 
 fn verify_active_chat_member(
@@ -42,29 +40,17 @@ fn verify_active_chat_member(
     chat_id: ChatId,
     user_id: UserId,
 ) -> Result<(ChatRecord, Option<ChatMemberRecord>, bool), ActionError> {
-    let chat = db
-        .get_chat(chat_id)
-        .map_err(map_telegram_err_to_action)?
+    let chat = db.get_chat(chat_id).map_err(map_telegram_err_to_action)?
         .ok_or_else(|| ActionError::NotFound(format!("Chat {} not found", chat_id.0)))?;
 
-    let member = db
-        .get_chat_member(chat_id, user_id)
-        .map_err(map_telegram_err_to_action)?;
+    let member = db.get_chat_member(chat_id, user_id).map_err(map_telegram_err_to_action)?;
 
-    if chat.creator_id == user_id {
-        return Ok((chat, member, true));
-    }
+    if chat.creator_id == user_id { return Ok((chat, member, true)); }
 
-    let Some(m) = member else {
-        return Err(ActionError::Forbidden(
-            "Caller is not a member of this chat".into(),
-        ));
-    };
+    let Some(m) = member else { return Err(ActionError::Forbidden("Caller is not a member of this chat".into(),)); };
 
     if ServerDatabase::is_inactive_member_role(&m.role) {
-        return Err(ActionError::Forbidden(
-            "Caller membership is not active".into(),
-        ));
+        return Err(ActionError::Forbidden("Caller membership is not active".into(),));
     }
 
     let is_admin = ServerDatabase::is_admin_member_role(&m.role);
@@ -86,35 +72,20 @@ impl ServerSendMessageAction {
         pipeline: Arc<MessagePipeline>,
         gateway_hub: Arc<GatewayHub>,
         search_indexer: Arc<TantivyIndexer>,
-    ) -> Self {
-        Self {
-            db,
-            pipeline,
-            gateway_hub,
-            search_indexer,
-        }
-    }
+    ) -> Self { Self { db, pipeline, gateway_hub, search_indexer, } }
 }
 
 impl TypedPlatformAction for ServerSendMessageAction {
     type Input = SendMessageInput;
     type Output = SendMessageOutput;
 
-    fn name(&self) -> &'static str {
-        "send_message"
-    }
+    fn name(&self) -> &'static str { "send_message" }
 
-    fn category(&self) -> ActionCategory {
-        ActionCategory::Messaging
-    }
+    fn category(&self) -> ActionCategory { ActionCategory::Messaging }
 
-    fn description(&self) -> &'static str {
-        "Send a text message to a specific chat or topic"
-    }
+    fn description(&self) -> &'static str { "Send a text message to a specific chat or topic" }
 
-    fn risk_level(&self) -> ActionRiskLevel {
-        ActionRiskLevel::Low
-    }
+    fn risk_level(&self) -> ActionRiskLevel { ActionRiskLevel::Low }
 
     fn execute<'a>(
         &'a self,
@@ -131,9 +102,7 @@ impl TypedPlatformAction for ServerSendMessageAction {
             }
             let text = input.text.trim();
             if text.is_empty() || text.chars().count() > 4096 {
-                return Err(ActionError::InvalidInput(
-                    "Message text must be 1..=4096 characters".into(),
-                ));
+                return Err(ActionError::InvalidInput("Message text must be 1..=4096 characters".into(),));
             }
             if let Some(r) = input.reply_to_id {
                 if r <= 0 {
@@ -151,9 +120,7 @@ impl TypedPlatformAction for ServerSendMessageAction {
             }
             if let Some(n) = input.client_nonce {
                 if n == 0 || n > i64::MAX as u64 {
-                    return Err(ActionError::InvalidInput(
-                        "client_nonce must be between 1 and i64::MAX".into(),
-                    ));
+                    return Err(ActionError::InvalidInput("client_nonce must be between 1 and i64::MAX".into(),));
                 }
             }
 
@@ -161,9 +128,7 @@ impl TypedPlatformAction for ServerSendMessageAction {
             let (chat, member_opt, _) = verify_active_chat_member(&self.db, chat_id, user_id)?;
             if let Some(m) = member_opt {
                 if m.role.trim().eq_ignore_ascii_case("restricted") && (m.banned_rights & 1) != 0 {
-                    return Err(ActionError::Forbidden(
-                        "User is restricted from sending messages".into(),
-                    ));
+                    return Err(ActionError::Forbidden("User is restricted from sending messages".into(),));
                 }
             }
             if matches!(chat.chat_type, 0 | 4) {
@@ -181,31 +146,15 @@ impl TypedPlatformAction for ServerSendMessageAction {
                 }
             }
 
-            let to_peer = if chat.chat_type == 0 {
-                PeerId::User(user_id)
-            } else {
-                PeerId::Chat(chat_id)
-            };
-            let content = MessageContent::Text {
-                text: text.to_string(),
-                entities: Vec::new(),
-            };
+            let to_peer = if chat.chat_type == 0 { PeerId::User(user_id) } else { PeerId::Chat(chat_id) };
+            let content = MessageContent::Text { text: text.to_string(), entities: Vec::new(), };
             let mut item = MessageItem::new(MsgId(0), chat_id, user_id, to_peer, content);
             item.topic_id = input.topic_id.map(TopicId);
             item.client_nonce = input.client_nonce;
-            item.flags = MessageFlags {
-                is_out: true,
-                is_silent: input.silent,
-                ..Default::default()
-            };
-            if let Some(r_id) = input.reply_to_id {
-                item.reply_to = Some(ReplyHeader::new(MsgId(r_id)));
-            }
+            item.flags = MessageFlags { is_out: true, is_silent: input.silent,..Default::default() };
+            if let Some(r_id) = input.reply_to_id { item.reply_to = Some(ReplyHeader::new(MsgId(r_id))); }
 
-            let pts_update = self
-                .pipeline
-                .process_incoming_message_strict(item)
-                .map_err(map_telegram_err_to_action)?;
+            let pts_update = self.pipeline.process_incoming_message_strict(item).map_err(map_telegram_err_to_action)?;
 
             let (msg_id, date_ms, effective_nonce) = match &pts_update.event {
                 UpdateEvent::NewMessage(m) | UpdateEvent::EditMessage(m) => (
@@ -213,11 +162,7 @@ impl TypedPlatformAction for ServerSendMessageAction {
                     m.date.timestamp_millis(),
                     m.client_nonce.or(input.client_nonce).unwrap_or(0),
                 ),
-                _ => (
-                    MsgId(0),
-                    pts_update.timestamp_ms,
-                    input.client_nonce.unwrap_or(0),
-                ),
+                _ => (MsgId(0), pts_update.timestamp_ms, input.client_nonce.unwrap_or(0),),
             };
 
             if pts_update.pts_count > 0 {
@@ -254,30 +199,20 @@ pub struct ServerGetChatHistoryAction {
 }
 
 impl ServerGetChatHistoryAction {
-    pub fn new(db: Arc<ServerDatabase>) -> Self {
-        Self { db }
-    }
+    pub fn new(db: Arc<ServerDatabase>) -> Self { Self { db } }
 }
 
 impl TypedPlatformAction for ServerGetChatHistoryAction {
     type Input = GetChatHistoryInput;
     type Output = GetChatHistoryOutput;
 
-    fn name(&self) -> &'static str {
-        "get_chat_history"
-    }
+    fn name(&self) -> &'static str { "get_chat_history" }
 
-    fn category(&self) -> ActionCategory {
-        ActionCategory::Messaging
-    }
+    fn category(&self) -> ActionCategory { ActionCategory::Messaging }
 
-    fn description(&self) -> &'static str {
-        "Retrieve recent messages and history for a given chat"
-    }
+    fn description(&self) -> &'static str { "Retrieve recent messages and history for a given chat" }
 
-    fn risk_level(&self) -> ActionRiskLevel {
-        ActionRiskLevel::ReadOnly
-    }
+    fn risk_level(&self) -> ActionRiskLevel { ActionRiskLevel::ReadOnly }
 
     fn execute<'a>(
         &'a self,
@@ -288,15 +223,10 @@ impl TypedPlatformAction for ServerGetChatHistoryAction {
             let user_id = require_user(&ctx)?;
 
             if input.chat_id <= 0 {
-                return Err(ActionError::InvalidInput(format!(
-                    "Invalid chat_id {}",
-                    input.chat_id
-                )));
+                return Err(ActionError::InvalidInput(format!("Invalid chat_id {}", input.chat_id)));
             }
             if !(1..=100).contains(&input.limit) {
-                return Err(ActionError::InvalidInput(
-                    "limit must be between 1 and 100".into(),
-                ));
+                return Err(ActionError::InvalidInput("limit must be between 1 and 100".into(),));
             }
             if let Some(offset_id) = input.offset_id {
                 if offset_id <= 0 {
@@ -316,41 +246,24 @@ impl TypedPlatformAction for ServerGetChatHistoryAction {
             let chat_id = ChatId(input.chat_id);
             verify_active_chat_member(&self.db, chat_id, user_id)?;
 
-            let _ = self
-                .db
-                .purge_expired_ttl_messages(Utc::now().timestamp_millis());
+            let _ = self.db.purge_expired_ttl_messages(Utc::now().timestamp_millis());
 
-            let (rows, has_more) = self
-                .db
-                .list_messages_page(
-                    chat_id,
-                    input.topic_id.map(TopicId),
-                    input.offset_id,
-                    None,
-                    input.limit,
-                )
+            let (rows, has_more) = self.db
+                .list_messages_page(chat_id, input.topic_id.map(TopicId), input.offset_id, None, input.limit)
                 .map_err(map_telegram_err_to_action)?;
 
-            let messages = rows
-                .into_iter()
-                .map(|rec| {
+            let messages = rows.into_iter().map(|rec| {
                     let text = MessagePipeline::record_to_item(&rec)
-                        .map(|item| extract_message_content_text(&item.content))
-                        .unwrap_or_default();
+                        .map(|item| extract_message_content_text(&item.content)).unwrap_or_default();
                     ChatHistoryMessageItem {
                         message_id: rec.message_id.0,
                         sender_id: rec.sender_id.0 as i64,
                         text,
                         date_ms: rec.date_ms,
                     }
-                })
-                .collect();
+                }).collect();
 
-            Ok(GetChatHistoryOutput {
-                chat_id: input.chat_id,
-                messages,
-                has_more,
-            })
+            Ok(GetChatHistoryOutput { chat_id: input.chat_id, messages, has_more, })
         })
     }
 }
@@ -361,30 +274,20 @@ pub struct ServerListDialogsAction {
 }
 
 impl ServerListDialogsAction {
-    pub fn new(db: Arc<ServerDatabase>) -> Self {
-        Self { db }
-    }
+    pub fn new(db: Arc<ServerDatabase>) -> Self { Self { db } }
 }
 
 impl TypedPlatformAction for ServerListDialogsAction {
     type Input = ListDialogsInput;
     type Output = ListDialogsOutput;
 
-    fn name(&self) -> &'static str {
-        "list_dialogs"
-    }
+    fn name(&self) -> &'static str { "list_dialogs" }
 
-    fn category(&self) -> ActionCategory {
-        ActionCategory::Dialogs
-    }
+    fn category(&self) -> ActionCategory { ActionCategory::Dialogs }
 
-    fn description(&self) -> &'static str {
-        "List recent dialogs, active chats, and conversation summaries"
-    }
+    fn description(&self) -> &'static str { "List recent dialogs, active chats, and conversation summaries" }
 
-    fn risk_level(&self) -> ActionRiskLevel {
-        ActionRiskLevel::ReadOnly
-    }
+    fn risk_level(&self) -> ActionRiskLevel { ActionRiskLevel::ReadOnly }
 
     fn execute<'a>(
         &'a self,
@@ -395,24 +298,14 @@ impl TypedPlatformAction for ServerListDialogsAction {
             let user_id = require_user(&ctx)?;
 
             if !(1..=200).contains(&input.limit) {
-                return Err(ActionError::InvalidInput(
-                    "limit must be between 1 and 200".into(),
-                ));
+                return Err(ActionError::InvalidInput("limit must be between 1 and 200".into(),));
             }
 
-            let chats = self
-                .db
-                .list_user_chats(user_id)
-                .map_err(map_telegram_err_to_action)?;
+            let chats = self.db.list_user_chats(user_id).map_err(map_telegram_err_to_action)?;
 
             let folder_opt = if let Some(fid) = input.folder_id {
-                let folders = self
-                    .db
-                    .list_folders(user_id)
-                    .map_err(map_telegram_err_to_action)?;
-                let found = folders
-                    .into_iter()
-                    .find(|f| f.id == fid as i64)
+                let folders = self.db.list_folders(user_id).map_err(map_telegram_err_to_action)?;
+                let found = folders.into_iter().find(|f| f.id == fid as i64)
                     .ok_or_else(|| ActionError::NotFound(format!("Folder {} not found", fid)))?;
                 Some(found)
             } else {
@@ -423,38 +316,21 @@ impl TypedPlatformAction for ServerListDialogsAction {
             let mut total_unread_chats = 0u32;
 
             for c in chats {
-                let unread_count = self
-                    .db
-                    .get_read_state(c.chat_id, user_id, TopicId(0))
-                    .ok()
-                    .flatten()
-                    .map(|rs| rs.unread_count)
-                    .unwrap_or(c.unread_count);
+                let unread_count = self.db.get_read_state(c.chat_id, user_id, TopicId(0)).ok().flatten()
+                    .map(|rs| rs.unread_count).unwrap_or(c.unread_count);
 
-                if unread_count > 0 {
-                    total_unread_chats = total_unread_chats.saturating_add(1);
-                }
+                if unread_count > 0 { total_unread_chats = total_unread_chats.saturating_add(1); }
 
                 if let Some(ref folder) = folder_opt {
                     let cid = c.chat_id.0;
-                    if folder.exclude_chats.contains(&cid) {
-                        continue;
-                    }
+                    if folder.exclude_chats.contains(&cid) { continue; }
                     let explicit_include = folder.include_chats.contains(&cid);
                     if !explicit_include {
-                        let (is_archived, _, is_muted, _) = self
-                            .db
-                            .get_user_chat_setting(user_id, c.chat_id)
+                        let (is_archived, _, is_muted, _) = self.db.get_user_chat_setting(user_id, c.chat_id)
                             .unwrap_or((false, false, false, None));
-                        if folder.exclude_muted && is_muted {
-                            continue;
-                        }
-                        if folder.exclude_read && unread_count == 0 {
-                            continue;
-                        }
-                        if folder.exclude_archived && is_archived {
-                            continue;
-                        }
+                        if folder.exclude_muted && is_muted { continue; }
+                        if folder.exclude_read && unread_count == 0 { continue; }
+                        if folder.exclude_archived && is_archived { continue; }
                         let type_matches = match c.chat_type {
                             1 | 2 => folder.include_groups,
                             3 => folder.include_channels,
@@ -462,27 +338,17 @@ impl TypedPlatformAction for ServerListDialogsAction {
                             0 | 5 => folder.include_contacts || folder.include_non_contacts,
                             _ => false,
                         };
-                        if !type_matches {
-                            continue;
-                        }
+                        if !type_matches { continue; }
                     }
                 }
 
-                if input.unread_only && unread_count == 0 {
-                    continue;
-                }
+                if input.unread_only && unread_count == 0 { continue; }
 
                 let last_message_text = if c.last_message_id.0 > 0 {
-                    self.db
-                        .get_message(c.chat_id, c.last_message_id)
-                        .ok()
-                        .flatten()
-                        .and_then(|rec| {
-                            MessagePipeline::record_to_item(&rec)
-                                .ok()
+                    self.db.get_message(c.chat_id, c.last_message_id).ok().flatten().and_then(|rec| {
+                            MessagePipeline::record_to_item(&rec).ok()
                                 .map(|item| extract_message_content_text(&item.content))
-                        })
-                        .filter(|s| !s.is_empty())
+                        }).filter(|s| !s.is_empty())
                 } else {
                     None
                 };
@@ -498,10 +364,7 @@ impl TypedPlatformAction for ServerListDialogsAction {
 
             dialogs.truncate(input.limit as usize);
 
-            Ok(ListDialogsOutput {
-                dialogs,
-                total_unread_chats,
-            })
+            Ok(ListDialogsOutput { dialogs, total_unread_chats, })
         })
     }
 }
@@ -520,35 +383,22 @@ impl ServerDeleteMessageAction {
         pipeline: Arc<MessagePipeline>,
         gateway_hub: Arc<GatewayHub>,
         search_indexer: Arc<TantivyIndexer>,
-    ) -> Self {
-        Self {
-            db,
-            pipeline,
-            gateway_hub,
-            search_indexer,
-        }
-    }
+    ) -> Self { Self { db, pipeline, gateway_hub, search_indexer, } }
 }
 
 impl TypedPlatformAction for ServerDeleteMessageAction {
     type Input = DeleteMessageInput;
     type Output = DeleteMessageOutput;
 
-    fn name(&self) -> &'static str {
-        "delete_message"
-    }
+    fn name(&self) -> &'static str { "delete_message" }
 
-    fn category(&self) -> ActionCategory {
-        ActionCategory::Messaging
-    }
+    fn category(&self) -> ActionCategory { ActionCategory::Messaging }
 
     fn description(&self) -> &'static str {
         "Delete one or more messages from a chat (destructive, requires approval)"
     }
 
-    fn risk_level(&self) -> ActionRiskLevel {
-        ActionRiskLevel::High
-    }
+    fn risk_level(&self) -> ActionRiskLevel { ActionRiskLevel::High }
 
     fn execute<'a>(
         &'a self,
@@ -557,9 +407,7 @@ impl TypedPlatformAction for ServerDeleteMessageAction {
     ) -> BoxFuture<'a, Result<Self::Output, ActionError>> {
         Box::pin(async move {
             if !ctx.approved {
-                return Err(ActionError::Forbidden(
-                    "Explicit approval required for delete_message".into(),
-                ));
+                return Err(ActionError::Forbidden("Explicit approval required for delete_message".into(),));
             }
             let user_id = require_user(&ctx)?;
 
@@ -569,9 +417,7 @@ impl TypedPlatformAction for ServerDeleteMessageAction {
                 ));
             }
             if input.message_ids.is_empty() {
-                return Err(ActionError::InvalidInput(
-                    "No message IDs specified for deletion".into(),
-                ));
+                return Err(ActionError::InvalidInput("No message IDs specified for deletion".into(),));
             }
             let mut seen = HashSet::new();
             let mut dedup_ids = Vec::with_capacity(input.message_ids.len());
@@ -581,9 +427,7 @@ impl TypedPlatformAction for ServerDeleteMessageAction {
                         "Invalid message_id {mid}; all message IDs must be positive"
                     )));
                 }
-                if seen.insert(mid) {
-                    dedup_ids.push(mid);
-                }
+                if seen.insert(mid) { dedup_ids.push(mid); }
             }
 
             let chat_id = ChatId(input.chat_id);
@@ -592,16 +436,11 @@ impl TypedPlatformAction for ServerDeleteMessageAction {
 
             let mut deletable_ids = Vec::new();
             for mid in dedup_ids {
-                if let Some(msg) = self
-                    .db
-                    .get_message(chat_id, MsgId(mid))
-                    .map_err(map_telegram_err_to_action)?
+                if let Some(msg) = self.db.get_message(chat_id, MsgId(mid)).map_err(map_telegram_err_to_action)?
                 {
                     if msg.deleted_at_ms.is_none() {
                         if msg.sender_id != user_id && !is_admin && !is_private_chat {
-                            return Err(ActionError::Forbidden(
-                                "Cannot delete another user's message".into(),
-                            ));
+                            return Err(ActionError::Forbidden("Cannot delete another user's message".into(),));
                         }
                         deletable_ids.push(MsgId(mid));
                     }
@@ -610,24 +449,15 @@ impl TypedPlatformAction for ServerDeleteMessageAction {
 
             if !deletable_ids.is_empty() {
                 let prev_pins = self.db.list_pinned_messages(chat_id).unwrap_or_default();
-                let removed_pinned = prev_pins
-                    .iter()
-                    .any(|pid| deletable_ids.iter().any(|mid| mid.0 == *pid));
-                let pts_update = self
-                    .pipeline
-                    .delete_messages(chat_id, deletable_ids.clone(), input.for_everyone)
+                let removed_pinned = prev_pins.iter().any(|pid| deletable_ids.iter().any(|mid| mid.0 == *pid));
+                let pts_update = self.pipeline.delete_messages(chat_id, deletable_ids.clone(), input.for_everyone)
                     .map_err(map_telegram_err_to_action)?;
 
                 for mid in &deletable_ids {
-                    self.search_indexer
-                        .delete_chat_message_nonblocking(chat_id.0.to_string(), mid.0.to_string());
+                    self.search_indexer.delete_chat_message_nonblocking(chat_id.0.to_string(), mid.0.to_string());
                 }
                 self.search_indexer.commit_nonblocking();
-                self.gateway_hub.broadcast_to_chat_and_members(
-                    chat_id,
-                    None,
-                    WsServerFrame::PtsPush(pts_update),
-                );
+                self.gateway_hub.broadcast_to_chat_and_members(chat_id, None, WsServerFrame::PtsPush(pts_update),);
                 if removed_pinned {
                     let pinned_ids = self.db.list_pinned_messages(chat_id).unwrap_or_default();
                     self.gateway_hub.broadcast_to_chat_and_members(
@@ -641,10 +471,7 @@ impl TypedPlatformAction for ServerDeleteMessageAction {
                 }
             }
 
-            Ok(DeleteMessageOutput {
-                deleted_count: deletable_ids.len() as u32,
-                chat_id: input.chat_id,
-            })
+            Ok(DeleteMessageOutput { deleted_count: deletable_ids.len() as u32, chat_id: input.chat_id, })
         })
     }
 }

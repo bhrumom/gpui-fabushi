@@ -1,6 +1,6 @@
 //! Pure-Rust 240Hz 4-iteration `CrewPile` soft-body physics core (zero GPUI dependency).
 
-use openbot_contracts::avatar::{BloubExpression, EngineShapeId, PlushState};
+use crate::contracts::avatar::{BloubExpression, EngineShapeId, PlushState};
 use serde::{Deserialize, Serialize};
 
 use super::bot_engine_pose::Mulberry32;

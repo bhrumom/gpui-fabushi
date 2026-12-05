@@ -76,9 +76,7 @@ pub struct AuthBridgeCache {
 }
 
 impl AuthBridgeCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub fn new() -> Self { Self::default() }
 
     fn get_valid(
         &self,
@@ -87,15 +85,11 @@ impl AuthBridgeCache {
         now_secs: i64,
     ) -> Option<String> {
         let cached = self.entries.read().get(key).cloned()?;
-        if cached.exp <= now_secs + AUTH_CACHE_REFRESH_MARGIN_SECS {
-            return None;
-        }
+        if cached.exp <= now_secs + AUTH_CACHE_REFRESH_MARGIN_SECS { return None; }
         if let Ok(Some(sess)) = pds.store().get_session(&cached.jti)
             && !sess.revoked
             && sess.expires_at > now_secs + AUTH_CACHE_REFRESH_MARGIN_SECS
-        {
-            return Some(cached.token);
-        }
+        { return Some(cached.token); }
         None
     }
 
@@ -103,9 +97,7 @@ impl AuthBridgeCache {
         let mut guard = self.entries.write();
         if guard.len() >= MAX_AUTH_CACHE_ENTRIES {
             guard.retain(|_, v| v.exp > now_secs);
-            if guard.len() >= MAX_AUTH_CACHE_ENTRIES {
-                guard.clear();
-            }
+            if guard.len() >= MAX_AUTH_CACHE_ENTRIES { guard.clear(); }
         }
         guard.insert(key, entry);
     }
@@ -118,8 +110,7 @@ fn xrpc_err(status: StatusCode, error: &str, message: impl Into<String>) -> Resp
             "error": error,
             "message": message.into(),
         })),
-    )
-        .into_response()
+    ).into_response()
 }
 
 /// Verifies a legacy human session token against `PersistentSessionStore` / `SessionManager`.
@@ -131,18 +122,14 @@ pub fn verify_legacy_human_session(
     match session_store.verify_token_with_status(token) {
         Ok(TokenVerifyOutcome::Valid(rec)) => Some(UserId(rec.user_id)),
         Ok(TokenVerifyOutcome::Rejected) | Err(_) => None,
-        Ok(TokenVerifyOutcome::NotFound) => session_manager
-            .verify_token(token)
-            .map(|sess| sess.user_id),
+        Ok(TokenVerifyOutcome::NotFound) => session_manager.verify_token(token).map(|sess| sess.user_id),
     }
 }
 
 fn hash_token_hex(raw: &str) -> String {
     let digest = Sha256::digest(raw.as_bytes());
     let mut out = String::with_capacity(64);
-    for b in digest {
-        out.push_str(&format!("{b:02x}"));
-    }
+    for b in digest { out.push_str(&format!("{b:02x}")); }
     out
 }
 
@@ -153,74 +140,44 @@ pub async fn atproto_proxy_and_ssrf_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let Some(proxy_raw) = req
-        .headers()
-        .get("atproto-proxy")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
-    else {
-        return next.run(req).await;
-    };
+    let Some(proxy_raw) = req.headers().get("atproto-proxy").and_then(|v| v.to_str().ok()).map(str::to_owned)
+    else { return next.run(req).await; };
 
-    let nsid = req
-        .uri()
-        .path()
-        .strip_prefix("/xrpc/")
-        .unwrap_or_default()
-        .to_owned();
+    let nsid = req.uri().path().strip_prefix("/xrpc/").unwrap_or_default().to_owned();
 
     let norm = match Nsid::parse(&nsid) {
         Ok(parsed) => parsed.normalize(),
         Err(_) => {
-            return xrpc_err(
-                StatusCode::BAD_REQUEST,
-                "InvalidRequest",
-                format!("invalid XRPC NSID '{nsid}'"),
-            );
+            return xrpc_err(StatusCode::BAD_REQUEST, "InvalidRequest", format!("invalid XRPC NSID '{nsid}'"),);
         }
     };
     let norm_nsid = norm.as_str();
 
     if is_protected_method(norm_nsid) {
-        return xrpc_err(
-            StatusCode::UNAUTHORIZED,
-            "InvalidToken",
-            format!("cannot proxy protected method '{nsid}'"),
-        );
+        return xrpc_err(StatusCode::UNAUTHORIZED, "InvalidToken", format!("cannot proxy protected method '{nsid}'"),);
     }
 
     let (target_did, service_id) = match parse_atproto_proxy_header(&proxy_raw) {
         Ok(parsed) => parsed,
-        Err(err) => {
-            return xrpc_err(StatusCode::BAD_REQUEST, "InvalidRequest", err.to_string());
-        }
+        Err(err) => { return xrpc_err(StatusCode::BAD_REQUEST, "InvalidRequest", err.to_string()); }
     };
 
     if target_did == state.atproto.service_did
         && LOCAL_PROXY_SERVICES.contains(&service_id.as_str())
-    {
-        return next.run(req).await;
-    }
+    { return next.run(req).await; }
 
     execute_external_proxy(&state, req, norm_nsid, &target_did, &service_id).await
 }
 
 fn check_strict_did_web_ssrf(target_did: &Did) -> Result<(), String> {
-    if !target_did.is_web() {
-        return Ok(());
-    }
-    let did_url = target_did
-        .web_resolution_url(false)
+    if !target_did.is_web() { return Ok(()); }
+    let did_url = target_did.web_resolution_url(false)
         .map_err(|e| format!("blocked proxy target '{target_did}': {e}"))?;
     let parsed = validate_outbound_url(&did_url, false)
         .map_err(|e| format!("blocked proxy target '{target_did}': {e}"))?;
     if let Some(host) = parsed.host_str()
         && host.parse::<IpAddr>().is_ok()
-    {
-        return Err(format!(
-            "blocked proxy target '{target_did}': bare IP literal host not allowed"
-        ));
-    }
+    { return Err(format!("blocked proxy target '{target_did}': bare IP literal host not allowed")); }
     Ok(())
 }
 
@@ -234,20 +191,12 @@ async fn execute_external_proxy(
     let norm = match Nsid::parse(nsid) {
         Ok(parsed) => parsed.normalize(),
         Err(_) => {
-            return xrpc_err(
-                StatusCode::BAD_REQUEST,
-                "InvalidRequest",
-                format!("invalid XRPC NSID '{nsid}'"),
-            );
+            return xrpc_err(StatusCode::BAD_REQUEST, "InvalidRequest", format!("invalid XRPC NSID '{nsid}'"),);
         }
     };
     let norm_nsid = norm.as_str();
     if is_protected_method(norm_nsid) {
-        return xrpc_err(
-            StatusCode::UNAUTHORIZED,
-            "InvalidToken",
-            format!("cannot proxy protected method '{nsid}'"),
-        );
+        return xrpc_err(StatusCode::UNAUTHORIZED, "InvalidToken", format!("cannot proxy protected method '{nsid}'"),);
     }
     let pds = &state.atproto.pds;
     let key = format!("{target_did}#{service_id}");
@@ -256,9 +205,7 @@ async fn execute_external_proxy(
     let endpoint_url = if let Some(override_url) = whitelisted {
         match validate_outbound_url(&override_url, pds.config().dev_mode) {
             Ok(u) => u,
-            Err(err) => {
-                return xrpc_err(StatusCode::BAD_REQUEST, "InvalidRequest", err.to_string());
-            }
+            Err(err) => { return xrpc_err(StatusCode::BAD_REQUEST, "InvalidRequest", err.to_string()); }
         }
     } else {
         if let Err(msg) = check_strict_did_web_ssrf(target_did) {
@@ -280,36 +227,19 @@ async fn execute_external_proxy(
             let did_url = match target_did.web_resolution_url(false) {
                 Ok(u) => u,
                 Err(e) => {
-                    return xrpc_err(
-                        StatusCode::BAD_REQUEST,
-                        "InvalidRequest",
-                        format!("blocked proxy target: {e}"),
-                    );
+                    return xrpc_err(StatusCode::BAD_REQUEST, "InvalidRequest", format!("blocked proxy target: {e}"),);
                 }
             };
             let validated_did_url = match validate_outbound_url(&did_url, false) {
                 Ok(u) => u,
                 Err(e) => {
-                    return xrpc_err(
-                        StatusCode::BAD_REQUEST,
-                        "InvalidRequest",
-                        format!("blocked proxy target: {e}"),
-                    );
+                    return xrpc_err(StatusCode::BAD_REQUEST, "InvalidRequest", format!("blocked proxy target: {e}"),);
                 }
             };
             if let Err(e) = validate_resolved_host_ssrf(&validated_did_url, false).await {
-                return xrpc_err(
-                    StatusCode::BAD_REQUEST,
-                    "InvalidRequest",
-                    format!("blocked proxy target: {e}"),
-                );
+                return xrpc_err(StatusCode::BAD_REQUEST, "InvalidRequest", format!("blocked proxy target: {e}"),);
             }
-            let resp = match pds
-                .http_client()
-                .get(validated_did_url)
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await
+            let resp = match pds.http_client().get(validated_did_url).timeout(Duration::from_secs(10)).send().await
             {
                 Ok(r) if r.status().is_success() => r,
                 Ok(r) => {
@@ -361,19 +291,11 @@ async fn execute_external_proxy(
         let validated_ep = match validate_outbound_url(&endpoint_str, false) {
             Ok(u) => u,
             Err(e) => {
-                return xrpc_err(
-                    StatusCode::BAD_REQUEST,
-                    "InvalidRequest",
-                    format!("blocked proxy target: {e}"),
-                );
+                return xrpc_err(StatusCode::BAD_REQUEST, "InvalidRequest", format!("blocked proxy target: {e}"),);
             }
         };
         if let Err(e) = validate_resolved_host_ssrf(&validated_ep, false).await {
-            return xrpc_err(
-                StatusCode::BAD_REQUEST,
-                "InvalidRequest",
-                format!("blocked proxy target: {e}"),
-            );
+            return xrpc_err(StatusCode::BAD_REQUEST, "InvalidRequest", format!("blocked proxy target: {e}"),);
         }
         validated_ep
     };
@@ -407,12 +329,8 @@ async fn execute_external_proxy(
         &parts.headers,
         body_bytes,
         viewer,
-    )
-    .await
-    {
-        Ok(resp) => resp,
-        Err(err) => err.into_response(),
-    }
+    ).await
+    { Ok(resp) => resp, Err(err) => err.into_response(), }
 }
 
 fn build_viewer_context_if_authed(
@@ -424,30 +342,14 @@ fn build_viewer_context_if_authed(
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let tok = extract_bearer_token(Some(raw)).ok()?;
     let auth = pds.authenticate_access_token(tok).ok()?;
-    let service_auth = pds
-        .get_service_auth(&auth, target_aud, None, Some(nsid))
-        .ok()?;
+    let service_auth = pds.get_service_auth(&auth, target_aud, None, Some(nsid)).ok()?;
     let acct = pds.store().get_account_by_did(&auth.did).ok().flatten()?;
-    let local_rev = pds
-        .store()
-        .get_repo_root(&auth.did)
-        .ok()
-        .flatten()
-        .map(|r| r.rev);
+    let local_rev = pds.store().get_repo_root(&auth.did).ok().flatten().map(|r| r.rev);
     let profile_col = Nsid::parse("app.bsky.actor.profile").ok()?;
     let self_rkey = RecordKey::parse("self").ok()?;
-    let local_profile = pds
-        .store()
-        .get_record(&auth.did, &profile_col, &self_rkey)
-        .ok()
-        .flatten()
+    let local_profile = pds.store().get_record(&auth.did, &profile_col, &self_rkey).ok().flatten()
         .map(|r| r.record_json);
-    let local_records = pds
-        .store()
-        .list_all_records_for_did(&auth.did)
-        .ok()
-        .unwrap_or_default()
-        .into_iter()
+    let local_records = pds.store().list_all_records_for_did(&auth.did).ok().unwrap_or_default().into_iter()
         .map(|r| LocalRepoRecord {
             uri: format!("at://{}/{}/{}", r.did, r.collection, r.rkey),
             collection: r.collection,
@@ -455,8 +357,7 @@ fn build_viewer_context_if_authed(
             cid: r.cid,
             value: r.record_json,
             indexed_at: r.indexed_at.as_str().to_owned(),
-        })
-        .collect();
+        }).collect();
     Some(ProxyViewerContext {
         did: acct.did,
         handle: acct.handle,
@@ -476,38 +377,20 @@ pub async fn atproto_legacy_auth_bridge_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let Some(auth_raw) = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-    else {
-        return next.run(req).await;
-    };
+    let Some(auth_raw) = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(str::trim)
+        .filter(|s| !s.is_empty()).map(str::to_owned)
+    else { return next.run(req).await; };
 
-    if auth_raw.len() >= 6 && auth_raw[..6].eq_ignore_ascii_case("basic ") {
-        return next.run(req).await;
-    }
+    if auth_raw.len() >= 6 && auth_raw[..6].eq_ignore_ascii_case("basic ") { return next.run(req).await; }
 
-    let act_as = req
-        .headers()
-        .get(HEADER_COMMUNITY_ACTOR_ID)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let act_as = req.headers().get(HEADER_COMMUNITY_ACTOR_ID).and_then(|v| v.to_str().ok()).map(str::trim)
+        .filter(|s| !s.is_empty()).map(str::to_owned);
 
     // Mode 3: `Authorization: Bot <bot_token>`
     if auth_raw.len() >= 4 && auth_raw[..4].eq_ignore_ascii_case("bot ") {
         let bot_token = auth_raw[4..].trim();
         if bot_token.is_empty() {
-            return xrpc_err(
-                StatusCode::UNAUTHORIZED,
-                "AuthenticationRequired",
-                "missing bot authorization token",
-            );
+            return xrpc_err(StatusCode::UNAUTHORIZED, "AuthenticationRequired", "missing bot authorization token");
         }
         let bot = match state.db.get_bot_by_token(bot_token) {
             Ok(Some(b)) => b,
@@ -567,27 +450,17 @@ pub async fn atproto_legacy_auth_bridge_middleware(
     }
 
     // Mode 1 & Mode 2: `Authorization: Bearer <token>`
-    let bearer_tok = match auth_raw
-        .strip_prefix("Bearer ")
-        .or_else(|| auth_raw.strip_prefix("bearer "))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(tok) => tok,
-        None => return next.run(req).await,
-    };
+    let bearer_tok = match auth_raw.strip_prefix("Bearer ").or_else(|| auth_raw.strip_prefix("bearer "))
+        .map(str::trim).filter(|s| !s.is_empty())
+    { Some(tok) => tok, None => return next.run(req).await, };
 
     // Native ATProto JWTs (PDS at+jwt / refresh+jwt / ES256K service auth) always have 3 segments;
     // legacy gpui_telegram session tokens have 2 segments (`sess_<hex>.<secret>`).
-    if bearer_tok.split('.').count() == 3 {
-        return next.run(req).await;
-    }
+    if bearer_tok.split('.').count() == 3 { return next.run(req).await; }
 
     let Some(user_id) =
         verify_legacy_human_session(&state.session_store, &state.session_manager, bearer_tok)
-    else {
-        return next.run(req).await;
-    };
+    else { return next.run(req).await; };
 
     let target_link = match act_as.as_deref() {
         Some(requested) => {
@@ -684,10 +557,7 @@ pub async fn xrpc_json_error_normalizer_and_post_write_sync_middleware(
     let is_pds_write = PDS_WRITE_PATHS.contains(&req.uri().path());
     let resp = next.run(req).await;
 
-    if resp.status().is_success() && is_pds_write {
-        let _ = state.atproto.flush_pds_events().await;
-        return resp;
-    }
+    if resp.status().is_success() && is_pds_write { let _ = state.atproto.flush_pds_events().await; return resp; }
 
     let status = resp.status();
     let needs_normalize = matches!(
@@ -697,26 +567,16 @@ pub async fn xrpc_json_error_normalizer_and_post_write_sync_middleware(
             | StatusCode::UNSUPPORTED_MEDIA_TYPE
             | StatusCode::UNPROCESSABLE_ENTITY
     );
-    if !needs_normalize {
-        return resp;
-    }
+    if !needs_normalize { return resp; }
 
-    let is_json = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
+    let is_json = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
-    if is_json {
-        return resp;
-    }
+    if is_json { return resp; }
 
     let (_parts, body) = resp.into_parts();
     let msg = match to_bytes(body, MAX_NORMALIZED_ERR_BODY).await {
         Ok(bytes) if !bytes.is_empty() => String::from_utf8_lossy(&bytes).trim().to_owned(),
-        _ => status
-            .canonical_reason()
-            .unwrap_or("invalid request")
-            .to_owned(),
+        _ => status.canonical_reason().unwrap_or("invalid request").to_owned(),
     };
 
     if status == StatusCode::METHOD_NOT_ALLOWED {
@@ -733,34 +593,14 @@ fn mint_or_get_cached_pds_jwt(
     scope: &str,
 ) -> Result<String, String> {
     let now_secs = Utc::now().timestamp();
-    let key = (
-        hash_token_hex(raw_token),
-        target_did.as_str().to_owned(),
-        scope.to_owned(),
-    );
+    let key = (hash_token_hex(raw_token), target_did.as_str().to_owned(), scope.to_owned(),);
     let pds = &state.atproto.pds;
-    if let Some(cached) = state.atproto.auth_bridge_cache.get_valid(&key, pds, now_secs) {
-        return Ok(cached);
-    }
+    if let Some(cached) = state.atproto.auth_bridge_cache.get_valid(&key, pds, now_secs) { return Ok(cached); }
 
-    let (token, jti, exp) = issue_access_jwt(
-        target_did,
-        &pds.config().service_did,
-        scope,
-        &pds.config().jwt_secret,
-    )
+    let (token, jti, exp) = issue_access_jwt(target_did, &pds.config().service_did, scope, &pds.config().jwt_secret,)
     .map_err(|e| format!("failed minting bridged PDS JWT: {e}"))?;
-    pds.store()
-        .insert_session(&jti, target_did, None, scope, exp)
+    pds.store().insert_session(&jti, target_did, None, scope, exp)
         .map_err(|e| format!("failed persisting bridged PDS session: {e}"))?;
-    state.atproto.auth_bridge_cache.insert(
-        key,
-        CachedMintedJwt {
-            token: token.clone(),
-            jti,
-            exp,
-        },
-        now_secs,
-    );
+    state.atproto.auth_bridge_cache.insert(key, CachedMintedJwt { token: token.clone(), jti, exp, }, now_secs);
     Ok(token)
 }

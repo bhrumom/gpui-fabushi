@@ -12,9 +12,7 @@ use std::path::PathBuf;
 const MULTIPART_UPLOAD_THRESHOLD_BYTES: usize = 256 * 1024;
 
 impl TelegramClient {
-    pub fn local_media_path(&self, file_id: &str) -> Option<PathBuf> {
-        self.local_store.media_cas_path(file_id)
-    }
+    pub fn local_media_path(&self, file_id: &str) -> Option<PathBuf> { self.local_store.media_cas_path(file_id) }
 
     pub fn upload_file_resumable<'a>(
         &'a self,
@@ -33,9 +31,7 @@ impl TelegramClient {
                 pinned.map_err(|e| gpui_telegram_core::error::TelegramError::Auth(e.to_string()))?;
             self.ensure_pinned_session(expected_epoch, &token)
                 .map_err(|e| gpui_telegram_core::error::TelegramError::Auth(e.to_string()))?;
-            self.chunked_transfers
-                .start_or_resume_upload(&path_buf, mime_type, chat_id, transfer_id)
-                .await
+            self.chunked_transfers.start_or_resume_upload(&path_buf, mime_type, chat_id, transfer_id).await
         }
     }
 
@@ -51,8 +47,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.upload_media_inner(&token, expected_epoch, filename, mime_type, data)
-                .await
+            self.upload_media_inner(&token, expected_epoch, filename, mime_type, data).await
         }
     }
 
@@ -65,8 +60,7 @@ impl TelegramClient {
         data: Vec<u8>,
     ) -> std::result::Result<MediaUploadCompleteResponse, HttpClientError> {
         self.ensure_pinned_session(expected_epoch, token)?;
-        self.upload_media_inner(token, expected_epoch, filename, mime_type, data)
-            .await
+        self.upload_media_inner(token, expected_epoch, filename, mime_type, data).await
     }
 
     async fn upload_media_inner(
@@ -78,14 +72,9 @@ impl TelegramClient {
         data: Vec<u8>,
     ) -> std::result::Result<MediaUploadCompleteResponse, HttpClientError> {
         let res = if data.len() <= MULTIPART_UPLOAD_THRESHOLD_BYTES {
-            self.http_client
-                .upload_media_multipart(token, filename, mime_type, data.clone())
-                .await?
+            self.http_client.upload_media_multipart(token, filename, mime_type, data.clone()).await?
         } else {
-            let file_id = self
-                .http_client
-                .upload_media(token, filename, &data)
-                .await?;
+            let file_id = self.http_client.upload_media(token, filename, &data).await?;
             MediaUploadCompleteResponse {
                 file_id,
                 sha256: sha256_hex(&data),
@@ -101,25 +90,11 @@ impl TelegramClient {
             }
         };
         if self.ensure_pinned_session(expected_epoch, token).is_ok() {
-            let _ = self
-                .local_store
-                .put_media_cas(&res.file_id, &data, Some(&res.mime_type));
+            let _ = self.local_store.put_media_cas(&res.file_id, &data, Some(&res.mime_type));
         }
         Ok(res)
     }
 
-    pub fn get_media_bytes<'a>(
-        &'a self,
-        file_id: &'a str,
-    ) -> impl std::future::Future<Output = std::result::Result<Vec<u8>, HttpClientError>> + Send + 'a
-    {
-        let pinned = self.snapshot_pinned_session();
-        async move {
-            let (expected_epoch, token) = pinned?;
-            self.get_media_bytes_with_token(&token, expected_epoch, file_id)
-                .await
-        }
-    }
 
     pub async fn get_media_bytes_with_token(
         &self,
@@ -128,9 +103,7 @@ impl TelegramClient {
         file_id: &str,
     ) -> std::result::Result<Vec<u8>, HttpClientError> {
         self.ensure_pinned_session(expected_epoch, token)?;
-        if let Some(cached) = self.local_store.get_media_cas(file_id) {
-            return Ok(cached);
-        }
+        if let Some(cached) = self.local_store.get_media_cas(file_id) { return Ok(cached); }
         let bytes = self.http_client.download_media(token, file_id).await?;
         if self.ensure_pinned_session(expected_epoch, token).is_ok() {
             let _ = self.local_store.put_media_cas(file_id, &bytes, None);
@@ -150,8 +123,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.download_media_range_with_token(&token, expected_epoch, file_id, start, end_inclusive)
-                .await
+            self.download_media_range_with_token(&token, expected_epoch, file_id, start, end_inclusive).await
         }
     }
 
@@ -164,9 +136,7 @@ impl TelegramClient {
         end_inclusive: Option<u64>,
     ) -> std::result::Result<(u16, Vec<u8>, Option<String>), HttpClientError> {
         self.ensure_pinned_session(expected_epoch, token)?;
-        self.http_client
-            .download_media_range(token, file_id, start, end_inclusive)
-            .await
+        self.http_client.download_media_range(token, file_id, start, end_inclusive).await
     }
 
     pub fn list_sticker_sets<'a>(
@@ -192,9 +162,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .install_sticker_set(&token, set_id, installed)
-                .await
+            self.http_client.install_sticker_set(&token, set_id, installed).await
         }
     }
 
@@ -245,9 +213,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .create_story(&token, media_id, media_type, caption, privacy)
-                .await
+            self.http_client.create_story(&token, media_id, media_type, caption, privacy).await
         }
     }
 
@@ -268,10 +234,7 @@ impl TelegramClient {
         let privacy_val = if allow_user_ids.is_empty() {
             serde_json::Value::String(privacy.to_string())
         } else {
-            serde_json::json!({
-                "mode": privacy,
-                "allow_user_ids": allow_user_ids,
-            })
+            serde_json::json!({ "mode": privacy, "allow_user_ids": allow_user_ids, })
         };
         let body = CreateStoryExtendedBody {
             media_id: media_id.map(str::to_string),
@@ -292,8 +255,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.view_story_with_token(&token, expected_epoch, story_id, reaction)
-                .await
+            self.view_story_with_token(&token, expected_epoch, story_id, reaction).await
         }
     }
 
@@ -308,29 +270,7 @@ impl TelegramClient {
         self.http_client.view_story(token, story_id, reaction).await
     }
 
-    pub fn react_story<'a>(
-        &'a self,
-        story_id: &'a str,
-        emoji: &'a str,
-    ) -> impl std::future::Future<Output = std::result::Result<u32, HttpClientError>> + Send + 'a {
-        let pinned = self.snapshot_pinned_session();
-        async move {
-            let (expected_epoch, token) = pinned?;
-            self.react_story_with_token(&token, expected_epoch, story_id, emoji)
-                .await
-        }
-    }
 
-    pub async fn react_story_with_token(
-        &self,
-        token: &str,
-        expected_epoch: u64,
-        story_id: &str,
-        emoji: &str,
-    ) -> std::result::Result<u32, HttpClientError> {
-        self.view_story_with_token(token, expected_epoch, story_id, Some(emoji))
-            .await
-    }
 
     pub fn delete_story<'a>(
         &'a self,
@@ -339,8 +279,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.delete_story_with_token(&token, expected_epoch, story_id)
-                .await
+            self.delete_story_with_token(&token, expected_epoch, story_id).await
         }
     }
 
@@ -360,10 +299,7 @@ impl TelegramClient {
            + Send
            + '_ {
         let pinned = self.snapshot_pinned_session();
-        async move {
-            let (expected_epoch, token) = pinned?;
-            self.list_calls_with_token(&token, expected_epoch).await
-        }
+        async move { let (expected_epoch, token) = pinned?; self.list_calls_with_token(&token, expected_epoch).await }
     }
 
     pub async fn list_calls_with_token(
@@ -405,8 +341,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.call_accept_with_token(&token, expected_epoch, call_id)
-                .await
+            self.call_accept_with_token(&token, expected_epoch, call_id).await
         }
     }
 
@@ -427,8 +362,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.call_decline_with_token(&token, expected_epoch, call_id)
-                .await
+            self.call_decline_with_token(&token, expected_epoch, call_id).await
         }
     }
 
@@ -449,8 +383,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.call_hangup_with_token(&token, expected_epoch, call_id)
-                .await
+            self.call_hangup_with_token(&token, expected_epoch, call_id).await
         }
     }
 
@@ -469,9 +402,7 @@ impl TelegramClient {
         call_id: &'a str,
         rating: u8,
     ) -> impl std::future::Future<Output = std::result::Result<CallRecordDto, HttpClientError>> + Send + 'a
-    {
-        self.rate_call_with_feedback(call_id, rating, None)
-    }
+    { self.rate_call_with_feedback(call_id, rating, None) }
 
     pub fn rate_call_with_feedback<'a>(
         &'a self,
@@ -483,14 +414,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.rate_call_with_feedback_with_token(
-                &token,
-                expected_epoch,
-                call_id,
-                rating,
-                feedback,
-            )
-            .await
+            self.rate_call_with_feedback_with_token(&token, expected_epoch, call_id, rating, feedback).await
         }
     }
 
@@ -503,23 +427,9 @@ impl TelegramClient {
         feedback: Option<&str>,
     ) -> std::result::Result<CallRecordDto, HttpClientError> {
         self.ensure_pinned_session(expected_epoch, token)?;
-        self.http_client
-            .rate_call(token, call_id, rating, feedback)
-            .await
+        self.http_client.rate_call(token, call_id, rating, feedback).await
     }
 
-    pub fn send_call_signal(
-        &self,
-        req: CallSignalRequest,
-        target_user_id: Option<u64>,
-    ) -> impl std::future::Future<Output = std::result::Result<(), HttpClientError>> + Send + '_ {
-        let pinned = self.snapshot_pinned_session();
-        async move {
-            let (expected_epoch, token) = pinned?;
-            self.send_call_signal_with_token(&token, expected_epoch, req, target_user_id)
-                .await
-        }
-    }
 
     pub async fn send_call_signal_with_token(
         &self,
@@ -551,8 +461,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.get_turn_credentials_with_token(&token, expected_epoch)
-                .await
+            self.get_turn_credentials_with_token(&token, expected_epoch).await
         }
     }
 
@@ -578,9 +487,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .search_messages(&token, query, filter, chat_id, limit)
-                .await
+            self.http_client.search_messages(&token, query, filter, chat_id, limit).await
         }
     }
 
@@ -593,8 +500,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.get_channel_statistics_with_token(&token, expected_epoch, chat_id)
-                .await
+            self.get_channel_statistics_with_token(&token, expected_epoch, chat_id).await
         }
     }
 
@@ -616,8 +522,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.export_chat_history_with_token(&token, expected_epoch, chat_id, format)
-                .await
+            self.export_chat_history_with_token(&token, expected_epoch, chat_id, format).await
         }
     }
 
@@ -629,9 +534,7 @@ impl TelegramClient {
         format: Option<&str>,
     ) -> std::result::Result<String, HttpClientError> {
         self.ensure_pinned_session(expected_epoch, token)?;
-        self.http_client
-            .export_chat_history(token, chat_id, format)
-            .await
+        self.http_client.export_chat_history(token, chat_id, format).await
     }
 
     pub fn wallet_balance(
@@ -655,17 +558,14 @@ impl TelegramClient {
         self.http_client.wallet_balance(token).await
     }
 
-    pub fn wallet_transactions(
-        &self,
-    ) -> impl std::future::Future<
+    pub fn wallet_transactions(&self,) -> impl std::future::Future<
         Output = std::result::Result<Vec<WalletTransactionDto>, HttpClientError>,
     > + Send
            + '_ {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.wallet_transactions_with_token(&token, expected_epoch)
-                .await
+            self.wallet_transactions_with_token(&token, expected_epoch).await
         }
     }
 
@@ -687,8 +587,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.wallet_topup_with_token(&token, expected_epoch, amount_stars)
-                .await
+            self.wallet_topup_with_token(&token, expected_epoch, amount_stars).await
         }
     }
 
@@ -711,8 +610,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.wallet_gift_stars_with_token(&token, expected_epoch, req)
-                .await
+            self.wallet_gift_stars_with_token(&token, expected_epoch, req).await
         }
     }
 
@@ -736,8 +634,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.wallet_withdraw_with_token(&token, expected_epoch, amount_stars, address)
-                .await
+            self.wallet_withdraw_with_token(&token, expected_epoch, amount_stars, address).await
         }
     }
 
@@ -749,8 +646,6 @@ impl TelegramClient {
         address: Option<&str>,
     ) -> std::result::Result<WalletBalanceDto, HttpClientError> {
         self.ensure_pinned_session(expected_epoch, token)?;
-        self.http_client
-            .wallet_withdraw(token, amount_stars, address)
-            .await
+        self.http_client.wallet_withdraw(token, amount_stars, address).await
     }
 }

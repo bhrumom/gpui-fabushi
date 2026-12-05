@@ -1,8 +1,0 @@
-[package]
-name = "magpie_gateway"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-fabushi_harness = { workspace = true }

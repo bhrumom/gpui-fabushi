@@ -10,10 +10,7 @@ pub enum CallSignalOutcome {
     Applied(CallRecordDto),
     NotFound,
     Forbidden(&'static str),
-    Conflict {
-        code: &'static str,
-        message: &'static str,
-    },
+    Conflict { code: &'static str, message: &'static str, },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,37 +77,26 @@ impl ServerDatabase {
         let Some((_, uploader, chat_opt)) = self.get_media_file(media_id)? else { return Ok(true); };
         if uploader == user_id { return Ok(true); }
         let is_chat_media = chat_opt.is_some();
-        if let Some(cid) = chat_opt {
-            if self.is_user_in_chat(cid, user_id)? {
-                return Ok(true);
-            }
-        }
+        if let Some(cid) = chat_opt { if self.is_user_in_chat(cid, user_id)? { return Ok(true); } }
         self.pool.with_reader(|conn| {
             // Upstream community rule: only non-chat uploads can be exposed via public posts.
             if !is_chat_media
                 && gpui_telegram_community::store::ops::is_media_referenced_publicly_conn(conn, media_id)?
-            {
-                return Ok(true);
-            }
+            { return Ok(true); }
             // Creations rule: any media (incl. chat uploads) referenced by a published public creation.
             let in_creations: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM creation_public_assets WHERE media_id = ?1)",
                 params![media_id],
                 |r| r.get(0),
             ).map_db()?;
-            if in_creations {
-                return Ok(true);
-            }
+            if in_creations { return Ok(true); }
             // Stories rule: allow viewers authorized by active story privacy policy.
             let now_ms = chrono::Utc::now().timestamp_millis();
             let mut story_stmt = conn
-                .prepare("SELECT user_id, privacy FROM stories WHERE media_id = ?1 AND expires_at_ms > ?2")
-                .map_db()?;
+                .prepare("SELECT user_id, privacy FROM stories WHERE media_id = ?1 AND expires_at_ms > ?2").map_db()?;
             let story_rows: Vec<(i64, String)> = story_stmt
-                .query_map(params![media_id, now_ms], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_db()?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_db()?;
+                .query_map(params![media_id, now_ms], |r| Ok((r.get(0)?, r.get(1)?))).map_db()?
+                .collect::<std::result::Result<Vec<_>, _>>().map_db()?;
             for (author_raw, privacy_raw) in story_rows {
                 if Self::can_viewer_see_story_conn(conn, UserId(author_raw as u64), user_id, &privacy_raw)? {
                     return Ok(true);
@@ -121,8 +107,7 @@ impl ServerDatabase {
                 "SELECT EXISTS(SELECT 1 FROM stickers WHERE file_id = ?1) OR EXISTS(SELECT 1 FROM gifs_catalog WHERE file_id = ?1)",
                 params![media_id],
                 |r| r.get(0),
-            )
-            .map_db()
+            ).map_db()
         })
     }
 
@@ -130,34 +115,20 @@ impl ServerDatabase {
     /// catalog rows while preserving any real uploaded stickers/GIFs.
     pub fn purge_legacy_builtin_sticker_gif_catalog(&self) -> Result<()> {
         self.pool.with_transaction(|tx| {
-            tx.execute(
-                "DELETE FROM user_sticker_sets WHERE set_id = 'pack_durov'",
-                [],
-            )
+            tx.execute("DELETE FROM user_sticker_sets WHERE set_id = 'pack_durov'", [])
             .map_err(|e| TelegramError::Database(e.to_string()))?;
-            tx.execute(
-                "DELETE FROM stickers WHERE set_id = 'pack_durov' OR file_id LIKE 'builtin_stk_%'",
-                [],
-            )
+            tx.execute("DELETE FROM stickers WHERE set_id = 'pack_durov' OR file_id LIKE 'builtin_stk_%'", [])
             .map_err(|e| TelegramError::Database(e.to_string()))?;
-            tx.execute(
-                "DELETE FROM sticker_sets WHERE set_id = 'pack_durov'",
-                [],
-            )
+            tx.execute("DELETE FROM sticker_sets WHERE set_id = 'pack_durov'", [])
             .map_err(|e| TelegramError::Database(e.to_string()))?;
             tx.execute(
                 "DELETE FROM gifs_catalog WHERE gif_id IN ('gif_celebrate', 'gif_rocket', 'gif_thumbsup', 'gif_coding') OR url LIKE '/api/v1/media/builtin_%'",
                 [],
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            ).map_err(|e| TelegramError::Database(e.to_string()))?;
             Ok(())
         })
     }
 
-    pub fn seed_default_catalog_if_empty(&self) -> Result<()> {
-        // Production runtime must never inject hardcoded fake stickers or non-existent builtin GIFs.
-        self.purge_legacy_builtin_sticker_gif_catalog()
-    }
 
     pub fn list_sticker_sets(&self, user_id: UserId) -> Result<Vec<StickerSetDto>> {
         self.pool.with_reader(|conn| {
@@ -209,29 +180,23 @@ impl ServerDatabase {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let set_id = format!("pack_{}", uuid::Uuid::new_v4().simple());
         self.pool.with_transaction(|tx| {
-            let dup: bool = tx
-                .query_row(
+            let dup: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sticker_sets WHERE LOWER(short_name) = LOWER(?1))",
                     params![short_name],
                     |r| r.get(0),
-                )
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
-            if dup {
-                return Err(TelegramError::Validation("Sticker set short_name already exists".into()));
-            }
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
+            if dup { return Err(TelegramError::Validation("Sticker set short_name already exists".into())); }
             tx.execute(
                 "INSERT INTO sticker_sets (set_id, short_name, title, is_animated, is_video, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![set_id, short_name, title, is_animated as i64, is_video as i64, now_ms],
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            ).map_err(|e| TelegramError::Database(e.to_string()))?;
             let mut items = Vec::with_capacity(stickers.len());
             for (idx, (emoji, file_id, mime_type, width, height, _lottie_json)) in stickers.iter().enumerate() {
                 let sticker_id = format!("stk_{}", uuid::Uuid::new_v4().simple());
                 tx.execute(
                     "INSERT INTO stickers (sticker_id, set_id, emoji, mime_type, width, height, file_id, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![sticker_id, set_id, emoji, mime_type, *width as i64, *height as i64, file_id, idx as i64],
-                )
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
                 items.push(StickerItemDto {
                     id: sticker_id,
                     set_id: set_id.clone(),
@@ -247,8 +212,7 @@ impl ServerDatabase {
             tx.execute(
                 "INSERT OR IGNORE INTO user_sticker_sets (user_id, set_id, installed_at_ms) VALUES (?1, ?2, ?3)",
                 params![creator_id.0 as i64, set_id, now_ms],
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            ).map_err(|e| TelegramError::Database(e.to_string()))?;
             Ok(StickerSetDto {
                 set_id,
                 short_name: short_name.to_string(),
@@ -280,8 +244,7 @@ impl ServerDatabase {
             conn.execute(
                 "INSERT INTO gifs_catalog (gif_id, title, tags, width, height, mime_type, url, preview_url, created_at_ms, file_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![gif_id, title, tags, width as i64, height as i64, mime_type, url, preview_url, now_ms, file_id],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(GifResultDto {
                 id: gif_id,
                 file_id: file_id.to_string(),
@@ -303,10 +266,8 @@ impl ServerDatabase {
                 let id: String = r.get(0)?;
                 let stored_fid: Option<String> = r.get(7)?;
                 let url: String = r.get(5)?;
-                let file_id = stored_fid
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| url.strip_prefix("/api/v1/media/").map(str::to_string))
-                    .unwrap_or_else(|| id.clone());
+                let file_id = stored_fid.filter(|s| !s.trim().is_empty())
+                    .or_else(|| url.strip_prefix("/api/v1/media/").map(str::to_string)).unwrap_or_else(|| id.clone());
                 Ok(GifResultDto {
                     file_id,
                     id,
@@ -376,14 +337,11 @@ impl ServerDatabase {
     pub fn view_story(&self, story_id: &str, viewer: UserId, reaction: Option<&str>) -> Result<u32> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
-            let story_row: Option<(i64, String)> = tx
-                .query_row(
+            let story_row: Option<(i64, String)> = tx.query_row(
                     "SELECT user_id, privacy FROM stories WHERE story_id = ?1 AND expires_at_ms > ?2",
                     params![story_id, now_ms],
                     |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
             let Some((author_id_raw, privacy_raw)) = story_row else {
                 return Err(TelegramError::NotFound("Story not found or expired".into()));
             };
@@ -396,19 +354,11 @@ impl ServerDatabase {
             tx.execute(
                 "INSERT OR REPLACE INTO story_views (story_id, viewer_user_id, reaction, viewed_at_ms) VALUES (?1, ?2, ?3, ?4)",
                 params![story_id, viewer.0 as i64, reaction, now_ms],
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            ).map_err(|e| TelegramError::Database(e.to_string()))?;
             let cnt: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM story_views WHERE story_id = ?1",
-                    params![story_id],
-                    |r| r.get(0),
-                )
+                .query_row("SELECT COUNT(*) FROM story_views WHERE story_id = ?1", params![story_id], |r| r.get(0),)
                 .map_err(|e| TelegramError::Database(e.to_string()))?;
-            tx.execute(
-                "UPDATE stories SET view_count = ?1 WHERE story_id = ?2",
-                params![cnt, story_id],
-            )
+            tx.execute("UPDATE stories SET view_count = ?1 WHERE story_id = ?2", params![cnt, story_id])
             .map_err(|e| TelegramError::Database(e.to_string()))?;
             Ok(cnt as u32)
         })
@@ -417,17 +367,12 @@ impl ServerDatabase {
     pub fn can_viewer_see_story(&self, story_id: &str, viewer: UserId) -> Result<bool> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_reader(|conn| {
-            let row: Option<(i64, String)> = conn
-                .query_row(
+            let row: Option<(i64, String)> = conn.query_row(
                     "SELECT user_id, privacy FROM stories WHERE story_id = ?1 AND expires_at_ms > ?2",
                     params![story_id, now_ms],
                     |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_db()?;
-            let Some((author_raw, privacy_raw)) = row else {
-                return Ok(false);
-            };
+                ).optional().map_db()?;
+            let Some((author_raw, privacy_raw)) = row else { return Ok(false); };
             Self::can_viewer_see_story_conn(conn, UserId(author_raw as u64), viewer, &privacy_raw)
         })
     }
@@ -438,37 +383,25 @@ impl ServerDatabase {
         viewer: UserId,
         privacy_raw: &str,
     ) -> Result<bool> {
-        if viewer == author {
-            return Ok(true);
-        }
-        let blocked: bool = conn
-            .query_row(
+        if viewer == author { return Ok(true); }
+        let blocked: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM blocked_users WHERE (owner_user_id = ?1 AND blocked_user_id = ?2) OR (owner_user_id = ?2 AND blocked_user_id = ?1))",
                 params![author.0 as i64, viewer.0 as i64],
                 |r| r.get(0),
-            )
-            .map_db()?;
-        if blocked {
-            return Ok(false);
-        }
+            ).map_db()?;
+        if blocked { return Ok(false); }
 
         let policy = StoryPrivacyPolicy::parse(privacy_raw);
-        if policy.deny_user_ids.contains(&viewer.0) {
-            return Ok(false);
-        }
-        if policy.allow_user_ids.contains(&viewer.0) {
-            return Ok(true);
-        }
+        if policy.deny_user_ids.contains(&viewer.0) { return Ok(false); }
+        if policy.allow_user_ids.contains(&viewer.0) { return Ok(true); }
         match policy.mode {
             StoryPrivacyMode::Everyone => Ok(true),
             StoryPrivacyMode::Contacts => {
-                let is_contact: bool = conn
-                    .query_row(
+                let is_contact: bool = conn.query_row(
                         "SELECT EXISTS(SELECT 1 FROM contacts WHERE owner_user_id = ?1 AND contact_user_id = ?2)",
                         params![author.0 as i64, viewer.0 as i64],
                         |r| r.get(0),
-                    )
-                    .map_db()?;
+                    ).map_db()?;
                 Ok(is_contact)
             }
             StoryPrivacyMode::CloseFriends
@@ -551,9 +484,7 @@ impl ServerDatabase {
                 }),
             ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
 
-            let Some(rec) = row else {
-                return Ok(CallSignalOutcome::NotFound);
-            };
+            let Some(rec) = row else { return Ok(CallSignalOutcome::NotFound); };
 
             if rec.caller_id != actor_user_id && rec.callee_id != actor_user_id {
                 return Ok(CallSignalOutcome::Forbidden("Caller did not participate in this call"));
@@ -662,24 +593,14 @@ impl StoryPrivacyPolicy {
         if trimmed.starts_with('{') {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
                 if let Some(obj) = val.as_object() {
-                    let mode = obj
-                        .get("mode")
-                        .and_then(|v| v.as_str())
-                        .map(Self::parse_mode)
+                    let mode = obj.get("mode").and_then(|v| v.as_str()).map(Self::parse_mode)
                         .unwrap_or(StoryPrivacyMode::Nobody);
                     let mut allow_user_ids = Vec::new();
-                    for key in [
-                        "allow_user_ids",
-                        "allowed_user_ids",
-                        "selected_user_ids",
-                        "close_friend_ids",
-                    ] {
+                    for key in ["allow_user_ids", "allowed_user_ids", "selected_user_ids", "close_friend_ids"] {
                         if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
                             for item in arr {
                                 if let Some(id) = item.as_u64() {
-                                    if !allow_user_ids.contains(&id) {
-                                        allow_user_ids.push(id);
-                                    }
+                                    if !allow_user_ids.contains(&id) { allow_user_ids.push(id); }
                                 }
                             }
                         }
@@ -689,31 +610,17 @@ impl StoryPrivacyPolicy {
                         if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
                             for item in arr {
                                 if let Some(id) = item.as_u64() {
-                                    if !deny_user_ids.contains(&id) {
-                                        deny_user_ids.push(id);
-                                    }
+                                    if !deny_user_ids.contains(&id) { deny_user_ids.push(id); }
                                 }
                             }
                         }
                     }
-                    return Self {
-                        mode,
-                        allow_user_ids,
-                        deny_user_ids,
-                    };
+                    return Self { mode, allow_user_ids, deny_user_ids, };
                 }
             }
-            return Self {
-                mode: StoryPrivacyMode::Nobody,
-                allow_user_ids: Vec::new(),
-                deny_user_ids: Vec::new(),
-            };
+            return Self { mode: StoryPrivacyMode::Nobody, allow_user_ids: Vec::new(), deny_user_ids: Vec::new(), };
         }
-        Self {
-            mode: Self::parse_mode(trimmed),
-            allow_user_ids: Vec::new(),
-            deny_user_ids: Vec::new(),
-        }
+        Self { mode: Self::parse_mode(trimmed), allow_user_ids: Vec::new(), deny_user_ids: Vec::new(), }
     }
 }
 

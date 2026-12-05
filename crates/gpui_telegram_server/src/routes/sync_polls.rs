@@ -33,9 +33,7 @@ async fn edit_impl(
             }
             d.value = crate::messaging::permissions::roll_server_dice_value(&d.emoji);
         }
-        if let Err(resp) = crate::routes::messages::validate_msg_content(&parsed) {
-            return resp;
-        }
+        if let Err(resp) = crate::routes::messages::validate_msg_content(&parsed) { return resp; }
         parsed
     } else {
         let trimmed = text.trim();
@@ -205,10 +203,7 @@ async fn delete_impl(state: &AppState, auth: &AuthBearer, chat_id: i64, ids: Vec
 }
 
 pub async fn messages_delete_path(auth: AuthBearer, State(state): State<Arc<AppState>>, Path((chat_id, msg_id)): Path<(i64, i64)>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let for_everyone = q
-        .get("for_everyone")
-        .or_else(|| q.get("revoke"))
-        .map(|s| s != "false" && s != "0")
+    let for_everyone = q.get("for_everyone").or_else(|| q.get("revoke")).map(|s| s != "false" && s != "0")
         .unwrap_or(true);
     delete_impl(&state, &auth, chat_id, vec![msg_id], for_everyone).await
 }
@@ -218,32 +213,19 @@ pub async fn messages_delete_legacy(auth: AuthBearer, State(state): State<Arc<Ap
     let chat_id = payload.get("chat_id").and_then(|v| v.as_i64()).unwrap_or(0);
     let mut ids: Vec<i64> = payload.get("message_ids").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_i64()).collect()).unwrap_or_default();
     if ids.is_empty() { if let Some(single) = payload.get("message_id").and_then(|v| v.as_i64()) { ids.push(single); } }
-    let for_everyone = payload
-        .get("for_everyone")
-        .and_then(|v| v.as_bool())
-        .or_else(|| payload.get("revoke").and_then(|v| v.as_bool()))
-        .unwrap_or(true);
+    let for_everyone = payload.get("for_everyone").and_then(|v| v.as_bool())
+        .or_else(|| payload.get("revoke").and_then(|v| v.as_bool())).unwrap_or(true);
     delete_impl(&state, &auth, chat_id, ids, for_everyone).await
 }
 
 async fn reaction_impl(state: &Arc<AppState>, auth: &AuthBearer, chat_id: i64, msg_id: i64, emoji: &str, action: &str) -> Response {
     if emoji.trim().is_empty() { return err_resp(StatusCode::BAD_REQUEST, "invalid_emoji", "emoji is required"); }
     if let Err(r) = check_active_membership(state, ChatId(chat_id), auth.user_id) { return r; }
-    let old_emojis: Vec<String> = state
-        .db
-        .list_message_reactions(ChatId(chat_id), MsgId(msg_id), auth.user_id)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| r.chosen)
-        .map(|r| r.emoji)
-        .collect();
+    let old_emojis: Vec<String> = state.db.list_message_reactions(ChatId(chat_id), MsgId(msg_id), auth.user_id)
+        .unwrap_or_default().into_iter().filter(|r| r.chosen).map(|r| r.emoji).collect();
     match state.db.toggle_reaction_atomic(ChatId(chat_id), MsgId(msg_id), auth.user_id, emoji.trim(), action) {
         Ok((pts, details, counts)) => {
-            let new_emojis: Vec<String> = details
-                .iter()
-                .filter(|r| r.chosen)
-                .map(|r| r.emoji.clone())
-                .collect();
+            let new_emojis: Vec<String> = details.iter().filter(|r| r.chosen).map(|r| r.emoji.clone()).collect();
             let ev = UpdateEvent::ReactionUpdated(gpui_telegram_proto::sync::ReactionEvent::new(ChatId(chat_id), MsgId(msg_id), auth.user_id, counts.clone()));
             broadcast_chat_pts(state, ChatId(chat_id), PtsUpdate::new(
                 ChatId(chat_id), pts, 1, ev, chrono::Utc::now().timestamp_millis(),
@@ -322,35 +304,18 @@ pub async fn polls_create(auth: AuthBearer, State(state): State<Arc<AppState>>, 
     if question.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "invalid_question", "Poll question is required");
     }
-    let options: Vec<String> = payload
-        .get("options")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    item.as_str()
-                        .or_else(|| item.get("text").and_then(|t| t.as_str()))
-                        .map(|s| s.trim().to_string())
-                })
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    let options: Vec<String> = payload.get("options").and_then(|v| v.as_array()).map(|arr| {
+            arr.iter().filter_map(|item| {
+                    item.as_str().or_else(|| item.get("text").and_then(|t| t.as_str())).map(|s| s.trim().to_string())
+                }).filter(|s| !s.is_empty()).collect()
+        }).unwrap_or_default();
     let is_anonymous = payload.get("is_anonymous").and_then(|v| v.as_bool()).unwrap_or(true);
-    let multiple_choice = payload
-        .get("multiple_choice")
-        .or_else(|| payload.get("allows_multiple_answers"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let is_quiz = payload
-        .get("is_quiz")
-        .and_then(|v| v.as_bool())
+    let multiple_choice = payload.get("multiple_choice").or_else(|| payload.get("allows_multiple_answers"))
+        .and_then(|v| v.as_bool()).unwrap_or(false);
+    let is_quiz = payload.get("is_quiz").and_then(|v| v.as_bool())
         .unwrap_or_else(|| payload.get("type").and_then(|v| v.as_str()) == Some("quiz"));
     let correct_option_id = payload.get("correct_option_id").and_then(|v| v.as_u64()).map(|v| v as u8);
-    let solution = payload
-        .get("solution")
-        .or_else(|| payload.get("explanation"))
-        .and_then(|v| v.as_str());
+    let solution = payload.get("solution").or_else(|| payload.get("explanation")).and_then(|v| v.as_str());
     let ext = crate::db::poll_store::PollExtendedOptions {
         close_period: payload.get("close_period").and_then(|v| v.as_u64()).map(|v| v as u32),
         close_date: payload.get("close_date").and_then(|v| v.as_i64()),
@@ -359,12 +324,8 @@ pub async fn polls_create(auth: AuthBearer, State(state): State<Arc<AppState>>, 
         revoting_disabled: payload.get("revoting_disabled").and_then(|v| v.as_bool()).unwrap_or(false),
         open_answers: payload.get("open_answers").and_then(|v| v.as_bool()).unwrap_or(false),
         hide_results_until_close: payload.get("hide_results_until_close").and_then(|v| v.as_bool()).unwrap_or(false),
-        solution_entities: payload
-            .get("solution_entities")
-            .or_else(|| payload.get("explanation_entities"))
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default(),
+        solution_entities: payload.get("solution_entities").or_else(|| payload.get("explanation_entities")).cloned()
+            .and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
     };
     match state.db.create_poll_atomic_extended(
         ChatId(chat_id), auth.user_id, question, &options, is_anonymous, multiple_choice,
@@ -397,9 +358,7 @@ pub async fn polls_get(auth: AuthBearer, State(state): State<Arc<AppState>>, Pat
 
 pub async fn polls_vote(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(poll_id): Path<i64>, Json(req): Json<VotePollHttpRequest>) -> Response {
     match state.db.get_poll_for_user(poll_id, auth.user_id) {
-        Ok(Some((cid, _))) => {
-            if let Err(r) = check_active_membership(&state, cid, auth.user_id) { return r; }
-        }
+        Ok(Some((cid, _))) => { if let Err(r) = check_active_membership(&state, cid, auth.user_id) { return r; } }
         Ok(None) => return err_resp(StatusCode::NOT_FOUND, "not_found", "Poll not found"),
         Err(e) => return map_telegram_err(e),
     }
@@ -428,9 +387,7 @@ pub async fn polls_vote(auth: AuthBearer, State(state): State<Arc<AppState>>, Pa
 
 pub async fn polls_close(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(poll_id): Path<i64>) -> Response {
     match state.db.get_poll_for_user(poll_id, auth.user_id) {
-        Ok(Some((cid, _))) => {
-            if let Err(r) = check_active_membership(&state, cid, auth.user_id) { return r; }
-        }
+        Ok(Some((cid, _))) => { if let Err(r) = check_active_membership(&state, cid, auth.user_id) { return r; } }
         Ok(None) => return err_resp(StatusCode::NOT_FOUND, "not_found", "Poll not found"),
         Err(e) => return map_telegram_err(e),
     }

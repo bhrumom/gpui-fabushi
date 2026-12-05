@@ -4,9 +4,7 @@ use crate::atproto_bridge::projector::{
     enrich_create_comment_response_value, sync_comment_to_pds, sync_delete_comment_to_pds,
     sync_like_to_pds,
 };
-use crate::routes::community::bot_dispatch::{
-    check_bot_comment_loop_guard_tx, dispatch_comment_bot_effects,
-};
+use crate::routes::community::bot_dispatch::{ check_bot_comment_loop_guard_tx, dispatch_comment_bot_effects, };
 use crate::routes::community::posts::{
     ensure_comment_publicly_interactable_conn, is_post_publicly_interactable,
     is_post_visible_to_viewer_conn,
@@ -33,12 +31,8 @@ use std::sync::Arc;
 
 fn find_subtree(nodes: &[CommunityCommentDto], target_id: &str) -> Option<Vec<CommunityCommentDto>> {
     for node in nodes {
-        if node.comment_id == target_id {
-            return Some(node.children.clone());
-        }
-        if let Some(found) = find_subtree(&node.children, target_id) {
-            return Some(found);
-        }
+        if node.comment_id == target_id { return Some(node.children.clone()); }
+        if let Some(found) = find_subtree(&node.children, target_id) { return Some(found); }
     }
     None
 }
@@ -51,11 +45,7 @@ pub async fn list_comments(
 ) -> Response {
     let sort = query.sort.unwrap_or(CommentSort::Best);
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let offset = query
-        .cursor
-        .as_deref()
-        .and_then(|c| c.parse::<usize>().ok())
-        .unwrap_or(0);
+    let offset = query.cursor.as_deref().and_then(|c| c.parse::<usize>().ok()).unwrap_or(0);
 
     let res = state.db.pool().with_reader(|conn| {
         let post = ops::get_post_conn(conn, &post_id, Some(&auth.actor_id))?
@@ -73,16 +63,8 @@ pub async fn list_comments(
             limit.saturating_add(offset).saturating_add(50),
         )?;
 
-        let scoped = if let Some(parent_id) = query
-            .parent_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            find_subtree(&tree, parent_id).unwrap_or_default()
-        } else {
-            tree
-        };
+        let scoped = if let Some(parent_id) = query.parent_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        { find_subtree(&tree, parent_id).unwrap_or_default() } else { tree };
 
         let total = scoped.len();
         let page: Vec<CommunityCommentDto> =
@@ -100,10 +82,7 @@ pub async fn list_comments(
         })
     });
 
-    match res {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        Err(e) => map_community_err(e),
-    }
+    match res { Ok(resp) => (StatusCode::OK, Json(resp)).into_response(), Err(e) => map_community_err(e), }
 }
 
 pub async fn create_comment(
@@ -113,9 +92,7 @@ pub async fn create_comment(
     Json(req): Json<CreateCommentRequest>,
 ) -> Response {
     let media_ids: Vec<&str> = req.media.iter().map(|m| m.media_id.as_str()).collect();
-    if let Err(resp) = validate_community_media_access_for_auth(&state, &auth, &media_ids) {
-        return resp;
-    }
+    if let Err(resp) = validate_community_media_access_for_auth(&state, &auth, &media_ids) { return resp; }
 
     let res = state.db.pool().with_transaction(|tx| {
         let tx_now_ms = Utc::now().timestamp_millis();
@@ -125,27 +102,16 @@ pub async fn create_comment(
             return Err(TelegramError::NotFound(format!("Post '{post_id}' not found")));
         }
 
-        check_bot_comment_loop_guard_tx(
-            tx,
-            &auth.actor,
-            &post_id,
-            req.parent_comment_id.as_deref(),
-            false,
-        )?;
+        check_bot_comment_loop_guard_tx(tx, &auth.actor, &post_id, req.parent_comment_id.as_deref(), false)?;
 
-        let reply_target_actor_id = if let Some(pid) = req
-            .parent_comment_id
-            .as_deref()
-            .map(str::trim)
+        let reply_target_actor_id = if let Some(pid) = req.parent_comment_id.as_deref().map(str::trim)
             .filter(|s| !s.is_empty())
         {
             tx.query_row(
                 "SELECT author_actor_id FROM community_comments WHERE comment_id = ?1",
                 params![pid],
                 |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|e| TelegramError::Database(e.to_string()))?
+            ).optional().map_err(|e| TelegramError::Database(e.to_string()))?
         } else {
             Some(post.author_actor_id.clone())
         };
@@ -158,12 +124,8 @@ pub async fn create_comment(
         Ok((post, created, reply_target_actor_id, tx_now_ms)) => {
             if !auth.actor.actor_kind.is_bot_like() {
                 state.community_bot_guard.reset_on_human_turn(&post.post_id);
-                if let Ok(Some(plink)) = state
-                    .db
-                    .get_atproto_record_link_by_entity("post", &post.post_id)
-                {
-                    let _ = state.db.reset_atproto_bot_thread_hops(&plink.at_uri);
-                }
+                if let Ok(Some(plink)) = state.db.get_atproto_record_link_by_entity("post", &post.post_id)
+                { let _ = state.db.reset_atproto_bot_thread_hops(&plink.at_uri); }
             }
             let _ = sync_comment_to_pds(&state, &auth.actor, &post, &created.comment).await;
             broadcast_community_event(
@@ -205,27 +167,20 @@ pub async fn update_comment(
 ) -> Response {
     let now_ms = Utc::now().timestamp_millis();
     match state.db.pool().with_transaction(|tx| {
-        let parent_meta: Option<(String, i64, Option<String>)> = tx
-            .query_row(
+        let parent_meta: Option<(String, i64, Option<String>)> = tx.query_row(
                 "SELECT p.status, p.is_removed, p.community_id
                  FROM community_comments c
                  JOIN community_posts p ON p.post_id = c.post_id
                  WHERE c.comment_id = ?1",
                 params![&comment_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
         let Some((p_status_str, p_removed, comm_id)) = parent_meta else {
-            return Err(TelegramError::NotFound(format!(
-                "Comment '{comment_id}' not found"
-            )));
+            return Err(TelegramError::NotFound(format!("Comment '{comment_id}' not found")));
         };
         let p_status = PostStatus::parse(&p_status_str).unwrap_or(PostStatus::Deleted);
         if p_status != PostStatus::Published || p_removed != 0 {
-            return Err(TelegramError::NotFound(format!(
-                "Comment '{comment_id}' not found"
-            )));
+            return Err(TelegramError::NotFound(format!("Comment '{comment_id}' not found")));
         }
         let updated = ops::update_comment_tx(tx, &comment_id, &auth.actor_id, &req.body, now_ms)?;
         Ok((updated, comm_id))
@@ -253,61 +208,39 @@ pub async fn delete_comment(
 ) -> Response {
     let now_ms = Utc::now().timestamp_millis();
     match state.db.pool().with_transaction(|tx| {
-        let meta: Option<(String, String, i64, i64, String, i64, Option<String>)> = tx
-            .query_row(
+        let meta: Option<(String, String, i64, i64, String, i64, Option<String>)> = tx.query_row(
                 "SELECT c.post_id, c.author_actor_id, c.is_deleted, c.is_removed,
                         p.status, p.is_removed, p.community_id
                  FROM community_comments c
                  JOIN community_posts p ON p.post_id = c.post_id
                  WHERE c.comment_id = ?1",
                 params![&comment_id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
+                |r| { Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?,)) },
+            ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
         let Some((post_id, c_author, c_del, c_rem, p_status_str, p_rem, comm_id)) = meta else {
-            return Err(TelegramError::NotFound(format!(
-                "Comment '{comment_id}' not found"
-            )));
+            return Err(TelegramError::NotFound(format!("Comment '{comment_id}' not found")));
         };
         let p_status = PostStatus::parse(&p_status_str).unwrap_or(PostStatus::Deleted);
         if p_status == PostStatus::Deleted {
-            return Err(TelegramError::NotFound(format!(
-                "Comment '{comment_id}' not found"
-            )));
+            return Err(TelegramError::NotFound(format!("Comment '{comment_id}' not found")));
         }
         let was_public =
             c_del == 0 && c_rem == 0 && p_status == PostStatus::Published && p_rem == 0;
         if !was_public && c_author != auth.actor_id {
             let is_mod = match comm_id.as_deref() {
-                Some(cid) => ops::get_community_conn(tx, cid, Some(&auth.actor_id))?
-                    .and_then(|c| c.viewer_role)
+                Some(cid) => ops::get_community_conn(tx, cid, Some(&auth.actor_id))?.and_then(|c| c.viewer_role)
                     .is_some_and(CommunityMemberRole::is_moderator),
                 None => false,
             };
             if !is_mod || matches!(p_status, PostStatus::Draft | PostStatus::Scheduled) {
-                return Err(TelegramError::NotFound(format!(
-                    "Comment '{comment_id}' not found"
-                )));
+                return Err(TelegramError::NotFound(format!("Comment '{comment_id}' not found")));
             }
         }
         let deleted = ops::delete_comment_tx(tx, &comment_id, &auth.actor_id, now_ms)?;
         Ok((deleted, was_public, post_id, comm_id))
     }) {
         Ok((deleted, was_public, post_id, comm_id)) => {
-            if deleted {
-                sync_delete_comment_to_pds(&state, &comment_id).await;
-            }
+            if deleted { sync_delete_comment_to_pds(&state, &comment_id).await; }
             if deleted && was_public {
                 broadcast_community_event(
                     &state,
@@ -319,14 +252,7 @@ pub async fn delete_comment(
                     &json!({ "comment_id": comment_id, "deleted": deleted }),
                 );
             }
-            (
-                StatusCode::OK,
-                Json(DeleteEntityResponse {
-                    id: comment_id,
-                    deleted,
-                }),
-            )
-                .into_response()
+            (StatusCode::OK, Json(DeleteEntityResponse { id: comment_id, deleted, })).into_response()
         }
         Err(e) => map_community_err(e),
     }
@@ -410,14 +336,7 @@ pub async fn award_comment(
                 Some(auth.actor_id),
                 &json!({ "target_kind": "comment", "target_id": comment_id }),
             );
-            (
-                StatusCode::OK,
-                Json(AwardResponse {
-                    target_id: comment_id,
-                    awards,
-                }),
-            )
-                .into_response()
+            (StatusCode::OK, Json(AwardResponse { target_id: comment_id, awards, })).into_response()
         }
         Err(e) => map_community_err(e),
     }

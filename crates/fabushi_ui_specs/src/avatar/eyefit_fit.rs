@@ -3,7 +3,7 @@
 use std::f64::consts::TAU;
 use std::sync::LazyLock;
 
-use openbot_contracts::{BloubExpression, BloubParametricState, EngineShapeId};
+use crate::contracts::{BloubExpression, BloubParametricState, EngineShapeId};
 
 use super::eyefit_data::{
     expression_def, expression_index, project_eyes_3d, sym_eyes, ComposedEyeTransform,

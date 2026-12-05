@@ -11,11 +11,7 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InviteJoinOutcome {
     Joined(ChatId),
-    PendingApproval {
-        chat_id: ChatId,
-        invite_id: String,
-        request_id: i64,
-    },
+    PendingApproval { chat_id: ChatId, invite_id: String, request_id: i64, },
 }
 
 impl ServerDatabase {
@@ -70,16 +66,6 @@ impl ServerDatabase {
         })
     }
 
-    pub fn update_member_role(&self, chat_id: ChatId, target_user_id: UserId, role: &str, admin_rights: u32, banned_rights: u32, admin_title: Option<&str>) -> Result<bool> {
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        self.pool.with_conn(|conn| {
-            let n = conn.execute(
-                "UPDATE chat_members SET role = ?1, admin_rights = ?2, banned_rights = ?3, admin_title = ?4, updated_at_ms = ?5 WHERE chat_id = ?6 AND user_id = ?7",
-                params![role, admin_rights as i64, banned_rights as i64, admin_title, now_ms, chat_id.0, target_user_id.0 as i64],
-            ).map_db()?;
-            Ok(n > 0)
-        })
-    }
 
     pub fn delete_chat(&self, chat_id: ChatId) -> Result<bool> {
         self.pool.with_conn(|conn| {
@@ -90,11 +76,7 @@ impl ServerDatabase {
 
     pub fn format_invite_link(public_base_url: &str, code: &str) -> String {
         let base = public_base_url.trim().trim_end_matches('/');
-        let clean_base = if base.is_empty() {
-            crate::config::DEFAULT_PUBLIC_BASE_URL
-        } else {
-            base
-        };
+        let clean_base = if base.is_empty() { crate::config::DEFAULT_PUBLIC_BASE_URL } else { base };
         let clean_code = code.trim().trim_start_matches('+');
         format!("{clean_base}/+{clean_code}")
     }
@@ -104,9 +86,7 @@ impl ServerDatabase {
         if let Some(rest) = trimmed
             .strip_prefix("tg://join?invite=")
             .or_else(|| trimmed.strip_prefix("TG://join?invite="))
-        {
-            return rest.split('&').next().unwrap_or(rest).trim();
-        }
+        { return rest.split('&').next().unwrap_or(rest).trim(); }
         let no_scheme = trimmed
             .strip_prefix("https://")
             .or_else(|| trimmed.strip_prefix("http://"))
@@ -122,25 +102,6 @@ impl ServerDatabase {
         trimmed.trim_start_matches('+')
     }
 
-    pub fn create_chat_invite(
-        &self,
-        chat_id: ChatId,
-        creator_id: UserId,
-        title: Option<&str>,
-        usage_limit: Option<u32>,
-        expire_date_ms: Option<i64>,
-        request_needed: bool,
-    ) -> Result<InviteLinkDto> {
-        self.create_chat_invite_with_base_url(
-            chat_id,
-            creator_id,
-            title,
-            usage_limit,
-            expire_date_ms,
-            request_needed,
-            crate::config::DEFAULT_PUBLIC_BASE_URL,
-        )
-    }
 
     pub fn create_chat_invite_with_base_url(
         &self,
@@ -170,9 +131,6 @@ impl ServerDatabase {
         })
     }
 
-    pub fn list_chat_invites(&self, chat_id: ChatId) -> Result<Vec<InviteLinkDto>> {
-        self.list_chat_invites_with_base_url(chat_id, crate::config::DEFAULT_PUBLIC_BASE_URL)
-    }
 
     pub fn list_chat_invites_with_base_url(
         &self,
@@ -205,12 +163,6 @@ impl ServerDatabase {
         })
     }
 
-    pub fn join_chat_by_invite_code(&self, user_id: UserId, code_or_link: &str) -> Result<ChatId> {
-        match self.join_chat_by_invite_code_outcome(user_id, code_or_link)? {
-            InviteJoinOutcome::Joined(cid) => Ok(cid),
-            InviteJoinOutcome::PendingApproval { chat_id, .. } => Ok(chat_id),
-        }
-    }
 
     pub fn join_chat_by_invite_code_outcome(&self, user_id: UserId, code_or_link: &str) -> Result<InviteJoinOutcome> {
         let code = Self::extract_invite_code(code_or_link);
@@ -236,16 +188,12 @@ impl ServerDatabase {
                 if matches!(norm.as_str(), "kicked" | "banned") {
                     return Err(TelegramError::PermissionDenied("User is banned from this chat".into()));
                 }
-                if norm != "left" {
-                    return Ok(InviteJoinOutcome::Joined(ChatId(cid)));
-                }
+                if norm != "left" { return Ok(InviteJoinOutcome::Joined(ChatId(cid))); }
             }
             if request_needed != 0 {
                 let bio: Option<String> = tx
                     .query_row("SELECT bio FROM users WHERE user_id = ?1", params![user_id.0 as i64], |r| r.get(0))
-                    .optional()
-                    .map_err(|e| TelegramError::Database(e.to_string()))?
-                    .flatten();
+                    .optional().map_err(|e| TelegramError::Database(e.to_string()))?.flatten();
                 tx.execute(
                     r#"INSERT INTO chat_join_requests (chat_id, user_id, invite_id, bio, status, decided_by, created_at_ms, decided_at_ms)
                        VALUES (?1, ?2, ?3, ?4, 'pending', NULL, ?5, NULL)
@@ -263,11 +211,7 @@ impl ServerDatabase {
                     params![cid, user_id.0 as i64],
                     |r| r.get(0),
                 ).map_err(|e| TelegramError::Database(e.to_string()))?;
-                return Ok(InviteJoinOutcome::PendingApproval {
-                    chat_id: ChatId(cid),
-                    invite_id,
-                    request_id,
-                });
+                return Ok(InviteJoinOutcome::PendingApproval { chat_id: ChatId(cid), invite_id, request_id, });
             }
             if existing_role.is_some() {
                 tx.execute(
@@ -321,11 +265,7 @@ impl ServerDatabase {
                 ).map_db()?;
                 fid = max_id + 1;
             }
-            let sort_order = if req.sort_order != 0 {
-                req.sort_order
-            } else {
-                fid as i32
-            };
+            let sort_order = if req.sort_order != 0 { req.sort_order } else { fid as i32 };
             conn.execute(
                 r#"INSERT OR REPLACE INTO chat_folders
                 (user_id, folder_id, title, emoticon, pinned_chat_ids_json, included_chat_ids_json, excluded_chat_ids_json,
@@ -384,9 +324,7 @@ impl ServerDatabase {
                     exclude_read: r.get::<_, i64>(12)? != 0, exclude_archived: r.get::<_, i64>(13)? != 0,
                     sort_order: r.get(14)?,
                 }),
-            )
-            .optional()
-            .map_db()
+            ).optional().map_db()
         })
     }
 
@@ -398,13 +336,10 @@ impl ServerDatabase {
     ) -> Result<Vec<FolderShareLinkDto>> {
         let base = public_base_url.trim_end_matches('/');
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     "SELECT slug, folder_id, title, chat_ids_json, created_at_ms FROM chat_folder_links WHERE owner_user_id = ?1 AND folder_id = ?2 ORDER BY created_at_ms DESC",
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map(params![owner.0 as i64, folder_id], |r| {
+                ).map_db()?;
+            let rows = stmt.query_map(params![owner.0 as i64, folder_id], |r| {
                     let slug: String = r.get(0)?;
                     let fid: i64 = r.get(1)?;
                     let title: String = r.get(2)?;
@@ -418,8 +353,7 @@ impl ServerDatabase {
                         chat_ids: serde_json::from_str(&chat_ids_raw).unwrap_or_default(),
                         created_at_ms,
                     })
-                })
-                .map_db()?;
+                }).map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
     }
@@ -440,8 +374,7 @@ impl ServerDatabase {
             conn.execute(
                 "INSERT INTO chat_folder_links (slug, owner_user_id, folder_id, title, chat_ids_json, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![slug, owner.0 as i64, folder_id, title.trim(), chat_ids_json, now_ms],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(FolderShareLinkDto {
                 url: format!("{}/addlist/{}", base, slug),
                 slug,
@@ -455,12 +388,10 @@ impl ServerDatabase {
 
     pub fn delete_folder_link(&self, owner: UserId, folder_id: i64, slug: &str) -> Result<bool> {
         self.pool.with_conn(|conn| {
-            let deleted = conn
-                .execute(
+            let deleted = conn.execute(
                     "DELETE FROM chat_folder_links WHERE owner_user_id = ?1 AND folder_id = ?2 AND slug = ?3",
                     params![owner.0 as i64, folder_id, slug.trim()],
-                )
-                .map_db()?;
+                ).map_db()?;
             Ok(deleted > 0)
         })
     }
@@ -472,13 +403,7 @@ impl ServerDatabase {
     ) -> Result<Option<(UserId, FolderShareLinkDto)>> {
         let base = public_base_url.trim_end_matches('/');
         let clean = slug.trim().trim_start_matches('/');
-        let extracted = clean
-            .rsplit("/addlist/")
-            .next()
-            .unwrap_or(clean)
-            .split(['?', '#'])
-            .next()
-            .unwrap_or(clean)
+        let extracted = clean.rsplit("/addlist/").next().unwrap_or(clean).split(['?', '#']).next().unwrap_or(clean)
             .trim();
         self.pool.with_reader(|conn| {
             conn.query_row(
@@ -503,9 +428,7 @@ impl ServerDatabase {
                         },
                     ))
                 },
-            )
-            .optional()
-            .map_db()
+            ).optional().map_db()
         })
     }
 
@@ -519,42 +442,25 @@ impl ServerDatabase {
         let mut joined = Vec::new();
         self.pool.with_transaction(|tx| {
             for &cid in chat_ids {
-                if cid <= 0 {
-                    continue;
-                }
-                let chat_info: Option<(i32, Option<String>, i64)> = tx
-                    .query_row(
+                if cid <= 0 { continue; }
+                let chat_info: Option<(i32, Option<String>, i64)> = tx.query_row(
                         "SELECT chat_type, username, creator_id FROM chats WHERE chat_id = ?1",
                         params![cid],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .optional()
-                    .map_err(|e| TelegramError::Database(e.to_string()))?;
-                let Some((chat_type, username, creator_id)) = chat_info else {
-                    continue;
-                };
+                    ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
+                let Some((chat_type, username, creator_id)) = chat_info else { continue; };
                 // Never auto-join 1:1 DMs (0), Bot DMs (4), or Saved/Secret chats (5) even if username is set.
-                if !matches!(chat_type, 1 | 2 | 3) {
-                    continue;
-                }
+                if !matches!(chat_type, 1 | 2 | 3) { continue; }
                 // Check existing membership or ban status
-                let existing_role: Option<String> = tx
-                    .query_row(
+                let existing_role: Option<String> = tx.query_row(
                         "SELECT role FROM chat_members WHERE chat_id = ?1 AND user_id = ?2",
                         params![cid, user_id.0 as i64],
                         |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| TelegramError::Database(e.to_string()))?;
+                    ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
                 if let Some(ref role) = existing_role {
                     let rl = role.trim().to_ascii_lowercase();
-                    if rl == "kicked" || rl == "banned" {
-                        continue;
-                    }
-                    if rl != "left" {
-                        joined.push(cid);
-                        continue;
-                    }
+                    if rl == "kicked" || rl == "banned" { continue; }
+                    if rl != "left" { joined.push(cid); continue; }
                 }
                 let has_public_username = username.as_deref().map(str::trim).is_some_and(|u| {
                     !u.is_empty() && !u.to_ascii_lowercase().starts_with("dm_")
@@ -562,14 +468,11 @@ impl ServerDatabase {
                 let owner_can_invite = if creator_id == owner_user_id.0 as i64 {
                     true
                 } else {
-                    let owner_member: Option<(String, i64)> = tx
-                        .query_row(
+                    let owner_member: Option<(String, i64)> = tx.query_row(
                             "SELECT role, admin_rights FROM chat_members WHERE chat_id = ?1 AND user_id = ?2",
                             params![cid, owner_user_id.0 as i64],
                             |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .optional()
-                        .map_err(|e| TelegramError::Database(e.to_string()))?;
+                        ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
                     owner_member.is_some_and(|(r, rights)| {
                         let rl = r.trim().to_ascii_lowercase();
                         matches!(rl.as_str(), "owner" | "creator")
@@ -580,29 +483,23 @@ impl ServerDatabase {
                     })
                 };
                 // Never bypass an approval-only (request_needed=1) invite gate on non-public chats.
-                let has_approval_gate: bool = tx
-                    .query_row(
+                let has_approval_gate: bool = tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM chat_invites WHERE chat_id = ?1 AND is_revoked = 0 AND request_needed = 1)",
                         params![cid],
                         |r| r.get(0),
-                    )
-                    .unwrap_or(false);
-                if !has_public_username && (!owner_can_invite || has_approval_gate) {
-                    continue;
-                }
+                    ).unwrap_or(false);
+                if !has_public_username && (!owner_can_invite || has_approval_gate) { continue; }
                 if existing_role.is_some() {
                     tx.execute(
                         "UPDATE chat_members SET role = 'member', joined_at_ms = ?3, updated_at_ms = ?3 WHERE chat_id = ?1 AND user_id = ?2",
                         params![cid, user_id.0 as i64, now_ms],
-                    )
-                    .map_err(|e| TelegramError::Database(e.to_string()))?;
+                    ).map_err(|e| TelegramError::Database(e.to_string()))?;
                 } else {
                     tx.execute(
                         r#"INSERT INTO chat_members (chat_id, user_id, role, permissions_bitmask, admin_title, admin_rights, banned_rights, until_date_ms, joined_at_ms, invited_by, updated_at_ms)
                            VALUES (?1, ?2, 'member', 65535, NULL, 0, 0, NULL, ?3, ?4, ?3)"#,
                         params![cid, user_id.0 as i64, now_ms, owner_user_id.0 as i64],
-                    )
-                    .map_err(|e| TelegramError::Database(e.to_string()))?;
+                    ).map_err(|e| TelegramError::Database(e.to_string()))?;
                 }
                 joined.push(cid);
             }
@@ -685,26 +582,18 @@ impl ServerDatabase {
 
     pub fn list_pinned_messages(&self, chat_id: ChatId) -> Result<Vec<i64>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     "SELECT pm.message_id
                      FROM pinned_messages pm
                      INNER JOIN messages m ON m.chat_id = pm.chat_id AND m.message_id = pm.message_id
                      WHERE pm.chat_id = ?1 AND m.deleted_at_ms IS NULL
                      ORDER BY pm.pinned_at_ms DESC, pm.message_id DESC",
-                )
-                .map_db()?;
+                ).map_db()?;
             let rows = stmt.query_map(params![chat_id.0], |r| r.get(0)).map_db()?;
             rows.collect::<std::result::Result<Vec<i64>, _>>().map_db()
         })
     }
 
-    pub fn list_pinned_message_dtos(
-        &self,
-        chat_id: ChatId,
-    ) -> Result<Vec<gpui_telegram_proto::contracts::chats::PinnedMessageDto>> {
-        self.list_pinned_message_dtos_for_user(chat_id, None)
-    }
 
     pub fn list_pinned_message_dtos_for_user(
         &self,
@@ -712,34 +601,25 @@ impl ServerDatabase {
         viewer_id: Option<UserId>,
     ) -> Result<Vec<gpui_telegram_proto::contracts::chats::PinnedMessageDto>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     "SELECT pm.message_id, pm.pinned_by, pm.pinned_at_ms, m.content_json
                      FROM pinned_messages pm
                      INNER JOIN messages m ON m.chat_id = pm.chat_id AND m.message_id = pm.message_id
                      WHERE pm.chat_id = ?1 AND m.deleted_at_ms IS NULL
                        AND (?2 IS NULL OR NOT EXISTS(SELECT 1 FROM message_hidden_for_user h WHERE h.user_id = ?2 AND h.chat_id = m.chat_id AND h.message_id = m.message_id))
                      ORDER BY pm.pinned_at_ms DESC, pm.message_id DESC",
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map(params![chat_id.0, viewer_id.map(|u| u.0 as i64)], |r| {
+                ).map_db()?;
+            let rows = stmt.query_map(params![chat_id.0, viewer_id.map(|u| u.0 as i64)], |r| {
                     let message_id: i64 = r.get(0)?;
                     let pinned_by = r.get::<_, i64>(1)?.max(0) as u64;
                     let pinned_at_ms: i64 = r.get(2)?;
                     let content_json: Option<String> = r.get(3)?;
-                    let preview_text = content_json
-                        .as_deref()
-                        .and_then(|raw| {
-                            serde_json::from_str::<gpui_telegram_proto::message::MessageContent>(raw)
-                                .ok()
-                        })
-                        .map(|c| {
+                    let preview_text = content_json.as_deref().and_then(|raw| {
+                            serde_json::from_str::<gpui_telegram_proto::message::MessageContent>(raw).ok()
+                        }).map(|c| {
                             let full = crate::server::extract_message_content_text(&c);
                             full.lines().next().unwrap_or(&full).to_string()
-                        })
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "[Pinned message]".to_string());
+                        }).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "[Pinned message]".to_string());
                     Ok(gpui_telegram_proto::contracts::chats::PinnedMessageDto {
                         chat_id: chat_id.0,
                         message_id,
@@ -747,22 +627,19 @@ impl ServerDatabase {
                         pinned_at_ms,
                         preview_text,
                     })
-                })
-                .map_db()?;
+                }).map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
     }
 
     fn query_pinned_ids_tx(tx: &rusqlite::Transaction<'_>, chat_id: ChatId) -> Result<Vec<i64>> {
-        let mut stmt = tx
-            .prepare(
+        let mut stmt = tx.prepare(
                 "SELECT pm.message_id
                  FROM pinned_messages pm
                  INNER JOIN messages m ON m.chat_id = pm.chat_id AND m.message_id = pm.message_id
                  WHERE pm.chat_id = ?1 AND m.deleted_at_ms IS NULL
                  ORDER BY pm.pinned_at_ms DESC, pm.message_id DESC",
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            ).map_err(|e| TelegramError::Database(e.to_string()))?;
         let rows = stmt.query_map(params![chat_id.0], |r| r.get(0)).map_err(|e| TelegramError::Database(e.to_string()))?;
         rows.collect::<std::result::Result<Vec<i64>, _>>().map_err(|e| TelegramError::Database(e.to_string()))
     }
@@ -806,42 +683,28 @@ impl ServerDatabase {
     }
 
     pub fn clear_chat_history(&self, chat_id: ChatId, user_id: UserId) -> Result<usize> {
-        self.clear_chat_history_with_ids(chat_id, user_id)
-            .map(|ids| ids.len())
+        self.clear_chat_history_with_ids(chat_id, user_id).map(|ids| ids.len())
     }
 
-    pub fn clear_chat_history_with_ids(
-        &self,
-        chat_id: ChatId,
-        user_id: UserId,
-    ) -> Result<Vec<MsgId>> {
+    pub fn clear_chat_history_with_ids(&self, chat_id: ChatId, user_id: UserId) -> Result<Vec<MsgId>> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             let ids: Vec<MsgId> = {
                 let mut stmt = tx
                     .prepare("SELECT message_id FROM messages WHERE chat_id = ?1 ORDER BY message_id ASC")
                     .map_err(|e| TelegramError::Database(e.to_string()))?;
-                let rows = stmt
-                    .query_map(params![chat_id.0], |r| Ok(MsgId(r.get(0)?)))
+                let rows = stmt.query_map(params![chat_id.0], |r| Ok(MsgId(r.get(0)?)))
                     .map_err(|e| TelegramError::Database(e.to_string()))?;
-                rows.collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(|e| TelegramError::Database(e.to_string()))?
+                rows.collect::<std::result::Result<Vec<_>, _>>().map_err(|e| TelegramError::Database(e.to_string()))?
             };
             tx.execute("DELETE FROM messages WHERE chat_id = ?1", params![chat_id.0])
                 .map_err(|e| TelegramError::Database(e.to_string()))?;
-            let _ = tx.execute(
-                "DELETE FROM message_reactions WHERE chat_id = ?1",
-                params![chat_id.0],
-            );
-            let _ = tx.execute(
-                "DELETE FROM pinned_messages WHERE chat_id = ?1",
-                params![chat_id.0],
-            );
+            let _ = tx.execute("DELETE FROM message_reactions WHERE chat_id = ?1", params![chat_id.0]);
+            let _ = tx.execute("DELETE FROM pinned_messages WHERE chat_id = ?1", params![chat_id.0]);
             tx.execute(
                 "UPDATE chats SET last_message_id = 0, last_message_date_ms = 0, pinned_message_id = NULL, unread_count = 0, updated_at_ms = ?1 WHERE chat_id = ?2",
                 params![now_ms, chat_id.0],
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            ).map_err(|e| TelegramError::Database(e.to_string()))?;
             let _ = tx.execute(
                 "UPDATE read_states SET unread_count = 0, updated_at_ms = ?1 WHERE chat_id = ?2 AND user_id = ?3",
                 params![now_ms, chat_id.0, user_id.0 as i64],
@@ -852,34 +715,24 @@ impl ServerDatabase {
 
     pub fn purge_expired_ttl_messages(&self, now_ms: i64) -> Result<Vec<(ChatId, Vec<MsgId>)>> {
         let expired_pairs: Vec<(i64, i64)> = self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"SELECT m.chat_id, m.message_id
                        FROM messages m
                        JOIN chats c ON c.chat_id = m.chat_id
                        WHERE COALESCE(NULLIF(m.ttl_seconds, 0), NULLIF(c.message_ttl_seconds, 0), 0) > 0
                          AND (m.date_ms + (COALESCE(NULLIF(m.ttl_seconds, 0), NULLIF(c.message_ttl_seconds, 0), 0) * 1000)) <= ?1
                        ORDER BY m.chat_id ASC, m.message_id ASC"#,
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map(params![now_ms], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_db()?;
+                ).map_db()?;
+            let rows = stmt.query_map(params![now_ms], |r| Ok((r.get(0)?, r.get(1)?))).map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })?;
 
-        if expired_pairs.is_empty() {
-            return Ok(Vec::new());
-        }
+        if expired_pairs.is_empty() { return Ok(Vec::new()); }
 
         self.pool.with_transaction(|tx| {
             let mut grouped: Vec<(ChatId, Vec<MsgId>)> = Vec::new();
             for (cid, mid) in expired_pairs {
-                let n = tx
-                    .execute(
-                        "DELETE FROM messages WHERE chat_id = ?1 AND message_id = ?2",
-                        params![cid, mid],
-                    )
+                let n = tx.execute("DELETE FROM messages WHERE chat_id = ?1 AND message_id = ?2", params![cid, mid])
                     .map_err(|e| TelegramError::Database(e.to_string()))?;
                 if n > 0 {
                     let _ = tx.execute(
@@ -891,18 +744,14 @@ impl ServerDatabase {
                         params![cid, mid],
                     );
                     if let Some((last_cid, list)) = grouped.last_mut() {
-                        if last_cid.0 == cid {
-                            list.push(MsgId(mid));
-                            continue;
-                        }
+                        if last_cid.0 == cid { list.push(MsgId(mid)); continue; }
                     }
                     grouped.push((ChatId(cid), vec![MsgId(mid)]));
                 }
             }
 
             for (chat_id, _) in &grouped {
-                let latest: Option<(i64, i64)> = tx
-                    .query_row(
+                let latest: Option<(i64, i64)> = tx.query_row(
                         r#"SELECT message_id, date_ms
                            FROM messages
                            WHERE chat_id = ?1 AND deleted_at_ms IS NULL
@@ -910,17 +759,14 @@ impl ServerDatabase {
                            LIMIT 1"#,
                         params![chat_id.0],
                         |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(|e| TelegramError::Database(e.to_string()))?;
+                    ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
                 let (last_mid, last_date) = latest.unwrap_or((0, 0));
                 let pinned_ids = Self::query_pinned_ids_tx(tx, *chat_id)?;
                 let latest_pin = pinned_ids.first().copied();
                 tx.execute(
                     "UPDATE chats SET last_message_id = ?1, last_message_date_ms = ?2, pinned_message_id = ?3, updated_at_ms = ?4 WHERE chat_id = ?5",
                     params![last_mid, last_date, latest_pin, now_ms, chat_id.0],
-                )
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
             }
 
             Ok(grouped)
@@ -929,29 +775,21 @@ impl ServerDatabase {
 
     pub fn leave_or_delete_chat(&self, chat_id: ChatId, user_id: UserId) -> Result<bool> {
         self.pool.with_transaction(|tx| {
-            let chat_info: Option<(i64, i64)> = tx
-                .query_row(
+            let chat_info: Option<(i64, i64)> = tx.query_row(
                     "SELECT chat_type, creator_id FROM chats WHERE chat_id = ?1",
                     params![chat_id.0],
                     |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
-            let Some((chat_type, creator_id)) = chat_info else {
-                return Ok(false);
-            };
+                ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
+            let Some((chat_type, creator_id)) = chat_info else { return Ok(false); };
             if matches!(chat_type, 0 | 4 | 5) || creator_id == user_id.0 as i64 {
-                let n = tx
-                    .execute("DELETE FROM chats WHERE chat_id = ?1", params![chat_id.0])
+                let n = tx.execute("DELETE FROM chats WHERE chat_id = ?1", params![chat_id.0])
                     .map_err(|e| TelegramError::Database(e.to_string()))?;
                 Ok(n > 0)
             } else {
-                let n = tx
-                    .execute(
+                let n = tx.execute(
                         "DELETE FROM chat_members WHERE chat_id = ?1 AND user_id = ?2",
                         params![chat_id.0, user_id.0 as i64],
-                    )
-                    .map_err(|e| TelegramError::Database(e.to_string()))?;
+                    ).map_err(|e| TelegramError::Database(e.to_string()))?;
                 let _ = tx.execute(
                     "DELETE FROM user_chat_settings WHERE chat_id = ?1 AND user_id = ?2",
                     params![chat_id.0, user_id.0 as i64],
@@ -967,8 +805,7 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE chats SET message_ttl_seconds = ?1, updated_at_ms = ?2 WHERE chat_id = ?3",
                 params![ttl_seconds as i64, now_ms, chat_id.0],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(ttl_seconds)
         })
     }
@@ -979,36 +816,26 @@ impl ServerDatabase {
                 "SELECT message_ttl_seconds FROM chats WHERE chat_id = ?1",
                 params![chat_id.0],
                 |r| Ok(r.get::<_, i64>(0)?.max(0) as u32),
-            )
-            .optional()
-            .map_db()
-            .map(|o| o.unwrap_or(0))
+            ).optional().map_db().map(|o| o.unwrap_or(0))
         })
     }
 
     pub fn block_user(&self, owner: UserId, target: UserId) -> Result<BlockedUserDto> {
-        if owner == target {
-            return Err(TelegramError::Validation("Cannot block yourself".into()));
-        }
+        if owner == target { return Err(TelegramError::Validation("Cannot block yourself".into())); }
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
-            let exists: bool = conn
-                .query_row(
+            let exists: bool = conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM users WHERE user_id = ?1)",
                     params![target.0 as i64],
                     |r| r.get(0),
-                )
-                .map_db()?;
-            if !exists {
-                return Err(TelegramError::NotFound("Target user not found".into()));
-            }
+                ).map_db()?;
+            if !exists { return Err(TelegramError::NotFound("Target user not found".into())); }
             conn.execute(
                 r#"INSERT INTO blocked_users (owner_user_id, blocked_user_id, blocked_at_ms)
                    VALUES (?1, ?2, ?3)
                    ON CONFLICT(owner_user_id, blocked_user_id) DO UPDATE SET blocked_at_ms = excluded.blocked_at_ms"#,
                 params![owner.0 as i64, target.0 as i64, now_ms],
-            )
-            .map_db()?;
+            ).map_db()?;
             conn.query_row(
                 r#"SELECT u.user_id, u.first_name, u.last_name, u.username, u.phone, b.blocked_at_ms
                    FROM blocked_users b JOIN users u ON u.user_id = b.blocked_user_id
@@ -1024,19 +851,16 @@ impl ServerDatabase {
                         blocked_at_ms: r.get(5)?,
                     })
                 },
-            )
-            .map_db()
+            ).map_db()
         })
     }
 
     pub fn unblock_user(&self, owner: UserId, target: UserId) -> Result<bool> {
         self.pool.with_conn(|conn| {
-            let n = conn
-                .execute(
+            let n = conn.execute(
                     "DELETE FROM blocked_users WHERE owner_user_id = ?1 AND blocked_user_id = ?2",
                     params![owner.0 as i64, target.0 as i64],
-                )
-                .map_db()?;
+                ).map_db()?;
             Ok(n > 0)
         })
     }
@@ -1047,23 +871,19 @@ impl ServerDatabase {
                 "SELECT EXISTS(SELECT 1 FROM blocked_users WHERE owner_user_id = ?1 AND blocked_user_id = ?2)",
                 params![owner.0 as i64, target.0 as i64],
                 |r| r.get(0),
-            )
-            .map_db()
+            ).map_db()
         })
     }
 
     pub fn list_blocked_users(&self, owner: UserId) -> Result<Vec<BlockedUserDto>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"SELECT u.user_id, u.first_name, u.last_name, u.username, u.phone, b.blocked_at_ms
                        FROM blocked_users b JOIN users u ON u.user_id = b.blocked_user_id
                        WHERE b.owner_user_id = ?1
                        ORDER BY b.blocked_at_ms DESC"#,
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map(params![owner.0 as i64], |r| {
+                ).map_db()?;
+            let rows = stmt.query_map(params![owner.0 as i64], |r| {
                     Ok(BlockedUserDto {
                         user_id: r.get::<_, i64>(0)? as u64,
                         first_name: r.get(1)?,
@@ -1072,22 +892,18 @@ impl ServerDatabase {
                         phone: r.get(4)?,
                         blocked_at_ms: r.get(5)?,
                     })
-                })
-                .map_db()?;
+                }).map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
     }
 
     pub fn get_user_privacy_settings(&self, user_id: UserId) -> Result<UserPrivacySettingsDto> {
         self.pool.with_reader(|conn| {
-            let raw: Option<String> = conn
-                .query_row(
+            let raw: Option<String> = conn.query_row(
                     "SELECT settings_json FROM user_privacy_settings WHERE user_id = ?1",
                     params![user_id.0 as i64],
                     |r| r.get(0),
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
             match raw {
                 Some(s) => Ok(serde_json::from_str(&s).unwrap_or_default()),
                 None => Ok(UserPrivacySettingsDto::default()),
@@ -1095,25 +911,4 @@ impl ServerDatabase {
         })
     }
 
-    pub fn save_user_privacy_settings(
-        &self,
-        user_id: UserId,
-        settings: &UserPrivacySettingsDto,
-    ) -> Result<UserPrivacySettingsDto> {
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let raw = serde_json::to_string(settings)
-            .map_err(|e| TelegramError::Validation(e.to_string()))?;
-        self.pool.with_conn(|conn| {
-            conn.execute(
-                r#"INSERT INTO user_privacy_settings (user_id, settings_json, updated_at_ms)
-                   VALUES (?1, ?2, ?3)
-                   ON CONFLICT(user_id) DO UPDATE SET
-                       settings_json = excluded.settings_json,
-                       updated_at_ms = excluded.updated_at_ms"#,
-                params![user_id.0 as i64, raw, now_ms],
-            )
-            .map_db()?;
-            Ok(settings.clone())
-        })
-    }
 }

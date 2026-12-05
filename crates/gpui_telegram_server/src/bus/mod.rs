@@ -34,13 +34,9 @@ pub struct EventSubscription {
 }
 
 impl EventSubscription {
-    pub fn new(channel: String, receiver: broadcast::Receiver<ServerEvent>) -> Self {
-        Self { receiver, channel }
-    }
+    pub fn new(channel: String, receiver: broadcast::Receiver<ServerEvent>) -> Self { Self { receiver, channel } }
 
-    pub fn channel(&self) -> &str {
-        &self.channel
-    }
+    pub fn channel(&self) -> &str { &self.channel }
 
     pub async fn recv(&mut self) -> Result<ServerEvent, EventBusError> {
         loop {
@@ -50,9 +46,7 @@ impl EventSubscription {
                     // Log or return lagged error if strictly required, or return error
                     return Err(EventBusError::ChannelLagged(count));
                 }
-                Err(broadcast::error::RecvError::Closed) => {
-                    return Err(EventBusError::ChannelClosed);
-                }
+                Err(broadcast::error::RecvError::Closed) => { return Err(EventBusError::ChannelClosed); }
             }
         }
     }

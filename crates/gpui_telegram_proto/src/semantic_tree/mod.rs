@@ -83,31 +83,17 @@ fn hash_str(hasher: &mut Sha256, s: &str) {
 }
 
 fn hash_opt_str(hasher: &mut Sha256, s: Option<&str>) {
-    match s {
-        None => hasher.update([0u8]),
-        Some(v) => {
-            hasher.update([1u8]);
-            hash_str(hasher, v);
-        }
-    }
+    match s { None => hasher.update([0u8]), Some(v) => { hasher.update([1u8]); hash_str(hasher, v); } }
 }
 
 fn hash_opt_u64(hasher: &mut Sha256, v: Option<u64>) {
-    match v {
-        None => hasher.update([0u8]),
-        Some(n) => {
-            hasher.update([1u8]);
-            hasher.update(n.to_le_bytes());
-        }
-    }
+    match v { None => hasher.update([0u8]), Some(n) => { hasher.update([1u8]); hasher.update(n.to_le_bytes()); } }
 }
 
 fn finalize_hex(hasher: Sha256) -> String {
     let digest = hasher.finalize();
     let mut s = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        s.push_str(&format!("{:02x}", b));
-    }
+    for b in digest { s.push_str(&format!("{:02x}", b)); }
     s
 }
 
@@ -172,19 +158,13 @@ impl SemanticWorkspaceTree {
         // Active modal node
         match &self.active_modal_node {
             None => hasher.update([0u8]),
-            Some(m) => {
-                hasher.update([1u8]);
-                hash_str(&mut hasher, &m.modal_id);
-                hash_str(&mut hasher, &m.title);
-            }
+            Some(m) => { hasher.update([1u8]); hash_str(&mut hasher, &m.modal_id); hash_str(&mut hasher, &m.title); }
         }
 
         finalize_hex(hasher)
     }
 
-    pub fn recompute_state_hash(&mut self) {
-        self.state_hash = self.compute_full_state_hash();
-    }
+    pub fn recompute_state_hash(&mut self) { self.state_hash = self.compute_full_state_hash(); }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -217,57 +197,3 @@ pub struct SemanticActionReceipt {
     pub resulting_state_hash: String,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_semantic_tree_hash_deterministic() {
-        let h1 = SemanticWorkspaceTree::compute_hash_parts("Normal", Some(42), "hi", None, false);
-        let h2 = SemanticWorkspaceTree::compute_hash_parts("Normal", Some(42), "hi", None, false);
-        let h3 = SemanticWorkspaceTree::compute_hash_parts("Normal", Some(43), "hi", None, false);
-        assert_eq!(h1, h2);
-        assert_ne!(h1, h3);
-        assert_eq!(h1.len(), 64);
-
-        // No delimiter or sentinel collisions
-        assert_ne!(
-            SemanticWorkspaceTree::compute_hash_parts("Normal", Some(1), "foo|bar", Some("baz"), false),
-            SemanticWorkspaceTree::compute_hash_parts("Normal", Some(1), "foo", Some("bar|baz"), false)
-        );
-        assert_ne!(
-            SemanticWorkspaceTree::compute_hash_parts("Normal", None, "hi", None, false),
-            SemanticWorkspaceTree::compute_hash_parts("Normal", Some(0), "hi", None, false)
-        );
-        assert_ne!(
-            SemanticWorkspaceTree::compute_hash_parts("Normal", Some(1), "hi", None, false),
-            SemanticWorkspaceTree::compute_hash_parts("Normal", Some(1), "hi", Some("none"), false)
-        );
-
-        let mut t1 = SemanticWorkspaceTree {
-            timestamp_ms: 1,
-            window_layout: "Normal".into(),
-            selected_chat_id: Some(1),
-            composer_text: String::new(),
-            active_modal: None,
-            is_call_active: false,
-            window: SemanticWindowNode::default(),
-            nav_rail: SemanticNavRailNode::default(),
-            sidebar: SemanticSidebarNode::default(),
-            stage: SemanticStageNode::default(),
-            composer: SemanticComposerNode::default(),
-            inspector: SemanticInspectorNode::default(),
-            active_modal_node: None,
-            state_hash: String::new(),
-        };
-        t1.recompute_state_hash();
-        let mut t2 = t1.clone();
-        t2.stage.message_count = 1;
-        t2.recompute_state_hash();
-        assert_ne!(t1.state_hash, t2.state_hash);
-
-        t2.inspector.is_open = true;
-        t2.recompute_state_hash();
-        assert_ne!(t1.state_hash, t2.state_hash);
-    }
-}

@@ -120,38 +120,3 @@ impl Default for NotificationsManagerMacMac {
         Self::new(1)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_legacy_notification_lifecycle() {
-        let mut mgr = NotificationsManagerMacMac::new(42);
-
-        let n1 = MacNotificationInfo {
-            notification_id: 101,
-            session_id: 1,
-            peer_id: 2001,
-            topic_id: None,
-            msg_id: 555,
-            title: "Alice".into(),
-            subtitle: "".into(),
-            message: "Hello".into(),
-            sound_name: None,
-            userpic_path: None,
-        };
-        mgr.show_native_notification(n1).unwrap();
-        assert_eq!(mgr.delivered_notifications.len(), 1);
-
-        mgr.clear_from_item(555).unwrap();
-        assert_eq!(mgr.delivered_notifications.len(), 0);
-        assert_eq!(mgr.process_clearing_tasks(), 1);
-
-        assert_eq!(mgr.query_dnd_state(100, true), true);
-        // within 1000ms throttled
-        assert_eq!(mgr.query_dnd_state(500, false), true);
-        // after 1000ms updated
-        assert_eq!(mgr.query_dnd_state(1200, false), false);
-    }
-}

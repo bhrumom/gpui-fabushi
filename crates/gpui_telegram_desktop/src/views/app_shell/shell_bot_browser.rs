@@ -56,7 +56,7 @@ use gpui_telegram_proto::user_vault::{
     DeviceSyncRequestBody, UpgradeSplitKeyRequest, UpsertUserVaultItemRequest,
     UserVaultKeyEnvelopeDto, USER_VAULT_CATEGORY_PASSWORD,
 };
-use magpie_gateway::ClientSubscriptionSyncItem;
+use fabushi_harness::gateway::ClientSubscriptionSyncItem;
 use parking_lot::RwLock as SyncRwLock;
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -9860,9 +9860,9 @@ impl AppShell {
                 agent_id: fab.agent_id.clone(),
                 name,
                 avatar_seed,
-                avatar_hue: hue.or(Some(openbot_contracts::avatar::AvatarHue::Violet)),
+                avatar_hue: hue.or(Some(fabushi_ui_specs::contracts::avatar::AvatarHue::Violet)),
                 avatar_color: color_hex,
-                avatar_shape: shape.or(Some(openbot_contracts::avatar::BloubShape::Galet)),
+                avatar_shape: shape.or(Some(fabushi_ui_specs::contracts::avatar::BloubShape::Galet)),
                 avatar_url: st.chat_avatar_url.clone(),
             };
         }

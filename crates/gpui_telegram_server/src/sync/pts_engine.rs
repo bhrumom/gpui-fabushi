@@ -20,10 +20,7 @@ pub struct PtsEngine {
 
 impl std::fmt::Debug for PtsEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PtsEngine")
-            .field("db", &self.db)
-            .field("striped_buckets", &STRIPED_LOCK_BUCKETS)
-            .finish()
+        f.debug_struct("PtsEngine").field("db", &self.db).field("striped_buckets", &STRIPED_LOCK_BUCKETS).finish()
     }
 }
 
@@ -31,13 +28,8 @@ impl PtsEngine {
     /// Creates a new PtsEngine backed by `ServerDatabase`.
     pub fn new(db: Arc<ServerDatabase>) -> Self {
         let mut locks = Vec::with_capacity(STRIPED_LOCK_BUCKETS);
-        for _ in 0..STRIPED_LOCK_BUCKETS {
-            locks.push(ReentrantMutex::new(()));
-        }
-        Self {
-            db,
-            striped_locks: Arc::new(locks),
-        }
+        for _ in 0..STRIPED_LOCK_BUCKETS { locks.push(ReentrantMutex::new(())); }
+        Self { db, striped_locks: Arc::new(locks), }
     }
 
     /// Creates an in-memory PtsEngine instance (ideal for tests).
@@ -46,9 +38,7 @@ impl PtsEngine {
         Ok(Self::new(db))
     }
 
-    pub fn db(&self) -> &Arc<ServerDatabase> {
-        &self.db
-    }
+    pub fn db(&self) -> &Arc<ServerDatabase> { &self.db }
 
     /// Acquires the striped reentrant lock bucket for `chat_id`.
     pub fn lock_chat(&self, chat_id: ChatId) -> ReentrantMutexGuard<'_, ()> {
@@ -75,8 +65,7 @@ impl PtsEngine {
 
         let _guard = self.lock_chat(chat_id);
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let payload_json = serde_json::to_string(&event)
-            .map_err(|e| TelegramError::Serialization(e.to_string()))?;
+        let payload_json = serde_json::to_string(&event).map_err(|e| TelegramError::Serialization(e.to_string()))?;
 
         let event_type = match &event {
             UpdateEvent::NewMessage(_) => "new_message",
@@ -118,8 +107,7 @@ impl PtsEngine {
 
         let (new_pts, pts_update) = self.db.pool().with_transaction(|tx| {
             // 1. Atomically advance PTS in pts_sequences
-            let current_pts: i64 = tx
-                .query_row(
+            let current_pts: i64 = tx.query_row(
                     r#"
                     INSERT INTO pts_sequences (chat_id, pts, account_generation, updated_at_ms)
                     VALUES (?1, ?2, 1, ?3)
@@ -130,8 +118,7 @@ impl PtsEngine {
                     "#,
                     params![chat_id.0, count as i64, now_ms],
                     |row| row.get(0),
-                )
-                .map_err(|e| TelegramError::Database(format!("Failed to increment pts: {}", e)))?;
+                ).map_err(|e| TelegramError::Database(format!("Failed to increment pts: {}", e)))?;
 
             let new_pts = current_pts as u64;
 
@@ -141,16 +128,8 @@ impl PtsEngine {
                 INSERT INTO pts_updates (chat_id, pts, pts_count, date_ms, event_type, payload_json, account_generation)
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)
                 "#,
-                params![
-                    chat_id.0,
-                    new_pts as i64,
-                    count as i64,
-                    now_ms,
-                    event_type,
-                    payload_json,
-                ],
-            )
-            .map_err(|e| TelegramError::Database(format!("Failed to record pts update: {}", e)))?;
+                params![chat_id.0, new_pts as i64, count as i64, now_ms, event_type, payload_json],
+            ).map_err(|e| TelegramError::Database(format!("Failed to record pts update: {}", e)))?;
 
             // 3. Journal floor retention: prune updates older than 10,000 updates or 30 days
             let max_age_cutoff = now_ms - JOURNAL_RETENTION_MAX_AGE_MS;
@@ -160,14 +139,8 @@ impl PtsEngine {
                 WHERE chat_id = ?1
                   AND (pts <= ?2 - ?3 OR date_ms < ?4)
                 "#,
-                params![
-                    chat_id.0,
-                    new_pts as i64,
-                    JOURNAL_RETENTION_UPDATES,
-                    max_age_cutoff,
-                ],
-            )
-            .map_err(|e| TelegramError::Database(format!("Failed to prune pts_updates: {}", e)))?;
+                params![chat_id.0, new_pts as i64, JOURNAL_RETENTION_UPDATES, max_age_cutoff],
+            ).map_err(|e| TelegramError::Database(format!("Failed to prune pts_updates: {}", e)))?;
 
             let update = PtsUpdate {
                 chat_id,
@@ -190,14 +163,10 @@ impl PtsEngine {
     }
 
     /// Returns the current monotonic PTS for `chat_id`.
-    pub fn current_pts(&self, chat_id: ChatId) -> Result<u64> {
-        self.db.get_current_pts(chat_id)
-    }
+    pub fn current_pts(&self, chat_id: ChatId) -> Result<u64> { self.db.get_current_pts(chat_id) }
 
     /// Returns the lowest retained PTS in the journal for `chat_id`.
-    pub fn journal_floor_pts(&self, chat_id: ChatId) -> Result<u64> {
-        self.db.get_journal_floor_pts(chat_id)
-    }
+    pub fn journal_floor_pts(&self, chat_id: ChatId) -> Result<u64> { self.db.get_journal_floor_pts(chat_id) }
 
     /// Delegates difference catch-up queries to `SyncDifferenceService`.
     pub fn get_difference(&self, req: &SyncGetDifferenceRequest) -> Result<SyncGetDifferenceResponse> {
@@ -223,23 +192,17 @@ impl PtsEngine {
 
         self.db.pool().with_transaction(|tx| {
             let current_pts: i64 = tx
-                .query_row(
-                    "SELECT pts FROM pts_sequences WHERE chat_id = ?1",
-                    params![chat_id.0],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT pts FROM pts_sequences WHERE chat_id = ?1", params![chat_id.0], |row| row.get(0),)
                 .unwrap_or(0);
 
-            let deleted = tx
-                .execute(
+            let deleted = tx.execute(
                     r#"
                     DELETE FROM pts_updates
                     WHERE chat_id = ?1
                       AND (pts <= ?2 - ?3 OR date_ms < ?4)
                     "#,
                     params![chat_id.0, current_pts, keep_limit as i64, cutoff_ms],
-                )
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
 
             Ok(deleted)
         })

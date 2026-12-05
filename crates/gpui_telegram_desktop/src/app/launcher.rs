@@ -15,8 +15,8 @@ pub fn run_desktop_gui() {
     // so Finder/Dock-launched macOS/Linux/Windows desktop sessions immediately find `gcloud`,
     // `gh`, Homebrew, and local developer CLIs on the first bot turn or MCP launch.
     gpui_telegram_core::shell_env::warm_login_shell_env_background();
-    magpie_gateway::set_shell_env_proxy_resolver(Some(|| {
-        magpie_gateway::parse_proxy_config_from_lookup(|name| {
+    fabushi_harness::gateway::set_shell_env_proxy_resolver(Some(|| {
+        fabushi_harness::gateway::parse_proxy_config_from_lookup(|name| {
             gpui_telegram_core::shell_env::resolve_env_var(name)
         })
     }));

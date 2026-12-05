@@ -1,6 +1,6 @@
 //! Pure-Rust `BloubBotEngine` state machine and `departFige` mid-morph evaluator.
 
-use openbot_contracts::{BloubExpression, BloubParametricState, BloubShape, EngineShapeId};
+use crate::contracts::{BloubExpression, BloubParametricState, BloubShape, EngineShapeId};
 
 use super::bot_engine_eval::{blend_raw_pose, eval_state_raw_pose, ExprWeight, ShapeWeight};
 use super::bot_engine_pose::*;

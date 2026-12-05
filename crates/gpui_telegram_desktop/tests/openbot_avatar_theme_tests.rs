@@ -11,11 +11,11 @@ use gpui_telegram_desktop::components::bloub_avatar::*;
 use gpui_telegram_desktop::theme::openbot_palette::*;
 use gpui_telegram_desktop::theme::{TdesktopThemeMode, TdesktopThemePalette};
 use image::{ImageEncoder, Rgba, RgbaImage};
-use openbot_contracts::avatar::{
+use fabushi_ui_specs::contracts::avatar::{
     AVATAR_EXPRESSIONS, AvatarStyle, BloubExpression, EngineShapeId, PlushState, PlushTransition,
     stable_index,
 };
-use openbot_contracts::channels::{ChannelIcon, ChannelMember};
+use fabushi_ui_specs::contracts::channels::{ChannelIcon, ChannelMember};
 
 fn encode_test_png(width: u32, height: u32, noisy: bool) -> Vec<u8> {
     let mut img = RgbaImage::new(width, height);
@@ -265,7 +265,7 @@ fn ob_f03_blinks_breath_pointer_gaze_decalage_and_reduced_motion() {
     assert_eq!(d_touch.body_path, d_ambient.body_path);
 
     // All 13 original silhouettes corner gaze zero clipping
-    for shape in openbot_contracts::avatar::BloubShape::ALL {
+    for shape in fabushi_ui_specs::contracts::avatar::BloubShape::ALL {
         for ptr in [(1.0, 1.0), (-1.0, -1.0)] {
             let ev = evaluate_avatar_spec(&AvatarEvalRequest {
                 seed: "bot-alpha".to_string(),
@@ -884,7 +884,7 @@ fn m1_ui_f02_plush_bot_default_routing_felt_badges_and_channel_avatar() {
         render_channel_avatar, render_felt_status_badge, render_grok_bot_avatar,
         render_plush_bot_avatar, render_plush_bot_avatar_with_controller,
     };
-    use openbot_contracts::avatar::{
+    use fabushi_ui_specs::contracts::avatar::{
         ACTIVITY_HOLD_MS, AgentStepActivity, AvatarHue, AvatarMood, BloubShape,
     };
 
@@ -1196,7 +1196,7 @@ fn energy_avatar_and_backdrop_frame_caps_and_idle_zero_fps_regression() {
         step_live_avatar_for_test,
     };
     use gpui_telegram_desktop::theme::openbot_palette::BACKDROP_FRAME_MS;
-    use openbot_contracts::avatar::AvatarMood;
+    use fabushi_ui_specs::contracts::avatar::AvatarMood;
 
     assert!(AVATAR_FPS <= 30, "AVATAR_FPS must be capped <= 30");
     assert!(
@@ -1256,7 +1256,7 @@ fn dispatch_throttled_window_child(use_underscore_exit: bool) -> ! {
         Render, Styled, Window, WindowBounds, WindowOptions, div,
     };
     use gpui_telegram_desktop::theme::TelegramAssetSource;
-    use openbot_contracts::avatar::AvatarMood;
+    use fabushi_ui_specs::contracts::avatar::AvatarMood;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},

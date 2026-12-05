@@ -224,9 +224,7 @@ pub enum CreationOpError {
 }
 
 impl From<TelegramError> for CreationOpError {
-    fn from(err: TelegramError) -> Self {
-        Self::Db(err)
-    }
+    fn from(err: TelegramError) -> Self { Self::Db(err) }
 }
 
 /// Result of a creation mutation that may also mutate `public_catalog_entries`.
@@ -313,10 +311,8 @@ impl CreationDbRow {
             payload_json: row.get(14)?,
             version: row.get::<_, i64>(15)?.max(1) as u32,
             cloud_revision: row.get(16)?,
-            review_status: CreationReviewStatus::parse(&status_str)
-                .unwrap_or(CreationReviewStatus::Draft),
-            visibility: CreationVisibility::parse(&vis_str)
-                .unwrap_or(CreationVisibility::Private),
+            review_status: CreationReviewStatus::parse(&status_str).unwrap_or(CreationReviewStatus::Draft),
+            visibility: CreationVisibility::parse(&vis_str).unwrap_or(CreationVisibility::Private),
             requested_visibility: req_vis_str.as_deref().and_then(CreationVisibility::parse),
             has_live_published_version: row.get::<_, i64>(20)? != 0,
             published_version: row.get::<_, Option<i64>>(21)?.map(|v| v.max(1) as u32),
@@ -381,21 +377,12 @@ impl CreationDbRow {
     }
 
     fn to_live_published_snapshot_dto(&self) -> Result<Option<UserCreationDto>> {
-        if self.deleted_at_ms.is_some() || !self.has_live_published_version {
+        if self.deleted_at_ms.is_some() || !self.has_live_published_version { return Ok(None); }
+        let Some(pub_vis) = self.published_visibility else { return Ok(None); };
+        if !matches!(pub_vis, CreationVisibility::Public | CreationVisibility::Unlisted) {
             return Ok(None);
         }
-        let Some(pub_vis) = self.published_visibility else {
-            return Ok(None);
-        };
-        if !matches!(
-            pub_vis,
-            CreationVisibility::Public | CreationVisibility::Unlisted
-        ) {
-            return Ok(None);
-        }
-        let Some(ref snap_raw) = self.published_snapshot_json else {
-            return Ok(None);
-        };
+        let Some(ref snap_raw) = self.published_snapshot_json else { return Ok(None); };
         let mut dto: UserCreationDto = serde_json::from_str(snap_raw).map_err(|e| {
             TelegramError::Database(format!("corrupt published_snapshot_json: {e}"))
         })?;
@@ -413,17 +400,12 @@ impl CreationDbRow {
     }
 }
 
-fn fetch_creation_row_tx(
-    tx: &Transaction<'_>,
-    creation_id: &str,
-) -> Result<Option<CreationDbRow>> {
+fn fetch_creation_row_tx(tx: &Transaction<'_>, creation_id: &str) -> Result<Option<CreationDbRow>> {
     tx.query_row(
         &format!("SELECT {CREATION_COLS} FROM user_creations WHERE creation_id = ?1"),
         params![creation_id],
         CreationDbRow::from_row,
-    )
-    .optional()
-    .map_db()
+    ).optional().map_db()
 }
 
 fn allocate_next_owner_revision_tx(tx: &Transaction<'_>, owner_user_id: i64) -> Result<i64> {
@@ -431,8 +413,7 @@ fn allocate_next_owner_revision_tx(tx: &Transaction<'_>, owner_user_id: i64) -> 
         "SELECT COALESCE(MAX(cloud_revision), 0) + 1 FROM user_creations WHERE owner_user_id = ?1",
         params![owner_user_id],
         |r| r.get(0),
-    )
-    .map_db()
+    ).map_db()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -471,8 +452,7 @@ fn record_audit_tx(
             errors_json,
             now_ms,
         ],
-    )
-    .map_db()?;
+    ).map_db()?;
     Ok(())
 }
 
@@ -486,18 +466,9 @@ pub(crate) fn format_user_display_name(
     let first_t = first.trim();
     let last = last_name.unwrap_or_default();
     let last_t = last.trim();
-    if !first_t.is_empty() && !last_t.is_empty() {
-        return format!("{first_t} {last_t}");
-    }
-    if !first_t.is_empty() {
-        return first_t.to_string();
-    }
-    if let Some(u) = username {
-        let ut = u.trim();
-        if !ut.is_empty() {
-            return ut.to_string();
-        }
-    }
+    if !first_t.is_empty() && !last_t.is_empty() { return format!("{first_t} {last_t}"); }
+    if !first_t.is_empty() { return first_t.to_string(); }
+    if let Some(u) = username { let ut = u.trim(); if !ut.is_empty() { return ut.to_string(); } }
     format!("User {user_id}")
 }
 
@@ -515,20 +486,14 @@ pub(crate) fn compute_popularity_score(
 
 fn push_bounded(buf: &mut String, piece: &str, max_bytes: usize) {
     let trimmed = piece.trim();
-    if trimmed.is_empty() || buf.len() >= max_bytes {
-        return;
-    }
-    if !buf.is_empty() {
-        buf.push(' ');
-    }
+    if trimmed.is_empty() || buf.len() >= max_bytes { return; }
+    if !buf.is_empty() { buf.push(' '); }
     let remaining = max_bytes.saturating_sub(buf.len());
     if trimmed.len() <= remaining {
         buf.push_str(trimmed);
     } else {
         let mut end = remaining;
-        while end > 0 && !trimmed.is_char_boundary(end) {
-            end -= 1;
-        }
+        while end > 0 && !trimmed.is_char_boundary(end) { end -= 1; }
         buf.push_str(&trimmed[..end]);
     }
 }
@@ -539,15 +504,11 @@ fn extract_searchable_text(dto: &UserCreationDto) -> String {
     match &dto.payload {
         CreationPayload::Book(b) => {
             push_bounded(&mut buf, &b.author, MAX_SEARCHABLE_BYTES);
-            if let Some(ref s) = b.series_name {
-                push_bounded(&mut buf, s, MAX_SEARCHABLE_BYTES);
-            }
+            if let Some(ref s) = b.series_name { push_bounded(&mut buf, s, MAX_SEARCHABLE_BYTES); }
             push_bounded(&mut buf, &b.blurb, MAX_SEARCHABLE_BYTES);
             for ch in &b.chapters {
                 push_bounded(&mut buf, &ch.title, MAX_SEARCHABLE_BYTES);
-                if let Some(ref sub) = ch.subtitle {
-                    push_bounded(&mut buf, sub, MAX_SEARCHABLE_BYTES);
-                }
+                if let Some(ref sub) = ch.subtitle { push_bounded(&mut buf, sub, MAX_SEARCHABLE_BYTES); }
                 for page in &ch.pages {
                     for blk in &page.blocks {
                         match blk {
@@ -578,17 +539,11 @@ fn extract_searchable_text(dto: &UserCreationDto) -> String {
             push_bounded(&mut buf, &m.artist, MAX_SEARCHABLE_BYTES);
             push_bounded(&mut buf, &m.album_title, MAX_SEARCHABLE_BYTES);
             push_bounded(&mut buf, &m.primary_genre, MAX_SEARCHABLE_BYTES);
-            for mood in &m.mood_tags {
-                push_bounded(&mut buf, mood, MAX_SEARCHABLE_BYTES);
-            }
+            for mood in &m.mood_tags { push_bounded(&mut buf, mood, MAX_SEARCHABLE_BYTES); }
             for tr in &m.tracks {
                 push_bounded(&mut buf, &tr.title, MAX_SEARCHABLE_BYTES);
-                for inst in &tr.instruments {
-                    push_bounded(&mut buf, &inst.name, MAX_SEARCHABLE_BYTES);
-                }
-                for line in &tr.lyrics {
-                    push_bounded(&mut buf, &line.text, MAX_SEARCHABLE_BYTES);
-                }
+                for inst in &tr.instruments { push_bounded(&mut buf, &inst.name, MAX_SEARCHABLE_BYTES); }
+                for line in &tr.lyrics { push_bounded(&mut buf, &line.text, MAX_SEARCHABLE_BYTES); }
             }
         }
         CreationPayload::Game(g) => {
@@ -602,14 +557,10 @@ fn extract_searchable_text(dto: &UserCreationDto) -> String {
             }
             match &g.spec {
                 GameSpec::GridPuzzle { levels, .. } => {
-                    for lv in levels {
-                        push_bounded(&mut buf, &lv.title, MAX_SEARCHABLE_BYTES);
-                    }
+                    for lv in levels { push_bounded(&mut buf, &lv.title, MAX_SEARCHABLE_BYTES); }
                 }
                 GameSpec::TriviaQuiz { questions, .. } => {
-                    for q in questions {
-                        push_bounded(&mut buf, &q.prompt, MAX_SEARCHABLE_BYTES);
-                    }
+                    for q in questions { push_bounded(&mut buf, &q.prompt, MAX_SEARCHABLE_BYTES); }
                 }
                 GameSpec::InteractiveFiction { nodes, .. } => {
                     for n in nodes {
@@ -618,14 +569,11 @@ fn extract_searchable_text(dto: &UserCreationDto) -> String {
                     }
                 }
                 GameSpec::CardMatch { pairs, .. } => {
-                    for p in pairs {
-                        push_bounded(&mut buf, &p.label, MAX_SEARCHABLE_BYTES);
-                    }
+                    for p in pairs { push_bounded(&mut buf, &p.label, MAX_SEARCHABLE_BYTES); }
                 }
                 GameSpec::MiniAppHtml {
                     bot_username,
-                    short_name,
-                    ..
+                    short_name,..
                 } => {
                     push_bounded(&mut buf, bot_username, MAX_SEARCHABLE_BYTES);
                     push_bounded(&mut buf, short_name, MAX_SEARCHABLE_BYTES);
@@ -640,9 +588,7 @@ fn extract_searchable_text(dto: &UserCreationDto) -> String {
             push_bounded(&mut buf, &a.release_notes, MAX_SEARCHABLE_BYTES);
             for shot in &a.screenshots {
                 push_bounded(&mut buf, &shot.title, MAX_SEARCHABLE_BYTES);
-                if let Some(ref c) = shot.caption {
-                    push_bounded(&mut buf, c, MAX_SEARCHABLE_BYTES);
-                }
+                if let Some(ref c) = shot.caption { push_bounded(&mut buf, c, MAX_SEARCHABLE_BYTES); }
             }
             if let Some(ref linked) = a.linked_miniapp {
                 push_bounded(&mut buf, &linked.bot_username, MAX_SEARCHABLE_BYTES);
@@ -655,9 +601,7 @@ fn extract_searchable_text(dto: &UserCreationDto) -> String {
 
 fn normalize_media_id(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+    if trimmed.is_empty() { return None; }
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         Some(trimmed.to_ascii_lowercase())
     } else {
@@ -672,9 +616,7 @@ pub(crate) fn extract_creation_media_assets(dto: &UserCreationDto) -> Vec<(Strin
     let mut push_opt = |opt: &Option<String>, role: &'static str| {
         if let Some(raw) = opt {
             if let Some(normalized) = normalize_media_id(raw) {
-                if seen.insert(normalized.clone()) {
-                    assets.push((normalized, role));
-                }
+                if seen.insert(normalized.clone()) { assets.push((normalized, role)); }
             }
         }
     };
@@ -696,27 +638,14 @@ pub(crate) fn extract_creation_media_assets(dto: &UserCreationDto) -> Vec<(Strin
             }
         }
         // 3. MusicTrack.audio_media_file_id
-        CreationPayload::Music(m) => {
-            for tr in &m.tracks {
-                push_opt(&tr.audio_media_file_id, "music_audio");
-            }
-        }
+        CreationPayload::Music(m) => { for tr in &m.tracks { push_opt(&tr.audio_media_file_id, "music_audio"); } }
         // 4. GameSpec::MiniAppHtml.html_bundle_media_id
         CreationPayload::Game(g) => {
-            if let GameSpec::MiniAppHtml {
-                html_bundle_media_id,
-                ..
-            } = &g.spec
-            {
-                push_opt(html_bundle_media_id, "game_html_bundle");
-            }
+            if let GameSpec::MiniAppHtml { html_bundle_media_id,.. } = &g.spec
+            { push_opt(html_bundle_media_id, "game_html_bundle"); }
         }
         // 5. ScreenshotAsset.media_file_id
-        CreationPayload::App(a) => {
-            for shot in &a.screenshots {
-                push_opt(&shot.media_file_id, "app_screenshot");
-            }
-        }
+        CreationPayload::App(a) => { for shot in &a.screenshots { push_opt(&shot.media_file_id, "app_screenshot"); } }
     }
     assets
 }
@@ -725,45 +654,30 @@ pub(crate) fn extract_creation_media_assets(dto: &UserCreationDto) -> Vec<(Strin
 /// Only an existing `media_files` row owned by (or chat-accessible to) the creation owner may be
 /// authorized in `creation_public_assets`. Missing rows fail closed (`Ok(false)`) to prevent
 /// pre-upload CAS ACL squatting on future SHA-256 digests.
-fn owner_can_publish_media_tx(
-    tx: &Transaction<'_>,
-    owner_user_id: i64,
-    media_id: &str,
-) -> Result<bool> {
-    let meta: Option<(i64, Option<i64>)> = tx
-        .query_row(
+fn owner_can_publish_media_tx(tx: &Transaction<'_>, owner_user_id: i64, media_id: &str) -> Result<bool> {
+    let meta: Option<(i64, Option<i64>)> = tx.query_row(
             "SELECT uploader_id, chat_id FROM media_files WHERE LOWER(media_id) = LOWER(?1) ORDER BY CASE WHEN media_id = ?1 THEN 0 ELSE 1 END LIMIT 1",
             params![media_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_db()?;
+        ).optional().map_db()?;
 
     let Some((uploader_id, chat_id_opt)) = meta else {
         // Fail closed: never pre-register nonexistent or future SHA-256 digests.
         return Ok(false);
     };
-    if uploader_id == owner_user_id {
-        return Ok(true);
-    }
+    if uploader_id == owner_user_id { return Ok(true); }
     if let Some(chat_id) = chat_id_opt {
-        let is_creator: bool = tx
-            .query_row(
+        let is_creator: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM chats WHERE chat_id = ?1 AND creator_id = ?2)",
                 params![chat_id, owner_user_id],
                 |r| r.get(0),
-            )
-            .map_db()?;
-        if is_creator {
-            return Ok(true);
-        }
-        let is_member: bool = tx
-            .query_row(
+            ).map_db()?;
+        if is_creator { return Ok(true); }
+        let is_member: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM chat_members WHERE chat_id = ?1 AND user_id = ?2 AND LOWER(TRIM(role)) NOT IN ('kicked', 'banned', 'left'))",
                 params![chat_id, owner_user_id],
                 |r| r.get(0),
-            )
-            .map_db()?;
+            ).map_db()?;
         return Ok(is_member);
     }
     Ok(false)
@@ -859,8 +773,7 @@ fn upsert_public_catalog_tx(
             published_at_ms,
             now_ms,
         ],
-    )
-    .map_db()?;
+    ).map_db()?;
     Ok(())
 }
 
@@ -871,36 +784,21 @@ fn sync_public_assets_tx(
     snapshot: &UserCreationDto,
     now_ms: i64,
 ) -> Result<()> {
-    tx.execute(
-        "DELETE FROM creation_public_assets WHERE creation_id = ?1",
-        params![creation_id],
-    )
-    .map_db()?;
+    tx.execute("DELETE FROM creation_public_assets WHERE creation_id = ?1", params![creation_id]).map_db()?;
     for (media_id, asset_role) in extract_creation_media_assets(snapshot) {
-        if !owner_can_publish_media_tx(tx, owner_user_id, &media_id)? {
-            continue;
-        }
+        if !owner_can_publish_media_tx(tx, owner_user_id, &media_id)? { continue; }
         tx.execute(
             "INSERT OR IGNORE INTO creation_public_assets (creation_id, media_id, asset_role, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
             params![creation_id, media_id, asset_role, now_ms],
-        )
-        .map_db()?;
+        ).map_db()?;
     }
     Ok(())
 }
 
 fn purge_public_catalog_and_assets_tx(tx: &Transaction<'_>, creation_id: &str) -> Result<bool> {
-    let deleted = tx
-        .execute(
-            "DELETE FROM public_catalog_entries WHERE creation_id = ?1",
-            params![creation_id],
-        )
+    let deleted = tx.execute("DELETE FROM public_catalog_entries WHERE creation_id = ?1", params![creation_id])
         .map_db()?;
-    tx.execute(
-        "DELETE FROM creation_public_assets WHERE creation_id = ?1",
-        params![creation_id],
-    )
-    .map_db()?;
+    tx.execute("DELETE FROM creation_public_assets WHERE creation_id = ?1", params![creation_id]).map_db()?;
     Ok(deleted > 0)
 }
 
@@ -975,8 +873,7 @@ impl ServerDatabase {
                     requested_visibility,
                     now_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             fetch_creation_row_tx(tx, &creation_id)?
                 .ok_or_else(|| TelegramError::Database("inserted creation not found".to_string()))
         })?;
@@ -997,26 +894,17 @@ impl ServerDatabase {
                     "SELECT COALESCE(MAX(cloud_revision), 0) FROM user_creations WHERE owner_user_id = ?1",
                     params![owner_id],
                     |r| r.get(0),
-                )
-                .map_db()
+                ).map_db()
             })?;
-            return Ok(CreationListResponse {
-                items: Vec::new(),
-                latest_revision,
-            });
+            return Ok(CreationListResponse { items: Vec::new(), latest_revision, });
         }
-        let q_lower = query_filter
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_lowercase());
+        let q_lower = query_filter.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_lowercase());
         self.pool.with_reader(|conn| {
-            let mut latest_revision: i64 = conn
-                .query_row(
+            let mut latest_revision: i64 = conn.query_row(
                     "SELECT COALESCE(MAX(cloud_revision), 0) FROM user_creations WHERE owner_user_id = ?1",
                     params![owner_id],
                     |r| r.get(0),
-                )
-                .map_db()?;
+                ).map_db()?;
 
             let mut sql = format!(
                 "SELECT {CREATION_COLS} FROM user_creations WHERE owner_user_id = ?1 AND deleted_at_ms IS NULL"
@@ -1033,11 +921,8 @@ impl ServerDatabase {
             sql.push_str(" ORDER BY updated_at_ms DESC, cloud_revision DESC");
 
             let mut stmt = conn.prepare(&sql).map_db()?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(bind_vals), CreationDbRow::from_row)
-                .map_db()?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_db()?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(bind_vals), CreationDbRow::from_row).map_db()?
+                .collect::<std::result::Result<Vec<_>, _>>().map_db()?;
 
             let mut items = Vec::with_capacity(rows.len());
             for row in rows {
@@ -1050,59 +935,32 @@ impl ServerDatabase {
                         || dto.author_display_name.to_lowercase().contains(ql)
                         || dto.genres.iter().any(|g| g.to_lowercase().contains(ql))
                         || dto.tags.iter().any(|t| t.to_lowercase().contains(ql));
-                    if !matched {
-                        continue;
-                    }
+                    if !matched { continue; }
                 }
                 items.push(dto);
             }
-            latest_revision = items
-                .iter()
-                .map(|i| i.cloud_revision)
-                .fold(latest_revision, i64::max);
-            Ok(CreationListResponse {
-                items,
-                latest_revision,
-            })
+            latest_revision = items.iter().map(|i| i.cloud_revision).fold(latest_revision, i64::max);
+            Ok(CreationListResponse { items, latest_revision, })
         })
     }
 
-    pub fn sync_my_creations(
-        &self,
-        owner_user_id: UserId,
-        since_revision: i64,
-    ) -> Result<CreationSyncResponse> {
+    pub fn sync_my_creations(&self, owner_user_id: UserId, since_revision: i64) -> Result<CreationSyncResponse> {
         let owner_id = owner_user_id.0 as i64;
         self.pool.with_reader(|conn| {
-            let latest_revision: i64 = conn
-                .query_row(
+            let latest_revision: i64 = conn.query_row(
                     "SELECT COALESCE(MAX(cloud_revision), 0) FROM user_creations WHERE owner_user_id = ?1",
                     params![owner_id],
                     |r| r.get(0),
-                )
-                .map_db()?;
-            let mut stmt = conn
-                .prepare(&format!(
+                ).map_db()?;
+            let mut stmt = conn.prepare(&format!(
                     "SELECT {CREATION_COLS} FROM user_creations WHERE owner_user_id = ?1 AND cloud_revision > ?2 ORDER BY cloud_revision ASC"
-                ))
-                .map_db()?;
-            let rows = stmt
-                .query_map(params![owner_id, since_revision], CreationDbRow::from_row)
-                .map_db()?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_db()?;
+                )).map_db()?;
+            let rows = stmt.query_map(params![owner_id, since_revision], CreationDbRow::from_row).map_db()?
+                .collect::<std::result::Result<Vec<_>, _>>().map_db()?;
             let mut items = Vec::with_capacity(rows.len());
-            for row in rows {
-                items.push(row.to_dto()?);
-            }
-            let latest_revision = items
-                .iter()
-                .map(|i| i.cloud_revision)
-                .fold(latest_revision, i64::max);
-            Ok(CreationSyncResponse {
-                latest_revision,
-                items,
-            })
+            for row in rows { items.push(row.to_dto()?); }
+            let latest_revision = items.iter().map(|i| i.cloud_revision).fold(latest_revision, i64::max);
+            Ok(CreationSyncResponse { latest_revision, items, })
         })
     }
 
@@ -1118,29 +976,15 @@ impl ServerDatabase {
                 &format!("SELECT {CREATION_COLS} FROM user_creations WHERE creation_id = ?1"),
                 params![creation_id],
                 CreationDbRow::from_row,
-            )
-            .optional()
-            .map_db()
+            ).optional().map_db()
         })?;
 
-        let Some(row) = row_opt else {
-            return Err(CreationOpError::NotFound);
-        };
-        if row.deleted_at_ms.is_some() {
-            return Err(CreationOpError::NotFound);
-        }
-        if row.owner_user_id == caller_id {
-            return Ok(row.to_dto()?);
-        }
-        if caller_is_admin && row.review_status == CreationReviewStatus::PendingReview {
-            return Ok(row.to_dto()?);
-        }
-        if let Some(snapshot_dto) = row.to_live_published_snapshot_dto()? {
-            return Ok(snapshot_dto);
-        }
-        Err(CreationOpError::Forbidden(
-            "You do not have permission to view this creation",
-        ))
+        let Some(row) = row_opt else { return Err(CreationOpError::NotFound); };
+        if row.deleted_at_ms.is_some() { return Err(CreationOpError::NotFound); }
+        if row.owner_user_id == caller_id { return Ok(row.to_dto()?); }
+        if caller_is_admin && row.review_status == CreationReviewStatus::PendingReview { return Ok(row.to_dto()?); }
+        if let Some(snapshot_dto) = row.to_live_published_snapshot_dto()? { return Ok(snapshot_dto); }
+        Err(CreationOpError::Forbidden("You do not have permission to view this creation",))
     }
 }
 
@@ -1165,27 +1009,19 @@ impl ServerDatabase {
             let Some(row) = fetch_creation_row_tx(tx, creation_id)? else {
                 return Ok(Err(CreationOpError::NotFound));
             };
-            if row.deleted_at_ms.is_some() {
-                return Ok(Err(CreationOpError::NotFound));
-            }
+            if row.deleted_at_ms.is_some() { return Ok(Err(CreationOpError::NotFound)); }
             if row.owner_user_id != owner_id {
-                return Ok(Err(CreationOpError::Forbidden(
-                    "Only the creation owner can edit this creation",
-                )));
+                return Ok(Err(CreationOpError::Forbidden("Only the creation owner can edit this creation",)));
             }
             if row.review_status == CreationReviewStatus::PendingReview {
                 return Ok(Err(CreationOpError::InvalidState {
                     code: "pending_review_locked",
-                    message: "Cannot edit creation while pending review; withdraw review first"
-                        .to_string(),
+                    message: "Cannot edit creation while pending review; withdraw review first".to_string(),
                 }));
             }
             if let Some(exp) = req.expected_revision {
                 if exp != row.cloud_revision {
-                    return Ok(Err(CreationOpError::RevisionConflict {
-                        expected: exp,
-                        current: row.cloud_revision,
-                    }));
+                    return Ok(Err(CreationOpError::RevisionConflict { expected: exp, current: row.cloud_revision, }));
                 }
             }
             if let Some(ref payload) = req.payload {
@@ -1204,10 +1040,7 @@ impl ServerDatabase {
             let title = req.title.clone().unwrap_or(row.title);
             let subtitle = req.subtitle.clone().unwrap_or(row.subtitle);
             let summary = req.summary.clone().unwrap_or(row.summary);
-            let author_display_name = req
-                .author_display_name
-                .clone()
-                .unwrap_or(row.author_display_name);
+            let author_display_name = req.author_display_name.clone().unwrap_or(row.author_display_name);
             let language = req.language.clone().unwrap_or(row.language);
             let genres_json = match &req.genres {
                 Some(g) => serde_json::to_string(g).unwrap_or_else(|_| "[]".to_string()),
@@ -1278,8 +1111,7 @@ impl ServerDatabase {
                     now_ms,
                     creation_id,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
 
             let updated = fetch_creation_row_tx(tx, creation_id)?
                 .ok_or_else(|| TelegramError::Database("updated creation disappeared".to_string()))?;
@@ -1300,13 +1132,9 @@ impl ServerDatabase {
             let Some(row) = fetch_creation_row_tx(tx, creation_id)? else {
                 return Ok(Err(CreationOpError::NotFound));
             };
-            if row.deleted_at_ms.is_some() {
-                return Ok(Err(CreationOpError::NotFound));
-            }
+            if row.deleted_at_ms.is_some() { return Ok(Err(CreationOpError::NotFound)); }
             if row.owner_user_id != owner_id {
-                return Ok(Err(CreationOpError::Forbidden(
-                    "Only the creation owner can submit for review",
-                )));
+                return Ok(Err(CreationOpError::Forbidden("Only the creation owner can submit for review",)));
             }
             if row.review_status == CreationReviewStatus::PendingReview {
                 return Ok(Err(CreationOpError::InvalidState {
@@ -1349,15 +1177,8 @@ impl ServerDatabase {
                     cloud_revision = ?4
                 WHERE creation_id = ?5
                 "#,
-                params![
-                    requested_vis,
-                    candidate.review_notes,
-                    now_ms,
-                    next_rev,
-                    creation_id,
-                ],
-            )
-            .map_db()?;
+                params![requested_vis, candidate.review_notes, now_ms, next_rev, creation_id],
+            ).map_db()?;
 
             record_audit_tx(
                 tx,
@@ -1394,13 +1215,9 @@ impl ServerDatabase {
             let Some(row) = fetch_creation_row_tx(tx, creation_id)? else {
                 return Ok(Err(CreationOpError::NotFound));
             };
-            if row.deleted_at_ms.is_some() {
-                return Ok(Err(CreationOpError::NotFound));
-            }
+            if row.deleted_at_ms.is_some() { return Ok(Err(CreationOpError::NotFound)); }
             if row.owner_user_id != owner_id {
-                return Ok(Err(CreationOpError::Forbidden(
-                    "Only the creation owner can withdraw review",
-                )));
+                return Ok(Err(CreationOpError::Forbidden("Only the creation owner can withdraw review",)));
             }
             if row.review_status != CreationReviewStatus::PendingReview {
                 return Ok(Err(CreationOpError::InvalidState {
@@ -1419,8 +1236,7 @@ impl ServerDatabase {
                 WHERE creation_id = ?3
                 "#,
                 params![now_ms, next_rev, creation_id],
-            )
-            .map_db()?;
+            ).map_db()?;
 
             record_audit_tx(
                 tx,
@@ -1450,9 +1266,7 @@ impl ServerDatabase {
         kind_filter: Option<CreationKind>,
     ) -> Result<CreationListResponse> {
         self.pool.with_reader(|conn| {
-            let mut sql = format!(
-                "SELECT {CREATION_COLS} FROM user_creations WHERE deleted_at_ms IS NULL"
-            );
+            let mut sql = format!("SELECT {CREATION_COLS} FROM user_creations WHERE deleted_at_ms IS NULL");
             let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
             if let Some(st) = status_filter {
                 sql.push_str(&format!(" AND review_status = ?{}", bind_vals.len() + 1));
@@ -1465,20 +1279,12 @@ impl ServerDatabase {
             sql.push_str(" ORDER BY COALESCE(submitted_at_ms, updated_at_ms) ASC, creation_id ASC");
 
             let mut stmt = conn.prepare(&sql).map_db()?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(bind_vals), CreationDbRow::from_row)
-                .map_db()?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_db()?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(bind_vals), CreationDbRow::from_row).map_db()?
+                .collect::<std::result::Result<Vec<_>, _>>().map_db()?;
 
             let mut items = Vec::with_capacity(rows.len());
-            for row in rows {
-                items.push(row.to_dto()?);
-            }
-            Ok(CreationListResponse {
-                items,
-                latest_revision: 0,
-            })
+            for row in rows { items.push(row.to_dto()?); }
+            Ok(CreationListResponse { items, latest_revision: 0, })
         })
     }
 
@@ -1494,9 +1300,7 @@ impl ServerDatabase {
             let Some(row) = fetch_creation_row_tx(tx, creation_id)? else {
                 return Ok(Err(CreationOpError::NotFound));
             };
-            if row.deleted_at_ms.is_some() {
-                return Ok(Err(CreationOpError::NotFound));
-            }
+            if row.deleted_at_ms.is_some() { return Ok(Err(CreationOpError::NotFound)); }
             if row.review_status != CreationReviewStatus::PendingReview {
                 return Ok(Err(CreationOpError::InvalidState {
                     code: "not_pending_review",
@@ -1544,13 +1348,11 @@ impl ServerDatabase {
                     let snapshot_json = serde_json::to_string(&snapshot)
                         .map_err(|e| TelegramError::Database(format!("snapshot encode failed: {e}")))?;
 
-                    let was_in_public: bool = tx
-                        .query_row(
+                    let was_in_public: bool = tx.query_row(
                             "SELECT EXISTS(SELECT 1 FROM public_catalog_entries WHERE creation_id = ?1)",
                             params![creation_id],
                             |r| r.get(0),
-                        )
-                        .map_db()?;
+                        ).map_db()?;
 
                     tx.execute(
                         r#"
@@ -1579,8 +1381,7 @@ impl ServerDatabase {
                             next_rev,
                             creation_id,
                         ],
-                    )
-                    .map_db()?;
+                    ).map_db()?;
 
                     let catalog_ws_action = if target_vis == CreationVisibility::Public {
                         upsert_public_catalog_tx(tx, &snapshot, &snapshot_json, now_ms)?;
@@ -1608,17 +1409,10 @@ impl ServerDatabase {
 
                     let updated = fetch_creation_row_tx(tx, creation_id)?
                         .ok_or_else(|| TelegramError::Database("approved creation missing".to_string()))?;
-                    Ok(Ok(CreationMutationResult {
-                        creation: updated.to_dto()?,
-                        catalog_ws_action,
-                    }))
+                    Ok(Ok(CreationMutationResult { creation: updated.to_dto()?, catalog_ws_action, }))
                 }
                 ReviewDecision::Reject => {
-                    let reason = req
-                        .reason
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
+                    let reason = req.reason.as_deref().map(str::trim).filter(|s| !s.is_empty());
                     let Some(reason_str) = reason else {
                         return Ok(Err(CreationOpError::BadRequest {
                             code: "missing_rejection_reason",
@@ -1640,8 +1434,7 @@ impl ServerDatabase {
                         WHERE creation_id = ?5
                         "#,
                         params![reason_str, next_notes, now_ms, next_rev, creation_id],
-                    )
-                    .map_db()?;
+                    ).map_db()?;
 
                     record_audit_tx(
                         tx,
@@ -1660,10 +1453,7 @@ impl ServerDatabase {
 
                     let updated = fetch_creation_row_tx(tx, creation_id)?
                         .ok_or_else(|| TelegramError::Database("rejected creation missing".to_string()))?;
-                    Ok(Ok(CreationMutationResult {
-                        creation: updated.to_dto()?,
-                        catalog_ws_action: None,
-                    }))
+                    Ok(Ok(CreationMutationResult { creation: updated.to_dto()?, catalog_ws_action: None, }))
                 }
             }
         })?;
@@ -1684,9 +1474,7 @@ impl ServerDatabase {
             let Some(row) = fetch_creation_row_tx(tx, creation_id)? else {
                 return Ok(Err(CreationOpError::NotFound));
             };
-            if row.deleted_at_ms.is_some() {
-                return Ok(Err(CreationOpError::NotFound));
-            }
+            if row.deleted_at_ms.is_some() { return Ok(Err(CreationOpError::NotFound)); }
             if row.owner_user_id != caller_id && !caller_is_admin {
                 return Ok(Err(CreationOpError::Forbidden(
                     "Only the creation owner or an admin can unpublish this creation",
@@ -1716,8 +1504,7 @@ impl ServerDatabase {
                 WHERE creation_id = ?3
                 "#,
                 params![now_ms, next_rev, creation_id],
-            )
-            .map_db()?;
+            ).map_db()?;
 
             let was_in_public = purge_public_catalog_and_assets_tx(tx, creation_id)?;
 
@@ -1757,22 +1544,14 @@ impl ServerDatabase {
             let Some(row) = fetch_creation_row_tx(tx, creation_id)? else {
                 return Ok(Err(CreationOpError::NotFound));
             };
-            if row.deleted_at_ms.is_some() {
-                return Ok(Err(CreationOpError::NotFound));
-            }
+            if row.deleted_at_ms.is_some() { return Ok(Err(CreationOpError::NotFound)); }
             if row.owner_user_id != owner_id {
-                return Ok(Err(CreationOpError::Forbidden(
-                    "Only the creation owner can delete this creation",
-                )));
+                return Ok(Err(CreationOpError::Forbidden("Only the creation owner can delete this creation",)));
             }
 
             let next_status = if row.review_status == CreationReviewStatus::Published
                 || row.has_live_published_version
-            {
-                CreationReviewStatus::Unpublished
-            } else {
-                row.review_status
-            };
+            { CreationReviewStatus::Unpublished } else { row.review_status };
             let next_rev = allocate_next_owner_revision_tx(tx, owner_id)?;
 
             tx.execute(
@@ -1790,8 +1569,7 @@ impl ServerDatabase {
                 WHERE creation_id = ?4
                 "#,
                 params![next_status.as_str(), now_ms, next_rev, creation_id],
-            )
-            .map_db()?;
+            ).map_db()?;
 
             let was_in_public = purge_public_catalog_and_assets_tx(tx, creation_id)?;
 
@@ -1829,25 +1607,19 @@ impl ServerDatabase {
         let caller_id = caller_user_id.0 as i64;
         self.pool.with_reader(|conn| {
             // Note: DO NOT filter deleted_at_ms IS NULL so audit trail stays readable after soft-delete.
-            let owner_opt: Option<i64> = conn
-                .query_row(
+            let owner_opt: Option<i64> = conn.query_row(
                     "SELECT owner_user_id FROM user_creations WHERE creation_id = ?1",
                     params![creation_id],
                     |r| r.get(0),
-                )
-                .optional()
-                .map_db()?;
-            let Some(owner_id) = owner_opt else {
-                return Ok(Err(CreationOpError::NotFound));
-            };
+                ).optional().map_db()?;
+            let Some(owner_id) = owner_opt else { return Ok(Err(CreationOpError::NotFound)); };
             if caller_id != owner_id && !caller_is_admin {
                 return Ok(Err(CreationOpError::Forbidden(
                     "Only the creation owner or an admin can inspect review audit history",
                 )));
             }
 
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT audit_id, creation_id, actor_user_id, from_status, to_status,
                            action, reason, notes, validation_errors_json, created_at_ms
@@ -1855,10 +1627,8 @@ impl ServerDatabase {
                     WHERE creation_id = ?1
                     ORDER BY audit_id ASC
                     "#,
-                )
-                .map_db()?;
-            let items = stmt
-                .query_map(params![creation_id], |r| {
+                ).map_db()?;
+            let items = stmt.query_map(params![creation_id], |r| {
                     let from_s: String = r.get(3)?;
                     let to_s: String = r.get(4)?;
                     let errs_s: String = r.get(8)?;
@@ -1866,34 +1636,26 @@ impl ServerDatabase {
                         audit_id: r.get(0)?,
                         creation_id: r.get(1)?,
                         actor_user_id: r.get(2)?,
-                        from_status: CreationReviewStatus::parse(&from_s)
-                            .unwrap_or(CreationReviewStatus::Draft),
-                        to_status: CreationReviewStatus::parse(&to_s)
-                            .unwrap_or(CreationReviewStatus::Draft),
+                        from_status: CreationReviewStatus::parse(&from_s).unwrap_or(CreationReviewStatus::Draft),
+                        to_status: CreationReviewStatus::parse(&to_s).unwrap_or(CreationReviewStatus::Draft),
                         action: r.get(5)?,
                         reason: r.get(6)?,
                         notes: r.get(7)?,
                         validation_errors: serde_json::from_str(&errs_s).unwrap_or_default(),
                         created_at_ms: r.get(9)?,
                     })
-                })
-                .map_db()?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_db()?;
+                }).map_db()?.collect::<std::result::Result<Vec<_>, _>>().map_db()?;
             Ok(Ok(CreationAuditListResponse { items }))
         })?
     }
 }
 
 fn sync_catalog_metrics_tx(tx: &Transaction<'_>, creation_id: &str) -> Result<()> {
-    let metrics: Option<(f64, i64, i64, i64)> = tx
-        .query_row(
+    let metrics: Option<(f64, i64, i64, i64)> = tx.query_row(
             "SELECT rating_avg, rating_count, engagement_count, save_or_install_count FROM user_creations WHERE creation_id = ?1",
             params![creation_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()
-        .map_db()?;
+        ).optional().map_db()?;
     if let Some((rating_avg, rating_count, engagement_count, save_count)) = metrics {
         let popularity = compute_popularity_score(
             rating_avg as f32,
@@ -1911,16 +1673,8 @@ fn sync_catalog_metrics_tx(tx: &Transaction<'_>, creation_id: &str) -> Result<()
                 popularity_score = ?5
             WHERE creation_id = ?6
             "#,
-            params![
-                rating_avg,
-                rating_count,
-                engagement_count,
-                save_count,
-                popularity,
-                creation_id,
-            ],
-        )
-        .map_db()?;
+            params![rating_avg, rating_count, engagement_count, save_count, popularity, creation_id],
+        ).map_db()?;
     }
     Ok(())
 }
@@ -1946,9 +1700,7 @@ impl ServerDatabase {
             let Some(row) = fetch_creation_row_tx(tx, creation_id)? else {
                 return Ok(Err(CreationOpError::NotFound));
             };
-            if row.deleted_at_ms.is_some() {
-                return Ok(Err(CreationOpError::NotFound));
-            }
+            if row.deleted_at_ms.is_some() { return Ok(Err(CreationOpError::NotFound)); }
             let is_live_accessible = row.has_live_published_version
                 && matches!(
                     row.published_visibility,
@@ -1960,8 +1712,7 @@ impl ServerDatabase {
                 )));
             }
 
-            let existing: Option<(bool, bool, f32, serde_json::Value)> = tx
-                .query_row(
+            let existing: Option<(bool, bool, f32, serde_json::Value)> = tx.query_row(
                     "SELECT in_library, favorite, progress_percent, state_json FROM user_creation_states WHERE user_id = ?1 AND creation_id = ?2",
                     params![uid, creation_id],
                     |r| {
@@ -1973,9 +1724,7 @@ impl ServerDatabase {
                             serde_json::from_str(&raw_json).unwrap_or_else(|_| serde_json::json!({})),
                         ))
                     },
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
 
             let (prev_lib, prev_fav, prev_prog, prev_json) =
                 existing.unwrap_or((false, false, 0.0, serde_json::json!({})));
@@ -2009,16 +1758,13 @@ impl ServerDatabase {
                     state_json_str,
                     now_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
 
-            let lib_count: i64 = tx
-                .query_row(
+            let lib_count: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM user_creation_states WHERE creation_id = ?1 AND in_library = 1",
                     params![creation_id],
                     |r| r.get(0),
-                )
-                .map_db()?;
+                ).map_db()?;
             tx.execute(
                 r#"
                 UPDATE user_creations
@@ -2027,8 +1773,7 @@ impl ServerDatabase {
                 WHERE creation_id = ?2
                 "#,
                 params![lib_count, creation_id],
-            )
-            .map_db()?;
+            ).map_db()?;
             sync_catalog_metrics_tx(tx, creation_id)?;
 
             Ok(Ok(UserCreationStateDto {
@@ -2062,8 +1807,7 @@ impl ServerDatabase {
             }
             sql.push_str(" ORDER BY updated_at_ms DESC, creation_id ASC");
             let mut stmt = conn.prepare(&sql).map_db()?;
-            let items = stmt
-                .query_map(rusqlite::params_from_iter(bind_vals), |r| {
+            let items = stmt.query_map(rusqlite::params_from_iter(bind_vals), |r| {
                     let kind_s: String = r.get(2)?;
                     let raw_json: String = r.get(6)?;
                     Ok(UserCreationStateDto {
@@ -2073,14 +1817,10 @@ impl ServerDatabase {
                         in_library: r.get::<_, i64>(3)? != 0,
                         favorite: r.get::<_, i64>(4)? != 0,
                         progress_percent: r.get::<_, f64>(5)? as f32,
-                        state_json: serde_json::from_str(&raw_json)
-                            .unwrap_or_else(|_| serde_json::json!({})),
+                        state_json: serde_json::from_str(&raw_json).unwrap_or_else(|_| serde_json::json!({})),
                         updated_at_ms: r.get(7)?,
                     })
-                })
-                .map_db()?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_db()?;
+                }).map_db()?.collect::<std::result::Result<Vec<_>, _>>().map_db()?;
             Ok(UserCreationStatesResponse { items })
         })
     }
@@ -2094,12 +1834,8 @@ fn contains_review_xss_pattern(value: &str) -> bool {
     if lower.contains("<script")
         || lower.contains("javascript:")
         || lower.contains("vbscript:")
-    {
-        return true;
-    }
-    let stripped: String = lower
-        .chars()
-        .filter(|&c| {
+    { return true; }
+    let stripped: String = lower.chars().filter(|&c| {
             !c.is_control()
                 && !matches!(
                     c,
@@ -2108,8 +1844,7 @@ fn contains_review_xss_pattern(value: &str) -> bool {
                         | '\u{2066}'..='\u{2069}'
                         | '\u{FEFF}'
                 )
-        })
-        .collect();
+        }).collect();
     stripped.contains("<script")
         || stripped.contains("javascript:")
         || stripped.contains("vbscript:")
@@ -2133,8 +1868,7 @@ impl ServerDatabase {
             if contains_review_xss_pattern(raw_title) {
                 return Err(CreationOpError::BadRequest {
                     code: "unsafe_review_content",
-                    message: "Review title contains disallowed script or unsafe URI scheme"
-                        .to_string(),
+                    message: "Review title contains disallowed script or unsafe URI scheme".to_string(),
                 });
             }
         }
@@ -2144,19 +1878,12 @@ impl ServerDatabase {
                 message: "Review body contains disallowed script or unsafe URI scheme".to_string(),
             });
         }
-        let title_clean = req
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        let title_clean = req.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
         if let Some(ref title) = title_clean {
             if title.chars().count() > MAX_REVIEW_TITLE_CHARS {
                 return Err(CreationOpError::BadRequest {
                     code: "review_title_too_long",
-                    message: format!(
-                        "Review title must be at most {MAX_REVIEW_TITLE_CHARS} characters"
-                    ),
+                    message: format!("Review title must be at most {MAX_REVIEW_TITLE_CHARS} characters"),
                 });
             }
         }
@@ -2170,9 +1897,7 @@ impl ServerDatabase {
         if body_clean.chars().count() > MAX_REVIEW_BODY_CHARS {
             return Err(CreationOpError::BadRequest {
                 code: "review_body_too_long",
-                message: format!(
-                    "Review body must be at most {MAX_REVIEW_BODY_CHARS} characters"
-                ),
+                message: format!("Review body must be at most {MAX_REVIEW_BODY_CHARS} characters"),
             });
         }
         let uid = user_id.0 as i64;
@@ -2181,9 +1906,7 @@ impl ServerDatabase {
             let Some(row) = fetch_creation_row_tx(tx, creation_id)? else {
                 return Ok(Err(CreationOpError::NotFound));
             };
-            if row.deleted_at_ms.is_some() {
-                return Ok(Err(CreationOpError::NotFound));
-            }
+            if row.deleted_at_ms.is_some() { return Ok(Err(CreationOpError::NotFound)); }
             let is_live = row.has_live_published_version
                 && matches!(
                     row.published_visibility,
@@ -2196,13 +1919,11 @@ impl ServerDatabase {
                 }));
             }
 
-            let existed: bool = tx
-                .query_row(
+            let existed: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM creation_reviews WHERE creation_id = ?1 AND user_id = ?2)",
                     params![creation_id, uid],
                     |r| r.get(0),
-                )
-                .map_db()?;
+                ).map_db()?;
 
             tx.execute(
                 r#"
@@ -2215,24 +1936,14 @@ impl ServerDatabase {
                     body = excluded.body,
                     updated_at_ms = excluded.updated_at_ms
                 "#,
-                params![
-                    creation_id,
-                    uid,
-                    req.rating as i64,
-                    title_clean,
-                    body_clean,
-                    now_ms,
-                ],
-            )
-            .map_db()?;
+                params![creation_id, uid, req.rating as i64, title_clean, body_clean, now_ms],
+            ).map_db()?;
 
-            let (count, avg): (i64, f64) = tx
-                .query_row(
+            let (count, avg): (i64, f64) = tx.query_row(
                     "SELECT COUNT(*), COALESCE(AVG(CAST(rating AS REAL)), 0.0) FROM creation_reviews WHERE creation_id = ?1",
                     params![creation_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_db()?;
+                ).map_db()?;
 
             let eng_inc: i64 = if existed { 0 } else { 1 };
             tx.execute(
@@ -2244,12 +1955,10 @@ impl ServerDatabase {
                 WHERE creation_id = ?4
                 "#,
                 params![avg, count, eng_inc, creation_id],
-            )
-            .map_db()?;
+            ).map_db()?;
             sync_catalog_metrics_tx(tx, creation_id)?;
 
-            let entry = tx
-                .query_row(
+            let entry = tx.query_row(
                     r#"
                     SELECT r.review_id, r.creation_id, r.user_id, r.rating, r.title, r.body,
                            r.created_at_ms, r.updated_at_ms, u.first_name, u.last_name, u.username
@@ -2277,8 +1986,7 @@ impl ServerDatabase {
                             updated_at_ms: r.get(7)?,
                         })
                     },
-                )
-                .map_db()?;
+                ).map_db()?;
             Ok(Ok(entry))
         })?;
         outcome
@@ -2293,30 +2001,21 @@ impl ServerDatabase {
         let clamped_limit = limit.min(200) as i64;
         let offset_i64 = offset as i64;
         self.pool.with_reader(|conn| {
-            let meta_opt: Option<(bool, Option<String>, Option<i64>, f64, i64)> = conn
-                .query_row(
+            let meta_opt: Option<(bool, Option<String>, Option<i64>, f64, i64)> = conn.query_row(
                     "SELECT has_live_published_version, published_visibility, deleted_at_ms, rating_avg, rating_count FROM user_creations WHERE creation_id = ?1",
                     params![creation_id],
                     |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
             let Some((has_live, pub_vis_s, deleted_at, rating_avg, rating_count)) = meta_opt else {
                 return Ok(Err(CreationOpError::NotFound));
             };
             let vis = pub_vis_s.as_deref().and_then(CreationVisibility::parse);
             if deleted_at.is_some()
                 || !has_live
-                || !matches!(
-                    vis,
-                    Some(CreationVisibility::Public | CreationVisibility::Unlisted)
-                )
-            {
-                return Ok(Err(CreationOpError::NotFound));
-            }
+                || !matches!(vis, Some(CreationVisibility::Public | CreationVisibility::Unlisted))
+            { return Ok(Err(CreationOpError::NotFound)); }
 
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT r.review_id, r.creation_id, r.user_id, r.rating, r.title, r.body,
                            r.created_at_ms, r.updated_at_ms, u.first_name, u.last_name, u.username
@@ -2326,31 +2025,21 @@ impl ServerDatabase {
                     ORDER BY r.updated_at_ms DESC, r.review_id DESC
                     LIMIT ?2 OFFSET ?3
                     "#,
-                )
-                .map_db()?;
-            let items = stmt
-                .query_map(params![creation_id, clamped_limit, offset_i64], |r| {
+                ).map_db()?;
+            let items = stmt.query_map(params![creation_id, clamped_limit, offset_i64], |r| {
                     let reviewer_id: i64 = r.get(2)?;
                     Ok(CreationReviewEntryDto {
                         review_id: r.get(0)?,
                         creation_id: r.get(1)?,
                         user_id: reviewer_id,
-                        author_display_name: format_user_display_name(
-                            r.get(8)?,
-                            r.get(9)?,
-                            r.get(10)?,
-                            reviewer_id,
-                        ),
+                        author_display_name: format_user_display_name(r.get(8)?, r.get(9)?, r.get(10)?, reviewer_id),
                         rating: r.get::<_, i64>(3)? as u8,
                         title: r.get(4)?,
                         body: r.get(5)?,
                         created_at_ms: r.get(6)?,
                         updated_at_ms: r.get(7)?,
                     })
-                })
-                .map_db()?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_db()?;
+                }).map_db()?.collect::<std::result::Result<Vec<_>, _>>().map_db()?;
 
             Ok(Ok(CreationReviewsResponse {
                 items,
@@ -2370,18 +2059,13 @@ impl ServerDatabase {
         now_ms: i64,
     ) -> std::result::Result<GameLeaderboardEntryDto, CreationOpError> {
         let uid = user_id.0 as i64;
-        let incoming_meta_str = req
-            .metadata
-            .as_ref()
-            .and_then(|v| serde_json::to_string(v).ok());
+        let incoming_meta_str = req.metadata.as_ref().and_then(|v| serde_json::to_string(v).ok());
 
         let outcome = self.pool.with_transaction(|tx| {
             let Some(row) = fetch_creation_row_tx(tx, creation_id)? else {
                 return Ok(Err(CreationOpError::NotFound));
             };
-            if row.deleted_at_ms.is_some() {
-                return Ok(Err(CreationOpError::NotFound));
-            }
+            if row.deleted_at_ms.is_some() { return Ok(Err(CreationOpError::NotFound)); }
             let is_live = row.has_live_published_version
                 && matches!(
                     row.published_visibility,
@@ -2400,22 +2084,18 @@ impl ServerDatabase {
                 }));
             }
 
-            let existing: Option<(i64, Option<String>, i64)> = tx
-                .query_row(
+            let existing: Option<(i64, Option<String>, i64)> = tx.query_row(
                     "SELECT best_score, metadata_json, achieved_at_ms FROM creation_game_scores WHERE creation_id = ?1 AND user_id = ?2",
                     params![creation_id, uid],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
 
             let (final_score, final_meta_str, final_achieved_at) = match existing {
                 None => {
                     tx.execute(
                         "INSERT INTO creation_game_scores (creation_id, user_id, best_score, metadata_json, achieved_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
                         params![creation_id, uid, req.score, incoming_meta_str, now_ms],
-                    )
-                    .map_db()?;
+                    ).map_db()?;
                     (req.score, incoming_meta_str.clone(), now_ms)
                 }
                 Some((prev_score, prev_meta, prev_at)) => {
@@ -2423,15 +2103,13 @@ impl ServerDatabase {
                         tx.execute(
                             "UPDATE creation_game_scores SET best_score = ?1, metadata_json = ?2, achieved_at_ms = ?3 WHERE creation_id = ?4 AND user_id = ?5",
                             params![req.score, incoming_meta_str, now_ms, creation_id, uid],
-                        )
-                        .map_db()?;
+                        ).map_db()?;
                         (req.score, incoming_meta_str.clone(), now_ms)
                     } else if req.score == prev_score && incoming_meta_str.is_some() {
                         tx.execute(
                             "UPDATE creation_game_scores SET metadata_json = ?1 WHERE creation_id = ?2 AND user_id = ?3",
                             params![incoming_meta_str, creation_id, uid],
-                        )
-                        .map_db()?;
+                        ).map_db()?;
                         (prev_score, incoming_meta_str.clone(), prev_at)
                     } else {
                         (prev_score, prev_meta, prev_at)
@@ -2442,12 +2120,10 @@ impl ServerDatabase {
             tx.execute(
                 "UPDATE user_creations SET engagement_count = engagement_count + 1 WHERE creation_id = ?1",
                 params![creation_id],
-            )
-            .map_db()?;
+            ).map_db()?;
             sync_catalog_metrics_tx(tx, creation_id)?;
 
-            let rank: i64 = tx
-                .query_row(
+            let rank: i64 = tx.query_row(
                     r#"
                     SELECT 1 + COUNT(*)
                     FROM creation_game_scores
@@ -2460,17 +2136,13 @@ impl ServerDatabase {
                     "#,
                     params![creation_id, final_score, final_achieved_at, uid],
                     |r| r.get(0),
-                )
-                .map_db()?;
+                ).map_db()?;
 
-            let user_names: Option<(Option<String>, Option<String>, Option<String>)> = tx
-                .query_row(
+            let user_names: Option<(Option<String>, Option<String>, Option<String>)> = tx.query_row(
                     "SELECT first_name, last_name, username FROM users WHERE user_id = ?1",
                     params![uid],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
             let display_name = match user_names {
                 Some((f, l, u)) => format_user_display_name(f, l, u, uid),
                 None => format!("User {uid}"),
@@ -2496,29 +2168,19 @@ impl ServerDatabase {
     ) -> std::result::Result<GameLeaderboardResponse, CreationOpError> {
         let clamped_limit = limit.min(200) as i64;
         self.pool.with_reader(|conn| {
-            let meta_opt: Option<(String, bool, Option<String>, Option<i64>)> = conn
-                .query_row(
+            let meta_opt: Option<(String, bool, Option<String>, Option<i64>)> = conn.query_row(
                     "SELECT kind, has_live_published_version, published_visibility, deleted_at_ms FROM user_creations WHERE creation_id = ?1",
                     params![creation_id],
                     |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?, r.get(3)?)),
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
             let Some((kind_s, has_live, pub_vis_s, deleted_at)) = meta_opt else {
                 return Ok(Err(CreationOpError::NotFound));
             };
-            if deleted_at.is_some() {
-                return Ok(Err(CreationOpError::NotFound));
-            }
+            if deleted_at.is_some() { return Ok(Err(CreationOpError::NotFound)); }
             let vis = pub_vis_s.as_deref().and_then(CreationVisibility::parse);
             if !has_live
-                || !matches!(
-                    vis,
-                    Some(CreationVisibility::Public | CreationVisibility::Unlisted)
-                )
-            {
-                return Ok(Err(CreationOpError::NotFound));
-            }
+                || !matches!(vis, Some(CreationVisibility::Public | CreationVisibility::Unlisted))
+            { return Ok(Err(CreationOpError::NotFound)); }
             if CreationKind::parse(&kind_s) != Some(CreationKind::Game) {
                 return Ok(Err(CreationOpError::BadRequest {
                     code: "not_a_game",
@@ -2526,8 +2188,7 @@ impl ServerDatabase {
                 }));
             }
 
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT s.creation_id, s.user_id, s.best_score, s.metadata_json, s.achieved_at_ms,
                            u.first_name, u.last_name, u.username
@@ -2537,38 +2198,22 @@ impl ServerDatabase {
                     ORDER BY s.best_score DESC, s.achieved_at_ms ASC, s.user_id ASC
                     LIMIT ?2
                     "#,
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map(params![creation_id, clamped_limit], |r| {
+                ).map_db()?;
+            let rows = stmt.query_map(params![creation_id, clamped_limit], |r| {
                     let uid: i64 = r.get(1)?;
                     let meta_str: Option<String> = r.get(3)?;
                     Ok(GameLeaderboardEntryDto {
                         rank: 0,
                         creation_id: r.get(0)?,
                         user_id: uid,
-                        display_name: format_user_display_name(
-                            r.get(5)?,
-                            r.get(6)?,
-                            r.get(7)?,
-                            uid,
-                        ),
+                        display_name: format_user_display_name(r.get(5)?, r.get(6)?, r.get(7)?, uid),
                         score: r.get(2)?,
                         metadata: meta_str.and_then(|s| serde_json::from_str(&s).ok()),
                         achieved_at_ms: r.get(4)?,
                     })
-                })
-                .map_db()?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_db()?;
+                }).map_db()?.collect::<std::result::Result<Vec<_>, _>>().map_db()?;
 
-            let items = rows
-                .into_iter()
-                .enumerate()
-                .map(|(idx, mut entry)| {
-                    entry.rank = (idx + 1) as u32;
-                    entry
-                })
+            let items = rows.into_iter().enumerate().map(|(idx, mut entry)| { entry.rank = (idx + 1) as u32; entry })
                 .collect();
             Ok(Ok(GameLeaderboardResponse { items }))
         })?

@@ -9,7 +9,7 @@
 //! - `packages/ui/src/features/browser/BrowserDock.tsx` & `BrowserIsland.tsx`
 
 use gpui::*;
-use openbot_contracts::avatar::AvatarMood;
+use fabushi_ui_specs::contracts::avatar::AvatarMood;
 
 use crate::components::avatar::render_plush_bot_avatar;
 use crate::theme::openbot_palette::OpenBotPalette;

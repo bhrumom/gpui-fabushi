@@ -7,7 +7,7 @@
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto;
-use openbot_contracts::avatar::{AgentStepActivity, AvatarHue, AvatarMood, BloubShape};
+use fabushi_ui_specs::contracts::avatar::{AgentStepActivity, AvatarHue, AvatarMood, BloubShape};
 
 pub use crate::components::avatar::{
     format_fabushi_avatar_shape_spec, parse_fabushi_avatar_spec, ParsedFabushiAvatarSpec,
@@ -714,15 +714,15 @@ pub fn render_fabushi_plush_avatar_interactive(
         let lower_shape = raw_shape.to_ascii_lowercase();
         let parsed = parse_fabushi_avatar_spec(&f.avatar_shape, &f.avatar_color);
         if parsed.style_flat {
-            let flat_seed = if openbot_contracts::avatar::avatar_style_for_seed(seed)
-                == openbot_contracts::avatar::AvatarStyle::Flat
+            let flat_seed = if fabushi_ui_specs::contracts::avatar::avatar_style_for_seed(seed)
+                == fabushi_ui_specs::contracts::avatar::AvatarStyle::Flat
             {
                 seed.to_string()
             } else {
                 format!("{seed}:flat:0")
             };
             let auto_hex = if parsed.color_hex.is_none() && parsed.hue.is_none() {
-                Some(openbot_contracts::avatar::bloub_avatar_profile(seed, None, None).color)
+                Some(fabushi_ui_specs::contracts::avatar::bloub_avatar_profile(seed, None, None).color)
             } else {
                 None
             };
@@ -869,10 +869,10 @@ pub fn build_channel_avatar_inputs(
     group_member_tiles: Option<&[(String, u32)]>,
     rich_briefs: &[crate::components::avatar::ChannelAgentBrief],
 ) -> (
-    Vec<openbot_contracts::channels::ChannelMember>,
+    Vec<fabushi_ui_specs::contracts::channels::ChannelMember>,
     Vec<crate::components::avatar::ChannelAgentBrief>,
 ) {
-    use openbot_contracts::channels::ChannelMember;
+    use fabushi_ui_specs::contracts::channels::ChannelMember;
     if !rich_briefs.is_empty() {
         let members = rich_briefs
             .iter()
@@ -890,7 +890,7 @@ pub fn build_channel_avatar_inputs(
     for (idx, (initials, rgb_val)) in tiles.iter().enumerate() {
         let id = format!("ch_{chat_id}_m_{idx}_{initials}");
         let hex = format!("#{:06x}", rgb_val & 0xFF_FFFF);
-        let color = openbot_contracts::avatar::is_avatar_color(&hex).then_some(hex);
+        let color = fabushi_ui_specs::contracts::avatar::is_avatar_color(&hex).then_some(hex);
         members.push(ChannelMember {
             agent_id: id.clone(),
         });
@@ -1076,7 +1076,7 @@ pub fn render_openbot_reference_chip(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openbot_contracts::avatar::{AvatarHue, AvatarMood, BloubShape};
+    use fabushi_ui_specs::contracts::avatar::{AvatarHue, AvatarMood, BloubShape};
 
     #[std::prelude::v1::test]
     fn normalizes_fabushi_plush_specs_and_activity_moods() {

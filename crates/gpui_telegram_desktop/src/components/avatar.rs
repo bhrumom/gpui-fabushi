@@ -105,10 +105,10 @@ const fn pal_paper_default() -> &'static str {
 fn grok_persona_to_openbot_mood_and_activity(
     state: GrokPersonaState,
 ) -> (
-    openbot_contracts::avatar::AvatarMood,
-    Option<openbot_contracts::avatar::AgentStepActivity>,
+    fabushi_ui_specs::contracts::avatar::AvatarMood,
+    Option<fabushi_ui_specs::contracts::avatar::AgentStepActivity>,
 ) {
-    use openbot_contracts::avatar::{AgentStepActivity, AvatarMood};
+    use fabushi_ui_specs::contracts::avatar::{AgentStepActivity, AvatarMood};
     let mood = match state {
         GrokPersonaState::Sleeping | GrokPersonaState::Drowsy | GrokPersonaState::PoweringDown => {
             AvatarMood::Asleep
@@ -148,8 +148,8 @@ fn grok_persona_to_openbot_mood_and_activity(
 
 /// Maps explicit legacy Fabushi/Grok shape identifiers onto their OpenBot [`BloubShape`] equivalent.
 /// Generic `"blob"`, `"teardrop"`, `""`, and `"plush"` return `None` so deterministic FNV-1a seeding applies.
-pub fn legacy_shape_to_bloub_shape(shape: &str) -> Option<openbot_contracts::avatar::BloubShape> {
-    use openbot_contracts::avatar::BloubShape;
+pub fn legacy_shape_to_bloub_shape(shape: &str) -> Option<fabushi_ui_specs::contracts::avatar::BloubShape> {
+    use fabushi_ui_specs::contracts::avatar::BloubShape;
     match shape.trim().to_ascii_lowercase().as_str() {
         "pebble" | "galet" => Some(BloubShape::Galet),
         "squircle" => Some(BloubShape::Squircle),
@@ -174,16 +174,16 @@ pub fn legacy_shape_to_bloub_shape(shape: &str) -> Option<openbot_contracts::ava
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedFabushiAvatarSpec {
     pub style_flat: bool,
-    pub shape: Option<openbot_contracts::avatar::BloubShape>,
-    pub expression: Option<openbot_contracts::avatar::BloubExpression>,
-    pub hue: Option<openbot_contracts::avatar::AvatarHue>,
+    pub shape: Option<fabushi_ui_specs::contracts::avatar::BloubShape>,
+    pub expression: Option<fabushi_ui_specs::contracts::avatar::BloubExpression>,
+    pub hue: Option<fabushi_ui_specs::contracts::avatar::AvatarHue>,
     pub color_hex: Option<String>,
 }
 
 /// Parses a Fabushi / OpenBot `avatar_shape` and `avatar_color` pair into canonical style,
 /// silhouette, optional expression override, named hue, and lowercase `#rrggbb` hex color.
 pub fn parse_fabushi_avatar_spec(raw_shape: &str, raw_color: &str) -> ParsedFabushiAvatarSpec {
-    use openbot_contracts::avatar::{AvatarHue, BloubExpression, BloubShape};
+    use fabushi_ui_specs::contracts::avatar::{AvatarHue, BloubExpression, BloubShape};
 
     let lower_shape = raw_shape.trim().to_ascii_lowercase();
     let style_flat = lower_shape == "bloub" || lower_shape.starts_with("bloub:");
@@ -221,7 +221,7 @@ pub fn parse_fabushi_avatar_spec(raw_shape: &str, raw_color: &str) -> ParsedFabu
         if hue.is_none() {
             if let Some(rgb_u32) = parse_fabushi_hex_color(trimmed_color) {
                 let formatted = format!("#{:06x}", rgb_u32 & 0xFF_FFFF);
-                if openbot_contracts::avatar::is_avatar_color(&formatted) {
+                if fabushi_ui_specs::contracts::avatar::is_avatar_color(&formatted) {
                     color_hex = Some(formatted);
                 }
             }
@@ -241,10 +241,10 @@ pub fn parse_fabushi_avatar_spec(raw_shape: &str, raw_color: &str) -> ParsedFabu
 /// `bloub:<shape>[.<expr>]`) that satisfies `is_valid_openbot_avatar_shape`.
 pub fn format_fabushi_avatar_shape_spec(
     style_flat: bool,
-    shape: openbot_contracts::avatar::BloubShape,
-    expression: openbot_contracts::avatar::BloubExpression,
+    shape: fabushi_ui_specs::contracts::avatar::BloubShape,
+    expression: fabushi_ui_specs::contracts::avatar::BloubExpression,
 ) -> String {
-    use openbot_contracts::avatar::BloubExpression;
+    use fabushi_ui_specs::contracts::avatar::BloubExpression;
     let prefix = if style_flat { "bloub" } else { "plush" };
     if expression == BloubExpression::Neutre {
         format!("{prefix}:{}", shape.as_str())
@@ -261,14 +261,14 @@ pub fn render_plush_bot_avatar_interactive_with_expression(
     instance_key: impl Into<String>,
     hover_group_key: Option<&str>,
     seed: &str,
-    shape: Option<openbot_contracts::avatar::BloubShape>,
+    shape: Option<fabushi_ui_specs::contracts::avatar::BloubShape>,
     character: Option<crate::components::bloub_avatar::PlushCharacterId>,
-    expression: Option<openbot_contracts::avatar::BloubExpression>,
-    hue: Option<openbot_contracts::avatar::AvatarHue>,
+    expression: Option<fabushi_ui_specs::contracts::avatar::BloubExpression>,
+    hue: Option<fabushi_ui_specs::contracts::avatar::AvatarHue>,
     color: Option<&str>,
     size_px: f32,
-    mood: openbot_contracts::avatar::AvatarMood,
-    activity: Option<openbot_contracts::avatar::AgentStepActivity>,
+    mood: fabushi_ui_specs::contracts::avatar::AvatarMood,
+    activity: Option<fabushi_ui_specs::contracts::avatar::AgentStepActivity>,
     working_faces: bool,
     motion: crate::components::bloub_avatar::AvatarMotionMode,
     follow_pointer: bool,
@@ -290,7 +290,7 @@ pub fn render_plush_bot_avatar_interactive_with_expression(
     };
     let normalized_color = color
         .map(|c| c.trim().to_ascii_lowercase())
-        .filter(|c| openbot_contracts::avatar::is_avatar_color(c));
+        .filter(|c| fabushi_ui_specs::contracts::avatar::is_avatar_color(c));
 
     let mut props = AgentAvatarProps::new(clean_seed)
         .with_size(safe_size)
@@ -320,13 +320,13 @@ pub fn render_plush_bot_avatar_interactive(
     instance_key: impl Into<String>,
     hover_group_key: Option<&str>,
     seed: &str,
-    shape: Option<openbot_contracts::avatar::BloubShape>,
+    shape: Option<fabushi_ui_specs::contracts::avatar::BloubShape>,
     character: Option<crate::components::bloub_avatar::PlushCharacterId>,
-    hue: Option<openbot_contracts::avatar::AvatarHue>,
+    hue: Option<fabushi_ui_specs::contracts::avatar::AvatarHue>,
     color: Option<&str>,
     size_px: f32,
-    mood: openbot_contracts::avatar::AvatarMood,
-    activity: Option<openbot_contracts::avatar::AgentStepActivity>,
+    mood: fabushi_ui_specs::contracts::avatar::AvatarMood,
+    activity: Option<fabushi_ui_specs::contracts::avatar::AgentStepActivity>,
     working_faces: bool,
     motion: crate::components::bloub_avatar::AvatarMotionMode,
     follow_pointer: bool,
@@ -358,12 +358,12 @@ pub fn render_plush_bot_avatar_interactive(
 /// and while working.
 pub fn render_plush_bot_avatar(
     seed: &str,
-    shape: Option<openbot_contracts::avatar::BloubShape>,
-    hue: Option<openbot_contracts::avatar::AvatarHue>,
+    shape: Option<fabushi_ui_specs::contracts::avatar::BloubShape>,
+    hue: Option<fabushi_ui_specs::contracts::avatar::AvatarHue>,
     color: Option<&str>,
     size_px: f32,
-    mood: openbot_contracts::avatar::AvatarMood,
-    activity: Option<openbot_contracts::avatar::AgentStepActivity>,
+    mood: fabushi_ui_specs::contracts::avatar::AvatarMood,
+    activity: Option<fabushi_ui_specs::contracts::avatar::AgentStepActivity>,
 ) -> Div {
     use crate::components::bloub_avatar::AvatarMotionMode;
     let safe_size = if size_px.is_finite() && size_px > 0.0 {
@@ -405,12 +405,12 @@ pub fn render_canonical_bot_avatar(
     raw_shape: Option<&str>,
     raw_color: Option<&str>,
     size_px: f32,
-    mood: openbot_contracts::avatar::AvatarMood,
-    activity: Option<openbot_contracts::avatar::AgentStepActivity>,
+    mood: fabushi_ui_specs::contracts::avatar::AvatarMood,
+    activity: Option<fabushi_ui_specs::contracts::avatar::AgentStepActivity>,
     dark_scheme: bool,
 ) -> Div {
     use crate::components::bloub_avatar::{AvatarMotionMode, PlushCharacterId};
-    use openbot_contracts::avatar::{AvatarStyle, avatar_style_for_seed, bloub_avatar_profile};
+    use fabushi_ui_specs::contracts::avatar::{AvatarStyle, avatar_style_for_seed, bloub_avatar_profile};
 
     let clean_seed = if seed.trim().is_empty() {
         "agent"
@@ -579,8 +579,8 @@ pub(crate) fn render_openbot_bot_plush_or_flat_interactive(
     raw_shape: &str,
     color_hex: Option<String>,
     label: &str,
-    mood: openbot_contracts::avatar::AvatarMood,
-    activity: Option<openbot_contracts::avatar::AgentStepActivity>,
+    mood: fabushi_ui_specs::contracts::avatar::AvatarMood,
+    activity: Option<fabushi_ui_specs::contracts::avatar::AgentStepActivity>,
     working_faces: bool,
     motion: crate::components::bloub_avatar::AvatarMotionMode,
     follow_pointer: bool,
@@ -589,7 +589,7 @@ pub(crate) fn render_openbot_bot_plush_or_flat_interactive(
     size_px: f32,
 ) -> Div {
     use crate::components::bloub_avatar::PlushCharacterId;
-    use openbot_contracts::avatar::{
+    use fabushi_ui_specs::contracts::avatar::{
         AvatarStyle, BloubExpression, BloubShape, avatar_style_for_seed, bloub_avatar_profile,
     };
 
@@ -603,7 +603,7 @@ pub(crate) fn render_openbot_bot_plush_or_flat_interactive(
     let normalized_hex = color_hex
         .as_deref()
         .map(|c| c.trim().to_ascii_lowercase())
-        .filter(|c| openbot_contracts::avatar::is_avatar_color(c));
+        .filter(|c| fabushi_ui_specs::contracts::avatar::is_avatar_color(c));
     let explicit_hex = normalized_hex.as_deref();
     let base_seed = if label.trim().is_empty() {
         "agent"

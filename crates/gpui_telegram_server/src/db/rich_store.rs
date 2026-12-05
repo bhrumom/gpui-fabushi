@@ -53,11 +53,7 @@ impl ServerDatabase {
                 "SELECT EXISTS(SELECT 1 FROM message_reactions WHERE chat_id = ?1 AND message_id = ?2 AND user_id = ?3 AND emoji = ?4)",
                 params![chat_id.0, message_id.0, user_id.0 as i64, emoji], |r| r.get(0),
             ).map_err(|e| TelegramError::Database(e.to_string()))?;
-            let add = match action {
-                "add" => true,
-                "remove" => false,
-                _ => !has_mine,
-            };
+            let add = match action { "add" => true, "remove" => false, _ => !has_mine, };
             if add {
                 tx.execute(
                     "INSERT OR IGNORE INTO message_reactions (chat_id, message_id, user_id, emoji, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -162,15 +158,11 @@ impl ServerDatabase {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_poll_card_conn(conn: &rusqlite::Connection, poll_id: i64, viewer: UserId, question: String, is_anonymous: bool, multiple: bool, is_quiz: bool, correct_option_id: Option<u8>, solution: Option<String>, is_closed: bool, close_period: Option<u32>, close_date: Option<i64>) -> Result<PollCard> {
-        let (hide_until_close, sol_entities_raw): (bool, String) = conn
-            .query_row(
+        let (hide_until_close, sol_entities_raw): (bool, String) = conn.query_row(
                 "SELECT COALESCE(hide_results_until_close, 0), COALESCE(solution_entities_json, '[]') FROM polls WHERE poll_id = ?1",
                 params![poll_id],
                 |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| TelegramError::Database(e.to_string()))?
-            .unwrap_or((false, "[]".into()));
+            ).optional().map_err(|e| TelegramError::Database(e.to_string()))?.unwrap_or((false, "[]".into()));
         let hide_counts = hide_until_close && !is_closed;
         let mut stmt = conn.prepare(
             "SELECT po.option_id, po.text, po.vote_count, EXISTS(SELECT 1 FROM poll_votes pv WHERE pv.poll_id = po.poll_id AND pv.option_id = po.option_id AND pv.user_id = ?2) FROM poll_options po WHERE po.poll_id = ?1 ORDER BY po.option_id ASC"

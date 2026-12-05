@@ -12,7 +12,7 @@ use std::rc::Rc;
 use chrono::Utc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use openbot_contracts::providers::AgentProviderId;
+use fabushi_ui_specs::contracts::providers::AgentProviderId;
 
 use crate::components::openbot_model_picker::render_provider_icon;
 use crate::theme::openbot_palette::OpenBotPalette;

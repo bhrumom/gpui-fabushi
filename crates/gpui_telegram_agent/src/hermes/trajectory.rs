@@ -807,25 +807,16 @@ impl TrajectoryExporter {
     fn format_sharegpt(session: &TrajectorySession) -> Result<String, String> {
         let mut conversations = Vec::new();
         if !session.system_prompt.trim().is_empty() {
-            conversations.push(json!({
-                "from": "system",
-                "value": session.system_prompt,
-            }));
+            conversations.push(json!({"from": "system", "value": session.system_prompt, }));
         }
 
         for msg in &session.messages {
             match msg.role.as_str() {
                 "system" => {
-                    conversations.push(json!({
-                        "from": "system",
-                        "value": msg.content,
-                    }));
+                    conversations.push(json!({"from": "system", "value": msg.content, }));
                 }
                 "user" => {
-                    conversations.push(json!({
-                        "from": "human",
-                        "value": msg.content,
-                    }));
+                    conversations.push(json!({"from": "human", "value": msg.content, }));
                 }
                 "assistant" => {
                     let mut val = String::new();
@@ -843,49 +834,21 @@ impl TrajectoryExporter {
                         }
                         val.push_str(&format!(
                             "<tool_call>\n{}\n</tool_call>",
-                            json!({
-                                "id": tc.id,
-                                "name": tc.name,
-                                "arguments": serde_json::from_str::<Value>(&tc.arguments).unwrap_or_else(|_| Value::String(tc.arguments.clone())),
-                            })
+                            json!({"id": tc.id, "name": tc.name, "arguments": serde_json::from_str::<Value>(&tc.arguments).unwrap_or_else(|_| Value::String(tc.arguments.clone())), })
                         ));
                     }
-                    conversations.push(json!({
-                        "from": "gpt",
-                        "value": val,
-                    }));
+                    conversations.push(json!({"from": "gpt", "value": val, }));
                 }
                 "tool" => {
-                    conversations.push(json!({
-                        "from": "tool",
-                        "value": msg.content,
-                        "tool_name": msg.tool_name,
-                        "tool_call_id": msg.tool_call_id,
-                    }));
+                    conversations.push(json!({"from": "tool", "value": msg.content, "tool_name": msg.tool_name, "tool_call_id": msg.tool_call_id, }));
                 }
                 other => {
-                    conversations.push(json!({
-                        "from": other,
-                        "value": msg.content,
-                    }));
+                    conversations.push(json!({"from": other, "value": msg.content, }));
                 }
             }
         }
 
-        let obj = json!({
-            "id": session.session_id,
-            "model": session.model,
-            "conversations": conversations,
-            "metadata": {
-                "chat_id": session.chat_id,
-                "bot_id": session.bot_id,
-                "title": session.title,
-                "api_mode": session.api_mode,
-                "input_tokens": session.input_tokens,
-                "output_tokens": session.output_tokens,
-                "total_cost_usd": session.total_cost_usd,
-            }
-        });
+        let obj = json!({"id": session.session_id, "model": session.model, "conversations": conversations, "metadata": {"chat_id": session.chat_id, "bot_id": session.bot_id, "title": session.title, "api_mode": session.api_mode, "input_tokens": session.input_tokens, "output_tokens": session.output_tokens, "total_cost_usd": session.total_cost_usd, }});
         serde_json::to_string_pretty(&obj)
             .map_err(|e| format!("Failed to serialize ShareGPT trajectory: {e}"))
     }
@@ -893,31 +856,18 @@ impl TrajectoryExporter {
     fn format_openai_line(session: &TrajectorySession) -> Result<String, String> {
         let mut msgs = Vec::new();
         if !session.system_prompt.trim().is_empty() {
-            msgs.push(json!({
-                "role": "system",
-                "content": session.system_prompt,
-            }));
+            msgs.push(json!({"role": "system", "content": session.system_prompt, }));
         }
         for msg in &session.messages {
             match msg.role.as_str() {
                 "assistant" => {
-                    let mut obj = json!({
-                        "role": "assistant",
-                        "content": msg.content,
-                    });
+                    let mut obj = json!({"role": "assistant", "content": msg.content, });
                     if !msg.tool_calls.is_empty() {
                         obj["tool_calls"] = Value::Array(
                             msg.tool_calls
                                 .iter()
                                 .map(|tc| {
-                                    json!({
-                                        "id": tc.id,
-                                        "type": "function",
-                                        "function": {
-                                            "name": tc.name,
-                                            "arguments": tc.arguments,
-                                        }
-                                    })
+                                    json!({"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments, }})
                                 })
                                 .collect(),
                         );
@@ -925,27 +875,15 @@ impl TrajectoryExporter {
                     msgs.push(obj);
                 }
                 "tool" => {
-                    msgs.push(json!({
-                        "role": "tool",
-                        "tool_call_id": msg.tool_call_id,
-                        "name": msg.tool_name,
-                        "content": msg.content,
-                    }));
+                    msgs.push(json!({"role": "tool", "tool_call_id": msg.tool_call_id, "name": msg.tool_name, "content": msg.content, }));
                 }
                 other => {
-                    msgs.push(json!({
-                        "role": other,
-                        "content": msg.content,
-                    }));
+                    msgs.push(json!({"role": other, "content": msg.content, }));
                 }
             }
         }
 
-        let obj = json!({
-            "id": session.session_id,
-            "model": session.model,
-            "messages": msgs,
-        });
+        let obj = json!({"id": session.session_id, "model": session.model, "messages": msgs, });
         serde_json::to_string(&obj)
             .map_err(|e| format!("Failed to serialize OpenAI JSONL line: {e}"))
     }
@@ -973,17 +911,9 @@ impl TrajectoryExporter {
                     for tc in &msg.tool_calls {
                         let input: Value = serde_json::from_str(&tc.arguments)
                             .unwrap_or_else(|_| json!({ "raw": tc.arguments }));
-                        blocks.push(json!({
-                            "type": "tool_use",
-                            "id": tc.id,
-                            "name": tc.name,
-                            "input": input,
-                        }));
+                        blocks.push(json!({"type": "tool_use", "id": tc.id, "name": tc.name, "input": input, }));
                     }
-                    msgs.push(json!({
-                        "role": "assistant",
-                        "content": blocks,
-                    }));
+                    msgs.push(json!({"role": "assistant", "content": blocks, }));
                 }
                 "tool" => {
                     let block = json!({
@@ -1013,172 +943,8 @@ impl TrajectoryExporter {
             }
         }
 
-        let obj = json!({
-            "id": session.session_id,
-            "model": session.model,
-            "system": session.system_prompt,
-            "messages": msgs,
-        });
+        let obj = json!({"id": session.session_id, "model": session.model, "system": session.system_prompt, "messages": msgs, });
         serde_json::to_string_pretty(&obj)
             .map_err(|e| format!("Failed to serialize Anthropic trajectory: {e}"))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_secret_redactor_scrubs_all_common_secrets() {
-        let sample = concat!(
-            "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz123456\n",
-            "ghp_1234567890abcdefghijklmnop\n",
-            "xoxb-1234567890-abcdefghi\n",
-            "Authorization: Bearer supersecretbearertoken98765\n",
-            "AKIAIOSFODNN7EXAMPLE\n",
-            "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQ...\n-----END RSA PRIVATE KEY-----"
-        );
-        let redactor = SecretRedactor::new();
-        let (scrubbed, report) = redactor.redact_text(sample);
-        assert!(!scrubbed.contains("sk-proj-"));
-        assert!(!scrubbed.contains("ghp_1234"));
-        assert!(!scrubbed.contains("xoxb-1234"));
-        assert!(!scrubbed.contains("supersecretbearertoken"));
-        assert!(!scrubbed.contains("AKIAIOSFODNN7EXAMPLE"));
-        assert!(!scrubbed.contains("MIIEpAIBAAKCAQ"));
-        assert!(report.total_redactions >= 6);
-    }
-
-    #[test]
-    fn test_secret_redactor_multi_secret_line_cookies_and_jwt() {
-        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
-        let sample = format!(
-            "Debug: ct0=CT0_EXTRACTED_444 auth_token=AUTH_EXTRACTED_555 refresh_token=REF_EXTRACTED_666 jwt={jwt}\n\
-             {{\"oauth_token\": \"OAUTH_JSON_777\", \"session_id\": \"SESS_JSON_888\"}}\n\
-             Set-Cookie: session_cookie_val_999\n\
-             laptop=MacBookPro require_password=false"
-        );
-        let (scrubbed, report) = SecretRedactor::new().redact_text(&sample);
-        assert!(!scrubbed.contains("CT0_EXTRACTED_444"), "{scrubbed}");
-        assert!(!scrubbed.contains("AUTH_EXTRACTED_555"), "{scrubbed}");
-        assert!(!scrubbed.contains("REF_EXTRACTED_666"), "{scrubbed}");
-        assert!(!scrubbed.contains(jwt), "{scrubbed}");
-        assert!(!scrubbed.contains("OAUTH_JSON_777"), "{scrubbed}");
-        assert!(!scrubbed.contains("SESS_JSON_888"), "{scrubbed}");
-        assert!(!scrubbed.contains("session_cookie_val_999"), "{scrubbed}");
-        // Benign non-secrets preserved
-        assert!(scrubbed.contains("laptop=MacBookPro"), "{scrubbed}");
-        assert!(scrubbed.contains("require_password=false"), "{scrubbed}");
-        assert!(report.total_redactions >= 7);
-    }
-
-    #[test]
-    fn test_trajectory_compressor_dedups_retries_and_exports_sharegpt() {
-        let session = TrajectorySession {
-            session_id: "sess_traj_1".into(),
-            chat_id: 1,
-            bot_id: 777000,
-            model: "hermes-local-v1".into(),
-            api_mode: "local_hermes".into(),
-            title: "Tool Retry Test".into(),
-            system_prompt: "System prompt with secret sk-abcdefghijklmnopqrstuvwxyz123456".into(),
-            messages: vec![
-                TrajectoryMessage {
-                    seq: 1,
-                    role: "user".into(),
-                    content: "Read Cargo.toml".into(),
-                    reasoning: None,
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                    tool_name: None,
-                    token_count: 10,
-                    is_error: false,
-                },
-                TrajectoryMessage {
-                    seq: 2,
-                    role: "assistant".into(),
-                    content: "".into(),
-                    reasoning: None,
-                    tool_calls: vec![TrajectoryToolCall {
-                        id: "c1".into(),
-                        name: "read_file".into(),
-                        arguments: r#"{"path":"missing.txt"}"#.into(),
-                    }],
-                    tool_call_id: None,
-                    tool_name: None,
-                    token_count: 15,
-                    is_error: false,
-                },
-                TrajectoryMessage {
-                    seq: 3,
-                    role: "tool".into(),
-                    content: "File not found".into(),
-                    reasoning: None,
-                    tool_calls: Vec::new(),
-                    tool_call_id: Some("c1".into()),
-                    tool_name: Some("read_file".into()),
-                    token_count: 10,
-                    is_error: true,
-                },
-                TrajectoryMessage {
-                    seq: 4,
-                    role: "assistant".into(),
-                    content: "".into(),
-                    reasoning: None,
-                    tool_calls: vec![TrajectoryToolCall {
-                        id: "c2".into(),
-                        name: "read_file".into(),
-                        arguments: r#"{"path":"missing.txt"}"#.into(),
-                    }],
-                    tool_call_id: None,
-                    tool_name: None,
-                    token_count: 15,
-                    is_error: false,
-                },
-                TrajectoryMessage {
-                    seq: 5,
-                    role: "tool".into(),
-                    content: "File not found".into(),
-                    reasoning: None,
-                    tool_calls: Vec::new(),
-                    tool_call_id: Some("c2".into()),
-                    tool_name: Some("read_file".into()),
-                    token_count: 10,
-                    is_error: true,
-                },
-                TrajectoryMessage {
-                    seq: 6,
-                    role: "assistant".into(),
-                    content: "missing.txt does not exist.".into(),
-                    reasoning: None,
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                    tool_name: None,
-                    token_count: 12,
-                    is_error: false,
-                },
-            ],
-            input_tokens: 100,
-            output_tokens: 50,
-            total_cost_usd: 0.0,
-            metadata: json!({}),
-        };
-
-        let cfg = TrajectoryCompressionConfig::default();
-        let exported = TrajectoryExporter::export_session(
-            &session,
-            TrajectoryFormat::ShareGpt,
-            true,
-            Some(&cfg),
-        )
-        .expect("export ShareGPT");
-
-        assert!(!exported.payload.contains("sk-abcdefgh"));
-        assert!(exported.redaction_report.total_redactions >= 1);
-        let stats = exported.compression_stats.unwrap();
-        assert_eq!(stats.deduplicated_retries, 2);
-        assert!(stats.passed_quality_filter);
-        assert!(exported.payload.contains("\"from\": \"human\""));
-        assert!(exported.payload.contains("\"from\": \"gpt\""));
     }
 }

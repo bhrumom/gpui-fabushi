@@ -30,7 +30,7 @@ use gpui_telegram_proto::creations::{
     SubmitReviewRequest, UpdateCreationRequest, UpsertCreationStateRequest, UserCreationDto,
     UserCreationStateDto,
 };
-use openbot_storage::{McpKeyValue, McpTransport};
+use fabushi_harness::marketplace::{McpKeyValue, McpTransport};
 
 use crate::components::ui::TextInputController;
 use crate::i18n::tr_str;

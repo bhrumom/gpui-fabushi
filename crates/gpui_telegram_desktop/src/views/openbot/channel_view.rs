@@ -7,13 +7,13 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use openbot_contracts::avatar::{AvatarMood, avatar_head_color};
-use openbot_contracts::channels::{
+use fabushi_ui_specs::contracts::avatar::{AvatarMood, avatar_head_color};
+use fabushi_ui_specs::contracts::channels::{
     CHANNEL_ASSIGNMENT_LIMIT_ERROR, Channel, ChannelIcon, ChannelMember, ChannelMessage,
     ChannelMessageAuthor, ChannelMessageAuthorKind, ChannelTask, ChannelTaskState, ChannelTaskWait,
 };
-use openbot_contracts::conversation::ConversationMessageStatus;
-use openbot_contracts::mentions::without_own_name_label;
+use fabushi_ui_specs::contracts::conversation::ConversationMessageStatus;
+use fabushi_ui_specs::contracts::mentions::without_own_name_label;
 use serde::{Deserialize, Serialize};
 
 use crate::components::bloub_avatar::{
@@ -34,13 +34,13 @@ pub const CHANNEL_HEADER_OVERLAP_PX: f32 = CHANNEL_ROW_OVERLAP_PX;
 /// Horizontal negative overlap between adjacent active/departing worker avatars (`-8.0px`).
 pub const CHANNEL_ACTIVITY_OVERLAP_PX: f32 = BLOUB_ACTIVITY_OVERLAP_PX;
 /// Automatic transfer/reassignment loop threshold (`8`).
-pub const CHANNEL_ASSIGNMENT_LIMIT: u64 = openbot_contracts::channels::CHANNEL_ASSIGNMENT_LIMIT;
+pub const CHANNEL_ASSIGNMENT_LIMIT: u64 = fabushi_ui_specs::contracts::channels::CHANNEL_ASSIGNMENT_LIMIT;
 /// Maximum concurrent active channel tasks before queuing with `ChannelFull` (`2`).
-pub const CHANNEL_PARALLEL_LIMIT: usize = openbot_contracts::channels::CHANNEL_PARALLEL_LIMIT;
+pub const CHANNEL_PARALLEL_LIMIT: usize = fabushi_ui_specs::contracts::channels::CHANNEL_PARALLEL_LIMIT;
 /// Maximum bot-to-bot `channel_reply` replies per parent task (`2`).
-pub const CHANNEL_REPLY_LIMIT: usize = openbot_contracts::channels::CHANNEL_REPLY_LIMIT;
+pub const CHANNEL_REPLY_LIMIT: usize = fabushi_ui_specs::contracts::channels::CHANNEL_REPLY_LIMIT;
 /// Maximum characters for a single bot-to-bot `channel_reply` message (`2_000`).
-pub const CHANNEL_REPLY_CHARACTERS: usize = openbot_contracts::channels::CHANNEL_REPLY_CHARACTERS;
+pub const CHANNEL_REPLY_CHARACTERS: usize = fabushi_ui_specs::contracts::channels::CHANNEL_REPLY_CHARACTERS;
 /// Minimum conversation viewport width (`424px`).
 pub const CHANNEL_CONVERSATION_MIN_WIDTH_PX: f32 = 424.0;
 /// Fallback display label shown when a channel message author has been deleted or is unavailable (`UI-F11`).
@@ -694,11 +694,11 @@ pub fn render_tucked_awaiting_replies_section<V: 'static>(
                 _ => ob.text_muted(),
             };
             let mood = match entry.state {
-                AwaitingReplyState::Working => openbot_contracts::avatar::AvatarMood::Working,
-                AwaitingReplyState::Asked => openbot_contracts::avatar::AvatarMood::Waiting,
-                AwaitingReplyState::Failed => openbot_contracts::avatar::AvatarMood::Failed,
-                AwaitingReplyState::Replied => openbot_contracts::avatar::AvatarMood::Responded,
-                AwaitingReplyState::Stopped => openbot_contracts::avatar::AvatarMood::Idle,
+                AwaitingReplyState::Working => fabushi_ui_specs::contracts::avatar::AvatarMood::Working,
+                AwaitingReplyState::Asked => fabushi_ui_specs::contracts::avatar::AvatarMood::Waiting,
+                AwaitingReplyState::Failed => fabushi_ui_specs::contracts::avatar::AvatarMood::Failed,
+                AwaitingReplyState::Replied => fabushi_ui_specs::contracts::avatar::AvatarMood::Responded,
+                AwaitingReplyState::Stopped => fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
             };
             let clean_agent_name = crate::views::composer::collapse_single_line(&entry.agent_name);
             rows_el = rows_el.child(

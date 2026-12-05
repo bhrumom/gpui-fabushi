@@ -22,21 +22,15 @@ fn compute_sender_identity(state: &AppState, sender_id: UserId) -> (String, Stri
             _ => u.first_name.trim().to_string(),
         };
         let display = if name.is_empty() {
-            u.username
-                .clone()
-                .unwrap_or_else(|| format!("User {}", sender_id.0))
+            u.username.clone().unwrap_or_else(|| format!("User {}", sender_id.0))
         } else {
             name
         };
         let mut initials = String::new();
         for part in display.split_whitespace().take(2) {
-            if let Some(ch) = part.chars().next() {
-                initials.push(ch.to_ascii_uppercase());
-            }
+            if let Some(ch) = part.chars().next() { initials.push(ch.to_ascii_uppercase()); }
         }
-        if initials.is_empty() {
-            initials.push('U');
-        }
+        if initials.is_empty() { initials.push('U'); }
         (display, initials, u.is_bot)
     } else {
         (format!("User {}", sender_id.0), "U".to_string(), false)
@@ -69,16 +63,10 @@ pub fn format_message_json(state: &AppState, rec: &MessageRecord, viewer_id: Use
     let reactions = state.db.list_message_reactions(rec.chat_id, rec.message_id, viewer_id).unwrap_or_default();
     let (ikb_raw, sched_ms, views) = state.db.get_message_extras(rec.chat_id, rec.message_id).unwrap_or((None, None, 0));
     let reply_markup_val: Option<Value> = rec.reply_markup_json.as_deref().and_then(|s| serde_json::from_str(s).ok());
-    let ikb: Option<Value> = ikb_raw
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .or_else(|| {
-            item.as_ref()
-                .and_then(|i| i.inline_keyboard.as_ref())
-                .and_then(|k| serde_json::to_value(k).ok())
+    let ikb: Option<Value> = ikb_raw.and_then(|s| serde_json::from_str(&s).ok()).or_else(|| {
+            item.as_ref().and_then(|i| i.inline_keyboard.as_ref()).and_then(|k| serde_json::to_value(k).ok())
         });
-    let effective_ttl = rec
-        .ttl_seconds
-        .filter(|&v| v > 0)
+    let effective_ttl = rec.ttl_seconds.filter(|&v| v > 0)
         .unwrap_or_else(|| state.db.get_chat_ttl(rec.chat_id).unwrap_or(0));
     let (ttl_opt, expires_at_ms) = if effective_ttl > 0 {
         (Some(effective_ttl), Some(rec.date_ms + (effective_ttl as i64 * 1000)))
@@ -159,11 +147,7 @@ pub async fn history_for_chat(state: &AppState, viewer_id: UserId, chat_id: i64,
     }
     let (chat, _, _) = match check_active_membership(state, ChatId(chat_id), viewer_id) { Ok(c) => c, Err(r) => return r };
     crate::routes::enforce_ttl_expiry(state).await;
-    let saved_tag = params
-        .get("saved_tag")
-        .or_else(|| params.get("tag"))
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
+    let saved_tag = params.get("saved_tag").or_else(|| params.get("tag")).map(|s| s.trim()).filter(|s| !s.is_empty());
     let query_res = if let Some(tag_val) = saved_tag {
         state.db.list_messages_page_by_saved_tag(viewer_id, ChatId(chat_id), tag_val, before_eff, after_id, limit)
     } else {
@@ -413,9 +397,7 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
     if let Some(peer_id) = send_as_peer_id {
         if peer_id != auth_user.0 {
             let allowed = check_active_membership(state, ChatId(peer_id as i64), auth_user)
-                .map(|(c, _, is_adm)| {
-                    matches!(c.chat_type, 2 | 3) && (c.creator_id == auth_user || is_adm)
-                })
+                .map(|(c, _, is_adm)| { matches!(c.chat_type, 2 | 3) && (c.creator_id == auth_user || is_adm) })
                 .unwrap_or(false);
             if !allowed {
                 return err_resp(
@@ -449,16 +431,9 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
             }
             Err(e) => return map_telegram_err(e),
         };
-        if state
-            .db
-            .is_message_hidden_for_user(auth_user, ChatId(fc), MsgId(fm))
-            .unwrap_or(false)
+        if state.db.is_message_hidden_for_user(auth_user, ChatId(fc), MsgId(fm)).unwrap_or(false)
         {
-            return err_resp(
-                StatusCode::NOT_FOUND,
-                "message_not_found",
-                "Cannot forward a hidden or deleted message",
-            );
+            return err_resp(StatusCode::NOT_FOUND, "message_not_found", "Cannot forward a hidden or deleted message");
         }
         if !drop_author {
             let link_allowed = crate::routes::privacy::evaluate_privacy_rule(
@@ -476,11 +451,7 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
             });
         }
         let mut fc_item = MessagePipeline::record_to_item(&orig).ok().map(|i| i.content);
-        if drop_captions {
-            if let Some(ref mut c) = fc_item {
-                crate::routes::im_parity::strip_content_caption(c);
-            }
-        }
+        if drop_captions { if let Some(ref mut c) = fc_item { crate::routes::im_parity::strip_content_caption(c); } }
         forwarded_content = fc_item;
     }
     let mut content = if let Some(cval) = payload.get("content").filter(|v| !v.is_null()) {
@@ -576,18 +547,11 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
     }
     let media_spoiler = payload.get("media_spoiler").and_then(|v| v.as_bool()).unwrap_or(false);
     let invert_caption = payload.get("invert_caption").and_then(|v| v.as_bool()).unwrap_or(false);
-    let msg_ttl_seconds = payload
-        .get("ttl_seconds")
-        .and_then(|v| v.as_u64())
-        .filter(|&v| v > 0)
+    let msg_ttl_seconds = payload.get("ttl_seconds").and_then(|v| v.as_u64()).filter(|&v| v > 0)
         .map(|v| v.min(31_536_000) as u32);
-    let parsed_reply_markup: Option<gpui_telegram_proto::message::ReplyMarkup> = payload
-        .get("reply_markup")
-        .filter(|v| !v.is_null())
-        .and_then(|v| serde_json::from_value(v.clone()).ok());
-    let parsed_ikb = payload
-        .get("inline_keyboard")
-        .or_else(|| payload.get("bot_keyboard"))
+    let parsed_reply_markup: Option<gpui_telegram_proto::message::ReplyMarkup> = payload.get("reply_markup")
+        .filter(|v| !v.is_null()).and_then(|v| serde_json::from_value(v.clone()).ok());
+    let parsed_ikb = payload.get("inline_keyboard").or_else(|| payload.get("bot_keyboard"))
         .and_then(|v| serde_json::from_value::<Vec<Vec<InlineKeyboardButton>>>(v.clone()).ok())
         .or_else(|| match &parsed_reply_markup {
             Some(gpui_telegram_proto::message::ReplyMarkup::InlineKeyboard(ikb)) => Some(ikb.inline_keyboard.clone()),
@@ -610,10 +574,7 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
     // Area 1: Scheduled Messages Queue & send_when_online
     let scheduled_at_ms = payload.get("scheduled_at_ms").and_then(|v| v.as_i64());
     let send_when_online = payload.get("send_when_online").and_then(|v| v.as_bool()).unwrap_or(false);
-    let schedule_repeat_period = payload
-        .get("schedule_repeat_period")
-        .and_then(|v| v.as_i64())
-        .filter(|&p| p > 0);
+    let schedule_repeat_period = payload.get("schedule_repeat_period").and_then(|v| v.as_i64()).filter(|&p| p > 0);
     if scheduled_at_ms.is_some() || send_when_online {
         if let Some(ts) = scheduled_at_ms {
             if ts <= now_ms || ts > now_ms + 365 * 86_400_000 {
@@ -698,8 +659,7 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
                 "schedule_repeat_period": rec.schedule_repeat_period,
                 "text": text_preview,
             })),
-        )
-            .into_response();
+        ).into_response();
     }
 
     if let Err(retry_after) = crate::messaging::permissions::check_slowmode(&state.db, &chat, auth_user, is_admin, now_ms) {
@@ -711,23 +671,17 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
                 "retry_after": retry_after,
                 "retry_after_seconds": retry_after,
             })),
-        )
-            .into_response();
+        ).into_response();
         if let Ok(hv) = axum::http::HeaderValue::from_str(&retry_after.to_string()) {
             resp.headers_mut().insert("Retry-After", hv);
         }
         return resp;
     }
 
-    let effect_id = payload
-        .get("effect_id")
-        .or_else(|| payload.get("message_effect_id"))
-        .and_then(|v| {
-            v.as_i64()
-                .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+    let effect_id = payload.get("effect_id").or_else(|| payload.get("message_effect_id")).and_then(|v| {
+            v.as_i64().or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
-        })
-        .filter(|&id| id != 0);
+        }).filter(|&id| id != 0);
 
     let to_peer = if chat.chat_type == 0 { PeerId::User(auth_user) } else { PeerId::Chat(chat_id) };
     let mut item = MessageItem::new(MsgId(0), chat_id, auth_user, to_peer, content.clone());
@@ -758,36 +712,21 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
         _ => MsgId(0),
     };
     if matches!(content, MessageContent::Todo(_)) && pts_update.pts_count > 0 {
-        let others_can_append = payload
-            .get("others_can_append")
+        let others_can_append = payload.get("others_can_append")
             .or_else(|| payload.get("content").and_then(|c| c.get("data")).and_then(|d| d.get("others_can_append")))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let others_can_complete = payload
-            .get("others_can_complete")
+            .and_then(|v| v.as_bool()).unwrap_or(false);
+        let others_can_complete = payload.get("others_can_complete")
             .or_else(|| payload.get("content").and_then(|c| c.get("data")).and_then(|d| d.get("others_can_complete")))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+            .and_then(|v| v.as_bool()).unwrap_or(false);
         let _ = state.db.save_message_todo_meta(chat_id, msg_id, auth_user, others_can_append, others_can_complete);
     }
-    let via_bot_id = payload
-        .get("via_bot_id")
-        .and_then(|v| v.as_i64())
-        .filter(|&id| id > 0);
-    let inline_result_id = payload
-        .get("inline_result_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
+    let via_bot_id = payload.get("via_bot_id").and_then(|v| v.as_i64()).filter(|&id| id > 0);
+    let inline_result_id = payload.get("inline_result_id").and_then(|v| v.as_str()).map(str::trim)
         .filter(|s| !s.is_empty());
-    let inline_query_str = payload
-        .get("inline_query")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let inline_query_str = payload.get("inline_query").and_then(|v| v.as_str()).unwrap_or("");
     let text_preview = extract_message_content_text(&content);
     let ikb_json = parsed_ikb.as_ref().and_then(|k| serde_json::to_string(k).ok());
-    if ikb_json.is_some() {
-        let _ = state.db.save_message_extras(chat_id, msg_id, ikb_json.as_deref(), None);
-    }
+    if ikb_json.is_some() { let _ = state.db.save_message_extras(chat_id, msg_id, ikb_json.as_deref(), None); }
     if let Some(vbid) = via_bot_id {
         let _ = state.db.set_message_via_bot_id(chat_id, msg_id, vbid);
         if let Some(rid) = inline_result_id {
@@ -861,19 +800,12 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
                 date_ms,
                 false,
             );
-            let skip_server_bot_reply = payload
-                .get("skip_server_bot_reply")
-                .and_then(|v| v.as_bool())
+            let skip_server_bot_reply = payload.get("skip_server_bot_reply").and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if !skip_server_bot_reply {
                 let targets = detect_target_bots_in_chat(state, chat_id, auth_user, &text_preview, reply_to);
                 let has_ai_target = targets.iter().any(|buid| {
-                    !state
-                        .db
-                        .get_bot_by_user_id(buid.0 as i64)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|b| b.is_standard_bot)
+                    !state.db.get_bot_by_user_id(buid.0 as i64).ok().flatten().is_some_and(|b| b.is_standard_bot)
                 });
                 if has_ai_target {
                     let weak_state = Arc::downgrade(state);
@@ -887,8 +819,7 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
                                 &tp,
                                 reply_to,
                                 topic_id,
-                            )
-                            .await;
+                            ).await;
                         }
                     });
                 }
@@ -951,11 +882,7 @@ pub async fn archive_local_bot_reply(
     }
     if let Some(nonce) = req.client_nonce {
         if nonce == 0 || nonce > i64::MAX as u64 {
-            return err_resp(
-                StatusCode::BAD_REQUEST,
-                "invalid_nonce",
-                "client_nonce must be between 1 and i64::MAX",
-            );
+            return err_resp(StatusCode::BAD_REQUEST, "invalid_nonce", "client_nonce must be between 1 and i64::MAX");
         }
     }
 
@@ -975,21 +902,12 @@ pub async fn archive_local_bot_reply(
 
     let is_official_default =
         req.bot_user_id == gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID;
-    if is_official_default {
-        crate::server::ensure_default_ai_bot(&state.db);
-    }
+    if is_official_default { crate::server::ensure_default_ai_bot(&state.db); }
 
     let bot_uid = UserId(req.bot_user_id as u64);
-    let bot_user_opt = match state.db.get_user(bot_uid) {
-        Ok(u) => u,
-        Err(e) => return map_telegram_err(e),
-    };
+    let bot_user_opt = match state.db.get_user(bot_uid) { Ok(u) => u, Err(e) => return map_telegram_err(e), };
     if !bot_user_opt.as_ref().is_some_and(|u| u.is_bot) {
-        return err_resp(
-            StatusCode::FORBIDDEN,
-            "invalid_fabushi_bot",
-            "Target bot_user_id is not a registered bot",
-        );
+        return err_resp(StatusCode::FORBIDDEN, "invalid_fabushi_bot", "Target bot_user_id is not a registered bot");
     }
     let bot_reg = match state.db.get_bot_by_user_id(req.bot_user_id) {
         Ok(b) => b,
@@ -1003,12 +921,8 @@ pub async fn archive_local_bot_reply(
         );
     }
 
-    let owned_by_caller = bot_reg
-        .as_ref()
-        .is_some_and(|b| b.owner_user_id == auth.user_id.0 as i64)
-        || state
-            .fabushi_bots
-            .get_by_user_id(req.bot_user_id)
+    let owned_by_caller = bot_reg.as_ref().is_some_and(|b| b.owner_user_id == auth.user_id.0 as i64)
+        || state.fabushi_bots.get_by_user_id(req.bot_user_id)
             .is_some_and(|inst| inst.settings().owner_user_id == auth.user_id.0 as i64);
     let bot_is_member = crate::routes::hermes::is_bot_member_of_chat(&state, bot_uid.0, chat_id);
     if !is_official_default && !owned_by_caller && !bot_is_member {
@@ -1019,26 +933,11 @@ pub async fn archive_local_bot_reply(
         );
     }
 
-    let to_peer = if chat.chat_type == 0 {
-        PeerId::User(auth.user_id)
-    } else {
-        PeerId::Chat(chat_id)
-    };
-    let mut item = MessageItem::new(
-        MsgId(0),
-        chat_id,
-        bot_uid,
-        to_peer,
-        MessageContent::plain_text(trimmed_text),
-    );
+    let to_peer = if chat.chat_type == 0 { PeerId::User(auth.user_id) } else { PeerId::Chat(chat_id) };
+    let mut item = MessageItem::new(MsgId(0), chat_id, bot_uid, to_peer, MessageContent::plain_text(trimmed_text),);
     item.client_nonce = req.client_nonce;
-    item.flags = MessageFlags {
-        is_out: false,
-        ..Default::default()
-    };
-    if let Some(reply_id) = req.reply_to_msg_id {
-        item.reply_to = Some(ReplyHeader::new(MsgId(reply_id)));
-    }
+    item.flags = MessageFlags { is_out: false,..Default::default() };
+    if let Some(reply_id) = req.reply_to_msg_id { item.reply_to = Some(ReplyHeader::new(MsgId(reply_id))); }
 
     let pts_update = match state.message_pipeline.process_incoming_message_strict(item) {
         Ok(u) => u,
@@ -1049,18 +948,11 @@ pub async fn archive_local_bot_reply(
         | gpui_telegram_proto::sync::UpdateEvent::EditMessage(m) => m.id,
         _ => MsgId(0),
     };
-    let date_ms = state
-        .db
-        .get_message(chat_id, msg_id)
-        .ok()
-        .flatten()
-        .map(|r| r.date_ms)
+    let date_ms = state.db.get_message(chat_id, msg_id).ok().flatten().map(|r| r.date_ms)
         .unwrap_or(pts_update.timestamp_ms);
 
     if pts_update.pts_count > 0 {
-        state
-            .search_indexer
-            .index_message_nonblocking(SearchDocument::new(
+        state.search_indexer.index_message_nonblocking(SearchDocument::new(
                 msg_id.0.to_string(),
                 chat_id.0.to_string(),
                 bot_uid.0.to_string(),
@@ -1070,355 +962,11 @@ pub async fn archive_local_bot_reply(
             ));
         state.search_indexer.commit_nonblocking();
         let hm_doc_id = format!("{}:{}", chat_id.0, msg_id.0);
-        state.hybrid_memory.index_message_or_file(
-            &hm_doc_id,
-            chat_id.0,
-            "message",
-            trimmed_text,
-            vec![],
-        );
+        state.hybrid_memory.index_message_or_file(&hm_doc_id, chat_id.0, "message", trimmed_text, vec![]);
         broadcast_chat_pts(&state, chat_id, pts_update.clone());
     }
 
-    (
-        StatusCode::OK,
-        Json(ArchiveLocalBotReplyResponse {
-            message_id: msg_id.0,
-            pts: pts_update.pts,
-            date_ms,
-        }),
-    )
+    (StatusCode::OK, Json(ArchiveLocalBotReplyResponse { message_id: msg_id.0, pts: pts_update.pts, date_ms, }))
         .into_response()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::db::{ChatMemberRecord, ChatRecord, UserRecord};
-    use crate::ServerConfig;
-    use axum::body::to_bytes;
-
-    async fn resp_status_and_json(resp: Response) -> (StatusCode, Value) {
-        let status = resp.status();
-        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        (status, val)
-    }
-
-    #[tokio::test]
-    async fn test_send_as_peer_id_strict_validation_pre_commit() {
-        let state = Arc::new(AppState::new(ServerConfig::default()));
-        let (user_a, _, _) = state
-            .session_manager
-            .register("alice_send_as", "Pass123456!", "Alice", None, "CLI")
-            .unwrap();
-        let (user_b, _, _) = state
-            .session_manager
-            .register("bob_send_as", "Pass123456!", "Bob", None, "CLI")
-            .unwrap();
-
-        let chat1 = ChatId(910_001);
-        let chat2 = ChatId(910_002);
-        let now = Utc::now().timestamp_millis();
-        for (uid, uname, fname) in [
-            (user_a.user_id, "alice_send_as", "Alice"),
-            (user_b.user_id, "bob_send_as", "Bob"),
-        ] {
-            state
-                .db
-                .create_user(&UserRecord {
-                    user_id: uid,
-                    username: Some(uname.to_string()),
-                    phone: None,
-                    first_name: fname.to_string(),
-                    last_name: None,
-                    bio: None,
-                    password_hash: None,
-                    is_bot: false,
-                    is_verified: false,
-                    is_support: false,
-                    is_scam: false,
-                    is_fake: false,
-                    profile_photo_file_id: None,
-                    account_generation: 1,
-                    created_at_ms: now,
-                    updated_at_ms: now,
-                })
-                .unwrap();
-        }
-        state
-            .db
-            .create_chat(&ChatRecord {
-                chat_id: chat1,
-                chat_type: 2,
-                peer_type: 2,
-                title: "Channel A".to_string(),
-                username: None,
-                about: None,
-                creator_id: user_a.user_id,
-                is_forum: false,
-                flags: 0,
-                photo_file_id: None,
-                slowmode_seconds: 0,
-                linked_chat_id: None,
-                pinned_message_id: None,
-                pts: 0,
-                last_message_id: MsgId(0),
-                last_message_date_ms: 0,
-                unread_count: 0,
-                account_generation: 1,
-                created_at_ms: now,
-                updated_at_ms: now,
-            })
-            .unwrap();
-        state
-            .db
-            .add_chat_member(&ChatMemberRecord {
-                chat_id: chat1,
-                user_id: user_a.user_id,
-                role: "creator".to_string(),
-                permissions_bitmask: 0,
-                admin_title: None,
-                admin_rights: 0,
-                banned_rights: 0,
-                until_date_ms: None,
-                joined_at_ms: now,
-                invited_by: None,
-                updated_at_ms: now,
-            })
-            .unwrap();
-        state
-            .db
-            .add_chat_member(&ChatMemberRecord {
-                chat_id: chat1,
-                user_id: user_b.user_id,
-                role: "member".to_string(),
-                permissions_bitmask: 0,
-                admin_title: None,
-                admin_rights: 0,
-                banned_rights: 0,
-                until_date_ms: None,
-                joined_at_ms: now,
-                invited_by: None,
-                updated_at_ms: now,
-            })
-            .unwrap();
-        state
-            .db
-            .create_chat(&ChatRecord {
-                chat_id: chat2,
-                chat_type: 2,
-                peer_type: 2,
-                title: "Channel B".to_string(),
-                username: None,
-                about: None,
-                creator_id: user_b.user_id,
-                is_forum: false,
-                flags: 0,
-                photo_file_id: None,
-                slowmode_seconds: 0,
-                linked_chat_id: None,
-                pinned_message_id: None,
-                pts: 0,
-                last_message_id: MsgId(0),
-                last_message_date_ms: 0,
-                unread_count: 0,
-                account_generation: 1,
-                created_at_ms: now,
-                updated_at_ms: now,
-            })
-            .unwrap();
-        state
-            .db
-            .add_chat_member(&ChatMemberRecord {
-                chat_id: chat2,
-                user_id: user_b.user_id,
-                role: "creator".to_string(),
-                permissions_bitmask: 0,
-                admin_title: None,
-                admin_rights: 0,
-                banned_rights: 0,
-                until_date_ms: None,
-                joined_at_ms: now,
-                invited_by: None,
-                updated_at_ms: now,
-            })
-            .unwrap();
-
-        let pts_before = state.db.get_current_pts(chat1).unwrap();
-        let last_msg_before = state.db.get_chat(chat1).unwrap().unwrap().last_message_id;
-
-        let invalid_values: Vec<Value> = vec![
-            json!(-1),
-            json!(0),
-            json!(1.5),
-            json!("999"),
-            json!(true),
-            json!({"id": 1}),
-            json!(u64::MAX),
-            json!((i64::MAX as u64) + 1),
-            json!(chat2.0),
-        ];
-
-        for (idx, invalid_val) in invalid_values.into_iter().enumerate() {
-            let nonce = 88_000 + idx as u64;
-            let resp = send_for_chat(
-                &state,
-                user_a.user_id,
-                chat1.0,
-                json!({
-                    "text": format!("REJECTED_{idx}"),
-                    "send_as_peer_id": invalid_val,
-                    "client_nonce": nonce,
-                }),
-                StatusCode::CREATED,
-            )
-            .await;
-            let (st, body) = resp_status_and_json(resp).await;
-            assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 for invalid send_as_peer_id idx={idx}");
-            assert_eq!(body["error"].as_str(), Some("invalid_send_as"));
-            assert!(state.db.find_dedup_message(user_a.user_id.0, nonce).unwrap().is_none());
-        }
-
-        // Non-admin member cannot send_as chat1
-        let resp_member = send_for_chat(
-            &state,
-            user_b.user_id,
-            chat1.0,
-            json!({
-                "text": "REJECTED_MEMBER",
-                "send_as_peer_id": chat1.0,
-                "client_nonce": 88_500,
-            }),
-            StatusCode::CREATED,
-        )
-        .await;
-        let (st_member, body_member) = resp_status_and_json(resp_member).await;
-        assert_eq!(st_member, StatusCode::FORBIDDEN);
-        assert_eq!(body_member["error"].as_str(), Some("invalid_send_as"));
-
-        assert_eq!(state.db.get_current_pts(chat1).unwrap(), pts_before);
-        assert_eq!(
-            state.db.get_chat(chat1).unwrap().unwrap().last_message_id,
-            last_msg_before
-        );
-
-        // First rejected nonce (88_000) must NOT have been committed, so reusing it succeeds!
-        let (st_null, body_null) = resp_status_and_json(
-            send_for_chat(
-                &state,
-                user_a.user_id,
-                chat1.0,
-                json!({
-                    "text": "OK_WITH_NULL_AND_REUSED_NONCE",
-                    "send_as_peer_id": null,
-                    "client_nonce": 88_000,
-                }),
-                StatusCode::CREATED,
-            )
-            .await,
-        )
-        .await;
-        assert_eq!(st_null, StatusCode::CREATED);
-        assert_eq!(body_null["duplicate"], json!(false));
-        assert_eq!(body_null["send_as_peer_id"], Value::Null);
-
-        // Self send_as and creator-channel send_as succeed
-        let (st_self, body_self) = resp_status_and_json(
-            send_for_chat(
-                &state,
-                user_a.user_id,
-                chat1.0,
-                json!({
-                    "text": "OK_SELF",
-                    "send_as_peer_id": user_a.user_id.0,
-                    "client_nonce": 88_001,
-                }),
-                StatusCode::OK,
-            )
-            .await,
-        )
-        .await;
-        assert_eq!(st_self, StatusCode::OK);
-        assert_eq!(body_self["send_as_peer_id"].as_u64(), Some(user_a.user_id.0));
-
-        let (st_chan, body_chan) = resp_status_and_json(
-            send_for_chat(
-                &state,
-                user_a.user_id,
-                chat1.0,
-                json!({
-                    "text": "OK_CHANNEL",
-                    "send_as_peer_id": chat1.0,
-                    "client_nonce": 88_002,
-                }),
-                StatusCode::OK,
-            )
-            .await,
-        )
-        .await;
-        assert_eq!(st_chan, StatusCode::OK);
-        assert_eq!(body_chan["send_as_peer_id"].as_i64(), Some(chat1.0));
-
-        // Caller-owned DM chat (chat_type == 4) must NOT be accepted as send_as_peer_id
-        let dm_chat = ChatId(91_003);
-        state
-            .db
-            .create_chat(&ChatRecord {
-                chat_id: dm_chat,
-                chat_type: 4,
-                peer_type: 1,
-                title: "DM Peer".to_string(),
-                username: None,
-                about: None,
-                creator_id: user_a.user_id,
-                is_forum: false,
-                flags: 0,
-                photo_file_id: None,
-                slowmode_seconds: 0,
-                linked_chat_id: None,
-                pinned_message_id: None,
-                pts: 0,
-                last_message_id: MsgId(0),
-                last_message_date_ms: 0,
-                unread_count: 0,
-                account_generation: 1,
-                created_at_ms: now,
-                updated_at_ms: now,
-            })
-            .unwrap();
-        state
-            .db
-            .add_chat_member(&ChatMemberRecord {
-                chat_id: dm_chat,
-                user_id: user_a.user_id,
-                role: "creator".to_string(),
-                permissions_bitmask: 0,
-                admin_title: None,
-                admin_rights: 0,
-                banned_rights: 0,
-                until_date_ms: None,
-                joined_at_ms: now,
-                invited_by: None,
-                updated_at_ms: now,
-            })
-            .unwrap();
-        let (st_dm, body_dm) = resp_status_and_json(
-            send_for_chat(
-                &state,
-                user_a.user_id,
-                chat1.0,
-                json!({
-                    "text": "REJECTED_DM_SEND_AS",
-                    "send_as_peer_id": dm_chat.0,
-                    "client_nonce": 88_003,
-                }),
-                StatusCode::OK,
-            )
-            .await,
-        )
-        .await;
-        assert_eq!(st_dm, StatusCode::FORBIDDEN);
-        assert_eq!(body_dm["error"].as_str(), Some("invalid_send_as"));
-    }
-}

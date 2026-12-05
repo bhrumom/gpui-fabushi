@@ -43,11 +43,7 @@ pub struct ActorAuth {
 
 fn non_empty(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
 }
 
 /// Syncs a Telegram human user and all owned `bots_registry` rows into `community_actors`.
@@ -56,23 +52,12 @@ pub fn sync_telegram_identities_for_user(
     user_id: UserId,
     now_ms: i64,
 ) -> CoreResult<Vec<CommunityActorDto>> {
-    let user = db
-        .get_user(user_id)?
-        .ok_or_else(|| TelegramError::NotFound(format!("User {} not found", user_id.0)))?;
-    let display_name = match user
-        .last_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let user = db.get_user(user_id)?.ok_or_else(|| TelegramError::NotFound(format!("User {} not found", user_id.0)))?;
+    let display_name = match user.last_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
     {
-        Some(last) if !user.first_name.trim().is_empty() => {
-            format!("{} {}", user.first_name.trim(), last)
-        }
+        Some(last) if !user.first_name.trim().is_empty() => { format!("{} {}", user.first_name.trim(), last) }
         _ if !user.first_name.trim().is_empty() => user.first_name.trim().to_string(),
-        _ => user
-            .username
-            .clone()
-            .unwrap_or_else(|| format!("User {}", user_id.0)),
+        _ => user.username.clone().unwrap_or_else(|| format!("User {}", user_id.0)),
     };
     let human_in = TelegramHumanSyncInput {
         user_id: user_id.0 as i64,
@@ -83,10 +68,8 @@ pub fn sync_telegram_identities_for_user(
     };
 
     let owned_bots = db.list_bots_by_owner(user_id.0 as i64)?;
-    let bot_ins: Vec<TelegramBotSyncInput> = owned_bots
-        .into_iter()
-        .filter(|b| b.bot_user_id != BOTFATHER_USER_ID as i64)
-        .map(|b| TelegramBotSyncInput {
+    let bot_ins: Vec<TelegramBotSyncInput> = owned_bots.into_iter()
+        .filter(|b| b.bot_user_id != BOTFATHER_USER_ID as i64).map(|b| TelegramBotSyncInput {
             bot_user_id: b.bot_user_id,
             username: b.username,
             display_name: b.display_name,
@@ -97,11 +80,9 @@ pub fn sync_telegram_identities_for_user(
             bot_model: non_empty(&b.preferred_model),
             bot_capabilities: vec!["chat".to_string(), "community".to_string()],
             bot_persona: non_empty(&b.ai_persona),
-        })
-        .collect();
+        }).collect();
 
-    db.pool()
-        .with_transaction(|tx| ops::sync_telegram_identities_tx(tx, &human_in, &bot_ins, now_ms))
+    db.pool().with_transaction(|tx| ops::sync_telegram_identities_tx(tx, &human_in, &bot_ins, now_ms))
 }
 
 /// Ensures a single `BotRegistryRecord` exists in `community_actors` as `"b:{bot_user_id}"`.
@@ -111,20 +92,13 @@ pub fn ensure_bot_actor_synced_tx(
     now_ms: i64,
 ) -> CoreResult<CommunityActorDto> {
     let cid = bot_actor_id(bot.bot_user_id);
-    if let Some(existing) = ops::get_actor_conn(tx, &cid, None)? {
-        return Ok(existing);
-    }
+    if let Some(existing) = ops::get_actor_conn(tx, &cid, None)? { return Ok(existing); }
 
-    let base_handle = normalize_handle(&bot.username)
-        .unwrap_or_else(|_| format!("bot_{}", bot.bot_user_id.abs()));
+    let base_handle = normalize_handle(&bot.username).unwrap_or_else(|_| format!("bot_{}", bot.bot_user_id.abs()));
     let handle = if ops::get_actor_conn(tx, &base_handle, None)?.is_none() {
         base_handle
     } else {
-        format!(
-            "{}_{}",
-            &base_handle[..base_handle.len().min(20)],
-            bot.bot_user_id.abs()
-        )
+        format!("{}_{}", &base_handle[..base_handle.len().min(20)], bot.bot_user_id.abs())
     };
 
     let req = RegisterBotActorRequest {
@@ -141,11 +115,7 @@ pub fn ensure_bot_actor_synced_tx(
         banner_media_id: None,
         avatar_shape: non_empty(&bot.avatar_shape),
         avatar_color: non_empty(&bot.avatar_color),
-        bot_badge: Some(if bot.is_official {
-            "Official Bot".to_string()
-        } else {
-            "AI Bot".to_string()
-        }),
+        bot_badge: Some(if bot.is_official { "Official Bot".to_string() } else { "AI Bot".to_string() }),
         bot_model: non_empty(&bot.preferred_model),
         bot_capabilities: vec!["chat".to_string(), "community".to_string()],
         bot_autonomy_mode: BotAutonomyMode::MentionOnly,
@@ -154,9 +124,7 @@ pub fn ensure_bot_actor_synced_tx(
         max_posts_per_hour: None,
     };
     let mut dto = new_bot_actor(bot.owner_user_id, bot.bot_user_id, &req, now_ms)?;
-    if bot.is_official {
-        dto.verified_tier = VerifiedTier::OfficialBot;
-    }
+    if bot.is_official { dto.verified_tier = VerifiedTier::OfficialBot; }
     ops::upsert_actor_conn(tx, &dto, now_ms)?;
     Ok(dto)
 }
@@ -167,21 +135,13 @@ pub fn ensure_bot_actor_synced(
     now_ms: i64,
 ) -> CoreResult<CommunityActorDto> {
     let cid = bot_actor_id(bot.bot_user_id);
-    if let Some(existing) = db
-        .pool()
-        .with_reader(|conn| ops::get_actor_conn(conn, &cid, None))?
-    {
-        return Ok(existing);
-    }
-    db.pool()
-        .with_transaction(|tx| ensure_bot_actor_synced_tx(tx, bot, now_ms))
+    if let Some(existing) = db.pool().with_reader(|conn| ops::get_actor_conn(conn, &cid, None))?
+    { return Ok(existing); }
+    db.pool().with_transaction(|tx| ensure_bot_actor_synced_tx(tx, bot, now_ms))
 }
 
 fn extract_bot_auth_header(parts: &Parts) -> Option<String> {
-    let raw = parts
-        .headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())?;
+    let raw = parts.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())?;
     let trimmed = raw.trim();
     if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("bot ") {
         return Some(trimmed[4..].trim().to_string());
@@ -190,22 +150,14 @@ fn extract_bot_auth_header(parts: &Parts) -> Option<String> {
 }
 
 fn extract_act_as_header(parts: &Parts) -> Option<String> {
-    parts
-        .headers
-        .get(HEADER_COMMUNITY_ACTOR_ID)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    parts.headers.get(HEADER_COMMUNITY_ACTOR_ID).and_then(|v| v.to_str().ok()).map(str::trim)
+        .filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 impl FromRequestParts<Arc<AppState>> for ActorAuth {
     type Rejection = Response;
 
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &Arc<AppState>,
-    ) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut Parts, state: &Arc<AppState>) -> Result<Self, Self::Rejection> {
         let now_ms = Utc::now().timestamp_millis();
 
         // Mode 3: Direct Bot Auth (`Authorization: Bot <bot_token>`)
@@ -217,22 +169,14 @@ impl FromRequestParts<Arc<AppState>> for ActorAuth {
                     "Missing Bot authorization token",
                 ));
             }
-            let bot = state
-                .db
-                .get_bot_by_token(&bot_token)
-                .map_err(|_| {
+            let bot = state.db.get_bot_by_token(&bot_token).map_err(|_| {
                     err_resp(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "database_error",
                         "Failed to verify bot token",
                     )
-                })?
-                .ok_or_else(|| {
-                    err_resp(
-                        StatusCode::UNAUTHORIZED,
-                        "invalid_bot_token",
-                        "Invalid bot authorization token",
-                    )
+                })?.ok_or_else(|| {
+                    err_resp(StatusCode::UNAUTHORIZED, "invalid_bot_token", "Invalid bot authorization token")
                 })?;
 
             let expected_actor_id = bot_actor_id(bot.bot_user_id);
@@ -265,9 +209,7 @@ impl FromRequestParts<Arc<AppState>> for ActorAuth {
         }
 
         // Modes 1 & 2: Human Bearer (+ optional verified `X-Community-Actor-Id`)
-        let bearer = AuthBearer::from_request_parts(parts, state)
-            .await
-            .map_err(IntoResponse::into_response)?;
+        let bearer = AuthBearer::from_request_parts(parts, state).await.map_err(IntoResponse::into_response)?;
         let uid = bearer.user_id.0 as i64;
         let _ = sync_telegram_identities_for_user(&state.db, bearer.user_id, now_ms);
 
@@ -275,10 +217,7 @@ impl FromRequestParts<Arc<AppState>> for ActorAuth {
         let requested_act_as = extract_act_as_header(parts);
 
         if let Some(requested) = requested_act_as.filter(|id| id != &canonical_human_id) {
-            let mut target_opt = state
-                .db
-                .pool()
-                .with_reader(|conn| ops::get_actor_conn(conn, &requested, None))
+            let mut target_opt = state.db.pool().with_reader(|conn| ops::get_actor_conn(conn, &requested, None))
                 .map_err(|_| {
                     err_resp(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -300,13 +239,8 @@ impl FromRequestParts<Arc<AppState>> for ActorAuth {
                                     "Caller does not own requested bot actor",
                                 ));
                             }
-                            let synced = ensure_bot_actor_synced(&state.db, &bot, now_ms)
-                                .map_err(|e| {
-                                    err_resp(
-                                        StatusCode::INTERNAL_SERVER_ERROR,
-                                        "actor_sync_failed",
-                                        &e.to_string(),
-                                    )
+                            let synced = ensure_bot_actor_synced(&state.db, &bot, now_ms).map_err(|e| {
+                                    err_resp(StatusCode::INTERNAL_SERVER_ERROR, "actor_sync_failed", &e.to_string(),)
                                 })?;
                             resolved_bot_record = Some(bot);
                             target_opt = Some(synced);
@@ -332,8 +266,7 @@ impl FromRequestParts<Arc<AppState>> for ActorAuth {
             }
 
             if resolved_bot_record.is_none() {
-                if let Some(bid) = target
-                    .linked_user_id
+                if let Some(bid) = target.linked_user_id
                     .filter(|_| target.actor_kind.is_bot_like() || target.actor_id.starts_with("b:"))
                 {
                     if let Ok(Some(bot)) = state.db.get_bot_by_user_id(bid) {
@@ -359,18 +292,14 @@ impl FromRequestParts<Arc<AppState>> for ActorAuth {
             });
         }
 
-        let human_actor = state
-            .db
-            .pool()
-            .with_reader(|conn| ops::get_actor_conn(conn, &canonical_human_id, None))
+        let human_actor = state.db.pool().with_reader(|conn| ops::get_actor_conn(conn, &canonical_human_id, None))
             .map_err(|_| {
                 err_resp(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "database_error",
                     "Failed to load human community actor",
                 )
-            })?
-            .ok_or_else(|| {
+            })?.ok_or_else(|| {
                 err_resp(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "actor_sync_failed",

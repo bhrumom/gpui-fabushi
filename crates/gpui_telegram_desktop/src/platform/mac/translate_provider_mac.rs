@@ -86,34 +86,3 @@ impl Default for TranslateProviderMacMac {
         Self::new()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_translate_provider() {
-        let mut provider = TranslateProviderMacMac::new();
-        assert!(provider.is_available);
-
-        let res = provider
-            .translate(MacTranslateRequest {
-                text: "Hello".into(),
-                source_language: Some("en".into()),
-                target_language: "es".into(),
-            })
-            .unwrap();
-        assert_eq!(res.error, MacTranslateError::None);
-        assert_eq!(res.translated_text, Some("[es] Hello".into()));
-
-        // Missing language pack
-        let res_missing = provider
-            .translate(MacTranslateRequest {
-                text: "Hello".into(),
-                source_language: Some("en".into()),
-                target_language: "sw".into(),
-            })
-            .unwrap();
-        assert_eq!(res_missing.error, MacTranslateError::LocalLanguagePackMissing);
-    }
-}

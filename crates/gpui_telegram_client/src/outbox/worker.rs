@@ -48,17 +48,11 @@ fn classify_http_error(err: &HttpClientError) -> FailureClass {
     match err {
         HttpClientError::Conflict(msg) => FailureClass::Permanent(format!("409 Conflict: {msg}")),
         HttpClientError::Api { status, message } => match *status {
-            400 | 403 | 404 | 409 | 422 => {
-                FailureClass::Permanent(format!("HTTP {status}: {message}"))
-            }
+            400 | 403 | 404 | 409 | 422 => { FailureClass::Permanent(format!("HTTP {status}: {message}")) }
             _ => FailureClass::Transient(format!("HTTP {status}: {message}")),
         },
-        HttpClientError::Unauthorized(msg) => {
-            FailureClass::Transient(format!("Unauthorized: {msg}"))
-        }
-        HttpClientError::Serialization(e) => {
-            FailureClass::Permanent(format!("Serialization error: {e}"))
-        }
+        HttpClientError::Unauthorized(msg) => { FailureClass::Transient(format!("Unauthorized: {msg}")) }
+        HttpClientError::Serialization(e) => { FailureClass::Permanent(format!("Serialization error: {e}")) }
         HttpClientError::Network(e) => FailureClass::Transient(format!("Network error: {e}")),
         HttpClientError::Proxy(e) => FailureClass::Transient(format!("Proxy error: {e}")),
     }
@@ -85,9 +79,7 @@ pub struct OutboxWorker {
 impl std::fmt::Debug for OutboxWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OutboxWorker")
-            .field("max_retries", &self.max_retries)
-            .field("is_running", &*self.is_running.read())
-            .finish()
+            .field("max_retries", &self.max_retries).field("is_running", &*self.is_running.read()).finish()
     }
 }
 
@@ -138,40 +130,20 @@ impl OutboxWorker {
         })
     }
 
-    pub fn session_epoch(&self) -> u64 {
-        self.session_epoch.load(Ordering::SeqCst)
-    }
+    pub fn session_epoch(&self) -> u64 { self.session_epoch.load(Ordering::SeqCst) }
 
-    pub fn bump_session_epoch(&self) -> u64 {
-        self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1
-    }
+    pub fn bump_session_epoch(&self) -> u64 { self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1 }
 
-    pub fn clear_session_state(&self) {
-        self.stop();
-        self.bump_session_epoch();
-        self.store.clear();
-    }
+    pub fn clear_session_state(&self) { self.stop(); self.bump_session_epoch(); self.store.clear(); }
 
-    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
-        self.max_retries = max_retries.max(1);
-        self
-    }
 
-    pub fn store(&self) -> &OutboxStore {
-        &self.store
-    }
+    pub fn store(&self) -> &OutboxStore { &self.store }
 
-    pub fn network(&self) -> &Arc<NetworkStatusListener> {
-        &self.network
-    }
+    pub fn network(&self) -> &Arc<NetworkStatusListener> { &self.network }
 
-    pub fn subscribe_events(&self) -> broadcast::Receiver<OutboxStatusEvent> {
-        self.events_tx.subscribe()
-    }
+    pub fn subscribe_events(&self) -> broadcast::Receiver<OutboxStatusEvent> { self.events_tx.subscribe() }
 
-    pub fn wake(&self) {
-        self.wake_notify.notify_one();
-    }
+    pub fn wake(&self) { self.wake_notify.notify_one(); }
 
     pub fn enqueue(&self, req: &RichSendMessageRequest, nonce: u64) -> Result<OutboxMessageRecord> {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -195,9 +167,7 @@ impl OutboxWorker {
 
     pub fn start(self: &Arc<Self>, handle: &Handle) {
         let mut running = self.is_running.write();
-        if *running {
-            return;
-        }
+        if *running { return; }
         *running = true;
         let my_gen = self.worker_gen.fetch_add(1, Ordering::SeqCst) + 1;
         drop(running);
@@ -222,12 +192,8 @@ impl OutboxWorker {
                     let _ = worker.store.reset_all_pending_retry_times(now_ms);
                 }
 
-                if worker.network.is_online() {
-                    let _ = worker.flush_due().await;
-                }
-                if !*is_running.read() || worker_gen.load(Ordering::SeqCst) != my_gen {
-                    break;
-                }
+                if worker.network.is_online() { let _ = worker.flush_due().await; }
+                if !*is_running.read() || worker_gen.load(Ordering::SeqCst) != my_gen { break; }
 
                 let post_flush_epoch = worker.network.reconnect_epoch();
                 if post_flush_epoch != last_seen_epoch {
@@ -239,12 +205,7 @@ impl OutboxWorker {
                 }
 
                 let next_retry_wait: Option<Duration> = if worker.network.is_online() {
-                    worker
-                        .store
-                        .next_pending_retry_at_ms()
-                        .ok()
-                        .flatten()
-                        .map(|next_ms| {
+                    worker.store.next_pending_retry_at_ms().ok().flatten().map(|next_ms| {
                             let now_ms = chrono::Utc::now().timestamp_millis();
                             let wait_ms = next_ms.saturating_sub(now_ms).clamp(50, 30_000) as u64;
                             Duration::from_millis(wait_ms)
@@ -289,43 +250,8 @@ impl OutboxWorker {
         self.wake_notify.notify_waiters();
     }
 
-    pub fn notify_reconnected_and_flush(
-        &self,
-    ) -> impl std::future::Future<Output = Result<Vec<OutboxMessageRecord>>> + Send + '_ {
-        let start_epoch = self.session_epoch.load(Ordering::SeqCst);
-        async move {
-            let actual = self.session_epoch.load(Ordering::SeqCst);
-            if actual != start_epoch {
-                return Err(gpui_telegram_core::error::TelegramError::GenerationFenced {
-                    expected: start_epoch,
-                    actual,
-                });
-            }
-            let _flush_guard = self.flush_mutex.lock().await;
-            let actual = self.session_epoch.load(Ordering::SeqCst);
-            if actual != start_epoch {
-                return Err(gpui_telegram_core::error::TelegramError::GenerationFenced {
-                    expected: start_epoch,
-                    actual,
-                });
-            }
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            self.network.notify_reconnected();
-            let actual = self.session_epoch.load(Ordering::SeqCst);
-            if actual != start_epoch {
-                return Err(gpui_telegram_core::error::TelegramError::GenerationFenced {
-                    expected: start_epoch,
-                    actual,
-                });
-            }
-            self.store.reset_all_pending_retry_times(now_ms)?;
-            self.flush_due_locked(start_epoch).await
-        }
-    }
 
-    pub fn flush_due(
-        &self,
-    ) -> impl std::future::Future<Output = Result<Vec<OutboxMessageRecord>>> + Send + '_ {
+    pub fn flush_due(&self,) -> impl std::future::Future<Output = Result<Vec<OutboxMessageRecord>>> + Send + '_ {
         let start_epoch = self.session_epoch.load(Ordering::SeqCst);
         async move {
             let actual = self.session_epoch.load(Ordering::SeqCst);
@@ -351,12 +277,8 @@ impl OutboxWorker {
         let mut processed = Vec::new();
         while self.network.is_online() && self.session_epoch.load(Ordering::SeqCst) == flush_epoch {
             let now_ms = chrono::Utc::now().timestamp_millis();
-            let Some(claimed) = self.store.claim_next_due(now_ms)? else {
-                break;
-            };
-            if self.session_epoch.load(Ordering::SeqCst) != flush_epoch {
-                break;
-            }
+            let Some(claimed) = self.store.claim_next_due(now_ms)? else { break; };
+            if self.session_epoch.load(Ordering::SeqCst) != flush_epoch { break; }
             let outcome = self.dispatch_claimed(&claimed, flush_epoch).await;
             processed.push(outcome);
         }
@@ -387,10 +309,7 @@ impl OutboxWorker {
                 if self.session_epoch.load(Ordering::SeqCst) != start_epoch {
                     return Err(HttpClientError::Unauthorized("Session changed".to_string()));
                 }
-                self.enqueue(req, nonce).map_err(|e| HttpClientError::Api {
-                    status: 400,
-                    message: e.to_string(),
-                })?;
+                self.enqueue(req, nonce).map_err(|e| HttpClientError::Api { status: 400, message: e.to_string(), })?;
                 return Err(HttpClientError::Api {
                     status: 503,
                     message: "Client is offline; message queued in persistent outbox".into(),
@@ -398,38 +317,24 @@ impl OutboxWorker {
             }
             let Some(token) = start_token.filter(|t| !t.trim().is_empty()) else {
                 if self.session_epoch.load(Ordering::SeqCst) != start_epoch {
-                    return Err(HttpClientError::Unauthorized(
-                        "No active session token".to_string(),
-                    ));
+                    return Err(HttpClientError::Unauthorized("No active session token".to_string(),));
                 }
-                self.enqueue(req, nonce).map_err(|e| HttpClientError::Api {
-                    status: 400,
-                    message: e.to_string(),
-                })?;
-                return Err(HttpClientError::Unauthorized(
-                    "No active session token".to_string(),
-                ));
+                self.enqueue(req, nonce).map_err(|e| HttpClientError::Api { status: 400, message: e.to_string(), })?;
+                return Err(HttpClientError::Unauthorized("No active session token".to_string(),));
             };
             if self.session_epoch.load(Ordering::SeqCst) != start_epoch {
                 return Err(HttpClientError::Unauthorized("Session changed".to_string()));
             }
             if let Err(e) = self.store.enqueue_in_flight(req, nonce, now_ms) {
-                return Err(HttpClientError::Api {
-                    status: 400,
-                    message: e.to_string(),
-                });
+                return Err(HttpClientError::Api { status: 400, message: e.to_string(), });
             }
             let res = self.http_client.send_message_rich(&token, req).await;
-            if self.session_epoch.load(Ordering::SeqCst) != start_epoch {
-                return res;
-            }
+            if self.session_epoch.load(Ordering::SeqCst) != start_epoch { return res; }
             match res {
                 Ok(resp) => {
                     let done_ms = chrono::Utc::now().timestamp_millis();
                     if let Ok(updated) = self.store.mark_delivered(nonce, resp.message_id, done_ms)
-                    {
-                        self.emit_event(&updated);
-                    }
+                    { self.emit_event(&updated); }
                     self.apply_delivery_ack(nonce, &resp);
                     Ok(resp)
                 }
@@ -450,14 +355,10 @@ impl OutboxWorker {
         nonce: u64,
     ) -> std::result::Result<RichSendMessageResponse, HttpClientError> {
         if token.trim().is_empty() || self.session_epoch.load(Ordering::SeqCst) != expected_epoch {
-            return Err(HttpClientError::Unauthorized(
-                "Session changed before pinned send".to_string(),
-            ));
+            return Err(HttpClientError::Unauthorized("Session changed before pinned send".to_string(),));
         }
         if (self.token_provider)().is_some_and(|cur| !cur.trim().is_empty() && cur != token) {
-            return Err(HttpClientError::Unauthorized(
-                "Session token changed before pinned send".to_string(),
-            ));
+            return Err(HttpClientError::Unauthorized("Session token changed before pinned send".to_string(),));
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
         if let Ok(Some(existing)) = self.store.get(nonce) {
@@ -470,10 +371,7 @@ impl OutboxWorker {
             if self.session_epoch.load(Ordering::SeqCst) != expected_epoch {
                 return Err(HttpClientError::Unauthorized("Session changed".to_string()));
             }
-            self.enqueue(req, nonce).map_err(|e| HttpClientError::Api {
-                status: 400,
-                message: e.to_string(),
-            })?;
+            self.enqueue(req, nonce).map_err(|e| HttpClientError::Api { status: 400, message: e.to_string(), })?;
             return Err(HttpClientError::Api {
                 status: 503,
                 message: "Client is offline; message queued in persistent outbox".into(),
@@ -483,15 +381,10 @@ impl OutboxWorker {
             return Err(HttpClientError::Unauthorized("Session changed".to_string()));
         }
         if let Err(e) = self.store.enqueue_in_flight(req, nonce, now_ms) {
-            return Err(HttpClientError::Api {
-                status: 400,
-                message: e.to_string(),
-            });
+            return Err(HttpClientError::Api { status: 400, message: e.to_string(), });
         }
         let res = self.http_client.send_message_rich(token, req).await;
-        if self.session_epoch.load(Ordering::SeqCst) != expected_epoch {
-            return res;
-        }
+        if self.session_epoch.load(Ordering::SeqCst) != expected_epoch { return res; }
         match res {
             Ok(resp) => {
                 let done_ms = chrono::Utc::now().timestamp_millis();
@@ -509,75 +402,47 @@ impl OutboxWorker {
         }
     }
 
-    async fn dispatch_claimed(
-        &self,
-        record: &OutboxMessageRecord,
-        claim_epoch: u64,
-    ) -> OutboxMessageRecord {
-        if self.session_epoch.load(Ordering::SeqCst) != claim_epoch {
-            return record.clone();
-        }
+    async fn dispatch_claimed(&self, record: &OutboxMessageRecord, claim_epoch: u64) -> OutboxMessageRecord {
+        if self.session_epoch.load(Ordering::SeqCst) != claim_epoch { return record.clone(); }
         let now_ms = chrono::Utc::now().timestamp_millis();
         let req = match record.decode_request() {
             Ok(r) => r,
             Err(e) => {
-                if self.session_epoch.load(Ordering::SeqCst) != claim_epoch {
-                    return record.clone();
-                }
-                let updated = self
-                    .store
-                    .mark_failed(record.client_nonce, &e.to_string(), now_ms)
+                if self.session_epoch.load(Ordering::SeqCst) != claim_epoch { return record.clone(); }
+                let updated = self.store.mark_failed(record.client_nonce, &e.to_string(), now_ms)
                     .unwrap_or_else(|_| record.clone());
                 self.emit_event(&updated);
                 return updated;
             }
         };
 
-        if self.session_epoch.load(Ordering::SeqCst) != claim_epoch {
-            return record.clone();
-        }
+        if self.session_epoch.load(Ordering::SeqCst) != claim_epoch { return record.clone(); }
         let Some(token) = (self.token_provider)().filter(|t| !t.trim().is_empty()) else {
-            if self.session_epoch.load(Ordering::SeqCst) != claim_epoch {
-                return record.clone();
-            }
+            if self.session_epoch.load(Ordering::SeqCst) != claim_epoch { return record.clone(); }
             let next_retry_count = record.retry_count.saturating_add(1);
             let updated = if next_retry_count >= self.max_retries {
-                self.store
-                    .mark_failed(
+                self.store.mark_failed(
                         record.client_nonce,
                         &format!("Max retries ({}) exceeded: Missing auth token", self.max_retries),
                         now_ms,
-                    )
-                    .unwrap_or_else(|_| record.clone())
+                    ).unwrap_or_else(|_| record.clone())
             } else {
                 let next_retry = now_ms + compute_jittered_backoff_ms(record.retry_count) as i64;
                 self.store
-                    .schedule_retry(
-                        record.client_nonce,
-                        next_retry_count,
-                        next_retry,
-                        "Missing auth token",
-                        now_ms,
-                    )
+                    .schedule_retry(record.client_nonce, next_retry_count, next_retry, "Missing auth token", now_ms)
                     .unwrap_or_else(|_| record.clone())
             };
             self.emit_event(&updated);
             return updated;
         };
 
-        if self.session_epoch.load(Ordering::SeqCst) != claim_epoch {
-            return record.clone();
-        }
+        if self.session_epoch.load(Ordering::SeqCst) != claim_epoch { return record.clone(); }
         let res = self.http_client.send_message_rich(&token, &req).await;
-        if self.session_epoch.load(Ordering::SeqCst) != claim_epoch {
-            return record.clone();
-        }
+        if self.session_epoch.load(Ordering::SeqCst) != claim_epoch { return record.clone(); }
         match res {
             Ok(resp) => {
                 let done_ms = chrono::Utc::now().timestamp_millis();
-                let updated = self
-                    .store
-                    .mark_delivered(record.client_nonce, resp.message_id, done_ms)
+                let updated = self.store.mark_delivered(record.client_nonce, resp.message_id, done_ms)
                     .unwrap_or_else(|_| record.clone());
                 self.apply_delivery_ack(record.client_nonce, &resp);
                 self.emit_event(&updated);
@@ -628,12 +493,9 @@ impl OutboxWorker {
     }
 
     fn apply_delivery_ack(&self, client_nonce: u64, resp: &RichSendMessageResponse) {
-        self.local_store
-            .ack_client_nonce(client_nonce, MessageId(resp.message_id));
+        self.local_store.ack_client_nonce(client_nonce, MessageId(resp.message_id));
         let cid = ChatId(resp.chat_id);
-        if resp.pts > self.sync_coordinator.last_pts(cid) {
-            self.sync_coordinator.set_pts(cid, resp.pts);
-        }
+        if resp.pts > self.sync_coordinator.last_pts(cid) { self.sync_coordinator.set_pts(cid, resp.pts); }
     }
 
     fn emit_event(&self, rec: &OutboxMessageRecord) {

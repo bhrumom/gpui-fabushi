@@ -21,20 +21,11 @@ pub struct ClientSession {
 
 impl ClientSession {
     pub fn new(user_id: u64, test_mode: bool) -> Self {
-        Self {
-            user_id,
-            is_premium: false,
-            test_mode,
-            freeze_since: None,
-            appeal_url: None,
-            tmp_password: None,
-        }
+        Self { user_id, is_premium: false, test_mode, freeze_since: None, appeal_url: None, tmp_password: None, }
     }
 
     #[inline]
-    pub fn is_frozen(&self) -> bool {
-        self.freeze_since.is_some()
-    }
+    pub fn is_frozen(&self) -> bool { self.freeze_since.is_some() }
 }
 
 /// Headless Telegram account model.
@@ -47,27 +38,16 @@ pub struct ClientAccount {
 }
 
 impl ClientAccount {
-    pub fn new(index: usize, data_name: String) -> Self {
-        Self {
-            index,
-            data_name,
-            main_dc_id: 2,
-            session: None,
-        }
-    }
+    pub fn new(index: usize, data_name: String) -> Self { Self { index, data_name, main_dc_id: 2, session: None, } }
 
     #[inline]
-    pub fn is_authenticated(&self) -> bool {
-        self.session.is_some()
-    }
+    pub fn is_authenticated(&self) -> bool { self.session.is_some() }
 
     pub fn authenticate(&mut self, user_id: u64, test_mode: bool) {
         self.session = Some(ClientSession::new(user_id, test_mode));
     }
 
-    pub fn logout(&mut self) {
-        self.session = None;
-    }
+    pub fn logout(&mut self) { self.session = None; }
 }
 
 /// Headless multi-account domain coordinator.
@@ -80,45 +60,23 @@ pub struct ClientDomain {
 }
 
 impl Default for ClientDomain {
-    fn default() -> Self {
-        Self::new()
-    }
+    fn default() -> Self { Self::new() }
 }
 
 impl ClientDomain {
-    pub fn new() -> Self {
-        Self {
-            accounts: Vec::new(),
-            active_index: None,
-            passcode_hash: None,
-            is_locked: false,
-        }
-    }
+    pub fn new() -> Self { Self { accounts: Vec::new(), active_index: None, passcode_hash: None, is_locked: false, } }
 
     pub fn add_account(&mut self, is_premium: bool) -> Result<usize, &'static str> {
-        let max = if is_premium {
-            CLIENT_PREMIUM_MAX_ACCOUNTS
-        } else {
-            CLIENT_MAX_ACCOUNTS
-        };
-        if self.accounts.len() >= max {
-            return Err("Max accounts reached");
-        }
+        let max = if is_premium { CLIENT_PREMIUM_MAX_ACCOUNTS } else { CLIENT_MAX_ACCOUNTS };
+        if self.accounts.len() >= max { return Err("Max accounts reached"); }
         let index = self.accounts.len();
         self.accounts.push(ClientAccount::new(index, format!("account_{}", index)));
-        if self.active_index.is_none() {
-            self.active_index = Some(index);
-        }
+        if self.active_index.is_none() { self.active_index = Some(index); }
         Ok(index)
     }
 
     pub fn activate(&mut self, index: usize) -> bool {
-        if index < self.accounts.len() {
-            self.active_index = Some(index);
-            true
-        } else {
-            false
-        }
+        if index < self.accounts.len() { self.active_index = Some(index); true } else { false }
     }
 
     pub fn active_account(&self) -> Option<&ClientAccount> {
@@ -126,10 +84,6 @@ impl ClientDomain {
     }
 
     pub fn active_account_mut(&mut self) -> Option<&mut ClientAccount> {
-        if let Some(idx) = self.active_index {
-            self.accounts.get_mut(idx)
-        } else {
-            None
-        }
+        if let Some(idx) = self.active_index { self.accounts.get_mut(idx) } else { None }
     }
 }

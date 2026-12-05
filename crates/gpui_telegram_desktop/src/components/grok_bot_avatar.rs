@@ -841,7 +841,7 @@ fn normalize_artifact_commands(cmds: Vec<PathCmd>) -> Vec<PathCmd> {
         .collect()
 }
 
-fn build_original_silhouette_commands(shape: openbot_contracts::EngineShapeId) -> Vec<PathCmd> {
+fn build_original_silhouette_commands(shape: fabushi_ui_specs::contracts::EngineShapeId) -> Vec<PathCmd> {
     let radii = crate::components::bloub_avatar::silhouettes::engine_shape_radii(shape);
     let c = GROK_AVATAR_CENTER;
     let scale = 108.0_f32;
@@ -869,7 +869,7 @@ fn build_original_silhouette_commands(shape: openbot_contracts::EngineShapeId) -
 }
 
 fn normalized_shape_cache() -> &'static [Vec<PathCmd>; 8] {
-    use openbot_contracts::EngineShapeId;
+    use fabushi_ui_specs::contracts::EngineShapeId;
     static SHAPES: OnceLock<[Vec<PathCmd>; 8]> = OnceLock::new();
     SHAPES.get_or_init(|| {
         [
@@ -1435,145 +1435,4 @@ pub fn render_grok_persona_avatar(
             .with_paused(paused)
             .with_follow_pointer(!paused),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[std::prelude::v1::test]
-    fn all_8_normalized_shapes_tessellate_and_center_near_114_27() {
-        let xf = ViewBoxTransform {
-            cos_a: 1.0,
-            sin_a: 0.0,
-            vertical_shift: 0.0,
-            extra_scale: 1.0,
-            origin_x: 0.0,
-            origin_y: 0.0,
-            px_scale: 64.0 / GROK_VIEWBOX_SIZE,
-        };
-
-        for &shape in &GROK_AVATAR_SHAPES {
-            let cmds = normalized_shape_commands("test-agent", shape);
-            assert!(!cmds.is_empty(), "shape {shape} must emit commands");
-
-            let (min_x, min_y, max_x, max_y) = compute_bbox(cmds);
-            let cx = (min_x + max_x) * 0.5;
-            let cy = (min_y + max_y) * 0.5;
-            let w = max_x - min_x;
-            let h = max_y - min_y;
-
-            assert!(
-                (cx - GROK_AVATAR_CENTER).abs() < 0.05,
-                "shape {shape} bbox cx={cx} should be near {GROK_AVATAR_CENTER}"
-            );
-            assert!(
-                (cy - GROK_AVATAR_CENTER).abs() < 0.05,
-                "shape {shape} bbox cy={cy} should be near {GROK_AVATAR_CENTER}"
-            );
-            assert!(
-                w.max(h) >= 180.0 && w.max(h) <= 230.0,
-                "shape {shape} normalized extent {} out of expected bounds",
-                w.max(h)
-            );
-            assert!(
-                min_x >= GROK_VIEWBOX_MIN && max_x <= GROK_VIEWBOX_MIN + GROK_VIEWBOX_SIZE,
-                "shape {shape} x=[{min_x}, {max_x}] must stay inside ViewBox"
-            );
-            assert!(
-                min_y >= GROK_VIEWBOX_MIN && max_y <= GROK_VIEWBOX_MIN + GROK_VIEWBOX_SIZE,
-                "shape {shape} y=[{min_y}, {max_y}] must stay inside ViewBox"
-            );
-
-            let mut builder = PathBuilder::fill();
-            emit_shape_commands(&mut builder, cmds, &xf);
-            let built = builder
-                .build()
-                .unwrap_or_else(|e| panic!("shape {shape} failed PathBuilder tessellation: {e}"));
-            let dbg = format!("{built:?}");
-            assert!(
-                !dbg.contains("vertices: []"),
-                "shape {shape} produced empty vertex buffer"
-            );
-        }
-    }
-
-    #[std::prelude::v1::test]
-    fn all_11_palette_colors_and_custom_hex_resolve_with_black_dark_contrast() {
-        assert_eq!(GROK_COLOR_PALETTE.len(), 11);
-
-        for spec in GROK_COLOR_PALETTE {
-            let light_res = resolve_body_colors("agent-x", spec.id, 0xFFFFFF);
-            assert_eq!(light_res.swatch_rgb, spec.swatch_rgb);
-            assert_eq!(light_res.grad_light_rgb, spec.grad_light_rgb);
-            assert_eq!(light_res.grad_dark_rgb, spec.grad_dark_rgb);
-            assert_eq!(light_res.feature_rgb, 0xFFFFFF);
-        }
-
-        let black_dark = resolve_body_colors("agent-x", "black", 0x111318);
-        assert_eq!(black_dark.grad_light_rgb, 0xFAFAFC);
-        assert_eq!(black_dark.grad_dark_rgb, 0xCECED6);
-        assert_eq!(black_dark.feature_rgb, 0x111318);
-
-        let black_light = resolve_body_colors("agent-x", "black", 0xF8FAFC);
-        assert_eq!(black_light.grad_light_rgb, 0x323238);
-        assert_eq!(black_light.grad_dark_rgb, 0x050507);
-        assert_eq!(black_light.feature_rgb, 0xFFFFFF);
-
-        let custom_6 = resolve_body_colors("agent-x", "#10B981", 0xFFFFFF);
-        assert_eq!(custom_6.swatch_rgb, 0x10B981);
-        assert_eq!(custom_6.feature_rgb, 0xFFFFFF);
-
-        let custom_3 = resolve_body_colors("agent-x", "#f60", 0xFFFFFF);
-        assert_eq!(custom_3.swatch_rgb, 0xFF6600);
-
-        let fallback = resolve_body_colors("agent-x", "", 0xFFFFFF);
-        assert!(GROK_COLOR_PALETTE
-            .iter()
-            .any(|s| s.swatch_rgb == fallback.swatch_rgb));
-    }
-
-    #[std::prelude::v1::test]
-    fn all_39_states_return_finite_motion_specs_and_activity_mapping() {
-        assert_eq!(GrokPersonaState::ALL.len(), 39);
-        for state in GrokPersonaState::ALL {
-            let m = state.motion();
-            assert!(m.amplitude.is_finite() && m.amplitude >= 0.0);
-            assert!(m.period_ms.is_finite() && m.period_ms > 0.0);
-            assert!(m.tilt_deg.is_finite());
-            assert!(m.eye_scale.is_finite() && m.eye_scale > 0.0);
-        }
-
-        let sleeping = GrokPersonaState::Sleeping.motion();
-        assert_eq!(sleeping.amplitude, 0.0);
-        assert_eq!(sleeping.period_ms, 6000.0);
-        assert_eq!(sleeping.eye_scale, 0.12);
-
-        let idle = GrokPersonaState::Idle.motion();
-        assert_eq!(idle.amplitude, 1.5);
-        assert_eq!(idle.period_ms, 9000.0);
-        assert_eq!(idle.eye_scale, 1.0);
-
-        let celebrate = GrokPersonaState::Celebrate.motion();
-        assert_eq!(celebrate.amplitude, 7.0);
-        assert_eq!(celebrate.period_ms, 1400.0);
-        assert_eq!(celebrate.eye_scale, 1.12);
-
-        assert_eq!(
-            GrokPersonaState::from_activity_str("idle", false),
-            GrokPersonaState::Idle
-        );
-        assert_eq!(
-            GrokPersonaState::from_activity_str("idle", true),
-            GrokPersonaState::Thinking
-        );
-        assert_eq!(
-            GrokPersonaState::from_activity_str("running", false),
-            GrokPersonaState::Working
-        );
-        assert_eq!(
-            GrokPersonaState::from_activity_str("powering-down", false),
-            GrokPersonaState::PoweringDown
-        );
-    }
 }

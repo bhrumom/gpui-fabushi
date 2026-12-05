@@ -2,7 +2,7 @@
 
 use std::f64::consts::PI;
 
-use openbot_contracts::avatar::{
+use crate::contracts::avatar::{
     AgentStepActivity, AvatarHue, AvatarMood, BloubExpression, BloubShape, EngineShapeId,
     PlushState, PlushTransition, activity_mood_presentation, bloub_avatar_profile,
     plush_mood_presentation,

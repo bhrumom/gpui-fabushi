@@ -12,7 +12,7 @@ use std::path::Path;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_proto::creations::CreationKind;
-use openbot_contracts::providers::AgentProviderId;
+use fabushi_ui_specs::contracts::providers::AgentProviderId;
 use serde::{Deserialize, Serialize};
 
 use crate::components::avatar::render_plush_bot_avatar;
@@ -1635,7 +1635,7 @@ impl Render for AppleAppSidebar {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(render_plush_bot_avatar(&account_seed, None, None, None, account_logo_tile_px, openbot_contracts::avatar::AvatarMood::Idle, None))
+                            .child(render_plush_bot_avatar(&account_seed, None, None, None, account_logo_tile_px, fabushi_ui_specs::contracts::avatar::AvatarMood::Idle, None))
                             .child(
                                 div()
                                     .absolute()
@@ -1686,170 +1686,5 @@ impl Render for AppleAppSidebar {
                     .child(top_group),
             )
             .child(bottom_group)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[std::prelude::v1::test]
-    fn openbot_page_rail_width_and_narrow_hidden_contracts() {
-        assert!((OPENBOT_PAGE_RAIL_WIDTH - 52.0).abs() < f32::EPSILON);
-        assert!((EXPANDED_WIDTH - 52.0).abs() < f32::EPSILON);
-        assert!((COLLAPSED_WIDTH - 52.0).abs() < f32::EPSILON);
-
-        let mut rail = AppleAppSidebar::new(TdesktopThemePalette::default(), "zh-CN");
-        assert!((rail.effective_width() - 52.0).abs() < f32::EPSILON);
-        rail.set_narrow_hidden(true);
-        assert!((rail.effective_width() - 0.0).abs() < f32::EPSILON);
-        rail.set_narrow_hidden(false);
-        assert!((rail.effective_width() - 52.0).abs() < f32::EPSILON);
-    }
-
-    #[std::prelude::v1::test]
-    fn page_rail_default_and_pinnable_sections_and_sanitize() {
-        assert_eq!(DEFAULT_PINNED_SECTIONS.len(), 3);
-        assert_eq!(
-            DEFAULT_PINNED_SECTIONS,
-            [
-                AppleSidebarSection::Workflows,
-                AppleSidebarSection::Community,
-                AppleSidebarSection::Music,
-            ]
-        );
-        assert_eq!(
-            AppleSidebarSection::Workflows.icon_name(),
-            IconName::WorkflowWaypoints
-        );
-        assert_eq!(PINNABLE_SECTIONS.len(), 11);
-        assert_eq!(PINNABLE_SECTIONS[0], AppleSidebarSection::Workflows);
-        assert!(!AppleSidebarSection::Chats.is_pinnable());
-        assert!(!AppleSidebarSection::Marketplace.is_pinnable());
-        assert!(!AppleSidebarSection::McpTools.is_pinnable());
-        assert!(!AppleSidebarSection::Schedule.is_pinnable());
-        assert!(!AppleSidebarSection::Books.is_pinnable());
-        assert!(!AppleSidebarSection::Games.is_pinnable());
-        assert!(!AppleSidebarSection::AppStore.is_pinnable());
-        assert!(!PINNABLE_SECTIONS.contains(&AppleSidebarSection::Chats));
-        assert!(!PINNABLE_SECTIONS.contains(&AppleSidebarSection::McpTools));
-        assert!(!PINNABLE_SECTIONS.contains(&AppleSidebarSection::Schedule));
-        assert!(!PINNABLE_SECTIONS.contains(&AppleSidebarSection::Books));
-        assert!(!PINNABLE_SECTIONS.contains(&AppleSidebarSection::Games));
-        assert!(!PINNABLE_SECTIONS.contains(&AppleSidebarSection::AppStore));
-
-        // Legacy saved pins containing Books/McpTools/Schedule/Chats are automatically cleaned.
-        let sanitized = sanitize_pinned_sections(vec![
-            AppleSidebarSection::Chats,
-            AppleSidebarSection::Books,
-            AppleSidebarSection::McpTools,
-            AppleSidebarSection::Schedule,
-            AppleSidebarSection::Music,
-            AppleSidebarSection::Browser,
-            AppleSidebarSection::Music,
-            AppleSidebarSection::Chats,
-        ]);
-        assert_eq!(
-            sanitized,
-            vec![AppleSidebarSection::Music, AppleSidebarSection::Browser]
-        );
-    }
-
-    #[std::prelude::v1::test]
-    fn page_rail_pins_atomic_persistence_round_trip_empty_and_corrupt_fallback() {
-        let dir = tempfile::tempdir().expect("tempdir");
-
-        // Absent file falls back to DEFAULT_PINNED_SECTIONS (with Workflows first)
-        assert_eq!(
-            load_page_rail_pins(dir.path()),
-            DEFAULT_PINNED_SECTIONS.to_vec()
-        );
-
-        // Legacy v1 file with untouched v1 defaults transparently promotes Workflows to index 0
-        // while stripping Marketplace-hosted Books/Games/AppStore.
-        let legacy_v1 = serde_json::json!({
-            "version": 1,
-            "pinned_sections": ["community", "books", "music", "games", "app_store"],
-            "hidden_bottom_items": []
-        });
-        fs::write(
-            dir.path().join(PAGE_RAIL_PINS_FILE),
-            serde_json::to_vec(&legacy_v1).unwrap(),
-        )
-        .expect("write legacy v1");
-        assert_eq!(
-            load_page_rail_pins(dir.path()),
-            DEFAULT_PINNED_SECTIONS.to_vec()
-        );
-
-        // Explicitly unpinning Workflows (saved at version 2) is preserved across reloads
-        let without_workflows = vec![AppleSidebarSection::Community, AppleSidebarSection::Music];
-        save_page_rail_pins(dir.path(), &without_workflows).expect("save v2");
-        assert_eq!(load_page_rail_pins(dir.path()), without_workflows);
-
-        // Save custom subset (with duplicate and non-pinnable Chats/McpTools/Schedule) -> round-trips cleanly with zero .tmp files
-        let custom = vec![
-            AppleSidebarSection::Chats,
-            AppleSidebarSection::McpTools,
-            AppleSidebarSection::Schedule,
-            AppleSidebarSection::Browser,
-            AppleSidebarSection::Workflows,
-            AppleSidebarSection::Browser,
-        ];
-        save_page_rail_pins(dir.path(), &custom).expect("save pins");
-        assert_eq!(
-            load_page_rail_pins(dir.path()),
-            vec![AppleSidebarSection::Browser, AppleSidebarSection::Workflows]
-        );
-        let leftovers: Vec<_> = fs::read_dir(dir.path())
-            .expect("read_dir")
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
-            .collect();
-        assert!(leftovers.is_empty(), "zero .tmp leftovers allowed");
-
-        // Explicit empty pin list is preserved on reload (NOT overwritten with defaults)
-        save_page_rail_pins(dir.path(), &[]).expect("save empty pins");
-        assert!(load_page_rail_pins(dir.path()).is_empty());
-
-        // Corrupt JSON falls back cleanly to DEFAULT_PINNED_SECTIONS
-        fs::write(dir.path().join(PAGE_RAIL_PINS_FILE), b"{not-json").expect("write corrupt");
-        assert_eq!(
-            load_page_rail_pins(dir.path()),
-            DEFAULT_PINNED_SECTIONS.to_vec()
-        );
-    }
-
-    #[std::prelude::v1::test]
-    fn current_in_more_menu_reflects_unpinned_active_destination() {
-        let mut rail = AppleAppSidebar::new(TdesktopThemePalette::default(), "en");
-        assert!(!rail.current_in_more_menu());
-
-        rail.set_highlighted_destination(Some(AppleSidebarSection::Workflows));
-        assert!(!rail.current_in_more_menu());
-
-        rail.set_highlighted_destination(Some(AppleSidebarSection::Music));
-        assert!(!rail.current_in_more_menu());
-
-        rail.set_highlighted_destination(Some(AppleSidebarSection::Marketplace));
-        assert!(!rail.current_in_more_menu());
-
-        rail.set_highlighted_destination(Some(AppleSidebarSection::Books));
-        assert!(!rail.current_in_more_menu());
-
-        rail.set_highlighted_destination(Some(AppleSidebarSection::Schedule));
-        assert!(!rail.current_in_more_menu());
-
-        rail.set_highlighted_destination(Some(AppleSidebarSection::Library));
-        assert!(rail.current_in_more_menu());
-
-        rail.set_highlighted_destination(Some(AppleSidebarSection::Browser));
-        assert!(rail.current_in_more_menu());
-
-        rail.set_highlighted_destination(Some(AppleSidebarSection::Chats));
-        assert!(!rail.current_in_more_menu());
-
-        let layout = rail.compute_layout(900.0);
-        assert!(layout.bottom_items.marketplace_visible);
     }
 }

@@ -1,8 +1,5 @@
 use argon2::{
-    password_hash::{
-        rand_core::{OsRng, RngCore},
-        PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
-    },
+    password_hash::{ rand_core::{OsRng, RngCore}, PasswordHash, PasswordHasher, PasswordVerifier, SaltString, },
     Argon2,
 };
 use chrono::{DateTime, Duration, Utc};
@@ -53,9 +50,7 @@ pub fn generate_verification_code() -> String {
 }
 
 /// Computes SHA-256 hash for email verification challenge
-pub fn hash_verification_code(code: &str) -> String {
-    format!("{:x}", Sha256::digest(code.trim().as_bytes()))
-}
+pub fn hash_verification_code(code: &str) -> String { format!("{:x}", Sha256::digest(code.trim().as_bytes())) }
 
 /// Constant-time verification of candidate verification code against stored SHA-256 hash
 pub fn verify_verification_code(candidate_code: &str, stored_hash: &str) -> bool {
@@ -71,34 +66,22 @@ pub const MAX_PASSWORD_BYTES: usize = 1024;
 
 /// Computes an Argon2id password hash with a random 16-byte salt in PHC string format
 pub fn hash_password(password: &str) -> Result<String, AuthError> {
-    if password.trim().is_empty() {
-        return Err(AuthError::InvalidCredentials("Password cannot be empty".into()));
-    }
+    if password.trim().is_empty() { return Err(AuthError::InvalidCredentials("Password cannot be empty".into())); }
     if password.as_bytes().len() > MAX_PASSWORD_BYTES {
-        return Err(AuthError::InvalidCredentials(
-            "password must not exceed 1024 bytes".into(),
-        ));
+        return Err(AuthError::InvalidCredentials("password must not exceed 1024 bytes".into(),));
     }
     let salt = SaltString::generate(&mut OsRng);
     let argon2 = Argon2::default();
-    let hash = argon2
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|e| AuthError::PasswordHashing(e.to_string()))?
-        .to_string();
+    let hash = argon2.hash_password(password.as_bytes(), &salt)
+        .map_err(|e| AuthError::PasswordHashing(e.to_string()))?.to_string();
     Ok(hash)
 }
 
 /// Verifies a password against an Argon2id PHC hash string using constant-time verification
 pub fn verify_password(password: &str, hash_str: &str) -> bool {
-    if password.as_bytes().len() > MAX_PASSWORD_BYTES {
-        return false;
-    }
-    let Ok(parsed_hash) = PasswordHash::new(hash_str) else {
-        return false;
-    };
-    Argon2::default()
-        .verify_password(password.as_bytes(), &parsed_hash)
-        .is_ok()
+    if password.as_bytes().len() > MAX_PASSWORD_BYTES { return false; }
+    let Ok(parsed_hash) = PasswordHash::new(hash_str) else { return false; };
+    Argon2::default().verify_password(password.as_bytes(), &parsed_hash).is_ok()
 }
 
 /// SessionManager manages active user sessions, constant-time token verification,
@@ -119,10 +102,8 @@ pub struct SessionManager {
 impl std::fmt::Debug for SessionManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionManager")
-            .field("sessions_count", &self.sessions.read().len())
-            .field("users_count", &self.users.read().len())
-            .field("next_user_id", &self.next_user_id.load(Ordering::Relaxed))
-            .finish()
+            .field("sessions_count", &self.sessions.read().len()).field("users_count", &self.users.read().len())
+            .field("next_user_id", &self.next_user_id.load(Ordering::Relaxed)).finish()
     }
 }
 
@@ -143,9 +124,7 @@ impl Default for SessionManager {
 }
 
 impl SessionManager {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub fn new() -> Self { Self::default() }
 
     /// Attach a disconnect notifier callback to receive revocation signals
     pub fn set_disconnect_notifier(&self, notifier: DisconnectNotifier) {
@@ -164,15 +143,11 @@ impl SessionManager {
     /// Sets next user id monotonically to avoid primary key collisions with SQLite
     pub fn set_next_user_id(&self, next_id: u64) {
         let current = self.next_user_id.load(Ordering::Relaxed);
-        if next_id > current {
-            self.next_user_id.store(next_id, Ordering::SeqCst);
-        }
+        if next_id > current { self.next_user_id.store(next_id, Ordering::SeqCst); }
     }
 
     /// Allocates a fresh unique monotonically increasing UserId
-    pub fn allocate_user_id(&self) -> UserId {
-        UserId(self.next_user_id.fetch_add(1, Ordering::SeqCst))
-    }
+    pub fn allocate_user_id(&self) -> UserId { UserId(self.next_user_id.fetch_add(1, Ordering::SeqCst)) }
 
     /// Register a new user account with Argon2id password hashing and return an initial session
     pub fn register(
@@ -184,20 +159,14 @@ impl SessionManager {
         device_name: &str,
     ) -> Result<(UserRecord, SessionToken, String), AuthError> {
         let username_key = username.trim().to_lowercase();
-        if username_key.is_empty() {
-            return Err(AuthError::InvalidCredentials("Username cannot be empty".into()));
-        }
+        if username_key.is_empty() { return Err(AuthError::InvalidCredentials("Username cannot be empty".into())); }
         if username.trim().chars().count() > MAX_USERNAME_CHARS {
-            return Err(AuthError::InvalidCredentials(
-                "username must be 1..=128 characters".into(),
-            ));
+            return Err(AuthError::InvalidCredentials("username must be 1..=128 characters".into(),));
         }
 
         {
             let index = self.username_index.read();
-            if index.contains_key(&username_key) {
-                return Err(AuthError::UserAlreadyExists(username.to_string()));
-            }
+            if index.contains_key(&username_key) { return Err(AuthError::UserAlreadyExists(username.to_string())); }
         }
 
         let password_hash = hash_password(password)?;
@@ -239,9 +208,7 @@ impl SessionManager {
         if email_key.is_empty() || !email_key.contains('@') {
             return Err(AuthError::InvalidCredentials("Invalid email address".into()));
         }
-        if username_key.is_empty() {
-            return Err(AuthError::InvalidCredentials("Username cannot be empty".into()));
-        }
+        if username_key.is_empty() { return Err(AuthError::InvalidCredentials("Username cannot be empty".into())); }
 
         if self.email_index.read().contains_key(&email_key) {
             return Err(AuthError::UserAlreadyExists(format!("Email already registered: {}", email)));
@@ -314,13 +281,8 @@ impl SessionManager {
     pub fn restore_alipay_user(&self, alipay_user_id: &str, user: UserRecord) {
         let alipay_key = alipay_user_id.trim().to_string();
         let user_id = user.user_id;
-        self.generation_fences
-            .write()
-            .entry(user_id)
-            .or_insert_with(|| Arc::new(GenerationFence::new(1)));
-        self.username_index
-            .write()
-            .insert(user.username.to_lowercase(), user_id);
+        self.generation_fences.write().entry(user_id).or_insert_with(|| Arc::new(GenerationFence::new(1)));
+        self.username_index.write().insert(user.username.to_lowercase(), user_id);
         self.users.write().insert(user_id, user);
         self.alipay_index.write().insert(alipay_key, user_id);
     }
@@ -331,11 +293,6 @@ impl SessionManager {
         self.get_user(user_id)
     }
 
-    pub fn get_user_by_alipay_user_id(&self, alipay_user_id: &str) -> Option<UserRecord> {
-        let key = alipay_user_id.trim();
-        let user_id = self.alipay_index.read().get(key).copied()?;
-        self.get_user(user_id)
-    }
 
     /// Authenticate a user by username and password via Argon2id, creating a new device session
     pub fn login(
@@ -347,17 +304,13 @@ impl SessionManager {
         let username_key = username.trim().to_lowercase();
         let user_id = {
             let index = self.username_index.read();
-            index
-                .get(&username_key)
-                .copied()
+            index.get(&username_key).copied()
                 .ok_or_else(|| AuthError::InvalidCredentials("Invalid username or password".into()))?
         };
 
         let user = {
             let users = self.users.read();
-            users
-                .get(&user_id)
-                .cloned()
+            users.get(&user_id).cloned()
                 .ok_or_else(|| AuthError::InvalidCredentials("Invalid username or password".into()))?
         };
 
@@ -371,12 +324,7 @@ impl SessionManager {
     }
 
     /// Create and register a new session token for a user
-    pub fn create_session(
-        &self,
-        user_id: UserId,
-        device_name: &str,
-        ttl: Duration,
-    ) -> (SessionToken, String) {
+    pub fn create_session(&self, user_id: UserId, device_name: &str, ttl: Duration) -> (SessionToken, String) {
         let session_id = format!("sess_{}", Uuid::new_v4().simple());
         let raw_secret = format!("{}_{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let raw_token = format!("{}.{}", session_id, raw_secret);
@@ -406,37 +354,24 @@ impl SessionManager {
     /// Get or create GenerationFence for a user
     pub fn get_or_create_fence(&self, user_id: UserId) -> Arc<GenerationFence> {
         let mut fences = self.generation_fences.write();
-        fences
-            .entry(user_id)
-            .or_insert_with(|| Arc::new(GenerationFence::new(1)))
-            .clone()
+        fences.entry(user_id).or_insert_with(|| Arc::new(GenerationFence::new(1))).clone()
     }
 
     /// Constant-time verification of candidate token (requires "session_id.secret" and verifies token secret hash)
     pub fn verify_token(&self, candidate: &str) -> Option<SessionToken> {
         let candidate = candidate.trim();
-        if candidate.is_empty() {
-            return None;
-        }
+        if candidate.is_empty() { return None; }
 
         // Require formatted "session_id.secret" and verify token secret hash
         if let Some((session_id, raw_secret)) = candidate.split_once('.') {
-            if raw_secret.contains('.') {
-                return None;
-            }
+            if raw_secret.contains('.') { return None; }
             let session = self.sessions.read().get(session_id).cloned()?;
-            if !session.is_valid() {
-                return None;
-            }
-            if !session.verify_raw_token(raw_secret) {
-                return None;
-            }
+            if !session.is_valid() { return None; }
+            if !session.verify_raw_token(raw_secret) { return None; }
             // Verify generation fence
             let fence = self.get_or_create_fence(session.user_id);
             let sess_gen = self.session_generation.read().get(session_id).copied().unwrap_or(1);
-            if !fence.is_valid(sess_gen) {
-                return None;
-            }
+            if !fence.is_valid(sess_gen) { return None; }
             return Some(session);
         }
 
@@ -451,27 +386,6 @@ impl SessionManager {
         Some(session)
     }
 
-    /// Revoke all active sessions for a user, bump generation fence, and signal WebSocket disconnection
-    pub fn revoke_user_sessions(&self, user_id: UserId) {
-        let mut sessions = self.sessions.write();
-        let mut generations = self.session_generation.write();
-
-        sessions.retain(|sid, s| {
-            if s.user_id == user_id {
-                generations.remove(sid);
-                false
-            } else {
-                true
-            }
-        });
-
-        let fence = self.get_or_create_fence(user_id);
-        fence.bump();
-
-        if let Some(notifier) = &*self.disconnect_notifier.read() {
-            notifier(user_id);
-        }
-    }
 
     /// Insert a pre-existing session token directly
     pub fn insert(&self, token: SessionToken) {
@@ -483,24 +397,16 @@ impl SessionManager {
     }
 
     /// Get a session token by session_id without verification
-    pub fn get(&self, session_id: &str) -> Option<SessionToken> {
-        self.sessions.read().get(session_id).cloned()
-    }
+    pub fn get(&self, session_id: &str) -> Option<SessionToken> { self.sessions.read().get(session_id).cloned() }
 
     /// List active, non-expired sessions for a user
     pub fn list_user_sessions(&self, user_id: UserId) -> Vec<SessionToken> {
         let sessions = self.sessions.read();
-        sessions
-            .values()
-            .filter(|s| s.user_id == user_id && s.is_valid())
-            .cloned()
-            .collect()
+        sessions.values().filter(|s| s.user_id == user_id && s.is_valid()).cloned().collect()
     }
 
     /// Look up user by UserId
-    pub fn get_user(&self, user_id: UserId) -> Option<UserRecord> {
-        self.users.read().get(&user_id).cloned()
-    }
+    pub fn get_user(&self, user_id: UserId) -> Option<UserRecord> { self.users.read().get(&user_id).cloned() }
 
     /// Look up user by username
     pub fn get_user_by_username(&self, username: &str) -> Option<UserRecord> {
@@ -511,13 +417,9 @@ impl SessionManager {
 
     /// Updates cached password hash for an existing in-memory user record (e.g. after Split-Key upgrade/change).
     pub fn update_password_hash(&self, user_id: UserId, new_hash: String) {
-        if let Some(rec) = self.users.write().get_mut(&user_id) {
-            rec.password_hash = new_hash;
-        }
+        if let Some(rec) = self.users.write().get_mut(&user_id) { rec.password_hash = new_hash; }
     }
 
     /// Total count of active sessions
-    pub fn session_count(&self) -> usize {
-        self.sessions.read().len()
-    }
+    pub fn session_count(&self) -> usize { self.sessions.read().len() }
 }

@@ -898,9 +898,7 @@ pub struct ForumTopicRecord {
 impl ForumTopicRecord {
     pub const GENERAL_TOPIC_ID: i64 = 1;
 
-    pub fn is_general(&self) -> bool {
-        self.topic_id.0 == Self::GENERAL_TOPIC_ID
-    }
+    pub fn is_general(&self) -> bool { self.topic_id.0 == Self::GENERAL_TOPIC_ID }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

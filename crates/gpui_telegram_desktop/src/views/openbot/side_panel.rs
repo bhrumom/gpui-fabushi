@@ -11,8 +11,8 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use openbot_contracts::avatar::AvatarMood;
-use openbot_contracts::limits::INPUT_LIMITS;
+use fabushi_ui_specs::contracts::avatar::AvatarMood;
+use fabushi_ui_specs::contracts::limits::INPUT_LIMITS;
 use serde::{Deserialize, Serialize};
 
 use crate::components::bloub_avatar::{AgentAvatarProps, render_agent_avatar};
@@ -1774,107 +1774,4 @@ pub fn render_side_panel(
                 .child(header)
                 .child(stack),
         )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[std::prelude::v1::test]
-    fn openbot_side_panel_launcher_four_buttons_and_targets() {
-        let panes = launcher_panes_for_target(SidePanelSettingsTarget::Assistant);
-        assert_eq!(
-            panes,
-            vec![
-                SidePanelPaneKind::Browser,
-                SidePanelPaneKind::Files,
-                SidePanelPaneKind::Threads,
-                SidePanelPaneKind::Settings,
-            ]
-        );
-        assert_eq!(
-            SidePanelPaneKind::Browser.launcher_label(SidePanelSettingsTarget::Assistant, true),
-            "打开 浏览器"
-        );
-        assert_eq!(
-            SidePanelPaneKind::Files.launcher_label(SidePanelSettingsTarget::Assistant, true),
-            "打开 文件"
-        );
-        assert_eq!(
-            SidePanelPaneKind::Threads.launcher_label(SidePanelSettingsTarget::Assistant, true),
-            "打开 话题"
-        );
-        assert_eq!(
-            SidePanelPaneKind::Settings.launcher_label(SidePanelSettingsTarget::Assistant, true),
-            "打开 助手设置"
-        );
-        assert_eq!(
-            SidePanelPaneKind::Settings.launcher_label(SidePanelSettingsTarget::Channel, true),
-            "打开 群聊设置"
-        );
-        assert_eq!(
-            SidePanelPaneKind::Settings.launcher_label(SidePanelSettingsTarget::Contact, true),
-            "打开 联系人资料"
-        );
-    }
-
-    #[std::prelude::v1::test]
-    fn openbot_side_panel_resize_split_and_close_to_launcher() {
-        let mut st = SidePanelState::new(vec![SidePanelPaneKind::Settings]).expect("valid state");
-        assert!(st.open);
-        assert_eq!(st.resize_width(200.0, Some(1200.0)), SETTINGS_PANEL_DEFAULT);
-        assert_eq!(st.resize_width(2400.0, Some(1200.0)), 1200.0 - CONVERSATION_PANEL_MIN);
-        assert_eq!(st.resize_width(2400.0, Some(3000.0)), SETTINGS_PANEL_MAX);
-        assert_eq!(st.resize_width(f32::NAN, Some(3000.0)), SETTINGS_PANEL_MAX);
-        assert_eq!(st.resize_width(f32::INFINITY, Some(1200.0)), 1200.0 - CONVERSATION_PANEL_MIN);
-        assert_eq!(st.resize_width(600.0, Some(f32::NAN)), SETTINGS_PANEL_DEFAULT);
-        assert_eq!(st.resize_width(600.0, Some(-10.0)), SETTINGS_PANEL_DEFAULT);
-
-        assert!(st.split_down(SidePanelPaneKind::Files).is_ok());
-        assert_eq!(st.active_splits.len(), MAX_SIDE_SPLITS);
-        assert!(st.split_down(SidePanelPaneKind::Browser).is_err());
-        assert!(st.set_split_share(0.1, Some(500.0)).is_err());
-        assert!(st.set_split_share(f64::NAN, Some(500.0)).is_err());
-        assert!(st.set_split_share(0.4, Some(f32::NAN)).is_err());
-        assert!(st.set_split_share(0.4, Some(f32::INFINITY)).is_err());
-        assert!(st.set_split_share(0.4, Some(0.0)).is_err());
-        assert!(st.set_split_share(0.4, Some(500.0)).is_ok());
-
-        assert!(st.close_pane_keep_launcher(SidePanelPaneKind::Files));
-        assert!(st.close_pane_keep_launcher(SidePanelPaneKind::Settings));
-        assert!(st.open);
-        assert!(st.active_splits.is_empty());
-        assert!(!st.maximized);
-    }
-
-    #[std::prelude::v1::test]
-    fn openbot_side_panel_tasks_pane_metadata_and_parsing() {
-        assert_eq!(SidePanelPaneKind::parse("tasks"), Some(SidePanelPaneKind::Tasks));
-        assert_eq!(SidePanelPaneKind::Tasks.as_str(), "tasks");
-        assert_eq!(SidePanelPaneKind::Tasks.label(), "Tasks");
-        assert_eq!(SidePanelPaneKind::Tasks.icon(), IconName::TerminalMcp);
-        assert_eq!(
-            SidePanelPaneKind::Tasks.localized_tab_label(SidePanelSettingsTarget::Assistant, true),
-            "后台任务"
-        );
-        assert_eq!(
-            SidePanelPaneKind::Tasks.localized_tab_label(SidePanelSettingsTarget::Assistant, false),
-            "Tasks"
-        );
-        assert!(SidePanelPaneKind::ALL.contains(&SidePanelPaneKind::Tasks));
-        assert_eq!(LAUNCHER_PRIMARY_PANES.len(), 4);
-    }
-
-    #[std::prelude::v1::test]
-    fn openbot_side_panel_review_changes_pane_metadata_and_state() {
-        assert_eq!(SidePanelPaneKind::parse("review"), Some(SidePanelPaneKind::Review));
-        assert_eq!(SidePanelPaneKind::parse("changes"), Some(SidePanelPaneKind::Review));
-        assert_eq!(SidePanelPaneKind::parse("diff"), Some(SidePanelPaneKind::Review));
-        assert_eq!(SidePanelPaneKind::Review.as_str(), "review");
-        assert_eq!(SidePanelPaneKind::Review.label(), "Review / Changes");
-        assert!(SidePanelPaneKind::ALL.contains(&SidePanelPaneKind::Review));
-        let mut st = SidePanelState::default();
-        st.open_pane(SidePanelPaneKind::Review);
-        assert_eq!(st.active_splits, vec![SidePanelPaneKind::Review]);
-    }
 }

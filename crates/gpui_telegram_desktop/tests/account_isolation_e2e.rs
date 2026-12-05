@@ -26,9 +26,9 @@ use gpui_telegram_desktop::views::apple_sidebar::{
 use gpui_telegram_desktop::views::browser::{BrowserWorkspace, BrowserWorkspaceConfig};
 use gpui_telegram_desktop::views::shell::AppShell;
 use gpui_telegram_proto::ws::frames::WsServerFrame;
-use openbot_contracts::workflows::WorkflowGraph;
-use openbot_runtime::OpenBotHostRuntime;
-use openbot_runtime::platform::workflows::WorkflowSaveRequest;
+use fabushi_ui_specs::contracts::workflows::WorkflowGraph;
+use gpui_telegram_desktop::views::app_shell::bot_fusion_runtime::FabushiBotFusionRuntime;
+use gpui_telegram_desktop::views::app_shell::bot_fusion_runtime::WorkflowSaveRequest;
 
 fn make_chat(chat_id: u64, title: &str) -> ChatSummary {
     serde_json::from_value(serde_json::json!({
@@ -161,7 +161,7 @@ fn test_desktop_account_storage_layout_hermetic_sandboxes_and_owner_verified_leg
     )
     .expect("save legacy session");
 
-    let legacy_openbot = OpenBotHostRuntime::open(&root.join("openbot")).expect("legacy openbot");
+    let legacy_openbot = FabushiBotFusionRuntime::open(&root.join("openbot")).expect("legacy openbot");
     legacy_openbot
         .workflows()
         .save_workflow(WorkflowSaveRequest {
@@ -201,9 +201,9 @@ fn test_desktop_account_storage_layout_hermetic_sandboxes_and_owner_verified_leg
     assert!(dir_a.join("orca").join("marker.txt").exists());
     assert_eq!(load_page_rail_pins(&dir_a), vec![AppleSidebarSection::Workflows]);
 
-    let rt_a = OpenBotHostRuntime::open(&dir_a.join("openbot")).expect("open migrated openbot A");
+    let rt_a = FabushiBotFusionRuntime::open(&dir_a.join("openbot")).expect("open migrated openbot A");
     assert_eq!(rt_a.workflows().list_workflows().unwrap().len(), 1);
-    let rt_b = OpenBotHostRuntime::open(&dir_b.join("openbot")).expect("open isolated openbot B");
+    let rt_b = FabushiBotFusionRuntime::open(&dir_b.join("openbot")).expect("open isolated openbot B");
     assert!(rt_b.workflows().list_workflows().unwrap().is_empty());
 
     // Multi-account registry persistence: save A & B, deactivate, switch, remove A while preserving B

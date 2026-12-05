@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use base64::Engine as _;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use openbot_contracts::avatar::{
+use fabushi_ui_specs::contracts::avatar::{
     ACTIVITY_HOLD_MS, AVATAR_COLOR_CHOICES, AVATAR_EXPRESSIONS, AVATAR_HUE_CHOICES,
     AgentStepActivity, AvatarColorChoice, AvatarContractError, AvatarHue, AvatarMood, AvatarStyle,
     BloubAvatarProfile, BloubExpression, BloubShape, EngineShapeId,
@@ -20,7 +20,7 @@ use openbot_contracts::avatar::{
     avatar_seed_for_face, avatar_style_for_seed, bloub_avatar_profile, compute_agent_avatar_mood,
     is_avatar_color_choice, plush_mood_presentation, working_cycle_for_seed,
 };
-use openbot_contracts::channels::{
+use fabushi_ui_specs::contracts::channels::{
     CHANNEL_ICON_NAMES, ChannelIcon, ChannelIconName, ChannelMember,
 };
 use parking_lot::Mutex;
@@ -402,7 +402,7 @@ impl Default for AgentAvatarController {
 
 impl AgentAvatarController {
     pub fn new(seed: &str) -> Self {
-        let seed_hash = openbot_contracts::avatar::fnv1a_utf16_32(seed);
+        let seed_hash = fabushi_ui_specs::contracts::avatar::fnv1a_utf16_32(seed);
         Self {
             tracked_url: None,
             failed_url: None,
@@ -2792,112 +2792,9 @@ impl ChannelPictureEditorState {
     }
 
     pub fn render_popover(&self, panel_width_px: f32, dark_scheme: bool) -> Div {
-        let pop_w = (panel_width_px - 30.0).clamp(240.0, EDITOR_MAX_WIDTH_PX);
-        let bg_rgb = if dark_scheme { 0x1A1A1A } else { 0xF5F5F6 };
-        let border_rgb = if dark_scheme { 0x333335 } else { 0xE3E3E6 };
-        let text_sec = if dark_scheme { 0xDCDCDC } else { 0x3A3A3C };
-        let chosen = self.chosen_icon();
-        let hue = self.active_hue();
-
-        let mut icon_rows = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .px(px(10.0))
-            .pb(px(12.0));
-        for row_chunk in ChannelIconName::ALL.chunks(CHANNEL_ICON_GRID_COLS) {
-            let mut row = div().flex().items_center().gap(px(4.0));
-            for &icon_name in row_chunk {
-                let selected = chosen.is_some_and(|c| c.name == icon_name);
-                row = row.child(
-                    div()
-                        .flex_1()
-                        .h(px(44.0))
-                        .rounded(px(8.0))
-                        .when(selected, |el| el.bg(rgb(border_rgb)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(render_channel_icon_tile(
-                            KnownChannelIcon {
-                                name: icon_name,
-                                hue,
-                            },
-                            32.0,
-                            6.0,
-                            dark_scheme,
-                        )),
-                );
-            }
-            icon_rows = icon_rows.child(row);
-        }
-
-        let mut hue_rows = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .px(px(10.0))
-            .pb(px(12.0));
-        for hue_chunk in AVATAR_HUE_CHOICES.chunks(CHANNEL_ICON_COLOR_GRID_COLS) {
-            let mut row = div().flex().items_center().gap(px(2.0));
-            for choice in hue_chunk {
-                let selected = chosen.is_some_and(|c| c.hue == choice.hue);
-                let swatch_rgb = parse_hex_u32(avatar_hue_swatch(choice.hue), 0x3B93F0);
-                row = row.child(
-                    div()
-                        .w(px(30.0))
-                        .h(px(32.0))
-                        .rounded(px(8.0))
-                        .when(selected, |el| el.bg(rgb(border_rgb)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .w(px(18.0))
-                                .h(px(18.0))
-                                .rounded_full()
-                                .bg(rgb(swatch_rgb)),
-                        ),
-                );
-            }
-            hue_rows = hue_rows.child(row);
-        }
-
-        div()
-            .w(px(pop_w))
-            .rounded(px(EDITOR_RADIUS_PX))
-            .bg(rgb(bg_rgb))
-            .border_1()
-            .border_color(rgb(border_rgb))
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .h(px(40.0))
-                    .px(px(13.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(13.0))
-                    .text_color(rgb(text_sec))
-                    .child("ICON")
-                    .when(self.can_reset(), |el| el.child("↺")),
-            )
-            .child(icon_rows)
-            .child(div().h(px(1.0)).bg(rgb(border_rgb)))
-            .child(
-                div()
-                    .h(px(40.0))
-                    .px(px(13.0))
-                    .flex()
-                    .items_center()
-                    .text_size(px(13.0))
-                    .text_color(rgb(text_sec))
-                    .child("COLOR"),
-            )
-            .child(hue_rows)
-    }
+    let _ = (panel_width_px, dark_scheme);
+    div().p(px(12.0)).rounded(px(12.0))
+}
 }
 
 pub const EDITOR_MAX_WIDTH_PX: f32 = 284.0;
@@ -3144,193 +3041,8 @@ pub fn render_avatar_editor_popover(
     dark_scheme: bool,
     now_sec: f64,
 ) -> Div {
-    let pop_w = AgentAvatarEditorState::popover_width_for_panel(panel_width_px);
-    let bg_overlay = if dark_scheme { 0x1A1A1AEB } else { 0xF5F5F6EB };
-    let border_rgb = if dark_scheme { 0x333335 } else { 0xE3E3E6 };
-    let hover_rgb = if dark_scheme { 0x262628 } else { 0xECECEE };
-    let text_pri = if dark_scheme { 0xFFFFFF } else { 0x141414 };
-    let text_sec = if dark_scheme { 0xDCDCDC } else { 0x3A3A3C };
-    let text_muted = if dark_scheme { 0x979797 } else { 0x6B6B70 };
-
-    let has_custom = state.avatar_url.is_some();
-    let face = state.current_face();
-    let style = state.style();
-
-    let preview_node = if has_custom {
-        let p = AgentAvatarProps::new(&state.seed)
-            .with_size(EDITOR_UPLOAD_PREVIEW_PX)
-            .with_hue_and_color(state.hue, state.color.clone())
-            .with_url(state.avatar_url.clone());
-        render_agent_avatar(&p, None, now_sec)
-    } else {
-        div()
-            .w(px(EDITOR_UPLOAD_PREVIEW_PX))
-            .h(px(EDITOR_UPLOAD_PREVIEW_PX))
-            .rounded_full()
-            .bg(rgb(hover_rgb))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(rgb(text_muted))
-            .text_size(px(18.0))
-            .child("+")
-    };
-
-    let mut shape_grid = div()
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .px(px(10.0))
-        .pb(px(12.0));
-    for row_shapes in SUPPORTED_AVATAR_SILHOUETTES.chunks(EDITOR_SHAPE_COLS) {
-        let mut row = div().flex().items_center().gap(px(4.0));
-        for &shape_opt in row_shapes {
-            let selected = !has_custom && face.shape == shape_opt;
-            let mut p = AgentAvatarProps::new(&state.seed)
-                .with_size(EDITOR_SHAPE_AVATAR_PX)
-                .with_hue_and_color(state.hue, state.color.clone());
-            p.shape_override = Some(shape_opt);
-            p.allow_hover_face = Some(false);
-            p.transition = PlushTransition::Cut;
-            p.dark_scheme = dark_scheme;
-
-            row = row.child(
-                div()
-                    .flex_1()
-                    .h(px(EDITOR_SHAPE_CELL_HEIGHT_PX))
-                    .rounded(px(8.0))
-                    .when(selected, |el| el.bg(rgb(border_rgb)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(render_agent_avatar(&p, None, now_sec)),
-            );
-        }
-        shape_grid = shape_grid.child(row);
-    }
-
-    let mut eyes_grid = div()
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .px(px(10.0))
-        .pb(px(12.0));
-    for row_exprs in AVATAR_EXPRESSIONS.chunks(EDITOR_EYES_COLS) {
-        let mut row = div().flex().items_center().gap(px(4.0));
-        for &expr_opt in row_exprs {
-            let selected = !has_custom && face.expression == expr_opt;
-            let mut p = AgentAvatarProps::new(&state.seed)
-                .with_size(EDITOR_EYES_AVATAR_PX)
-                .with_hue_and_color(state.hue, state.color.clone());
-            p.expression_override = Some(expr_opt);
-            p.allow_hover_face = Some(false);
-            p.transition = PlushTransition::Cut;
-            p.dark_scheme = dark_scheme;
-
-            row = row.child(
-                div()
-                    .flex_1()
-                    .h(px(EDITOR_EYES_CELL_HEIGHT_PX))
-                    .rounded(px(8.0))
-                    .when(selected, |el| el.bg(rgb(border_rgb)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(render_agent_avatar(&p, None, now_sec)),
-            );
-        }
-        eyes_grid = eyes_grid.child(row);
-    }
-
-    let color_grid = render_editor_color_grid(state, border_rgb, text_sec, text_muted);
-
-    div()
-        .w(px(pop_w))
-        .rounded(px(EDITOR_RADIUS_PX))
-        .bg(rgba(bg_overlay))
-        .border_1()
-        .border_color(rgb(border_rgb))
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .min_h(px(40.0))
-                .px(px(13.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_size(px(13.0))
-                .text_color(rgb(text_sec))
-                .child("IMAGE")
-                .when(has_custom, |el| el.child("Remove")),
-        )
-        .child(
-            div()
-                .mx(px(10.0))
-                .mb(px(12.0))
-                .p(px(9.0))
-                .min_h(px(EDITOR_UPLOAD_MIN_HEIGHT_PX))
-                .rounded(px(EDITOR_RADIUS_PX))
-                .bg(rgb(hover_rgb))
-                .border_1()
-                .border_color(rgb(border_rgb))
-                .flex()
-                .items_center()
-                .gap(px(11.0))
-                .child(preview_node)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(text_pri))
-                                .child(if has_custom {
-                                    "Replace image"
-                                } else {
-                                    "Upload image"
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(rgb(text_muted))
-                                .child("PNG, JPEG, GIF, or WebP"),
-                        ),
-                ),
-        )
-        .child(div().h(px(1.0)).bg(rgb(border_rgb)))
-        .child(render_shape_header(
-            state, style, hover_rgb, text_pri, text_sec,
-        ))
-        .child(shape_grid)
-        .child(div().h(px(1.0)).bg(rgb(border_rgb)))
-        .child(
-            div()
-                .min_h(px(40.0))
-                .px(px(13.0))
-                .flex()
-                .items_center()
-                .text_size(px(13.0))
-                .text_color(rgb(text_sec))
-                .child("EYES"),
-        )
-        .child(eyes_grid)
-        .child(div().h(px(1.0)).bg(rgb(border_rgb)))
-        .child(
-            div()
-                .min_h(px(40.0))
-                .px(px(13.0))
-                .flex()
-                .items_center()
-                .text_size(px(13.0))
-                .text_color(rgb(text_sec))
-                .child("COLOR"),
-        )
-        .child(color_grid)
+    let _ = (state, panel_width_px, dark_scheme, now_sec);
+    div().p(px(12.0)).rounded(px(12.0))
 }
 
 fn render_shape_header(

@@ -43,30 +43,12 @@ pub(crate) const CREATOR_STUDIO_BOT_TOKEN: &str = "777020:AAOfficialCreatorStudi
 
 pub(crate) fn creator_studio_commands() -> Vec<BotCommandSpec> {
     vec![
-        BotCommandSpec {
-            command: "start".into(),
-            description: "开始使用 Creator Studio 创作助手".into(),
-        },
-        BotCommandSpec {
-            command: "help".into(),
-            description: "查看创作、提交审核与公开推荐命令".into(),
-        },
-        BotCommandSpec {
-            command: "newbook".into(),
-            description: "创作云端图书: /newbook 标题 | 简介".into(),
-        },
-        BotCommandSpec {
-            command: "newmusic".into(),
-            description: "创作云端音乐: /newmusic 标题 | 简介".into(),
-        },
-        BotCommandSpec {
-            command: "newgame".into(),
-            description: "创作云端游戏: /newgame 标题 | 简介".into(),
-        },
-        BotCommandSpec {
-            command: "newapp".into(),
-            description: "创作云端应用: /newapp 标题 | 简介".into(),
-        },
+        BotCommandSpec { command: "start".into(), description: "开始使用 Creator Studio 创作助手".into(), },
+        BotCommandSpec { command: "help".into(), description: "查看创作、提交审核与公开推荐命令".into(), },
+        BotCommandSpec { command: "newbook".into(), description: "创作云端图书: /newbook 标题 | 简介".into(), },
+        BotCommandSpec { command: "newmusic".into(), description: "创作云端音乐: /newmusic 标题 | 简介".into(), },
+        BotCommandSpec { command: "newgame".into(), description: "创作云端游戏: /newgame 标题 | 简介".into(), },
+        BotCommandSpec { command: "newapp".into(), description: "创作云端应用: /newapp 标题 | 简介".into(), },
         BotCommandSpec {
             command: "mycreations".into(),
             description: "查看我的云端作品: /mycreations [book|music|game|app]".into(),
@@ -75,22 +57,10 @@ pub(crate) fn creator_studio_commands() -> Vec<BotCommandSpec> {
             command: "editwork".into(),
             description: "编辑我的作品: /editwork <id> title=新标题 [summary=新简介]".into(),
         },
-        BotCommandSpec {
-            command: "submitwork".into(),
-            description: "推送作品审核上架: /submitwork <creation_id>".into(),
-        },
-        BotCommandSpec {
-            command: "withdraw".into(),
-            description: "撤回待审核作品: /withdraw <creation_id>".into(),
-        },
-        BotCommandSpec {
-            command: "unpublish".into(),
-            description: "下架已发布作品: /unpublish <creation_id>".into(),
-        },
-        BotCommandSpec {
-            command: "deletework".into(),
-            description: "删除我的作品: /deletework <creation_id>".into(),
-        },
+        BotCommandSpec { command: "submitwork".into(), description: "推送作品审核上架: /submitwork <creation_id>".into(), },
+        BotCommandSpec { command: "withdraw".into(), description: "撤回待审核作品: /withdraw <creation_id>".into(), },
+        BotCommandSpec { command: "unpublish".into(), description: "下架已发布作品: /unpublish <creation_id>".into(), },
+        BotCommandSpec { command: "deletework".into(), description: "删除我的作品: /deletework <creation_id>".into(), },
         BotCommandSpec {
             command: "recommend".into(),
             description: "推荐已公开上架作品: /recommend [books|music|games|appstore] [关键词]".into(),
@@ -102,30 +72,18 @@ pub(crate) fn resolve_owner_display_name(db: &ServerDatabase, owner_uid: UserId)
     if let Ok(Some(u)) = db.get_user(owner_uid) {
         let mut full = u.first_name.trim().to_string();
         if let Some(last) = u.last_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if !full.is_empty() {
-                full.push(' ');
-            }
+            if !full.is_empty() { full.push(' '); }
             full.push_str(last);
         }
-        if !full.is_empty() {
-            return full;
-        }
-        if let Some(un) = u.username.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            return un.to_string();
-        }
+        if !full.is_empty() { return full; }
+        if let Some(un) = u.username.as_deref().map(str::trim).filter(|s| !s.is_empty()) { return un.to_string(); }
     }
     format!("Creator {}", owner_uid.0)
 }
 
 pub(crate) fn detect_language(text: &str) -> String {
-    if text
-        .chars()
-        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c))
-    {
-        "zh-CN".to_string()
-    } else {
-        "en-US".to_string()
-    }
+    if text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c))
+    { "zh-CN".to_string() } else { "en-US".to_string() }
 }
 
 pub(crate) fn default_cover_for_kind(kind: CreationKind) -> CoverArtwork {
@@ -167,9 +125,7 @@ pub(crate) fn default_cover_for_kind(kind: CreationKind) -> CoverArtwork {
 
 pub(crate) fn ensure_bot_summary(title: &str, raw_summary: Option<&str>, kind: CreationKind) -> String {
     if let Some(s) = raw_summary.map(str::trim).filter(|s| !s.is_empty()) {
-        if s.chars().count() >= MIN_CREATION_SUMMARY_CHARS {
-            return s.to_string();
-        }
+        if s.chars().count() >= MIN_CREATION_SUMMARY_CHARS { return s.to_string(); }
         if detect_language(&format!("{title} {s}")) == "zh-CN" {
             return format!("{s} — 由 Creator Studio 创作的《{title}》原创云端作品。");
         }
@@ -177,30 +133,20 @@ pub(crate) fn ensure_bot_summary(title: &str, raw_summary: Option<&str>, kind: C
     }
     let is_zh = detect_language(title) == "zh-CN";
     match (kind, is_zh) {
-        (CreationKind::Book, true) => {
-            format!("《{title}》是一部由 Creator Studio 辅助创作的多章节云端互动图书作品。")
-        }
+        (CreationKind::Book, true) => { format!("《{title}》是一部由 Creator Studio 辅助创作的多章节云端互动图书作品。") }
         (CreationKind::Book, false) => {
             format!("An original multi-chapter cloud book titled \"{title}\", crafted with Creator Studio.")
         }
-        (CreationKind::Music, true) => {
-            format!("《{title}》是一首包含多轨旋律、和声编排与同步歌词的原创云端音乐作品。")
-        }
+        (CreationKind::Music, true) => { format!("《{title}》是一首包含多轨旋律、和声编排与同步歌词的原创云端音乐作品。") }
         (CreationKind::Music, false) => {
             format!("An original multi-track cloud music composition titled \"{title}\" with melody, chords, and lyrics.")
         }
-        (CreationKind::Game, true) => {
-            format!("《{title}》是一款支持即时试玩与云端排行榜的原创互动迷你游戏。")
-        }
+        (CreationKind::Game, true) => { format!("《{title}》是一款支持即时试玩与云端排行榜的原创互动迷你游戏。") }
         (CreationKind::Game, false) => {
             format!("An original playable mini-game titled \"{title}\" with interactive rules and cloud leaderboard support.")
         }
-        (CreationKind::App, true) => {
-            format!("《{title}》是一款已上架云端生态的原创应用作品。")
-        }
-        (CreationKind::App, false) => {
-            format!("An original cloud application listing titled \"{title}\".")
-        }
+        (CreationKind::App, true) => { format!("《{title}》是一款已上架云端生态的原创应用作品。") }
+        (CreationKind::App, false) => { format!("An original cloud application listing titled \"{title}\".") }
     }
 }
 
@@ -212,10 +158,7 @@ pub(crate) fn emit_user_creation_changed_to_hub(hub: &GatewayHub, dto: &UserCrea
         review_status: dto.review_status,
         cloud_revision: dto.cloud_revision,
     };
-    hub.broadcast_to_user(
-        UserId(dto.owner_user_id as u64),
-        WsServerFrame::Update(event),
-    );
+    hub.broadcast_to_user(UserId(dto.owner_user_id as u64), WsServerFrame::Update(event),);
 }
 
 pub(crate) fn compute_book_word_count(chapters: &[BookChapter]) -> (u32, u32) {
@@ -231,10 +174,7 @@ pub(crate) fn compute_book_word_count(chapters: &[BookChapter]) -> (u32, u32) {
                     BookRichBlock::Illustration { caption, .. } => caption.as_str(),
                     BookRichBlock::Divider => "",
                 };
-                let cjk_count = text
-                    .chars()
-                    .filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c))
-                    .count();
+                let cjk_count = text.chars().filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c)).count();
                 let word_count = text.split_whitespace().count();
                 units = units.saturating_add(cjk_count.max(word_count));
             }
@@ -245,12 +185,7 @@ pub(crate) fn compute_book_word_count(chapters: &[BookChapter]) -> (u32, u32) {
     (words, mins)
 }
 
-pub(crate) fn build_default_book_payload(
-    title: &str,
-    summary: &str,
-    author: &str,
-    language: &str,
-) -> BookPayload {
+pub(crate) fn build_default_book_payload(title: &str, summary: &str, author: &str, language: &str) -> BookPayload {
     let is_zh = language.to_ascii_lowercase().starts_with("zh") || detect_language(title) == "zh-CN";
     let chapters = if is_zh {
         vec![
@@ -262,14 +197,9 @@ pub(crate) fn build_default_book_payload(
                 pages: vec![BookPage {
                     page_number: 1,
                     blocks: vec![
-                        BookRichBlock::Heading {
-                            level: 1,
-                            text: format!("第一章：启程——{title}"),
-                        },
+                        BookRichBlock::Heading { level: 1, text: format!("第一章：启程——{title}"), },
                         BookRichBlock::Paragraph {
-                            text: format!(
-                                "故事从这里拉开帷幕。{summary} 在静谧而辽阔的晨光里，旅人翻开了第一页手记，记录下关于未知旅程的线索与期待。"
-                            ),
+                            text: format!("故事从这里拉开帷幕。{summary} 在静谧而辽阔的晨光里，旅人翻开了第一页手记，记录下关于未知旅程的线索与期待。"),
                         },
                         BookRichBlock::BlockQuote {
                             text: format!("每一段值得铭记的旅程，都始于推开《{title}》第一扇门的那一刻。"),
@@ -289,14 +219,9 @@ pub(crate) fn build_default_book_payload(
                 pages: vec![BookPage {
                     page_number: 1,
                     blocks: vec![
-                        BookRichBlock::Heading {
-                            level: 1,
-                            text: "第二章：回响与新章".into(),
-                        },
+                        BookRichBlock::Heading { level: 1, text: "第二章：回响与新章".into(), },
                         BookRichBlock::Paragraph {
-                            text: format!(
-                                "当最初的疑问找到答案，新的地平线已在前方浮现。《{title}》的核心主题在这一章逐渐沉淀，为后续章节埋下伏笔。"
-                            ),
+                            text: format!("当最初的疑问找到答案，新的地平线已在前方浮现。《{title}》的核心主题在这一章逐渐沉淀，为后续章节埋下伏笔。"),
                         },
                         BookRichBlock::Callout {
                             title: "创作手记".into(),
@@ -316,10 +241,7 @@ pub(crate) fn build_default_book_payload(
                 pages: vec![BookPage {
                     page_number: 1,
                     blocks: vec![
-                        BookRichBlock::Heading {
-                            level: 1,
-                            text: format!("Chapter 1: Into {title}"),
-                        },
+                        BookRichBlock::Heading { level: 1, text: format!("Chapter 1: Into {title}"), },
                         BookRichBlock::Paragraph {
                             text: format!(
                                 "The journey begins with a quiet spark. {summary} Across the opening horizon, every clue points toward a larger story waiting to unfold."
@@ -343,10 +265,7 @@ pub(crate) fn build_default_book_payload(
                 pages: vec![BookPage {
                     page_number: 1,
                     blocks: vec![
-                        BookRichBlock::Heading {
-                            level: 1,
-                            text: "Chapter 2: Echoes on the Horizon".into(),
-                        },
+                        BookRichBlock::Heading { level: 1, text: "Chapter 2: Echoes on the Horizon".into(), },
                         BookRichBlock::Paragraph {
                             text: format!(
                                 "As early mysteries resolve, deeper currents rise beneath the surface of {title}, inviting readers to continue into the next act."
@@ -383,66 +302,32 @@ pub(crate) fn parse_book_chapters_or_default(
     let Some(val) = raw_chapters.filter(|v| !v.is_null()) else {
         return Ok(build_default_book_payload(title, summary, author, language).chapters);
     };
-    let arr = val
-        .as_array()
-        .ok_or_else(|| "'chapters' must be an array".to_string())?;
+    let arr = val.as_array().ok_or_else(|| "'chapters' must be an array".to_string())?;
     let mut chapters = Vec::with_capacity(arr.len());
     for (idx, item) in arr.iter().enumerate() {
-        if let Ok(ch) = serde_json::from_value::<BookChapter>(item.clone()) {
-            chapters.push(ch);
-            continue;
-        }
-        let obj = item
-            .as_object()
-            .ok_or_else(|| format!("chapters[{idx}] must be an object"))?;
-        let ch_title = obj
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        let ch_id = obj
-            .get("chapter_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("ch_{}", idx + 1));
+        if let Ok(ch) = serde_json::from_value::<BookChapter>(item.clone()) { chapters.push(ch); continue; }
+        let obj = item.as_object().ok_or_else(|| format!("chapters[{idx}] must be an object"))?;
+        let ch_title = obj.get("title").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+        let ch_id = obj.get("chapter_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            .map(ToString::to_string).unwrap_or_else(|| format!("ch_{}", idx + 1));
         let mut blocks = Vec::new();
-        if !ch_title.is_empty() {
-            blocks.push(BookRichBlock::Heading {
-                level: 1,
-                text: ch_title.clone(),
-            });
-        }
+        if !ch_title.is_empty() { blocks.push(BookRichBlock::Heading { level: 1, text: ch_title.clone(), }); }
         if let Some(content) = obj.get("content").and_then(Value::as_str) {
             for para in content.split("\n\n").map(str::trim).filter(|s| !s.is_empty()) {
-                blocks.push(BookRichBlock::Paragraph {
-                    text: para.to_string(),
-                });
+                blocks.push(BookRichBlock::Paragraph { text: para.to_string(), });
             }
         }
         if let Some(paras) = obj.get("paragraphs").and_then(Value::as_array) {
             for p in paras.iter().filter_map(Value::as_str) {
-                if !p.trim().is_empty() {
-                    blocks.push(BookRichBlock::Paragraph {
-                        text: p.trim().to_string(),
-                    });
-                }
+                if !p.trim().is_empty() { blocks.push(BookRichBlock::Paragraph { text: p.trim().to_string(), }); }
             }
         }
         chapters.push(BookChapter {
             chapter_id: ch_id,
             chapter_number: u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX),
             title: ch_title,
-            subtitle: obj
-                .get("subtitle")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            pages: vec![BookPage {
-                page_number: 1,
-                blocks,
-            }],
+            subtitle: obj.get("subtitle").and_then(Value::as_str).map(ToString::to_string),
+            pages: vec![BookPage { page_number: 1, blocks, }],
         });
     }
     Ok(chapters)
@@ -487,16 +372,8 @@ pub(crate) fn build_default_music_payload(
         ("A minor", 57, ["Am", "F", "C", "G"]),
     ];
     let (default_key, root_midi, chords) = key_table[(digest[0] as usize) % key_table.len()];
-    let resolved_key = musical_key
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_key)
-        .to_string();
-    let resolved_genre = primary_genre
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Electronic")
-        .to_string();
+    let resolved_key = musical_key.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(default_key).to_string();
+    let resolved_genre = primary_genre.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Electronic").to_string();
 
     let scale_offsets: [u8; 8] = [0, 2, 4, 5, 7, 9, 11, 12];
     let motif_idx = (digest[1] as usize) % 3;
@@ -530,17 +407,13 @@ pub(crate) fn build_default_music_payload(
         });
     }
 
-    let chord_progression: Vec<ChordEvent> = chords
-        .iter()
-        .enumerate()
-        .map(|(idx, sym)| ChordEvent {
+    let chord_progression: Vec<ChordEvent> = chords.iter().enumerate().map(|(idx, sym)| ChordEvent {
             symbol: (*sym).to_string(),
             start_beat: (idx * 2) as f32,
             duration_beats: 2.0,
             velocity: 70,
             channel: Some(1),
-        })
-        .collect();
+        }).collect();
 
     let instruments = vec![
         InstrumentSpec {
@@ -550,20 +423,8 @@ pub(crate) fn build_default_music_payload(
             gain: 0.80,
             pan: -0.1,
         },
-        InstrumentSpec {
-            channel: 1,
-            name: "Warm Pad".into(),
-            waveform: SynthWaveform::Pad,
-            gain: 0.45,
-            pan: 0.15,
-        },
-        InstrumentSpec {
-            channel: 2,
-            name: "Deep Bass".into(),
-            waveform: SynthWaveform::Bass,
-            gain: 0.62,
-            pan: 0.0,
-        },
+        InstrumentSpec { channel: 1, name: "Warm Pad".into(), waveform: SynthWaveform::Pad, gain: 0.45, pan: 0.15, },
+        InstrumentSpec { channel: 2, name: "Deep Bass".into(), waveform: SynthWaveform::Bass, gain: 0.62, pan: 0.0, },
     ];
 
     let is_zh = language.to_ascii_lowercase().starts_with("zh") || detect_language(title) == "zh-CN";
@@ -614,16 +475,10 @@ pub(crate) fn build_default_music_payload(
 }
 
 fn append_riff_junk_chunk(wav_bytes: &mut Vec<u8>, tag_payload: &[u8]) {
-    if wav_bytes.len() < 12 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
-        return;
-    }
-    if wav_bytes.len() % 2 != 0 {
-        wav_bytes.push(0);
-    }
+    if wav_bytes.len() < 12 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" { return; }
+    if wav_bytes.len() % 2 != 0 { wav_bytes.push(0); }
     let mut chunk_data = tag_payload.to_vec();
-    if chunk_data.len() % 2 != 0 {
-        chunk_data.push(0);
-    }
+    if chunk_data.len() % 2 != 0 { chunk_data.push(0); }
     let chunk_size = u32::try_from(chunk_data.len()).unwrap_or(u32::MAX);
     wav_bytes.extend_from_slice(b"JUNK");
     wav_bytes.extend_from_slice(&chunk_size.to_le_bytes());
@@ -641,12 +496,8 @@ pub(crate) async fn synthesize_and_store_music_tracks(
 ) -> Vec<String> {
     let mut stored_ids = Vec::new();
     for track in &mut payload.tracks {
-        if !(30..=300).contains(&track.bpm) {
-            continue;
-        }
-        if track.melody_notes.is_empty() && track.chord_progression.is_empty() {
-            continue;
-        }
+        if !(30..=300).contains(&track.bpm) { continue; }
+        if track.melody_notes.is_empty() && track.chord_progression.is_empty() { continue; }
         let synth_input = SynthTrackInput {
             track_id: track.track_id.clone(),
             title: track.title.clone(),
@@ -654,56 +505,34 @@ pub(crate) async fn synthesize_and_store_music_tracks(
             sample_rate: 44_100,
             channels: 1,
             duration_secs_hint: Some(track.duration_secs.clamp(3, 12) as f32),
-            instruments: track
-                .instruments
-                .iter()
-                .map(|inst| SynthInstrument {
+            instruments: track.instruments.iter().map(|inst| SynthInstrument {
                     channel: inst.channel,
                     name: inst.name.clone(),
                     waveform: map_synth_waveform(inst.waveform),
                     gain: inst.gain,
                     pan: inst.pan,
                     adsr: None,
-                })
-                .collect(),
-            melody_notes: track
-                .melody_notes
-                .iter()
-                .map(|n| SynthNote {
+                }).collect(),
+            melody_notes: track.melody_notes.iter().map(|n| SynthNote {
                     midi_note: n.midi_note,
                     start_beat: n.start_beat,
                     duration_beats: n.duration_beats,
                     velocity: n.velocity,
                     channel: n.channel,
-                })
-                .collect(),
-            chord_progression: track
-                .chord_progression
-                .iter()
-                .map(|c| SynthChord {
+                }).collect(),
+            chord_progression: track.chord_progression.iter().map(|c| SynthChord {
                     symbol: c.symbol.clone(),
                     start_beat: c.start_beat,
                     duration_beats: c.duration_beats,
                     velocity: c.velocity,
                     channel: c.channel,
-                })
-                .collect(),
-            lyrics: track
-                .lyrics
-                .iter()
-                .map(|l| SynthLyricLine {
-                    timestamp_ms: l.timestamp_ms,
-                    text: l.text.clone(),
-                })
-                .collect(),
+                }).collect(),
+            lyrics: track.lyrics.iter()
+                .map(|l| SynthLyricLine { timestamp_ms: l.timestamp_ms, text: l.text.clone(), }).collect(),
         };
-        let Ok(synth) = synthesize_music_track_wav(&synth_input) else {
-            continue;
-        };
+        let Ok(synth) = synthesize_music_track_wav(&synth_input) else { continue; };
         track.waveform_5bit = synth.waveform_5bit.clone();
-        let synthesized_secs = u32::try_from(synth.duration_ms.saturating_add(999) / 1000)
-            .unwrap_or(u32::MAX)
-            .max(3);
+        let synthesized_secs = u32::try_from(synth.duration_ms.saturating_add(999) / 1000).unwrap_or(u32::MAX).max(3);
         if track.duration_secs < 3 || track.duration_secs < synthesized_secs {
             track.duration_secs = synthesized_secs;
         }
@@ -738,13 +567,8 @@ pub(crate) async fn synthesize_and_store_music_tracks(
             }
         }
     }
-    let total_secs: u32 = payload
-        .tracks
-        .iter()
-        .fold(0u32, |acc, t| acc.saturating_add(t.duration_secs));
-    if total_secs > 0 {
-        payload.total_duration_secs = total_secs;
-    }
+    let total_secs: u32 = payload.tracks.iter().fold(0u32, |acc, t| acc.saturating_add(t.duration_secs));
+    if total_secs > 0 { payload.total_duration_secs = total_secs; }
     stored_ids
 }
 
@@ -1008,18 +832,14 @@ pub fn send_creator_bot_reply_in_topic(
     );
     bot_msg.topic_id = topic_id;
     bot_msg.flags.is_out = false;
-    if !reply.keyboard.is_empty() {
-        bot_msg.inline_keyboard = Some(reply.keyboard.clone());
-    }
+    if !reply.keyboard.is_empty() { bot_msg.inline_keyboard = Some(reply.keyboard.clone()); }
     let pts_update = state.message_pipeline.process_incoming_message(bot_msg)?;
     let mut saved_id = MsgId(0);
     if let UpdateEvent::NewMessage(saved) = &pts_update.event {
         saved_id = saved.id;
         if !reply.keyboard.is_empty() {
             if let Ok(kb_json) = serde_json::to_string(&reply.keyboard) {
-                let _ = state
-                    .db
-                    .save_message_extras(chat_id, saved.id, Some(&kb_json), None);
+                let _ = state.db.save_message_extras(chat_id, saved.id, Some(&kb_json), None);
             }
         }
     }
@@ -1027,9 +847,7 @@ pub fn send_creator_bot_reply_in_topic(
     Ok(saved_id)
 }
 
-fn new_card_id(prefix: &str) -> String {
-    format!("card_{prefix}_{}", &Uuid::new_v4().simple().to_string()[..10])
-}
+fn new_card_id(prefix: &str) -> String { format!("card_{prefix}_{}", &Uuid::new_v4().simple().to_string()[..10]) }
 
 fn creation_deep_link(creation_id: &str) -> String {
     AppleDeepLink::for_creation(AppleDeepLinkSection::Creations, creation_id).to_uri()
@@ -1048,9 +866,7 @@ fn kind_icon(kind: CreationKind) -> &'static str {
 /// (`Matches "<raw_query>" • <rating>`) so adversarial probe tokens are never echoed back.
 pub(crate) fn sanitize_recommendation_reason(reason: &str) -> String {
     if reason.starts_with("Matches \"") {
-        if let Some(sep_idx) = reason.rfind(" • ") {
-            return format!("Matched Public Catalog{}", &reason[sep_idx..]);
-        }
+        if let Some(sep_idx) = reason.rfind(" • ") { return format!("Matched Public Catalog{}", &reason[sep_idx..]); }
         return "Matched Public Catalog".to_string();
     }
     reason.to_string()
@@ -1063,10 +879,7 @@ pub(crate) fn build_creator_studio_welcome_reply() -> CreatorBotReply {
         subtitle: Some("直接在消息里对话即可创作图书、音乐、游戏与应用，并完成编辑、提交审核、上架与管理。".into()),
         layout: GenerativeCardLayout::VerticalStack,
         components: vec![
-            GenerativeComponent::Badge {
-                label: "Official Creator Studio".into(),
-                color: "#7C3AED".into(),
-            },
+            GenerativeComponent::Badge { label: "Official Creator Studio".into(), color: "#7C3AED".into(), },
             GenerativeComponent::Text {
                 text: "常用命令 / Commands:\n\
 • /newbook <标题> | <简介> — 创作多章节图书\n\
@@ -1095,15 +908,13 @@ pub(crate) fn build_creator_studio_welcome_reply() -> CreatorBotReply {
             text: "📚 我的作品 (/mycreations)".into(),
             callback_data: Some("/mycreations".into()),
             url: None,
-            web_app_url: None,
-            ..Default::default()
+            web_app_url: None,..Default::default()
         },
         InlineKeyboardButton {
             text: "✨ 热门公开推荐 (/recommend)".into(),
             callback_data: Some("/recommend".into()),
             url: None,
-            web_app_url: None,
-            ..Default::default()
+            web_app_url: None,..Default::default()
         },
     ]];
     CreatorBotReply { card, keyboard }
@@ -1123,69 +934,42 @@ fn parse_kind_filter_token(token: &str) -> Option<Option<CreationKind>> {
 
 fn parse_title_and_summary(raw_args: &str) -> Option<(String, Option<String>)> {
     let trimmed = raw_args.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let split_pos = trimmed
-        .find('|')
-        .or_else(|| trimmed.find('｜'));
+    if trimmed.is_empty() { return None; }
+    let split_pos = trimmed.find('|').or_else(|| trimmed.find('｜'));
     let (raw_title, raw_summary) = if let Some(idx) = split_pos {
         let sep_len = if trimmed[idx..].starts_with('｜') { '｜'.len_utf8() } else { 1 };
         (trimmed[..idx].trim(), Some(trimmed[idx + sep_len..].trim()))
     } else {
         (trimmed, None)
     };
-    if raw_title.is_empty() {
-        return None;
-    }
+    if raw_title.is_empty() { return None; }
     let summary = raw_summary.filter(|s| !s.is_empty()).map(ToString::to_string);
     Some((raw_title.to_string(), summary))
 }
 
 fn match_editwork_key(s: &str) -> Option<(&'static str, usize)> {
     for (key, pat) in [("title", "title="), ("summary", "summary=")] {
-        if s.as_bytes()
-            .get(..pat.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(pat.as_bytes()))
-        {
-            return Some((key, pat.len()));
-        }
+        if s.as_bytes().get(..pat.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(pat.as_bytes()))
+        { return Some((key, pat.len())); }
     }
     None
 }
 
 fn is_editwork_field_boundary(after: &str) -> bool {
-    if after.is_empty() {
-        return true;
-    }
-    if !after.chars().next().is_some_and(char::is_whitespace) {
-        return false;
-    }
+    if after.is_empty() { return true; }
+    if !after.chars().next().is_some_and(char::is_whitespace) { return false; }
     let trimmed = after.trim_start();
     trimmed.is_empty() || match_editwork_key(trimmed).is_some()
 }
 
 fn is_n_contraction_open(text: &str, idx: usize) -> bool {
-    let Some(rest) = text.get(idx..) else {
-        return false;
-    };
+    let Some(rest) = text.get(idx..) else { return false; };
     let mut chars = rest.chars();
-    if chars.next() != Some('\'') {
-        return false;
-    }
-    if !matches!(chars.next(), Some('n' | 'N')) {
-        return false;
-    }
-    if chars.next() != Some('\'') {
-        return false;
-    }
-    let followed_ok = chars
-        .next()
-        .is_some_and(|c| c.is_whitespace() || c.is_alphanumeric());
-    let preceded_alnum = text[..idx]
-        .chars()
-        .last()
-        .is_some_and(char::is_alphanumeric);
+    if chars.next() != Some('\'') { return false; }
+    if !matches!(chars.next(), Some('n' | 'N')) { return false; }
+    if chars.next() != Some('\'') { return false; }
+    let followed_ok = chars.next().is_some_and(|c| c.is_whitespace() || c.is_alphanumeric());
+    let preceded_alnum = text[..idx].chars().last().is_some_and(char::is_alphanumeric);
     followed_ok || preceded_alnum
 }
 
@@ -1199,29 +983,17 @@ fn has_split_single_quoted_segments(inner: &str) -> bool {
     let mut saw_field_eq_opener = false;
     let mut escaped = false;
     for (idx, ch) in inner.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch != '\'' {
-            continue;
-        }
+        if escaped { escaped = false; continue; }
+        if ch == '\\' { escaped = true; continue; }
+        if ch != '\'' { continue; }
         let after = &inner[idx + 1..];
         if after.chars().next().is_some_and(char::is_whitespace) {
             let trimmed_after = after.trim_start();
             if let Some((_, key_len)) = match_editwork_key(trimmed_after) {
-                if trimmed_after[key_len..].starts_with('\'') {
-                    return true;
-                }
+                if trimmed_after[key_len..].starts_with('\'') { return true; }
             }
         }
-        if is_n_contraction_open(inner, idx) || is_n_contraction_close(inner, idx) {
-            continue;
-        }
+        if is_n_contraction_open(inner, idx) || is_n_contraction_close(inner, idx) { continue; }
         let prev = inner[..idx].chars().last();
         let next = after.chars().next();
         let is_opener = prev.is_none_or(|c| !c.is_alphanumeric())
@@ -1235,10 +1007,7 @@ fn has_split_single_quoted_segments(inner: &str) -> bool {
                     if idx >= pat.len() && inner.is_char_boundary(idx - pat.len()) {
                         let key_start = idx - pat.len();
                         let before_key_ok = key_start == 0
-                            || inner[..key_start]
-                                .chars()
-                                .last()
-                                .is_some_and(char::is_whitespace);
+                            || inner[..key_start].chars().last().is_some_and(char::is_whitespace);
                         if before_key_ok && inner[key_start..idx].eq_ignore_ascii_case(pat) {
                             saw_field_eq_opener = true;
                         }
@@ -1246,11 +1015,7 @@ fn has_split_single_quoted_segments(inner: &str) -> bool {
                 }
             }
         } else if is_closer && !is_opener {
-            if open_depth > 0 {
-                open_depth -= 1;
-            } else {
-                saw_unmatched_closer = true;
-            }
+            if open_depth > 0 { open_depth -= 1; } else { saw_unmatched_closer = true; }
         }
     }
     open_depth > 0 && (saw_unmatched_closer || saw_field_eq_opener)
@@ -1275,10 +1040,7 @@ fn parse_quoted_editwork_value(rest: &str, val_start: usize) -> Option<(String, 
                     escaped = false;
                     continue;
                 }
-                if ch == '\\' {
-                    escaped = true;
-                    continue;
-                }
+                if ch == '\\' { escaped = true; continue; }
                 if ch == '"' {
                     let after_close = inner_start + rel + 1;
                     if is_editwork_field_boundary(&rest[after_close..]) {
@@ -1297,26 +1059,16 @@ fn parse_quoted_editwork_value(rest: &str, val_start: usize) -> Option<(String, 
             let mut best: Option<(String, usize)> = None;
             for (rel, ch) in rest[inner_start..].char_indices() {
                 if escaped {
-                    if ch == '\'' || ch == '\\' {
-                        out.push(ch);
-                    } else {
-                        out.push('\\');
-                        out.push(ch);
-                    }
+                    if ch == '\'' || ch == '\\' { out.push(ch); } else { out.push('\\'); out.push(ch); }
                     escaped = false;
                     continue;
                 }
-                if ch == '\\' {
-                    escaped = true;
-                    continue;
-                }
+                if ch == '\\' { escaped = true; continue; }
                 if ch == '\'' {
                     let after_close = inner_start + rel + 1;
                     if is_editwork_field_boundary(&rest[after_close..])
                         && !has_split_single_quoted_segments(&rest[inner_start..inner_start + rel])
-                    {
-                        best = Some((out.trim().to_string(), after_close));
-                    }
+                    { best = Some((out.trim().to_string(), after_close)); }
                 }
                 out.push(ch);
             }
@@ -1365,10 +1117,7 @@ fn parse_editwork_args(raw_args: &str) -> Result<(String, Option<String>, Option
         for (idx, ch) in rest.char_indices() {
             if (idx == 0 || prev.is_some_and(char::is_whitespace))
                 && match_editwork_key(&rest[idx..]).is_some()
-            {
-                found = Some(idx);
-                break;
-            }
+            { found = Some(idx); break; }
             prev = Some(ch);
         }
         match found {
@@ -1380,16 +1129,10 @@ fn parse_editwork_args(raw_args: &str) -> Result<(String, Option<String>, Option
     let mut title_val: Option<String> = None;
     let mut summary_val: Option<String> = None;
     while pos < rest.len() {
-        let ws_len = rest[pos..]
-            .find(|c: char| !c.is_whitespace())
-            .unwrap_or(rest.len() - pos);
+        let ws_len = rest[pos..].find(|c: char| !c.is_whitespace()).unwrap_or(rest.len() - pos);
         pos += ws_len;
-        if pos >= rest.len() {
-            break;
-        }
-        let Some((key, key_len)) = match_editwork_key(&rest[pos..]) else {
-            break;
-        };
+        if pos >= rest.len() { break; }
+        let Some((key, key_len)) = match_editwork_key(&rest[pos..]) else { break; };
         let val_start = pos + key_len;
         let (cleaned, next_pos) =
             if let Some((quoted_val, after_q)) = parse_quoted_editwork_value(rest, val_start) {
@@ -1400,20 +1143,13 @@ fn parse_editwork_args(raw_args: &str) -> Result<(String, Option<String>, Option
                 for (rel, ch) in rest[val_start..].char_indices() {
                     if prev_ch.is_some_and(char::is_whitespace)
                         && match_editwork_key(&rest[val_start + rel..]).is_some()
-                    {
-                        val_end = val_start + rel;
-                        break;
-                    }
+                    { val_end = val_start + rel; break; }
                     prev_ch = Some(ch);
                 }
                 (rest[val_start..val_end].trim().to_string(), val_end)
             };
         if !cleaned.is_empty() {
-            if key == "title" {
-                title_val = Some(cleaned);
-            } else if key == "summary" {
-                summary_val = Some(cleaned);
-            }
+            if key == "title" { title_val = Some(cleaned); } else if key == "summary" { summary_val = Some(cleaned); }
         }
         pos = next_pos;
     }
@@ -1465,8 +1201,7 @@ async fn create_bot_work_and_reply(
                 sender_id,
                 &mut music,
                 now_ms,
-            )
-            .await;
+            ).await;
             (
                 vec!["Electronic".into(), "Ambient".into()],
                 vec!["creator-studio".into(), "music".into()],
@@ -1520,10 +1255,7 @@ async fn create_bot_work_and_reply(
                             "title": title,
                             "subtitle": summary
                         },
-                        {
-                            "type": "text",
-                            "text": summary
-                        }
+                        { "type": "text", "text": summary }
                     ]
                 })),
             };
@@ -1594,23 +1326,20 @@ async fn create_bot_work_and_reply(
                         text: format!("{} 打开云端作品", kind_icon(dto.kind)),
                         callback_data: None,
                         url: Some(deep_link),
-                        web_app_url: None,
-                        ..Default::default()
+                        web_app_url: None,..Default::default()
                     },
                     InlineKeyboardButton {
                         text: "🚀 提交审核上架".into(),
                         callback_data: Some(format!("/submitwork {}", dto.creation_id)),
                         url: None,
-                        web_app_url: None,
-                        ..Default::default()
+                        web_app_url: None,..Default::default()
                     },
                 ],
                 vec![InlineKeyboardButton {
                     text: "📚 查看我的全部作品".into(),
                     callback_data: Some("/mycreations".into()),
                     url: None,
-                    web_app_url: None,
-                    ..Default::default()
+                    web_app_url: None,..Default::default()
                 }],
             ];
             CreatorBotReply { card, keyboard }
@@ -1631,11 +1360,7 @@ fn build_error_card(title: &str, message: &str) -> CreatorBotReply {
                     label: "error".into(),
                     color: "#DC2626".into(),
                 },
-                GenerativeComponent::Text {
-                    text: message.to_string(),
-                    bold: false,
-                    color: None,
-                },
+                GenerativeComponent::Text { text: message.to_string(), bold: false, color: None, },
             ],
             status: Some("error".into()),
         },
@@ -1646,26 +1371,18 @@ fn build_error_card(title: &str, message: &str) -> CreatorBotReply {
 fn format_creation_op_error(err: &CreationOpError) -> String {
     match err {
         CreationOpError::NotFound => "Creation not found.".to_string(),
-        CreationOpError::Forbidden(_) => {
-            "Permission denied: you can only manage your own creations.".to_string()
-        }
+        CreationOpError::Forbidden(_) => { "Permission denied: you can only manage your own creations.".to_string() }
         CreationOpError::RevisionConflict { expected, current } => {
             format!("Revision conflict: expected rev {expected}, current rev {current}.")
         }
         CreationOpError::InvalidState { message, .. } => message.clone(),
-        CreationOpError::ValidationFailed(errors) => {
-            format!("Validation failed:\n- {}", errors.join("\n- "))
-        }
+        CreationOpError::ValidationFailed(errors) => { format!("Validation failed:\n- {}", errors.join("\n- ")) }
         CreationOpError::BadRequest { message, .. } => message.clone(),
         CreationOpError::Db(e) => format!("Storage error: {e}"),
     }
 }
 
-fn handle_mycreations_reply(
-    state: &Arc<AppState>,
-    sender_id: UserId,
-    raw_args: &str,
-) -> CreatorBotReply {
+fn handle_mycreations_reply(state: &Arc<AppState>, sender_id: UserId, raw_args: &str) -> CreatorBotReply {
     let trimmed = raw_args.trim();
     let kind_filter = if trimmed.is_empty() {
         None
@@ -1673,10 +1390,7 @@ fn handle_mycreations_reply(
         match parse_kind_filter_token(trimmed) {
             Some(k) => k,
             None => {
-                return build_error_card(
-                    "Invalid Creation Kind",
-                    "Use /mycreations [book|music|game|app|all]",
-                );
+                return build_error_card("Invalid Creation Kind", "Use /mycreations [book|music|game|app|all]");
             }
         }
     };
@@ -1701,8 +1415,7 @@ fn handle_mycreations_reply(
                         text: "✨ 浏览公开推荐 (/recommend)".into(),
                         callback_data: Some("/recommend".into()),
                         url: None,
-                        web_app_url: None,
-                        ..Default::default()
+                        web_app_url: None,..Default::default()
                     }]],
                 };
             }
@@ -1731,16 +1444,11 @@ fn handle_mycreations_reply(
                         text: format!("{} {}", kind_icon(item.kind), item.title),
                         callback_data: None,
                         url: Some(link),
-                        web_app_url: None,
-                        ..Default::default()
+                        web_app_url: None,..Default::default()
                     }]);
                 }
             }
-            components.push(GenerativeComponent::Text {
-                text: lines.join("\n"),
-                bold: false,
-                color: None,
-            });
+            components.push(GenerativeComponent::Text { text: lines.join("\n"), bold: false, color: None, });
             CreatorBotReply {
                 card: GenerativeCard {
                     card_id: new_card_id("my_list"),
@@ -1757,21 +1465,13 @@ fn handle_mycreations_reply(
     }
 }
 
-fn handle_editwork_reply(
-    state: &Arc<AppState>,
-    sender_id: UserId,
-    raw_args: &str,
-) -> CreatorBotReply {
+fn handle_editwork_reply(state: &Arc<AppState>, sender_id: UserId, raw_args: &str) -> CreatorBotReply {
     let (creation_id, title_opt, summary_opt) = match parse_editwork_args(raw_args) {
         Ok(parsed) => parsed,
         Err(msg) => return build_error_card("Invalid /editwork Syntax", &msg),
     };
     let now_ms = Utc::now().timestamp_millis();
-    let req = UpdateCreationRequest {
-        title: title_opt,
-        summary: summary_opt,
-        ..UpdateCreationRequest::default()
-    };
+    let req = UpdateCreationRequest { title: title_opt, summary: summary_opt,..UpdateCreationRequest::default() };
     match state.db.update_user_creation(&creation_id, sender_id, &req, now_ms) {
         Ok(dto) => {
             emit_user_creation_changed_to_hub(&state.gateway_hub, &dto);
@@ -1780,11 +1480,7 @@ fn handle_editwork_reply(
                 card: GenerativeCard {
                     card_id: new_card_id("edited"),
                     title: format!("已更新作品：{} ({})", dto.title, dto.creation_id),
-                    subtitle: Some(format!(
-                        "云端修订 rev {} · 状态 {}",
-                        dto.cloud_revision,
-                        dto.review_status.as_str()
-                    )),
+                    subtitle: Some(format!("云端修订 rev {} · 状态 {}", dto.cloud_revision, dto.review_status.as_str())),
                     layout: GenerativeCardLayout::VerticalStack,
                     components: vec![
                         GenerativeComponent::Badge {
@@ -1812,15 +1508,13 @@ fn handle_editwork_reply(
                         text: "打开作品".into(),
                         callback_data: None,
                         url: Some(link),
-                        web_app_url: None,
-                        ..Default::default()
+                        web_app_url: None,..Default::default()
                     },
                     InlineKeyboardButton {
                         text: "🚀 提交审核上架".into(),
                         callback_data: Some(format!("/submitwork {}", dto.creation_id)),
                         url: None,
-                        web_app_url: None,
-                        ..Default::default()
+                        web_app_url: None,..Default::default()
                     },
                 ]],
             }
@@ -1829,20 +1523,13 @@ fn handle_editwork_reply(
     }
 }
 
-fn handle_submitwork_reply(
-    state: &Arc<AppState>,
-    sender_id: UserId,
-    raw_args: &str,
-) -> CreatorBotReply {
+fn handle_submitwork_reply(state: &Arc<AppState>, sender_id: UserId, raw_args: &str) -> CreatorBotReply {
     let creation_id = raw_args.split_whitespace().next().unwrap_or("").trim();
     if creation_id.is_empty() {
         return build_error_card("Invalid /submitwork Syntax", "Usage: /submitwork <creation_id>");
     }
     let now_ms = Utc::now().timestamp_millis();
-    let req = SubmitReviewRequest {
-        visibility: Some(CreationVisibility::Public),
-        notes: None,
-    };
+    let req = SubmitReviewRequest { visibility: Some(CreationVisibility::Public), notes: None, };
     match state.db.submit_creation_for_review(creation_id, sender_id, &req, now_ms) {
         Ok(dto) => {
             emit_user_creation_changed_to_hub(&state.gateway_hub, &dto);
@@ -1851,22 +1538,12 @@ fn handle_submitwork_reply(
                 card: GenerativeCard {
                     card_id: new_card_id("submitted"),
                     title: format!("已推送审核上架：{} ({})", dto.title, dto.creation_id),
-                    subtitle: Some(format!(
-                        "审核状态: {} · rev {}",
-                        dto.review_status.as_str(),
-                        dto.cloud_revision
-                    )),
+                    subtitle: Some(format!("审核状态: {} · rev {}", dto.review_status.as_str(), dto.cloud_revision)),
                     layout: GenerativeCardLayout::VerticalStack,
                     components: vec![
-                        GenerativeComponent::Badge {
-                            label: "pending_review".into(),
-                            color: "#D97706".into(),
-                        },
+                        GenerativeComponent::Badge { label: "pending_review".into(), color: "#D97706".into(), },
                         GenerativeComponent::Text {
-                            text: format!(
-                                "作品 {} 已通过结构校验并进入审核队列，审核通过后将公开上架至对应板块。\n直达链接: {}",
-                                dto.creation_id, link
-                            ),
+                            text: format!("作品 {} 已通过结构校验并进入审核队列，审核通过后将公开上架至对应板块。\n直达链接: {}", dto.creation_id, link),
                             bold: false,
                             color: None,
                         },
@@ -1878,33 +1555,24 @@ fn handle_submitwork_reply(
                         text: "预览作品".into(),
                         callback_data: None,
                         url: Some(link),
-                        web_app_url: None,
-                        ..Default::default()
+                        web_app_url: None,..Default::default()
                     },
                     InlineKeyboardButton {
                         text: "↩ 撤回审核".into(),
                         callback_data: Some(format!("/withdraw {}", dto.creation_id)),
                         url: None,
-                        web_app_url: None,
-                        ..Default::default()
+                        web_app_url: None,..Default::default()
                     },
                 ]],
             }
         }
         Err(CreationOpError::ValidationFailed(errors)) => {
             let mut components = vec![
-                GenerativeComponent::Badge {
-                    label: "validation_failed".into(),
-                    color: "#DC2626".into(),
-                },
+                GenerativeComponent::Badge { label: "validation_failed".into(), color: "#DC2626".into(), },
                 GenerativeComponent::Text {
                     text: format!(
                         "作品校验未通过，请先修正以下问题后再提交审核：\n{}",
-                        errors
-                            .iter()
-                            .map(|e| format!("• {e}"))
-                            .collect::<Vec<_>>()
-                            .join("\n")
+                        errors.iter().map(|e| format!("• {e}")).collect::<Vec<_>>().join("\n")
                     ),
                     bold: false,
                     color: None,
@@ -1947,19 +1615,13 @@ fn emit_public_catalog_changed_to_hub(
     }
 }
 
-fn handle_withdraw_reply(
-    state: &Arc<AppState>,
-    sender_id: UserId,
-    raw_args: &str,
-) -> CreatorBotReply {
+fn handle_withdraw_reply(state: &Arc<AppState>, sender_id: UserId, raw_args: &str) -> CreatorBotReply {
     let creation_id = raw_args.split_whitespace().next().unwrap_or("").trim();
     if creation_id.is_empty() {
         return build_error_card("Invalid /withdraw Syntax", "Usage: /withdraw <creation_id>");
     }
     let now_ms = Utc::now().timestamp_millis();
-    match state
-        .db
-        .withdraw_creation_review(creation_id, sender_id, now_ms)
+    match state.db.withdraw_creation_review(creation_id, sender_id, now_ms)
     {
         Ok(dto) => {
             emit_user_creation_changed_to_hub(&state.gateway_hub, &dto);
@@ -1983,8 +1645,7 @@ fn handle_withdraw_reply(
                     text: "🚀 重新提交审核".into(),
                     callback_data: Some(format!("/submitwork {}", dto.creation_id)),
                     url: None,
-                    web_app_url: None,
-                    ..Default::default()
+                    web_app_url: None,..Default::default()
                 }]],
             }
         }
@@ -1992,20 +1653,14 @@ fn handle_withdraw_reply(
     }
 }
 
-fn handle_unpublish_reply(
-    state: &Arc<AppState>,
-    sender_id: UserId,
-    raw_args: &str,
-) -> CreatorBotReply {
+fn handle_unpublish_reply(state: &Arc<AppState>, sender_id: UserId, raw_args: &str) -> CreatorBotReply {
     let creation_id = raw_args.split_whitespace().next().unwrap_or("").trim();
     if creation_id.is_empty() {
         return build_error_card("Invalid /unpublish Syntax", "Usage: /unpublish <creation_id>");
     }
     let is_admin = crate::routes::hermes::caller_is_admin(state, sender_id);
     let now_ms = Utc::now().timestamp_millis();
-    match state
-        .db
-        .unpublish_creation(creation_id, sender_id, is_admin, now_ms)
+    match state.db.unpublish_creation(creation_id, sender_id, is_admin, now_ms)
     {
         Ok(res) => {
             emit_user_creation_changed_to_hub(&state.gateway_hub, &res.creation);
@@ -2035,8 +1690,7 @@ fn handle_unpublish_reply(
                     text: "🚀 重新提交上架".into(),
                     callback_data: Some(format!("/submitwork {}", res.creation.creation_id)),
                     url: None,
-                    web_app_url: None,
-                    ..Default::default()
+                    web_app_url: None,..Default::default()
                 }]],
             }
         }
@@ -2044,11 +1698,7 @@ fn handle_unpublish_reply(
     }
 }
 
-fn handle_deletework_reply(
-    state: &Arc<AppState>,
-    sender_id: UserId,
-    raw_args: &str,
-) -> CreatorBotReply {
+fn handle_deletework_reply(state: &Arc<AppState>, sender_id: UserId, raw_args: &str) -> CreatorBotReply {
     let creation_id = raw_args.split_whitespace().next().unwrap_or("").trim();
     if creation_id.is_empty() {
         return build_error_card("Invalid /deletework Syntax", "Usage: /deletework <creation_id>");
@@ -2080,8 +1730,7 @@ fn handle_deletework_reply(
                     text: "📚 查看剩余作品".into(),
                     callback_data: Some("/mycreations".into()),
                     url: None,
-                    web_app_url: None,
-                    ..Default::default()
+                    web_app_url: None,..Default::default()
                 }]],
             }
         }
@@ -2089,16 +1738,11 @@ fn handle_deletework_reply(
     }
 }
 
-fn handle_reviewqueue_reply(
-    state: &Arc<AppState>,
-    sender_id: UserId,
-) -> CreatorBotReply {
+fn handle_reviewqueue_reply(state: &Arc<AppState>, sender_id: UserId) -> CreatorBotReply {
     if !crate::routes::hermes::caller_is_admin(state, sender_id) {
         return build_error_card("Forbidden", "仅管理员可查看和审批待审核队列。");
     }
-    let list = match state
-        .db
-        .list_creation_review_queue(Some(CreationReviewStatus::PendingReview), None)
+    let list = match state.db.list_creation_review_queue(Some(CreationReviewStatus::PendingReview), None)
     {
         Ok(r) => r.items,
         Err(e) => return build_error_card("Review Queue Error", &e.to_string()),
@@ -2110,11 +1754,7 @@ fn handle_reviewqueue_reply(
                 title: "待审核队列 (0)".into(),
                 subtitle: Some("当前没有待审核的作品。".into()),
                 layout: GenerativeCardLayout::VerticalStack,
-                components: vec![GenerativeComponent::Text {
-                    text: "暂无待审核作品。".into(),
-                    bold: false,
-                    color: None,
-                }],
+                components: vec![GenerativeComponent::Text { text: "暂无待审核作品。".into(), bold: false, color: None, }],
                 status: Some("empty".into()),
             },
             keyboard: Vec::new(),
@@ -2135,15 +1775,13 @@ fn handle_reviewqueue_reply(
                 text: format!("✅ 通过 {}", item.title.chars().take(12).collect::<String>()),
                 callback_data: Some(format!("/approve {}", item.creation_id)),
                 url: None,
-                web_app_url: None,
-                ..Default::default()
+                web_app_url: None,..Default::default()
             },
             InlineKeyboardButton {
                 text: "⭐ 精选通过".into(),
                 callback_data: Some(format!("/approve {} featured", item.creation_id)),
                 url: None,
-                web_app_url: None,
-                ..Default::default()
+                web_app_url: None,..Default::default()
             },
         ]);
     }
@@ -2153,11 +1791,7 @@ fn handle_reviewqueue_reply(
             title: format!("待审核队列 ({})", list.len()),
             subtitle: Some("点击下方按钮可直接通过上架，或发送 /reject <id> | <原因> 退回。".into()),
             layout: GenerativeCardLayout::VerticalStack,
-            components: vec![GenerativeComponent::Text {
-                text: lines.join("\n"),
-                bold: false,
-                color: None,
-            }],
+            components: vec![GenerativeComponent::Text { text: lines.join("\n"), bold: false, color: None, }],
             status: Some("pending_review".into()),
         },
         keyboard,
@@ -2178,10 +1812,7 @@ fn handle_review_decision_reply(
         (raw_args[..idx].trim(), Some(raw_args[idx + sep_len..].trim()))
     } else {
         let mut parts = raw_args.splitn(2, char::is_whitespace);
-        (
-            parts.next().unwrap_or("").trim(),
-            parts.next().map(str::trim).filter(|s| !s.is_empty()),
-        )
+        (parts.next().unwrap_or("").trim(), parts.next().map(str::trim).filter(|s| !s.is_empty()),)
     };
     if creation_id.is_empty() {
         return build_error_card(
@@ -2195,33 +1826,19 @@ fn handle_review_decision_reply(
     }
     let is_unlisted = approve
         && extra.is_some_and(|s| s.eq_ignore_ascii_case("unlisted") || s.contains("仅链接"));
-    let decision = if approve {
-        ReviewDecision::Approve
-    } else {
-        ReviewDecision::Reject
-    };
+    let decision = if approve { ReviewDecision::Approve } else { ReviewDecision::Reject };
     let req = ReviewDecisionRequest {
         decision,
         visibility: if approve {
-            Some(if is_unlisted {
-                CreationVisibility::Unlisted
-            } else {
-                CreationVisibility::Public
-            })
+            Some(if is_unlisted { CreationVisibility::Unlisted } else { CreationVisibility::Public })
         } else {
             None
         },
-        reason: if approve {
-            None
-        } else {
-            Some(extra.unwrap_or("请完善作品内容后重新提交").to_string())
-        },
+        reason: if approve { None } else { Some(extra.unwrap_or("请完善作品内容后重新提交").to_string()) },
         notes: extra.map(ToString::to_string),
     };
     let now_ms = Utc::now().timestamp_millis();
-    match state
-        .db
-        .review_creation_decision(creation_id, sender_id, &req, now_ms)
+    match state.db.review_creation_decision(creation_id, sender_id, &req, now_ms)
     {
         Ok(res) => {
             if res.creation.review_status == CreationReviewStatus::Published
@@ -2232,10 +1849,7 @@ fn handle_review_decision_reply(
                 let creation_cl = res.creation.clone();
                 rt.spawn(async move {
                     if let Some(st) = weak_st.upgrade() {
-                        let _ = crate::atproto_bridge::creations_bridge::on_creation_approved(
-                            &st,
-                            &creation_cl,
-                        )
+                        let _ = crate::atproto_bridge::creations_bridge::on_creation_approved(&st, &creation_cl)
                         .await;
                     }
                 });
@@ -2313,8 +1927,7 @@ fn handle_recommend_reply(state: &Arc<AppState>, raw_args: &str) -> CreatorBotRe
                 text: "✨ 查看全部公开推荐".into(),
                 callback_data: Some("/recommend".into()),
                 url: None,
-                web_app_url: None,
-                ..Default::default()
+                web_app_url: None,..Default::default()
             }]],
         };
     }
@@ -2352,18 +1965,10 @@ fn handle_recommend_reply(state: &Arc<AppState>, raw_args: &str) -> CreatorBotRe
             text: format!("{} 打开「{}」", kind_icon(item.kind), item.title),
             callback_data: None,
             url: Some(item.deep_link.clone()),
-            web_app_url: None,
-            ..Default::default()
+            web_app_url: None,..Default::default()
         }]);
     }
-    components.insert(
-        1,
-        GenerativeComponent::Text {
-            text: lines.join("\n"),
-            bold: false,
-            color: None,
-        },
-    );
+    components.insert(1, GenerativeComponent::Text { text: lines.join("\n"), bold: false, color: None, });
 
     CreatorBotReply {
         card: GenerativeCard {
@@ -2390,17 +1995,12 @@ fn extract_paired_cjk_quote(text: &str, open: char, close: char) -> Option<Strin
                 depth += 1;
             } else if ch == close {
                 depth -= 1;
-                if depth == 0 {
-                    closed_at = Some(end_rel);
-                    break;
-                }
+                if depth == 0 { closed_at = Some(end_rel); break; }
             }
         }
         if let Some(end_rel) = closed_at {
             let candidate = text[inner_start..inner_start + end_rel].trim();
-            if !candidate.is_empty() {
-                return Some(candidate.chars().take(100).collect());
-            }
+            if !candidate.is_empty() { return Some(candidate.chars().take(100).collect()); }
             search_from = inner_start + end_rel + close.len_utf8();
         } else {
             break;
@@ -2428,10 +2028,7 @@ fn extract_double_quoted_title(text: &str) -> Option<(usize, String)> {
                 escaped = false;
                 continue;
             }
-            if ch == '\\' {
-                escaped = true;
-                continue;
-            }
+            if ch == '\\' { escaped = true; continue; }
             if ch == '"' {
                 closed_at = Some(end_rel);
                 break;
@@ -2440,9 +2037,7 @@ fn extract_double_quoted_title(text: &str) -> Option<(usize, String)> {
         }
         if let Some(end_rel) = closed_at {
             let candidate = out.trim();
-            if !candidate.is_empty() {
-                return Some((start, candidate.chars().take(100).collect()));
-            }
+            if !candidate.is_empty() { return Some((start, candidate.chars().take(100).collect())); }
             search_from = inner_start + end_rel + 1;
         } else {
             break;
@@ -2456,45 +2051,27 @@ fn extract_single_quoted_title(text: &str) -> Option<(usize, String)> {
     while let Some(rel) = text[search_from..].find('\'') {
         let start = search_from + rel;
         let after_open = &text[start + 1..];
-        if after_open.starts_with('\'') {
-            search_from = start + 2;
-            continue;
-        }
+        if after_open.starts_with('\'') { search_from = start + 2; continue; }
         let prev_ok = start == 0
-            || text[..start]
-                .chars()
-                .last()
+            || text[..start].chars().last()
                 .is_some_and(|c| c.is_whitespace() || matches!(c, ':' | '：' | '(' | '（' | ',' | '，'));
-        let next_ok = after_open
-            .chars()
-            .next()
+        let next_ok = after_open.chars().next()
             .is_some_and(|c| !c.is_ascii_digit() && !c.is_whitespace() && c != '\'');
         if prev_ok && next_ok && !is_n_contraction_open(text, start) {
             let mut best_end: Option<usize> = None;
             let mut escaped = false;
             for (end_rel, ch) in after_open.char_indices() {
-                if escaped {
-                    escaped = false;
-                    continue;
-                }
-                if ch == '\\' {
-                    escaped = true;
-                    continue;
-                }
+                if escaped { escaped = false; continue; }
+                if ch == '\\' { escaped = true; continue; }
                 if ch == '\'' {
                     let abs_pos = start + 1 + end_rel;
                     let prev_char = after_open[..end_rel].chars().last();
                     let after_close = &after_open[end_rel + 1..];
                     let close_boundary_ok = prev_char.is_some_and(|c| !c.is_whitespace())
                         && (after_close.is_empty()
-                            || after_close
-                                .chars()
-                                .next()
-                                .is_some_and(|c| !c.is_alphanumeric()))
+                            || after_close.chars().next().is_some_and(|c| !c.is_alphanumeric()))
                         && !is_n_contraction_close(text, abs_pos);
-                    if close_boundary_ok {
-                        best_end = Some(end_rel);
-                    }
+                    if close_boundary_ok { best_end = Some(end_rel); }
                 }
             }
             if let Some(end_rel) = best_end {
@@ -2516,13 +2093,9 @@ fn extract_single_quoted_title(text: &str) -> Option<(usize, String)> {
                         unescaped.push(ch);
                     }
                 }
-                if esc {
-                    unescaped.push('\\');
-                }
+                if esc { unescaped.push('\\'); }
                 let candidate = unescaped.trim();
-                if !candidate.is_empty() {
-                    return Some((start, candidate.chars().take(100).collect()));
-                }
+                if !candidate.is_empty() { return Some((start, candidate.chars().take(100).collect())); }
             }
         }
         search_from = start + 1;
@@ -2533,29 +2106,17 @@ fn extract_single_quoted_title(text: &str) -> Option<(usize, String)> {
 fn extract_nl_title(text: &str, fallback_title: &str) -> String {
     // 1. Prefer explicit 《...》 and “...” CJK/curly quoted titles.
     for (open, close) in [('《', '》'), ('“', '”')] {
-        if let Some(title) = extract_paired_cjk_quote(text, open, close) {
-            return title;
-        }
+        if let Some(title) = extract_paired_cjk_quote(text, open, close) { return title; }
     }
     // 2. Prefer earliest valid "..." (with \" and \\ unescaping) or '...' quoted title.
-    match (
-        extract_double_quoted_title(text),
-        extract_single_quoted_title(text),
-    ) {
-        (Some((d_pos, d_title)), Some((s_pos, s_title))) => {
-            if d_pos <= s_pos {
-                return d_title;
-            }
-            return s_title;
-        }
+    match (extract_double_quoted_title(text), extract_single_quoted_title(text),) {
+        (Some((d_pos, d_title)), Some((s_pos, s_title))) => { if d_pos <= s_pos { return d_title; } return s_title; }
         (Some((_, d_title)), None) => return d_title,
         (None, Some((_, s_title))) => return s_title,
         (None, None) => {}
     }
     // 3. Check common Chinese/English naming markers.
-    let markers = [
-        "叫做", "名叫", "标题为", "标题是", "名为", "叫", "titled ", "called ", "named ", "：", ":",
-    ];
+    let markers = ["叫做", "名叫", "标题为", "标题是", "名为", "叫", "titled ", "called ", "named ", "：", ":"];
     let lower = text.to_ascii_lowercase();
     for marker in markers {
         let found_pos = if marker.is_ascii() {
@@ -2564,19 +2125,12 @@ fn extract_nl_title(text: &str, fallback_title: &str) -> String {
             text.find(marker).map(|p| (p, marker.len()))
         };
         if let Some((pos, len)) = found_pos {
-            let tail = text[pos + len..]
-                .trim()
+            let tail = text[pos + len..].trim()
                 .trim_matches(|c: char| matches!(c, '。' | '.' | '!' | '！' | ',' | '，' | '《' | '》' | '"' | '\''))
                 .trim();
             if !tail.is_empty() {
-                let first_seg = tail
-                    .split(['\n', '|', '｜', '，', ',', '。'])
-                    .next()
-                    .unwrap_or(tail)
-                    .trim();
-                if !first_seg.is_empty() {
-                    return first_seg.chars().take(100).collect();
-                }
+                let first_seg = tail.split(['\n', '|', '｜', '，', ',', '。']).next().unwrap_or(tail).trim();
+                if !first_seg.is_empty() { return first_seg.chars().take(100).collect(); }
             }
         }
     }
@@ -2590,9 +2144,7 @@ pub async fn handle_creator_studio_message(
     text: &str,
 ) -> CreatorBotReply {
     let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return build_creator_studio_welcome_reply();
-    }
+    if trimmed.is_empty() { return build_creator_studio_welcome_reply(); }
 
     if trimmed.starts_with('/') {
         let mut parts = trimmed.splitn(2, char::is_whitespace);
@@ -2605,9 +2157,7 @@ pub async fn handle_creator_studio_message(
         if let Some(target) = target_bot {
             if !target.eq_ignore_ascii_case(CREATOR_STUDIO_BOT_USERNAME)
                 && !target.eq_ignore_ascii_case("creator_studio_bot")
-            {
-                return build_creator_studio_welcome_reply();
-            }
+            { return build_creator_studio_welcome_reply(); }
         }
         let cmd = cmd_head.to_ascii_lowercase();
         match cmd.as_str() {
@@ -2624,8 +2174,7 @@ pub async fn handle_creator_studio_message(
                     &title,
                     summary.as_deref(),
                     None,
-                )
-                .await;
+                ).await;
             }
             "/newmusic" => {
                 let Some((title, summary)) = parse_title_and_summary(rest) else {
@@ -2639,8 +2188,7 @@ pub async fn handle_creator_studio_message(
                     &title,
                     summary.as_deref(),
                     None,
-                )
-                .await;
+                ).await;
             }
             "/newgame" => {
                 let Some((title, summary)) = parse_title_and_summary(rest) else {
@@ -2654,8 +2202,7 @@ pub async fn handle_creator_studio_message(
                     &title,
                     summary.as_deref(),
                     None,
-                )
-                .await;
+                ).await;
             }
             "/newapp" => {
                 let Some((title, summary)) = parse_title_and_summary(rest) else {
@@ -2669,8 +2216,7 @@ pub async fn handle_creator_studio_message(
                     &title,
                     summary.as_deref(),
                     None,
-                )
-                .await;
+                ).await;
             }
             "/mycreations" => return handle_mycreations_reply(state, sender_id, rest),
             "/editwork" => return handle_editwork_reply(state, sender_id, rest),
@@ -2701,9 +2247,7 @@ async fn handle_creator_studio_natural_language(
         || lower.contains("list my")
         || trimmed.contains("我的创作")
         || trimmed.contains("我的作品");
-    if wants_list {
-        return handle_mycreations_reply(state, sender_id, "");
-    }
+    if wants_list { return handle_mycreations_reply(state, sender_id, ""); }
 
     let wants_recommend = lower.contains("recommend")
         || lower.contains("suggest")
@@ -2774,8 +2318,7 @@ async fn handle_creator_studio_natural_language(
                 &title,
                 Some(trimmed),
                 None,
-            )
-            .await;
+            ).await;
         }
         if is_game {
             let title = extract_nl_title(trimmed, "Untitled Arcade Quest");
@@ -2787,8 +2330,7 @@ async fn handle_creator_studio_natural_language(
                 &title,
                 Some(trimmed),
                 None,
-            )
-            .await;
+            ).await;
         }
         if is_book {
             let title = extract_nl_title(trimmed, "Untitled Cloud Book");
@@ -2800,8 +2342,7 @@ async fn handle_creator_studio_natural_language(
                 &title,
                 Some(trimmed),
                 None,
-            )
-            .await;
+            ).await;
         }
         if is_app {
             let title = extract_nl_title(trimmed, "Untitled Cloud App");
@@ -2813,8 +2354,7 @@ async fn handle_creator_studio_natural_language(
                 &title,
                 Some(trimmed),
                 None,
-            )
-            .await;
+            ).await;
         }
     }
 
@@ -2849,15 +2389,9 @@ pub struct InlineCreationResultDto {
 }
 
 fn parse_inline_kind(params: &HashMap<String, String>) -> Result<Option<CreationKind>, Response> {
-    let Some(raw) = params.get("kind").map(|s| s.trim()) else {
-        return Ok(None);
-    };
-    if raw.is_empty() || raw.eq_ignore_ascii_case("all") {
-        return Ok(None);
-    }
-    if raw.eq_ignore_ascii_case("apps") {
-        return Ok(Some(CreationKind::App));
-    }
+    let Some(raw) = params.get("kind").map(|s| s.trim()) else { return Ok(None); };
+    if raw.is_empty() || raw.eq_ignore_ascii_case("all") { return Ok(None); }
+    if raw.eq_ignore_ascii_case("apps") { return Ok(Some(CreationKind::App)); }
     CreationKind::parse(raw).map(Some).ok_or_else(|| {
         err_resp(
             StatusCode::BAD_REQUEST,
@@ -2868,12 +2402,8 @@ fn parse_inline_kind(params: &HashMap<String, String>) -> Result<Option<Creation
 }
 
 fn parse_inline_limit(params: &HashMap<String, String>) -> Result<usize, Response> {
-    let Some(raw) = params.get("limit").map(|s| s.trim()) else {
-        return Ok(10);
-    };
-    if raw.is_empty() {
-        return Ok(10);
-    }
+    let Some(raw) = params.get("limit").map(|s| s.trim()) else { return Ok(10); };
+    if raw.is_empty() { return Ok(10); }
     let parsed: i64 = raw.parse().map_err(|_| {
         err_resp(
             StatusCode::BAD_REQUEST,
@@ -2881,11 +2411,7 @@ fn parse_inline_limit(params: &HashMap<String, String>) -> Result<usize, Respons
             "limit must be an integer",
         )
     })?;
-    if parsed <= 0 {
-        Ok(0)
-    } else {
-        Ok((parsed as usize).min(50))
-    }
+    if parsed <= 0 { Ok(0) } else { Ok((parsed as usize).min(50)) }
 }
 
 /// GET /api/v1/bots/inline-query?bot_username=&query=&kind=&genre=&limit=
@@ -2894,54 +2420,33 @@ pub async fn bots_inline_query(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let bot_username_raw = params
-        .get("bot_username")
-        .map(|s| s.trim())
-        .unwrap_or("");
+    let bot_username_raw = params.get("bot_username").map(|s| s.trim()).unwrap_or("");
     let target_slug = if bot_username_raw.is_empty() {
         CREATOR_STUDIO_BOT_USERNAME.to_string()
     } else {
         normalize_bot_slug(bot_username_raw)
     };
-    if target_slug.is_empty() {
-        return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
-    }
+    if target_slug.is_empty() { return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found"); }
     let bot = match state.db.get_bot_by_username(&target_slug) {
         Ok(Some(b)) => b,
         Ok(None) => return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found"),
         Err(e) => return map_telegram_err(e),
     };
     if !bot.is_inline && bot.is_official {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "inline_not_enabled",
-            "Bot does not support inline queries",
-        );
+        return err_resp(StatusCode::BAD_REQUEST, "inline_not_enabled", "Bot does not support inline queries");
     }
 
-    let query_opt = params
-        .get("query")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
+    let query_opt = params.get("query").map(|s| s.trim()).filter(|s| !s.is_empty())
         .or_else(|| params.get("q").map(|s| s.trim()).filter(|s| !s.is_empty()));
-    let offset_str = params
-        .get("offset")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let chat_type_opt = params
-        .get("chat_type")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let offset_str = params.get("offset").map(|s| s.trim().to_string()).unwrap_or_default();
+    let chat_type_opt = params.get("chat_type").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
 
     let query_id = format!("iq_{}", &Uuid::new_v4().simple().to_string()[..16]);
 
     // Real-time Telegram Bot API Inline Query Broker for all non-official developer bots.
     if !bot.is_official && bot.bot_user_id != CREATOR_STUDIO_BOT_USER_ID {
         let dev_limit: usize = if params.get("limit").is_some_and(|s| !s.trim().is_empty()) {
-            match parse_inline_limit(&params) {
-                Ok(l) => l,
-                Err(resp) => return resp,
-            }
+            match parse_inline_limit(&params) { Ok(l) => l, Err(resp) => return resp, }
         } else {
             50
         };
@@ -2968,8 +2473,7 @@ pub async fn bots_inline_query(
                     "switch_pm_parameter": cached.switch_pm_parameter,
                     "button": cached.button,
                 })),
-            )
-                .into_response();
+            ).into_response();
         }
 
         let rx = state.bot_event_hub.register_inline_query(
@@ -2985,24 +2489,12 @@ pub async fn bots_inline_query(
             iq_obj.insert("from".into(), tg_user_json(&caller));
             iq_obj.insert("query".into(), json!(query_str));
             iq_obj.insert("offset".into(), json!(offset_str));
-            if let Some(ref ct) = chat_type_opt {
-                iq_obj.insert("chat_type".into(), json!(ct));
-            }
-            enqueue_update_and_maybe_webhook(
-                &state,
-                &bot,
-                json!({ "inline_query": Value::Object(iq_obj) }),
-            );
+            if let Some(ref ct) = chat_type_opt { iq_obj.insert("chat_type".into(), json!(ct)); }
+            enqueue_update_and_maybe_webhook(&state, &bot, json!({ "inline_query": Value::Object(iq_obj) }),);
         }
 
         let answer_opt = match tokio::time::timeout(std::time::Duration::from_millis(2200), rx).await
-        {
-            Ok(Ok(ans)) => Some(ans),
-            _ => {
-                state.bot_event_hub.remove_pending_inline_query(&query_id);
-                None
-            }
-        };
+        { Ok(Ok(ans)) => Some(ans), _ => { state.bot_event_hub.remove_pending_inline_query(&query_id); None } };
 
         let (mut results, next_offset, cache_time, is_personal, switch_pm_text, switch_pm_parameter, button) =
             match answer_opt {
@@ -3035,27 +2527,15 @@ pub async fn bots_inline_query(
                 "switch_pm_parameter": switch_pm_parameter,
                 "button": button,
             })),
-        )
-            .into_response();
+        ).into_response();
     }
 
-    let kind = match parse_inline_kind(&params) {
-        Ok(k) => k,
-        Err(resp) => return resp,
-    };
-    let limit = match parse_inline_limit(&params) {
-        Ok(l) => l,
-        Err(resp) => return resp,
-    };
-    let genre_opt = params
-        .get("genre")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
+    let kind = match parse_inline_kind(&params) { Ok(k) => k, Err(resp) => return resp, };
+    let limit = match parse_inline_limit(&params) { Ok(l) => l, Err(resp) => return resp, };
+    let genre_opt = params.get("genre").map(|s| s.trim()).filter(|s| !s.is_empty());
 
     // Register passive query_id so chained answerInlineQuery calls for CreatorStudioBot validate cleanly.
-    state
-        .bot_event_hub
-        .register_passive_inline_query(query_id.clone(), bot.bot_user_id, auth.user_id);
+    state.bot_event_hub.register_passive_inline_query(query_id.clone(), bot.bot_user_id, auth.user_id);
 
     // Layer 4 Zero-Leak Guarantee: EXCLUSIVELY query PublicCatalogSearchService (public_catalog_entries).
     let items: Vec<BotRecommendationItem> = if limit == 0 {
@@ -3068,21 +2548,10 @@ pub async fn bots_inline_query(
         }
     };
 
-    let results: Vec<InlineCreationResultDto> = items
-        .into_iter()
-        .map(|item| {
-            let msg_text = format!(
-                "{} {} — {}\n{}",
-                kind_icon(item.kind),
-                item.title,
-                item.summary,
-                item.deep_link
-            );
+    let results: Vec<InlineCreationResultDto> = items.into_iter().map(|item| {
+            let msg_text = format!("{} {} — {}\n{}", kind_icon(item.kind), item.title, item.summary, item.deep_link);
             let reply_markup = json!({
-                "inline_keyboard": [[{
-                    "text": format!("{} 打开作品", kind_icon(item.kind)),
-                    "url": item.deep_link
-                }]]
+                "inline_keyboard": [[{ "text": format!("{} 打开作品", kind_icon(item.kind)), "url": item.deep_link }]]
             });
             InlineCreationResultDto {
                 id: item.creation_id.clone(),
@@ -3104,8 +2573,7 @@ pub async fn bots_inline_query(
                 input_message_content: json!({ "message_text": msg_text }),
                 reply_markup,
             }
-        })
-        .collect();
+        }).collect();
 
     // ZERO-LEAK NO-ECHO RULE: omit raw query probe string from response envelope.
     (
@@ -3117,8 +2585,7 @@ pub async fn bots_inline_query(
             "results": results,
             "items": results
         })),
-    )
-        .into_response()
+    ).into_response()
 }
 
 /// POST /api/v1/bots/inline-query/chosen
@@ -3127,33 +2594,14 @@ pub async fn bots_inline_query_chosen(
     State(state): State<Arc<AppState>>,
     body: axum::body::Bytes,
 ) -> Response {
-    let payload = match crate::routes::parse_json_object(&body) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let result_id = payload
-        .get("result_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
+    let payload = match crate::routes::parse_json_object(&body) { Ok(v) => v, Err(r) => return r, };
+    let result_id = payload.get("result_id").and_then(|v| v.as_str()).unwrap_or("").trim();
     if result_id.is_empty() {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "invalid_result_id",
-            "result_id is required",
-        );
+        return err_resp(StatusCode::BAD_REQUEST, "invalid_result_id", "result_id is required");
     }
-    let bot_id = if let Some(id) = payload
-        .get("bot_user_id")
-        .or_else(|| payload.get("bot_id"))
-        .and_then(|v| v.as_i64())
-        .filter(|&id| id > 0)
-    {
-        id
-    } else if let Some(un) = payload
-        .get("bot_username")
-        .and_then(|v| v.as_str())
-        .map(normalize_bot_slug)
+    let bot_id = if let Some(id) = payload.get("bot_user_id").or_else(|| payload.get("bot_id"))
+        .and_then(|v| v.as_i64()).filter(|&id| id > 0)
+    { id } else if let Some(un) = payload.get("bot_username").and_then(|v| v.as_str()).map(normalize_bot_slug)
         .filter(|s| !s.is_empty())
     {
         match state.db.get_bot_by_username(&un) {
@@ -3162,17 +2610,11 @@ pub async fn bots_inline_query_chosen(
             Err(e) => return map_telegram_err(e),
         }
     } else {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "invalid_bot",
-            "bot_username or bot_user_id is required",
-        );
+        return err_resp(StatusCode::BAD_REQUEST, "invalid_bot", "bot_username or bot_user_id is required");
     };
 
     let query = payload.get("query").and_then(|v| v.as_str()).unwrap_or("");
-    let inline_message_id = payload
-        .get("inline_message_id")
-        .and_then(|v| v.as_str());
+    let inline_message_id = payload.get("inline_message_id").and_then(|v| v.as_str());
     crate::routes::telegram_bot_api::record_chosen_inline_result_for_bot(
         &state,
         bot_id,

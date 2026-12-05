@@ -7,25 +7,18 @@ use crate::net::{
 };
 use crate::outbox::OutboxMessageRecord;
 use gpui_telegram_core::types::{ChatId, MessageId, PeerId, TopicId, UserId};
-use gpui_telegram_proto::message::{
-    MessageContent, MessageEntity, MessageItem, ReactionCount, ReplyHeader,
-};
+use gpui_telegram_proto::message::{ MessageContent, MessageEntity, MessageItem, ReactionCount, ReplyHeader, };
 use gpui_telegram_proto::miniapp_contracts::{MiniAppTakeoverEvent, MiniAppWebMcpResponse};
 use gpui_telegram_proto::sync::{SyncGetDifferenceRequest, SyncGetDifferenceResponse, TypingAction, TypingEvent};
 use gpui_telegram_proto::ws::{WsClientFrame, WsServerFrame};
 
 impl TelegramClient {
     fn stage_provisional_message(&self, req: &RichSendMessageRequest, nonce: u64) {
-        if req.scheduled_at_ms.is_some() {
-            return;
-        }
+        if req.scheduled_at_ms.is_some() { return; }
         let chat_id = ChatId(req.chat_id);
         let sender_id = UserId(self.current_user_id().unwrap_or(0));
         let content = req.content.clone().unwrap_or_else(|| {
-            MessageContent::text_with_entities(
-                req.text.clone().unwrap_or_default(),
-                req.entities.clone(),
-            )
+            MessageContent::text_with_entities(req.text.clone().unwrap_or_default(), req.entities.clone(),)
         });
         let mut provisional = MessageItem::new(
             self.next_provisional_msg_id(),
@@ -33,8 +26,7 @@ impl TelegramClient {
             sender_id,
             PeerId::Chat(chat_id),
             content,
-        )
-        .with_client_nonce(nonce);
+        ).with_client_nonce(nonce);
         provisional.topic_id = req.topic_id.map(TopicId);
         provisional.grouped_id = req.grouped_id;
         provisional.media_spoiler = req.media_spoiler;
@@ -44,23 +36,12 @@ impl TelegramClient {
         provisional.inline_keyboard = req.inline_keyboard.clone();
         if let Some(reply_id) = req.reply_to {
             let mut rh = ReplyHeader::new(MessageId(reply_id));
-            if let Some(ref qt) = req.quote_text {
-                rh = rh.with_quote(qt.clone());
-            }
+            if let Some(ref qt) = req.quote_text { rh = rh.with_quote(qt.clone()); }
             provisional = provisional.with_reply_to(rh);
         }
         self.local_store.insert_message(provisional);
     }
 
-    pub fn enqueue_message(
-        &self,
-        mut req: RichSendMessageRequest,
-    ) -> gpui_telegram_core::error::Result<OutboxMessageRecord> {
-        let nonce = req.client_nonce.unwrap_or_else(|| self.next_client_nonce());
-        req.client_nonce = Some(nonce);
-        self.stage_provisional_message(&req, nonce);
-        self.outbox.enqueue(&req, nonce)
-    }
 
     pub fn send_message_durable(
         &self,
@@ -72,9 +53,7 @@ impl TelegramClient {
         let start_token = self.token();
         async move {
             if !self.is_same_session_epoch(start_epoch) {
-                return Err(HttpClientError::Unauthorized(
-                    "Session changed before send".to_string(),
-                ));
+                return Err(HttpClientError::Unauthorized("Session changed before send".to_string(),));
             }
             let nonce = req.client_nonce.unwrap_or_else(|| self.next_client_nonce());
             req.client_nonce = Some(nonce);
@@ -82,9 +61,7 @@ impl TelegramClient {
             match start_token.filter(|t| !t.trim().is_empty()) {
                 Some(tok) => {
                     self.ensure_pinned_session(start_epoch, &tok)?;
-                    self.outbox
-                        .send_or_enqueue_direct_with_token(&tok, start_epoch, &req, nonce)
-                        .await
+                    self.outbox.send_or_enqueue_direct_with_token(&tok, start_epoch, &req, nonce).await
                 }
                 None => self.outbox.send_or_enqueue_direct(&req, nonce).await,
             }
@@ -101,9 +78,7 @@ impl TelegramClient {
         let nonce = req.client_nonce.unwrap_or_else(|| self.next_client_nonce());
         req.client_nonce = Some(nonce);
         self.stage_provisional_message(&req, nonce);
-        self.outbox
-            .send_or_enqueue_direct_with_token(token, expected_epoch, &req, nonce)
-            .await
+        self.outbox.send_or_enqueue_direct_with_token(token, expected_epoch, &req, nonce).await
     }
 
     pub fn send_encrypted_dm<'a>(
@@ -118,14 +93,8 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            let env = self
-                .e2ee
-                .encrypt_dm(recipient_user_id, plaintext)
-                .await
-                .map_err(|e| HttpClientError::Api {
-                    status: 400,
-                    message: e.to_string(),
-                })?;
+            let env = self.e2ee.encrypt_dm(recipient_user_id, plaintext).await
+                .map_err(|e| HttpClientError::Api { status: 400, message: e.to_string(), })?;
             let req = RichSendMessageRequest {
                 chat_id,
                 text: None,
@@ -141,11 +110,9 @@ impl TelegramClient {
                 scheduled_at_ms: None,
                 inline_keyboard: None,
                 send_as_peer_id: None,
-                skip_server_bot_reply: false,
-                ..Default::default()
+                skip_server_bot_reply: false,..Default::default()
             };
-            self.send_message_durable_with_token(&token, expected_epoch, req)
-                .await
+            self.send_message_durable_with_token(&token, expected_epoch, req).await
         }
     }
 
@@ -161,14 +128,8 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            let (dist_opt, group_env) = self
-                .e2ee
-                .encrypt_group(chat_id, member_user_ids, plaintext)
-                .await
-                .map_err(|e| HttpClientError::Api {
-                    status: 400,
-                    message: e.to_string(),
-                })?;
+            let (dist_opt, group_env) = self.e2ee.encrypt_group(chat_id, member_user_ids, plaintext).await
+                .map_err(|e| HttpClientError::Api { status: 400, message: e.to_string(), })?;
             if let Some(dist_env) = dist_opt {
                 let dist_req = RichSendMessageRequest {
                     chat_id,
@@ -185,11 +146,9 @@ impl TelegramClient {
                     scheduled_at_ms: None,
                     inline_keyboard: None,
                     send_as_peer_id: None,
-                    skip_server_bot_reply: false,
-                    ..Default::default()
+                    skip_server_bot_reply: false,..Default::default()
                 };
-                self.send_message_durable_with_token(&token, expected_epoch, dist_req)
-                    .await?;
+                self.send_message_durable_with_token(&token, expected_epoch, dist_req).await?;
             }
             let msg_req = RichSendMessageRequest {
                 chat_id,
@@ -206,11 +165,9 @@ impl TelegramClient {
                 scheduled_at_ms: None,
                 inline_keyboard: None,
                 send_as_peer_id: None,
-                skip_server_bot_reply: false,
-                ..Default::default()
+                skip_server_bot_reply: false,..Default::default()
             };
-            self.send_message_durable_with_token(&token, expected_epoch, msg_req)
-                .await
+            self.send_message_durable_with_token(&token, expected_epoch, msg_req).await
         }
     }
 
@@ -238,20 +195,11 @@ impl TelegramClient {
             scheduled_at_ms: None,
             inline_keyboard: None,
             send_as_peer_id: None,
-            skip_server_bot_reply: false,
-            ..Default::default()
+            skip_server_bot_reply: false,..Default::default()
         };
         self.send_message_durable(req)
     }
 
-    pub fn send_ws_typing(&self, chat_id: i64, action: TypingAction) -> bool {
-        let uid = UserId(self.current_user_id().unwrap_or(0));
-        self.send_ws_frame(WsClientFrame::SendTyping(TypingEvent::new(
-            ChatId(chat_id),
-            uid,
-            action,
-        )))
-    }
 
     pub fn subscribe_chat(&self, chat_id: i64) -> bool {
         self.send_ws_frame(WsClientFrame::SubscribeChat { chat_id })
@@ -282,40 +230,17 @@ impl TelegramClient {
         }
     }
 
-    pub fn get_chat_messages(
-        &self,
-        chat_id: u64,
-        limit: Option<usize>,
-    ) -> impl std::future::Future<
+    pub fn get_chat_messages(&self, chat_id: u64, limit: Option<usize>) -> impl std::future::Future<
         Output = std::result::Result<Vec<HistoricalMessage>, HttpClientError>,
     > + Send
            + '_ {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.get_chat_messages_for_session(&token, expected_epoch, chat_id, limit)
-                .await
+            self.get_chat_messages_for_session(&token, expected_epoch, chat_id, limit).await
         }
     }
 
-    pub fn get_chat_messages_with_token<'a>(
-        &'a self,
-        token: &'a str,
-        chat_id: u64,
-        limit: Option<usize>,
-    ) -> impl std::future::Future<
-        Output = std::result::Result<Vec<HistoricalMessage>, HttpClientError>,
-    > + Send
-           + 'a {
-        let start_epoch = self.session_epoch();
-        let pin_res = self.ensure_pinned_session(start_epoch, token);
-        async move {
-            pin_res?;
-            self.ensure_pinned_session(start_epoch, token)?;
-            self.get_chat_messages_inner(token, start_epoch, chat_id, limit)
-                .await
-        }
-    }
 
     pub async fn get_chat_messages_for_session(
         &self,
@@ -325,8 +250,7 @@ impl TelegramClient {
         limit: Option<usize>,
     ) -> std::result::Result<Vec<HistoricalMessage>, HttpClientError> {
         self.ensure_pinned_session(expected_epoch, token)?;
-        self.get_chat_messages_in_topic_inner(token, expected_epoch, chat_id, limit, None)
-            .await
+        self.get_chat_messages_in_topic_inner(token, expected_epoch, chat_id, limit, None).await
     }
 
     pub fn get_chat_messages_in_topic(
@@ -341,14 +265,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.get_chat_messages_in_topic_for_session(
-                &token,
-                expected_epoch,
-                chat_id,
-                limit,
-                topic_id,
-            )
-            .await
+            self.get_chat_messages_in_topic_for_session(&token, expected_epoch, chat_id, limit, topic_id).await
         }
     }
 
@@ -361,20 +278,9 @@ impl TelegramClient {
         topic_id: Option<i64>,
     ) -> std::result::Result<Vec<HistoricalMessage>, HttpClientError> {
         self.ensure_pinned_session(expected_epoch, token)?;
-        self.get_chat_messages_in_topic_inner(token, expected_epoch, chat_id, limit, topic_id)
-            .await
+        self.get_chat_messages_in_topic_inner(token, expected_epoch, chat_id, limit, topic_id).await
     }
 
-    async fn get_chat_messages_inner(
-        &self,
-        token: &str,
-        expected_epoch: u64,
-        chat_id: u64,
-        limit: Option<usize>,
-    ) -> std::result::Result<Vec<HistoricalMessage>, HttpClientError> {
-        self.get_chat_messages_in_topic_inner(token, expected_epoch, chat_id, limit, None)
-            .await
-    }
 
     async fn get_chat_messages_in_topic_inner(
         &self,
@@ -384,33 +290,22 @@ impl TelegramClient {
         limit: Option<usize>,
         topic_id: Option<i64>,
     ) -> std::result::Result<Vec<HistoricalMessage>, HttpClientError> {
-        let mut msgs = self
-            .http_client
-            .get_chat_messages_in_topic(token, chat_id, limit, topic_id)
-            .await?;
-        if self.ensure_pinned_session(expected_epoch, token).is_err() {
-            return Ok(msgs);
-        }
+        let mut msgs = self.http_client.get_chat_messages_in_topic(token, chat_id, limit, topic_id).await?;
+        if self.ensure_pinned_session(expected_epoch, token).is_err() { return Ok(msgs); }
         let cid = ChatId(chat_id as i64);
         for hm in &mut msgs {
             let mid = MessageId(hm.message_id as i64);
             if hm.has_authoritative_reactions() {
-                let counts: Vec<ReactionCount> = hm
-                    .reactions
-                    .iter()
-                    .map(|r| ReactionCount::new(r.emoji.clone(), r.count, r.chosen))
-                    .collect();
+                let counts: Vec<ReactionCount> = hm.reactions.iter()
+                    .map(|r| ReactionCount::new(r.emoji.clone(), r.count, r.chosen)).collect();
                 self.local_store.update_reactions(cid, mid, counts);
             } else if let Some(cached) = self.local_store.get_reactions(cid, mid) {
-                hm.reactions = cached
-                    .into_iter()
-                    .map(|r| HistoricalReaction {
+                hm.reactions = cached.into_iter().map(|r| HistoricalReaction {
                         emoji: r.emoji,
                         count: r.count,
                         chosen: r.is_chosen_by_me,
                         user_ids: Vec::new(),
-                    })
-                    .collect();
+                    }).collect();
                 hm.reactions_authoritative = true;
             }
         }
@@ -428,8 +323,7 @@ impl TelegramClient {
         let text_str = text.into();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.edit_message_with_token(&token, expected_epoch, chat_id, message_id, text_str, entities)
-                .await
+            self.edit_message_with_token(&token, expected_epoch, chat_id, message_id, text_str, entities).await
         }
     }
 
@@ -449,9 +343,7 @@ impl TelegramClient {
             text: text.into(),
             entities,
         };
-        self.http_client
-            .edit_message(token, chat_id, message_id, &req)
-            .await
+        self.http_client.edit_message(token, chat_id, message_id, &req).await
     }
 
     pub fn delete_message(
@@ -463,8 +355,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.delete_message_with_token(&token, expected_epoch, chat_id, message_id, revoke)
-                .await
+            self.delete_message_with_token(&token, expected_epoch, chat_id, message_id, revoke).await
         }
     }
 
@@ -479,8 +370,7 @@ impl TelegramClient {
         self.ensure_pinned_session(expected_epoch, token)?;
         self.http_client.delete_message(token, chat_id, message_id, revoke).await?;
         if self.ensure_pinned_session(expected_epoch, token).is_ok() {
-            self.local_store
-                .delete_messages(ChatId(chat_id), &[MessageId(message_id)]);
+            self.local_store.delete_messages(ChatId(chat_id), &[MessageId(message_id)]);
         }
         Ok(())
     }
@@ -498,15 +388,7 @@ impl TelegramClient {
         let emoji_str = emoji.into();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.react_to_message_with_token(
-                &token,
-                expected_epoch,
-                chat_id,
-                message_id,
-                emoji_str,
-                action,
-            )
-            .await
+            self.react_to_message_with_token(&token, expected_epoch, chat_id, message_id, emoji_str, action).await
         }
     }
 
@@ -520,8 +402,7 @@ impl TelegramClient {
         action: Option<&str>,
     ) -> std::result::Result<ReactionHttpResponse, HttpClientError> {
         self.ensure_pinned_session(expected_epoch, token)?;
-        self.react_to_message_inner(token, expected_epoch, chat_id, message_id, emoji, action)
-            .await
+        self.react_to_message_inner(token, expected_epoch, chat_id, message_id, emoji, action).await
     }
 
     async fn react_to_message_inner(
@@ -533,23 +414,11 @@ impl TelegramClient {
         emoji: impl Into<String>,
         action: Option<&str>,
     ) -> std::result::Result<ReactionHttpResponse, HttpClientError> {
-        let req = ReactionHttpRequest {
-            emoji: emoji.into(),
-            action: action.map(|s| s.to_string()),
-        };
-        let mut resp = self
-            .http_client
-            .react_to_message(token, chat_id, message_id, &req)
-            .await?;
-        if self.ensure_pinned_session(expected_epoch, token).is_err() {
-            return Ok(resp);
-        }
+        let req = ReactionHttpRequest { emoji: emoji.into(), action: action.map(|s| s.to_string()), };
+        let mut resp = self.http_client.react_to_message(token, chat_id, message_id, &req).await?;
+        if self.ensure_pinned_session(expected_epoch, token).is_err() { return Ok(resp); }
         if resp.has_authoritative_reactions() {
-            self.local_store.update_reactions(
-                ChatId(chat_id),
-                MessageId(message_id),
-                resp.reactions.clone(),
-            );
+            self.local_store.update_reactions(ChatId(chat_id), MessageId(message_id), resp.reactions.clone(),);
         } else {
             let updated = self.local_store.apply_viewer_reaction_mutation(
                 ChatId(chat_id),
@@ -572,8 +441,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.create_poll_with_token(&token, expected_epoch, chat_id, req)
-                .await
+            self.create_poll_with_token(&token, expected_epoch, chat_id, req).await
         }
     }
 
@@ -598,8 +466,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.vote_poll_with_token(&token, expected_epoch, poll_id, option_ids)
-                .await
+            self.vote_poll_with_token(&token, expected_epoch, poll_id, option_ids).await
         }
     }
 
@@ -639,8 +506,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.mark_chat_read_with_token(&token, expected_epoch, chat_id, max_id, topic_id)
-                .await
+            self.mark_chat_read_with_token(&token, expected_epoch, chat_id, max_id, topic_id).await
         }
     }
 
@@ -665,115 +531,7 @@ impl TelegramClient {
         Ok(resp)
     }
 
-    async fn sync_chat_difference_inner(
-        &self,
-        token: &str,
-        expected_epoch: u64,
-        chat_id: ChatId,
-        limit: u32,
-    ) -> std::result::Result<SyncGetDifferenceResponse, HttpClientError> {
-        self.ensure_pinned_session(expected_epoch, token)?;
-        let pts = self.sync_coordinator.last_pts(chat_id);
-        let req = SyncGetDifferenceRequest::new(chat_id, pts, limit);
-        let diff = self.http_client.sync_get_difference(token, &req).await?;
-        if self.ensure_pinned_session(expected_epoch, token).is_ok() {
-            let _ = self.process_ws_frame(WsServerFrame::SyncDiff(diff.clone()));
-            if !diff.has_more {
-                self.clear_gap_chat(chat_id);
-            }
-        }
-        Ok(diff)
-    }
 
-    pub fn sync_chat_difference(
-        &self,
-        chat_id: ChatId,
-        limit: u32,
-    ) -> impl std::future::Future<
-        Output = std::result::Result<SyncGetDifferenceResponse, HttpClientError>,
-    > + Send
-           + '_ {
-        let pinned = self.snapshot_pinned_session();
-        async move {
-            let (expected_epoch, token) = pinned?;
-            self.sync_chat_difference_inner(&token, expected_epoch, chat_id, limit)
-                .await
-        }
-    }
 
-    pub fn sync_all_gaps(
-        &self,
-        limit: u32,
-    ) -> impl std::future::Future<
-        Output = std::result::Result<Vec<SyncGetDifferenceResponse>, HttpClientError>,
-    > + Send
-           + '_ {
-        let start_epoch = self.session_epoch();
-        let pinned = self.snapshot_pinned_session();
-        let chats = self.pending_gap_chats();
-        async move {
-            if chats.is_empty() {
-                if !self.is_same_session_epoch(start_epoch) {
-                    return Err(HttpClientError::Unauthorized(
-                        "Session changed during gap sync".to_string(),
-                    ));
-                }
-                return Ok(Vec::new());
-            }
-            let (expected_epoch, token) = pinned?;
-            let mut results = Vec::with_capacity(chats.len());
-            for cid in chats {
-                self.ensure_pinned_session(expected_epoch, &token)?;
-                results.push(
-                    self.sync_chat_difference_inner(&token, expected_epoch, cid, limit)
-                        .await?,
-                );
-            }
-            Ok(results)
-        }
-    }
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::client::TelegramClient;
-    use gpui_telegram_proto::{CodingHostEvent, CodingProviderKind, DetectedCodingProvider, WsClientFrame};
-
-    #[test]
-    fn send_coding_host_event_forwards_ws_frame_when_connected() {
-        let client = TelegramClient::new_with_url("http://127.0.0.1:0".to_string());
-        let ev = CodingHostEvent::HostRegister {
-            device_id: "dev-mac-1".to_string(),
-            display_name: "MacBook Pro".to_string(),
-            os_name: "macos".to_string(),
-            providers: vec![DetectedCodingProvider {
-                kind: CodingProviderKind::ClaudeCode,
-                display_name: "Claude Code".to_string(),
-                binary_path: Some("/usr/local/bin/claude".to_string()),
-                version: Some("1.0.2".to_string()),
-                installed: true,
-                recommended_username: "ClaudeCodeBot".to_string(),
-                supports_acp: true,
-                login_hint: String::new(),
-            }],
-        };
-
-        assert!(
-            client.send_coding_host_event(ev.clone()).is_err(),
-            "disconnected ws channel must return error"
-        );
-
-        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (_in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
-        client.ws_channel.attach_channels(out_tx, in_rx);
-
-        client
-            .send_coding_host_event(ev.clone())
-            .expect("connected ws channel must send CodingHostEvent");
-
-        match out_rx.try_recv().expect("expected outbound ws frame") {
-            WsClientFrame::CodingHostEvent(sent) => assert_eq!(sent, ev),
-            other => panic!("expected WsClientFrame::CodingHostEvent, got {other:?}"),
-        }
-    }
-}

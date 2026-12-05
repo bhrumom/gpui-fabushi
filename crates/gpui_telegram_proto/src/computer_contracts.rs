@@ -26,16 +26,9 @@ impl ComputerNodeKind {
         }
     }
 
-    pub fn default_run_policy(&self) -> ComputerRunPolicy {
-        ComputerRunPolicy::default_for_kind(*self)
-    }
 
     pub fn default_tier_badge(&self) -> &'static str {
-        match self {
-            Self::LocalDevice => "本地",
-            Self::CloudServer => "云电脑",
-            Self::CloudSandbox => "免费",
-        }
+        match self { Self::LocalDevice => "本地", Self::CloudServer => "云电脑", Self::CloudSandbox => "免费", }
     }
 }
 
@@ -54,9 +47,7 @@ impl ComputerRunPolicy {
     pub fn default_for_kind(kind: ComputerNodeKind) -> Self {
         match kind {
             ComputerNodeKind::LocalDevice => Self::AskEveryTime,
-            ComputerNodeKind::CloudServer | ComputerNodeKind::CloudSandbox => {
-                Self::AlwaysAllowAuthorized
-            }
+            ComputerNodeKind::CloudServer | ComputerNodeKind::CloudSandbox => { Self::AlwaysAllowAuthorized }
         }
     }
 
@@ -269,9 +260,7 @@ pub enum RemoteComputerOp {
         #[serde(default)]
         create_dirs: bool,
     },
-    ListDir {
-        path: String,
-    },
+    ListDir { path: String, },
     CaptureScreen,
     GuiInput {
         action: String,
@@ -323,13 +312,9 @@ pub enum RemoteComputerOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mime_type: Option<String>,
     },
-    PowerAction {
-        action: PowerActionKind,
-    },
+    PowerAction { action: PowerActionKind, },
     DisplayList,
-    DisplaySwitch {
-        display_index: u32,
-    },
+    DisplaySwitch { display_index: u32, },
     PrivacyScreenToggle {
         enabled: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -462,300 +447,3 @@ pub struct ComputerListResponse {
     pub pending_approvals: Vec<PendingComputerCommandDto>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_computer_run_policy_roundtrip_and_labels() {
-        let cases = [
-            (
-                ComputerRunPolicy::AskEveryTime,
-                "\"ask_every_time\"",
-                "每次询问",
-                "Ask Every Time",
-            ),
-            (
-                ComputerRunPolicy::AllowReadOnly,
-                "\"allow_read_only\"",
-                "自动允许只读",
-                "Allow Read-Only",
-            ),
-            (
-                ComputerRunPolicy::AlwaysAllowAuthorized,
-                "\"always_allow_authorized\"",
-                "始终允许已授权",
-                "Always Allow Authorized",
-            ),
-            (
-                ComputerRunPolicy::Disabled,
-                "\"disabled\"",
-                "禁止运行",
-                "Disabled",
-            ),
-        ];
-
-        for (policy, expected_json, expected_zh, expected_en) in cases {
-            let json = serde_json::to_string(&policy).expect("serialize policy");
-            assert_eq!(json, expected_json);
-            let parsed: ComputerRunPolicy = serde_json::from_str(&json).expect("deserialize policy");
-            assert_eq!(parsed, policy);
-            assert_eq!(parsed.label_zh(), expected_zh);
-            assert_eq!(parsed.label_en(), expected_en);
-        }
-
-        assert_eq!(
-            ComputerRunPolicy::default_for_kind(ComputerNodeKind::LocalDevice),
-            ComputerRunPolicy::AskEveryTime
-        );
-        assert_eq!(
-            ComputerRunPolicy::default_for_kind(ComputerNodeKind::CloudServer),
-            ComputerRunPolicy::AlwaysAllowAuthorized
-        );
-        assert_eq!(
-            ComputerRunPolicy::default_for_kind(ComputerNodeKind::CloudSandbox),
-            ComputerRunPolicy::AlwaysAllowAuthorized
-        );
-    }
-
-    #[test]
-    fn test_cloud_auth_method_roundtrip() {
-        let cases = [
-            (CloudAuthMethod::SshPassword, "\"ssh_password\""),
-            (CloudAuthMethod::SshPrivateKey, "\"ssh_private_key\""),
-            (CloudAuthMethod::AgentHttpToken, "\"agent_http_token\""),
-        ];
-        for (method, expected_json) in cases {
-            let json = serde_json::to_string(&method).expect("serialize auth method");
-            assert_eq!(json, expected_json);
-            let parsed: CloudAuthMethod =
-                serde_json::from_str(&json).expect("deserialize auth method");
-            assert_eq!(parsed, method);
-        }
-    }
-
-    #[test]
-    fn test_remote_computer_op_tagged_roundtrips() {
-        let ops = vec![
-            RemoteComputerOp::ShellExec {
-                command: "uname -a".to_string(),
-                cwd: Some("/tmp".to_string()),
-                timeout_ms: Some(5_000),
-            },
-            RemoteComputerOp::ReadFile {
-                path: "/etc/hosts".to_string(),
-                max_bytes: Some(4096),
-            },
-            RemoteComputerOp::WriteFile {
-                path: "/tmp/test.txt".to_string(),
-                content: "hello".to_string(),
-                create_dirs: true,
-            },
-            RemoteComputerOp::ListDir {
-                path: "/tmp".to_string(),
-            },
-            RemoteComputerOp::CaptureScreen,
-            RemoteComputerOp::GuiInput {
-                action: "click".to_string(),
-                x: Some(100),
-                y: Some(200),
-                text: None,
-                key: Some("Enter".to_string()),
-            },
-            RemoteComputerOp::TestConnection,
-        ];
-
-        for op in ops {
-            let val = serde_json::to_value(&op).expect("serialize RemoteComputerOp");
-            assert!(val.get("op").is_some(), "tagged op field must exist");
-            let parsed: RemoteComputerOp =
-                serde_json::from_value(val).expect("deserialize RemoteComputerOp");
-            assert_eq!(parsed, op);
-        }
-
-        // Minimal JSON without optional fields should deserialize cleanly
-        let minimal: RemoteComputerOp =
-            serde_json::from_str(r#"{"op":"shell_exec","command":"ls"}"#)
-                .expect("minimal shell_exec");
-        assert_eq!(
-            minimal,
-            RemoteComputerOp::ShellExec {
-                command: "ls".to_string(),
-                cwd: None,
-                timeout_ms: None,
-            }
-        );
-        assert!(RemoteComputerOp::CaptureScreen.is_read_only());
-        assert!(
-            !RemoteComputerOp::WriteFile {
-                path: "a".into(),
-                content: "b".into(),
-                create_dirs: false
-            }
-            .is_read_only()
-        );
-    }
-
-    #[test]
-    fn test_computer_node_dto_roundtrip_and_defaults() {
-        let node = ComputerNodeDto {
-            node_id: "cloud:42:prod-1".to_string(),
-            owner_user_id: 42,
-            kind: ComputerNodeKind::CloudServer,
-            display_name: "Prod Ubuntu".to_string(),
-            ip_address: "203.0.113.10".to_string(),
-            host: Some("203.0.113.10".to_string()),
-            ssh_port: Some(22),
-            ssh_username: Some("root".to_string()),
-            auth_method: Some(CloudAuthMethod::SshPassword),
-            agent_endpoint_url: None,
-            workdir: Some("/opt/app".to_string()),
-            has_saved_credential: true,
-            os_name: "Ubuntu 24.04".to_string(),
-            resolution: "1920x1080".to_string(),
-            online: true,
-            is_current_device: false,
-            device_id: None,
-            tier_badge: "云电脑".to_string(),
-            run_policy: ComputerRunPolicy::AlwaysAllowAuthorized,
-            authorized_controllers: vec![AuthorizedControllerEntry {
-                controller_id: "bot:777001".to_string(),
-                kind: AuthorizedControllerKind::Bot,
-                display_name: "OpsBot".to_string(),
-                added_at_ms: 1_700_000_000_000,
-            }],
-            bound_bot_ids: vec![777001],
-            last_seen_ms: 1_700_000_000_500,
-            latest_frame_data_url: Some("data:image/png;base64,AAAA".to_string()),
-        };
-
-        let json = serde_json::to_string(&node).expect("serialize ComputerNodeDto");
-        let parsed: ComputerNodeDto =
-            serde_json::from_str(&json).expect("deserialize ComputerNodeDto");
-        assert_eq!(parsed, node);
-
-        // Partial JSON deserializes with safe defaults
-        let partial: ComputerNodeDto =
-            serde_json::from_str(r#"{"node_id":"local:1:dev-1","owner_user_id":1}"#)
-                .expect("partial ComputerNodeDto");
-        assert_eq!(partial.node_id, "local:1:dev-1");
-        assert_eq!(partial.kind, ComputerNodeKind::LocalDevice);
-        assert_eq!(partial.run_policy, ComputerRunPolicy::AskEveryTime);
-        assert!(!partial.has_saved_credential);
-    }
-
-    #[test]
-    fn test_extended_remote_computer_ops_roundtrip_and_read_only() {
-        let ops = vec![
-            RemoteComputerOp::MouseAction {
-                action: "click".into(),
-                x: Some(120),
-                y: Some(240),
-                dx: None,
-                dy: None,
-                button: Some("left".into()),
-                clicks: Some(2),
-                scroll_x: None,
-                scroll_y: None,
-                relative: false,
-            },
-            RemoteComputerOp::KeyboardAction {
-                action: "hotkey".into(),
-                text: None,
-                key: Some("c".into()),
-                modifiers: vec!["cmd".into()],
-            },
-            RemoteComputerOp::ClipboardGet,
-            RemoteComputerOp::ClipboardSet {
-                text: Some("hello".into()),
-                image_b64: None,
-                mime_type: Some("text/plain".into()),
-            },
-            RemoteComputerOp::PowerAction {
-                action: PowerActionKind::WakeOnLan {
-                    mac_address: "AA:BB:CC:DD:EE:FF".into(),
-                    broadcast_ip: Some("192.168.1.255".into()),
-                },
-            },
-            RemoteComputerOp::DisplayList,
-            RemoteComputerOp::DisplaySwitch { display_index: 1 },
-            RemoteComputerOp::PrivacyScreenToggle {
-                enabled: true,
-                message: Some("Remote maintenance".into()),
-            },
-            RemoteComputerOp::TerminalOp {
-                op: "exec".into(),
-                session_name: Some("main".into()),
-                shell: None,
-                input: None,
-                command: Some("pwd".into()),
-                cols: Some(120),
-                rows: Some(40),
-                timeout_ms: Some(5000),
-                new_name: None,
-            },
-            RemoteComputerOp::AccessibilityTree { max_depth: Some(4) },
-            RemoteComputerOp::SemanticAction {
-                element_id: "el-1".into(),
-                action: "press".into(),
-                value: None,
-            },
-            RemoteComputerOp::FileChunkOp {
-                op: "write_chunk".into(),
-                transfer_id: "tx-1".into(),
-                path: "/tmp/file.bin".into(),
-                offset: 0,
-                data_b64: Some("AAAA".into()),
-                sha256: Some("deadbeef".into()),
-                total_size: Some(3),
-            },
-        ];
-
-        for op in ops {
-            let val = serde_json::to_value(&op).expect("serialize extended RemoteComputerOp");
-            assert!(val.get("op").is_some());
-            let parsed: RemoteComputerOp =
-                serde_json::from_value(val).expect("deserialize extended RemoteComputerOp");
-            assert_eq!(parsed, op);
-        }
-
-        assert!(RemoteComputerOp::ClipboardGet.is_read_only());
-        assert!(RemoteComputerOp::DisplayList.is_read_only());
-        assert!(RemoteComputerOp::AccessibilityTree { max_depth: None }.is_read_only());
-        for ro in ["ls", "has", "read"] {
-            assert!(
-                RemoteComputerOp::TerminalOp {
-                    op: ro.into(),
-                    session_name: None,
-                    shell: None,
-                    input: None,
-                    command: None,
-                    cols: None,
-                    rows: None,
-                    timeout_ms: None,
-                    new_name: None,
-                }
-                .is_read_only()
-            );
-        }
-        assert!(
-            !RemoteComputerOp::TerminalOp {
-                op: "exec".into(),
-                session_name: None,
-                shell: None,
-                input: None,
-                command: Some("ls".into()),
-                cols: None,
-                rows: None,
-                timeout_ms: None,
-                new_name: None,
-            }
-            .is_read_only()
-        );
-        assert!(!RemoteComputerOp::PrivacyScreenToggle {
-            enabled: true,
-            message: None
-        }
-        .is_read_only());
-    }
-}

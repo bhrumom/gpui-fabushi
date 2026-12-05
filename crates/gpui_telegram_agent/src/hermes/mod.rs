@@ -849,13 +849,7 @@ impl HermesStateBridge for ToolContextBridge {
                     let items: Vec<Value> = list
                         .into_iter()
                         .map(|d| {
-                            json!({
-                                "name": d.frontmatter.name,
-                                "description": d.frontmatter.description,
-                                "tags": d.frontmatter.tags,
-                                "origin": d.frontmatter.origin.as_str(),
-                                "trusted": d.trusted,
-                            })
+                            json!({"name": d.frontmatter.name, "description": d.frontmatter.description, "tags": d.frontmatter.tags, "origin": d.frontmatter.origin.as_str(), "trusted": d.trusted, })
                         })
                         .collect();
                     Ok(json!({ "skills": items }))
@@ -988,11 +982,7 @@ impl HermesStateBridge for ToolContextBridge {
                     }
                 }
             }
-            Ok(json!({
-                "query": query,
-                "count": hits.len(),
-                "hits": hits,
-            }))
+            Ok(json!({"query": query, "count": hits.len(), "hits": hits, }))
         })
     }
 
@@ -1218,13 +1208,7 @@ impl HermesStateBridge for ToolContextBridge {
                         let routine = CronRoutine::new(job.id.clone(), job.schedule.clone())
                             .with_time_zone(job.timezone.clone());
                         let summary = routine.preview_next_7_days(Utc::now());
-                        return Ok(json!({
-                            "id": job.id,
-                            "schedule": job.schedule,
-                            "scheduled_fires_next_7_days": summary.scheduled_fires_next_7_days,
-                            "fires_on_weekend": summary.fires_on_weekend,
-                            "fires_overnight": summary.fires_overnight,
-                        }));
+                        return Ok(json!({"id": job.id, "schedule": job.schedule, "scheduled_fires_next_7_days": summary.scheduled_fires_next_7_days, "fires_on_weekend": summary.fires_on_weekend, "fires_overnight": summary.fires_overnight, }));
                     }
                     serde_json::to_value(job).map_err(|e| e.to_string())
                 }
@@ -8757,13 +8741,7 @@ impl HermesEngine {
             })
             .unwrap_or_else(|| "Fabushi".to_string());
 
-        json!({
-            "bot_name": bot_name,
-            "soul_persona": soul.persona,
-            "memory_snapshot": snap.as_ref().map(|s| s.memory_raw.as_str()).unwrap_or(""),
-            "user_snapshot": snap.as_ref().map(|s| s.user_raw.as_str()).unwrap_or(""),
-            "skills_index": skills_idx,
-        })
+        json!({"bot_name": bot_name, "soul_persona": soul.persona, "memory_snapshot": snap.as_ref().map(|s| s.memory_raw.as_str()).unwrap_or(""), "user_snapshot": snap.as_ref().map(|s| s.user_raw.as_str()).unwrap_or(""), "skills_index": skills_idx, })
     }
 
     pub async fn run_cron_job_now(&self, job_id: &str) -> Result<CronRunOutcome> {
@@ -8893,23 +8871,7 @@ impl HermesEngine {
         let params = rpc_req.get("params").cloned().unwrap_or(json!({}));
 
         match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": "1.0",
-                    "serverInfo": {
-                        "name": "fabushi-agent",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    },
-                    "capabilities": {
-                        "sessions": true,
-                        "tools": true,
-                        "slashCommands": self.inner.commands.count(),
-                        "streaming": true,
-                    }
-                }
-            }),
+            "initialize" => json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": "1.0", "serverInfo": {"name": "fabushi-agent", "version": env!("CARGO_PKG_VERSION"), }, "capabilities": {"sessions": true, "tools": true, "slashCommands": self.inner.commands.count(), "streaming": true, }}}),
             "session/new" => {
                 let title = params.get("title").and_then(|v| v.as_str()).map(ToString::to_string);
                 let chat_id = params.get("chat_id").and_then(|v| v.as_i64());

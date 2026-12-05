@@ -575,13 +575,13 @@ fn body_antigravity_queue_tray_multiline_workflow_reorder_and_clear_on_app_shell
             .expect("native runtime initialized");
         let multiline_wf = "The workflow \"广西谛曦 · 月度报税核查与审批申报\" gives you one step.\n\n只办理广西谛曦人工智能应用软件有限公司，纳税人识别号 91450981MAEW9NT597。\n先通过 skill_view 加载 guangxi-monthly-tax-check。\n\n--- input ---\nManual run from Workflows canvas";
         rt.scheduler()
-            .queue_add(openbot_runtime::drain_scheduler::QueueAddInput {
+            .queue_add(gpui_telegram_desktop::views::app_shell::bot_fusion_runtime::QueueAddInput {
                 agent_id: ob_id.clone(),
                 text: multiline_wf.to_string(),
                 task_id: None,
                 attachments: Vec::new(),
                 welcome: false,
-                sender: Some(openbot_contracts::queue::QueueSender::Routine {
+                sender: Some(fabushi_ui_specs::contracts::queue::QueueSender::Routine {
                     routine_id: "wf-tax-1".to_string(),
                     run_id: "run-tax-1".to_string(),
                     routine_name: "广西谛曦 · 月度报税核查与审批申报".to_string(),

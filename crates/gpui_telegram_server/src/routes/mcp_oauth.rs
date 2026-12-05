@@ -14,9 +14,7 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use chrono::Utc;
 use gpui_telegram_core::types::UserId;
-use gpui_telegram_proto::remote_control_contracts::{
-    McpOAuthGrantSummaryDto, McpOAuthGrantsResponse,
-};
+use gpui_telegram_proto::remote_control_contracts::{ McpOAuthGrantSummaryDto, McpOAuthGrantsResponse, };
 use parking_lot::RwLock;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -47,9 +45,7 @@ pub const MCP_SUPPORTED_SCOPES: &[&str] = &[
 /// workspace tools work immediately after a single consent approval.
 pub const MCP_DEFAULT_SCOPES: &[&str] = MCP_SUPPORTED_SCOPES;
 
-pub fn default_mcp_oauth_scope_string() -> String {
-    MCP_DEFAULT_SCOPES.join(" ")
-}
+pub fn default_mcp_oauth_scope_string() -> String { MCP_DEFAULT_SCOPES.join(" ") }
 
 fn is_legacy_minimal_scope_request(scopes: &[String]) -> bool {
     scopes.len() == 2
@@ -88,30 +84,20 @@ pub struct McpOAuthRuntimeState {
 }
 
 impl McpOAuthRuntimeState {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub fn new() -> Self { Self::default() }
 
     pub fn prune_expired(&self, now_ms: i64) {
         let mut txs = self.pending_txs.write();
-        if txs.len() > 256 {
-            txs.retain(|_, v| v.expires_at_ms > now_ms);
-        }
+        if txs.len() > 256 { txs.retain(|_, v| v.expires_at_ms > now_ms); }
         let mut cookies = self.user_cookies.write();
-        if cookies.len() > 256 {
-            cookies.retain(|_, (_, exp)| *exp > now_ms);
-        }
+        if cookies.len() > 256 { cookies.retain(|_, (_, exp)| *exp > now_ms); }
     }
 }
 
 fn parse_cf_visitor_scheme(headers: &HeaderMap) -> Option<&'static str> {
     let raw = headers.get("cf-visitor")?.to_str().ok()?;
     let parsed: Value = serde_json::from_str(raw).ok()?;
-    match parsed.get("scheme")?.as_str()? {
-        "https" => Some("https"),
-        "http" => Some("http"),
-        _ => None,
-    }
+    match parsed.get("scheme")?.as_str()? { "https" => Some("https"), "http" => Some("http"), _ => None, }
 }
 
 fn extract_host_and_port(raw: &str) -> Option<(String, Option<u16>)> {
@@ -122,9 +108,7 @@ fn extract_host_and_port(raw: &str) -> Option<(String, Option<u16>)> {
         || trimmed.contains('?')
         || trimmed.contains('#')
         || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return None;
-    }
+    { return None; }
     if let Some(rest) = trimmed.strip_prefix('[') {
         let (ip, tail) = rest.split_once(']')?;
         let port = if let Some(port_s) = tail.strip_prefix(':') {
@@ -145,44 +129,29 @@ fn extract_host_and_port(raw: &str) -> Option<(String, Option<u16>)> {
     (!clean.is_empty()).then_some((clean, port))
 }
 
-fn extract_hostname_only(raw: &str) -> Option<String> {
-    extract_host_and_port(raw).map(|(h, _)| h)
-}
+fn extract_hostname_only(raw: &str) -> Option<String> { extract_host_and_port(raw).map(|(h, _)| h) }
 
 fn url_host_and_port(raw_url: &str) -> Option<(String, Option<u16>)> {
     let parsed = url::Url::parse(raw_url.trim()).ok()?;
-    let host = parsed
-        .host_str()
-        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
-        .filter(|h| !h.is_empty())?;
+    let host = parsed.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()).filter(|h| !h.is_empty())?;
     Some((host, parsed.port()))
 }
 
-fn url_hostname_lower(raw_url: &str) -> Option<String> {
-    url_host_and_port(raw_url).map(|(h, _)| h)
-}
+fn url_hostname_lower(raw_url: &str) -> Option<String> { url_host_and_port(raw_url).map(|(h, _)| h) }
 
 fn default_public_scheme(state: &AppState) -> &'static str {
     if let Ok(parsed) = url::Url::parse(state.atproto.public_url.trim()) {
-        if parsed.scheme() == "https" {
-            return "https";
-        }
-        if parsed.scheme() == "http" {
-            return "http";
-        }
+        if parsed.scheme() == "https" { return "https"; }
+        if parsed.scheme() == "http" { return "http"; }
     }
     if let Ok(parsed) = url::Url::parse(state.config.normalized_public_base_url())
         && parsed.scheme() == "https"
-    {
-        return "https";
-    }
+    { return "https"; }
     "http"
 }
 
 fn is_trusted_public_host(candidate: &str, proto: &str, state: &AppState) -> bool {
-    let Some((host_only, opt_port)) = extract_host_and_port(candidate) else {
-        return false;
-    };
+    let Some((host_only, opt_port)) = extract_host_and_port(candidate) else { return false; };
 
     let allow_local = state.atproto.dev_mode
         || state.config.is_in_memory()
@@ -193,73 +162,36 @@ fn is_trusted_public_host(candidate: &str, proto: &str, state: &AppState) -> boo
     let host_trusted = is_local_host
         || matches!(host_only.as_str(), "connect.ombhrum.com" | "mcp.ombhrum.com")
         || {
-            let pds_host = state
-                .atproto
-                .pds_hostname
-                .trim()
-                .trim_end_matches('.')
-                .to_ascii_lowercase();
+            let pds_host = state.atproto.pds_hostname.trim().trim_end_matches('.').to_ascii_lowercase();
             !pds_host.is_empty() && host_only == pds_host
         }
-        || [
-            Some(state.atproto.public_url.as_str()),
-            Some(state.config.normalized_public_base_url()),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|u| url_hostname_lower(u).as_deref() == Some(host_only.as_str()))
-        || ["PDS_PUBLIC_URL", "PUBLIC_BASE_URL", "MCP_PUBLIC_BASE_URL"]
-            .into_iter()
-            .any(|k| {
-                std::env::var(k)
-                    .ok()
-                    .and_then(|v| url_hostname_lower(&v))
-                    .as_deref()
+        || [Some(state.atproto.public_url.as_str()), Some(state.config.normalized_public_base_url())].into_iter()
+        .flatten().any(|u| url_hostname_lower(u).as_deref() == Some(host_only.as_str()))
+        || ["PDS_PUBLIC_URL", "PUBLIC_BASE_URL", "MCP_PUBLIC_BASE_URL"].into_iter().any(|k| {
+                std::env::var(k).ok().and_then(|v| url_hostname_lower(&v)).as_deref()
                     == Some(host_only.as_str())
             })
-        || std::env::var("PDS_HOSTNAME")
-            .ok()
-            .is_some_and(|env_host| {
-                env_host
-                    .trim()
-                    .trim_end_matches('.')
-                    .eq_ignore_ascii_case(&host_only)
-            })
+        || std::env::var("PDS_HOSTNAME").ok()
+            .is_some_and(|env_host| { env_host.trim().trim_end_matches('.').eq_ignore_ascii_case(&host_only) })
         || std::env::var("TRUSTED_PUBLIC_HOSTS").ok().is_some_and(|extra| {
-            extra
-                .split(',')
-                .any(|item| extract_hostname_only(item).as_deref() == Some(host_only.as_str()))
+            extra.split(',').any(|item| extract_hostname_only(item).as_deref() == Some(host_only.as_str()))
         });
 
-    if !host_trusted {
-        return false;
-    }
+    if !host_trusted { return false; }
 
-    let Some(port) = opt_port else {
-        return true;
-    };
-    if is_local_host {
-        return true;
-    }
+    let Some(port) = opt_port else { return true; };
+    if is_local_host { return true; }
 
     let is_canonical_port =
         (proto == "https" && port == 443) || (proto == "http" && port == 80);
-    if is_canonical_port {
-        return true;
-    }
+    if is_canonical_port { return true; }
 
     let port_explicitly_configured = [
         Some(state.atproto.public_url.as_str()),
         Some(state.config.normalized_public_base_url()),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(url_host_and_port)
-    .any(|(h, p)| h == host_only && p == Some(port))
-        || ["PDS_PUBLIC_URL", "PUBLIC_BASE_URL", "MCP_PUBLIC_BASE_URL"]
-            .into_iter()
-            .filter_map(|k| std::env::var(k).ok())
-            .filter_map(|v| url_host_and_port(&v))
+    ].into_iter().flatten().filter_map(url_host_and_port).any(|(h, p)| h == host_only && p == Some(port))
+        || ["PDS_PUBLIC_URL", "PUBLIC_BASE_URL", "MCP_PUBLIC_BASE_URL"].into_iter()
+            .filter_map(|k| std::env::var(k).ok()).filter_map(|v| url_host_and_port(&v))
             .any(|(h, p)| h == host_only && p == Some(port));
 
     port_explicitly_configured
@@ -268,23 +200,14 @@ fn is_trusted_public_host(candidate: &str, proto: &str, state: &AppState) -> boo
 pub fn resolve_public_base_url(headers: &HeaderMap, state: &AppState) -> String {
     // Prefer X-Fabushi-Forwarded-Proto because Cloudflare Workers overwrites X-Forwarded-Proto
     // when fetching a plaintext HTTP origin.
-    let forwarded_proto = headers
-        .get("x-fabushi-forwarded-proto")
-        .or_else(|| headers.get("x-forwarded-proto"))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| matches!(*s, "http" | "https"))
-        .or_else(|| parse_cf_visitor_scheme(headers));
+    let forwarded_proto = headers.get("x-fabushi-forwarded-proto").or_else(|| headers.get("x-forwarded-proto"))
+        .and_then(|v| v.to_str().ok()).and_then(|s| s.split(',').next()).map(str::trim)
+        .filter(|s| matches!(*s, "http" | "https")).or_else(|| parse_cf_visitor_scheme(headers));
 
     let proto = forwarded_proto.unwrap_or_else(|| default_public_scheme(state));
 
-    let forwarded_host = headers
-        .get("x-forwarded-host")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| is_trusted_public_host(s, proto, state));
+    let forwarded_host = headers.get("x-forwarded-host").and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next()).map(str::trim).filter(|s| is_trusted_public_host(s, proto, state));
 
     if let Some(fh) = forwarded_host {
         return format!("{proto}://{fh}");
@@ -292,36 +215,24 @@ pub fn resolve_public_base_url(headers: &HeaderMap, state: &AppState) -> String 
 
     if let Ok(env_val) = std::env::var("MCP_PUBLIC_BASE_URL") {
         let trimmed = env_val.trim().trim_end_matches('/');
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
+        if !trimmed.is_empty() { return trimmed.to_string(); }
     }
 
-    let host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| is_trusted_public_host(s, proto, state));
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).and_then(|s| s.split(',').next())
+        .map(str::trim).filter(|s| is_trusted_public_host(s, proto, state));
     if let Some(h) = host {
         format!("{proto}://{h}")
     } else if !state.atproto.public_url.trim().is_empty() {
         state.atproto.public_url.trim_end_matches('/').to_string()
     } else if let Ok(env_pub) = std::env::var("PUBLIC_BASE_URL") {
         let trimmed = env_pub.trim().trim_end_matches('/');
-        if !trimmed.is_empty() {
-            trimmed.to_string()
-        } else {
-            state.config.normalized_public_base_url().to_string()
-        }
+        if !trimmed.is_empty() { trimmed.to_string() } else { state.config.normalized_public_base_url().to_string() }
     } else {
         state.config.normalized_public_base_url().to_string()
     }
 }
 
-pub fn is_supported_scope(scope: &str) -> bool {
-    MCP_SUPPORTED_SCOPES.contains(&scope.trim())
-}
+pub fn is_supported_scope(scope: &str) -> bool { MCP_SUPPORTED_SCOPES.contains(&scope.trim()) }
 
 pub fn parse_scopes(raw: Option<&str>) -> std::result::Result<Vec<String>, String> {
     let mut out = Vec::new();
@@ -329,15 +240,9 @@ pub fn parse_scopes(raw: Option<&str>) -> std::result::Result<Vec<String>, Strin
     if let Some(s) = raw {
         for part in s.split_whitespace() {
             let clean = part.trim();
-            if clean.is_empty() {
-                continue;
-            }
-            if !is_supported_scope(clean) {
-                return Err(format!("Unsupported OAuth scope: `{clean}`"));
-            }
-            if seen.insert(clean.to_string()) {
-                out.push(clean.to_string());
-            }
+            if clean.is_empty() { continue; }
+            if !is_supported_scope(clean) { return Err(format!("Unsupported OAuth scope: `{clean}`")); }
+            if seen.insert(clean.to_string()) { out.push(clean.to_string()); }
         }
     }
     Ok(out)
@@ -349,23 +254,17 @@ pub fn validate_redirect_uri(raw: &str) -> std::result::Result<String, String> {
         return Err("Redirect URI is empty or contains invalid characters".to_string());
     }
     let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid redirect URI: {e}"))?;
-    if parsed.fragment().is_some() {
-        return Err("Redirect URI must not contain a fragment".to_string());
-    }
+    if parsed.fragment().is_some() { return Err("Redirect URI must not contain a fragment".to_string()); }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Redirect URI must not contain userinfo".to_string());
     }
 
     match parsed.scheme() {
         "https" => {
-            let Some(host) = parsed.host() else {
-                return Err("HTTPS redirect URI requires a host".to_string());
-            };
+            let Some(host) = parsed.host() else { return Err("HTTPS redirect URI requires a host".to_string()); };
             if matches!(host, Host::Ipv4(ip) if ip == Ipv4Addr::UNSPECIFIED)
                 || matches!(host, Host::Ipv6(ip) if ip == Ipv6Addr::UNSPECIFIED)
-            {
-                return Err("Unspecified IP host is not permitted".to_string());
-            }
+            { return Err("Unspecified IP host is not permitted".to_string()); }
             Ok(trimmed.to_string())
         }
         "http" => {
@@ -393,25 +292,17 @@ pub fn validate_redirect_uri(raw: &str) -> std::result::Result<String, String> {
             }
             Ok(trimmed.to_string())
         }
-        other => Err(format!(
-            "Unsupported redirect_uri scheme `{other}`"
-        )),
+        other => Err(format!("Unsupported redirect_uri scheme `{other}`")),
     }
 }
 
 pub fn validate_target_resource(raw: Option<&str>, base_url: &str) -> std::result::Result<String, String> {
     let expected_mcp = format!("{}/mcp", base_url.trim_end_matches('/'));
-    let Some(r) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(expected_mcp);
-    };
+    let Some(r) = raw.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(expected_mcp); };
     let r_norm = r.trim_end_matches('/');
     let base_norm = base_url.trim_end_matches('/');
-    if r_norm == expected_mcp || r_norm == base_norm {
-        return Ok(r_norm.to_string());
-    }
-    Err(format!(
-        "Invalid resource audience `{r}`; expected `{expected_mcp}`"
-    ))
+    if r_norm == expected_mcp || r_norm == base_norm { return Ok(r_norm.to_string()); }
+    Err(format!("Invalid resource audience `{r}`; expected `{expected_mcp}`"))
 }
 
 async fn resolve_oauth_client(
@@ -419,12 +310,8 @@ async fn resolve_oauth_client(
     client_id: &str,
 ) -> std::result::Result<McpOAuthClientRecord, String> {
     let trimmed = client_id.trim();
-    if trimmed.is_empty() {
-        return Err("client_id is required".to_string());
-    }
-    if let Ok(Some(rec)) = state.db.get_mcp_oauth_client(trimmed) {
-        return Ok(rec);
-    }
+    if trimmed.is_empty() { return Err("client_id is required".to_string()); }
+    if let Ok(Some(rec)) = state.db.get_mcp_oauth_client(trimmed) { return Ok(rec); }
 
     if trimmed.starts_with("https://") {
         let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid CIMD client_id URL: {e}"))?;
@@ -440,47 +327,25 @@ async fn resolve_oauth_client(
         }
 
         // Full DNS-resolved SSRF validation + DNS-pinned client (defeats DNS rebinding & redirect SSRF).
-        let validated = crate::security::ssrf::validate_outbound_url(
-            trimmed,
-            state.config.ssrf_allow_private_nets,
-        )
-        .await
-        .map_err(|e| format!("CIMD URL blocked by SSRF policy: {e}"))?;
+        let validated = crate::security::ssrf::validate_outbound_url(trimmed, state.config.ssrf_allow_private_nets)
+        .await.map_err(|e| format!("CIMD URL blocked by SSRF policy: {e}"))?;
         let client = crate::security::ssrf::ssrf_http_client_for(
             &validated,
             false,
             std::time::Duration::from_secs(5),
             std::time::Duration::from_secs(5),
-        )
-        .map_err(|e| format!("HTTP client error: {e}"))?;
-        let resp = client
-            .get(trimmed)
-            .header(axum::http::header::USER_AGENT, "Fabushi-MCP-OAuth/1.0")
-            .send()
-            .await
+        ).map_err(|e| format!("HTTP client error: {e}"))?;
+        let resp = client.get(trimmed).header(axum::http::header::USER_AGENT, "Fabushi-MCP-OAuth/1.0").send().await
             .map_err(|e| format!("Failed fetching CIMD metadata: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("CIMD endpoint returned HTTP {}", resp.status()));
-        }
-        let body = crate::security::ssrf::read_response_bytes_bounded(resp, 64 * 1024)
-            .await
+        if !resp.status().is_success() { return Err(format!("CIMD endpoint returned HTTP {}", resp.status())); }
+        let body = crate::security::ssrf::read_response_bytes_bounded(resp, 64 * 1024).await
             .map_err(|_| "CIMD metadata document exceeds 64KB limit".to_string())?;
-        let meta: Value = serde_json::from_slice(&body)
-            .map_err(|e| format!("Malformed CIMD JSON document: {e}"))?;
+        let meta: Value = serde_json::from_slice(&body).map_err(|e| format!("Malformed CIMD JSON document: {e}"))?;
         let doc_cid = meta.get("client_id").and_then(|v| v.as_str()).unwrap_or("");
-        if doc_cid != trimmed {
-            return Err("CIMD client_id field does not match document URL".to_string());
-        }
-        let client_name = meta
-            .get("client_name")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("MCP Client")
-            .to_string();
-        let raw_uris = meta
-            .get("redirect_uris")
-            .and_then(|v| v.as_array())
+        if doc_cid != trimmed { return Err("CIMD client_id field does not match document URL".to_string()); }
+        let client_name = meta.get("client_name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+            .unwrap_or("MCP Client").to_string();
+        let raw_uris = meta.get("redirect_uris").and_then(|v| v.as_array())
             .ok_or_else(|| "CIMD metadata missing redirect_uris array".to_string())?;
         let mut redirect_uris = Vec::with_capacity(raw_uris.len());
         for u in raw_uris {
@@ -492,21 +357,11 @@ async fn resolve_oauth_client(
         }
         // MCP SEP-3149: support plural token_endpoint_auth_methods_supported (e.g. ChatGPT CIMD)
         // alongside legacy singular token_endpoint_auth_method.
-        let allows_none = meta
-            .get("token_endpoint_auth_methods_supported")
-            .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().any(|m| m.as_str() == Some("none")))
-            .unwrap_or_else(|| {
-                meta.get("token_endpoint_auth_method")
-                    .and_then(|v| v.as_str())
-                    .map(|m| m == "none")
-                    .unwrap_or(true)
+        let allows_none = meta.get("token_endpoint_auth_methods_supported").and_then(|v| v.as_array())
+            .map(|arr| arr.iter().any(|m| m.as_str() == Some("none"))).unwrap_or_else(|| {
+                meta.get("token_endpoint_auth_method").and_then(|v| v.as_str()).map(|m| m == "none").unwrap_or(true)
             });
-        if !allows_none {
-            return Err(
-                "CIMD client does not permit token_endpoint_auth_method=none".to_string(),
-            );
-        }
+        if !allows_none { return Err("CIMD client does not permit token_endpoint_auth_method=none".to_string(),); }
         let rec = McpOAuthClientRecord {
             client_id: trimmed.to_string(),
             client_name,
@@ -527,10 +382,7 @@ async fn resolve_oauth_client(
 // Discovery Endpoints (RFC 9728, RFC 8414, OpenID Connect Discovery)
 // ============================================================================
 
-pub async fn oauth_protected_resource_metadata(
-    headers: HeaderMap,
-    State(state): State<Arc<AppState>>,
-) -> Response {
+pub async fn oauth_protected_resource_metadata(headers: HeaderMap, State(state): State<Arc<AppState>>,) -> Response {
     let base = resolve_public_base_url(&headers, &state);
     let body = json!({
         "resource": format!("{base}/mcp"),
@@ -540,12 +392,7 @@ pub async fn oauth_protected_resource_metadata(
         "resource_name": "Fabushi Official MCP Server",
         "resource_documentation": format!("{base}/.well-known/oauth-authorization-server"),
     });
-    (
-        StatusCode::OK,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(body),
-    )
-        .into_response()
+    (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(body),).into_response()
 }
 
 pub async fn oauth_authorization_server_metadata(
@@ -568,12 +415,7 @@ pub async fn oauth_authorization_server_metadata(
         "client_id_metadata_document_supported": true,
         "authorization_response_iss_parameter_supported": true,
     });
-    (
-        StatusCode::OK,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(body),
-    )
-        .into_response()
+    (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(body),).into_response()
 }
 
 // ============================================================================
@@ -605,17 +447,11 @@ pub async fn oauth_register(
     for raw in &req.redirect_uris {
         match validate_redirect_uri(raw) {
             Ok(u) => validated_uris.push(u),
-            Err(reason) => {
-                return oauth_json_error(StatusCode::BAD_REQUEST, "invalid_redirect_uri", &reason);
-            }
+            Err(reason) => { return oauth_json_error(StatusCode::BAD_REQUEST, "invalid_redirect_uri", &reason); }
         }
     }
 
-    let auth_method = req
-        .token_endpoint_auth_method
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let auth_method = req.token_endpoint_auth_method.as_deref().map(str::trim).filter(|s| !s.is_empty())
         .unwrap_or("none");
     if !matches!(auth_method, "none" | "client_secret_post" | "client_secret_basic") {
         return oauth_json_error(
@@ -625,15 +461,8 @@ pub async fn oauth_register(
         );
     }
 
-    let client_name = req
-        .client_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("MCP AI Client")
-        .chars()
-        .take(128)
-        .collect::<String>();
+    let client_name = req.client_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("MCP AI Client")
+        .chars().take(128).collect::<String>();
 
     let now_ms = Utc::now().timestamp_millis();
     let client_id = format!("fbmcp_cli_{}", random_hex(12));
@@ -676,12 +505,7 @@ pub async fn oauth_register(
         }
     }
 
-    (
-        StatusCode::CREATED,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(resp_json),
-    )
-        .into_response()
+    (StatusCode::CREATED, [(header::CACHE_CONTROL, "no-store")], Json(resp_json),).into_response()
 }
 
 // ============================================================================
@@ -715,12 +539,7 @@ fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
         for part in s.split(';') {
             let trimmed = part.trim();
             if let Some((k, v)) = trimmed.split_once('=') {
-                if k.trim() == name {
-                    let val = v.trim();
-                    if !val.is_empty() {
-                        return Some(val.to_string());
-                    }
-                }
+                if k.trim() == name { let val = v.trim(); if !val.is_empty() { return Some(val.to_string()); } }
             }
         }
     }
@@ -750,50 +569,29 @@ fn redirect_with_oauth_error(
         let mut qp = url.query_pairs_mut();
         qp.append_pair("error", error);
         qp.append_pair("error_description", description);
-        if let Some(st) = state_param.filter(|s| !s.is_empty()) {
-            qp.append_pair("state", st);
-        }
-        if !issuer.is_empty() {
-            qp.append_pair("iss", issuer);
-        }
+        if let Some(st) = state_param.filter(|s| !s.is_empty()) { qp.append_pair("state", st); }
+        if !issuer.is_empty() { qp.append_pair("iss", issuer); }
     }
     (
         StatusCode::FOUND,
-        [
-            (header::LOCATION, url.as_str().to_string()),
-            (header::CACHE_CONTROL, "no-store".to_string()),
-        ],
-    )
-        .into_response()
+        [(header::LOCATION, url.as_str().to_string()), (header::CACHE_CONTROL, "no-store".to_string())],
+    ).into_response()
 }
 
-fn redirect_with_code(
-    redirect_uri: &str,
-    code: &str,
-    state_param: Option<&str>,
-    issuer: &str,
-) -> Response {
+fn redirect_with_code(redirect_uri: &str, code: &str, state_param: Option<&str>, issuer: &str) -> Response {
     let Ok(mut url) = Url::parse(redirect_uri) else {
         return oauth_json_error(StatusCode::BAD_REQUEST, "invalid_redirect_uri", "Bad redirect_uri");
     };
     {
         let mut qp = url.query_pairs_mut();
         qp.append_pair("code", code);
-        if let Some(st) = state_param.filter(|s| !s.is_empty()) {
-            qp.append_pair("state", st);
-        }
-        if !issuer.is_empty() {
-            qp.append_pair("iss", issuer);
-        }
+        if let Some(st) = state_param.filter(|s| !s.is_empty()) { qp.append_pair("state", st); }
+        if !issuer.is_empty() { qp.append_pair("iss", issuer); }
     }
     (
         StatusCode::FOUND,
-        [
-            (header::LOCATION, url.as_str().to_string()),
-            (header::CACHE_CONTROL, "no-store".to_string()),
-        ],
-    )
-        .into_response()
+        [(header::LOCATION, url.as_str().to_string()), (header::CACHE_CONTROL, "no-store".to_string())],
+    ).into_response()
 }
 
 pub async fn oauth_authorize_get(
@@ -808,13 +606,7 @@ pub async fn oauth_authorize_get(
 
     let client = match resolve_oauth_client(&state, &q.client_id).await {
         Ok(c) => c,
-        Err(msg) => {
-            return html_error_page(
-                StatusCode::BAD_REQUEST,
-                "无效的客户端 / Invalid OAuth Client",
-                &msg,
-            );
-        }
+        Err(msg) => { return html_error_page(StatusCode::BAD_REQUEST, "无效的客户端 / Invalid OAuth Client", &msg,); }
     };
 
     let redirect_uri = q.redirect_uri.trim();
@@ -849,13 +641,7 @@ pub async fn oauth_authorize_get(
     let mut requested_scopes = match parse_scopes(q.scope.as_deref()) {
         Ok(s) => s,
         Err(reason) => {
-            return redirect_with_oauth_error(
-                redirect_uri,
-                "invalid_scope",
-                &reason,
-                q.state.as_deref(),
-                &base_url,
-            );
+            return redirect_with_oauth_error(redirect_uri, "invalid_scope", &reason, q.state.as_deref(), &base_url);
         }
     };
     if requested_scopes.is_empty() {
@@ -865,13 +651,7 @@ pub async fn oauth_authorize_get(
     let resource = match validate_target_resource(q.resource.as_deref(), &base_url) {
         Ok(r) => r,
         Err(reason) => {
-            return redirect_with_oauth_error(
-                redirect_uri,
-                "invalid_target",
-                &reason,
-                q.state.as_deref(),
-                &base_url,
-            );
+            return redirect_with_oauth_error(redirect_uri, "invalid_target", &reason, q.state.as_deref(), &base_url);
         }
     };
 
@@ -879,9 +659,7 @@ pub async fn oauth_authorize_get(
     let existing_user_id = extract_cookie(&headers, OAUTH_USER_COOKIE_NAME).and_then(|raw| {
         let hash = sha256_hex(&raw);
         let cookies = state.mcp_oauth_state.user_cookies.read();
-        cookies
-            .get(&hash)
-            .and_then(|(uid, exp)| if *exp > now_ms { Some(*uid) } else { None })
+        cookies.get(&hash).and_then(|(uid, exp)| if *exp > now_ms { Some(*uid) } else { None })
     });
 
     let tx_id = format!("otx_{}", random_hex(16));
@@ -915,11 +693,7 @@ pub async fn oauth_authorize_get(
         expires_at_ms: now_ms + OAUTH_TX_TTL_MS,
     };
 
-    state
-        .mcp_oauth_state
-        .pending_txs
-        .write()
-        .insert(tx_id, tx.clone());
+    state.mcp_oauth_state.pending_txs.write().insert(tx_id, tx.clone());
 
     let set_cookie = build_set_cookie(OAUTH_TX_COOKIE_NAME, &cookie_secret, OAUTH_TX_TTL_MS / 1000, is_https);
     let html = if let Some(uid) = existing_user_id {
@@ -929,21 +703,15 @@ pub async fn oauth_authorize_get(
     };
 
     let mut resp = (StatusCode::OK, Html(html)).into_response();
-    if let Ok(hv) = HeaderValue::from_str(&set_cookie) {
-        resp.headers_mut().append(header::SET_COOKIE, hv);
-    }
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp.headers_mut()
-        .insert("x-frame-options", HeaderValue::from_static("DENY"));
+    if let Ok(hv) = HeaderValue::from_str(&set_cookie) { resp.headers_mut().append(header::SET_COOKIE, hv); }
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert("x-frame-options", HeaderValue::from_static("DENY"));
     resp
 }
 
 fn parse_form_or_json_map(headers: &HeaderMap, bytes: &Bytes) -> HashMap<String, Vec<String>> {
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
-    let is_json = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
+    let is_json = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"))
         || bytes.starts_with(b"{");
 
@@ -956,11 +724,7 @@ fn parse_form_or_json_map(headers: &HeaderMap, bytes: &Bytes) -> HashMap<String,
                     Value::Number(n) => map.entry(k).or_default().push(n.to_string()),
                     Value::Array(arr) => {
                         let entry = map.entry(k).or_default();
-                        for item in arr {
-                            if let Some(s) = item.as_str() {
-                                entry.push(s.to_string());
-                            }
-                        }
+                        for item in arr { if let Some(s) = item.as_str() { entry.push(s.to_string()); } }
                     }
                     Value::Null => {}
                     other => map.entry(k).or_default().push(other.to_string()),
@@ -976,11 +740,7 @@ fn parse_form_or_json_map(headers: &HeaderMap, bytes: &Bytes) -> HashMap<String,
 }
 
 fn first_param<'a>(map: &'a HashMap<String, Vec<String>>, key: &str) -> Option<&'a str> {
-    map.get(key)
-        .and_then(|v| v.first())
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    map.get(key).and_then(|v| v.first()).map(String::as_str).map(str::trim).filter(|s| !s.is_empty())
 }
 
 fn verify_tx_cookie_and_csrf(
@@ -989,19 +749,13 @@ fn verify_tx_cookie_and_csrf(
     csrf_token: &str,
     now_ms: i64,
 ) -> std::result::Result<(), &'static str> {
-    if now_ms > tx.expires_at_ms {
-        return Err("Authorization session expired");
-    }
+    if now_ms > tx.expires_at_ms { return Err("Authorization session expired"); }
     let Some(cookie_val) = extract_cookie(headers, OAUTH_TX_COOKIE_NAME) else {
         return Err("Missing OAuth session cookie");
     };
     let cookie_hash = sha256_hex(&cookie_val);
-    if !ct_str_eq(&cookie_hash, &tx.cookie_secret_hash) {
-        return Err("Invalid OAuth session cookie");
-    }
-    if !ct_str_eq(csrf_token.trim(), &tx.csrf_token) {
-        return Err("Invalid CSRF token");
-    }
+    if !ct_str_eq(&cookie_hash, &tx.cookie_secret_hash) { return Err("Invalid OAuth session cookie"); }
+    if !ct_str_eq(csrf_token.trim(), &tx.csrf_token) { return Err("Invalid CSRF token"); }
     Ok(())
 }
 
@@ -1016,8 +770,7 @@ pub async fn oauth_ui_js_asset() -> Response {
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         OAUTH_UI_JS_ASSET,
-    )
-        .into_response()
+    ).into_response()
 }
 
 fn authenticate_user_for_oauth(
@@ -1028,17 +781,13 @@ fn authenticate_user_for_oauth(
     cloud_password: Option<&str>,
 ) -> std::result::Result<u64, String> {
     let uname = username.trim();
-    let verifier_opt = auth_verifier_b64
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let verifier_opt = auth_verifier_b64.map(str::trim).filter(|s| !s.is_empty());
     if uname.is_empty() || (password.is_empty() && verifier_opt.is_none()) {
         return Err("用户名和密码不能为空 / Username and password are required".to_string());
     }
     if password.len() > crate::auth::MAX_PASSWORD_BYTES
         || verifier_opt.is_some_and(|v| v.len() > crate::auth::MAX_PASSWORD_BYTES)
-    {
-        return Err("用户名或密码错误 / Invalid username or password".to_string());
-    }
+    { return Err("用户名或密码错误 / Invalid username or password".to_string()); }
 
     if let Ok(Some(db_user)) = state.db.get_user_split_key_auth_by_identifier(uname) {
         let verified = if db_user.auth_version == 2 {
@@ -1049,23 +798,15 @@ fn authenticate_user_for_oauth(
                     } else if !password.is_empty() && verify_password(password, hash) {
                         true
                     } else if !password.is_empty() {
-                        db_user
-                            .auth_salt_b64
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                        db_user.auth_salt_b64.as_deref().map(str::trim).filter(|s| !s.is_empty())
                             .and_then(|salt_b64| {
                                 let kdf = bot_browser::e2ee_sync::Argon2KdfParams {
                                     m_cost_kib: db_user.kdf_params.m_cost_kib,
                                     t_cost: db_user.kdf_params.t_cost,
                                     p_cost: db_user.kdf_params.p_cost,
                                 };
-                                bot_browser::e2ee_sync::derive_split_key(password, salt_b64, &kdf)
-                                    .ok()
-                            })
-                            .is_some_and(|bundle| {
-                                verify_password(bundle.auth_verifier_b64.as_str(), hash)
-                            })
+                                bot_browser::e2ee_sync::derive_split_key(password, salt_b64, &kdf).ok()
+                            }).is_some_and(|bundle| { verify_password(bundle.auth_verifier_b64.as_str(), hash) })
                     } else {
                         false
                     }
@@ -1073,24 +814,15 @@ fn authenticate_user_for_oauth(
                 None => false,
             }
         } else {
-            db_user
-                .password_hash
-                .as_deref()
-                .is_some_and(|h| !password.is_empty() && verify_password(password, h))
+            db_user.password_hash.as_deref().is_some_and(|h| !password.is_empty() && verify_password(password, h))
         };
         if verified {
             if let Ok(tfa) = state.db.get_two_factor_status(db_user.user_id) {
                 if tfa.has_password {
                     let cpw = cloud_password.unwrap_or("");
-                    let ok_2fa = state
-                        .db
-                        .get_two_factor_hash(db_user.user_id)
-                        .ok()
-                        .flatten()
+                    let ok_2fa = state.db.get_two_factor_hash(db_user.user_id).ok().flatten()
                         .is_some_and(|h| verify_password(cpw, &h));
-                    if !ok_2fa {
-                        return Err("需要两步验证云密码 / 2FA cloud password required".to_string());
-                    }
+                    if !ok_2fa { return Err("需要两步验证云密码 / 2FA cloud password required".to_string()); }
                 }
             }
             return Ok(db_user.user_id.0);
@@ -1098,44 +830,27 @@ fn authenticate_user_for_oauth(
         return Err("用户名或密码错误 / Invalid username or password".to_string());
     }
 
-    if password.is_empty() {
-        return Err("用户名或密码错误 / Invalid username or password".to_string());
-    }
+    if password.is_empty() { return Err("用户名或密码错误 / Invalid username or password".to_string()); }
 
-    match state
-        .session_manager
-        .login(uname, password, "Fabushi OAuth Web")
+    match state.session_manager.login(uname, password, "Fabushi OAuth Web")
     {
-        Ok((u, sess, _tok)) => {
-            state.session_manager.revoke_session(&sess.session_id);
-            Ok(u.user_id.0)
-        }
+        Ok((u, sess, _tok)) => { state.session_manager.revoke_session(&sess.session_id); Ok(u.user_id.0) }
         Err(_) => Err("用户名或密码错误 / Invalid username or password".to_string()),
     }
 }
 
-pub async fn oauth_authorize_login(
-    headers: HeaderMap,
-    State(state): State<Arc<AppState>>,
-    body: Bytes,
-) -> Response {
+pub async fn oauth_authorize_login(headers: HeaderMap, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let now_ms = Utc::now().timestamp_millis();
     let params = parse_form_or_json_map(&headers, &body);
-    let wants_json = headers
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
+    let wants_json = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.contains("application/json"))
-        || headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
+        || headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
             .is_some_and(|ct| ct.contains("application/json"));
 
     let tx_id = first_param(&params, "tx_id").unwrap_or("");
     let csrf = first_param(&params, "csrf_token").unwrap_or("");
 
-    let tx_snap = {
-        state.mcp_oauth_state.pending_txs.read().get(tx_id).cloned()
-    };
+    let tx_snap = { state.mcp_oauth_state.pending_txs.read().get(tx_id).cloned() };
     let Some(mut tx) = tx_snap else {
         return if wants_json {
             oauth_json_error(StatusCode::BAD_REQUEST, "invalid_request", "Unknown tx_id")
@@ -1155,27 +870,18 @@ pub async fn oauth_authorize_login(
     let user_id_res = if let Some(pair_tok) = first_param(&params, "pair_token") {
         match state.db.get_qr_session_row(pair_tok) {
             Ok(Some((status, uid_opt, _, exp_ms))) if status == "confirmed" && exp_ms > now_ms => {
-                uid_opt
-                    .map(|u| u.0)
+                uid_opt.map(|u| u.0)
                     .ok_or_else(|| "QR pairing confirmed without user".to_string())
             }
             Ok(Some((status, _, _, exp_ms)))
                 if status == "expired" || (status != "verified" && exp_ms <= now_ms) =>
-            {
-                Err("二维码已过期，请刷新页面 / QR code expired".to_string())
-            }
-            Ok(Some(_)) => {
-                Err("请先在 Fabushi 客户端扫描并确认登录 / Waiting for QR confirmation".to_string())
-            }
+            { Err("二维码已过期，请刷新页面 / QR code expired".to_string()) }
+            Ok(Some(_)) => { Err("请先在 Fabushi 客户端扫描并确认登录 / Waiting for QR confirmation".to_string()) }
             _ => Err("无效的配对二维码 / Invalid QR pairing token".to_string()),
         }
     } else {
         let username = first_param(&params, "username").unwrap_or("").to_string();
-        let password = params
-            .get("password")
-            .and_then(|v| v.first())
-            .cloned()
-            .unwrap_or_default();
+        let password = params.get("password").and_then(|v| v.first()).cloned().unwrap_or_default();
         let auth_verifier_b64 = first_param(&params, "auth_verifier_b64").map(str::to_string);
         let cloud_pw = first_param(&params, "cloud_password").map(str::to_string);
         let state_clone = Arc::clone(&state);
@@ -1187,40 +893,29 @@ pub async fn oauth_authorize_login(
                 auth_verifier_b64.as_deref(),
                 cloud_pw.as_deref(),
             )
-        })
-        .await
+        }).await
         .unwrap_or_else(|_| Err("内部认证错误 / Internal authentication error".to_string()))
     };
 
     let user_id = match user_id_res {
         Ok(uid) => uid,
         Err(err_msg) => {
-            if wants_json {
-                return oauth_json_error(StatusCode::UNAUTHORIZED, "access_denied", &err_msg);
-            }
+            if wants_json { return oauth_json_error(StatusCode::UNAUTHORIZED, "access_denied", &err_msg); }
             return (
                 StatusCode::UNAUTHORIZED,
                 [(header::CACHE_CONTROL, "no-store")],
                 Html(render_login_html(&tx, Some(&err_msg))),
-            )
-                .into_response();
+            ).into_response();
         }
     };
 
     tx.authenticated_user_id = Some(user_id);
     // Rotate CSRF token for the consent step
     tx.csrf_token = random_b64url(24);
-    state
-        .mcp_oauth_state
-        .pending_txs
-        .write()
-        .insert(tx.tx_id.clone(), tx.clone());
+    state.mcp_oauth_state.pending_txs.write().insert(tx.tx_id.clone(), tx.clone());
 
     let user_cookie = random_b64url(24);
-    state
-        .mcp_oauth_state
-        .user_cookies
-        .write()
+    state.mcp_oauth_state.user_cookies.write()
         .insert(sha256_hex(&user_cookie), (user_id, now_ms + OAUTH_USER_COOKIE_TTL_MS));
     let is_https = is_https_request(&headers, &state);
     let set_user_cookie = build_set_cookie(
@@ -1231,10 +926,7 @@ pub async fn oauth_authorize_login(
     );
 
     if wants_json {
-        let nodes = state
-            .db
-            .list_computer_nodes(user_id, None, now_ms)
-            .unwrap_or_default();
+        let nodes = state.db.list_computer_nodes(user_id, None, now_ms).unwrap_or_default();
         let mut resp = Json(json!({
             "ok": true,
             "user_id": user_id,
@@ -1243,22 +935,15 @@ pub async fn oauth_authorize_login(
             "client_name": tx.client_name,
             "requested_scopes": tx.requested_scopes,
             "devices": nodes,
-        }))
-        .into_response();
-        if let Ok(hv) = HeaderValue::from_str(&set_user_cookie) {
-            resp.headers_mut().append(header::SET_COOKIE, hv);
-        }
+        })).into_response();
+        if let Ok(hv) = HeaderValue::from_str(&set_user_cookie) { resp.headers_mut().append(header::SET_COOKIE, hv); }
         return resp;
     }
 
     let mut resp = (StatusCode::OK, Html(render_consent_html(&state, &tx, user_id, None))).into_response();
-    if let Ok(hv) = HeaderValue::from_str(&set_user_cookie) {
-        resp.headers_mut().append(header::SET_COOKIE, hv);
-    }
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp.headers_mut()
-        .insert("x-frame-options", HeaderValue::from_static("DENY"));
+    if let Ok(hv) = HeaderValue::from_str(&set_user_cookie) { resp.headers_mut().append(header::SET_COOKIE, hv); }
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert("x-frame-options", HeaderValue::from_static("DENY"));
     resp
 }
 
@@ -1274,12 +959,7 @@ pub async fn oauth_authorize_qr_poll(
     Query(q): Query<QrPollQuery>,
 ) -> Response {
     let now_ms = Utc::now().timestamp_millis();
-    let tx_opt = state
-        .mcp_oauth_state
-        .pending_txs
-        .read()
-        .get(q.tx_id.trim())
-        .cloned();
+    let tx_opt = state.mcp_oauth_state.pending_txs.read().get(q.tx_id.trim()).cloned();
     let Some(mut tx) = tx_opt else {
         return oauth_json_error(StatusCode::NOT_FOUND, "invalid_request", "Unknown tx_id");
     };
@@ -1298,15 +978,9 @@ pub async fn oauth_authorize_qr_poll(
 
     match state.db.get_qr_session_row(q.pair_token.trim()) {
         Ok(Some((status, uid_opt, _, exp_ms))) if status == "confirmed" && exp_ms > now_ms => {
-            let Some(uid) = uid_opt else {
-                return Json(json!({ "status": "pending" })).into_response();
-            };
+            let Some(uid) = uid_opt else { return Json(json!({ "status": "pending" })).into_response(); };
             tx.authenticated_user_id = Some(uid.0);
-            state
-                .mcp_oauth_state
-                .pending_txs
-                .write()
-                .insert(tx.tx_id.clone(), tx);
+            state.mcp_oauth_state.pending_txs.write().insert(tx.tx_id.clone(), tx);
 
             let user_cookie = random_b64url(24);
             state.mcp_oauth_state.user_cookies.write().insert(
@@ -1319,22 +993,14 @@ pub async fn oauth_authorize_qr_poll(
                 OAUTH_USER_COOKIE_TTL_MS / 1000,
                 is_https_request(&headers, &state),
             );
-            let mut resp = Json(json!({
-                "status": "confirmed",
-                "user_id": uid.0,
-            }))
-            .into_response();
+            let mut resp = Json(json!({ "status": "confirmed", "user_id": uid.0, })).into_response();
             if let Ok(hv) = HeaderValue::from_str(&set_user_cookie) {
                 resp.headers_mut().append(header::SET_COOKIE, hv);
             }
             resp
         }
         Ok(Some((status, _, _, exp_ms))) => {
-            let eff = if status != "verified" && exp_ms <= now_ms {
-                "expired"
-            } else {
-                status.as_str()
-            };
+            let eff = if status != "verified" && exp_ms <= now_ms { "expired" } else { status.as_str() };
             Json(json!({ "status": eff })).into_response()
         }
         Ok(None) => oauth_json_error(StatusCode::NOT_FOUND, "not_found", "QR pair session not found"),
@@ -1352,12 +1018,7 @@ pub async fn oauth_authorize_approve(
     let tx_id = first_param(&params, "tx_id").unwrap_or("");
     let csrf = first_param(&params, "csrf_token").unwrap_or("");
 
-    let tx_opt = state
-        .mcp_oauth_state
-        .pending_txs
-        .read()
-        .get(tx_id)
-        .cloned();
+    let tx_opt = state.mcp_oauth_state.pending_txs.read().get(tx_id).cloned();
     let Some(tx) = tx_opt else {
         return html_error_page(
             StatusCode::BAD_REQUEST,
@@ -1367,18 +1028,11 @@ pub async fn oauth_authorize_approve(
     };
 
     if let Err(reason) = verify_tx_cookie_and_csrf(&headers, &tx, csrf, now_ms) {
-        return html_error_page(
-            StatusCode::FORBIDDEN,
-            "安全校验失败 / Security Check Failed",
-            reason,
-        );
+        return html_error_page(StatusCode::FORBIDDEN, "安全校验失败 / Security Check Failed", reason);
     }
 
     let Some(user_id) = tx.authenticated_user_id else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Html(render_login_html(&tx, Some("请先登录 / Please sign in first"))),
-        )
+        return (StatusCode::UNAUTHORIZED, Html(render_login_html(&tx, Some("请先登录 / Please sign in first"))),)
             .into_response();
     };
 
@@ -1409,23 +1063,14 @@ pub async fn oauth_authorize_approve(
             }
         }
     }
-    if granted_scopes.is_empty() {
-        granted_scopes = tx.requested_scopes.clone();
-    }
+    if granted_scopes.is_empty() { granted_scopes = tx.requested_scopes.clone(); }
 
     // Collect allowed_node_ids (all vs selected)
     let device_scope = first_param(&params, "device_scope").unwrap_or("");
-    let submitted_nodes: Vec<String> = params
-        .get("allowed_node_ids")
-        .map(|vals| {
-            vals.iter()
-                .flat_map(|v| v.split(','))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
+    let submitted_nodes: Vec<String> = params.get("allowed_node_ids").map(|vals| {
+            vals.iter().flat_map(|v| v.split(',')).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string)
                 .collect()
-        })
-        .unwrap_or_default();
+        }).unwrap_or_default();
 
     let allowed_node_ids = if device_scope.eq_ignore_ascii_case("all")
         || submitted_nodes.iter().any(|n| n == "*")
@@ -1436,19 +1081,10 @@ pub async fn oauth_authorize_approve(
         let mut owned = Vec::new();
         let mut seen = BTreeSet::new();
         for nid in submitted_nodes {
-            let exists = state
-                .db
-                .get_computer_node(user_id, &nid, None, now_ms)
-                .ok()
-                .flatten()
-                .is_some();
-            if exists && seen.insert(nid.clone()) {
-                owned.push(nid);
-            }
+            let exists = state.db.get_computer_node(user_id, &nid, None, now_ms).ok().flatten().is_some();
+            if exists && seen.insert(nid.clone()) { owned.push(nid); }
         }
-        if owned.is_empty() {
-            owned.push("__none__".to_string());
-        }
+        if owned.is_empty() { owned.push("__none__".to_string()); }
         owned
     };
 
@@ -1478,12 +1114,7 @@ pub async fn oauth_authorize_approve(
         );
     }
 
-    redirect_with_code(
-        &tx.redirect_uri,
-        &raw_code,
-        tx.state_param.as_deref(),
-        &tx.issuer,
-    )
+    redirect_with_code(&tx.redirect_uri, &raw_code, tx.state_param.as_deref(), &tx.issuer)
 }
 
 // ============================================================================
@@ -1491,40 +1122,28 @@ pub async fn oauth_authorize_approve(
 // ============================================================================
 
 fn decode_basic_component(raw: &str) -> String {
-    url::form_urlencoded::parse(format!("v={raw}").as_bytes())
-        .next()
-        .map(|(_, v)| v.into_owned())
+    url::form_urlencoded::parse(format!("v={raw}").as_bytes()).next().map(|(_, v)| v.into_owned())
         .unwrap_or_else(|| raw.to_string())
 }
 
 fn extract_basic_auth_client(headers: &HeaderMap) -> Option<(String, String)> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
-    let b64 = raw
-        .strip_prefix("Basic ")
-        .or_else(|| raw.strip_prefix("basic "))?
-        .trim();
-    if b64.is_empty() {
-        return None;
-    }
+    let b64 = raw.strip_prefix("Basic ").or_else(|| raw.strip_prefix("basic "))?.trim();
+    if b64.is_empty() { return None; }
     let bytes = BASE64_STANDARD.decode(b64).ok()?;
     let decoded = String::from_utf8(bytes).ok()?;
     let (id, secret) = decoded.split_once(':')?;
     Some((decode_basic_component(id), decode_basic_component(secret)))
 }
 
-pub async fn oauth_token(
-    headers: HeaderMap,
-    State(state): State<Arc<AppState>>,
-    body: Bytes,
-) -> Response {
+pub async fn oauth_token(headers: HeaderMap, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let now_ms = Utc::now().timestamp_millis();
     let base_url = resolve_public_base_url(&headers, &state);
     let params = parse_form_or_json_map(&headers, &body);
     let basic_creds = extract_basic_auth_client(&headers);
 
     let grant_type = first_param(&params, "grant_type").unwrap_or("");
-    let client_id = first_param(&params, "client_id")
-        .or_else(|| basic_creds.as_ref().map(|(id, _)| id.as_str()))
+    let client_id = first_param(&params, "client_id").or_else(|| basic_creds.as_ref().map(|(id, _)| id.as_str()))
         .unwrap_or("");
     let client_secret = first_param(&params, "client_secret")
         .or_else(|| basic_creds.as_ref().map(|(_, sec)| sec.as_str()));
@@ -1532,51 +1151,28 @@ pub async fn oauth_token(
     match grant_type {
         "authorization_code" => {
             if client_id.is_empty() {
-                return oauth_json_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "client_id is required",
-                );
+                return oauth_json_error(StatusCode::BAD_REQUEST, "invalid_request", "client_id is required");
             }
             let client = match resolve_oauth_client(&state, client_id).await {
                 Ok(c) => c,
-                Err(msg) => {
-                    return oauth_json_error(StatusCode::UNAUTHORIZED, "invalid_client", &msg);
-                }
+                Err(msg) => { return oauth_json_error(StatusCode::UNAUTHORIZED, "invalid_client", &msg); }
             };
-            if matches!(
-                client.token_endpoint_auth_method.as_str(),
-                "client_secret_post" | "client_secret_basic"
-            ) {
+            if matches!(client.token_endpoint_auth_method.as_str(), "client_secret_post" | "client_secret_basic") {
                 let expected = client.client_secret_hash.as_deref().unwrap_or("");
                 let provided_hash = client_secret.map(sha256_hex).unwrap_or_default();
                 if expected.is_empty() || !ct_str_eq(&provided_hash, expected) {
-                    return oauth_json_error(
-                        StatusCode::UNAUTHORIZED,
-                        "invalid_client",
-                        "Invalid client_secret",
-                    );
+                    return oauth_json_error(StatusCode::UNAUTHORIZED, "invalid_client", "Invalid client_secret");
                 }
             }
 
             let code = match first_param(&params, "code") {
                 Some(c) => c,
-                None => {
-                    return oauth_json_error(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request",
-                        "code is required",
-                    );
-                }
+                None => { return oauth_json_error(StatusCode::BAD_REQUEST, "invalid_request", "code is required",); }
             };
             let redirect_uri = match first_param(&params, "redirect_uri") {
                 Some(u) => u,
                 None => {
-                    return oauth_json_error(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request",
-                        "redirect_uri is required",
-                    );
+                    return oauth_json_error(StatusCode::BAD_REQUEST, "invalid_request", "redirect_uri is required");
                 }
             };
             let code_verifier = match first_param(&params, "code_verifier") {
@@ -1593,9 +1189,7 @@ pub async fn oauth_token(
             let req_resource = match first_param(&params, "resource") {
                 Some(r) => match validate_target_resource(Some(r), &base_url) {
                     Ok(norm) => Some(norm),
-                    Err(msg) => {
-                        return oauth_json_error(StatusCode::BAD_REQUEST, "invalid_target", &msg);
-                    }
+                    Err(msg) => { return oauth_json_error(StatusCode::BAD_REQUEST, "invalid_target", &msg); }
                 },
                 None => None,
             };
@@ -1629,11 +1223,7 @@ pub async fn oauth_token(
             let refresh_token = match first_param(&params, "refresh_token") {
                 Some(rt) => rt,
                 None => {
-                    return oauth_json_error(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request",
-                        "refresh_token is required",
-                    );
+                    return oauth_json_error(StatusCode::BAD_REQUEST, "invalid_request", "refresh_token is required");
                 }
             };
             if !client_id.is_empty() {
@@ -1658,18 +1248,14 @@ pub async fn oauth_token(
             let req_scopes = match first_param(&params, "scope") {
                 Some(s) => match parse_scopes(Some(s)) {
                     Ok(list) => Some(list),
-                    Err(msg) => {
-                        return oauth_json_error(StatusCode::BAD_REQUEST, "invalid_scope", &msg);
-                    }
+                    Err(msg) => { return oauth_json_error(StatusCode::BAD_REQUEST, "invalid_scope", &msg); }
                 },
                 None => None,
             };
             let req_resource = match first_param(&params, "resource") {
                 Some(r) => match validate_target_resource(Some(r), &base_url) {
                     Ok(norm) => Some(norm),
-                    Err(msg) => {
-                        return oauth_json_error(StatusCode::BAD_REQUEST, "invalid_target", &msg);
-                    }
+                    Err(msg) => { return oauth_json_error(StatusCode::BAD_REQUEST, "invalid_target", &msg); }
                 },
                 None => None,
             };
@@ -1713,10 +1299,7 @@ fn oauth_token_success_response(pair: &crate::db::mcp_oauth_store::McpIssuedToke
     let scope_str = pair.scopes.join(" ");
     (
         StatusCode::OK,
-        [
-            (header::CACHE_CONTROL, "no-store"),
-            (header::PRAGMA, "no-cache"),
-        ],
+        [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
         Json(json!({
             "access_token": pair.access_token,
             "token_type": "Bearer",
@@ -1724,42 +1307,25 @@ fn oauth_token_success_response(pair: &crate::db::mcp_oauth_store::McpIssuedToke
             "refresh_token": pair.refresh_token,
             "scope": scope_str,
         })),
-    )
-        .into_response()
+    ).into_response()
 }
 
-pub async fn oauth_revoke(
-    headers: HeaderMap,
-    State(state): State<Arc<AppState>>,
-    body: Bytes,
-) -> Response {
+pub async fn oauth_revoke(headers: HeaderMap, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let params = parse_form_or_json_map(&headers, &body);
     let now_ms = Utc::now().timestamp_millis();
-    if let Some(tok) = first_param(&params, "token") {
-        let _ = state.db.revoke_mcp_token(tok, now_ms);
-    }
-    (
-        StatusCode::OK,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({ "revoked": true })),
-    )
-        .into_response()
+    if let Some(tok) = first_param(&params, "token") { let _ = state.db.revoke_mcp_token(tok, now_ms); }
+    (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(json!({ "revoked": true })),).into_response()
 }
 
 // ============================================================================
 // Authenticated MCP Grant & Audit Management API
 // ============================================================================
 
-pub async fn mcp_grants_list(
-    auth: AuthBearer,
-    State(state): State<Arc<AppState>>,
-) -> Response {
+pub async fn mcp_grants_list(auth: AuthBearer, State(state): State<Arc<AppState>>,) -> Response {
     let now_ms = Utc::now().timestamp_millis();
     match state.db.list_mcp_oauth_grants(auth.user_id.0, now_ms) {
         Ok(list) => {
-            let grants: Vec<McpOAuthGrantSummaryDto> = list
-                .into_iter()
-                .map(|g| McpOAuthGrantSummaryDto {
+            let grants: Vec<McpOAuthGrantSummaryDto> = list.into_iter().map(|g| McpOAuthGrantSummaryDto {
                     family_id: g.family_id,
                     client_id: g.client_id,
                     client_name: g.client_name,
@@ -1768,13 +1334,8 @@ pub async fn mcp_grants_list(
                     created_at_ms: g.created_at_ms,
                     last_used_ms: g.last_used_ms,
                     expires_at_ms: g.expires_at_ms,
-                })
-                .collect();
-            (
-                StatusCode::OK,
-                Json(McpOAuthGrantsResponse { grants }),
-            )
-                .into_response()
+                }).collect();
+            (StatusCode::OK, Json(McpOAuthGrantsResponse { grants }),).into_response()
         }
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &e.to_string()),
     }
@@ -1786,19 +1347,11 @@ pub async fn mcp_grant_revoke(
     Path(family_id): Path<String>,
 ) -> Response {
     let now_ms = Utc::now().timestamp_millis();
-    match state
-        .db
-        .revoke_mcp_grant_family(auth.user_id.0, &family_id, now_ms)
+    match state.db.revoke_mcp_grant_family(auth.user_id.0, &family_id, now_ms)
     {
         Ok(true) => {
-            state
-                .remote_sessions
-                .disconnect_by_family_id(&state, auth.user_id.0, &family_id, "oauth_grant_revoked");
-            (
-                StatusCode::OK,
-                Json(json!({ "revoked": true, "family_id": family_id })),
-            )
-                .into_response()
+            state.remote_sessions.disconnect_by_family_id(&state, auth.user_id.0, &family_id, "oauth_grant_revoked");
+            (StatusCode::OK, Json(json!({ "revoked": true, "family_id": family_id }))).into_response()
         }
         Ok(false) => err_resp(StatusCode::NOT_FOUND, "not_found", "OAuth grant not found"),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &e.to_string()),
@@ -1810,17 +1363,9 @@ pub async fn mcp_audit_list(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let limit = q
-        .get("limit")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(50)
-        .clamp(1, 500);
+    let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(50).clamp(1, 500);
     match state.db.list_mcp_tool_audit(auth.user_id.0, limit) {
-        Ok(entries) => (
-            StatusCode::OK,
-            Json(json!({ "entries": entries, "total": entries.len() })),
-        )
-            .into_response(),
+        Ok(entries) => (StatusCode::OK, Json(json!({ "entries": entries, "total": entries.len() })),).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &e.to_string()),
     }
 }
@@ -1832,16 +1377,12 @@ pub async fn mcp_audit_list(
 fn oauth_json_error(status: StatusCode, error: &str, description: &str) -> Response {
     (
         status,
-        [
-            (header::CACHE_CONTROL, "no-store"),
-            (header::PRAGMA, "no-cache"),
-        ],
+        [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
         Json(json!({
             "error": error,
             "error_description": description,
         })),
-    )
-        .into_response()
+    ).into_response()
 }
 
 fn html_escape(input: &str) -> String {
@@ -2092,11 +1633,7 @@ fn render_login_html(tx: &PendingOAuthTx, error_msg: Option<&str>) -> String {
     let client_id = html_escape(&tx.client_id);
     let tx_id = html_escape(&tx.tx_id);
     let csrf = html_escape(&tx.csrf_token);
-    let pair_esc = tx
-        .qr_pair_token
-        .as_deref()
-        .map(html_escape)
-        .unwrap_or_default();
+    let pair_esc = tx.qr_pair_token.as_deref().map(html_escape).unwrap_or_default();
     let has_pair = tx.qr_pair_token.is_some();
     let err_hidden = if error_msg.is_some() { "" } else { " hidden" };
     let err_text = error_msg.map(html_escape).unwrap_or_default();
@@ -2231,24 +1768,11 @@ fn render_login_html(tx: &PendingOAuthTx, error_msg: Option<&str>) -> String {
     )
 }
 
-fn render_consent_html(
-    state: &AppState,
-    tx: &PendingOAuthTx,
-    user_id: u64,
-    error_msg: Option<&str>,
-) -> String {
+fn render_consent_html(state: &AppState, tx: &PendingOAuthTx, user_id: u64, error_msg: Option<&str>) -> String {
     let now_ms = Utc::now().timestamp_millis();
-    let user_label = state
-        .db
-        .get_user(UserId(user_id))
-        .ok()
-        .flatten()
-        .and_then(|u| u.username.or(Some(u.first_name)))
+    let user_label = state.db.get_user(UserId(user_id)).ok().flatten().and_then(|u| u.username.or(Some(u.first_name)))
         .unwrap_or_else(|| format!("User {user_id}"));
-    let nodes = state
-        .db
-        .list_computer_nodes(user_id, None, now_ms)
-        .unwrap_or_default();
+    let nodes = state.db.list_computer_nodes(user_id, None, now_ms).unwrap_or_default();
 
     let client_name = html_escape(&tx.client_name);
     let redirect_uri = html_escape(&tx.redirect_uri);
@@ -2266,11 +1790,7 @@ fn render_consent_html(
         let s_esc = html_escape(s);
         let (zh, en) = scope_label(s);
         let checked_attr = if expand_all_defaults || tx.requested_scopes.iter().any(|req| req == s)
-        {
-            " checked"
-        } else {
-            ""
-        };
+        { " checked" } else { "" };
         scope_items.push_str(&format!(
             r#"<label class="chk" style="margin:0;font-weight:400;"><input type="checkbox" name="scopes" value="{s_esc}"{checked_attr} /><div><div><strong>{s_esc}</strong> · {zh}</div><div style="color:var(--muted);font-size:12px;">{en}</div></div></label>"#
         ));
@@ -2291,8 +1811,7 @@ fn render_consent_html(
 <html lang="zh-CN" data-fabushi-oauth-ui="v2">
 <head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>授权 AI 客户端 / Authorize MCP Client</title>{BASE_CSS}
-<style>
-  .scope-head {{ display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px; }}
+<style>.scope-head {{ display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px; }}
   .scope-list {{ max-height:280px; overflow-y:auto; padding-right:4px; }}
   .scope-hint {{ margin:10px 0 0; font-size:12px; color:var(--muted); line-height:1.5; }}
 </style>

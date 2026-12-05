@@ -14,9 +14,7 @@ pub enum PaymentStatus {
 }
 
 impl Default for PaymentStatus {
-    fn default() -> Self {
-        Self::Draft
-    }
+    fn default() -> Self { Self::Draft }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,12 +24,7 @@ pub struct PriceLine {
 }
 
 impl PriceLine {
-    pub fn new(label: impl Into<String>, amount_cents: u64) -> Self {
-        Self {
-            label: label.into(),
-            amount_cents,
-        }
-    }
+    pub fn new(label: impl Into<String>, amount_cents: u64) -> Self { Self { label: label.into(), amount_cents, } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,34 +76,17 @@ impl InvoiceCard {
 
     pub fn with_prices(mut self, prices: Vec<PriceLine>) -> Self {
         let sum: u64 = prices.iter().map(|p| p.amount_cents).sum();
-        if sum > 0 {
-            self.amount_cents = sum;
-            self.total_amount = sum;
-        }
+        if sum > 0 { self.amount_cents = sum; self.total_amount = sum; }
         self.prices = prices;
         self
     }
 
     pub fn total_from_prices(&self) -> u64 {
-        if self.prices.is_empty() {
-            self.amount_cents
-        } else {
-            self.prices.iter().map(|p| p.amount_cents).sum()
-        }
+        if self.prices.is_empty() { self.amount_cents } else { self.prices.iter().map(|p| p.amount_cents).sum() }
     }
 
-    pub fn mark_paid(&mut self) {
-        self.status = PaymentStatus::Paid;
-        self.is_paid = true;
-    }
+    pub fn mark_paid(&mut self) { self.status = PaymentStatus::Paid; self.is_paid = true; }
 
-    pub fn mark_failed(&mut self) {
-        self.status = PaymentStatus::Failed;
-        self.is_paid = false;
-    }
+    pub fn mark_failed(&mut self) { self.status = PaymentStatus::Failed; self.is_paid = false; }
 
-    pub fn mark_cancelled(&mut self) {
-        self.status = PaymentStatus::Cancelled;
-        self.is_paid = false;
-    }
 }

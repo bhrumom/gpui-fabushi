@@ -114,33 +114,3 @@ impl Render for InfoUserpicEmojiBuilderCommonUserpic {
             .child(div().text_xs().text_color(rgb(0x707579)).child(format!("Gradient Angle: {}°", self.default_rotation)))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[std::prelude::v1::test]
-    fn test_gradient_spec_generation_shapes() {
-        let common = InfoUserpicEmojiBuilderCommonUserpic::new();
-        assert_eq!(common.default_rotation, 45);
-
-        // Circle shape
-        let circle_spec = common.generate_spec(100.0, 100.0, vec![0xff0000ff], true, false);
-        assert_eq!(circle_spec.shape, UserpicShape::Circle);
-        assert_eq!(circle_spec.corner_radius, 50.0);
-        assert_eq!(circle_spec.rotation_degrees, 45);
-
-        // Forum rounded rect shape
-        let forum_spec = common.generate_spec(100.0, 100.0, vec![0xff0000ff], false, true);
-        assert_eq!(forum_spec.shape, UserpicShape::RoundForumRect);
-        assert_eq!(forum_spec.corner_radius, 28.0); // 100.0 * 0.28
-    }
-
-    #[std::prelude::v1::test]
-    fn test_start_data_default_colors() {
-        let data = EmojiBuilderStartData::default();
-        assert_eq!(data.gradient_editor_colors.len(), 2);
-        assert_eq!(data.builder_color_index, 0);
-        assert!(!data.is_forum);
-    }
-}

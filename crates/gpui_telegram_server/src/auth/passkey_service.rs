@@ -1,7 +1,4 @@
-use base64::{
-    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
-    Engine as _,
-};
+use base64::{ engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD}, Engine as _, };
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_core::types::UserId;
 use p256::ecdsa::signature::Verifier as _;
@@ -75,30 +72,18 @@ impl PasskeyService {
         let rp = rp_id.trim();
         PasskeyChallenge {
             challenge,
-            rp_id: if rp.is_empty() {
-                crate::config::DEFAULT_WEBAUTHN_RP_ID.into()
-            } else {
-                rp.to_string()
-            },
+            rp_id: if rp.is_empty() { crate::config::DEFAULT_WEBAUTHN_RP_ID.into() } else { rp.to_string() },
             timeout_ms: 60_000,
             user_id,
         }
     }
 
-    /// Generate a cryptographic challenge using the default self-hosted RP ID.
-    pub fn generate_challenge(user_id: Option<UserId>) -> PasskeyChallenge {
-        Self::generate_challenge_for_rp(user_id, crate::config::DEFAULT_WEBAUTHN_RP_ID)
-    }
 
     /// Parse a WebAuthn public key in JWK JSON, PEM SPKI, COSE_Key CBOR, DER SPKI,
     /// raw P-256 (SEC1 65B/33B or 64B X||Y), or raw Ed25519 (32B) format.
     pub fn parse_public_key(encoded: &str) -> Result<PasskeyPublicKey> {
         let trimmed = encoded.trim();
-        if trimmed.is_empty() {
-            return Err(TelegramError::Validation(
-                "Passkey public key cannot be empty".into(),
-            ));
-        }
+        if trimmed.is_empty() { return Err(TelegramError::Validation("Passkey public key cannot be empty".into(),)); }
 
         // 1. JWK JSON
         if trimmed.starts_with('{') {
@@ -107,14 +92,8 @@ impl PasskeyService {
 
         // 2. PEM SPKI
         if trimmed.starts_with("-----BEGIN") {
-            let body: String = trimmed
-                .lines()
-                .filter(|l| !l.trim().starts_with("-----"))
-                .map(str::trim)
-                .collect();
-            let der = STANDARD
-                .decode(&body)
-                .or_else(|_| STANDARD_NO_PAD.decode(&body))
+            let body: String = trimmed.lines().filter(|l| !l.trim().starts_with("-----")).map(str::trim).collect();
+            let der = STANDARD.decode(&body).or_else(|_| STANDARD_NO_PAD.decode(&body))
                 .map_err(|_| TelegramError::Validation("Invalid PEM public key base64".into()))?;
             return parse_binary_public_key(&der);
         }
@@ -136,22 +115,14 @@ impl PasskeyService {
         let expected_challenge = expected_challenge.trim();
         let expected_rp_id = expected_rp_id.trim();
         if expected_challenge.is_empty() || req.challenge.trim().is_empty() {
-            return Err(TelegramError::Validation(
-                "Passkey challenge cannot be empty".into(),
-            ));
+            return Err(TelegramError::Validation("Passkey challenge cannot be empty".into(),));
         }
         if req.credential_id.trim().is_empty()
             || req.client_data_json.trim().is_empty()
             || req.authenticator_data.trim().is_empty()
             || req.signature.trim().is_empty()
-        {
-            return Err(TelegramError::Validation(
-                "Passkey assertion is missing required fields".into(),
-            ));
-        }
-        if expected_rp_id.is_empty() {
-            return Err(TelegramError::Validation("WebAuthn RP ID is empty".into()));
-        }
+        { return Err(TelegramError::Validation("Passkey assertion is missing required fields".into(),)); }
+        if expected_rp_id.is_empty() { return Err(TelegramError::Validation("WebAuthn RP ID is empty".into())); }
 
         // 1. Decode and validate clientDataJSON (preserving exact wire bytes for hashing)
         let cd_trimmed = req.client_data_json.trim();
@@ -171,9 +142,7 @@ impl PasskeyService {
         }
 
         if !challenges_match_constant_time(&client_data.challenge, expected_challenge) {
-            return Err(TelegramError::Validation(
-                "WebAuthn clientDataJSON challenge mismatch".into(),
-            ));
+            return Err(TelegramError::Validation("WebAuthn clientDataJSON challenge mismatch".into(),));
         }
 
         validate_webauthn_origin(&client_data.origin, expected_rp_id, allowed_origin)?;
@@ -181,21 +150,15 @@ impl PasskeyService {
         // 2. Decode and validate authenticatorData
         let auth_data = decode_flexible_bytes(req.authenticator_data.trim())?;
         if auth_data.len() < 37 {
-            return Err(TelegramError::Validation(
-                "WebAuthn authenticatorData must be at least 37 bytes".into(),
-            ));
+            return Err(TelegramError::Validation("WebAuthn authenticatorData must be at least 37 bytes".into(),));
         }
         let expected_rp_hash = Sha256::digest(expected_rp_id.as_bytes());
         if !bool::from(auth_data[0..32].ct_eq(expected_rp_hash.as_slice())) {
-            return Err(TelegramError::Validation(
-                "WebAuthn authenticatorData rpIdHash mismatch".into(),
-            ));
+            return Err(TelegramError::Validation("WebAuthn authenticatorData rpIdHash mismatch".into(),));
         }
         let flags = auth_data[32];
         if (flags & 0x01) == 0 {
-            return Err(TelegramError::Validation(
-                "WebAuthn User Present (UP) flag is not set".into(),
-            ));
+            return Err(TelegramError::Validation("WebAuthn User Present (UP) flag is not set".into(),));
         }
         let user_verified = (flags & 0x04) != 0;
         let incoming_sign_count =
@@ -220,9 +183,7 @@ impl PasskeyService {
             PasskeyPublicKey::P256(vk) => {
                 let sig = p256::ecdsa::Signature::from_der(&sig_bytes)
                     .or_else(|_| p256::ecdsa::Signature::from_slice(&sig_bytes))
-                    .map_err(|_| {
-                        TelegramError::Validation("Malformed P-256 ECDSA signature".into())
-                    })?;
+                    .map_err(|_| { TelegramError::Validation("Malformed P-256 ECDSA signature".into()) })?;
                 let normalized = sig.normalize_s().unwrap_or(sig);
                 vk.verify(&signed_data, &normalized).map_err(|_| {
                     TelegramError::Validation("P-256 WebAuthn signature verification failed".into())
@@ -230,53 +191,32 @@ impl PasskeyService {
             }
             PasskeyPublicKey::Ed25519(vk) => {
                 if sig_bytes.len() != 64 {
-                    return Err(TelegramError::Validation(
-                        "Ed25519 signature must be 64 bytes".into(),
-                    ));
+                    return Err(TelegramError::Validation("Ed25519 signature must be 64 bytes".into(),));
                 }
                 let sig = ed25519_dalek::Signature::from_slice(&sig_bytes).map_err(|_| {
                     TelegramError::Validation("Malformed Ed25519 signature".into())
                 })?;
                 vk.verify_strict(&signed_data, &sig).map_err(|_| {
-                    TelegramError::Validation(
-                        "Ed25519 WebAuthn signature verification failed".into(),
-                    )
+                    TelegramError::Validation("Ed25519 WebAuthn signature verification failed".into(),)
                 })?;
             }
         }
 
-        Ok(VerifiedPasskeyAssertion {
-            new_sign_count: incoming_sign_count,
-            user_verified,
-        })
+        Ok(VerifiedPasskeyAssertion { new_sign_count: incoming_sign_count, user_verified, })
     }
 }
 
 fn challenges_match_constant_time(cd_challenge: &str, expected: &str) -> bool {
     let cd = cd_challenge.trim();
     let exp = expected.trim();
-    if cd.is_empty() || exp.is_empty() {
-        return false;
-    }
-    if bool::from(cd.as_bytes().ct_eq(exp.as_bytes())) {
-        return true;
-    }
-    if let Ok(decoded_cd) = URL_SAFE_NO_PAD
-        .decode(cd)
-        .or_else(|_| URL_SAFE.decode(cd))
-    {
-        if bool::from(decoded_cd.as_slice().ct_eq(exp.as_bytes())) {
-            return true;
-        }
-    }
+    if cd.is_empty() || exp.is_empty() { return false; }
+    if bool::from(cd.as_bytes().ct_eq(exp.as_bytes())) { return true; }
+    if let Ok(decoded_cd) = URL_SAFE_NO_PAD.decode(cd).or_else(|_| URL_SAFE.decode(cd))
+    { if bool::from(decoded_cd.as_slice().ct_eq(exp.as_bytes())) { return true; } }
     false
 }
 
-fn validate_webauthn_origin(
-    origin_raw: &str,
-    expected_rp_id: &str,
-    allowed_origin: Option<&str>,
-) -> Result<()> {
+fn validate_webauthn_origin(origin_raw: &str, expected_rp_id: &str, allowed_origin: Option<&str>) -> Result<()> {
     let trimmed = origin_raw.trim().trim_end_matches('/');
     let parsed = Url::parse(trimmed)
         .map_err(|e| TelegramError::Validation(format!("Invalid WebAuthn origin '{trimmed}': {e}")))?;
@@ -291,19 +231,11 @@ fn validate_webauthn_origin(
         ));
     }
 
-    if let Some(allowed) = allowed_origin
-        .map(|s| s.trim().trim_end_matches('/'))
-        .filter(|s| !s.is_empty())
-    {
-        if trimmed.eq_ignore_ascii_case(allowed) {
-            return Ok(());
-        }
-    }
+    if let Some(allowed) = allowed_origin.map(|s| s.trim().trim_end_matches('/')).filter(|s| !s.is_empty())
+    { if trimmed.eq_ignore_ascii_case(allowed) { return Ok(()); } }
 
     let rp = expected_rp_id.trim().to_ascii_lowercase();
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| TelegramError::Validation("WebAuthn origin missing host".into()))?
+    let host = parsed.host_str().ok_or_else(|| TelegramError::Validation("WebAuthn origin missing host".into()))?
         .to_ascii_lowercase();
 
     match parsed.scheme() {
@@ -311,9 +243,7 @@ fn validate_webauthn_origin(
             if host == rp || host.ends_with(&format!(".{rp}")) {
                 Ok(())
             } else {
-                Err(TelegramError::Validation(format!(
-                    "WebAuthn origin host '{host}' does not match RP ID '{rp}'"
-                )))
+                Err(TelegramError::Validation(format!("WebAuthn origin host '{host}' does not match RP ID '{rp}'")))
             }
         }
         "http" if (rp == "localhost" || rp == "127.0.0.1") && host == rp => Ok(()),
@@ -325,21 +255,11 @@ fn validate_webauthn_origin(
 
 fn decode_flexible_bytes(encoded: &str) -> Result<Vec<u8>> {
     let s = encoded.trim();
-    if s.is_empty() {
-        return Err(TelegramError::Validation("Encoded byte field is empty".into()));
-    }
-    if let Ok(b) = URL_SAFE_NO_PAD.decode(s) {
-        return Ok(b);
-    }
-    if let Ok(b) = URL_SAFE.decode(s) {
-        return Ok(b);
-    }
-    if let Ok(b) = STANDARD.decode(s) {
-        return Ok(b);
-    }
-    if let Ok(b) = STANDARD_NO_PAD.decode(s) {
-        return Ok(b);
-    }
+    if s.is_empty() { return Err(TelegramError::Validation("Encoded byte field is empty".into())); }
+    if let Ok(b) = URL_SAFE_NO_PAD.decode(s) { return Ok(b); }
+    if let Ok(b) = URL_SAFE.decode(s) { return Ok(b); }
+    if let Ok(b) = STANDARD.decode(s) { return Ok(b); }
+    if let Ok(b) = STANDARD_NO_PAD.decode(s) { return Ok(b); }
     if s.len() % 2 == 0 && s.bytes().all(|c| c.is_ascii_hexdigit()) {
         let mut out = Vec::with_capacity(s.len() / 2);
         let bytes = s.as_bytes();
@@ -353,9 +273,7 @@ fn decode_flexible_bytes(encoded: &str) -> Result<Vec<u8>> {
         }
         return Ok(out);
     }
-    Err(TelegramError::Validation(
-        "Field is neither valid base64url, base64, nor hex".into(),
-    ))
+    Err(TelegramError::Validation("Field is neither valid base64url, base64, nor hex".into(),))
 }
 
 fn parse_jwk_public_key(json_str: &str) -> Result<PasskeyPublicKey> {
@@ -365,20 +283,14 @@ fn parse_jwk_public_key(json_str: &str) -> Result<PasskeyPublicKey> {
     let crv = val.get("crv").and_then(|v| v.as_str()).unwrap_or("");
     match (kty, crv) {
         ("EC", "P-256") => {
-            let x_str = val
-                .get("x")
-                .and_then(|v| v.as_str())
+            let x_str = val.get("x").and_then(|v| v.as_str())
                 .ok_or_else(|| TelegramError::Validation("JWK EC key missing x".into()))?;
-            let y_str = val
-                .get("y")
-                .and_then(|v| v.as_str())
+            let y_str = val.get("y").and_then(|v| v.as_str())
                 .ok_or_else(|| TelegramError::Validation("JWK EC key missing y".into()))?;
             let x = decode_flexible_bytes(x_str)?;
             let y = decode_flexible_bytes(y_str)?;
             if x.len() != 32 || y.len() != 32 {
-                return Err(TelegramError::Validation(
-                    "JWK P-256 x and y coordinates must be 32 bytes each".into(),
-                ));
+                return Err(TelegramError::Validation("JWK P-256 x and y coordinates must be 32 bytes each".into(),));
             }
             let mut sec1 = [0u8; 65];
             sec1[0] = 0x04;
@@ -389,9 +301,7 @@ fn parse_jwk_public_key(json_str: &str) -> Result<PasskeyPublicKey> {
             Ok(PasskeyPublicKey::P256(vk))
         }
         ("OKP", "Ed25519") => {
-            let x_str = val
-                .get("x")
-                .and_then(|v| v.as_str())
+            let x_str = val.get("x").and_then(|v| v.as_str())
                 .ok_or_else(|| TelegramError::Validation("JWK OKP key missing x".into()))?;
             let x = decode_flexible_bytes(x_str)?;
             let arr: [u8; 32] = x.try_into().map_err(|_| {
@@ -408,21 +318,13 @@ fn parse_jwk_public_key(json_str: &str) -> Result<PasskeyPublicKey> {
 }
 
 fn parse_binary_public_key(bytes: &[u8]) -> Result<PasskeyPublicKey> {
-    if bytes.is_empty() {
-        return Err(TelegramError::Validation("Public key bytes are empty".into()));
-    }
+    if bytes.is_empty() { return Err(TelegramError::Validation("Public key bytes are empty".into())); }
 
     // 1. COSE_Key CBOR map (major type 5: top 3 bits == 0b101 => 0xa0..=0xbf)
-    if (bytes[0] & 0xe0) == 0xa0 {
-        if let Ok(key) = parse_cose_key_cbor(bytes) {
-            return Ok(key);
-        }
-    }
+    if (bytes[0] & 0xe0) == 0xa0 { if let Ok(key) = parse_cose_key_cbor(bytes) { return Ok(key); } }
 
     // 2. Ed25519 DER SPKI (44 bytes with OID 1.3.101.112 prefix)
-    const ED25519_SPKI_PREFIX: [u8; 12] = [
-        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-    ];
+    const ED25519_SPKI_PREFIX: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
     if bytes.len() == 44 && bytes[..12] == ED25519_SPKI_PREFIX {
         let arr: [u8; 32] = bytes[12..44].try_into().unwrap();
         let vk = ed25519_dalek::VerifyingKey::from_bytes(&arr)
@@ -431,9 +333,7 @@ fn parse_binary_public_key(bytes: &[u8]) -> Result<PasskeyPublicKey> {
     }
 
     // 3. P-256 DER SPKI
-    if let Ok(vk) = p256::ecdsa::VerifyingKey::from_public_key_der(bytes) {
-        return Ok(PasskeyPublicKey::P256(vk));
-    }
+    if let Ok(vk) = p256::ecdsa::VerifyingKey::from_public_key_der(bytes) { return Ok(PasskeyPublicKey::P256(vk)); }
 
     // 4. Raw SEC1 P-256 (65B uncompressed 0x04||X||Y or 33B compressed 0x02/0x03||X)
     if (bytes.len() == 65 && bytes[0] == 0x04)
@@ -462,10 +362,7 @@ fn parse_binary_public_key(bytes: &[u8]) -> Result<PasskeyPublicKey> {
         return Ok(PasskeyPublicKey::Ed25519(vk));
     }
 
-    Err(TelegramError::Validation(format!(
-        "Unsupported public key format ({} bytes)",
-        bytes.len()
-    )))
+    Err(TelegramError::Validation(format!("Unsupported public key format ({} bytes)", bytes.len())))
 }
 
 enum CborVal<'a> {
@@ -478,39 +375,24 @@ fn cbor_read_len(data: &[u8], pos: &mut usize, ai: u8) -> Result<usize> {
     let val: u64 = match ai {
         0..=23 => ai as u64,
         24 => {
-            if *pos + 1 > data.len() {
-                return Err(TelegramError::Validation("Truncated CBOR 1-byte length".into()));
-            }
+            if *pos + 1 > data.len() { return Err(TelegramError::Validation("Truncated CBOR 1-byte length".into())); }
             let v = data[*pos] as u64;
             *pos += 1;
             v
         }
         25 => {
-            if *pos + 2 > data.len() {
-                return Err(TelegramError::Validation("Truncated CBOR 2-byte length".into()));
-            }
+            if *pos + 2 > data.len() { return Err(TelegramError::Validation("Truncated CBOR 2-byte length".into())); }
             let v = u16::from_be_bytes([data[*pos], data[*pos + 1]]) as u64;
             *pos += 2;
             v
         }
         26 => {
-            if *pos + 4 > data.len() {
-                return Err(TelegramError::Validation("Truncated CBOR 4-byte length".into()));
-            }
-            let v = u32::from_be_bytes([
-                data[*pos],
-                data[*pos + 1],
-                data[*pos + 2],
-                data[*pos + 3],
-            ]) as u64;
+            if *pos + 4 > data.len() { return Err(TelegramError::Validation("Truncated CBOR 4-byte length".into())); }
+            let v = u32::from_be_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]) as u64;
             *pos += 4;
             v
         }
-        _ => {
-            return Err(TelegramError::Validation(
-                "Unsupported CBOR additional info length".into(),
-            ))
-        }
+        _ => { return Err(TelegramError::Validation("Unsupported CBOR additional info length".into(),)) }
     };
     usize::try_from(val).map_err(|_| TelegramError::Validation("CBOR length overflow".into()))
 }
@@ -524,36 +406,24 @@ fn cbor_read_item<'a>(data: &'a [u8], pos: &mut usize, depth: u8) -> Result<Cbor
     let major = head >> 5;
     let ai = head & 0x1f;
     match major {
-        0 => {
-            let n = cbor_read_len(data, pos, ai)?;
-            Ok(CborVal::Int(n as i64))
-        }
-        1 => {
-            let n = cbor_read_len(data, pos, ai)?;
-            Ok(CborVal::Int(-1 - (n as i64)))
-        }
+        0 => { let n = cbor_read_len(data, pos, ai)?; Ok(CborVal::Int(n as i64)) }
+        1 => { let n = cbor_read_len(data, pos, ai)?; Ok(CborVal::Int(-1 - (n as i64))) }
         2 => {
             let len = cbor_read_len(data, pos, ai)?;
-            if *pos + len > data.len() {
-                return Err(TelegramError::Validation("Truncated CBOR byte string".into()));
-            }
+            if *pos + len > data.len() { return Err(TelegramError::Validation("Truncated CBOR byte string".into())); }
             let slice = &data[*pos..*pos + len];
             *pos += len;
             Ok(CborVal::Bytes(slice))
         }
         3 => {
             let len = cbor_read_len(data, pos, ai)?;
-            if *pos + len > data.len() {
-                return Err(TelegramError::Validation("Truncated CBOR text string".into()));
-            }
+            if *pos + len > data.len() { return Err(TelegramError::Validation("Truncated CBOR text string".into())); }
             *pos += len;
             Ok(CborVal::Other)
         }
         4 => {
             let count = cbor_read_len(data, pos, ai)?;
-            for _ in 0..count {
-                let _ = cbor_read_item(data, pos, depth + 1)?;
-            }
+            for _ in 0..count { let _ = cbor_read_item(data, pos, depth + 1)?; }
             Ok(CborVal::Other)
         }
         5 => {
@@ -564,21 +434,15 @@ fn cbor_read_item<'a>(data: &'a [u8], pos: &mut usize, depth: u8) -> Result<Cbor
             }
             Ok(CborVal::Other)
         }
-        _ => Err(TelegramError::Validation(
-            "Unsupported CBOR major type in COSE_Key".into(),
-        )),
+        _ => Err(TelegramError::Validation("Unsupported CBOR major type in COSE_Key".into(),)),
     }
 }
 
 /// Zero-dependency RFC 8949 / RFC 8152 COSE_Key CBOR map decoder for ES256 (P-256) and EdDSA (Ed25519).
 fn parse_cose_key_cbor(bytes: &[u8]) -> Result<PasskeyPublicKey> {
     let mut pos = 0usize;
-    let head = *bytes
-        .first()
-        .ok_or_else(|| TelegramError::Validation("Empty COSE_Key".into()))?;
-    if (head >> 5) != 5 {
-        return Err(TelegramError::Validation("COSE_Key must be a CBOR map".into()));
-    }
+    let head = *bytes.first().ok_or_else(|| TelegramError::Validation("Empty COSE_Key".into()))?;
+    if (head >> 5) != 5 { return Err(TelegramError::Validation("COSE_Key must be a CBOR map".into())); }
     pos += 1;
     let pairs = cbor_read_len(bytes, &mut pos, head & 0x1f)?;
 
@@ -616,9 +480,7 @@ fn parse_cose_key_cbor(bytes: &[u8]) -> Result<PasskeyPublicKey> {
             let xb = x.ok_or_else(|| TelegramError::Validation("COSE P-256 missing x".into()))?;
             let yb = y.ok_or_else(|| TelegramError::Validation("COSE P-256 missing y".into()))?;
             if xb.len() != 32 || yb.len() != 32 {
-                return Err(TelegramError::Validation(
-                    "COSE P-256 x and y must be 32 bytes each".into(),
-                ));
+                return Err(TelegramError::Validation("COSE P-256 x and y must be 32 bytes each".into(),));
             }
             let mut sec1 = [0u8; 65];
             sec1[0] = 0x04;
@@ -645,8 +507,6 @@ fn parse_cose_key_cbor(bytes: &[u8]) -> Result<PasskeyPublicKey> {
                 .map_err(|e| TelegramError::Validation(format!("Invalid COSE Ed25519 key: {e}")))?;
             Ok(PasskeyPublicKey::Ed25519(vk))
         }
-        _ => Err(TelegramError::Validation(format!(
-            "Unsupported COSE_Key kty={kty:?} crv={crv:?}"
-        ))),
+        _ => Err(TelegramError::Validation(format!("Unsupported COSE_Key kty={kty:?} crv={crv:?}"))),
     }
 }

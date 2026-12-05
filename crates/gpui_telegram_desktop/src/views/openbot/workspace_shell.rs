@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use openbot_runtime::OpenBotHostRuntime;
+use crate::views::app_shell::bot_fusion_runtime::FabushiBotFusionRuntime;
 
 use crate::theme::openbot_palette::{OpenBotColorScheme, OpenBotPalette};
 use crate::theme::TdesktopThemePalette;
@@ -63,7 +63,7 @@ pub struct OpenBotWorkspaceShell {
     pub agents: Vec<WorkspaceAgentEntry>,
     pub window_width_px: u32,
     pub active_input_draft: String,
-    workflow_runtime: Option<Arc<OpenBotHostRuntime>>,
+    workflow_runtime: Option<Arc<FabushiBotFusionRuntime>>,
 }
 
 impl Default for OpenBotWorkspaceShell {
@@ -134,7 +134,7 @@ impl OpenBotWorkspaceShell {
         self.window_width_px = width_px.max(320);
     }
 
-    pub fn set_workflow_runtime(&mut self, runtime: Arc<OpenBotHostRuntime>) {
+    pub fn set_workflow_runtime(&mut self, runtime: Arc<FabushiBotFusionRuntime>) {
         self.workflow_runtime = Some(runtime);
     }
 

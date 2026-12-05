@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use openbot_contracts::avatar::AvatarMood;
+use fabushi_ui_specs::contracts::avatar::AvatarMood;
 
 use crate::components::avatar::{render_canonical_bot_avatar, render_plush_bot_avatar};
 use crate::components::ui::{

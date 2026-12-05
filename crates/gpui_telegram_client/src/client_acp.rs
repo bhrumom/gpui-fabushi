@@ -17,10 +17,7 @@ impl TelegramClient {
            + Send
            + '_ {
         let pinned = self.snapshot_pinned_session();
-        async move {
-            let (expected_epoch, token) = pinned?;
-            self.list_tasks_with_token(&token, expected_epoch).await
-        }
+        async move { let (expected_epoch, token) = pinned?; self.list_tasks_with_token(&token, expected_epoch).await }
     }
 
     pub async fn create_task_with_token(
@@ -42,8 +39,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.create_task_with_token(&token, expected_epoch, payload)
-                .await
+            self.create_task_with_token(&token, expected_epoch, payload).await
         }
     }
 
@@ -68,8 +64,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.approve_task_with_token(&token, expected_epoch, task_id, approved)
-                .await
+            self.approve_task_with_token(&token, expected_epoch, task_id, approved).await
         }
     }
 
@@ -90,8 +85,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.list_mcp_servers_with_token(&token, expected_epoch)
-                .await
+            self.list_mcp_servers_with_token(&token, expected_epoch).await
         }
     }
 
@@ -118,140 +112,17 @@ impl TelegramClient {
         self.http_client.list_mcp_tools(token).await
     }
 
-    pub async fn get_marketplace_catalog_with_token(
-        &self,
-        token: &str,
-        expected_epoch: u64,
-    ) -> std::result::Result<gpui_telegram_proto::MarketplaceCatalogResponse, HttpClientError> {
-        self.ensure_pinned_session(expected_epoch, token)?;
-        self.http_client.get_marketplace_catalog(token).await
-    }
 
-    pub async fn publish_marketplace_app_with_token(
-        &self,
-        token: &str,
-        expected_epoch: u64,
-        req: &gpui_telegram_proto::PublishMarketplaceAppRequest,
-    ) -> std::result::Result<gpui_telegram_proto::MarketplaceAppListingDto, HttpClientError> {
-        self.ensure_pinned_session(expected_epoch, token)?;
-        self.http_client.publish_marketplace_app(token, req).await
-    }
 
-    pub async fn connect_marketplace_app_with_token(
-        &self,
-        token: &str,
-        expected_epoch: u64,
-        req: &gpui_telegram_proto::ConnectMarketplaceAppRequest,
-    ) -> std::result::Result<gpui_telegram_proto::ConnectMarketplaceAppResponse, HttpClientError> {
-        self.ensure_pinned_session(expected_epoch, token)?;
-        self.http_client.connect_marketplace_app(token, req).await
-    }
 
-    pub async fn probe_marketplace_connection_with_token(
-        &self,
-        token: &str,
-        expected_epoch: u64,
-        app_id: &str,
-    ) -> std::result::Result<gpui_telegram_proto::ConnectMarketplaceAppResponse, HttpClientError> {
-        self.ensure_pinned_session(expected_epoch, token)?;
-        self.http_client
-            .probe_marketplace_connection(token, app_id)
-            .await
-    }
 
-    pub async fn call_marketplace_tool_with_token(
-        &self,
-        token: &str,
-        expected_epoch: u64,
-        app_id: &str,
-        req: &gpui_telegram_proto::CallMarketplaceToolRequest,
-    ) -> std::result::Result<gpui_telegram_proto::CallMarketplaceToolResponse, HttpClientError> {
-        self.ensure_pinned_session(expected_epoch, token)?;
-        self.http_client
-            .call_marketplace_tool(token, app_id, req)
-            .await
-    }
 
-    pub async fn disconnect_marketplace_app_with_token(
-        &self,
-        token: &str,
-        expected_epoch: u64,
-        app_id: &str,
-    ) -> std::result::Result<serde_json::Value, HttpClientError> {
-        self.ensure_pinned_session(expected_epoch, token)?;
-        self.http_client
-            .disconnect_marketplace_app(token, app_id)
-            .await
-    }
 
-    pub async fn record_marketplace_agent_install_with_token(
-        &self,
-        token: &str,
-        expected_epoch: u64,
-        slug: &str,
-    ) -> std::result::Result<gpui_telegram_proto::MarketplaceInstallResponse, HttpClientError> {
-        self.ensure_pinned_session(expected_epoch, token)?;
-        self.http_client
-            .record_marketplace_agent_install(token, slug)
-            .await
-    }
 
-    pub async fn record_marketplace_skill_install_with_token(
-        &self,
-        token: &str,
-        expected_epoch: u64,
-        slug: &str,
-    ) -> std::result::Result<gpui_telegram_proto::MarketplaceInstallResponse, HttpClientError> {
-        self.ensure_pinned_session(expected_epoch, token)?;
-        self.http_client
-            .record_marketplace_skill_install(token, slug)
-            .await
-    }
 
-    pub async fn get_marketplace_oauth_config_with_token(
-        &self,
-        token: &str,
-        expected_epoch: u64,
-    ) -> std::result::Result<gpui_telegram_proto::MarketplaceOAuthConfigResponse, HttpClientError> {
-        self.ensure_pinned_session(expected_epoch, token)?;
-        self.http_client.get_marketplace_oauth_config(token).await
-    }
 
-    pub async fn start_marketplace_connector_oauth_with_token(
-        &self,
-        token: &str,
-        expected_epoch: u64,
-        connector_id: &str,
-        req: &gpui_telegram_proto::StartConnectorOAuthRequest,
-    ) -> std::result::Result<gpui_telegram_proto::StartConnectorOAuthResponse, HttpClientError> {
-        self.ensure_pinned_session(expected_epoch, token)?;
-        self.http_client
-            .start_marketplace_connector_oauth(token, connector_id, req)
-            .await
-    }
 
-    pub async fn poll_marketplace_oauth_attempt_with_token(
-        &self,
-        token: &str,
-        expected_epoch: u64,
-        attempt_id: &str,
-    ) -> std::result::Result<gpui_telegram_proto::ConnectorOAuthAttemptStatusResponse, HttpClientError>
-    {
-        self.ensure_pinned_session(expected_epoch, token)?;
-        self.http_client
-            .poll_marketplace_oauth_attempt(token, attempt_id)
-            .await
-    }
 
-    pub async fn delete_mcp_server_with_token(
-        &self,
-        token: &str,
-        expected_epoch: u64,
-        server_id: &str,
-    ) -> std::result::Result<serde_json::Value, HttpClientError> {
-        self.ensure_pinned_session(expected_epoch, token)?;
-        self.http_client.delete_mcp_server(token, server_id).await
-    }
 
     pub fn list_mcp_tools(
         &self,
@@ -284,8 +155,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.call_mcp_tool_with_token(&token, expected_epoch, payload)
-                .await
+            self.call_mcp_tool_with_token(&token, expected_epoch, payload).await
         }
     }
 
@@ -308,8 +178,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.approve_mcp_permission_with_token(&token, expected_epoch, payload)
-                .await
+            self.approve_mcp_permission_with_token(&token, expected_epoch, payload).await
         }
     }
 
@@ -337,9 +206,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .execute_computer_action(&token, payload)
-                .await
+            self.http_client.execute_computer_action(&token, payload).await
         }
     }
 

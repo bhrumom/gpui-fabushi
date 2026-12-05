@@ -393,8 +393,7 @@ impl ServerDatabase {
                 "SELECT COUNT(*) FROM scheduled_messages WHERE chat_id = ?1 AND status = 'pending'",
                 params![chat_id.0],
                 |r| r.get(0),
-            )
-            .map_db()
+            ).map_db()
         })
     }
 
@@ -417,8 +416,7 @@ impl ServerDatabase {
                     msg.media_spoiler as i64, msg.invert_caption as i64, msg.ttl_seconds.map(|v| v as i64),
                     msg.scheduled_at_ms, msg.send_when_online as i64, msg.schedule_repeat_period, now_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             let sid = conn.last_insert_rowid();
             let q = format!("SELECT {SCHED_COLS} FROM scheduled_messages WHERE scheduled_id = ?1");
             conn.query_row(&q, params![sid], map_scheduled_row).map_db()
@@ -431,8 +429,7 @@ impl ServerDatabase {
                 "SELECT {SCHED_COLS} FROM scheduled_messages WHERE chat_id = ?1 AND status = 'pending' AND (?2 IS NULL OR sender_id = ?2) ORDER BY scheduled_at_ms ASC, scheduled_id ASC"
             );
             let mut stmt = conn.prepare(&q).map_db()?;
-            let rows = stmt
-                .query_map(params![chat_id.0, sender_filter.map(|u| u.0 as i64)], map_scheduled_row)
+            let rows = stmt.query_map(params![chat_id.0, sender_filter.map(|u| u.0 as i64)], map_scheduled_row)
                 .map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
@@ -441,9 +438,7 @@ impl ServerDatabase {
     pub fn get_scheduled_message(&self, chat_id: ChatId, scheduled_id: i64) -> Result<Option<ScheduledMessageRecord>> {
         self.pool.with_reader(|conn| {
             let q = format!("SELECT {SCHED_COLS} FROM scheduled_messages WHERE chat_id = ?1 AND scheduled_id = ?2");
-            conn.query_row(&q, params![chat_id.0, scheduled_id], map_scheduled_row)
-                .optional()
-                .map_db()
+            conn.query_row(&q, params![chat_id.0, scheduled_id], map_scheduled_row).optional().map_db()
         })
     }
 
@@ -483,10 +478,7 @@ impl ServerDatabase {
                 vals.push(rep.map(Into::into).unwrap_or(rusqlite::types::Value::Null));
                 sets.push(format!("schedule_repeat_period = ?{}", vals.len()));
             }
-            if let Some(s) = silent {
-                vals.push((s as i64).into());
-                sets.push(format!("silent = ?{}", vals.len()));
-            }
+            if let Some(s) = silent { vals.push((s as i64).into()); sets.push(format!("silent = ?{}", vals.len())); }
             vals.push(chat_id.0.into());
             let cid_idx = vals.len();
             vals.push(scheduled_id.into());
@@ -498,9 +490,7 @@ impl ServerDatabase {
                 sid_idx
             );
             let n = tx.execute(&sql, rusqlite::params_from_iter(vals)).map_db()?;
-            if n == 0 {
-                return Ok(None);
-            }
+            if n == 0 { return Ok(None); }
             let q = format!("SELECT {SCHED_COLS} FROM scheduled_messages WHERE chat_id = ?1 AND scheduled_id = ?2");
             tx.query_row(&q, params![chat_id.0, scheduled_id], map_scheduled_row).optional().map_db()
         })
@@ -508,12 +498,10 @@ impl ServerDatabase {
 
     pub fn delete_scheduled_message(&self, chat_id: ChatId, scheduled_id: i64) -> Result<bool> {
         self.pool.with_conn(|conn| {
-            let n = conn
-                .execute(
+            let n = conn.execute(
                     "DELETE FROM scheduled_messages WHERE chat_id = ?1 AND scheduled_id = ?2 AND status = 'pending'",
                     params![chat_id.0, scheduled_id],
-                )
-                .map_db()?;
+                ).map_db()?;
             Ok(n > 0)
         })
     }
@@ -532,8 +520,7 @@ impl ServerDatabase {
                 tx.execute(
                     "UPDATE scheduled_messages SET status = 'delivering', updated_at_ms = ?1 WHERE scheduled_id = ?2 AND status = 'pending'",
                     params![now_ms, row.scheduled_id],
-                )
-                .map_db()?;
+                ).map_db()?;
             }
             Ok(rows)
         })
@@ -542,15 +529,11 @@ impl ServerDatabase {
     pub fn claim_single_scheduled_message(&self, chat_id: ChatId, scheduled_id: i64) -> Result<Option<ScheduledMessageRecord>> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
-            let n = tx
-                .execute(
+            let n = tx.execute(
                     "UPDATE scheduled_messages SET status = 'delivering', updated_at_ms = ?1 WHERE chat_id = ?2 AND scheduled_id = ?3 AND status = 'pending'",
                     params![now_ms, chat_id.0, scheduled_id],
-                )
-                .map_db()?;
-            if n == 0 {
-                return Ok(None);
-            }
+                ).map_db()?;
+            if n == 0 { return Ok(None); }
             let q = format!("SELECT {SCHED_COLS} FROM scheduled_messages WHERE scheduled_id = ?1");
             tx.query_row(&q, params![scheduled_id], map_scheduled_row).optional().map_db()
         })
@@ -576,8 +559,7 @@ impl ServerDatabase {
                 tx.execute(
                     "UPDATE scheduled_messages SET status = 'delivering', updated_at_ms = ?1 WHERE scheduled_id = ?2 AND status = 'pending'",
                     params![now_ms, row.scheduled_id],
-                )
-                .map_db()?;
+                ).map_db()?;
             }
             Ok(rows)
         })
@@ -590,14 +572,12 @@ impl ServerDatabase {
                 conn.execute(
                     "UPDATE scheduled_messages SET status = 'pending', scheduled_at_ms = ?1, delivered_message_id = ?2, updated_at_ms = ?3 WHERE scheduled_id = ?4",
                     params![next_ts, delivered_message_id, now_ms, scheduled_id],
-                )
-                .map_db()?;
+                ).map_db()?;
             } else {
                 conn.execute(
                     "UPDATE scheduled_messages SET status = 'sent', delivered_message_id = ?1, updated_at_ms = ?2 WHERE scheduled_id = ?3",
                     params![delivered_message_id, now_ms, scheduled_id],
-                )
-                .map_db()?;
+                ).map_db()?;
             }
             Ok(())
         })
@@ -609,8 +589,7 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE scheduled_messages SET status = 'cancelled', updated_at_ms = ?1 WHERE scheduled_id = ?2",
                 params![now_ms, scheduled_id],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
@@ -621,8 +600,7 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE scheduled_messages SET status = 'pending', scheduled_at_ms = ?1, updated_at_ms = ?2 WHERE scheduled_id = ?3",
                 params![next_scheduled_at_ms, now_ms, scheduled_id],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
@@ -633,12 +611,10 @@ impl ServerDatabase {
         self.pool.with_transaction(|tx| {
             let mut count = 0usize;
             for &mid in message_ids {
-                count += tx
-                    .execute(
+                count += tx.execute(
                         "INSERT OR IGNORE INTO message_hidden_for_user (user_id, chat_id, message_id, hidden_at_ms) VALUES (?1, ?2, ?3, ?4)",
                         params![user_id.0 as i64, chat_id.0, mid.0, now_ms],
-                    )
-                    .map_db()?;
+                    ).map_db()?;
             }
             Ok(count)
         })
@@ -650,8 +626,7 @@ impl ServerDatabase {
                 "SELECT EXISTS(SELECT 1 FROM message_hidden_for_user WHERE user_id = ?1 AND chat_id = ?2 AND message_id = ?3)",
                 params![user_id.0 as i64, chat_id.0, message_id.0],
                 |r| r.get(0),
-            )
-            .map_db()
+            ).map_db()
         })
     }
 }
@@ -663,8 +638,7 @@ impl ServerDatabase {
         self.pool.with_reader(|conn| {
             let status_clean = status_filter.map(|s| s.trim().to_ascii_lowercase());
             let use_filter = status_clean.as_deref().filter(|s| !s.is_empty() && *s != "all");
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"SELECT jr.request_id, jr.chat_id, jr.user_id, u.username, COALESCE(u.first_name, 'User'),
                               u.last_name, COALESCE(jr.bio, u.bio), jr.invite_id, jr.status, jr.decided_by,
                               jr.created_at_ms, jr.decided_at_ms
@@ -672,10 +646,8 @@ impl ServerDatabase {
                        LEFT JOIN users u ON u.user_id = jr.user_id
                        WHERE jr.chat_id = ?1 AND (?2 IS NULL OR jr.status = ?2)
                        ORDER BY jr.created_at_ms DESC, jr.request_id DESC"#,
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map(params![chat_id.0, use_filter], |r| {
+                ).map_db()?;
+            let rows = stmt.query_map(params![chat_id.0, use_filter], |r| {
                     Ok(ChatJoinRequestRecord {
                         request_id: r.get(0)?,
                         chat_id: r.get(1)?,
@@ -690,8 +662,7 @@ impl ServerDatabase {
                         created_at_ms: r.get(10)?,
                         decided_at_ms: r.get(11)?,
                     })
-                })
-                .map_db()?;
+                }).map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
     }
@@ -699,28 +670,22 @@ impl ServerDatabase {
     pub fn approve_chat_join_request(&self, chat_id: ChatId, user_id: UserId, decided_by: UserId) -> Result<ChatJoinRequestRecord> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
-            let req_row: Option<(i64, Option<String>, String)> = tx
-                .query_row(
+            let req_row: Option<(i64, Option<String>, String)> = tx.query_row(
                     "SELECT request_id, invite_id, status FROM chat_join_requests WHERE chat_id = ?1 AND user_id = ?2",
                     params![chat_id.0, user_id.0 as i64],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
             let (_req_id, invite_id, status) = req_row
                 .ok_or_else(|| TelegramError::NotFound("Join request not found".into()))?;
             if status != "pending" {
                 return Err(TelegramError::NotFound("Join request is no longer pending".into()));
             }
             if let Some(ref inv_id) = invite_id {
-                let inv_row: Option<(Option<i64>, i64, Option<i64>, i64)> = tx
-                    .query_row(
+                let inv_row: Option<(Option<i64>, i64, Option<i64>, i64)> = tx.query_row(
                         "SELECT usage_limit, usage_count, expire_date_ms, is_revoked FROM chat_invites WHERE invite_id = ?1",
                         params![inv_id],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )
-                    .optional()
-                    .map_db()?;
+                    ).optional().map_db()?;
                 if let Some((limit, count, exp, revoked)) = inv_row {
                     if revoked != 0 {
                         return Err(TelegramError::Validation("Linked invite link has been revoked".into()));
@@ -743,20 +708,17 @@ impl ServerDatabase {
                    ON CONFLICT(chat_id, user_id) DO UPDATE SET
                        role = 'member', banned_rights = 0, until_date_ms = NULL, updated_at_ms = excluded.updated_at_ms"#,
                 params![chat_id.0, user_id.0 as i64, now_ms, decided_by.0 as i64],
-            )
-            .map_db()?;
+            ).map_db()?;
             if let Some(ref inv_id) = invite_id {
                 tx.execute(
                     "UPDATE chat_invites SET usage_count = usage_count + 1 WHERE invite_id = ?1",
                     params![inv_id],
-                )
-                .map_db()?;
+                ).map_db()?;
             }
             tx.execute(
                 "UPDATE chat_join_requests SET status = 'approved', decided_by = ?1, decided_at_ms = ?2 WHERE chat_id = ?3 AND user_id = ?4",
                 params![decided_by.0 as i64, now_ms, chat_id.0, user_id.0 as i64],
-            )
-            .map_db()?;
+            ).map_db()?;
             tx.query_row(
                 r#"SELECT jr.request_id, jr.chat_id, jr.user_id, u.username, COALESCE(u.first_name, 'User'),
                           u.last_name, COALESCE(jr.bio, u.bio), jr.invite_id, jr.status, jr.decided_by,
@@ -780,23 +742,18 @@ impl ServerDatabase {
                         decided_at_ms: r.get(11)?,
                     })
                 },
-            )
-            .map_db()
+            ).map_db()
         })
     }
 
     pub fn decline_chat_join_request(&self, chat_id: ChatId, user_id: UserId, decided_by: UserId) -> Result<ChatJoinRequestRecord> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
-            let n = tx
-                .execute(
+            let n = tx.execute(
                     "UPDATE chat_join_requests SET status = 'declined', decided_by = ?1, decided_at_ms = ?2 WHERE chat_id = ?3 AND user_id = ?4 AND status = 'pending'",
                     params![decided_by.0 as i64, now_ms, chat_id.0, user_id.0 as i64],
-                )
-                .map_db()?;
-            if n == 0 {
-                return Err(TelegramError::NotFound("Pending join request not found".into()));
-            }
+                ).map_db()?;
+            if n == 0 { return Err(TelegramError::NotFound("Pending join request not found".into())); }
             tx.query_row(
                 r#"SELECT jr.request_id, jr.chat_id, jr.user_id, u.username, COALESCE(u.first_name, 'User'),
                           u.last_name, COALESCE(jr.bio, u.bio), jr.invite_id, jr.status, jr.decided_by,
@@ -820,8 +777,7 @@ impl ServerDatabase {
                         decided_at_ms: r.get(11)?,
                     })
                 },
-            )
-            .map_db()
+            ).map_db()
         })
     }
 
@@ -833,10 +789,7 @@ impl ServerDatabase {
                 "SELECT COALESCE(default_banned_rights, 0) FROM chats WHERE chat_id = ?1",
                 params![chat_id.0],
                 |r| Ok(r.get::<_, i64>(0)? as u32),
-            )
-            .optional()
-            .map_db()
-            .map(|o| o.unwrap_or(0))
+            ).optional().map_db().map(|o| o.unwrap_or(0))
         })
     }
 
@@ -846,8 +799,7 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE chats SET default_banned_rights = ?1, updated_at_ms = ?2 WHERE chat_id = ?3",
                 params![rights as i64, now_ms, chat_id.0],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(rights)
         })
     }
@@ -868,10 +820,8 @@ impl ServerDatabase {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             let cur_flags: i64 = tx
-                .query_row("SELECT flags FROM chats WHERE chat_id = ?1", params![chat_id.0], |r| r.get(0))
-                .optional()
-                .map_db()?
-                .ok_or_else(|| TelegramError::NotFound("Chat not found".into()))?;
+                .query_row("SELECT flags FROM chats WHERE chat_id = ?1", params![chat_id.0], |r| r.get(0)).optional()
+                .map_db()?.ok_or_else(|| TelegramError::NotFound("Chat not found".into()))?;
             let mut new_flags = cur_flags as u32;
             let mut flags_dirty = false;
             if let Some(nf) = no_forwards {
@@ -911,8 +861,7 @@ impl ServerDatabase {
                 "SELECT MAX(date_ms) FROM messages WHERE chat_id = ?1 AND sender_id = ?2 AND deleted_at_ms IS NULL",
                 params![chat_id.0, sender_id.0 as i64],
                 |r| r.get::<_, Option<i64>>(0),
-            )
-            .map_db()
+            ).map_db()
         })
     }
 
@@ -922,8 +871,7 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE chat_members SET role = CASE WHEN LOWER(TRIM(role)) = 'restricted' THEN 'member' ELSE role END, banned_rights = 0, until_date_ms = NULL, updated_at_ms = ?1 WHERE chat_id = ?2 AND user_id = ?3",
                 params![now_ms, chat_id.0, user_id.0 as i64],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
@@ -935,18 +883,15 @@ impl ServerDatabase {
             tx.execute(
                 "UPDATE chats SET creator_id = ?1, updated_at_ms = ?2 WHERE chat_id = ?3",
                 params![new_owner.0 as i64, now_ms, chat_id.0],
-            )
-            .map_db()?;
+            ).map_db()?;
             tx.execute(
                 "UPDATE chat_members SET role = 'owner', admin_rights = ?1, banned_rights = 0, until_date_ms = NULL, updated_at_ms = ?2 WHERE chat_id = ?3 AND user_id = ?4",
                 params![all_rights, now_ms, chat_id.0, new_owner.0 as i64],
-            )
-            .map_db()?;
+            ).map_db()?;
             tx.execute(
                 "UPDATE chat_members SET role = 'admin', admin_rights = ?1, updated_at_ms = ?2 WHERE chat_id = ?3 AND user_id = ?4",
                 params![all_rights, now_ms, chat_id.0, old_owner.0 as i64],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })?;
         self.get_chat(chat_id)?.ok_or_else(|| TelegramError::NotFound("Chat not found".into()))
@@ -964,8 +909,7 @@ impl ServerDatabase {
             conn.execute(
                 "INSERT OR REPLACE INTO channel_discussion_mirrors (channel_chat_id, channel_msg_id, discussion_chat_id, discussion_msg_id, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![channel_chat_id.0, channel_msg_id.0, discussion_chat_id.0, discussion_msg_id.0, now_ms],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
@@ -976,9 +920,7 @@ impl ServerDatabase {
                 "SELECT discussion_chat_id, discussion_msg_id FROM channel_discussion_mirrors WHERE channel_chat_id = ?1 AND channel_msg_id = ?2",
                 params![channel_chat_id.0, channel_msg_id.0],
                 |r| Ok((ChatId(r.get(0)?), MsgId(r.get(1)?))),
-            )
-            .optional()
-            .map_db()
+            ).optional().map_db()
         })
     }
 
@@ -988,8 +930,7 @@ impl ServerDatabase {
                 "SELECT COUNT(*) FROM messages WHERE chat_id = ?1 AND reply_to_id = ?2 AND deleted_at_ms IS NULL",
                 params![discussion_chat_id.0, discussion_msg_id.0],
                 |r| Ok(r.get::<_, i64>(0)?.max(0) as u32),
-            )
-            .map_db()
+            ).map_db()
         })
     }
 
@@ -1018,15 +959,11 @@ impl ServerDatabase {
 
     pub fn list_chat_admin_user_ids(&self, chat_id: ChatId) -> Result<Vec<UserId>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     "SELECT user_id FROM chat_members WHERE chat_id = ?1 AND LOWER(TRIM(role)) IN ('owner', 'creator', 'admin', 'administrator')
                      UNION SELECT creator_id FROM chats WHERE chat_id = ?1",
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map(params![chat_id.0], |r| Ok(UserId(r.get::<_, i64>(0)? as u64)))
-                .map_db()?;
+                ).map_db()?;
+            let rows = stmt.query_map(params![chat_id.0], |r| Ok(UserId(r.get::<_, i64>(0)? as u64))).map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
     }
@@ -1059,8 +996,7 @@ impl ServerDatabase {
                     after_json,
                     now_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(conn.last_insert_rowid())
         })
     }
@@ -1082,10 +1018,7 @@ impl ServerDatabase {
             if let Some(acts) = actions {
                 if !acts.is_empty() {
                     let mut ph = Vec::with_capacity(acts.len());
-                    for a in acts {
-                        vals.push(a.clone().into());
-                        ph.push(format!("?{}", vals.len()));
-                    }
+                    for a in acts { vals.push(a.clone().into()); ph.push(format!("?{}", vals.len())); }
                     where_parts.push(format!("l.action IN ({})", ph.join(", ")));
                 }
             }
@@ -1118,8 +1051,7 @@ impl ServerDatabase {
                 where_parts.join(" AND ")
             );
             let mut stmt = conn.prepare(&sql).map_db()?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(vals), |r| {
+            let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
                     let b_raw: Option<String> = r.get(7)?;
                     let a_raw: Option<String> = r.get(8)?;
                     Ok(AdminLogEntryRecord {
@@ -1134,8 +1066,7 @@ impl ServerDatabase {
                         after: a_raw.and_then(|s| serde_json::from_str(&s).ok()),
                         created_at_ms: r.get(9)?,
                     })
-                })
-                .map_db()?;
+                }).map_db()?;
             let mut entries = rows.collect::<std::result::Result<Vec<_>, _>>().map_db()?;
             let has_more = entries.len() > lim;
             entries.truncate(lim);
@@ -1153,8 +1084,7 @@ impl ServerDatabase {
             conn.execute(
                 "INSERT INTO chat_boosts (boost_id, chat_id, user_id, slot_id, multiplier, created_at_ms, expires_at_ms) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
                 params![boost_id, chat_id.0, user_id.0 as i64, slot as i64, now_ms, expires_at_ms],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(ChatBoostRecord {
                 boost_id,
                 chat_id: chat_id.0,
@@ -1169,14 +1099,11 @@ impl ServerDatabase {
 
     pub fn list_active_chat_boosts(&self, chat_id: ChatId, now_ms: i64) -> Result<Vec<ChatBoostRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     "SELECT boost_id, chat_id, user_id, slot_id, multiplier, created_at_ms, expires_at_ms
                      FROM chat_boosts WHERE chat_id = ?1 AND expires_at_ms > ?2 ORDER BY created_at_ms DESC",
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map(params![chat_id.0, now_ms], |r| {
+                ).map_db()?;
+            let rows = stmt.query_map(params![chat_id.0, now_ms], |r| {
                     Ok(ChatBoostRecord {
                         boost_id: r.get(0)?,
                         chat_id: r.get(1)?,
@@ -1186,8 +1113,7 @@ impl ServerDatabase {
                         created_at_ms: r.get(5)?,
                         expires_at_ms: r.get(6)?,
                     })
-                })
-                .map_db()?;
+                }).map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
     }
@@ -1202,8 +1128,7 @@ impl ServerDatabase {
                 "SELECT COUNT(*) FROM messages WHERE chat_id = ?1 AND grouped_id = ?2 AND deleted_at_ms IS NULL",
                 params![chat_id.0, grouped_id],
                 |r| r.get(0),
-            )
-            .map_db()
+            ).map_db()
         })
     }
 
@@ -1218,8 +1143,7 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE messages SET reply_markup_json = ?1, inline_keyboard_json = ?2 WHERE chat_id = ?3 AND message_id = ?4",
                 params![reply_markup_json, inline_keyboard_json, chat_id.0, message_id.0],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
@@ -1229,8 +1153,7 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE messages SET via_bot_id = ?1 WHERE chat_id = ?2 AND message_id = ?3",
                 params![via_bot_id, chat_id.0, message_id.0],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
@@ -1255,8 +1178,7 @@ impl ServerDatabase {
                     others_can_append as i64,
                     others_can_complete as i64,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
@@ -1278,9 +1200,7 @@ impl ServerDatabase {
                         item_completers: completers,
                     })
                 },
-            )
-            .optional()
-            .map_db()
+            ).optional().map_db()
         })
     }
 
@@ -1294,14 +1214,11 @@ impl ServerDatabase {
     ) -> Result<(u64, TodoCard, HashMap<String, u64>)> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
-            let row: Option<(i64, String)> = tx
-                .query_row(
+            let row: Option<(i64, String)> = tx.query_row(
                     "SELECT sender_id, content_json FROM messages WHERE chat_id = ?1 AND message_id = ?2 AND deleted_at_ms IS NULL",
                     params![chat_id.0, message_id.0],
                     |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
             let (sender_id_raw, content_json) =
                 row.ok_or_else(|| TelegramError::NotFound("Message not found".into()))?;
             let content: MessageContent = serde_json::from_str(&content_json)
@@ -1309,14 +1226,11 @@ impl ServerDatabase {
             let MessageContent::Todo(mut todo) = content else {
                 return Err(TelegramError::Validation("Message is not a todo checklist".into()));
             };
-            let meta_row: Option<(i64, i64, i64, String)> = tx
-                .query_row(
+            let meta_row: Option<(i64, i64, i64, String)> = tx.query_row(
                     "SELECT creator_id, others_can_append, others_can_complete, item_completers_json FROM message_todo_meta WHERE chat_id = ?1 AND message_id = ?2",
                     params![chat_id.0, message_id.0],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
             let (creator_id_raw, can_append, can_complete, comp_raw) =
                 meta_row.unwrap_or((sender_id_raw, 0, 0, "{}".into()));
             if actor_id.0 != creator_id_raw as u64 && actor_id.0 != sender_id_raw as u64 && can_complete == 0 {
@@ -1346,15 +1260,13 @@ impl ServerDatabase {
             tx.execute(
                 "UPDATE messages SET content_json = ?1 WHERE chat_id = ?2 AND message_id = ?3",
                 params![new_content_json, chat_id.0, message_id.0],
-            )
-            .map_db()?;
+            ).map_db()?;
             tx.execute(
                 "INSERT INTO message_todo_meta (chat_id, message_id, creator_id, others_can_append, others_can_complete, item_completers_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(chat_id, message_id) DO UPDATE SET item_completers_json = excluded.item_completers_json",
                 params![chat_id.0, message_id.0, creator_id_raw, can_append, can_complete, new_comp_json],
-            )
-            .map_db()?;
+            ).map_db()?;
             let ev = UpdateEvent::TodoUpdated { chat_id, message_id: MessageId(message_id.0), todo: todo.clone() };
             let pts = next_pts_in_tx(tx, chat_id, &ev, now_ms)?;
             Ok((pts, todo, completers))
@@ -1373,14 +1285,11 @@ impl ServerDatabase {
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
-            let row: Option<(i64, String)> = tx
-                .query_row(
+            let row: Option<(i64, String)> = tx.query_row(
                     "SELECT sender_id, content_json FROM messages WHERE chat_id = ?1 AND message_id = ?2 AND deleted_at_ms IS NULL",
                     params![chat_id.0, message_id.0],
                     |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
             let (sender_id_raw, content_json) =
                 row.ok_or_else(|| TelegramError::NotFound("Message not found".into()))?;
             let content: MessageContent = serde_json::from_str(&content_json)
@@ -1388,14 +1297,11 @@ impl ServerDatabase {
             let MessageContent::Todo(mut todo) = content else {
                 return Err(TelegramError::Validation("Message is not a todo checklist".into()));
             };
-            let meta_row: Option<(i64, i64)> = tx
-                .query_row(
+            let meta_row: Option<(i64, i64)> = tx.query_row(
                     "SELECT creator_id, others_can_append FROM message_todo_meta WHERE chat_id = ?1 AND message_id = ?2",
                     params![chat_id.0, message_id.0],
                     |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
             let (creator_id_raw, can_append) = meta_row.unwrap_or((sender_id_raw, 0));
             if actor_id.0 != creator_id_raw as u64 && actor_id.0 != sender_id_raw as u64 && can_append == 0 {
                 return Err(TelegramError::PermissionDenied("Only creator can append items to this checklist".into()));
@@ -1408,9 +1314,7 @@ impl ServerDatabase {
                 if trimmed.is_empty() {
                     return Err(TelegramError::Validation("Todo item title cannot be empty".into()));
                 }
-                let id = opt_id
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
+                let id = opt_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
                     .unwrap_or_else(|| format!("item_{}", todo.items.len() + 1));
                 todo.add_item(TodoItem::new(id, trimmed));
             }
@@ -1419,8 +1323,7 @@ impl ServerDatabase {
             tx.execute(
                 "UPDATE messages SET content_json = ?1 WHERE chat_id = ?2 AND message_id = ?3",
                 params![new_content_json, chat_id.0, message_id.0],
-            )
-            .map_db()?;
+            ).map_db()?;
             let ev = UpdateEvent::TodoUpdated { chat_id, message_id: MessageId(message_id.0), todo: todo.clone() };
             let pts = next_pts_in_tx(tx, chat_id, &ev, now_ms)?;
             Ok((pts, todo))
@@ -1439,37 +1342,27 @@ impl ServerDatabase {
         let lim = limit.clamp(1, 100) as i64;
         let off = offset as i64;
         self.pool.with_reader(|conn| {
-            let poll_meta: Option<(i64, i64)> = conn
-                .query_row(
+            let poll_meta: Option<(i64, i64)> = conn.query_row(
                     "SELECT chat_id, is_anonymous FROM polls WHERE poll_id = ?1",
                     params![poll_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
             let (cid, is_anon) =
                 poll_meta.ok_or_else(|| TelegramError::NotFound("Poll not found".into()))?;
-            if is_anon != 0 {
-                return Ok((ChatId(cid), true, Vec::new(), 0));
-            }
-            let total: i64 = conn
-                .query_row(
+            if is_anon != 0 { return Ok((ChatId(cid), true, Vec::new(), 0)); }
+            let total: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM poll_votes WHERE poll_id = ?1 AND (?2 IS NULL OR option_id = ?2)",
                     params![poll_id, option_id.map(|v| v as i64)],
                     |r| r.get(0),
-                )
-                .map_db()?;
-            let mut stmt = conn
-                .prepare(
+                ).map_db()?;
+            let mut stmt = conn.prepare(
                     r#"SELECT pv.option_id, pv.user_id, u.username, COALESCE(u.first_name, 'User'), u.last_name, pv.voted_at_ms
                        FROM poll_votes pv
                        LEFT JOIN users u ON u.user_id = pv.user_id
                        WHERE pv.poll_id = ?1 AND (?2 IS NULL OR pv.option_id = ?2)
                        ORDER BY pv.voted_at_ms DESC LIMIT ?3 OFFSET ?4"#,
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map(params![poll_id, option_id.map(|v| v as i64), lim, off], |r| {
+                ).map_db()?;
+            let rows = stmt.query_map(params![poll_id, option_id.map(|v| v as i64), lim, off], |r| {
                     Ok(PollVoterRecord {
                         option_id: r.get::<_, i64>(0)? as u8,
                         user_id: r.get::<_, i64>(1)? as u64,
@@ -1478,8 +1371,7 @@ impl ServerDatabase {
                         last_name: r.get(4)?,
                         voted_at_ms: r.get(5)?,
                     })
-                })
-                .map_db()?;
+                }).map_db()?;
             let voters = rows.collect::<std::result::Result<Vec<_>, _>>().map_db()?;
             Ok((ChatId(cid), false, voters, total))
         })
@@ -1488,26 +1380,21 @@ impl ServerDatabase {
     pub fn close_due_polls_atomic(&self, now_ms: i64) -> Result<Vec<(ChatId, MsgId, u64, PollCard)>> {
         self.pool.with_transaction(|tx| {
             let due: Vec<(i64, i64, i64, i64, String, i64, i64, i64, Option<i64>, Option<String>, Option<i64>, Option<i64>)> = {
-                let mut stmt = tx
-                    .prepare(
+                let mut stmt = tx.prepare(
                         "SELECT poll_id, chat_id, message_id, creator_id, question, is_anonymous, multiple_choice, is_quiz, correct_option_id, solution, close_period, close_date
                          FROM polls WHERE is_closed = 0 AND close_date_ms IS NOT NULL AND close_date_ms <= ?1 LIMIT 50",
-                    )
-                    .map_db()?;
-                let rows = stmt
-                    .query_map(params![now_ms], |r| {
+                    ).map_db()?;
+                let rows = stmt.query_map(params![now_ms], |r| {
                         Ok((
                             r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
                             r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?,
                         ))
-                    })
-                    .map_db()?;
+                    }).map_db()?;
                 rows.collect::<std::result::Result<Vec<_>, _>>().map_db()?
             };
             let mut closed = Vec::with_capacity(due.len());
             for (pid, cid, mid, creator, q, anon, mult, quiz, corr, sol, cp, cd) in due {
-                tx.execute("UPDATE polls SET is_closed = 1 WHERE poll_id = ?1", params![pid])
-                    .map_db()?;
+                tx.execute("UPDATE polls SET is_closed = 1 WHERE poll_id = ?1", params![pid]).map_db()?;
                 let card = Self::build_poll_card_tx(
                     tx, pid, UserId(creator as u64), q, anon != 0, mult != 0, quiz != 0,
                     corr.map(|v| v as u8), sol, true, cp.map(|v| v as u32), cd,
@@ -1516,8 +1403,7 @@ impl ServerDatabase {
                 tx.execute(
                     "UPDATE messages SET content_json = ?1 WHERE chat_id = ?2 AND message_id = ?3",
                     params![content_json, cid, mid],
-                )
-                .map_db()?;
+                ).map_db()?;
                 let ev = UpdateEvent::PollUpdated { chat_id: ChatId(cid), message_id: MessageId(mid), poll: card.clone() };
                 let pts = next_pts_in_tx(tx, ChatId(cid), &ev, now_ms)?;
                 closed.push((ChatId(cid), MsgId(mid), pts, card));
@@ -1532,13 +1418,9 @@ impl ServerDatabase {
                 "SELECT chat_id FROM chats WHERE chat_type = 5 AND creator_id = ?1 LIMIT 1",
                 params![user_id.0 as i64],
                 |r| r.get(0),
-            )
-            .optional()
-            .map_db()
+            ).optional().map_db()
         })?;
-        if let Some(cid) = existing {
-            return Ok(ChatId(cid));
-        }
+        if let Some(cid) = existing { return Ok(ChatId(cid)); }
         let cid = self.next_chat_id()?;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let rec = ChatRecord {
@@ -1559,42 +1441,29 @@ impl ServerDatabase {
 
     pub fn list_saved_tags(&self, user_id: UserId, tag_filter: Option<&str>) -> Result<Vec<SavedTagSummary>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     "SELECT tag, title, message_id FROM saved_message_tags
                      WHERE user_id = ?1 AND (?2 IS NULL OR tag = ?2)
                      ORDER BY created_at_ms DESC, message_id DESC",
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map(params![user_id.0 as i64, tag_filter], |r| {
+                ).map_db()?;
+            let rows = stmt.query_map(params![user_id.0 as i64, tag_filter], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?))
-                })
-                .map_db()?;
+                }).map_db()?;
             let mut order: Vec<String> = Vec::new();
             let mut map: HashMap<String, (Option<String>, Vec<i64>)> = HashMap::new();
             for row in rows {
                 let (tag, title, mid) = row.map_db()?;
-                if !map.contains_key(&tag) {
-                    order.push(tag.clone());
-                }
+                if !map.contains_key(&tag) { order.push(tag.clone()); }
                 let entry = map.entry(tag).or_insert_with(|| (title.clone(), Vec::new()));
-                if entry.0.is_none() && title.is_some() {
-                    entry.0 = title;
-                }
-                if !entry.1.contains(&mid) {
-                    entry.1.push(mid);
-                }
+                if entry.0.is_none() && title.is_some() { entry.0 = title; }
+                if !entry.1.contains(&mid) { entry.1.push(mid); }
             }
-            Ok(order
-                .into_iter()
-                .filter_map(|tag| {
+            Ok(order.into_iter().filter_map(|tag| {
                     let (title, message_ids) = map.remove(&tag)?;
                     let count = message_ids.len();
                     let emoji = tag.clone();
                     Some(SavedTagSummary { tag, emoji, title, count, message_ids })
-                })
-                .collect())
+                }).collect())
         })
     }
 
@@ -1609,12 +1478,7 @@ impl ServerDatabase {
     ) -> Result<(Vec<MessageRecord>, bool)> {
         let lim = limit.clamp(1, 100) as usize;
         let query_limit = (lim + 1) as i64;
-        let cols_m = format!(
-            "m.{}",
-            MESSAGE_SELECT_COLS
-                .replace(", ", ", m.")
-                .replace("\n    ", "\n    m.")
-        );
+        let cols_m = format!("m.{}", MESSAGE_SELECT_COLS.replace(", ", ", m.").replace("\n    ", "\n    m."));
         self.pool.with_reader(|conn| {
             let mut rows_vec = if let Some(after) = after_id {
                 let sql = format!(
@@ -1626,12 +1490,10 @@ impl ServerDatabase {
                      ORDER BY m.message_id ASC LIMIT ?5"
                 );
                 let mut stmt = conn.prepare(&sql).map_db()?;
-                let mapped = stmt
-                    .query_map(
+                let mapped = stmt.query_map(
                         params![user_id.0 as i64, saved_tag, chat_id.0, after, query_limit],
                         map_message_record_row,
-                    )
-                    .map_db()?;
+                    ).map_db()?;
                 mapped.collect::<std::result::Result<Vec<_>, _>>().map_db()?
             } else {
                 let sql = format!(
@@ -1643,19 +1505,15 @@ impl ServerDatabase {
                      ORDER BY m.message_id DESC LIMIT ?5"
                 );
                 let mut stmt = conn.prepare(&sql).map_db()?;
-                let mapped = stmt
-                    .query_map(
+                let mapped = stmt.query_map(
                         params![user_id.0 as i64, saved_tag, chat_id.0, before_id, query_limit],
                         map_message_record_row,
-                    )
-                    .map_db()?;
+                    ).map_db()?;
                 mapped.collect::<std::result::Result<Vec<_>, _>>().map_db()?
             };
             let has_more = rows_vec.len() > lim;
             rows_vec.truncate(lim);
-            if after_id.is_none() {
-                rows_vec.reverse();
-            }
+            if after_id.is_none() { rows_vec.reverse(); }
             Ok((rows_vec, has_more))
         })
     }
@@ -1666,24 +1524,19 @@ impl ServerDatabase {
         viewer_id: UserId,
         message_ids: &[MsgId],
     ) -> Result<()> {
-        if message_ids.is_empty() {
-            return Ok(());
-        }
+        if message_ids.is_empty() { return Ok(()); }
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             for &mid in message_ids {
-                let inserted = tx
-                    .execute(
+                let inserted = tx.execute(
                         "INSERT OR IGNORE INTO channel_message_views (chat_id, message_id, viewer_id, viewed_at_ms) VALUES (?1, ?2, ?3, ?4)",
                         params![chat_id.0, mid.0, viewer_id.0 as i64, now_ms],
-                    )
-                    .map_db()?;
+                    ).map_db()?;
                 if inserted > 0 {
                     tx.execute(
                         "UPDATE messages SET view_count = view_count + 1 WHERE chat_id = ?1 AND message_id = ?2",
                         params![chat_id.0, mid.0],
-                    )
-                    .map_db()?;
+                    ).map_db()?;
                 }
             }
             Ok(())
@@ -1700,21 +1553,17 @@ impl ServerDatabase {
     ) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
-            let exists: bool = tx
-                .query_row(
+            let exists: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM saved_message_tags WHERE user_id = ?1 AND chat_id = ?2 AND message_id = ?3 AND tag = ?4)",
                     params![user_id.0 as i64, chat_id.0, message_id.0, tag],
                     |r| r.get(0),
-                )
-                .map_db()?;
+                ).map_db()?;
             if !exists {
-                let cnt: i64 = tx
-                    .query_row(
+                let cnt: i64 = tx.query_row(
                         "SELECT COUNT(*) FROM saved_message_tags WHERE user_id = ?1 AND chat_id = ?2 AND message_id = ?3",
                         params![user_id.0 as i64, chat_id.0, message_id.0],
                         |r| r.get(0),
-                    )
-                    .map_db()?;
+                    ).map_db()?;
                 if cnt >= 20 {
                     return Err(TelegramError::Validation("Maximum 20 saved tags per message exceeded".into()));
                 }
@@ -1724,8 +1573,7 @@ impl ServerDatabase {
                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                    ON CONFLICT(user_id, chat_id, message_id, tag) DO UPDATE SET title = COALESCE(excluded.title, saved_message_tags.title)"#,
                 params![user_id.0 as i64, chat_id.0, message_id.0, tag, title, now_ms],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
@@ -1738,12 +1586,10 @@ impl ServerDatabase {
         tag: &str,
     ) -> Result<usize> {
         self.pool.with_conn(|conn| {
-            let n = conn
-                .execute(
+            let n = conn.execute(
                     "DELETE FROM saved_message_tags WHERE user_id = ?1 AND tag = ?2 AND (?3 IS NULL OR chat_id = ?3) AND (?4 IS NULL OR message_id = ?4)",
                     params![user_id.0 as i64, tag, chat_id.map(|c| c.0), message_id.map(|m| m.0)],
-                )
-                .map_db()?;
+                ).map_db()?;
             Ok(n)
         })
     }
@@ -1754,13 +1600,11 @@ impl ServerDatabase {
             tx.execute(
                 "INSERT OR IGNORE INTO user_chat_settings (user_id, chat_id, updated_at_ms) VALUES (?1, ?2, ?3)",
                 params![user_id.0 as i64, chat_id.0, now_ms],
-            )
-            .map_db()?;
+            ).map_db()?;
             tx.execute(
                 "UPDATE user_chat_settings SET marked_unread = ?1, updated_at_ms = ?2 WHERE user_id = ?3 AND chat_id = ?4",
                 params![marked_unread as i64, now_ms, user_id.0 as i64, chat_id.0],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(marked_unread)
         })
     }
@@ -1771,10 +1615,7 @@ impl ServerDatabase {
                 "SELECT COALESCE(marked_unread, 0) FROM user_chat_settings WHERE user_id = ?1 AND chat_id = ?2",
                 params![user_id.0 as i64, chat_id.0],
                 |r| Ok(r.get::<_, i64>(0)? != 0),
-            )
-            .optional()
-            .map_db()
-            .map(|o| o.unwrap_or(false))
+            ).optional().map_db().map(|o| o.unwrap_or(false))
         })
     }
 
@@ -1806,8 +1647,7 @@ impl ServerDatabase {
                     comment,
                     now_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok((report_id, now_ms))
         })
     }
@@ -1934,13 +1774,10 @@ impl ServerDatabase {
     pub fn search_public_users(&self, query: &str, limit: usize) -> Result<Vec<UserRecord>> {
         let lim = limit.clamp(1, 50) as i64;
         let clean = query.trim().trim_start_matches('@').to_lowercase();
-        if clean.is_empty() {
-            return Ok(Vec::new());
-        }
+        if clean.is_empty() { return Ok(Vec::new()); }
         let like = format!("%{clean}%");
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"SELECT user_id, username, phone, first_name, last_name, bio,
                               password_hash, is_bot, is_verified, is_support, is_scam, is_fake,
                               profile_photo_file_id, account_generation, created_at_ms, updated_at_ms
@@ -1948,10 +1785,8 @@ impl ServerDatabase {
                        WHERE username IS NOT NULL AND TRIM(username) != ''
                          AND (LOWER(username) LIKE ?1 OR LOWER(first_name) LIKE ?1 OR LOWER(COALESCE(last_name, '')) LIKE ?1)
                        ORDER BY is_verified DESC, updated_at_ms DESC LIMIT ?2"#,
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map(params![like, lim], |row| {
+                ).map_db()?;
+            let rows = stmt.query_map(params![like, lim], |row| {
                     Ok(UserRecord {
                         user_id: UserId(row.get::<_, i64>(0)? as u64),
                         username: row.get(1)?,
@@ -1970,8 +1805,7 @@ impl ServerDatabase {
                         created_at_ms: row.get(14)?,
                         updated_at_ms: row.get(15)?,
                     })
-                })
-                .map_db()?;
+                }).map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
     }
@@ -1988,18 +1822,13 @@ impl ServerDatabase {
         to_date_ms: Option<i64>,
         limit: usize,
     ) -> Result<Vec<MessageRecord>> {
-        if allowed_chats.is_empty() {
-            return Ok(Vec::new());
-        }
+        if allowed_chats.is_empty() { return Ok(Vec::new()); }
         let lim = limit.clamp(1, 100) as i64;
         let cols_m = format!("m.{}", MESSAGE_SELECT_COLS.replace(", ", ", m.").replace("\n    ", "\n    m."));
         self.pool.with_reader(|conn| {
             let mut vals: Vec<rusqlite::types::Value> = vec![(viewer_id.0 as i64).into()];
             let mut chat_ph = Vec::with_capacity(allowed_chats.len());
-            for &cid in allowed_chats {
-                vals.push(cid.into());
-                chat_ph.push(format!("?{}", vals.len()));
-            }
+            for &cid in allowed_chats { vals.push(cid.into()); chat_ph.push(format!("?{}", vals.len())); }
             let mut conds = vec![
                 format!("m.chat_id IN ({})", chat_ph.join(", ")),
                 "m.deleted_at_ms IS NULL".to_string(),
@@ -2033,9 +1862,7 @@ impl ServerDatabase {
                 vals.len()
             );
             let mut stmt = conn.prepare(&sql).map_db()?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(vals), map_message_record_row)
-                .map_db()?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(vals), map_message_record_row).map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
     }
@@ -2070,8 +1897,7 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE users SET last_seen_ms = ?1 WHERE user_id = ?2",
                 params![last_seen_ms, user_id.0 as i64],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
@@ -2082,10 +1908,7 @@ impl ServerDatabase {
                 "SELECT last_seen_ms FROM users WHERE user_id = ?1",
                 params![user_id.0 as i64],
                 |r| r.get::<_, Option<i64>>(0),
-            )
-            .optional()
-            .map_db()
-            .map(|o| o.flatten())
+            ).optional().map_db().map(|o| o.flatten())
         })
     }
 
@@ -2095,8 +1918,7 @@ impl ServerDatabase {
                 "SELECT EXISTS(SELECT 1 FROM contacts WHERE owner_user_id = ?1 AND contact_user_id = ?2)",
                 params![owner.0 as i64, candidate.0 as i64],
                 |r| r.get(0),
-            )
-            .map_db()
+            ).map_db()
         })
     }
 
@@ -2106,9 +1928,7 @@ impl ServerDatabase {
                 "SELECT settings_json FROM user_privacy_settings WHERE user_id = ?1",
                 params![user_id.0 as i64],
                 |r| r.get(0),
-            )
-            .optional()
-            .map_db()
+            ).optional().map_db()
         })
     }
 
@@ -2122,8 +1942,7 @@ impl ServerDatabase {
                        settings_json = excluded.settings_json,
                        updated_at_ms = excluded.updated_at_ms"#,
                 params![user_id.0 as i64, raw_json, now_ms],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
@@ -2131,14 +1950,11 @@ impl ServerDatabase {
     pub fn get_story_for_reply(&self, story_id: &str, viewer: UserId) -> Result<(UserId, String, Option<String>)> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_reader(|conn| {
-            let row: Option<(i64, String, Option<String>)> = conn
-                .query_row(
+            let row: Option<(i64, String, Option<String>)> = conn.query_row(
                     "SELECT user_id, privacy, caption FROM stories WHERE story_id = ?1 AND expires_at_ms > ?2",
                     params![story_id, now_ms],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
             let Some((author_raw, privacy_raw, caption)) = row else {
                 return Err(TelegramError::NotFound("Story not found or expired".into()));
             };
@@ -2152,9 +1968,7 @@ impl ServerDatabase {
 
     pub fn cleanup_expired_stories(&self, now_ms: i64) -> Result<usize> {
         self.pool.with_conn(|conn| {
-            let n = conn
-                .execute("DELETE FROM stories WHERE expires_at_ms <= ?1", params![now_ms])
-                .map_db()?;
+            let n = conn.execute("DELETE FROM stories WHERE expires_at_ms <= ?1", params![now_ms]).map_db()?;
             Ok(n)
         })
     }
@@ -2169,9 +1983,7 @@ impl ServerDatabase {
     ) -> Result<SecretChatRecord> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let chat_id = self.next_chat_id()?;
-        let peer_name = self
-            .get_user(recipient)?
-            .map(|u| u.first_name)
+        let peer_name = self.get_user(recipient)?.map(|u| u.first_name)
             .unwrap_or_else(|| format!("Secret Chat {}", recipient.0));
         let rec = ChatRecord {
             chat_id,
@@ -2208,9 +2020,7 @@ impl ServerDatabase {
             },
         ];
         self.create_chat_with_members(&rec, &members)?;
-        if ttl_seconds > 0 {
-            let _ = self.set_chat_ttl(chat_id, ttl_seconds);
-        }
+        if ttl_seconds > 0 { let _ = self.set_chat_ttl(chat_id, ttl_seconds); }
         self.pool.with_conn(|conn| {
             conn.execute(
                 r#"INSERT INTO secret_chats (
@@ -2227,8 +2037,7 @@ impl ServerDatabase {
                     ttl_seconds as i64,
                     now_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             let sql = format!("SELECT {SECRET_CHAT_COLS} FROM secret_chats WHERE chat_id = ?1");
             conn.query_row(&sql, params![chat_id.0], map_secret_chat_row).map_db()
         })
@@ -2253,8 +2062,7 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE secret_chats SET state = 'ready', recipient_device_id = COALESCE(?1, recipient_device_id), recipient_public_key_b64 = ?2, key_fingerprint = ?3, updated_at_ms = ?4 WHERE chat_id = ?5",
                 params![recipient_device_id, recipient_public_key_b64, key_fingerprint, now_ms, chat_id.0],
-            )
-            .map_db()?;
+            ).map_db()?;
             let sql = format!("SELECT {SECRET_CHAT_COLS} FROM secret_chats WHERE chat_id = ?1");
             conn.query_row(&sql, params![chat_id.0], map_secret_chat_row).map_db()
         })
@@ -2275,14 +2083,12 @@ impl ServerDatabase {
                 tx.execute(
                     "UPDATE secret_chats SET initiator_public_key_b64 = ?1, key_fingerprint = ?2, rekey_generation = rekey_generation + 1, updated_at_ms = ?3 WHERE chat_id = ?4",
                     params![new_public_key_b64, key_fingerprint, now_ms, chat_id.0],
-                )
-                .map_db()?;
+                ).map_db()?;
             } else {
                 tx.execute(
                     "UPDATE secret_chats SET recipient_public_key_b64 = ?1, key_fingerprint = ?2, rekey_generation = rekey_generation + 1, updated_at_ms = ?3 WHERE chat_id = ?4",
                     params![new_public_key_b64, key_fingerprint, now_ms, chat_id.0],
-                )
-                .map_db()?;
+                ).map_db()?;
             }
             tx.query_row(&sql, params![chat_id.0], map_secret_chat_row).map_db()
         })
@@ -2297,13 +2103,11 @@ impl ServerDatabase {
             tx.execute(
                 "UPDATE chats SET last_message_id = 0, last_message_date_ms = 0, pinned_message_id = NULL, unread_count = 0, updated_at_ms = ?1 WHERE chat_id = ?2",
                 params![now_ms, chat_id.0],
-            )
-            .map_db()?;
+            ).map_db()?;
             tx.execute(
                 "UPDATE secret_chats SET state = 'destroyed', destroyed_at_ms = ?1, updated_at_ms = ?1 WHERE chat_id = ?2",
                 params![now_ms, chat_id.0],
-            )
-            .map_db()?;
+            ).map_db()?;
             let sql = format!("SELECT {SECRET_CHAT_COLS} FROM secret_chats WHERE chat_id = ?1");
             tx.query_row(&sql, params![chat_id.0], map_secret_chat_row).map_db()
         })

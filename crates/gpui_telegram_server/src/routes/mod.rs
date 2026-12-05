@@ -30,16 +30,6 @@ pub mod mcp_oauth;
 pub mod media;
 pub mod messages;
 pub mod official_mcp;
-pub mod orca_bots;
-pub mod orca_bots_groups;
-pub mod orca_bots_items;
-pub mod orca_error;
-pub mod orca_ide;
-pub mod orca_orchestration;
-pub mod orca_rpc;
-pub mod orca_share_wake;
-pub mod orca_telegram_bridge;
-pub mod orca_webhooks;
 pub mod privacy;
 pub mod remote_assist;
 pub mod social;
@@ -52,18 +42,11 @@ pub mod updates;
 pub mod user_vault;
 pub mod users;
 
-pub use fabushi_harness::{
-    canonical_router as fabushi_harness_router, legacy_prefix_deprecation_middleware,
-};
-pub use orca_rpc::orca_router;
+pub use fabushi_harness::{ canonical_router as fabushi_harness_router, legacy_prefix_deprecation_middleware, };
 
 use crate::db::schema::{ChatMemberRecord, ChatRecord, UserRecord};
 use crate::server::AppState;
-use axum::{
-    body::Bytes,
-    http::StatusCode,
-    response::{IntoResponse, Json, Response},
-};
+use axum::{ body::Bytes, http::StatusCode, response::{IntoResponse, Json, Response}, };
 use gpui_telegram_core::error::TelegramError;
 use gpui_telegram_core::types::{ChatId, PeerId, UserId};
 use gpui_telegram_proto::contracts::UserProfileDto;
@@ -82,9 +65,7 @@ pub fn parse_json_object(bytes: &Bytes) -> Result<Value, Response> {
     }
     let val: Value = serde_json::from_slice(bytes)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, "invalid_json", &format!("Malformed JSON: {e}")))?;
-    if !val.is_object() {
-        return Err(err_resp(StatusCode::BAD_REQUEST, "invalid_payload", "Expected JSON object"));
-    }
+    if !val.is_object() { return Err(err_resp(StatusCode::BAD_REQUEST, "invalid_payload", "Expected JSON object")); }
     Ok(val)
 }
 
@@ -121,9 +102,7 @@ pub fn check_active_membership(
         Ok(m) => m,
         Err(_) => return Err(err_resp(StatusCode::INTERNAL_SERVER_ERROR, "database_error", "Failed to query membership")),
     };
-    if chat.creator_id == user_id {
-        return Ok((chat, member, true));
-    }
+    if chat.creator_id == user_id { return Ok((chat, member, true)); }
     let Some(m) = member else {
         return Err(err_resp(StatusCode::FORBIDDEN, "forbidden", "Caller is not a member of this chat"));
     };
@@ -144,17 +123,11 @@ pub fn broadcast_chat_event(state: &AppState, chat_id: ChatId, ev: UpdateEvent) 
 
 pub async fn enforce_ttl_expiry(state: &AppState) {
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let Ok(purged) = state.db.purge_expired_ttl_messages(now_ms) else {
-        return;
-    };
-    if purged.is_empty() {
-        return;
-    }
+    let Ok(purged) = state.db.purge_expired_ttl_messages(now_ms) else { return; };
+    if purged.is_empty() { return; }
     for (chat_id, msg_ids) in purged {
         for &mid in &msg_ids {
-            state
-                .search_indexer
-                .delete_chat_message_nonblocking(chat_id.0.to_string(), mid.0.to_string());
+            state.search_indexer.delete_chat_message_nonblocking(chat_id.0.to_string(), mid.0.to_string());
         }
         let tombstone = DeleteTombstone::new(PeerId::Chat(chat_id), msg_ids, true);
         broadcast_chat_event(state, chat_id, UpdateEvent::DeleteMessages(tombstone));
@@ -166,11 +139,7 @@ pub fn user_record_to_profile(state: &AppState, u: &UserRecord) -> UserProfileDt
     crate::routes::privacy::redact_user_profile_for_viewer(state, u, None)
 }
 
-pub fn user_record_to_profile_for_viewer(
-    state: &AppState,
-    u: &UserRecord,
-    viewer: Option<UserId>,
-) -> UserProfileDto {
+pub fn user_record_to_profile_for_viewer(state: &AppState, u: &UserRecord, viewer: Option<UserId>) -> UserProfileDto {
     crate::routes::privacy::redact_user_profile_for_viewer(state, u, viewer)
 }
 
@@ -180,18 +149,10 @@ pub fn issue_persistent_session(
     device_name: &str,
 ) -> gpui_telegram_proto::contracts::AuthResponse {
     let created_at = chrono::DateTime::from_timestamp_millis(user.created_at_ms).unwrap_or_else(chrono::Utc::now);
-    let username = user
-        .username
-        .clone()
-        .unwrap_or_else(|| format!("user_{}", user.user_id.0));
+    let username = user.username.clone().unwrap_or_else(|| format!("user_{}", user.user_id.0));
     let account_gen = user.account_generation.max(1);
     let ttl_secs = 30 * 24 * 3600u64;
-    let auth_version = state
-        .db
-        .get_user_split_key_auth_by_id(user.user_id)
-        .ok()
-        .flatten()
-        .map(|r| r.auth_version)
+    let auth_version = state.db.get_user_split_key_auth_by_id(user.user_id).ok().flatten().map(|r| r.auth_version)
         .unwrap_or(1);
 
     if let Ok((sess_rec, token)) = state.session_store.issue_session(

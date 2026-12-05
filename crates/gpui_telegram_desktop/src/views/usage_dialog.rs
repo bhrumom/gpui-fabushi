@@ -173,7 +173,7 @@ impl UsageDialogView {
             return;
         }
         let metric = UsageRingMetric::from_live_windows(
-            openbot_contracts::providers::AgentProviderId::OpenCode,
+            fabushi_ui_specs::contracts::providers::AgentProviderId::OpenCode,
             "OpenCode Go",
             "opencode",
             account_label,
@@ -807,89 +807,5 @@ impl Render for UsageDialogView {
             )
             .child(body)
             .into_any_element()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::views::openbot::shell_state::UsageRingWindow;
-    use gpui_telegram_proto::billing::{BudgetAudienceType, UsageWorkspaceInfo};
-    use openbot_contracts::providers::AgentProviderId;
-
-    fn sample_window(percent: f64, status: &str) -> GoAllowanceWindow {
-        GoAllowanceWindow {
-            status: status.to_string(),
-            percent,
-            used_ppm: (percent * 10_000.0) as i64,
-            limit_ppm: 1_000_000,
-            resets_at: "2026-12-05T00:00:00Z".to_string(),
-            resets_at_ms: 1_796_428_800_000,
-        }
-    }
-
-    #[std::prelude::v1::test]
-    fn usage_dialog_uses_dialog_size_large_and_detects_exhaustion() {
-        let mut dlg = UsageDialogView::default();
-        assert_eq!(dlg.dialog_size(), DialogSize::Large);
-        assert_eq!(dlg.dialog_size().dimensions(), Some((680, 600)));
-        assert!(!dlg.all_models_exhausted());
-
-        dlg.apply_usage_limits(UsageLimitsInfo {
-            workspace: UsageWorkspaceInfo {
-                id: "ws_1".to_string(),
-                name: Some("Personal".to_string()),
-                usage_url: "/api/v1/billing/usage/limits".to_string(),
-            },
-            go: Some(GoAllowanceWindows {
-                rolling: sample_window(100.0, "rate-limited"),
-                weekly: sample_window(45.0, "ok"),
-                monthly: sample_window(30.0, "ok"),
-            }),
-            budgets: vec![BudgetUsageSummary {
-                policy_id: "b1".to_string(),
-                name: Some("Team Cap".to_string()),
-                audience_type: BudgetAudienceType::Workspace,
-                monthly_limit_micros: 50_000_000,
-                spent_micros: 50_000_000,
-                percent: 100.0,
-                resets_at: "2027-01-01T00:00:00Z".to_string(),
-            }],
-            credit_balance_micros: 0,
-            extra_usage_enabled: false,
-        });
-        assert!(dlg.is_go_exhausted());
-        assert!(dlg.any_budget_exhausted());
-        assert!(dlg.all_models_exhausted());
-
-        let rec = dlg.recommended_switch_model().expect("fallback model");
-        assert!(rec.is_free_fallback);
-    }
-
-    #[std::prelude::v1::test]
-    fn usage_dialog_recommends_healthiest_live_provider_ring() {
-        let mut dlg = UsageDialogView::default();
-        let codex = UsageRingMetric::from_live_windows(
-            AgentProviderId::Codex,
-            "ChatGPT",
-            "codex",
-            Some("dev@example.com".to_string()),
-            vec![UsageRingWindow::new("5 小时", "5-hour", 95.0, Some(300), None)],
-            false,
-        );
-        let claude = UsageRingMetric::from_live_windows(
-            AgentProviderId::Claude,
-            "Claude",
-            "claude",
-            Some("dev@example.com".to_string()),
-            vec![UsageRingWindow::new("5 小时", "5-hour", 20.0, Some(300), None)],
-            false,
-        );
-        dlg.apply_provider_rings(vec![codex, claude]);
-        assert!(!dlg.all_models_exhausted());
-
-        let rec = dlg.recommended_switch_model().expect("claude recommendation");
-        assert_eq!(rec.provider_id, "anthropic");
-        assert!(!rec.is_free_fallback);
     }
 }

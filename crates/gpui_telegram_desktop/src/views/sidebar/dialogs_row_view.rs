@@ -30,8 +30,8 @@ use crate::views::sidebar::ui::dialogs_message_view::{
 };
 use crate::views::sidebar::ui::dialogs_pill::DialogsPillUi;
 use crate::views::sidebar::ui::dialogs_topics_view::DialogsTopicsViewUi;
-use openbot_contracts::avatar::{AgentStepActivity, AvatarMood, BloubShape};
-use openbot_contracts::channels::ChannelMember;
+use fabushi_ui_specs::contracts::avatar::{AgentStepActivity, AvatarMood, BloubShape};
+use fabushi_ui_specs::contracts::channels::ChannelMember;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarContextAction {
@@ -906,15 +906,15 @@ fn render_openbot_bot_avatar(
         } else {
             source_id.trim()
         };
-        let flat_seed = if openbot_contracts::avatar::avatar_style_for_seed(base_seed)
-            == openbot_contracts::avatar::AvatarStyle::Flat
+        let flat_seed = if fabushi_ui_specs::contracts::avatar::avatar_style_for_seed(base_seed)
+            == fabushi_ui_specs::contracts::avatar::AvatarStyle::Flat
         {
             base_seed.to_string()
         } else {
             format!("{base_seed}:flat:0")
         };
         let auto_hex = if parsed.color_hex.is_none() && parsed.hue.is_none() {
-            Some(openbot_contracts::avatar::bloub_avatar_profile(base_seed, None, None).color)
+            Some(fabushi_ui_specs::contracts::avatar::bloub_avatar_profile(base_seed, None, None).color)
         } else {
             None
         };

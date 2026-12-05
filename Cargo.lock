@@ -2318,30 +2318,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
-name = "e2e_magpie_gateway"
-version = "2.2.7"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "chrono",
- "futures",
- "gpui_telegram_agent",
- "gpui_telegram_client",
- "gpui_telegram_server",
- "gpui_telegram_test_harness",
- "magpie_gateway",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-tungstenite 0.24.0",
- "tower",
- "tower-http",
- "uuid",
-]
-
-[[package]]
 name = "e2e_suite"
 version = "2.2.7"
 dependencies = [
@@ -2698,6 +2674,7 @@ dependencies = [
  "chacha20poly1305",
  "chrono",
  "ed25519-dalek",
+ "flate2",
  "fs2",
  "futures",
  "getrandom 0.2.17",
@@ -2717,6 +2694,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "subtle",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2727,6 +2705,7 @@ dependencies = [
  "url",
  "uuid",
  "zeroize",
+ "zip",
 ]
 
 [[package]]
@@ -2826,11 +2805,14 @@ dependencies = [
  "chrono",
  "image",
  "notify",
- "openbot_contracts",
  "parking_lot",
+ "regex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
+ "thiserror 2.0.21",
+ "unicode-normalization",
  "uuid",
 ]
 
@@ -3664,7 +3646,6 @@ dependencies = [
  "hkdf",
  "image",
  "libc",
- "magpie_gateway",
  "mahayana-host-protocol",
  "mahayana-host-runtime",
  "mahayana-node-agent-coordinator",
@@ -3740,7 +3721,6 @@ dependencies = [
  "mahayana-node-agent-coordinator",
  "md-5",
  "opencode_core",
- "orca_core",
  "parking_lot",
  "pbkdf2",
  "reqwest",
@@ -3760,21 +3740,6 @@ dependencies = [
  "zeroize",
  "zip",
  "zstd",
-]
-
-[[package]]
-name = "gpui_telegram_coding"
-version = "2.2.7"
-dependencies = [
- "fabushi_harness",
- "gpui_telegram_core",
- "gpui_telegram_proto",
- "parking_lot",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -3839,20 +3804,15 @@ dependencies = [
  "gpui",
  "gpui_telegram_agent",
  "gpui_telegram_client",
- "gpui_telegram_coding",
  "gpui_telegram_community",
  "gpui_telegram_core",
  "gpui_telegram_media",
  "gpui_telegram_proto",
  "gpui_telegram_webrtc",
  "image",
- "magpie_gateway",
  "mahayana-host-runtime",
  "mahayana-node-agent-coordinator",
  "objc",
- "openbot_contracts",
- "openbot_runtime",
- "openbot_storage",
  "opencode_core",
  "p256",
  "parking_lot",
@@ -3895,7 +3855,6 @@ dependencies = [
  "gpui_telegram_core",
  "mahayana-host-runtime",
  "mahayana-node-agent-coordinator",
- "orca_core",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3935,12 +3894,8 @@ dependencies = [
  "gpui_telegram_webrtc",
  "hkdf",
  "hmac",
- "magpie_gateway",
  "mahayana-host-runtime",
  "mahayana-node-agent-coordinator",
- "orca_bots",
- "orca_core",
- "orca_ide",
  "p256",
  "parking_lot",
  "reqwest",
@@ -5087,13 +5042,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c41e0c4fef86961ac6d6f8a82609f55f31b05e4fce149ac5710e439df7619ba4"
 
 [[package]]
-name = "magpie_gateway"
-version = "2.2.7"
-dependencies = [
- "fabushi_harness",
-]
-
-[[package]]
 name = "mahayana-computer"
 version = "0.1.0"
 dependencies = [
@@ -6079,92 +6027,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "openbot_contracts"
-version = "2.2.7"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "chrono-tz",
- "hex",
- "hmac",
- "percent-encoding",
- "regex",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "unicode-normalization",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "openbot_runtime"
-version = "2.2.7"
-dependencies = [
- "anyhow",
- "argon2",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bot-browser",
- "chacha20poly1305",
- "chrono",
- "chrono-tz",
- "fabushi_harness",
- "flate2",
- "futures",
- "getrandom 0.2.17",
- "gpui_telegram_coding",
- "gpui_telegram_core",
- "hex",
- "hkdf",
- "hmac",
- "image",
- "libc",
- "magpie_gateway",
- "openbot_contracts",
- "openbot_storage",
- "parking_lot",
- "percent-encoding",
- "regex",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
- "tar",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "unicode-normalization",
- "url",
- "uuid",
- "zeroize",
- "zip",
-]
-
-[[package]]
-name = "openbot_storage"
-version = "2.2.7"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "openbot_contracts",
- "parking_lot",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "uuid",
-]
-
-[[package]]
 name = "opencode_core"
 version = "2.2.7"
 dependencies = [
@@ -6186,90 +6048,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
-name = "orca_bots"
-version = "2.2.7"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "chrono",
- "fabushi_harness",
- "futures-util",
- "getrandom 0.2.17",
- "hex",
- "hmac",
- "http",
- "orca_core",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "url",
- "uuid",
- "zip",
-]
-
-[[package]]
-name = "orca_core"
-version = "2.2.7"
-dependencies = [
- "base64 0.22.1",
- "browser-policy",
- "chacha20poly1305",
- "chrono",
- "ed25519-dalek",
- "getrandom 0.2.17",
- "hex",
- "hkdf",
- "hmac",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "url",
- "uuid",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
 name = "orca_ide"
 version = "2.2.7"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "bytes",
- "chrono",
- "fabushi_harness",
- "getrandom 0.2.17",
- "hex",
- "http",
- "keyring",
- "orca_bots",
- "orca_core",
- "parking_lot",
- "regex",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
- "subtle",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "uuid",
- "walkdir",
- "zeroize",
-]
 
 [[package]]
 name = "ordered-stream"

@@ -12,9 +12,7 @@ pub struct SyncDifferenceService {
 }
 
 impl SyncDifferenceService {
-    pub fn new(db: Arc<ServerDatabase>) -> Self {
-        Self { db }
-    }
+    pub fn new(db: Arc<ServerDatabase>) -> Self { Self { db } }
 
     /// Evaluates difference between client's requested PTS and current server journal state.
     pub fn get_difference(&self, req: &SyncGetDifferenceRequest) -> Result<SyncGetDifferenceResponse> {
@@ -26,9 +24,7 @@ impl SyncDifferenceService {
         &self,
         req: &SyncGetDifferenceRequest,
         viewer_id: gpui_telegram_core::types::UserId,
-    ) -> Result<SyncGetDifferenceResponse> {
-        self.get_difference_impl(req, Some(viewer_id))
-    }
+    ) -> Result<SyncGetDifferenceResponse> { self.get_difference_impl(req, Some(viewer_id)) }
 
     fn get_difference_impl(
         &self,
@@ -74,8 +70,7 @@ impl SyncDifferenceService {
         };
 
         let raw_rows = self.db.pool().with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT pts, pts_count, date_ms, event_type, payload_json
                     FROM pts_updates
@@ -83,24 +78,19 @@ impl SyncDifferenceService {
                     ORDER BY pts ASC
                     LIMIT ?3
                     "#,
-                )
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
 
-            let rows = stmt
-                .query_map(params![req.chat_id.0, req.pts as i64, limit as i64], |row| {
+            let rows = stmt.query_map(params![req.chat_id.0, req.pts as i64, limit as i64], |row| {
                     let pts: i64 = row.get(0)?;
                     let pts_count: i64 = row.get(1)?;
                     let date_ms: i64 = row.get(2)?;
                     let _event_type: String = row.get(3)?;
                     let payload_json: String = row.get(4)?;
                     Ok((pts as u64, pts_count as u32, date_ms, payload_json))
-                })
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                }).map_err(|e| TelegramError::Database(e.to_string()))?;
 
             let mut list = Vec::new();
-            for r in rows {
-                list.push(r.map_err(|e| TelegramError::Database(e.to_string()))?);
-            }
+            for r in rows { list.push(r.map_err(|e| TelegramError::Database(e.to_string()))?); }
             Ok(list)
         })?;
 
@@ -120,28 +110,16 @@ impl SyncDifferenceService {
                     _ => None,
                 };
                 if let Some(mid) = maybe_mid {
-                    if self.db.is_message_hidden_for_user(vid, req.chat_id, mid).unwrap_or(false) {
-                        continue;
-                    }
+                    if self.db.is_message_hidden_for_user(vid, req.chat_id, mid).unwrap_or(false) { continue; }
                 }
             }
 
             match &event {
-                UpdateEvent::NewMessage(msg) => {
-                    new_messages.push(msg.clone());
-                }
-                other => {
-                    other_updates.push(other.clone());
-                }
+                UpdateEvent::NewMessage(msg) => { new_messages.push(msg.clone()); }
+                other => { other_updates.push(other.clone()); }
             }
 
-            pts_updates.push(PtsUpdate {
-                chat_id: req.chat_id,
-                pts,
-                pts_count,
-                event,
-                timestamp_ms: date_ms,
-            });
+            pts_updates.push(PtsUpdate { chat_id: req.chat_id, pts, pts_count, event, timestamp_ms: date_ms, });
         }
 
         let new_pts = last_seen_pts;

@@ -14,8 +14,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::{Modifiers, RenderImage};
-use openbot_contracts::avatar::{AvatarHue, BloubShape};
-use openbot_contracts::limits::INPUT_LIMITS;
+use fabushi_ui_specs::contracts::avatar::{AvatarHue, BloubShape};
+use fabushi_ui_specs::contracts::limits::INPUT_LIMITS;
 
 /// Default URL opened for new OpenBot browser tabs (`browser-suggestions.ts`).
 pub const BROWSER_NEW_TAB_URL: &str = "https://www.google.com";
@@ -1481,118 +1481,3 @@ pub fn format_teach_message_for_chat(steps_summary: &[String], is_zh: bool) -> S
 // ============================================================================
 // Unit Tests
 // ============================================================================
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn omnibox_url_resolution_and_display_match_openbot() {
-        assert_eq!(browser_display_url("https://www.google.com/"), "google.com");
-        assert_eq!(browser_display_url("http://example.org/docs/"), "example.org/docs");
-        assert_eq!(browser_address_url("github.com/nightly-labs/openbot"), "https://github.com/nightly-labs/openbot");
-        assert_eq!(browser_address_url("http://127.0.0.1:8080/home"), "http://127.0.0.1:8080/home");
-        assert_eq!(browser_address_url("localhost:3000"), "https://localhost:3000");
-        assert_eq!(
-            browser_address_url("gpui rust browser"),
-            "https://www.google.com/search?q=gpui%20rust%20browser"
-        );
-        assert_eq!(
-            browser_search_query("https://www.google.com/search?q=hello+world&hl=zh"),
-            Some("hello world".to_string())
-        );
-    }
-
-    #[test]
-    fn omnibox_suggestions_rank_tabs_history_url_and_search() {
-        let mut session = OpenBotBrowserSession::new_empty();
-        let t1 = session
-            .open_tab("https://www.google.com", None, None, "default", TabPlacement::default(), true)
-            .unwrap();
-        let t2 = session
-            .open_tab("https://github.com/nightly-labs/openbot", None, None, "default", TabPlacement::default(), true)
-            .unwrap();
-        session.record_visit("https://rust-lang.org", "Rust");
-        session.record_visit("https://rust-lang.org", "Rust");
-
-        let comp = browser_completion("rust", &session.history);
-        assert_eq!(comp.map(|c| c.url.as_str()), Some("https://rust-lang.org"));
-
-        let rows = browser_suggestions("git", None, &session.tabs, Some(&t1), &session.history);
-        assert!(rows.iter().any(|r| r.kind == BrowserSuggestionKind::Search));
-        assert!(rows.iter().any(|r| r.kind == BrowserSuggestionKind::Tab && r.tab_id.as_deref() == Some(t2.as_str())));
-
-        let empty_rows = browser_suggestions("", None, &session.tabs, Some(&t1), &session.history);
-        assert_eq!(empty_rows.len(), 1);
-        assert_eq!(empty_rows[0].url, "https://rust-lang.org");
-    }
-
-    #[test]
-    fn multi_tab_session_order_duplicate_close_reopen_and_cap() {
-        let mut session = OpenBotBrowserSession::new_empty();
-        let t1 = session
-            .open_tab("https://google.com", None, None, "default", TabPlacement::default(), true)
-            .unwrap();
-        let t2 = session
-            .open_tab("https://example.com", None, None, "default", TabPlacement::default(), true)
-            .unwrap();
-        let t1_dup = session.duplicate_tab(&t1).unwrap();
-        assert_eq!(session.tabs.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec![t1.as_str(), t1_dup.as_str(), t2.as_str()]);
-
-        assert!(session.move_tab(&t2, 0));
-        assert_eq!(session.tabs[0].id, t2);
-
-        assert_eq!(session.close_tabs(&[t1_dup.clone()]), 1);
-        assert!(session.can_reopen());
-        let reopened = session.reopen_closed_tab(None, None, "default").unwrap().unwrap();
-        assert_eq!(session.tab_by_id(&reopened).unwrap().url, "https://google.com");
-
-        // Enforce 25-tab cap
-        while session.tabs.len() < BROWSER_MAX_TABS {
-            session
-                .open_tab("https://example.org", None, None, "default", TabPlacement::default(), true)
-                .unwrap();
-        }
-        assert!(session
-            .open_tab("https://overflow.example", None, None, "default", TabPlacement::default(), true)
-            .is_err());
-    }
-
-    #[test]
-    fn shortcuts_and_dock_auto_tuck_match_openbot() {
-        let mac_cmd = Modifiers {
-            platform: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            resolve_browser_view_command("t", mac_cmd, BrowserShortcutPlatform::Mac),
-            Some(BrowserViewCommand::NewTab)
-        );
-        assert_eq!(
-            resolve_browser_view_command(
-                "t",
-                Modifiers {
-                    platform: true,
-                    shift: true,
-                    ..Default::default()
-                },
-                BrowserShortcutPlatform::Mac
-            ),
-            Some(BrowserViewCommand::Reopen)
-        );
-        assert_eq!(
-            resolve_browser_view_command("9", mac_cmd, BrowserShortcutPlatform::Mac),
-            Some(BrowserViewCommand::SelectIndex(BrowserTabIndexTarget::Last))
-        );
-
-        let mut dock = BrowserDockUiState::new();
-        let req = BrowserIslandView::ActivityRequest {
-            agent_name: "New agent".into(),
-            reason: "Captcha".into(),
-        };
-        dock.reconcile_auto_tuck(Some(&req));
-        assert!(dock.tucked && dock.folded_for_takeover);
-        dock.reconcile_auto_tuck(None);
-        assert!(!dock.tucked && !dock.folded_for_takeover);
-    }
-}

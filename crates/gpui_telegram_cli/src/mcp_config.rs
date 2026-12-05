@@ -40,24 +40,18 @@ impl McpClientTarget {
 pub fn normalize_mcp_url(raw: Option<&str>, server_url: &str, server_explicit: bool) -> String {
     if let Some(explicit) = raw.map(str::trim).filter(|s| !s.is_empty()) {
         let trimmed = explicit.trim_end_matches('/');
-        if trimmed.ends_with("/mcp") {
-            return trimmed.to_string();
-        }
+        if trimmed.ends_with("/mcp") { return trimmed.to_string(); }
         return format!("{trimmed}/mcp");
     }
     if server_explicit {
         let base = server_url.trim_end_matches('/');
-        if base.ends_with("/mcp") {
-            return base.to_string();
-        }
+        if base.ends_with("/mcp") { return base.to_string(); }
         return format!("{base}/mcp");
     }
     if let Ok(env_url) = std::env::var("FABUSHI_MCP_URL") {
         let trimmed = env_url.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
-            if trimmed.ends_with("/mcp") {
-                return trimmed.to_string();
-            }
+            if trimmed.ends_with("/mcp") { return trimmed.to_string(); }
             return format!("{trimmed}/mcp");
         }
     }
@@ -70,51 +64,25 @@ pub fn build_client_config(client: McpClientTarget, mcp_url: &str) -> Value {
             "client": "antigravity",
             "config_path": "~/.gemini/antigravity/mcp_config.json",
             "auth": "OAuth 2.1 (RFC 9728 + PKCE S256)",
-            "config": {
-                "mcpServers": {
-                    "fabushi": {
-                        "serverUrl": mcp_url
-                    }
-                }
-            }
+            "config": { "mcpServers": { "fabushi": { "serverUrl": mcp_url } } }
         }),
         McpClientTarget::Claude => json!({
             "client": "claude",
             "config_path": "~/.claude.json",
             "auth": "OAuth 2.1 (RFC 9728 + PKCE S256)",
-            "config": {
-                "mcpServers": {
-                    "fabushi": {
-                        "type": "http",
-                        "url": mcp_url
-                    }
-                }
-            }
+            "config": { "mcpServers": { "fabushi": { "type": "http", "url": mcp_url } } }
         }),
         McpClientTarget::Cursor => json!({
             "client": "cursor",
             "config_path": "~/.cursor/mcp.json",
             "auth": "OAuth 2.1 (RFC 9728 + PKCE S256)",
-            "config": {
-                "mcpServers": {
-                    "fabushi": {
-                        "url": mcp_url
-                    }
-                }
-            }
+            "config": { "mcpServers": { "fabushi": { "url": mcp_url } } }
         }),
         McpClientTarget::VsCode => json!({
             "client": "vscode",
             "config_path": ".vscode/mcp.json",
             "auth": "OAuth 2.1 (RFC 9728 + PKCE S256)",
-            "config": {
-                "servers": {
-                    "fabushi": {
-                        "type": "http",
-                        "url": mcp_url
-                    }
-                }
-            }
+            "config": { "servers": { "fabushi": { "type": "http", "url": mcp_url } } }
         }),
         McpClientTarget::All => json!({
             "mcp_url": mcp_url,

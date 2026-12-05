@@ -17,16 +17,12 @@ use gpui_telegram_proto::marketplace::{
     MarketplaceConnectionDto, MarketplaceEnvPairDto, MarketplacePromptDto,
     MarketplaceSkillListingDto, MarketplaceToolSchemaDto, PublishMarketplaceAppRequest,
 };
-use crate::routes::marketplace_support::{
-    fabushi_marketplace_catalog, native_connector_real_endpoint,
-};
+use crate::routes::marketplace_support::{ fabushi_marketplace_catalog, native_connector_real_endpoint, };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::db::computer_store::{
-    decrypt_computer_secret, encrypt_computer_secret, resolve_computer_master_key,
-};
+use crate::db::computer_store::{ decrypt_computer_secret, encrypt_computer_secret, resolve_computer_master_key, };
 use crate::db::{ServerDatabase, SqliteResultExt};
 
 pub const MIGRATION_V44_MARKETPLACE_CONNECTORS: &str = r#"
@@ -171,21 +167,11 @@ fn encrypt_secret_payload(owner_user_id: u64, secret: &StoredConnectorSecret) ->
     Ok((BASE64_STANDARD.encode(ct), BASE64_STANDARD.encode(nonce)))
 }
 
-fn decrypt_secret_payload(
-    owner_user_id: u64,
-    ct_b64: &str,
-    nonce_b64: &str,
-) -> StoredConnectorSecret {
-    if ct_b64.trim().is_empty() || nonce_b64.trim().is_empty() {
-        return StoredConnectorSecret::default();
-    }
+fn decrypt_secret_payload(owner_user_id: u64, ct_b64: &str, nonce_b64: &str) -> StoredConnectorSecret {
+    if ct_b64.trim().is_empty() || nonce_b64.trim().is_empty() { return StoredConnectorSecret::default(); }
     let master = resolve_computer_master_key();
-    let Ok(ct) = BASE64_STANDARD.decode(ct_b64.trim()) else {
-        return StoredConnectorSecret::default();
-    };
-    let Ok(nonce) = BASE64_STANDARD.decode(nonce_b64.trim()) else {
-        return StoredConnectorSecret::default();
-    };
+    let Ok(ct) = BASE64_STANDARD.decode(ct_b64.trim()) else { return StoredConnectorSecret::default(); };
+    let Ok(nonce) = BASE64_STANDARD.decode(nonce_b64.trim()) else { return StoredConnectorSecret::default(); };
     let Ok(plain) = decrypt_computer_secret(&master, owner_user_id, &ct, &nonce) else {
         return StoredConnectorSecret::default();
     };
@@ -336,25 +322,16 @@ impl ServerDatabase {
                         conn.setup_kind,
                         now_ms,
                     ],
-                )
-                .map_db()?;
+                ).map_db()?;
                 apps_count += 1;
             }
 
             for plug in &catalog.plugins {
                 let args_json = serde_json::to_string(&plug.args).unwrap_or_else(|_| "[]".into());
-                let env_dtos: Vec<MarketplaceEnvPairDto> = plug
-                    .env
-                    .iter()
-                    .map(|e| MarketplaceEnvPairDto {
-                        key: e.key.clone(),
-                        value: e.value.clone(),
-                    })
-                    .collect();
+                let env_dtos: Vec<MarketplaceEnvPairDto> = plug.env.iter()
+                    .map(|e| MarketplaceEnvPairDto { key: e.key.clone(), value: e.value.clone(), }).collect();
                 let env_json = serde_json::to_string(&env_dtos).unwrap_or_else(|_| "[]".into());
-                let field_dtos: Vec<MarketplaceAuthFieldDto> = plug
-                    .auth_fields
-                    .iter()
+                let field_dtos: Vec<MarketplaceAuthFieldDto> = plug.auth_fields.iter()
                     .map(|f| MarketplaceAuthFieldDto {
                         id: f.id.clone(),
                         label: f.label.clone(),
@@ -365,21 +342,16 @@ impl ServerDatabase {
                         hint: f.hint.clone(),
                         optional: f.optional,
                         url: f.url,
-                    })
-                    .collect();
+                    }).collect();
                 let auth_fields_json =
                     serde_json::to_string(&field_dtos).unwrap_or_else(|_| "[]".into());
                 let auth_steps_json =
                     serde_json::to_string(&plug.auth_steps).unwrap_or_else(|_| "[]".into());
-                let prompt_dtos: Vec<MarketplacePromptDto> = plug
-                    .prompts
-                    .iter()
-                    .map(|p| MarketplacePromptDto {
+                let prompt_dtos: Vec<MarketplacePromptDto> = plug.prompts.iter().map(|p| MarketplacePromptDto {
                         id: p.id.clone(),
                         text: p.text.clone(),
                         zh_text: p.zh_text.clone(),
-                    })
-                    .collect();
+                    }).collect();
                 let prompts_json =
                     serde_json::to_string(&prompt_dtos).unwrap_or_else(|_| "[]".into());
 
@@ -459,8 +431,7 @@ impl ServerDatabase {
                         prompts_json,
                         now_ms,
                     ],
-                )
-                .map_db()?;
+                ).map_db()?;
                 apps_count += 1;
             }
 
@@ -499,8 +470,7 @@ impl ServerDatabase {
                         ag.version as i64,
                         now_ms,
                     ],
-                )
-                .map_db()?;
+                ).map_db()?;
                 agents_count += 1;
             }
 
@@ -535,8 +505,7 @@ impl ServerDatabase {
                         sk.skill_md,
                         now_ms,
                     ],
-                )
-                .map_db()?;
+                ).map_db()?;
                 skills_count += 1;
             }
 
@@ -550,10 +519,7 @@ impl ServerDatabase {
         query: Option<&str>,
     ) -> Result<Vec<MarketplaceAppListingDto>> {
         let cat_filter = category.map(str::trim).filter(|s| !s.is_empty());
-        let q_lower = query
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_lowercase);
+        let q_lower = query.map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
         self.pool.with_reader(|conn| {
             let sql = format!(
                 "SELECT {APP_SELECT_COLS} FROM marketplace_apps ORDER BY CASE kind WHEN 'connector' THEN 0 WHEN 'custom_published' THEN 1 ELSE 2 END, rowid ASC"
@@ -561,14 +527,8 @@ impl ServerDatabase {
             let mut stmt = conn.prepare(&sql).map_db()?;
             let rows = stmt.query_map([], row_to_app_listing).map_db()?;
             let all = rows.collect::<std::result::Result<Vec<_>, _>>().map_db()?;
-            Ok(all
-                .into_iter()
-                .filter(|item| {
-                    if let Some(cat) = cat_filter {
-                        if !item.category.eq_ignore_ascii_case(cat) {
-                            return false;
-                        }
-                    }
+            Ok(all.into_iter().filter(|item| {
+                    if let Some(cat) = cat_filter { if !item.category.eq_ignore_ascii_case(cat) { return false; } }
                     if let Some(ref q) = q_lower {
                         let hay = format!(
                             "{} {} {} {} {} {}",
@@ -578,15 +538,11 @@ impl ServerDatabase {
                             item.zh_tagline.as_deref().unwrap_or(""),
                             item.description,
                             item.creator_name
-                        )
-                        .to_lowercase();
-                        if !hay.contains(q.as_str()) {
-                            return false;
-                        }
+                        ).to_lowercase();
+                        if !hay.contains(q.as_str()) { return false; }
                     }
                     true
-                })
-                .collect())
+                }).collect())
         })
     }
 
@@ -596,9 +552,7 @@ impl ServerDatabase {
             let sql = format!(
                 "SELECT {APP_SELECT_COLS} FROM marketplace_apps WHERE app_id = ?1 OR slug = ?1 COLLATE NOCASE LIMIT 1"
             );
-            conn.query_row(&sql, params![needle], row_to_app_listing)
-                .optional()
-                .map_db()
+            conn.query_row(&sql, params![needle], row_to_app_listing).optional().map_db()
         })
     }
 
@@ -612,39 +566,19 @@ impl ServerDatabase {
     ) -> Result<MarketplaceAppListingDto> {
         let name = req.name.trim();
         if name.is_empty() || name.len() > 80 {
-            return Err(TelegramError::Validation(
-                "Connector name must be 1..=80 characters.".into(),
-            ));
+            return Err(TelegramError::Validation("Connector name must be 1..=80 characters.".into(),));
         }
-        let raw_slug = req
-            .slug
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(name);
+        let raw_slug = req.slug.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(name);
         let slug = sanitize_slug(raw_slug);
         if slug.is_empty() {
-            return Err(TelegramError::Validation(
-                "Connector slug must contain alphanumeric characters.".into(),
-            ));
+            return Err(TelegramError::Validation("Connector slug must contain alphanumeric characters.".into(),));
         }
         let transport = req.transport.trim().to_ascii_lowercase();
         if transport != "http" && transport != "stdio" {
-            return Err(TelegramError::Validation(
-                "transport must be 'http' or 'stdio'.".into(),
-            ));
+            return Err(TelegramError::Validation("transport must be 'http' or 'stdio'.".into(),));
         }
-        let url = req
-            .url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let command = req
-            .command
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let url = req.url.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let command = req.command.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         if transport == "http" {
             let Some(ref u) = url else {
                 return Err(TelegramError::Validation(
@@ -657,9 +591,7 @@ impl ServerDatabase {
                 ));
             }
         } else if command.is_none() {
-            return Err(TelegramError::Validation(
-                "STDIO MCP connector requires a command executable.".into(),
-            ));
+            return Err(TelegramError::Validation("STDIO MCP connector requires a command executable.".into(),));
         }
 
         let app_id = format!("published:{slug}");
@@ -669,34 +601,15 @@ impl ServerDatabase {
         } else {
             tagline.to_string()
         };
-        let description_final = req
-            .description
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| tagline_final.clone());
-        let category = req
-            .category
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let description_final = req.description.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            .map(str::to_string).unwrap_or_else(|| tagline_final.clone());
+        let category = req.category.as_deref().map(str::trim).filter(|s| !s.is_empty())
             .unwrap_or("other")
             .to_ascii_lowercase();
-        let brand_hex = req
-            .brand_hex
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| s.starts_with('#') && (s.len() == 7 || s.len() == 4))
-            .unwrap_or("#3F3F46")
-            .to_string();
-        let auth_kind = req
-            .auth_kind
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| matches!(*s, "open" | "key" | "link" | "local"))
-            .unwrap_or("open")
-            .to_string();
+        let brand_hex = req.brand_hex.as_deref().map(str::trim)
+            .filter(|s| s.starts_with('#') && (s.len() == 7 || s.len() == 4)).unwrap_or("#3F3F46").to_string();
+        let auth_kind = req.auth_kind.as_deref().map(str::trim)
+            .filter(|s| matches!(*s, "open" | "key" | "link" | "local")).unwrap_or("open").to_string();
         let args_json = serde_json::to_string(&req.args).unwrap_or_else(|_| "[]".into());
         let env_json = serde_json::to_string(&req.env).unwrap_or_else(|_| "[]".into());
         let auth_fields_json =
@@ -759,8 +672,7 @@ impl ServerDatabase {
                     publisher_user_id.0 as i64,
                     now_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })?;
 
@@ -774,29 +686,22 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE marketplace_apps SET install_count = install_count + 1 WHERE app_id = ?1 OR slug = ?1 COLLATE NOCASE",
                 params![app_id],
-            )
-            .map_db()?;
-            let count: Option<i64> = conn
-                .query_row(
+            ).map_db()?;
+            let count: Option<i64> = conn.query_row(
                     "SELECT install_count FROM marketplace_apps WHERE app_id = ?1 OR slug = ?1 COLLATE NOCASE LIMIT 1",
                     params![app_id],
                     |r| r.get(0),
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
             Ok(count.unwrap_or(0).max(0) as u64)
         })
     }
 
     pub fn list_marketplace_agents(&self) -> Result<Vec<MarketplaceAgentListingDto>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     "SELECT slug, name, title, description, category, creator_name, avatar_hue, skills_json, verified, featured, version, install_count FROM marketplace_agents ORDER BY rowid ASC",
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map([], |r| {
+                ).map_db()?;
+            let rows = stmt.query_map([], |r| {
                     let skills_json: String = r.get(7)?;
                     Ok(MarketplaceAgentListingDto {
                         slug: r.get(0)?,
@@ -812,8 +717,7 @@ impl ServerDatabase {
                         version: r.get::<_, i64>(10)?.max(1) as u32,
                         install_count: r.get::<_, i64>(11)?.max(0) as u64,
                     })
-                })
-                .map_db()?;
+                }).map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
     }
@@ -823,29 +727,22 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE marketplace_agents SET install_count = install_count + 1 WHERE slug = ?1 COLLATE NOCASE",
                 params![slug],
-            )
-            .map_db()?;
-            let count: Option<i64> = conn
-                .query_row(
+            ).map_db()?;
+            let count: Option<i64> = conn.query_row(
                     "SELECT install_count FROM marketplace_agents WHERE slug = ?1 COLLATE NOCASE LIMIT 1",
                     params![slug],
                     |r| r.get(0),
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
             Ok(count.unwrap_or(0).max(0) as u64)
         })
     }
 
     pub fn list_marketplace_skills(&self) -> Result<Vec<MarketplaceSkillListingDto>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     "SELECT slug, name, description, category, creator_name, source, verified, featured, version, install_count, skill_md FROM marketplace_skills ORDER BY rowid ASC",
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map([], |r| {
+                ).map_db()?;
+            let rows = stmt.query_map([], |r| {
                     Ok(MarketplaceSkillListingDto {
                         slug: r.get(0)?,
                         name: r.get(1)?,
@@ -859,8 +756,7 @@ impl ServerDatabase {
                         install_count: r.get::<_, i64>(9)?.max(0) as u64,
                         skill_md: r.get(10)?,
                     })
-                })
-                .map_db()?;
+                }).map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
     }
@@ -870,16 +766,12 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE marketplace_skills SET install_count = install_count + 1 WHERE slug = ?1 COLLATE NOCASE",
                 params![slug],
-            )
-            .map_db()?;
-            let count: Option<i64> = conn
-                .query_row(
+            ).map_db()?;
+            let count: Option<i64> = conn.query_row(
                     "SELECT install_count FROM marketplace_skills WHERE slug = ?1 COLLATE NOCASE LIMIT 1",
                     params![slug],
                     |r| r.get(0),
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
             Ok(count.unwrap_or(0).max(0) as u64)
         })
     }
@@ -948,8 +840,7 @@ impl ServerDatabase {
                     now_ms,
                     verified_at_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })?;
 
@@ -970,19 +861,12 @@ impl ServerDatabase {
         })
     }
 
-    pub fn list_marketplace_user_connections(
-        &self,
-        user_id: UserId,
-    ) -> Result<Vec<MarketplaceConnectionDto>> {
+    pub fn list_marketplace_user_connections(&self, user_id: UserId) -> Result<Vec<MarketplaceConnectionDto>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     "SELECT app_id, kind, name, status, account_label, endpoint, transport, mcp_server_id, metadata_json, discovered_tools_json, last_error, connected_at_ms, verified_at_ms FROM marketplace_user_connections WHERE user_id = ?1 ORDER BY updated_at_ms DESC",
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map(params![user_id.0 as i64], row_to_connection_dto)
-                .map_db()?;
+                ).map_db()?;
+            let rows = stmt.query_map(params![user_id.0 as i64], row_to_connection_dto).map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
     }
@@ -1001,15 +885,9 @@ impl ServerDatabase {
                     let ct: String = r.get(13)?;
                     let nonce: String = r.get(14)?;
                     let secret = decrypt_secret_payload(user_id.0, &ct, &nonce);
-                    Ok(HydratedMarketplaceConnection {
-                        user_id: user_id.0,
-                        dto,
-                        secret,
-                    })
+                    Ok(HydratedMarketplaceConnection { user_id: user_id.0, dto, secret, })
                 },
-            )
-            .optional()
-            .map_db()
+            ).optional().map_db()
         })
     }
 
@@ -1024,109 +902,52 @@ impl ServerDatabase {
     ) -> Result<Option<MarketplaceConnectionDto>> {
         let now_ms = Utc::now().timestamp_millis();
         self.pool.with_writer(|conn| {
-            let changed = conn
-                .execute(
+            let changed = conn.execute(
                     "UPDATE marketplace_user_connections SET status = ?1, last_error = ?2, updated_at_ms = ?3 WHERE user_id = ?4 AND app_id = ?5",
                     params![status, last_error, now_ms, user_id.0 as i64, app_id],
-                )
-                .map_db()?;
-            if changed == 0 {
-                return Ok(None);
-            }
+                ).map_db()?;
+            if changed == 0 { return Ok(None); }
             conn.query_row(
                 "SELECT app_id, kind, name, status, account_label, endpoint, transport, mcp_server_id, metadata_json, discovered_tools_json, last_error, connected_at_ms, verified_at_ms FROM marketplace_user_connections WHERE user_id = ?1 AND app_id = ?2 LIMIT 1",
                 params![user_id.0 as i64, app_id],
                 row_to_connection_dto,
-            )
-            .optional()
-            .map_db()
+            ).optional().map_db()
         })
     }
 
-    pub fn list_all_active_marketplace_connections_with_secrets(
-        &self,
-    ) -> Result<Vec<HydratedMarketplaceConnection>> {
-        self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT app_id, kind, name, status, account_label, endpoint, transport, mcp_server_id, metadata_json, discovered_tools_json, last_error, connected_at_ms, verified_at_ms, credentials_enc_b64, credentials_nonce_b64, user_id FROM marketplace_user_connections WHERE status = 'connected' ORDER BY updated_at_ms ASC",
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map([], |r| {
-                    let dto = row_to_connection_dto(r)?;
-                    let ct: String = r.get(13)?;
-                    let nonce: String = r.get(14)?;
-                    let uid: i64 = r.get(15)?;
-                    let u = uid.max(0) as u64;
-                    let secret = decrypt_secret_payload(u, &ct, &nonce);
-                    Ok(HydratedMarketplaceConnection {
-                        user_id: u,
-                        dto,
-                        secret,
-                    })
-                })
-                .map_db()?;
-            rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
-        })
-    }
 
     /// Lists all persisted marketplace connections (including `needs_reauth`, `needs_sign_in`, and
     /// `error` states) so server boot hydration exposes unhealthy connectors to AI diagnostics too.
-    pub fn list_all_marketplace_connections_with_secrets(
-        &self,
-    ) -> Result<Vec<HydratedMarketplaceConnection>> {
+    pub fn list_all_marketplace_connections_with_secrets(&self,) -> Result<Vec<HydratedMarketplaceConnection>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     "SELECT app_id, kind, name, status, account_label, endpoint, transport, mcp_server_id, metadata_json, discovered_tools_json, last_error, connected_at_ms, verified_at_ms, credentials_enc_b64, credentials_nonce_b64, user_id FROM marketplace_user_connections ORDER BY updated_at_ms ASC",
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map([], |r| {
+                ).map_db()?;
+            let rows = stmt.query_map([], |r| {
                     let dto = row_to_connection_dto(r)?;
                     let ct: String = r.get(13)?;
                     let nonce: String = r.get(14)?;
                     let uid: i64 = r.get(15)?;
                     let u = uid.max(0) as u64;
                     let secret = decrypt_secret_payload(u, &ct, &nonce);
-                    Ok(HydratedMarketplaceConnection {
-                        user_id: u,
-                        dto,
-                        secret,
-                    })
-                })
-                .map_db()?;
+                    Ok(HydratedMarketplaceConnection { user_id: u, dto, secret, })
+                }).map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
     }
 
-    pub fn delete_marketplace_user_connection(
-        &self,
-        user_id: UserId,
-        app_id: &str,
-    ) -> Result<Option<String>> {
+    pub fn delete_marketplace_user_connection(&self, user_id: UserId, app_id: &str) -> Result<Option<String>> {
         self.pool.with_writer(|conn| {
-            let mcp_server_id: Option<String> = conn
-                .query_row(
+            let mcp_server_id: Option<String> = conn.query_row(
                     "SELECT mcp_server_id FROM marketplace_user_connections WHERE user_id = ?1 AND app_id = ?2",
                     params![user_id.0 as i64, app_id],
                     |r| r.get(0),
-                )
-                .optional()
-                .map_db()?
-                .flatten();
-            let removed = conn
-                .execute(
+                ).optional().map_db()?.flatten();
+            let removed = conn.execute(
                     "DELETE FROM marketplace_user_connections WHERE user_id = ?1 AND app_id = ?2",
                     params![user_id.0 as i64, app_id],
-                )
-                .map_db()?;
-            if removed > 0 {
-                Ok(Some(mcp_server_id.unwrap_or_default()))
-            } else {
-                Ok(None)
-            }
+                ).map_db()?;
+            if removed > 0 { Ok(Some(mcp_server_id.unwrap_or_default())) } else { Ok(None) }
         })
     }
 }

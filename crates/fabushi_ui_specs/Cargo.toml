@@ -9,7 +9,10 @@ name = "fabushi_ui_specs"
 path = "src/lib.rs"
 
 [dependencies]
-openbot_contracts = { workspace = true }
+thiserror = { workspace = true }
+regex = "1"
+sha2 = { workspace = true }
+unicode-normalization = "0.1"
 image = { workspace = true, features = ["gif"] }
 base64 = { workspace = true }
 serde = { workspace = true }

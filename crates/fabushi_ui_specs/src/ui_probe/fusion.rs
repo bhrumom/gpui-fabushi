@@ -1,6 +1,6 @@
 //! Pure-Rust dual-surface fusion snapshot and routing invariants (zero GPUI dependency).
 
-use openbot_contracts::avatar::bloub_avatar_profile;
+use crate::contracts::avatar::bloub_avatar_profile;
 use serde::{Deserialize, Serialize};
 
 pub const TELEGRAM_CMD_1_TO_9_DESTINATIONS: [&str; 9] = [

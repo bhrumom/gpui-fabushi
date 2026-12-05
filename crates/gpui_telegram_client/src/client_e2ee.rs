@@ -26,21 +26,7 @@ impl TelegramClient {
     ) -> impl std::future::Future<
         Output = Result<(Option<EncryptedEnvelope>, EncryptedEnvelope), E2eeError>,
     > + Send
-           + 'a {
-        self.e2ee
-            .encrypt_group(chat_id, member_user_ids, plaintext)
-    }
+           + 'a { self.e2ee.encrypt_group(chat_id, member_user_ids, plaintext) }
 
-    pub fn e2ee_decrypt_envelope(&self, envelope: &EncryptedEnvelope) -> Result<Vec<u8>, E2eeError> {
-        self.e2ee.decrypt_envelope(envelope)
-    }
 
-    pub fn e2ee_safety_fingerprint(
-        &self,
-        remote_identity_key_b64: &str,
-    ) -> Result<String, E2eeError> {
-        let id = self.e2ee.identity()?;
-        let remote = crate::e2ee::keys::b64_decode_32(remote_identity_key_b64)?;
-        Ok(compute_safety_number_emojis(&id.x25519_pub, &remote))
-    }
 }

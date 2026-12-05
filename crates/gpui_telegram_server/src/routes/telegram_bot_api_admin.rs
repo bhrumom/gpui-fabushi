@@ -39,11 +39,7 @@ pub(crate) fn role_to_tg_status(role: &str) -> &'static str {
     }
 }
 
-pub(crate) fn tg_chat_member_json(
-    user: &UserRecord,
-    member: Option<&ChatMemberRecord>,
-    is_creator: bool,
-) -> Value {
+pub(crate) fn tg_chat_member_json(user: &UserRecord, member: Option<&ChatMemberRecord>, is_creator: bool) -> Value {
     let status = if is_creator {
         "creator"
     } else if let Some(m) = member {
@@ -56,14 +52,9 @@ pub(crate) fn tg_chat_member_json(
     obj.insert("user".into(), tg_user_json(user));
     if let Some(m) = member {
         if matches!(status, "creator" | "administrator") {
-            obj.insert(
-                "is_anonymous".into(),
-                json!((m.admin_rights & ADMIN_RIGHTS_ANONYMOUS) != 0),
-            );
+            obj.insert("is_anonymous".into(), json!((m.admin_rights & ADMIN_RIGHTS_ANONYMOUS) != 0),);
             if let Some(ref ct) = m.admin_title {
-                if !ct.trim().is_empty() {
-                    obj.insert("custom_title".into(), json!(ct));
-                }
+                if !ct.trim().is_empty() { obj.insert("custom_title".into(), json!(ct)); }
             }
         }
         if status == "administrator" {
@@ -103,13 +94,9 @@ pub(crate) fn tg_chat_member_json(
             obj.insert("can_invite_users".into(), json!((b & RESTRICT_ADD_PARTICIPANTS) == 0));
             obj.insert("can_pin_messages".into(), json!((b & RESTRICT_PIN_MESSAGES) == 0));
             obj.insert("can_manage_topics".into(), json!((b & RESTRICT_CREATE_TOPICS) == 0));
-            if let Some(u) = m.until_date_ms.filter(|&v| v > 0) {
-                obj.insert("until_date".into(), json!(u / 1000));
-            }
+            if let Some(u) = m.until_date_ms.filter(|&v| v > 0) { obj.insert("until_date".into(), json!(u / 1000)); }
         } else if status == "kicked" {
-            if let Some(u) = m.until_date_ms.filter(|&v| v > 0) {
-                obj.insert("until_date".into(), json!(u / 1000));
-            }
+            if let Some(u) = m.until_date_ms.filter(|&v| v > 0) { obj.insert("until_date".into(), json!(u / 1000)); }
         }
     }
     Value::Object(obj)
@@ -137,15 +124,9 @@ fn require_bot_admin_right(
     required_bit: u32,
 ) -> Result<(), Response> {
     let bot_uid = UserId(bot.bot_user_id as u64);
-    if chat.creator_id == bot_uid {
-        return Ok(());
-    }
+    if chat.creator_id == bot_uid { return Ok(()); }
     let Some(member) = state.db.get_chat_member(chat.chat_id, bot_uid).ok().flatten() else {
-        return Err(bot_err(
-            StatusCode::FORBIDDEN,
-            403,
-            "Forbidden: bot is not a member of the chat",
-        ));
+        return Err(bot_err(StatusCode::FORBIDDEN, 403, "Forbidden: bot is not a member of the chat"));
     };
     let role = member.role.trim().to_ascii_lowercase();
     if matches!(role.as_str(), "owner" | "creator") {
@@ -153,14 +134,8 @@ fn require_bot_admin_right(
     }
     if matches!(role.as_str(), "admin" | "administrator")
         && (required_bit == 0 || (member.admin_rights & required_bit) != 0)
-    {
-        return Ok(());
-    }
-    Err(bot_err(
-        StatusCode::BAD_REQUEST,
-        400,
-        "Bad Request: not enough rights to perform this action in the chat",
-    ))
+    { return Ok(()); }
+    Err(bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: not enough rights to perform this action in the chat"))
 }
 
 fn tg_invite_link_json(bot: &BotRegistryRecord, inv: &InviteLinkDto) -> Value {
@@ -170,27 +145,14 @@ fn tg_invite_link_json(bot: &BotRegistryRecord, inv: &InviteLinkDto) -> Value {
     obj.insert("creates_join_request".into(), json!(inv.request_needed));
     obj.insert("is_primary".into(), json!(false));
     obj.insert("is_revoked".into(), json!(inv.is_revoked));
-    if let Some(ref name) = inv.title {
-        obj.insert("name".into(), json!(name));
-    }
-    if let Some(exp_ms) = inv.expire_date_ms {
-        obj.insert("expire_date".into(), json!(exp_ms / 1000));
-    }
-    if let Some(lim) = inv.usage_limit {
-        obj.insert("member_limit".into(), json!(lim));
-    }
+    if let Some(ref name) = inv.title { obj.insert("name".into(), json!(name)); }
+    if let Some(exp_ms) = inv.expire_date_ms { obj.insert("expire_date".into(), json!(exp_ms / 1000)); }
+    if let Some(lim) = inv.usage_limit { obj.insert("member_limit".into(), json!(lim)); }
     Value::Object(obj)
 }
 
-pub(crate) fn handle_get_chat(
-    state: &AppState,
-    bot: &BotRegistryRecord,
-    params: &Map<String, Value>,
-) -> Response {
-    let target = match resolve_bot_target_chat(state, bot, params.get("chat_id")) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+pub(crate) fn handle_get_chat(state: &AppState, bot: &BotRegistryRecord, params: &Map<String, Value>) -> Response {
+    let target = match resolve_bot_target_chat(state, bot, params.get("chat_id")) { Ok(t) => t, Err(r) => return r, };
     match target {
         BotTargetChat::PrivateUser { user, existing_chat } => {
             let bot_uid = UserId(bot.bot_user_id as u64);
@@ -203,30 +165,14 @@ pub(crate) fn handle_get_chat(
                     "Forbidden: bot was blocked by the user",
                 );
             }
-            let has_perm = state
-                .db
-                .get_user_bot_permission(user.user_id.0 as i64, bot.bot_user_id)
-                .ok()
+            let has_perm = state.db.get_user_bot_permission(user.user_id.0 as i64, bot.bot_user_id).ok()
                 .is_some_and(|p| p.allows_write_to_pm || p.has_started_chat);
             let shares_chat = existing_chat.is_some()
                 || has_perm
-                || state
-                    .db
-                    .list_user_chats(bot_uid)
-                    .unwrap_or_default()
-                    .into_iter()
+                || state.db.list_user_chats(bot_uid).unwrap_or_default().into_iter()
                     .any(|c| state.db.is_user_in_chat(c.chat_id, user.user_id).unwrap_or(false));
-            if !shares_chat {
-                return bot_err(
-                    StatusCode::BAD_REQUEST,
-                    400,
-                    "Bad Request: chat not found",
-                );
-            }
-            let mut obj = match tg_private_chat_json(&user) {
-                Value::Object(m) => m,
-                _ => Map::new(),
-            };
+            if !shares_chat { return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: chat not found",); }
+            let mut obj = match tg_private_chat_json(&user) { Value::Object(m) => m, _ => Map::new(), };
             let bio_allowed = crate::routes::privacy::evaluate_privacy_rule(
                 &state.db,
                 user.user_id,
@@ -241,22 +187,13 @@ pub(crate) fn handle_get_chat(
             bot_ok(Value::Object(obj))
         }
         BotTargetChat::GroupChat { chat } => {
-            let mut obj = match tg_group_chat_json(&chat) {
-                Value::Object(m) => m,
-                _ => Map::new(),
-            };
+            let mut obj = match tg_group_chat_json(&chat) { Value::Object(m) => m, _ => Map::new(), };
             if let Some(about) = chat.about.as_deref().filter(|s| !s.trim().is_empty()) {
                 obj.insert("description".into(), json!(about));
             }
-            if chat.is_forum {
-                obj.insert("is_forum".into(), json!(true));
-            }
-            if chat.slowmode_seconds > 0 {
-                obj.insert("slow_mode_delay".into(), json!(chat.slowmode_seconds));
-            }
-            if let Some(lc) = chat.linked_chat_id {
-                obj.insert("linked_chat_id".into(), json!(lc.0));
-            }
+            if chat.is_forum { obj.insert("is_forum".into(), json!(true)); }
+            if chat.slowmode_seconds > 0 { obj.insert("slow_mode_delay".into(), json!(chat.slowmode_seconds)); }
+            if let Some(lc) = chat.linked_chat_id { obj.insert("linked_chat_id".into(), json!(lc.0)); }
             if (chat.flags & ChatFlags::BIT_NO_FORWARDS) != 0 {
                 obj.insert("has_protected_content".into(), json!(true));
             }
@@ -275,17 +212,13 @@ pub(crate) fn handle_get_chat_member(
     let Some(uid_raw) = param_i64(params, "user_id").filter(|&id| id > 0) else {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: user_id is required");
     };
-    let target = match resolve_bot_target_chat(state, bot, params.get("chat_id")) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let target = match resolve_bot_target_chat(state, bot, params.get("chat_id")) { Ok(t) => t, Err(r) => return r, };
     let Some(user) = state.db.get_user(UserId(uid_raw as u64)).ok().flatten() else {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: user not found");
     };
     match target {
         BotTargetChat::PrivateUser { existing_chat, .. } => {
-            let member = existing_chat
-                .as_ref()
+            let member = existing_chat.as_ref()
                 .and_then(|c| state.db.get_chat_member(c.chat_id, user.user_id).ok().flatten());
             bot_ok(tg_chat_member_json(&user, member.as_ref(), false))
         }
@@ -302,18 +235,12 @@ pub(crate) fn handle_get_chat_member_count(
     bot: &BotRegistryRecord,
     params: &Map<String, Value>,
 ) -> Response {
-    let target = match resolve_bot_target_chat(state, bot, params.get("chat_id")) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let target = match resolve_bot_target_chat(state, bot, params.get("chat_id")) { Ok(t) => t, Err(r) => return r, };
     match target {
         BotTargetChat::PrivateUser { .. } => bot_ok(json!(2)),
         BotTargetChat::GroupChat { chat } => {
             let details = state.db.get_chat_member_details(chat.chat_id).unwrap_or_default();
-            let count = details
-                .iter()
-                .filter(|m| !ServerDatabase::is_inactive_member_role(&m.role))
-                .count();
+            let count = details.iter().filter(|m| !ServerDatabase::is_inactive_member_role(&m.role)).count();
             bot_ok(json!(count))
         }
     }
@@ -324,10 +251,7 @@ pub(crate) fn handle_get_chat_administrators(
     bot: &BotRegistryRecord,
     params: &Map<String, Value>,
 ) -> Response {
-    let chat = match require_bot_group_chat(state, bot, params) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
+    let chat = match require_bot_group_chat(state, bot, params) { Ok(c) => c, Err(r) => return r, };
     let details = state.db.get_chat_member_details(chat.chat_id).unwrap_or_default();
     let mut admins = Vec::new();
     for d in details {
@@ -349,13 +273,8 @@ pub(crate) fn handle_ban_chat_member(
     bot: &BotRegistryRecord,
     params: &Map<String, Value>,
 ) -> Response {
-    let chat = match require_bot_group_chat(state, bot, params) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_BAN_USERS) {
-        return r;
-    }
+    let chat = match require_bot_group_chat(state, bot, params) { Ok(c) => c, Err(r) => return r, };
+    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_BAN_USERS) { return r; }
     let Some(uid_raw) = param_i64(params, "user_id").filter(|&id| id > 0) else {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: user_id is required");
     };
@@ -363,16 +282,10 @@ pub(crate) fn handle_ban_chat_member(
     if chat.creator_id == target_uid {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: can't remove chat owner");
     }
-    let prev_role = state
-        .db
-        .get_chat_member(chat.chat_id, target_uid)
-        .ok()
-        .flatten()
-        .map(|m| m.role)
+    let prev_role = state.db.get_chat_member(chat.chat_id, target_uid).ok().flatten().map(|m| m.role)
         .unwrap_or_else(|| "left".into());
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let until_date_ms = param_i64(params, "until_date")
-        .filter(|&v| v > 0)
+    let until_date_ms = param_i64(params, "until_date").filter(|&v| v > 0)
         .map(|s| if s > 10_000_000_000 { s } else { s * 1000 });
     let rec = ChatMemberRecord {
         chat_id: chat.chat_id,
@@ -413,13 +326,8 @@ pub(crate) fn handle_unban_chat_member(
     bot: &BotRegistryRecord,
     params: &Map<String, Value>,
 ) -> Response {
-    let chat = match require_bot_group_chat(state, bot, params) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_BAN_USERS) {
-        return r;
-    }
+    let chat = match require_bot_group_chat(state, bot, params) { Ok(c) => c, Err(r) => return r, };
+    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_BAN_USERS) { return r; }
     let Some(uid_raw) = param_i64(params, "user_id").filter(|&id| id > 0) else {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: user_id is required");
     };
@@ -428,9 +336,7 @@ pub(crate) fn handle_unban_chat_member(
     let existing = state.db.get_chat_member(chat.chat_id, target_uid).ok().flatten();
     if let Some(m) = existing {
         let is_banned = matches!(m.role.trim().to_ascii_lowercase().as_str(), "kicked" | "banned");
-        if only_if_banned && !is_banned {
-            return bot_ok(json!(true));
-        }
+        if only_if_banned && !is_banned { return bot_ok(json!(true)); }
         let _ = state.db.remove_chat_member(chat.chat_id, target_uid);
         let bot_uid = UserId(bot.bot_user_id as u64);
         record_admin_log_event(
@@ -454,13 +360,8 @@ pub(crate) fn handle_restrict_chat_member(
     bot: &BotRegistryRecord,
     params: &Map<String, Value>,
 ) -> Response {
-    let chat = match require_bot_group_chat(state, bot, params) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_BAN_USERS) {
-        return r;
-    }
+    let chat = match require_bot_group_chat(state, bot, params) { Ok(c) => c, Err(r) => return r, };
+    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_BAN_USERS) { return r; }
     let Some(uid_raw) = param_i64(params, "user_id").filter(|&id| id > 0) else {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: user_id is required");
     };
@@ -473,15 +374,11 @@ pub(crate) fn handle_restrict_chat_member(
         Some(v) => Some(v.clone()),
         None => None,
     };
-    let banned_rights = perm_val
-        .as_ref()
-        .and_then(parse_banned_rights)
-        .unwrap_or(RESTRICT_SEND_MESSAGES);
+    let banned_rights = perm_val.as_ref().and_then(parse_banned_rights).unwrap_or(RESTRICT_SEND_MESSAGES);
     let existing = state.db.get_chat_member(chat.chat_id, target_uid).ok().flatten();
     let prev_role = existing.as_ref().map(|m| m.role.clone()).unwrap_or_else(|| "member".into());
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let until_date_ms = param_i64(params, "until_date")
-        .filter(|&v| v > 0)
+    let until_date_ms = param_i64(params, "until_date").filter(|&v| v > 0)
         .map(|s| if s > 10_000_000_000 { s } else { s * 1000 });
     let new_role = if banned_rights == 0 { "member" } else { "restricted" };
     let rec = ChatMemberRecord {
@@ -521,13 +418,8 @@ pub(crate) fn handle_promote_chat_member(
     bot: &BotRegistryRecord,
     params: &Map<String, Value>,
 ) -> Response {
-    let chat = match require_bot_group_chat(state, bot, params) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_ADD_ADMINS) {
-        return r;
-    }
+    let chat = match require_bot_group_chat(state, bot, params) { Ok(c) => c, Err(r) => return r, };
+    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_ADD_ADMINS) { return r; }
     let Some(uid_raw) = param_i64(params, "user_id").filter(|&id| id > 0) else {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: user_id is required");
     };
@@ -543,11 +435,7 @@ pub(crate) fn handle_promote_chat_member(
     let bot_member = state.db.get_chat_member(chat.chat_id, bot_uid).ok().flatten();
     let bot_rights = bot_member.as_ref().map(|m| m.admin_rights).unwrap_or(0);
     if !bot_is_creator && ServerDatabase::is_admin_member_role(&existing.role) && target_uid != bot_uid {
-        return bot_err(
-            StatusCode::FORBIDDEN,
-            403,
-            "Forbidden: only chat owner can modify existing administrators",
-        );
+        return bot_err(StatusCode::FORBIDDEN, 403, "Forbidden: only chat owner can modify existing administrators");
     }
     let rights = parse_admin_rights(&Value::Object(params.clone())).unwrap_or(0);
     if !bot_is_creator && (rights & !bot_rights) != 0 {
@@ -558,9 +446,7 @@ pub(crate) fn handle_promote_chat_member(
         );
     }
     let new_role = if rights == 0 { "member" } else { "admin" };
-    let custom_title = param_str(params, "custom_title")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let custom_title = param_str(params, "custom_title").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     if let Some(ref ct) = custom_title {
         if ct.chars().count() > 16 {
             return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: custom_title too long");
@@ -572,11 +458,7 @@ pub(crate) fn handle_promote_chat_member(
         user_id: target_uid,
         role: new_role.to_string(),
         permissions_bitmask: existing.permissions_bitmask,
-        admin_title: if new_role == "admin" {
-            custom_title.or(existing.admin_title)
-        } else {
-            None
-        },
+        admin_title: if new_role == "admin" { custom_title.or(existing.admin_title) } else { None },
         admin_rights: rights,
         banned_rights: 0,
         until_date_ms: None,
@@ -608,13 +490,8 @@ pub(crate) fn handle_set_chat_administrator_custom_title(
     bot: &BotRegistryRecord,
     params: &Map<String, Value>,
 ) -> Response {
-    let chat = match require_bot_group_chat(state, bot, params) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_ADD_ADMINS) {
-        return r;
-    }
+    let chat = match require_bot_group_chat(state, bot, params) { Ok(c) => c, Err(r) => return r, };
+    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_ADD_ADMINS) { return r; }
     let Some(uid_raw) = param_i64(params, "user_id").filter(|&id| id > 0) else {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: user_id is required");
     };
@@ -629,11 +506,7 @@ pub(crate) fn handle_set_chat_administrator_custom_title(
     if !ServerDatabase::is_admin_member_role(&member.role) && chat.creator_id != target_uid {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: user is not an administrator");
     }
-    member.admin_title = if custom_title.is_empty() {
-        None
-    } else {
-        Some(custom_title.to_string())
-    };
+    member.admin_title = if custom_title.is_empty() { None } else { Some(custom_title.to_string()) };
     member.updated_at_ms = chrono::Utc::now().timestamp_millis();
     if let Err(e) = state.db.add_chat_member(&member) {
         return bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string());
@@ -646,18 +519,11 @@ pub(crate) fn handle_set_chat_permissions(
     bot: &BotRegistryRecord,
     params: &Map<String, Value>,
 ) -> Response {
-    let chat = match require_bot_group_chat(state, bot, params) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
+    let chat = match require_bot_group_chat(state, bot, params) { Ok(c) => c, Err(r) => return r, };
     let has_right = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_BAN_USERS).is_ok()
         || require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_CHANGE_INFO).is_ok();
     if !has_right {
-        return bot_err(
-            StatusCode::BAD_REQUEST,
-            400,
-            "Bad Request: not enough rights to change chat permissions",
-        );
+        return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: not enough rights to change chat permissions");
     }
     let perm_val = match params.get("permissions") {
         Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
@@ -690,17 +556,9 @@ pub(crate) fn handle_leave_chat(
     bot: &BotRegistryRecord,
     params: &Map<String, Value>,
 ) -> Response {
-    let chat = match require_bot_group_chat(state, bot, params) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
+    let chat = match require_bot_group_chat(state, bot, params) { Ok(c) => c, Err(r) => return r, };
     let bot_uid = UserId(bot.bot_user_id as u64);
-    let prev_role = state
-        .db
-        .get_chat_member(chat.chat_id, bot_uid)
-        .ok()
-        .flatten()
-        .map(|m| m.role)
+    let prev_role = state.db.get_chat_member(chat.chat_id, bot_uid).ok().flatten().map(|m| m.role)
         .unwrap_or_else(|| "member".into());
     if let Err(e) = state.db.remove_chat_member(chat.chat_id, bot_uid) {
         return bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string());
@@ -715,13 +573,8 @@ pub(crate) fn handle_export_chat_invite_link(
     bot: &BotRegistryRecord,
     params: &Map<String, Value>,
 ) -> Response {
-    let chat = match require_bot_group_chat(state, bot, params) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_INVITE_USERS) {
-        return r;
-    }
+    let chat = match require_bot_group_chat(state, bot, params) { Ok(c) => c, Err(r) => return r, };
+    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_INVITE_USERS) { return r; }
     match state.db.create_chat_invite_with_base_url(
         chat.chat_id,
         UserId(bot.bot_user_id as u64),
@@ -741,13 +594,8 @@ pub(crate) fn handle_create_chat_invite_link(
     bot: &BotRegistryRecord,
     params: &Map<String, Value>,
 ) -> Response {
-    let chat = match require_bot_group_chat(state, bot, params) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_INVITE_USERS) {
-        return r;
-    }
+    let chat = match require_bot_group_chat(state, bot, params) { Ok(c) => c, Err(r) => return r, };
+    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_INVITE_USERS) { return r; }
     let name = param_str(params, "name").map(str::trim).filter(|s| !s.is_empty());
     let creates_join_request = param_bool(params, "creates_join_request").unwrap_or(false);
     let member_limit = if creates_join_request {
@@ -755,8 +603,7 @@ pub(crate) fn handle_create_chat_invite_link(
     } else {
         param_i64(params, "member_limit").filter(|&v| v > 0).map(|v| v as u32)
     };
-    let expire_date_ms = param_i64(params, "expire_date")
-        .filter(|&v| v > 0)
+    let expire_date_ms = param_i64(params, "expire_date").filter(|&v| v > 0)
         .map(|s| if s > 10_000_000_000 { s } else { s * 1000 });
     match state.db.create_chat_invite_with_base_url(
         chat.chat_id,
@@ -790,28 +637,18 @@ pub(crate) fn handle_revoke_chat_invite_link(
     bot: &BotRegistryRecord,
     params: &Map<String, Value>,
 ) -> Response {
-    let chat = match require_bot_group_chat(state, bot, params) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_INVITE_USERS) {
-        return r;
-    }
+    let chat = match require_bot_group_chat(state, bot, params) { Ok(c) => c, Err(r) => return r, };
+    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_INVITE_USERS) { return r; }
     let invite_link = param_str(params, "invite_link").unwrap_or("").trim();
     if invite_link.is_empty() {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: invite_link is required");
     }
     let code = ServerDatabase::extract_invite_code(invite_link);
-    let invites = state
-        .db
-        .list_chat_invites_with_base_url(chat.chat_id, state.config.normalized_public_base_url())
+    let invites = state.db.list_chat_invites_with_base_url(chat.chat_id, state.config.normalized_public_base_url())
         .unwrap_or_default();
-    let Some(mut found) = invites
-        .into_iter()
+    let Some(mut found) = invites.into_iter()
         .find(|i| i.code == code || i.link == invite_link || i.invite_id == invite_link)
-    else {
-        return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: INVITE_HASH_INVALID");
-    };
+    else { return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: INVITE_HASH_INVALID"); };
     if let Err(e) = state.db.revoke_chat_invite(chat.chat_id, &found.invite_id) {
         return bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string());
     }
@@ -835,13 +672,8 @@ pub(crate) fn handle_approve_chat_join_request(
     bot: &BotRegistryRecord,
     params: &Map<String, Value>,
 ) -> Response {
-    let chat = match require_bot_group_chat(state, bot, params) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_INVITE_USERS) {
-        return r;
-    }
+    let chat = match require_bot_group_chat(state, bot, params) { Ok(c) => c, Err(r) => return r, };
+    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_INVITE_USERS) { return r; }
     let Some(uid_raw) = param_i64(params, "user_id").filter(|&id| id > 0) else {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: user_id is required");
     };
@@ -857,9 +689,7 @@ pub(crate) fn handle_approve_chat_join_request(
             });
             state.gateway_hub.broadcast_to_user(target_uid, ev.clone());
             if let Ok(admins) = state.db.list_chat_admin_user_ids(chat.chat_id) {
-                for adm in admins {
-                    state.gateway_hub.broadcast_to_user(adm, ev.clone());
-                }
+                for adm in admins { state.gateway_hub.broadcast_to_user(adm, ev.clone()); }
             }
             record_admin_log_event(
                 &state.db,
@@ -884,13 +714,8 @@ pub(crate) fn handle_decline_chat_join_request(
     bot: &BotRegistryRecord,
     params: &Map<String, Value>,
 ) -> Response {
-    let chat = match require_bot_group_chat(state, bot, params) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_INVITE_USERS) {
-        return r;
-    }
+    let chat = match require_bot_group_chat(state, bot, params) { Ok(c) => c, Err(r) => return r, };
+    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_INVITE_USERS) { return r; }
     let Some(uid_raw) = param_i64(params, "user_id").filter(|&id| id > 0) else {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: user_id is required");
     };
@@ -905,9 +730,7 @@ pub(crate) fn handle_decline_chat_join_request(
             });
             state.gateway_hub.broadcast_to_user(target_uid, ev.clone());
             if let Ok(admins) = state.db.list_chat_admin_user_ids(chat.chat_id) {
-                for adm in admins {
-                    state.gateway_hub.broadcast_to_user(adm, ev.clone());
-                }
+                for adm in admins { state.gateway_hub.broadcast_to_user(adm, ev.clone()); }
             }
             record_admin_log_event(
                 &state.db,
@@ -948,23 +771,15 @@ pub(crate) fn handle_create_forum_topic(
     bot: &BotRegistryRecord,
     params: &Map<String, Value>,
 ) -> Response {
-    let chat = match require_bot_group_chat(state, bot, params) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    if !chat.is_forum {
-        return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: the chat is not a forum");
-    }
-    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_MANAGE_TOPICS) {
-        return r;
-    }
+    let chat = match require_bot_group_chat(state, bot, params) { Ok(c) => c, Err(r) => return r, };
+    if !chat.is_forum { return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: the chat is not a forum"); }
+    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_MANAGE_TOPICS) { return r; }
     let name = param_str(params, "name").unwrap_or("").trim();
     if name.is_empty() || name.chars().count() > 128 {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: name must be 1..=128 chars");
     }
     let icon_color = param_i64(params, "icon_color").unwrap_or(0x6FB9F0) as u32;
-    let icon_emoji_id = param_str(params, "icon_custom_emoji_id")
-        .and_then(|s| s.trim().parse::<u64>().ok())
+    let icon_emoji_id = param_str(params, "icon_custom_emoji_id").and_then(|s| s.trim().parse::<u64>().ok())
         .or_else(|| param_i64(params, "icon_custom_emoji_id").filter(|&v| v > 0).map(|v| v as u64));
 
     let existing = state.db.list_forum_topics(chat.chat_id).unwrap_or_default();
@@ -990,18 +805,13 @@ pub(crate) fn handle_create_forum_topic(
     crate::routes::broadcast_chat_event(
         state,
         chat.chat_id,
-        UpdateEvent::ForumTopicChanged {
-            chat_id: chat.chat_id,
-            topic: topic_record_to_dto(&topic),
-        },
+        UpdateEvent::ForumTopicChanged { chat_id: chat.chat_id, topic: topic_record_to_dto(&topic), },
     );
     let mut out = Map::new();
     out.insert("message_thread_id".into(), json!(topic_id.0));
     out.insert("name".into(), json!(topic.title));
     out.insert("icon_color".into(), json!(topic.icon_color));
-    if let Some(eid) = topic.icon_emoji_id {
-        out.insert("icon_custom_emoji_id".into(), json!(eid.to_string()));
-    }
+    if let Some(eid) = topic.icon_emoji_id { out.insert("icon_custom_emoji_id".into(), json!(eid.to_string())); }
     bot_ok(Value::Object(out))
 }
 
@@ -1010,38 +820,20 @@ pub(crate) fn handle_edit_forum_topic(
     bot: &BotRegistryRecord,
     params: &Map<String, Value>,
 ) -> Response {
-    let chat = match require_bot_group_chat(state, bot, params) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_MANAGE_TOPICS) {
-        return r;
-    }
+    let chat = match require_bot_group_chat(state, bot, params) { Ok(c) => c, Err(r) => return r, };
+    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_MANAGE_TOPICS) { return r; }
     let Some(tid) = param_i64(params, "message_thread_id").filter(|&t| t > 0) else {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: message_thread_id is required");
     };
     let name = param_str(params, "name").map(str::trim).filter(|s| !s.is_empty());
-    let icon_emoji_id = param_str(params, "icon_custom_emoji_id")
-        .and_then(|s| s.trim().parse::<u64>().ok())
+    let icon_emoji_id = param_str(params, "icon_custom_emoji_id").and_then(|s| s.trim().parse::<u64>().ok())
         .or_else(|| param_i64(params, "icon_custom_emoji_id").filter(|&v| v > 0).map(|v| v as u64));
-    match state.db.update_forum_topic(
-        chat.chat_id,
-        TopicId(tid),
-        name,
-        None,
-        icon_emoji_id,
-        None,
-        None,
-        None,
-    ) {
+    match state.db.update_forum_topic(chat.chat_id, TopicId(tid), name, None, icon_emoji_id, None, None, None) {
         Ok(updated) => {
             crate::routes::broadcast_chat_event(
                 state,
                 chat.chat_id,
-                UpdateEvent::ForumTopicChanged {
-                    chat_id: chat.chat_id,
-                    topic: topic_record_to_dto(&updated),
-                },
+                UpdateEvent::ForumTopicChanged { chat_id: chat.chat_id, topic: topic_record_to_dto(&updated), },
             );
             bot_ok(json!(true))
         }
@@ -1055,34 +847,17 @@ pub(crate) fn handle_set_forum_topic_closed(
     params: &Map<String, Value>,
     is_closed: bool,
 ) -> Response {
-    let chat = match require_bot_group_chat(state, bot, params) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_MANAGE_TOPICS) {
-        return r;
-    }
+    let chat = match require_bot_group_chat(state, bot, params) { Ok(c) => c, Err(r) => return r, };
+    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_MANAGE_TOPICS) { return r; }
     let Some(tid) = param_i64(params, "message_thread_id").filter(|&t| t > 0) else {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: message_thread_id is required");
     };
-    match state.db.update_forum_topic(
-        chat.chat_id,
-        TopicId(tid),
-        None,
-        None,
-        None,
-        None,
-        Some(is_closed),
-        None,
-    ) {
+    match state.db.update_forum_topic(chat.chat_id, TopicId(tid), None, None, None, None, Some(is_closed), None) {
         Ok(updated) => {
             crate::routes::broadcast_chat_event(
                 state,
                 chat.chat_id,
-                UpdateEvent::ForumTopicChanged {
-                    chat_id: chat.chat_id,
-                    topic: topic_record_to_dto(&updated),
-                },
+                UpdateEvent::ForumTopicChanged { chat_id: chat.chat_id, topic: topic_record_to_dto(&updated), },
             );
             bot_ok(json!(true))
         }
@@ -1095,13 +870,8 @@ pub(crate) fn handle_delete_forum_topic(
     bot: &BotRegistryRecord,
     params: &Map<String, Value>,
 ) -> Response {
-    let chat = match require_bot_group_chat(state, bot, params) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_MANAGE_TOPICS) {
-        return r;
-    }
+    let chat = match require_bot_group_chat(state, bot, params) { Ok(c) => c, Err(r) => return r, };
+    if let Err(r) = require_bot_admin_right(state, bot, &chat, ADMIN_RIGHTS_MANAGE_TOPICS) { return r; }
     let Some(tid) = param_i64(params, "message_thread_id").filter(|&t| t > 0) else {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: message_thread_id is required");
     };

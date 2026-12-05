@@ -280,7 +280,7 @@ pub fn render_autocomplete_popup<V: 'static>(
                     m.avatar_shape.as_deref(),
                     m.avatar_color.as_deref(),
                     18.0,
-                    openbot_contracts::avatar::AvatarMood::Idle,
+                    fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
                     None,
                     is_dark,
                 )

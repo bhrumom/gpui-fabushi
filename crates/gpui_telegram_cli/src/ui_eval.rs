@@ -27,17 +27,12 @@ pub struct UiEvalFlags {
 }
 
 impl UiEvalFlags {
-    pub fn get(&self, flag: &str) -> Option<&str> {
-        self.values.get(flag).map(String::as_str)
-    }
+    pub fn get(&self, flag: &str) -> Option<&str> { self.values.get(flag).map(String::as_str) }
 
-    pub fn has(&self, flag: &str) -> bool {
-        self.bools.contains(flag)
-    }
+    pub fn has(&self, flag: &str) -> bool { self.bools.contains(flag) }
 
     pub fn require(&self, flag: &str) -> Result<&str, CliError> {
-        self.get(flag)
-            .filter(|v| !v.trim().is_empty())
+        self.get(flag).filter(|v| !v.trim().is_empty())
             .ok_or_else(|| CliError::Validation(format!("Missing required flag '{flag}'")))
     }
 }
@@ -51,19 +46,10 @@ pub struct UiEvalCommand {
 }
 
 fn default_fabushi_data_dir() -> PathBuf {
-    if let Ok(explicit) = std::env::var("FABUSHI_DATA_DIR")
-        .or_else(|_| std::env::var("FABUSHI_HOME"))
+    if let Ok(explicit) = std::env::var("FABUSHI_DATA_DIR").or_else(|_| std::env::var("FABUSHI_HOME"))
         .or_else(|_| std::env::var("OPENBOT_DATA_DIR"))
-    {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir())
-        .join(".fabushi")
+    { let trimmed = explicit.trim(); if !trimmed.is_empty() { return PathBuf::from(trimmed); } }
+    std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir()).join(".fabushi")
 }
 
 /// Parses `avatar-eval`, `theme-eval`, `ui-probe`, or thin legacy `openbot`/`runtime` aliases.
@@ -74,33 +60,20 @@ pub fn parse_ui_eval_args(
     mut help_requested: bool,
 ) -> Result<ParsedCli, CliError> {
     if idx >= args.len() {
-        return Ok(ParsedCli {
-            options: opts,
-            command: CliCommand::Help {
-                topic: Some("ui-probe".into()),
-            },
-        });
+        return Ok(ParsedCli { options: opts, command: CliCommand::Help { topic: Some("ui-probe".into()), }, });
     }
 
     let subcommand = args[idx].to_ascii_lowercase();
     idx += 1;
 
     if matches!(subcommand.as_str(), "help" | "-h" | "--help") {
-        return Ok(ParsedCli {
-            options: opts,
-            command: CliCommand::Help {
-                topic: Some("ui-probe".into()),
-            },
-        });
+        return Ok(ParsedCli { options: opts, command: CliCommand::Help { topic: Some("ui-probe".into()), }, });
     }
 
     let mut action: Option<String> = None;
     if !matches!(subcommand.as_str(), "avatar-eval" | "theme-eval" | "ui-probe") {
         if let Some(next) = args.get(idx) {
-            if !next.starts_with('-') {
-                action = Some(next.to_ascii_lowercase());
-                idx += 1;
-            }
+            if !next.starts_with('-') { action = Some(next.to_ascii_lowercase()); idx += 1; }
         }
     }
 
@@ -121,29 +94,16 @@ pub fn parse_ui_eval_args(
         let raw = &args[idx];
         let (flag, eq_val) = split_flag_eq(raw);
         match flag {
-            "-h" | "--help" => {
-                help_requested = true;
-                idx += 1;
-            }
-            "--json" => {
-                opts.output_format = Some(OutputFormat::Json);
-                idx += 1;
-            }
-            "--text" => {
-                opts.output_format = Some(OutputFormat::Text);
-                idx += 1;
-            }
-            "--compact" => {
-                opts.pretty = false;
-                idx += 1;
-            }
+            "-h" | "--help" => { help_requested = true; idx += 1; }
+            "--json" => { opts.output_format = Some(OutputFormat::Json); idx += 1; }
+            "--text" => { opts.output_format = Some(OutputFormat::Text); idx += 1; }
+            "--compact" => { opts.pretty = false; idx += 1; }
             "--data-dir" => {
                 let v = match eq_val {
                     Some(v) => v.to_string(),
                     None => {
                         idx += 1;
-                        args.get(idx)
-                            .ok_or_else(|| CliError::Validation("Missing value for '--data-dir'".into()))?
+                        args.get(idx).ok_or_else(|| CliError::Validation("Missing value for '--data-dir'".into()))?
                             .clone()
                     }
                 };
@@ -190,12 +150,7 @@ pub fn parse_ui_eval_args(
     }
 
     if help_requested {
-        return Ok(ParsedCli {
-            options: opts,
-            command: CliCommand::Help {
-                topic: Some(subcommand),
-            },
-        });
+        return Ok(ParsedCli { options: opts, command: CliCommand::Help { topic: Some(subcommand), }, });
     }
 
     Ok(ParsedCli {
@@ -225,27 +180,18 @@ fn map_theme_err(err: ThemePaletteError) -> CliError {
 }
 
 fn run_avatar_eval(flags: &UiEvalFlags, data_dir: &Path) -> Result<Value, CliError> {
-    let hue = flags
-        .get("--hue")
+    let hue = flags.get("--hue")
         .map(|s| s.parse::<u16>().map_err(|_| CliError::Validation(format!("Invalid avatar hue '{s}'"))))
         .transpose()?;
-    let t = flags
-        .get("--t")
-        .map(|s| s.parse::<f64>().map_err(|_| CliError::Validation(format!("Invalid time t '{s}'"))))
-        .transpose()?;
+    let t = flags.get("--t")
+        .map(|s| s.parse::<f64>().map_err(|_| CliError::Validation(format!("Invalid time t '{s}'")))).transpose()?;
     let pointer = flags
         .get("--pointer")
-        .map(|raw| parse_pointer_pair(raw).map_err(map_avatar_err))
+        .map(|raw| parse_pointer_pair(raw).map_err(map_avatar_err)).transpose()?;
+    let pointer_type = flags.get("--pointer-type")
+        .map(|raw| { let _ = parse_pointer_kind(raw).map_err(map_avatar_err)?; Ok::<_, CliError>(raw.to_string()) })
         .transpose()?;
-    let pointer_type = flags
-        .get("--pointer-type")
-        .map(|raw| {
-            let _ = parse_pointer_kind(raw).map_err(map_avatar_err)?;
-            Ok::<_, CliError>(raw.to_string())
-        })
-        .transpose()?;
-    let cluster_count = flags
-        .get("--cluster-count")
+    let cluster_count = flags.get("--cluster-count")
         .map(|s| s.parse::<usize>().map_err(|_| CliError::Validation(format!("Invalid cluster count '{s}'"))))
         .transpose()?;
     let (normalize_image, normalize_output_path) = match flags.get("--normalize-image") {
@@ -278,21 +224,17 @@ fn run_avatar_eval(flags: &UiEvalFlags, data_dir: &Path) -> Result<Value, CliErr
     };
 
     let report = evaluate_avatar_spec(&req).map_err(map_avatar_err)?;
-    serde_json::to_value(report)
-        .map_err(|e| CliError::Execution(format!("Failed to serialize avatar report: {e}")))
+    serde_json::to_value(report).map_err(|e| CliError::Execution(format!("Failed to serialize avatar report: {e}")))
 }
 
 fn run_theme_eval(flags: &UiEvalFlags, data_dir: &Path) -> Result<Value, CliError> {
-    let viewport_width_px = flags
-        .get("--viewport-width")
+    let viewport_width_px = flags.get("--viewport-width")
         .map(|s| s.parse::<u32>().map_err(|_| CliError::Validation(format!("Invalid viewport width '{s}'"))))
         .transpose()?;
-    let viewport_height_px = flags
-        .get("--viewport-height")
+    let viewport_height_px = flags.get("--viewport-height")
         .map(|s| s.parse::<u32>().map_err(|_| CliError::Validation(format!("Invalid viewport height '{s}'"))))
         .transpose()?;
-    let elapsed_sec = flags
-        .get("--elapsed-sec")
+    let elapsed_sec = flags.get("--elapsed-sec")
         .map(|s| s.parse::<f64>().map_err(|_| CliError::Validation(format!("Invalid elapsed_sec '{s}'"))))
         .transpose()?;
 
@@ -311,8 +253,7 @@ fn run_theme_eval(flags: &UiEvalFlags, data_dir: &Path) -> Result<Value, CliErro
     };
 
     let report = evaluate_theme_spec(&req).map_err(map_theme_err)?;
-    serde_json::to_value(report)
-        .map_err(|e| CliError::Execution(format!("Failed to serialize theme report: {e}")))
+    serde_json::to_value(report).map_err(|e| CliError::Execution(format!("Failed to serialize theme report: {e}")))
 }
 
 fn run_ui_probe(flags: &UiEvalFlags, data_dir: &Path) -> Result<Value, CliError> {
@@ -325,10 +266,7 @@ fn run_ui_probe(flags: &UiEvalFlags, data_dir: &Path) -> Result<Value, CliError>
     })
 }
 
-pub async fn execute_ui_eval(
-    opts: &GlobalOptions,
-    cmd: UiEvalCommand,
-) -> Result<CliOutcome, CliError> {
+pub async fn execute_ui_eval(opts: &GlobalOptions, cmd: UiEvalCommand) -> Result<CliOutcome, CliError> {
     let data = match cmd.subcommand.as_str() {
         "avatar-eval" => run_avatar_eval(&cmd.flags, &cmd.data_dir)?,
         "theme-eval" => run_theme_eval(&cmd.flags, &cmd.data_dir)?,
@@ -344,10 +282,7 @@ pub async fn execute_ui_eval(
         let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
         Ok(CliOutcome::ok(text))
     } else {
-        let wrapped = ok_envelope(json!({
-            "command": cmd.subcommand,
-            "result": data,
-        }));
+        let wrapped = ok_envelope(json!({ "command": cmd.subcommand, "result": data, }));
         Ok(CliOutcome::ok(format_json(&wrapped, opts.pretty)?))
     }
 }

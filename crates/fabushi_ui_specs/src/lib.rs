@@ -6,6 +6,7 @@
 //! Shared between `gpui_telegram_cli` and `gpui_telegram_desktop` so the CLI
 //! never pulls the GPUI desktop crate into its dependency graph.
 
+pub mod contracts;
 pub mod avatar;
 pub mod theme;
 pub mod ui_probe;

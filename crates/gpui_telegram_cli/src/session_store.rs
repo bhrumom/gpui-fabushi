@@ -21,34 +21,24 @@ pub struct CliSession {
 pub fn resolve_session_path() -> PathBuf {
     if let Ok(explicit) = std::env::var("FABUSHI_CLI_SESSION_PATH") {
         let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
+        if !trimmed.is_empty() { return PathBuf::from(trimmed); }
     }
     if let Ok(fabushi_home) = std::env::var("FABUSHI_HOME") {
         let trimmed = fabushi_home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("cli_session.json");
-        }
+        if !trimmed.is_empty() { return PathBuf::from(trimmed).join("cli_session.json"); }
     }
-    let home = std::env::var("HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+    let home = std::env::var("HOME").ok().filter(|s| !s.trim().is_empty())
         .or_else(|| std::env::var("USERPROFILE").ok().filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| ".".to_string());
     PathBuf::from(home).join(".fabushi").join("cli_session.json")
 }
 
-pub fn load_cli_session() -> Option<CliSession> {
-    load_cli_session_from(&resolve_session_path())
-}
+pub fn load_cli_session() -> Option<CliSession> { load_cli_session_from(&resolve_session_path()) }
 
 pub fn load_cli_session_from(path: &Path) -> Option<CliSession> {
     let raw = fs::read_to_string(path).ok()?;
     let parsed: CliSession = serde_json::from_str(&raw).ok()?;
-    if parsed.token.trim().is_empty() {
-        return None;
-    }
+    if parsed.token.trim().is_empty() { return None; }
     Some(parsed)
 }
 
@@ -61,10 +51,7 @@ pub fn save_cli_session(session: &CliSession) -> Result<PathBuf, CliError> {
 pub fn save_cli_session_to(path: &Path, session: &CliSession) -> Result<(), CliError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| {
-            CliError::Execution(format!(
-                "Failed to create session directory '{}': {e}",
-                parent.display()
-            ))
+            CliError::Execution(format!("Failed to create session directory '{}': {e}", parent.display()))
         })?;
         #[cfg(unix)]
         {
@@ -80,23 +67,12 @@ pub fn save_cli_session_to(path: &Path, session: &CliSession) -> Result<(), CliE
     {
         use std::io::Write;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
+        let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)
             .map_err(|e| {
-                CliError::Execution(format!(
-                    "Failed to open CLI session file '{}': {e}",
-                    path.display()
-                ))
+                CliError::Execution(format!("Failed to open CLI session file '{}': {e}", path.display()))
             })?;
         file.write_all(serialized.as_bytes()).map_err(|e| {
-            CliError::Execution(format!(
-                "Failed to write CLI session file '{}': {e}",
-                path.display()
-            ))
+            CliError::Execution(format!("Failed to write CLI session file '{}': {e}", path.display()))
         })?;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
@@ -104,29 +80,19 @@ pub fn save_cli_session_to(path: &Path, session: &CliSession) -> Result<(), CliE
     #[cfg(not(unix))]
     {
         fs::write(path, serialized.as_bytes()).map_err(|e| {
-            CliError::Execution(format!(
-                "Failed to write CLI session file '{}': {e}",
-                path.display()
-            ))
+            CliError::Execution(format!("Failed to write CLI session file '{}': {e}", path.display()))
         })?;
     }
 
     Ok(())
 }
 
-pub fn clear_cli_session() -> Result<bool, CliError> {
-    clear_cli_session_at(&resolve_session_path())
-}
+pub fn clear_cli_session() -> Result<bool, CliError> { clear_cli_session_at(&resolve_session_path()) }
 
 pub fn clear_cli_session_at(path: &Path) -> Result<bool, CliError> {
-    if !path.exists() {
-        return Ok(false);
-    }
+    if !path.exists() { return Ok(false); }
     fs::remove_file(path).map_err(|e| {
-        CliError::Execution(format!(
-            "Failed to remove CLI session file '{}': {e}",
-            path.display()
-        ))
+        CliError::Execution(format!("Failed to remove CLI session file '{}': {e}", path.display()))
     })?;
     Ok(true)
 }

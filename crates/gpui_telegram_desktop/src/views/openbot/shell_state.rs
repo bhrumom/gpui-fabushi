@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::de::DeserializeOwned;
-use openbot_contracts::providers::AgentProviderId;
+use fabushi_ui_specs::contracts::providers::AgentProviderId;
 use serde::{Deserialize, Serialize};
 
 pub const PAGE_RAIL_WIDTH_PX: f32 = 52.0;
@@ -312,7 +312,7 @@ impl UsageRingMetric {
     ) -> Self {
         Self {
             provider,
-            label: provider.descriptor().display_name.to_string(),
+            label: provider.as_str().to_string(),
             primary_ratio: primary_ratio.map(|v| v.clamp(0.0, 1.0)),
             secondary_ratio: secondary_ratio.map(|v| v.clamp(0.0, 1.0)),
             unavailable,

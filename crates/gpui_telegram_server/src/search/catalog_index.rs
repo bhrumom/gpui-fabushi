@@ -90,18 +90,12 @@ impl PublicCatalogRow {
 
     fn matches_genre(&self, genre: &str) -> bool {
         let g_lower = genre.trim().to_lowercase();
-        if g_lower.is_empty() || g_lower == "all" {
-            return true;
-        }
-        self.genres
-            .iter()
-            .any(|g| g.trim().to_lowercase() == g_lower)
+        if g_lower.is_empty() || g_lower == "all" { return true; }
+        self.genres.iter().any(|g| g.trim().to_lowercase() == g_lower)
     }
 
     fn to_dto(&self) -> PublicCatalogItemDto {
-        let payload = serde_json::from_str::<UserCreationDto>(&self.snapshot_json)
-            .ok()
-            .map(|snap| snap.payload);
+        let payload = serde_json::from_str::<UserCreationDto>(&self.snapshot_json).ok().map(|snap| snap.payload);
         PublicCatalogItemDto {
             creation_id: self.creation_id.clone(),
             owner_user_id: self.owner_user_id,
@@ -167,35 +161,20 @@ pub(crate) fn is_cjk_char(c: char) -> bool {
     )
 }
 
-pub(crate) fn contains_cjk(text: &str) -> bool {
-    text.chars().any(is_cjk_char)
-}
+pub(crate) fn contains_cjk(text: &str) -> bool { text.chars().any(is_cjk_char) }
 
 pub(crate) fn escape_like(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
+    for ch in input.chars() { match ch { '\\' | '%' | '_' => { out.push('\\'); out.push(ch); } _ => out.push(ch), } }
     out
 }
 
 pub(crate) fn sanitize_fts5_query(query: &str) -> Option<String> {
-    let tokens: Vec<String> = query
-        .split_whitespace()
+    let tokens: Vec<String> = query.split_whitespace()
         .filter(|tok| tok.chars().any(|c| c.is_alphanumeric() && !is_cjk_char(c)))
         .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
         .collect();
-    if tokens.is_empty() {
-        None
-    } else {
-        Some(tokens.join(" "))
-    }
+    if tokens.is_empty() { None } else { Some(tokens.join(" ")) }
 }
 
 fn extract_cjk_chars(text: &str) -> Vec<char> {
@@ -212,20 +191,12 @@ fn extract_latin_alnum_terms(text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     for ch in text.chars() {
         if ch.is_alphanumeric() && !is_cjk_char(ch) {
-            for lc in ch.to_lowercase() {
-                current.push(lc);
-            }
+            for lc in ch.to_lowercase() { current.push(lc); }
         } else if !current.is_empty() {
-            if seen.insert(current.clone()) {
-                terms.push(std::mem::take(&mut current));
-            } else {
-                current.clear();
-            }
+            if seen.insert(current.clone()) { terms.push(std::mem::take(&mut current)); } else { current.clear(); }
         }
     }
-    if !current.is_empty() && seen.insert(current.clone()) {
-        terms.push(current);
-    }
+    if !current.is_empty() && seen.insert(current.clone()) { terms.push(current); }
     terms
 }
 
@@ -236,16 +207,10 @@ fn matches_mixed_en_cjk(
     cjk_bigrams: &[String],
     cjk_chars: &[char],
 ) -> bool {
-    if row.any_field_contains_lower(q_lower) {
-        return true;
-    }
+    if row.any_field_contains_lower(q_lower) { return true; }
     let doc_lower = row.combined_doc_text().to_lowercase();
-    if !latin_terms
-        .iter()
-        .all(|term| doc_lower.contains(term.as_str()))
-    {
-        return false;
-    }
+    if !latin_terms.iter().all(|term| doc_lower.contains(term.as_str()))
+    { return false; }
     if !cjk_bigrams.is_empty() {
         cjk_bigrams.iter().any(|bg| doc_lower.contains(bg.as_str()))
     } else {
@@ -261,12 +226,7 @@ fn extract_cjk_bigrams(text: &str) -> Vec<String> {
         let mut s = String::with_capacity(6);
         s.push(pair[0]);
         s.push(pair[1]);
-        if seen.insert(s.clone()) {
-            out.push(s);
-            if out.len() >= MAX_CJK_BIGRAMS {
-                break;
-            }
-        }
+        if seen.insert(s.clone()) { out.push(s); if out.len() >= MAX_CJK_BIGRAMS { break; } }
     }
     out
 }
@@ -291,45 +251,24 @@ fn compute_text_relevance(
     let mut score = fts_bonus;
     let mut exact_hit = false;
 
-    if title_l.contains(q_lower) {
-        score += 20.0;
-        exact_hit = true;
-    }
-    if tags_l.contains(q_lower) || genres_l.contains(q_lower) {
-        score += 12.0;
-        exact_hit = true;
-    }
-    if sub_l.contains(q_lower) || author_l.contains(q_lower) {
-        score += 10.0;
-        exact_hit = true;
-    }
-    if sum_l.contains(q_lower) {
-        score += 8.0;
-        exact_hit = true;
-    }
-    if search_l.contains(q_lower) {
-        score += 5.0;
-        exact_hit = true;
-    }
+    if title_l.contains(q_lower) { score += 20.0; exact_hit = true; }
+    if tags_l.contains(q_lower) || genres_l.contains(q_lower) { score += 12.0; exact_hit = true; }
+    if sub_l.contains(q_lower) || author_l.contains(q_lower) { score += 10.0; exact_hit = true; }
+    if sum_l.contains(q_lower) { score += 8.0; exact_hit = true; }
+    if search_l.contains(q_lower) { score += 5.0; exact_hit = true; }
 
     if !cjk_bigrams.is_empty() {
         let mut title_hits = 0usize;
         let mut meta_hits = 0usize;
         let mut body_hits = 0usize;
         for bg in cjk_bigrams {
-            if row.title.contains(bg.as_str()) {
-                title_hits += 1;
-            }
+            if row.title.contains(bg.as_str()) { title_hits += 1; }
             if row.tags_text.contains(bg.as_str())
                 || row.genres_text.contains(bg.as_str())
                 || row.subtitle.contains(bg.as_str())
                 || row.author_display_name.contains(bg.as_str())
-            {
-                meta_hits += 1;
-            }
-            if row.summary.contains(bg.as_str()) || row.searchable_text.contains(bg.as_str()) {
-                body_hits += 1;
-            }
+            { meta_hits += 1; }
+            if row.summary.contains(bg.as_str()) || row.searchable_text.contains(bg.as_str()) { body_hits += 1; }
         }
         let denom = cjk_bigrams.len() as f64;
         score += (title_hits as f64 / denom) * 14.0;
@@ -350,17 +289,13 @@ fn compute_text_relevance(
     if !q_raw.is_empty() {
         let doc_embed = HybridMemoryEngine::embed_text(&row.combined_doc_text(), CATALOG_EMBED_DIMS);
         let sim = HybridMemoryEngine::cosine_similarity(query_embed, &doc_embed);
-        if sim.is_finite() && sim > 0.0 {
-            score += (sim as f64) * 4.0;
-        }
+        if sim.is_finite() && sim > 0.0 { score += (sim as f64) * 4.0; }
     }
 
     score
 }
 
-fn cmp_f64_desc(a: f64, b: f64) -> Ordering {
-    b.partial_cmp(&a).unwrap_or(Ordering::Equal)
-}
+fn cmp_f64_desc(a: f64, b: f64) -> Ordering { b.partial_cmp(&a).unwrap_or(Ordering::Equal) }
 
 fn cmp_featured_rank(a: Option<u32>, b: Option<u32>) -> Ordering {
     match (a, b) {
@@ -375,8 +310,7 @@ fn sort_scored_rows(entries: &mut [(PublicCatalogRow, f64)], sort: CatalogSortMo
     entries.sort_by(|(a, rel_a), (b, rel_b)| match sort {
         CatalogSortMode::Featured => {
             if has_query {
-                cmp_f64_desc(*rel_a, *rel_b)
-                    .then_with(|| cmp_featured_rank(a.featured_rank, b.featured_rank))
+                cmp_f64_desc(*rel_a, *rel_b).then_with(|| cmp_featured_rank(a.featured_rank, b.featured_rank))
                     .then_with(|| cmp_f64_desc(a.popularity_score, b.popularity_score))
                     .then_with(|| b.published_at_ms.cmp(&a.published_at_ms))
                     .then_with(|| a.creation_id.cmp(&b.creation_id))
@@ -390,23 +324,15 @@ fn sort_scored_rows(entries: &mut [(PublicCatalogRow, f64)], sort: CatalogSortMo
         CatalogSortMode::Popular => {
             let pop_a = a.engagement_count.saturating_add(a.save_or_install_count);
             let pop_b = b.engagement_count.saturating_add(b.save_or_install_count);
-            pop_b
-                .cmp(&pop_a)
-                .then_with(|| cmp_f64_desc(a.popularity_score, b.popularity_score))
-                .then_with(|| cmp_f64_desc(*rel_a, *rel_b))
-                .then_with(|| b.published_at_ms.cmp(&a.published_at_ms))
+            pop_b.cmp(&pop_a).then_with(|| cmp_f64_desc(a.popularity_score, b.popularity_score))
+                .then_with(|| cmp_f64_desc(*rel_a, *rel_b)).then_with(|| b.published_at_ms.cmp(&a.published_at_ms))
                 .then_with(|| a.creation_id.cmp(&b.creation_id))
         }
         CatalogSortMode::TopRated => cmp_f64_desc(a.rating_avg as f64, b.rating_avg as f64)
-            .then_with(|| b.rating_count.cmp(&a.rating_count))
-            .then_with(|| cmp_f64_desc(*rel_a, *rel_b))
-            .then_with(|| b.published_at_ms.cmp(&a.published_at_ms))
-            .then_with(|| a.creation_id.cmp(&b.creation_id)),
-        CatalogSortMode::Newest => b
-            .published_at_ms
-            .cmp(&a.published_at_ms)
-            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
-            .then_with(|| cmp_f64_desc(*rel_a, *rel_b))
+            .then_with(|| b.rating_count.cmp(&a.rating_count)).then_with(|| cmp_f64_desc(*rel_a, *rel_b))
+            .then_with(|| b.published_at_ms.cmp(&a.published_at_ms)).then_with(|| a.creation_id.cmp(&b.creation_id)),
+        CatalogSortMode::Newest => b.published_at_ms.cmp(&a.published_at_ms)
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms)).then_with(|| cmp_f64_desc(*rel_a, *rel_b))
             .then_with(|| a.creation_id.cmp(&b.creation_id)),
     });
 }
@@ -419,9 +345,7 @@ pub struct PublicCatalogSearchService {
 }
 
 impl PublicCatalogSearchService {
-    pub fn new(db: Arc<ServerDatabase>) -> Self {
-        Self { db }
-    }
+    pub fn new(db: Arc<ServerDatabase>) -> Self { Self { db } }
 
     fn query_candidates(
         &self,
@@ -430,62 +354,36 @@ impl PublicCatalogSearchService {
         genre: Option<&str>,
     ) -> Result<Vec<(PublicCatalogRow, f64)>> {
         let q_untrimmed = query.unwrap_or("");
-        if q_untrimmed.contains('\0') {
-            return Ok(Vec::new());
-        }
+        if q_untrimmed.contains('\0') { return Ok(Vec::new()); }
         let q_raw = q_untrimmed.trim();
-        let genre_clean = genre
-            .map(str::trim)
-            .filter(|g| !g.is_empty() && !g.eq_ignore_ascii_case("all"));
+        let genre_clean = genre.map(str::trim).filter(|g| !g.is_empty() && !g.eq_ignore_ascii_case("all"));
 
         self.db.pool().with_reader(|conn| {
             if q_raw.is_empty() {
                 let rows = if let Some(k) = kind {
                     let mut stmt = conn
-                        .prepare(&format!(
-                            "SELECT {PUBLIC_CATALOG_COLS} FROM public_catalog_entries WHERE kind = ?1"
-                        ))
+                        .prepare(&format!("SELECT {PUBLIC_CATALOG_COLS} FROM public_catalog_entries WHERE kind = ?1"))
                         .map_db()?;
-                    let collected = stmt
-                        .query_map(params![k.as_str()], PublicCatalogRow::from_row)
-                        .map_db()?
-                        .collect::<std::result::Result<Vec<_>, _>>()
-                        .map_db()?;
+                    let collected = stmt.query_map(params![k.as_str()], PublicCatalogRow::from_row).map_db()?
+                        .collect::<std::result::Result<Vec<_>, _>>().map_db()?;
                     collected
                 } else {
-                    let mut stmt = conn
-                        .prepare(&format!(
-                            "SELECT {PUBLIC_CATALOG_COLS} FROM public_catalog_entries"
-                        ))
+                    let mut stmt = conn.prepare(&format!("SELECT {PUBLIC_CATALOG_COLS} FROM public_catalog_entries"))
                         .map_db()?;
-                    let collected = stmt
-                        .query_map([], PublicCatalogRow::from_row)
-                        .map_db()?
-                        .collect::<std::result::Result<Vec<_>, _>>()
-                        .map_db()?;
+                    let collected = stmt.query_map([], PublicCatalogRow::from_row).map_db()?
+                        .collect::<std::result::Result<Vec<_>, _>>().map_db()?;
                     collected
                 };
-                return Ok(rows
-                    .into_iter()
-                    .filter(|r| genre_clean.is_none_or(|g| r.matches_genre(g)))
-                    .map(|r| (r, 0.0))
-                    .collect());
+                return Ok(rows.into_iter().filter(|r| genre_clean.is_none_or(|g| r.matches_genre(g)))
+                    .map(|r| (r, 0.0)).collect());
             }
 
             let mut candidates: HashMap<String, (PublicCatalogRow, f64)> = HashMap::new();
             let q_lower = q_raw.to_lowercase();
             let literal_wildcard = has_literal_like_wildcard(q_raw);
             let has_cjk = contains_cjk(q_raw);
-            let cjk_chars = if has_cjk {
-                extract_cjk_chars(q_raw)
-            } else {
-                Vec::new()
-            };
-            let cjk_bigrams = if has_cjk && !literal_wildcard {
-                extract_cjk_bigrams(q_raw)
-            } else {
-                Vec::new()
-            };
+            let cjk_chars = if has_cjk { extract_cjk_chars(q_raw) } else { Vec::new() };
+            let cjk_bigrams = if has_cjk && !literal_wildcard { extract_cjk_bigrams(q_raw) } else { Vec::new() };
             let latin_terms = if has_cjk && !literal_wildcard {
                 extract_latin_alnum_terms(q_raw)
             } else {
@@ -500,11 +398,9 @@ impl PublicCatalogSearchService {
                 None
             } else if is_mixed_en_cjk {
                 Some(
-                    latin_terms
-                        .iter()
+                    latin_terms.iter()
                         .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
-                        .collect::<Vec<_>>()
-                        .join(" "),
+                        .collect::<Vec<_>>().join(" "),
                 )
             } else {
                 sanitize_fts5_query(q_raw)
@@ -537,19 +433,15 @@ impl PublicCatalogSearchService {
                         Ok((rec, bonus))
                     };
                     let fts_rows = if let Some(k) = kind {
-                        stmt.query_map(params![fts_query, k.as_str()], map_fts_row)
-                            .ok()
+                        stmt.query_map(params![fts_query, k.as_str()], map_fts_row).ok()
                             .map(|iter| iter.filter_map(std::result::Result::ok).collect::<Vec<_>>())
                             .unwrap_or_default()
                     } else {
-                        stmt.query_map(params![fts_query], map_fts_row)
-                            .ok()
+                        stmt.query_map(params![fts_query], map_fts_row).ok()
                             .map(|iter| iter.filter_map(std::result::Result::ok).collect::<Vec<_>>())
                             .unwrap_or_default()
                     };
-                    for (rec, bonus) in fts_rows {
-                        candidates.insert(rec.creation_id.clone(), (rec, bonus));
-                    }
+                    for (rec, bonus) in fts_rows { candidates.insert(rec.creation_id.clone(), (rec, bonus)); }
                 }
             }
 
@@ -557,21 +449,15 @@ impl PublicCatalogSearchService {
             let mut seen_patterns: HashSet<String> = HashSet::new();
             let mut like_patterns: Vec<String> = Vec::new();
             let full_pat = format!("%{}%", escape_like(&q_lower));
-            if seen_patterns.insert(full_pat.clone()) {
-                like_patterns.push(full_pat);
-            }
+            if seen_patterns.insert(full_pat.clone()) { like_patterns.push(full_pat); }
             for bg in &cjk_bigrams {
                 let pat = format!("%{}%", escape_like(bg));
-                if seen_patterns.insert(pat.clone()) {
-                    like_patterns.push(pat);
-                }
+                if seen_patterns.insert(pat.clone()) { like_patterns.push(pat); }
             }
             if is_mixed_en_cjk && cjk_bigrams.is_empty() {
                 if let Some(&first_cjk) = cjk_chars.first() {
                     let pat = format!("%{}%", escape_like(&first_cjk.to_string()));
-                    if seen_patterns.insert(pat.clone()) {
-                        like_patterns.push(pat);
-                    }
+                    if seen_patterns.insert(pat.clone()) { like_patterns.push(pat); }
                 }
             }
 
@@ -596,34 +482,23 @@ impl PublicCatalogSearchService {
             let mut like_stmt = conn.prepare(&like_sql).map_db()?;
             for pat in &like_patterns {
                 let rows = if let Some(k) = kind {
-                    like_stmt
-                        .query_map(params![pat, k.as_str()], PublicCatalogRow::from_row)
-                        .map_db()?
-                        .collect::<std::result::Result<Vec<_>, _>>()
-                        .map_db()?
+                    like_stmt.query_map(params![pat, k.as_str()], PublicCatalogRow::from_row).map_db()?
+                        .collect::<std::result::Result<Vec<_>, _>>().map_db()?
                 } else {
-                    like_stmt
-                        .query_map(params![pat], PublicCatalogRow::from_row)
-                        .map_db()?
-                        .collect::<std::result::Result<Vec<_>, _>>()
-                        .map_db()?
+                    like_stmt.query_map(params![pat], PublicCatalogRow::from_row).map_db()?
+                        .collect::<std::result::Result<Vec<_>, _>>().map_db()?
                 };
-                for rec in rows {
-                    candidates.entry(rec.creation_id.clone()).or_insert((rec, 0.0));
-                }
+                for rec in rows { candidates.entry(rec.creation_id.clone()).or_insert((rec, 0.0)); }
             }
 
             let query_embed = HybridMemoryEngine::embed_text(q_raw, CATALOG_EMBED_DIMS);
 
-            let scored: Vec<(PublicCatalogRow, f64)> = candidates
-                .into_values()
+            let scored: Vec<(PublicCatalogRow, f64)> = candidates.into_values()
                 .filter(|(r, _)| genre_clean.is_none_or(|g| r.matches_genre(g)))
-                .filter(|(r, _)| !literal_wildcard || r.any_field_contains_lower(&q_lower))
-                .filter(|(r, _)| {
+                .filter(|(r, _)| !literal_wildcard || r.any_field_contains_lower(&q_lower)).filter(|(r, _)| {
                     !is_mixed_en_cjk
                         || matches_mixed_en_cjk(r, &q_lower, &latin_terms, &cjk_bigrams, &cjk_chars)
-                })
-                .map(|(r, fts_bonus)| {
+                }).map(|(r, fts_bonus)| {
                     let rel = compute_text_relevance(
                         &r,
                         q_raw,
@@ -634,8 +509,7 @@ impl PublicCatalogSearchService {
                         fts_bonus,
                     );
                     (r, rel)
-                })
-                .collect();
+                }).collect();
 
             Ok(scored)
         })
@@ -658,19 +532,9 @@ impl PublicCatalogSearchService {
         sort_scored_rows(&mut entries, sort, has_query);
 
         let total = entries.len();
-        if limit == 0 || offset >= total {
-            return Ok(CatalogQueryResponse {
-                items: Vec::new(),
-                total,
-            });
-        }
+        if limit == 0 || offset >= total { return Ok(CatalogQueryResponse { items: Vec::new(), total, }); }
         let clamped_limit = limit.min(MAX_CATALOG_LIMIT);
-        let items = entries
-            .into_iter()
-            .skip(offset)
-            .take(clamped_limit)
-            .map(|(row, _)| row.to_dto())
-            .collect();
+        let items = entries.into_iter().skip(offset).take(clamped_limit).map(|(row, _)| row.to_dto()).collect();
         Ok(CatalogQueryResponse { items, total })
     }
 
@@ -682,21 +546,12 @@ impl PublicCatalogSearchService {
         sort: CatalogSortMode,
         limit: usize,
     ) -> Result<Vec<PublicCatalogItemDto>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
+        if limit == 0 { return Ok(Vec::new()); }
         let has_query = query.map(str::trim).is_some_and(|q| !q.is_empty());
-        let mut entries: Vec<(PublicCatalogRow, f64)> = self
-            .query_candidates(None, query, genre)?
-            .into_iter()
-            .filter(|(r, _)| r.kind != CreationKind::App)
-            .collect();
+        let mut entries: Vec<(PublicCatalogRow, f64)> = self.query_candidates(None, query, genre)?.into_iter()
+            .filter(|(r, _)| r.kind != CreationKind::App).collect();
         sort_scored_rows(&mut entries, sort, has_query);
-        Ok(entries
-            .into_iter()
-            .take(limit.min(MAX_CATALOG_LIMIT))
-            .map(|(row, _)| row.to_dto())
-            .collect())
+        Ok(entries.into_iter().take(limit.min(MAX_CATALOG_LIMIT)).map(|(row, _)| row.to_dto()).collect())
     }
 
     /// Composite recommendation ranker over published+public catalog entries ONLY.
@@ -712,22 +567,14 @@ impl PublicCatalogSearchService {
         }
         let clamped_limit = limit.min(MAX_RECOMMEND_LIMIT);
         let q_clean = query.unwrap_or("").trim();
-        let genre_clean = genre
-            .map(str::trim)
-            .filter(|g| !g.is_empty() && !g.eq_ignore_ascii_case("all"));
+        let genre_clean = genre.map(str::trim).filter(|g| !g.is_empty() && !g.eq_ignore_ascii_case("all"));
         let candidates = self.query_candidates(
             kind,
-            if q_clean.is_empty() {
-                None
-            } else {
-                Some(q_clean)
-            },
+            if q_clean.is_empty() { None } else { Some(q_clean) },
             genre_clean,
         )?;
 
-        let mut ranked: Vec<(PublicCatalogRow, f64)> = candidates
-            .into_iter()
-            .map(|(row, rel)| {
+        let mut ranked: Vec<(PublicCatalogRow, f64)> = candidates.into_iter().map(|(row, rel)| {
                 let bayesian = ((row.rating_avg as f64) * (row.rating_count as f64) + 3.5 * 2.0)
                     / ((row.rating_count as f64) + 2.0);
                 let pop = ((row.engagement_count.saturating_add(row.save_or_install_count)) as f64).ln_1p();
@@ -735,30 +582,21 @@ impl PublicCatalogSearchService {
                     Some(rank) => 4.0 / ((rank as f64) + 1.0),
                     None => 0.0,
                 };
-                let genre_boost = if genre_clean.is_some_and(|g| row.matches_genre(g)) {
-                    2.5
-                } else {
-                    0.0
-                };
+                let genre_boost = if genre_clean.is_some_and(|g| row.matches_genre(g)) { 2.5 } else { 0.0 };
                 let composite = if q_clean.is_empty() {
                     bayesian * 2.5 + pop * 1.2 + featured_boost + genre_boost
                 } else {
                     rel * 3.0 + bayesian * 1.8 + pop * 0.8 + featured_boost + genre_boost
                 };
                 (row, composite)
-            })
-            .collect();
+            }).collect();
 
         ranked.sort_by(|(a, sa), (b, sb)| {
-            cmp_f64_desc(*sa, *sb)
-                .then_with(|| b.published_at_ms.cmp(&a.published_at_ms))
+            cmp_f64_desc(*sa, *sb).then_with(|| b.published_at_ms.cmp(&a.published_at_ms))
                 .then_with(|| a.creation_id.cmp(&b.creation_id))
         });
 
-        let items = ranked
-            .into_iter()
-            .take(clamped_limit)
-            .map(|(row, score)| {
+        let items = ranked.into_iter().take(clamped_limit).map(|(row, score)| {
                 let rating_note = if row.rating_count > 0 {
                     format!("{:.1}★ ({})", row.rating_avg, row.rating_count)
                 } else {
@@ -786,8 +624,7 @@ impl PublicCatalogSearchService {
                     score: score as f32,
                     reason,
                 }
-            })
-            .collect();
+            }).collect();
 
         Ok(CatalogRecommendResponse { items })
     }

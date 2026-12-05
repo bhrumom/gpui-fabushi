@@ -20,9 +20,7 @@ fn chat_detail_with_flag(
 ) -> serde_json::Value {
     if let Ok(Some(chat)) = state.db.get_chat(chat_id) {
         let mut val = crate::routes::chat_lifecycle::chat_detail_json(state, user_id, &chat);
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert(flag_key.to_string(), json!(true));
-        }
+        if let Some(obj) = val.as_object_mut() { obj.insert(flag_key.to_string(), json!(true)); }
         val
     } else {
         json!({ "chat_id": chat_id.0, flag_key: true })
@@ -41,12 +39,8 @@ fn has_chat_admin_right(
     is_admin: bool,
     required_bit: u32,
 ) -> bool {
-    if chat.creator_id == user_id {
-        return true;
-    }
-    if !is_admin {
-        return false;
-    }
+    if chat.creator_id == user_id { return true; }
+    if !is_admin { return false; }
     let rights = member.map(|m| m.admin_rights).unwrap_or(0);
     (rights & required_bit) != 0
 }
@@ -156,9 +150,7 @@ pub async fn invites_join(auth: AuthBearer, State(state): State<Arc<AppState>>, 
                 status: "pending".into(),
             });
             if let Ok(admins) = state.db.list_chat_admin_user_ids(chat_id) {
-                for adm in admins {
-                    state.gateway_hub.broadcast_to_user(adm, ev.clone());
-                }
+                for adm in admins { state.gateway_hub.broadcast_to_user(adm, ev.clone()); }
             }
             let bio_opt = state.db.get_user(auth.user_id).ok().flatten().and_then(|u| u.bio);
             let link_formatted = crate::db::ServerDatabase::format_invite_link(
@@ -280,22 +272,12 @@ pub async fn folder_links_create(
     let payload = if body.is_empty() {
         json!({})
     } else {
-        match parse_json_object(&body) {
-            Ok(v) => v,
-            Err(r) => return r,
-        }
+        match parse_json_object(&body) { Ok(v) => v, Err(r) => return r, }
     };
-    let title = payload
-        .get("title")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let title = payload.get("title").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
         .unwrap_or(&folder.title);
-    let raw_chat_ids: Vec<i64> = payload
-        .get("chat_ids")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
-        .unwrap_or_else(|| folder.include_chats.clone());
+    let raw_chat_ids: Vec<i64> = payload.get("chat_ids").and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_else(|| folder.include_chats.clone());
     let mut validated_chat_ids: Vec<i64> = Vec::with_capacity(raw_chat_ids.len());
     for cid in raw_chat_ids {
         if cid <= 0 {
@@ -305,9 +287,7 @@ pub async fn folder_links_create(
                 "Folder share links require valid positive chat IDs",
             );
         }
-        if validated_chat_ids.contains(&cid) {
-            continue;
-        }
+        if validated_chat_ids.contains(&cid) { continue; }
         let (chat, member, is_admin) = match check_active_membership(&state, ChatId(cid), auth.user_id) {
             Ok(c) => c,
             Err(_) => {
@@ -345,13 +325,8 @@ pub async fn folder_links_create(
         validated_chat_ids.push(cid);
     }
     let base = state.config.normalized_public_base_url();
-    match state
-        .db
-        .create_folder_link(auth.user_id, folder_id, title, &validated_chat_ids, base)
-    {
-        Ok(link) => (StatusCode::CREATED, Json(link)).into_response(),
-        Err(e) => map_telegram_err(e),
-    }
+    match state.db.create_folder_link(auth.user_id, folder_id, title, &validated_chat_ids, base)
+    { Ok(link) => (StatusCode::CREATED, Json(link)).into_response(), Err(e) => map_telegram_err(e), }
 }
 
 pub async fn folder_links_delete(
@@ -360,10 +335,7 @@ pub async fn folder_links_delete(
     Path((folder_id, slug)): Path<(i64, String)>,
 ) -> Response {
     match state.db.delete_folder_link(auth.user_id, folder_id, &slug) {
-        Ok(true) => (
-            StatusCode::OK,
-            Json(json!({ "deleted": true, "folder_id": folder_id, "slug": slug })),
-        )
+        Ok(true) => (StatusCode::OK, Json(json!({ "deleted": true, "folder_id": folder_id, "slug": slug })))
             .into_response(),
         Ok(false) => err_resp(StatusCode::NOT_FOUND, "not_found", "Folder share link not found"),
         Err(e) => map_telegram_err(e),
@@ -394,22 +366,14 @@ pub async fn folder_link_join(
         Ok(None) => return err_resp(StatusCode::NOT_FOUND, "not_found", "Folder share link not found"),
         Err(e) => return map_telegram_err(e),
     };
-    let joined_chat_ids = match state
-        .db
-        .join_folder_link_chats(auth.user_id, owner_user_id, &link.chat_ids)
-    {
-        Ok(ids) => ids,
-        Err(e) => return map_telegram_err(e),
-    };
-    for &cid in &joined_chat_ids {
-        state.gateway_hub.subscribe_chat(cid, auth.user_id);
-    }
+    let joined_chat_ids = match state.db.join_folder_link_chats(auth.user_id, owner_user_id, &link.chat_ids)
+    { Ok(ids) => ids, Err(e) => return map_telegram_err(e), };
+    for &cid in &joined_chat_ids { state.gateway_hub.subscribe_chat(cid, auth.user_id); }
     let req = UpsertFolderRequest {
         id: 0,
         title: link.title.clone(),
         emoticon: Some("📁".to_string()),
-        include_chats: joined_chat_ids.clone(),
-        ..Default::default()
+        include_chats: joined_chat_ids.clone(),..Default::default()
     };
     match state.db.upsert_folder(auth.user_id, None, &req) {
         Ok(folder) => {
@@ -426,8 +390,7 @@ pub async fn folder_link_join(
                     "joined_chat_ids": joined_chat_ids,
                     "link": link,
                 })),
-            )
-                .into_response()
+            ).into_response()
         }
         Err(e) => map_telegram_err(e),
     }
@@ -581,11 +544,7 @@ pub async fn draft_put(auth: AuthBearer, State(state): State<Arc<AppState>>, Pat
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
     let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
     if text.encode_utf16().count() > 4096 {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "draft_too_long",
-            "Draft text cannot exceed 4096 UTF-16 code units",
-        );
+        return err_resp(StatusCode::BAD_REQUEST, "draft_too_long", "Draft text cannot exceed 4096 UTF-16 code units");
     }
     let topic_id = payload.get("topic_id").and_then(|v| v.as_i64()).unwrap_or(0);
     let reply_to = payload.get("reply_to_msg_id").or_else(|| payload.get("reply_to")).and_then(|v| v.as_i64());
@@ -647,11 +606,7 @@ pub async fn chat_clear_history(
                 let _ = state.search_indexer.delete_chat(chat_id.to_string()).await;
                 let _ = state.search_indexer.commit().await;
                 let tombstone = DeleteTombstone::new(PeerId::Chat(ChatId(chat_id)), deleted_ids, true);
-                broadcast_chat_event(
-                    &state,
-                    ChatId(chat_id),
-                    UpdateEvent::DeleteMessages(tombstone),
-                );
+                broadcast_chat_event(&state, ChatId(chat_id), UpdateEvent::DeleteMessages(tombstone),);
             }
             if matches!(chat.chat_type, 1 | 2 | 3) {
                 crate::messaging::permissions::record_admin_log_event(
@@ -669,19 +624,9 @@ pub async fn chat_clear_history(
             broadcast_chat_event(
                 &state,
                 ChatId(chat_id),
-                UpdateEvent::PinnedMessagesChanged {
-                    chat_id: ChatId(chat_id),
-                    pinned_ids: Vec::new(),
-                },
+                UpdateEvent::PinnedMessagesChanged { chat_id: ChatId(chat_id), pinned_ids: Vec::new(), },
             );
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "chat_id": chat_id,
-                    "cleared": true,
-                    "deleted_count": deleted_count,
-                })),
-            )
+            (StatusCode::OK, Json(json!({ "chat_id": chat_id, "cleared": true, "deleted_count": deleted_count, })))
                 .into_response()
         }
         Err(e) => map_telegram_err(e),
@@ -693,9 +638,7 @@ pub async fn chat_leave_or_delete(
     State(state): State<Arc<AppState>>,
     Path(chat_id): Path<i64>,
 ) -> Response {
-    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) {
-        return r;
-    }
+    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) { return r; }
     match state.db.leave_or_delete_chat(ChatId(chat_id), auth.user_id) {
         Ok(true) => {
             state.gateway_hub.unsubscribe_chat(chat_id, auth.user_id);
@@ -711,11 +654,7 @@ pub async fn chat_leave_or_delete(
                     "member_left", Some(auth.user_id), None, None, None,
                 );
             }
-            (
-                StatusCode::OK,
-                Json(json!({ "chat_id": chat_id, "deleted": true })),
-            )
-                .into_response()
+            (StatusCode::OK, Json(json!({ "chat_id": chat_id, "deleted": true }))).into_response()
         }
         Ok(false) => err_resp(StatusCode::NOT_FOUND, "not_found", "Chat not found"),
         Err(e) => map_telegram_err(e),
@@ -742,16 +681,9 @@ pub async fn chat_set_ttl(
     let payload = if body.is_empty() {
         json!({ "ttl_seconds": 0 })
     } else {
-        match parse_json_object(&body) {
-            Ok(v) => v,
-            Err(r) => return r,
-        }
+        match parse_json_object(&body) { Ok(v) => v, Err(r) => return r, }
     };
-    let ttl_seconds = payload
-        .get("ttl_seconds")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0)
-        .min(31_536_000) as u32;
+    let ttl_seconds = payload.get("ttl_seconds").and_then(|v| v.as_u64()).unwrap_or(0).min(31_536_000) as u32;
     let prev_ttl = state.db.get_chat_ttl(ChatId(chat_id)).unwrap_or(0);
     match state.db.set_chat_ttl(ChatId(chat_id), ttl_seconds) {
         Ok(saved_ttl) => {
@@ -761,14 +693,8 @@ pub async fn chat_set_ttl(
                 Some(&json!({ "ttl_seconds": prev_ttl })),
                 Some(&json!({ "ttl_seconds": saved_ttl })),
             );
-            if saved_ttl > 0 {
-                enforce_ttl_expiry(&state).await;
-            }
-            (
-                StatusCode::OK,
-                Json(json!({ "chat_id": chat_id, "ttl_seconds": saved_ttl })),
-            )
-                .into_response()
+            if saved_ttl > 0 { enforce_ttl_expiry(&state).await; }
+            (StatusCode::OK, Json(json!({ "chat_id": chat_id, "ttl_seconds": saved_ttl }))).into_response()
         }
         Err(e) => map_telegram_err(e),
     }
@@ -779,9 +705,7 @@ pub async fn chat_send_as_list(
     State(state): State<Arc<AppState>>,
     Path(chat_id): Path<i64>,
 ) -> Response {
-    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) {
-        return r;
-    }
+    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) { return r; }
     let mut peers = Vec::new();
     if let Ok(Some(u)) = state.db.get_user(auth.user_id) {
         let full = match &u.last_name {

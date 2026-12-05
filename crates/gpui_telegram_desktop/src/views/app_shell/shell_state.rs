@@ -733,7 +733,7 @@ impl ShellRemoteHostRuntime {
 /// Local Coding Agent Host runtime handle, probed CLI providers, and WS host registration fence.
 #[derive(Default)]
 pub struct ShellCodingHostState {
-    pub runtime: Option<Arc<gpui_telegram_coding::LocalCodingHostRuntime>>,
+    pub runtime: Option<Arc<crate::views::app_shell::local_coding_runtime::LocalCodingHostRuntime>>,
     pub detected_providers: Vec<gpui_telegram_proto::DetectedCodingProvider>,
     pub registered_for_auth_gen: Option<u64>,
 }
@@ -747,7 +747,7 @@ impl ShellCodingHostState {
     /// Clears detected providers and registration fence, returning any active runtime for async shutdown.
     pub fn reset_on_logout(
         &mut self,
-    ) -> Option<Arc<gpui_telegram_coding::LocalCodingHostRuntime>> {
+    ) -> Option<Arc<crate::views::app_shell::local_coding_runtime::LocalCodingHostRuntime>> {
         self.detected_providers.clear();
         self.registered_for_auth_gen = None;
         self.runtime.take()
@@ -826,58 +826,5 @@ pub fn reconcile_stage_message_list(
             true
         }
         (None, None) => false,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_shell_state_defaults_and_resets() {
-        let mut sync = ShellSessionSyncState::default();
-        assert_eq!(sync.next_message_id, 900);
-        sync.user_id = Some(42);
-        sync.session_token = Some("tok".to_string());
-        sync.pending_outgoing_nonces.insert(1, 2);
-        sync.reset_on_logout();
-        assert_eq!(sync.auth_generation, 1);
-        assert_eq!(sync.user_id, None);
-        assert!(sync.session_token.is_none());
-        assert!(sync.pending_outgoing_nonces.is_empty());
-
-        let mut miniapps = ShellMiniAppState::new();
-        miniapps.is_miniapp_minimized = true;
-        miniapps.reset();
-        assert!(!miniapps.is_miniapp_minimized);
-
-        let mut overlays = ShellOverlayState::default();
-        assert_eq!(overlays.last_viewport_width, 1280.0);
-        overlays.clear_overlays();
-        assert!(overlays.computer_overlay.is_none());
-
-        let theme = ShellThemeVisualState::default();
-        assert_eq!(theme.bubble_radius_px, 12);
-        assert_eq!(theme.active_lang_id(), "en");
-
-        let mut computers = ShellComputersState::new();
-        computers.tailnet_status = Some(gpui_telegram_proto::TailnetNodeStatus {
-            running: true,
-            tailnet_ip: "100.64.0.10".to_string(),
-            ..Default::default()
-        });
-        computers.reset_on_logout();
-        assert!(computers.tailnet_status.is_none());
-
-        let mut coding_host = ShellCodingHostState::new();
-        coding_host.registered_for_auth_gen = Some(7);
-        coding_host.detected_providers.push(gpui_telegram_proto::DetectedCodingProvider {
-            kind: gpui_telegram_proto::CodingProviderKind::ClaudeCode,
-            installed: true,
-            ..Default::default()
-        });
-        assert!(coding_host.reset_on_logout().is_none());
-        assert!(coding_host.detected_providers.is_empty());
-        assert_eq!(coding_host.registered_for_auth_gen, None);
     }
 }

@@ -6,16 +6,13 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use openbot_contracts::agents::{
-    AGENT_BACKUP_MODEL_LIMIT, AGENT_FOLDER_LIMIT, AgentAccess, AgentModelChoice,
-    AgentReasoningEffort, AgentSummary, BusyMessageMode,
-};
-use openbot_contracts::avatar::{
+use fabushi_ui_specs::contracts::agents::AgentReasoningEffort;
+use fabushi_ui_specs::contracts::avatar::{
     AVATAR_COLOR_CHOICES, AvatarColorChoice, AvatarHue, AvatarMood, AvatarStyle, BloubExpression,
     BloubShape, PlushTransition, avatar_seed_for_face,
 };
-use openbot_contracts::limits::INPUT_LIMITS;
-use openbot_contracts::providers::AgentProviderId;
+use fabushi_ui_specs::contracts::limits::INPUT_LIMITS;
+use fabushi_ui_specs::contracts::providers::AgentProviderId;
 use serde::{Deserialize, Serialize};
 
 /// Minimal empty-state avatar controller for Global Search.
@@ -56,7 +53,7 @@ impl GlobalSearchPlushState {
             None,
             None,
             size_px.max(24.0),
-            openbot_contracts::avatar::AvatarMood::Idle,
+            fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
             None,
         )
     }

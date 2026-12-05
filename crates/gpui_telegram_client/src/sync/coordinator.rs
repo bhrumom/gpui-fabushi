@@ -10,11 +10,7 @@ use std::sync::Arc;
 pub enum SyncOutcome {
     Contiguous,
     Duplicate,
-    GapDetected {
-        last_seen: u64,
-        incoming: u64,
-        missing_range: RangeInclusive<u64>,
-    },
+    GapDetected { last_seen: u64, incoming: u64, missing_range: RangeInclusive<u64>, },
 }
 
 #[derive(Debug, Default, Clone)]
@@ -24,32 +20,20 @@ pub struct ClientSyncCoordinator {
 }
 
 impl ClientSyncCoordinator {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub fn new() -> Self { Self::default() }
 
-    pub fn last_pts(&self, chat_id: ChatId) -> u64 {
-        *self.last_seen_pts.read().get(&chat_id).unwrap_or(&0)
-    }
+    pub fn last_pts(&self, chat_id: ChatId) -> u64 { *self.last_seen_pts.read().get(&chat_id).unwrap_or(&0) }
 
-    pub fn set_pts(&self, chat_id: ChatId, pts: u64) {
-        self.last_seen_pts.write().insert(chat_id, pts);
-    }
+    pub fn set_pts(&self, chat_id: ChatId, pts: u64) { self.last_seen_pts.write().insert(chat_id, pts); }
 
-    pub fn clear(&self) {
-        self.last_seen_pts.write().clear();
-        self.pending_gap_buffers.write().clear();
-    }
+    pub fn clear(&self) { self.last_seen_pts.write().clear(); self.pending_gap_buffers.write().clear(); }
 
     pub fn evaluate_update(&self, update: &PtsUpdate) -> SyncOutcome {
         let mut map = self.last_seen_pts.write();
         let last = map.entry(update.chat_id).or_insert(0);
 
         // Initial unseeded chat state: adopt incoming pts if uninitialized
-        if *last == 0 {
-            *last = update.pts;
-            return SyncOutcome::Contiguous;
-        }
+        if *last == 0 { *last = update.pts; return SyncOutcome::Contiguous; }
 
         // Ephemeral updates (pts_count == 0)
         if update.pts_count == 0 {
@@ -74,20 +58,13 @@ impl ClientSyncCoordinator {
             SyncOutcome::Duplicate
         } else {
             // Sequence gap detected: prev > *last
-            SyncOutcome::GapDetected {
-                last_seen: *last,
-                incoming: update.pts,
-                missing_range: (*last + 1)..=prev,
-            }
+            SyncOutcome::GapDetected { last_seen: *last, incoming: update.pts, missing_range: (*last + 1)..=prev, }
         }
     }
 
     pub fn buffer_gap_update(&self, update: PtsUpdate) {
         let mut buffers = self.pending_gap_buffers.write();
-        buffers
-            .entry(update.chat_id)
-            .or_default()
-            .insert(update.pts, update);
+        buffers.entry(update.chat_id).or_default().insert(update.pts, update);
     }
 
     pub fn drain_contiguous_buffer(&self, chat_id: ChatId) -> Vec<PtsUpdate> {
@@ -120,14 +97,10 @@ impl ClientSyncCoordinator {
             SyncOutcome::Contiguous | SyncOutcome::Duplicate => Ok(()),
             SyncOutcome::GapDetected {
                 last_seen,
-                incoming,
-                ..
+                incoming,..
             } => {
                 self.buffer_gap_update(update);
-                Err(TelegramError::PtsSequenceGap {
-                    last_seen,
-                    incoming,
-                })
+                Err(TelegramError::PtsSequenceGap { last_seen, incoming, })
             }
         }
     }

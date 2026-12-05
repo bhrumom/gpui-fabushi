@@ -19,12 +19,7 @@ pub enum PushPlatform {
 
 impl PushPlatform {
     pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Apns => "apns",
-            Self::Webpush => "webpush",
-            Self::Fcm => "fcm",
-            Self::Mock => "mock",
-        }
+        match self { Self::Apns => "apns", Self::Webpush => "webpush", Self::Fcm => "fcm", Self::Mock => "mock", }
     }
 
     pub fn from_str_loose(s: &str) -> Option<Self> {

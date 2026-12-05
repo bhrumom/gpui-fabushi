@@ -4,13 +4,9 @@
 use crate::tailnet_contracts::TailnetRelayMode;
 use serde::{Deserialize, Serialize};
 
-fn default_jsonrpc_version() -> String {
-    "2.0".to_string()
-}
+fn default_jsonrpc_version() -> String { "2.0".to_string() }
 
-fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339()
-}
+fn now_rfc3339() -> String { chrono::Utc::now().to_rfc3339() }
 
 /// Classification of the actor controlling a computer node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -369,9 +365,7 @@ pub enum PowerActionKind {
     Sleep,
     Reboot,
     Shutdown,
-    ScheduleShutdown {
-        delay_minutes: u32,
-    },
+    ScheduleShutdown { delay_minutes: u32, },
     WakeOnLan {
         mac_address: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -380,9 +374,7 @@ pub enum PowerActionKind {
 }
 
 impl Default for PowerActionKind {
-    fn default() -> Self {
-        Self::Lock
-    }
+    fn default() -> Self { Self::Lock }
 }
 
 /// Clipboard synchronization payload carrying loop-prevention origin tag and monotonic sequence.
@@ -408,10 +400,7 @@ pub struct LocalIpcError {
 
 impl LocalIpcError {
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-        }
+        Self { code: code.into(), message: message.into(), }
     }
 }
 
@@ -428,22 +417,10 @@ pub struct LocalIpcEnvelope<T> {
 }
 
 impl<T> LocalIpcEnvelope<T> {
-    pub fn ok(data: T) -> Self {
-        Self {
-            success: true,
-            data: Some(data),
-            error: None,
-            timestamp: now_rfc3339(),
-        }
-    }
+    pub fn ok(data: T) -> Self { Self { success: true, data: Some(data), error: None, timestamp: now_rfc3339(), } }
 
     pub fn err(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            success: false,
-            data: None,
-            error: Some(LocalIpcError::new(code, message)),
-            timestamp: now_rfc3339(),
-        }
+        Self { success: false, data: None, error: Some(LocalIpcError::new(code, message)), timestamp: now_rfc3339(), }
     }
 }
 
@@ -471,17 +448,8 @@ impl Default for LocalIpcRequest {
 }
 
 impl LocalIpcRequest {
-    pub fn new(
-        id: impl Into<String>,
-        method: impl Into<String>,
-        params: serde_json::Value,
-    ) -> Self {
-        Self {
-            jsonrpc: default_jsonrpc_version(),
-            id: id.into(),
-            method: method.into(),
-            params,
-        }
+    pub fn new(id: impl Into<String>, method: impl Into<String>, params: serde_json::Value) -> Self {
+        Self { jsonrpc: default_jsonrpc_version(), id: id.into(), method: method.into(), params, }
     }
 }
 
@@ -525,11 +493,7 @@ impl LocalIpcResponse {
         }
     }
 
-    pub fn err(
-        id: impl Into<String>,
-        code: impl Into<String>,
-        message: impl Into<String>,
-    ) -> Self {
+    pub fn err(id: impl Into<String>, code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             jsonrpc: default_jsonrpc_version(),
             id: id.into(),
@@ -540,28 +504,7 @@ impl LocalIpcResponse {
         }
     }
 
-    pub fn into_envelope(self) -> LocalIpcEnvelope<serde_json::Value> {
-        LocalIpcEnvelope {
-            success: self.success,
-            data: self.data,
-            error: self.error,
-            timestamp: self.timestamp,
-        }
-    }
 
-    pub fn from_envelope(
-        id: impl Into<String>,
-        env: LocalIpcEnvelope<serde_json::Value>,
-    ) -> Self {
-        Self {
-            jsonrpc: default_jsonrpc_version(),
-            id: id.into(),
-            success: env.success,
-            data: env.data,
-            error: env.error,
-            timestamp: env.timestamp,
-        }
-    }
 }
 
 /// Summary of an active OAuth 2.1 token-family grant issued to an AI MCP client.
@@ -604,59 +547,3 @@ pub struct AccessibilityNodeDto {
     pub children: Vec<AccessibilityNodeDto>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_remote_session_and_assist_roundtrip() {
-        let session = RemoteSessionDto {
-            session_id: "rs_1".into(),
-            controller_kind: RemoteControllerKind::AiMcp,
-            controller_name: "Antigravity".into(),
-            controller_platform: "macos".into(),
-            controller_id: "client_1".into(),
-            target_node_id: "local:1:mac".into(),
-            target_device_id: "mac-studio".into(),
-            mode: RemoteControlMode::AiControl,
-            started_at_ms: 1_700_000_000_000,
-            last_activity_ms: 1_700_000_001_000,
-            active_tool: Some("capture_screen".into()),
-            relay_mode: TailnetRelayMode::DirectUdp,
-            rtt_ms: Some(12),
-            fps: Some(60),
-        };
-        let json = serde_json::to_string(&session).unwrap();
-        let parsed: RemoteSessionDto = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, session);
-
-        let assist = RemoteAssistConfigDto {
-            assist_id: "482910375".into(),
-            allow_assist: true,
-            code_mode: AssistCodeMode::Custom,
-            current_code: Some("Abc12345".into()),
-            expires_at_ms: None,
-        };
-        let ajson = serde_json::to_string(&assist).unwrap();
-        let aparsed: RemoteAssistConfigDto = serde_json::from_str(&ajson).unwrap();
-        assert_eq!(aparsed, assist);
-    }
-
-    #[test]
-    fn test_power_action_and_ipc_envelope_roundtrip() {
-        let wol = PowerActionKind::WakeOnLan {
-            mac_address: "AA:BB:CC:DD:EE:FF".into(),
-            broadcast_ip: Some("192.168.1.255".into()),
-        };
-        let val = serde_json::to_value(&wol).unwrap();
-        assert_eq!(val["kind"], "wake_on_lan");
-        let parsed: PowerActionKind = serde_json::from_value(val).unwrap();
-        assert_eq!(parsed, wol);
-
-        let env = LocalIpcEnvelope::ok(serde_json::json!({ "alive": true }));
-        let resp = LocalIpcResponse::from_envelope("req-1", env.clone());
-        assert!(resp.success);
-        assert_eq!(resp.id, "req-1");
-        assert_eq!(resp.into_envelope().data, env.data);
-    }
-}

@@ -9,37 +9,19 @@ pub struct MockPushDispatcher {
 }
 
 impl MockPushDispatcher {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub fn new() -> Self { Self::default() }
 
-    pub fn dispatched_count(&self) -> usize {
-        self.dispatched.read().len()
-    }
 
-    pub fn get_dispatched(&self) -> Vec<(String, PushNotification)> {
-        self.dispatched.read().clone()
-    }
 
-    pub fn clear(&self) {
-        self.dispatched.write().clear();
-    }
+    pub fn clear(&self) { self.dispatched.write().clear(); }
 }
 
 #[async_trait]
 impl PushDispatcher for MockPushDispatcher {
-    fn platform(&self) -> PushPlatform {
-        PushPlatform::Mock
-    }
+    fn platform(&self) -> PushPlatform { PushPlatform::Mock }
 
-    async fn dispatch(
-        &self,
-        token: &str,
-        notification: &PushNotification,
-    ) -> Result<PushDeliveryReceipt, PushError> {
-        if token.is_empty() {
-            return Err(PushError::InvalidToken("Empty mock token".into()));
-        }
+    async fn dispatch(&self, token: &str, notification: &PushNotification) -> Result<PushDeliveryReceipt, PushError> {
+        if token.is_empty() { return Err(PushError::InvalidToken("Empty mock token".into())); }
 
         self.dispatched.write().push((token.to_string(), notification.clone()));
 

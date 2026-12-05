@@ -26,10 +26,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 pub async fn list_lists(auth: ActorAuth, State(state): State<Arc<AppState>>) -> Response {
-    match state
-        .db
-        .pool()
-        .with_reader(|conn| ops::list_lists_conn(conn, &auth.actor_id))
+    match state.db.pool().with_reader(|conn| ops::list_lists_conn(conn, &auth.actor_id))
     {
         Ok(lists) => (StatusCode::OK, Json(CommunityListsResponse { lists })).into_response(),
         Err(e) => map_community_err(e),
@@ -42,14 +39,8 @@ pub async fn create_list(
     Json(req): Json<CreateCommunityListRequest>,
 ) -> Response {
     let now_ms = Utc::now().timestamp_millis();
-    match state
-        .db
-        .pool()
-        .with_transaction(|tx| ops::create_list_tx(tx, &auth.actor_id, &req, now_ms))
-    {
-        Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
-        Err(e) => map_community_err(e),
-    }
+    match state.db.pool().with_transaction(|tx| ops::create_list_tx(tx, &auth.actor_id, &req, now_ms))
+    { Ok(created) => (StatusCode::CREATED, Json(created)).into_response(), Err(e) => map_community_err(e), }
 }
 
 pub async fn update_list(
@@ -59,14 +50,8 @@ pub async fn update_list(
     Json(req): Json<UpdateCommunityListRequest>,
 ) -> Response {
     let now_ms = Utc::now().timestamp_millis();
-    match state
-        .db
-        .pool()
-        .with_transaction(|tx| ops::update_list_tx(tx, &list_id, &auth.actor_id, &req, now_ms))
-    {
-        Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
-        Err(e) => map_community_err(e),
-    }
+    match state.db.pool().with_transaction(|tx| ops::update_list_tx(tx, &list_id, &auth.actor_id, &req, now_ms))
+    { Ok(updated) => (StatusCode::OK, Json(updated)).into_response(), Err(e) => map_community_err(e), }
 }
 
 pub async fn delete_list(
@@ -74,19 +59,9 @@ pub async fn delete_list(
     State(state): State<Arc<AppState>>,
     Path(list_id): Path<String>,
 ) -> Response {
-    match state
-        .db
-        .pool()
-        .with_transaction(|tx| ops::delete_list_tx(tx, &list_id, &auth.actor_id))
+    match state.db.pool().with_transaction(|tx| ops::delete_list_tx(tx, &list_id, &auth.actor_id))
     {
-        Ok(deleted) => (
-            StatusCode::OK,
-            Json(DeleteEntityResponse {
-                id: list_id,
-                deleted,
-            }),
-        )
-            .into_response(),
+        Ok(deleted) => (StatusCode::OK, Json(DeleteEntityResponse { id: list_id, deleted, })).into_response(),
         Err(e) => map_community_err(e),
     }
 }
@@ -103,19 +78,9 @@ pub async fn get_trending(
 ) -> Response {
     let limit = query.limit.unwrap_or(12).clamp(1, 50);
     let now_ms = Utc::now().timestamp_millis();
-    match state
-        .db
-        .pool()
-        .with_reader(|conn| ops::get_trending_conn(conn, now_ms, limit))
+    match state.db.pool().with_reader(|conn| ops::get_trending_conn(conn, now_ms, limit))
     {
-        Ok(topics) => (
-            StatusCode::OK,
-            Json(TrendingResponse {
-                topics,
-                generated_at_ms: now_ms,
-            }),
-        )
-            .into_response(),
+        Ok(topics) => (StatusCode::OK, Json(TrendingResponse { topics, generated_at_ms: now_ms, })).into_response(),
         Err(e) => map_community_err(e),
     }
 }
@@ -148,8 +113,7 @@ fn search_actors_sql(
     limit: usize,
 ) -> Result<Vec<CommunityActorDto>, TelegramError> {
     let pattern = format!("%{}%", needle.trim().to_ascii_lowercase());
-    let mut stmt = conn
-        .prepare(
+    let mut stmt = conn.prepare(
             "SELECT actor_id FROM community_actors
              WHERE is_suspended = 0
                AND (
@@ -162,12 +126,9 @@ fn search_actors_sql(
                )
              ORDER BY followers_count DESC, post_karma DESC
              LIMIT 100",
-        )
-        .map_err(|e| TelegramError::Database(e.to_string()))?;
-    let ids: Vec<String> = stmt
-        .query_map(params![pattern], |r| r.get::<_, String>(0))
-        .map_err(|e| TelegramError::Database(e.to_string()))?
-        .collect::<Result<Vec<_>, _>>()
+        ).map_err(|e| TelegramError::Database(e.to_string()))?;
+    let ids: Vec<String> = stmt.query_map(params![pattern], |r| r.get::<_, String>(0))
+        .map_err(|e| TelegramError::Database(e.to_string()))?.collect::<Result<Vec<_>, _>>()
         .map_err(|e| TelegramError::Database(e.to_string()))?;
 
     let mut out = Vec::new();
@@ -179,12 +140,7 @@ fn search_actors_sql(
                 Some(ActorKind::Bot) => actor.actor_kind.is_bot_like(),
                 Some(ActorKind::HybridAgent) => actor.actor_kind == ActorKind::HybridAgent,
             };
-            if kind_ok {
-                out.push(actor);
-                if out.len() >= limit {
-                    break;
-                }
-            }
+            if kind_ok { out.push(actor); if out.len() >= limit { break; } }
         }
     }
     Ok(out)
@@ -197,8 +153,7 @@ fn search_communities_sql(
     limit: usize,
 ) -> Result<Vec<SubCommunityDto>, TelegramError> {
     let pattern = format!("%{}%", needle.trim().to_ascii_lowercase());
-    let mut stmt = conn
-        .prepare(
+    let mut stmt = conn.prepare(
             "SELECT community_id FROM communities
              WHERE ?1 = '%%'
                 OR LOWER(slug) LIKE ?1
@@ -207,19 +162,12 @@ fn search_communities_sql(
                 OR LOWER(category) LIKE ?1
              ORDER BY members_count DESC, posts_count DESC
              LIMIT ?2",
-        )
-        .map_err(|e| TelegramError::Database(e.to_string()))?;
-    let ids: Vec<String> = stmt
-        .query_map(params![pattern, limit as i64], |r| r.get::<_, String>(0))
-        .map_err(|e| TelegramError::Database(e.to_string()))?
-        .collect::<Result<Vec<_>, _>>()
+        ).map_err(|e| TelegramError::Database(e.to_string()))?;
+    let ids: Vec<String> = stmt.query_map(params![pattern, limit as i64], |r| r.get::<_, String>(0))
+        .map_err(|e| TelegramError::Database(e.to_string()))?.collect::<Result<Vec<_>, _>>()
         .map_err(|e| TelegramError::Database(e.to_string()))?;
     let mut out = Vec::with_capacity(ids.len());
-    for cid in ids {
-        if let Some(c) = ops::get_community_conn(conn, &cid, viewer_actor_id)? {
-            out.push(c);
-        }
-    }
+    for cid in ids { if let Some(c) = ops::get_community_conn(conn, &cid, viewer_actor_id)? { out.push(c); } }
     Ok(out)
 }
 
@@ -251,10 +199,7 @@ pub fn execute_community_search(
         req.tab,
         CommunitySearchTab::Top | CommunitySearchTab::People | CommunitySearchTab::Bots
     );
-    let want_communities = matches!(
-        req.tab,
-        CommunitySearchTab::Top | CommunitySearchTab::Communities
-    );
+    let want_communities = matches!(req.tab, CommunitySearchTab::Top | CommunitySearchTab::Communities);
 
     let mut effective_req = req.clone();
     effective_req.limit = limit;
@@ -280,20 +225,15 @@ pub fn execute_community_search(
         } else {
             db.pool().with_reader(|conn| {
                 let pat = format!("%{}%", text_needle.to_ascii_lowercase());
-                let mut stmt = conn
-                    .prepare(
+                let mut stmt = conn.prepare(
                         "SELECT post_id FROM community_posts
                          WHERE status = 'published' AND is_removed = 0
                            AND (?1 = '%%' OR LOWER(COALESCE(title,'')) LIKE ?1 OR LOWER(body_markdown) LIKE ?1)
                          ORDER BY created_at_ms DESC LIMIT ?2 OFFSET ?3",
-                    )
-                    .map_err(|e| TelegramError::Database(e.to_string()))?;
+                    ).map_err(|e| TelegramError::Database(e.to_string()))?;
                 let ids: Vec<String> = stmt
-                    .query_map(params![pat, limit as i64, offset as i64], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .map_err(|e| TelegramError::Database(e.to_string()))?
-                    .collect::<Result<Vec<_>, _>>()
+                    .query_map(params![pat, limit as i64, offset as i64], |r| { r.get::<_, String>(0) })
+                    .map_err(|e| TelegramError::Database(e.to_string()))?.collect::<Result<Vec<_>, _>>()
                     .map_err(|e| TelegramError::Database(e.to_string()))?;
                 Ok(ids)
             })?
@@ -319,22 +259,14 @@ pub fn execute_community_search(
                 CommunitySearchTab::Bots => Some(ActorKind::Bot),
                 _ => req.actor_kind,
             };
-            let lim = if req.tab == CommunitySearchTab::Top {
-                limit.min(8)
-            } else {
-                limit
-            };
+            let lim = if req.tab == CommunitySearchTab::Top { limit.min(8) } else { limit };
             search_actors_sql(conn, viewer_actor_id, &text_needle, kind, lim)?
         } else {
             Vec::new()
         };
 
         let communities = if want_communities {
-            let lim = if req.tab == CommunitySearchTab::Top {
-                limit.min(8)
-            } else {
-                limit
-            };
+            let lim = if req.tab == CommunitySearchTab::Top { limit.min(8) } else { limit };
             search_communities_sql(conn, viewer_actor_id, &text_needle, lim)?
         } else {
             Vec::new()
@@ -381,22 +313,13 @@ pub async fn search_community(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SearchQueryParams>,
 ) -> Response {
-    let query_str = q
-        .query
-        .or(q.q)
-        .unwrap_or_default();
+    let query_str = q.query.or(q.q).unwrap_or_default();
     let req = CommunitySearchRequestDto {
         query: query_str,
         tab: q.tab.as_deref().map(parse_search_tab).unwrap_or_default(),
         sort: q.sort.as_deref().map(parse_search_sort).unwrap_or_default(),
-        community_slug: q
-            .community_slug
-            .or(q.community)
-            .filter(|s| !s.trim().is_empty()),
-        author_handle: q
-            .author_handle
-            .or(q.author)
-            .filter(|s| !s.trim().is_empty()),
+        community_slug: q.community_slug.or(q.community).filter(|s| !s.trim().is_empty()),
+        author_handle: q.author_handle.or(q.author).filter(|s| !s.trim().is_empty()),
         flair: q.flair.filter(|s| !s.trim().is_empty()),
         actor_kind: q.actor_kind.as_deref().map(str::trim).and_then(ActorKind::parse),
         has_media: q.has_media,
@@ -405,12 +328,7 @@ pub async fn search_community(
         offset: q.offset.unwrap_or(0),
     };
 
-    match execute_community_search(
-        &state.db,
-        Some(&state.community_search_indexer),
-        Some(&auth.actor_id),
-        &req,
-    ) {
+    match execute_community_search(&state.db, Some(&state.community_search_indexer), Some(&auth.actor_id), &req) {
         Ok(resp) => {
             let mut val = serde_json::to_value(resp).unwrap_or_default();
             enrich_search_response_value(&state.db, &mut val);
@@ -431,27 +349,13 @@ pub async fn list_notifications(
     State(state): State<Arc<AppState>>,
     Query(query): Query<NotificationsQuery>,
 ) -> Response {
-    let kind = query
-        .kind
-        .as_deref()
-        .map(str::trim)
-        .and_then(CommunityNotificationKind::parse);
+    let kind = query.kind.as_deref().map(str::trim).and_then(CommunityNotificationKind::parse);
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    match state
-        .db
-        .pool()
-        .with_reader(|conn| ops::list_notifications_conn(conn, &auth.actor_id, kind, limit))
-    {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        Err(e) => map_community_err(e),
-    }
+    match state.db.pool().with_reader(|conn| ops::list_notifications_conn(conn, &auth.actor_id, kind, limit))
+    { Ok(resp) => (StatusCode::OK, Json(resp)).into_response(), Err(e) => map_community_err(e), }
 }
 
-pub async fn mark_notifications_read(
-    auth: ActorAuth,
-    State(state): State<Arc<AppState>>,
-    body: Bytes,
-) -> Response {
+pub async fn mark_notifications_read(auth: ActorAuth, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let req: MarkNotificationsReadRequest = if body.is_empty() {
         MarkNotificationsReadRequest::default()
     } else {
@@ -471,13 +375,7 @@ pub async fn mark_notifications_read(
         let marked_count =
             ops::mark_notifications_read_tx(tx, &auth.actor_id, req.notif_ids.as_deref())?;
         let remaining = ops::list_notifications_conn(tx, &auth.actor_id, None, 1)?;
-        Ok(MarkNotificationsReadResponse {
-            marked_count,
-            unread_count: remaining.unread_count,
-        })
+        Ok(MarkNotificationsReadResponse { marked_count, unread_count: remaining.unread_count, })
     });
-    match res {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        Err(e) => map_community_err(e),
-    }
+    match res { Ok(resp) => (StatusCode::OK, Json(resp)).into_response(), Err(e) => map_community_err(e), }
 }

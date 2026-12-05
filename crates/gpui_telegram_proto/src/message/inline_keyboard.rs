@@ -1,12 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-fn is_false(v: &bool) -> bool {
-    !*v
-}
+fn is_false(v: &bool) -> bool { !*v }
 
-fn default_true() -> bool {
-    true
-}
+fn default_true() -> bool { true }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct WebAppInfo {
@@ -49,19 +45,11 @@ pub struct InlineKeyboardButton {
 
 impl InlineKeyboardButton {
     pub fn callback(text: impl Into<String>, data: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            callback_data: Some(data.into()),
-            ..Self::default()
-        }
+        Self { text: text.into(), callback_data: Some(data.into()),..Self::default() }
     }
 
     pub fn url(text: impl Into<String>, url: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            url: Some(url.into()),
-            ..Self::default()
-        }
+        Self { text: text.into(), url: Some(url.into()),..Self::default() }
     }
 
     pub fn web_app(text: impl Into<String>, url: impl Into<String>) -> Self {
@@ -69,59 +57,30 @@ impl InlineKeyboardButton {
         Self {
             text: text.into(),
             web_app_url: Some(u.clone()),
-            web_app: Some(WebAppInfo { url: u }),
-            ..Self::default()
+            web_app: Some(WebAppInfo { url: u }),..Self::default()
         }
     }
 
     pub fn switch_inline_query(text: impl Into<String>, query: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            switch_inline_query: Some(query.into()),
-            ..Self::default()
-        }
+        Self { text: text.into(), switch_inline_query: Some(query.into()),..Self::default() }
     }
 
-    pub fn switch_inline_query_current_chat(
-        text: impl Into<String>,
-        query: impl Into<String>,
-    ) -> Self {
-        Self {
-            text: text.into(),
-            switch_inline_query_current_chat: Some(query.into()),
-            ..Self::default()
-        }
+    pub fn switch_inline_query_current_chat(text: impl Into<String>, query: impl Into<String>) -> Self {
+        Self { text: text.into(), switch_inline_query_current_chat: Some(query.into()),..Self::default() }
     }
 
     pub fn copy_text(text: impl Into<String>, copy: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            copy_text: Some(copy.into()),
-            ..Self::default()
-        }
+        Self { text: text.into(), copy_text: Some(copy.into()),..Self::default() }
     }
 
     pub fn login_url(text: impl Into<String>, login: LoginUrl) -> Self {
-        Self {
-            text: text.into(),
-            login_url: Some(login),
-            ..Self::default()
-        }
+        Self { text: text.into(), login_url: Some(login),..Self::default() }
     }
 
-    pub fn pay(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            pay: true,
-            ..Self::default()
-        }
-    }
+    pub fn pay(text: impl Into<String>) -> Self { Self { text: text.into(), pay: true,..Self::default() } }
 
     pub fn effective_web_app_url(&self) -> Option<&str> {
-        self.web_app
-            .as_ref()
-            .map(|w| w.url.as_str())
-            .filter(|u| !u.is_empty())
+        self.web_app.as_ref().map(|w| w.url.as_str()).filter(|u| !u.is_empty())
             .or_else(|| self.web_app_url.as_deref().filter(|u| !u.is_empty()))
     }
 }
@@ -187,12 +146,7 @@ pub struct ReplyKeyboardRemove {
 }
 
 impl Default for ReplyKeyboardRemove {
-    fn default() -> Self {
-        Self {
-            remove_keyboard: true,
-            selective: false,
-        }
-    }
+    fn default() -> Self { Self { remove_keyboard: true, selective: false, } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,13 +160,7 @@ pub struct ForceReply {
 }
 
 impl Default for ForceReply {
-    fn default() -> Self {
-        Self {
-            force_reply: true,
-            input_field_placeholder: None,
-            selective: false,
-        }
-    }
+    fn default() -> Self { Self { force_reply: true, input_field_placeholder: None, selective: false, } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

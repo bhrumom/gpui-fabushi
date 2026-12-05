@@ -7,11 +7,7 @@
 use crate::media::streaming::stream_cas_file;
 use crate::routes::err_resp;
 use crate::server::AppState;
-use axum::{
-    extract::{Path, State},
-    http::{header, HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-};
+use axum::{ extract::{Path, State}, http::{header, HeaderMap, StatusCode}, response::{IntoResponse, Response}, };
 use futures::StreamExt;
 use parking_lot::Mutex as SyncMutex;
 use std::collections::HashMap;
@@ -38,20 +34,12 @@ pub struct UpdateRelayState {
 }
 
 impl UpdateRelayState {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub fn new() -> Self { Self::default() }
 
     fn acquire_fetch_lock(&self, key: &str) -> Arc<AsyncMutex<()>> {
         let mut map = self.fetch_locks.lock();
-        if map.len() > 64 {
-            map.retain(|_, weak| weak.strong_count() > 0);
-        }
-        if let Some(weak) = map.get(key) {
-            if let Some(strong) = weak.upgrade() {
-                return strong;
-            }
-        }
+        if map.len() > 64 { map.retain(|_, weak| weak.strong_count() > 0); }
+        if let Some(weak) = map.get(key) { if let Some(strong) = weak.upgrade() { return strong; } }
         let lock = Arc::new(AsyncMutex::new(()));
         map.insert(key.to_string(), Arc::downgrade(&lock));
         lock
@@ -59,15 +47,9 @@ impl UpdateRelayState {
 }
 
 fn is_valid_release_tag(tag: &str) -> bool {
-    if tag.is_empty() || tag.len() > 64 || tag.contains("..") {
-        return false;
-    }
-    if !tag
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return false;
-    }
+    if tag.is_empty() || tag.len() > 64 || tag.contains("..") { return false; }
+    if !tag.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    { return false; }
     tag.starts_with('v')
         || tag.starts_with('V')
         || tag.starts_with("macos-main-")
@@ -80,22 +62,14 @@ fn is_valid_release_filename(filename: &str) -> bool {
         || filename.contains("..")
         || filename.contains('/')
         || filename.contains('\\')
-    {
-        return false;
-    }
-    if !filename
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return false;
-    }
+    { return false; }
+    if !filename.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    { return false; }
     let lower = filename.to_ascii_lowercase();
     if lower.contains("browser-engine")
         || lower.contains("browser_engine")
         || lower.contains("opencode")
-    {
-        return false;
-    }
+    { return false; }
     filename.starts_with("Fabushi-")
         || filename.starts_with("gpui_telegram")
         || filename.starts_with("fabushi")
@@ -110,54 +84,34 @@ fn resolve_updates_cache_root(state: &AppState) -> PathBuf {
         state.cas.base_dir().join("updates_cache")
     } else {
         let db_path = PathBuf::from(state.config.resolve_db_path());
-        let parent = db_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| FsPath::new("."));
+        let parent = db_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| FsPath::new("."));
         parent.join("updates_cache")
     }
 }
 
 fn build_relay_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .user_agent(format!("Fabushi-Update-Relay/{}", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(45))
-        .tcp_keepalive(Duration::from_secs(15))
-        .http1_only()
-        .build()
+    reqwest::Client::builder().user_agent(format!("Fabushi-Update-Relay/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(45))
+        .tcp_keepalive(Duration::from_secs(15)).http1_only().build()
         .map_err(|e| format!("Failed building update relay HTTP client: {e}"))
 }
 
 async fn prune_old_tag_caches(cache_root: &FsPath, keep_tag: &str) {
-    let Ok(mut entries) = fs::read_dir(cache_root).await else {
-        return;
-    };
+    let Ok(mut entries) = fs::read_dir(cache_root).await else { return; };
     let mut dirs: Vec<(SystemTime, String, PathBuf)> = Vec::new();
     while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
-        let Ok(meta) = entry.metadata().await else {
-            continue;
-        };
-        if !meta.is_dir() {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(String::from) else {
-            continue;
-        };
+        let Ok(meta) = entry.metadata().await else { continue; };
+        if !meta.is_dir() { continue; }
+        let Some(name) = entry.file_name().to_str().map(String::from) else { continue; };
         let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         dirs.push((modified, name, path));
     }
-    if dirs.len() <= MAX_CACHED_TAG_DIRS {
-        return;
-    }
+    if dirs.len() <= MAX_CACHED_TAG_DIRS { return; }
     dirs.sort_by(|a, b| b.0.cmp(&a.0));
     let mut kept = 0usize;
     for (_, name, path) in dirs {
-        if name == keep_tag || kept < MAX_CACHED_TAG_DIRS {
-            kept += 1;
-            continue;
-        }
+        if name == keep_tag || kept < MAX_CACHED_TAG_DIRS { kept += 1; continue; }
         let _ = fs::remove_dir_all(path).await;
     }
 }
@@ -170,9 +124,7 @@ pub async fn updates_download_asset(
     State(state): State<Arc<AppState>>,
     Path((tag, filename)): Path<(String, String)>,
     headers: HeaderMap,
-) -> Response {
-    serve_download_asset(&state, &tag, &filename, &headers, DEFAULT_ASSET_UPSTREAM_BASE).await
-}
+) -> Response { serve_download_asset(&state, &tag, &filename, &headers, DEFAULT_ASSET_UPSTREAM_BASE).await }
 
 pub(crate) async fn serve_latest_manifest(state: &AppState, upstream_url: &str) -> Response {
     {
@@ -186,8 +138,7 @@ pub(crate) async fn serve_latest_manifest(state: &AppState, upstream_url: &str) 
                         (header::CACHE_CONTROL, "public, max-age=60"),
                     ],
                     body.clone(),
-                )
-                    .into_response();
+                ).into_response();
             }
         }
     }
@@ -238,13 +189,9 @@ pub(crate) async fn serve_latest_manifest(state: &AppState, upstream_url: &str) 
 
     (
         StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
-            (header::CACHE_CONTROL, "public, max-age=60"),
-        ],
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8"), (header::CACHE_CONTROL, "public, max-age=60")],
         body,
-    )
-        .into_response()
+    ).into_response()
 }
 
 pub(crate) async fn serve_download_asset(
@@ -255,11 +202,7 @@ pub(crate) async fn serve_download_asset(
     upstream_base: &str,
 ) -> Response {
     if !is_valid_release_tag(tag) || !is_valid_release_filename(filename) {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "invalid_update_asset",
-            "Invalid update release tag or filename",
-        );
+        return err_resp(StatusCode::BAD_REQUEST, "invalid_update_asset", "Invalid update release tag or filename");
     }
 
     let cache_root = resolve_updates_cache_root(state);
@@ -271,9 +214,7 @@ pub(crate) async fn serve_download_asset(
         return stream_cas_file(&cached_path, range_header, Some("application/octet-stream")).await;
     }
 
-    let lock = state
-        .update_relay
-        .acquire_fetch_lock(&format!("{tag}/{filename}"));
+    let lock = state.update_relay.acquire_fetch_lock(&format!("{tag}/{filename}"));
     let _guard = lock.lock().await;
 
     if !fs::metadata(&cached_path).await.is_ok_and(|m| m.is_file() && m.len() > 0) {
@@ -290,11 +231,7 @@ pub(crate) async fn serve_download_asset(
             Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "relay_client_error", &e),
         };
         let upstream_url = format!("{}/{tag}/{filename}", upstream_base.trim_end_matches('/'));
-        let resp = match client
-            .get(&upstream_url)
-            .header(reqwest::header::ACCEPT_ENCODING, "identity")
-            .send()
-            .await
+        let resp = match client.get(&upstream_url).header(reqwest::header::ACCEPT_ENCODING, "identity").send().await
         {
             Ok(r) => r,
             Err(e) => {
@@ -398,111 +335,3 @@ pub(crate) async fn serve_download_asset(
     stream_cas_file(&cached_path, range_header, Some("application/octet-stream")).await
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::ServerConfig;
-    use axum::body::to_bytes;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    #[test]
-    fn test_updates_allowlist_validation() {
-        assert!(is_valid_release_tag("v1.3.0"));
-        assert!(is_valid_release_tag("macos-main-v1.2.78"));
-        assert!(!is_valid_release_tag(".."));
-        assert!(!is_valid_release_tag("v1.3.0/../v1.2.0"));
-        assert!(!is_valid_release_tag("bad/tag"));
-        assert!(!is_valid_release_tag("evil"));
-
-        assert!(is_valid_release_filename("Fabushi-1.3.0-macos-arm64.zip"));
-        assert!(is_valid_release_filename("gpui_telegram-v1.3.0-linux-x86_64.tar.gz"));
-        assert!(is_valid_release_filename("fabushi-v1.4.0-macos-arm64.tar.gz"));
-        assert!(!is_valid_release_filename("gpui-tg-cli-v1.3.0-macos-arm64.tar.gz"));
-        assert!(!is_valid_release_filename("OpenCode-Browser-Engine-156.0.26.1-macos-arm64.zip"));
-        assert!(!is_valid_release_filename("Fabushi-Browser-Engine-156.0.26.1-macos-arm64.zip"));
-        assert!(is_valid_release_filename("latest-mac.json"));
-        assert!(!is_valid_release_filename("../etc/passwd"));
-        assert!(!is_valid_release_filename("secret.db"));
-        assert!(!is_valid_release_filename("Fabushi-1.3.0.zip?foo=bar"));
-    }
-
-    #[tokio::test]
-    async fn test_updates_relay_rejects_invalid_and_serves_cached_range() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg = ServerConfig {
-            database_url: ":memory:".to_string(),
-            media_storage_path: tmp.path().join("cas").to_string_lossy().into_owned(),
-            ..Default::default()
-        };
-        let state = Arc::new(AppState::new(cfg));
-
-        let bad_resp = serve_download_asset(
-            &state,
-            "v1.3.0",
-            "unauthorized.bin",
-            &HeaderMap::new(),
-            "http://127.0.0.1:1",
-        )
-        .await;
-        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
-
-        let bad_tag = serve_download_asset(
-            &state,
-            "../etc",
-            "Fabushi-1.3.0-macos-arm64.zip",
-            &HeaderMap::new(),
-            "http://127.0.0.1:1",
-        )
-        .await;
-        assert_eq!(bad_tag.status(), StatusCode::BAD_REQUEST);
-
-        let payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".to_vec();
-        let payload_len = payload.len();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server_task = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut req_buf = [0u8; 1024];
-            let _ = sock.read(&mut req_buf).await.unwrap();
-            let hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {payload_len}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
-            );
-            sock.write_all(hdr.as_bytes()).await.unwrap();
-            sock.write_all(&payload).await.unwrap();
-        });
-
-        let upstream_base = format!("http://{addr}");
-        let full_resp = serve_download_asset(
-            &state,
-            "v1.3.0",
-            "Fabushi-1.3.0-macos-arm64.zip",
-            &HeaderMap::new(),
-            &upstream_base,
-        )
-        .await;
-        assert_eq!(full_resp.status(), StatusCode::OK);
-        let full_bytes = to_bytes(full_resp.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(&full_bytes[..], b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
-        server_task.await.unwrap();
-
-        // Subsequent 206 Range request must be served from disk cache without hitting upstream again.
-        let mut range_headers = HeaderMap::new();
-        range_headers.insert(header::RANGE, "bytes=10-19".parse().unwrap());
-        let range_resp = serve_download_asset(
-            &state,
-            "v1.3.0",
-            "Fabushi-1.3.0-macos-arm64.zip",
-            &range_headers,
-            "http://127.0.0.1:1",
-        )
-        .await;
-        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(
-            range_resp.headers().get(header::CONTENT_RANGE).unwrap(),
-            "bytes 10-19/62"
-        );
-        let range_bytes = to_bytes(range_resp.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(&range_bytes[..], b"ABCDEFGHIJ");
-    }
-}

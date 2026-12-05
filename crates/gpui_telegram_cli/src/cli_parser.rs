@@ -5,9 +5,7 @@ use crate::registry::{
     DEFAULT_SERVER_URL,
 };
 use crate::unified_parser::{parse_unified_command, UnifiedCommand, UnifiedParseOutcome};
-use gpui_telegram_core::action_bus::{
-    ActionRegistry, CliArgumentSpec, CliSchemaExport, CliSubcommandSpec,
-};
+use gpui_telegram_core::action_bus::{ ActionRegistry, CliArgumentSpec, CliSchemaExport, CliSubcommandSpec, };
 use serde_json::{Map, Number, Value};
 use std::collections::HashSet;
 use std::io::Read;
@@ -46,32 +44,21 @@ pub struct GlobalOptions {
 
 impl GlobalOptions {
     pub fn from_env() -> Self {
-        let env_server = std::env::var("FABUSHI_SERVER_URL")
-            .ok()
+        let env_server = std::env::var("FABUSHI_SERVER_URL").ok()
             .or_else(|| std::env::var("GPUI_TELEGRAM_SERVER_URL").ok())
-            .or_else(|| std::env::var("OPENBOT_SERVER_URL").ok())
-            .or_else(|| std::env::var("ORCA_SERVER_URL").ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .or_else(|| std::env::var("OPENBOT_SERVER_URL").ok()).or_else(|| std::env::var("ORCA_SERVER_URL").ok())
+            .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let server_explicit = env_server.is_some();
         let server_url = env_server.unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
 
-        let token = std::env::var("FABUSHI_TOKEN")
-            .ok()
-            .or_else(|| std::env::var("GPUI_TELEGRAM_TOKEN").ok())
-            .or_else(|| std::env::var("GPUI_TG_TOKEN").ok())
-            .or_else(|| std::env::var("OPENBOT_TOKEN").ok())
-            .or_else(|| std::env::var("ORCA_AUTH_TOKEN").ok())
-            .or_else(|| std::env::var("ORCA_TOKEN").ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let token = std::env::var("FABUSHI_TOKEN").ok().or_else(|| std::env::var("GPUI_TELEGRAM_TOKEN").ok())
+            .or_else(|| std::env::var("GPUI_TG_TOKEN").ok()).or_else(|| std::env::var("OPENBOT_TOKEN").ok())
+            .or_else(|| std::env::var("ORCA_AUTH_TOKEN").ok()).or_else(|| std::env::var("ORCA_TOKEN").ok())
+            .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
 
-        let socket_path = std::env::var("FABUSHI_IPC_SOCKET")
-            .ok()
+        let socket_path = std::env::var("FABUSHI_IPC_SOCKET").ok()
             .or_else(|| std::env::var("GPUI_TELEGRAM_IPC_SOCKET").ok())
-            .or_else(|| std::env::var("ORCA_IPC_SOCKET").ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("ORCA_IPC_SOCKET").ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
             .map(PathBuf::from);
 
         Self {
@@ -95,26 +82,11 @@ impl GlobalOptions {
 pub enum CliCommand {
     Help { topic: Option<String> },
     Version { envelope: bool },
-    List {
-        category: Option<String>,
-        remote: bool,
-    },
-    ExportSchema {
-        format: ExportFormat,
-    },
-    Schema {
-        action: String,
-        remote: bool,
-    },
-    Approve {
-        gate_id: String,
-        decision: String,
-        reason: Option<String>,
-    },
-    ExecuteAction {
-        action_name: String,
-        input: Value,
-    },
+    List { category: Option<String>, remote: bool, },
+    ExportSchema { format: ExportFormat, },
+    Schema { action: String, remote: bool, },
+    Approve { gate_id: String, decision: String, reason: Option<String>, },
+    ExecuteAction { action_name: String, input: Value, },
     Unified(UnifiedCommand),
     UiEval(UiEvalCommand),
 }
@@ -125,32 +97,16 @@ pub struct ParsedCli {
     pub command: CliCommand,
 }
 
-pub(crate) enum GlobalConsumeResult {
-    NotGlobal,
-    Consumed,
-    HelpFlag,
-    VersionFlag,
-}
+pub(crate) enum GlobalConsumeResult { NotGlobal, Consumed, HelpFlag, VersionFlag, }
 
-pub(crate) fn next_arg_value(
-    args: &[String],
-    idx: &mut usize,
-    flag: &str,
-) -> Result<String, CliError> {
-    if *idx + 1 >= args.len() {
-        return Err(CliError::Usage(format!(
-            "Option '{flag}' requires a value"
-        )));
-    }
+pub(crate) fn next_arg_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, CliError> {
+    if *idx + 1 >= args.len() { return Err(CliError::Usage(format!("Option '{flag}' requires a value"))); }
     *idx += 1;
     Ok(args[*idx].clone())
 }
 
 pub(crate) fn split_flag_eq(arg: &str) -> (&str, Option<&str>) {
-    match arg.split_once('=') {
-        Some((k, v)) => (k, Some(v)),
-        None => (arg, None),
-    }
+    match arg.split_once('=') { Some((k, v)) => (k, Some(v)), None => (arg, None), }
 }
 
 pub(crate) fn try_consume_global(
@@ -165,61 +121,39 @@ pub(crate) fn try_consume_global(
         "-h" | "--help" => Ok(GlobalConsumeResult::HelpFlag),
         "-V" | "--version" => Ok(GlobalConsumeResult::VersionFlag),
         "-s" | "--server" | "--server-url" => {
-            let val = match eq_val {
-                Some(v) => v.to_string(),
-                None => next_arg_value(args, idx, flag)?,
-            };
+            let val = match eq_val { Some(v) => v.to_string(), None => next_arg_value(args, idx, flag)?, };
             let trimmed = val.trim().trim_end_matches('/').to_string();
-            if trimmed.is_empty() {
-                return Err(CliError::Usage(format!("'{flag}' cannot be empty")));
-            }
+            if trimmed.is_empty() { return Err(CliError::Usage(format!("'{flag}' cannot be empty"))); }
             opts.server_url = trimmed;
             opts.server_explicit = true;
             Ok(GlobalConsumeResult::Consumed)
         }
         "-t" | "--token" => {
-            let val = match eq_val {
-                Some(v) => v.to_string(),
-                None => next_arg_value(args, idx, flag)?,
-            };
+            let val = match eq_val { Some(v) => v.to_string(), None => next_arg_value(args, idx, flag)?, };
             let trimmed = val.trim().to_string();
-            if trimmed.is_empty() {
-                return Err(CliError::Usage(format!("'{flag}' cannot be empty")));
-            }
+            if trimmed.is_empty() { return Err(CliError::Usage(format!("'{flag}' cannot be empty"))); }
             opts.token = Some(trimmed);
             Ok(GlobalConsumeResult::Consumed)
         }
         "--socket" => {
-            let val = match eq_val {
-                Some(v) => v.to_string(),
-                None => next_arg_value(args, idx, flag)?,
-            };
+            let val = match eq_val { Some(v) => v.to_string(), None => next_arg_value(args, idx, flag)?, };
             let trimmed = val.trim().to_string();
-            if trimmed.is_empty() {
-                return Err(CliError::Usage("'--socket' cannot be empty".into()));
-            }
+            if trimmed.is_empty() { return Err(CliError::Usage("'--socket' cannot be empty".into())); }
             opts.socket_path = Some(PathBuf::from(trimmed));
             Ok(GlobalConsumeResult::Consumed)
         }
         "--local" => {
-            if eq_val.is_some() {
-                return Err(CliError::Usage("'--local' does not take a value".into()));
-            }
+            if eq_val.is_some() { return Err(CliError::Usage("'--local' does not take a value".into())); }
             opts.local = true;
             Ok(GlobalConsumeResult::Consumed)
         }
         "--remote" => {
-            if eq_val.is_some() {
-                return Err(CliError::Usage("'--remote' does not take a value".into()));
-            }
+            if eq_val.is_some() { return Err(CliError::Usage("'--remote' does not take a value".into())); }
             opts.remote = true;
             Ok(GlobalConsumeResult::Consumed)
         }
         "--user-id" => {
-            let val = match eq_val {
-                Some(v) => v.to_string(),
-                None => next_arg_value(args, idx, flag)?,
-            };
+            let val = match eq_val { Some(v) => v.to_string(), None => next_arg_value(args, idx, flag)?, };
             let uid = val.parse::<u64>().map_err(|_| {
                 CliError::Validation(format!("Invalid integer for '--user-id': '{val}'"))
             })?;
@@ -227,38 +161,24 @@ pub(crate) fn try_consume_global(
             Ok(GlobalConsumeResult::Consumed)
         }
         "-y" | "--yes" | "--approve" => {
-            if eq_val.is_some() {
-                return Err(CliError::Usage(format!("'{flag}' does not take a value")));
-            }
+            if eq_val.is_some() { return Err(CliError::Usage(format!("'{flag}' does not take a value"))); }
             opts.approve = true;
             Ok(GlobalConsumeResult::Consumed)
         }
         "--approval-token" => {
-            let val = match eq_val {
-                Some(v) => v.to_string(),
-                None => next_arg_value(args, idx, flag)?,
-            };
+            let val = match eq_val { Some(v) => v.to_string(), None => next_arg_value(args, idx, flag)?, };
             let trimmed = val.trim().to_string();
-            if trimmed.is_empty() {
-                return Err(CliError::Usage("'--approval-token' cannot be empty".into()));
-            }
+            if trimmed.is_empty() { return Err(CliError::Usage("'--approval-token' cannot be empty".into())); }
             opts.approval_token = Some(trimmed);
             Ok(GlobalConsumeResult::Consumed)
         }
         "--non-interactive" => {
-            if eq_val.is_some() {
-                return Err(CliError::Usage(
-                    "'--non-interactive' does not take a value".into(),
-                ));
-            }
+            if eq_val.is_some() { return Err(CliError::Usage("'--non-interactive' does not take a value".into(),)); }
             opts.non_interactive = true;
             Ok(GlobalConsumeResult::Consumed)
         }
         "--output" => {
-            let val = match eq_val {
-                Some(v) => v.to_string(),
-                None => next_arg_value(args, idx, flag)?,
-            };
+            let val = match eq_val { Some(v) => v.to_string(), None => next_arg_value(args, idx, flag)?, };
             let fmt = match val.trim().to_ascii_lowercase().as_str() {
                 "json" => OutputFormat::Json,
                 "text" => OutputFormat::Text,
@@ -284,22 +204,12 @@ pub(crate) fn try_consume_global(
             }
         }
         "--json-output" => {
-            if eq_val.is_some() {
-                return Err(CliError::Usage(
-                    "'--json-output' does not take a value".into(),
-                ));
-            }
+            if eq_val.is_some() { return Err(CliError::Usage("'--json-output' does not take a value".into(),)); }
             opts.output_format = Some(OutputFormat::Json);
             Ok(GlobalConsumeResult::Consumed)
         }
-        "--pretty" => {
-            opts.pretty = true;
-            Ok(GlobalConsumeResult::Consumed)
-        }
-        "--compact" => {
-            opts.pretty = false;
-            Ok(GlobalConsumeResult::Consumed)
-        }
+        "--pretty" => { opts.pretty = true; Ok(GlobalConsumeResult::Consumed) }
+        "--compact" => { opts.pretty = false; Ok(GlobalConsumeResult::Consumed) }
         _ => Ok(GlobalConsumeResult::NotGlobal),
     }
 }
@@ -317,19 +227,11 @@ pub fn parse_args(
 
     while idx < args.len() {
         let token = &args[idx];
-        if !token.starts_with('-') {
-            break;
-        }
+        if !token.starts_with('-') { break; }
         match try_consume_global(args, &mut idx, &mut opts)? {
             GlobalConsumeResult::Consumed => idx += 1,
-            GlobalConsumeResult::HelpFlag => {
-                help_requested = true;
-                idx += 1;
-            }
-            GlobalConsumeResult::VersionFlag => {
-                version_requested = true;
-                idx += 1;
-            }
+            GlobalConsumeResult::HelpFlag => { help_requested = true; idx += 1; }
+            GlobalConsumeResult::VersionFlag => { version_requested = true; idx += 1; }
             GlobalConsumeResult::NotGlobal => {
                 return Err(CliError::Usage(format!(
                     "Unknown global flag '{token}'. Run '{} --help' for usage.",
@@ -342,18 +244,11 @@ pub fn parse_args(
     if version_requested && idx >= args.len() {
         return Ok(ParsedCli {
             options: opts.clone(),
-            command: CliCommand::Version {
-                envelope: opts.output_format == Some(OutputFormat::Json),
-            },
+            command: CliCommand::Version { envelope: opts.output_format == Some(OutputFormat::Json), },
         });
     }
 
-    if idx >= args.len() {
-        return Ok(ParsedCli {
-            options: opts,
-            command: CliCommand::Help { topic: None },
-        });
-    }
+    if idx >= args.len() { return Ok(ParsedCli { options: opts, command: CliCommand::Help { topic: None }, }); }
 
     let first = args[idx].clone();
     idx += 1;
@@ -368,10 +263,7 @@ pub fn parse_args(
                         | GlobalConsumeResult::HelpFlag
                         | GlobalConsumeResult::VersionFlag => idx += 1,
                         GlobalConsumeResult::NotGlobal => {
-                            return Err(CliError::Usage(format!(
-                                "Unknown flag '{}' for 'help'",
-                                args[idx]
-                            )));
+                            return Err(CliError::Usage(format!("Unknown flag '{}' for 'help'", args[idx])));
                         }
                     }
                 } else {
@@ -379,15 +271,8 @@ pub fn parse_args(
                     idx += 1;
                 }
             }
-            let topic = if topic_parts.is_empty() {
-                None
-            } else {
-                Some(topic_parts.join(" "))
-            };
-            Ok(ParsedCli {
-                options: opts,
-                command: CliCommand::Help { topic },
-            })
+            let topic = if topic_parts.is_empty() { None } else { Some(topic_parts.join(" ")) };
+            Ok(ParsedCli { options: opts, command: CliCommand::Help { topic }, })
         }
         "version" => {
             while idx < args.len() {
@@ -396,26 +281,18 @@ pub fn parse_args(
                     | GlobalConsumeResult::HelpFlag
                     | GlobalConsumeResult::VersionFlag => idx += 1,
                     GlobalConsumeResult::NotGlobal => {
-                        return Err(CliError::Usage(format!(
-                            "Unexpected argument '{}' for 'version'",
-                            args[idx]
-                        )));
+                        return Err(CliError::Usage(format!("Unexpected argument '{}' for 'version'", args[idx])));
                     }
                 }
             }
-            Ok(ParsedCli {
-                options: opts,
-                command: CliCommand::Version { envelope: true },
-            })
+            Ok(ParsedCli { options: opts, command: CliCommand::Version { envelope: true }, })
         }
         "list" => parse_list_args(args, idx, opts, help_requested),
         "export-schema" => parse_export_schema_args(args, idx, opts, help_requested),
         "schema" => parse_schema_args(args, idx, opts, help_requested),
         "approve" => parse_approve_args(args, idx, opts, help_requested),
         "fabushi" | "runtime" | "openbot" => parse_ui_eval_args(args, idx, opts, help_requested),
-        "avatar-eval" | "theme-eval" | "ui-probe" => {
-            parse_ui_eval_args(args, idx - 1, opts, help_requested)
-        }
+        "avatar-eval" | "theme-eval" | "ui-probe" => { parse_ui_eval_args(args, idx - 1, opts, help_requested) }
         "workflow" => parse_top_level_workflow_args(args, idx, opts, help_requested),
         "agent" => parse_top_level_agent_args(args, idx, opts, help_requested),
         other => {
@@ -433,9 +310,7 @@ pub fn parse_args(
                     }),
                     UnifiedParseOutcome::Version => Ok(ParsedCli {
                         options: opts.clone(),
-                        command: CliCommand::Version {
-                            envelope: opts.output_format == Some(OutputFormat::Json),
-                        },
+                        command: CliCommand::Version { envelope: opts.output_format == Some(OutputFormat::Json), },
                     }),
                 };
             }
@@ -444,20 +319,10 @@ pub fn parse_args(
                 if help_requested {
                     return Ok(ParsedCli {
                         options: opts,
-                        command: CliCommand::Help {
-                            topic: Some(sub.kebab_name.clone()),
-                        },
+                        command: CliCommand::Help { topic: Some(sub.kebab_name.clone()), },
                     });
                 }
-                return parse_action_args(
-                    args,
-                    idx,
-                    opts,
-                    registry,
-                    sub,
-                    stdin_override,
-                    false,
-                );
+                return parse_action_args(args, idx, opts, registry, sub, stdin_override, false);
             }
 
             if let Some(cat) = resolve_category(other) {
@@ -465,14 +330,8 @@ pub fn parse_args(
                 while idx < args.len() && args[idx].starts_with('-') {
                     match try_consume_global(args, &mut idx, &mut opts)? {
                         GlobalConsumeResult::Consumed => idx += 1,
-                        GlobalConsumeResult::HelpFlag => {
-                            help_requested = true;
-                            idx += 1;
-                        }
-                        GlobalConsumeResult::VersionFlag => {
-                            version_requested = true;
-                            idx += 1;
-                        }
+                        GlobalConsumeResult::HelpFlag => { help_requested = true; idx += 1; }
+                        GlobalConsumeResult::VersionFlag => { version_requested = true; idx += 1; }
                         GlobalConsumeResult::NotGlobal => {
                             return Err(CliError::Usage(format!(
                                 "Unknown flag '{}' for category '{cat_str}'",
@@ -485,18 +344,14 @@ pub fn parse_args(
                 if help_requested && idx >= args.len() {
                     return Ok(ParsedCli {
                         options: opts,
-                        command: CliCommand::Help {
-                            topic: Some(cat_str.to_string()),
-                        },
+                        command: CliCommand::Help { topic: Some(cat_str.to_string()), },
                     });
                 }
 
                 if version_requested && idx >= args.len() {
                     return Ok(ParsedCli {
                         options: opts.clone(),
-                        command: CliCommand::Version {
-                            envelope: opts.output_format == Some(OutputFormat::Json),
-                        },
+                        command: CliCommand::Version { envelope: opts.output_format == Some(OutputFormat::Json), },
                     });
                 }
 
@@ -510,37 +365,20 @@ pub fn parse_args(
                 let action_tok = args[idx].clone();
                 idx += 1;
                 let sub = resolve_category_action(schema, cat_str, &action_tok).ok_or_else(|| {
-                    CliError::UnknownCommand(format!(
-                        "Unknown action '{action_tok}' in category '{cat_str}'"
-                    ))
+                    CliError::UnknownCommand(format!("Unknown action '{action_tok}' in category '{cat_str}'"))
                 })?;
 
                 if help_requested {
                     return Ok(ParsedCli {
                         options: opts,
-                        command: CliCommand::Help {
-                            topic: Some(format!("{cat_str} {}", sub.kebab_name)),
-                        },
+                        command: CliCommand::Help { topic: Some(format!("{cat_str} {}", sub.kebab_name)), },
                     });
                 }
 
-                return parse_action_args(
-                    args,
-                    idx,
-                    opts,
-                    registry,
-                    sub,
-                    stdin_override,
-                    true,
-                );
+                return parse_action_args(args, idx, opts, registry, sub, stdin_override, true);
             }
 
-            if help_requested {
-                return Ok(ParsedCli {
-                    options: opts,
-                    command: CliCommand::Help { topic: None },
-                });
-            }
+            if help_requested { return Ok(ParsedCli { options: opts, command: CliCommand::Help { topic: None }, }); }
 
             Err(CliError::UnknownCommand(format!(
                 "Unknown subcommand '{other}'. Run '{} --help' for available commands.",
@@ -564,10 +402,7 @@ fn parse_list_args(
         let (flag, eq_val) = split_flag_eq(raw);
         match flag {
             "--category" | "-c" => {
-                let val = match eq_val {
-                    Some(v) => v.to_string(),
-                    None => next_arg_value(args, &mut idx, flag)?,
-                };
+                let val = match eq_val { Some(v) => v.to_string(), None => next_arg_value(args, &mut idx, flag)?, };
                 if resolve_category(&val).is_none() {
                     return Err(CliError::Validation(format!("Unknown category '{val}'")));
                 }
@@ -575,60 +410,38 @@ fn parse_list_args(
                 idx += 1;
             }
             "--remote" => {
-                if eq_val.is_some() {
-                    return Err(CliError::Usage("'--remote' does not take a value".into()));
-                }
+                if eq_val.is_some() { return Err(CliError::Usage("'--remote' does not take a value".into())); }
                 remote = true;
                 idx += 1;
             }
             "--json" => {
                 if eq_val.is_some() {
-                    return Err(CliError::Usage(
-                        "'--json' on 'list' is a flag; use --output json".into(),
-                    ));
+                    return Err(CliError::Usage("'--json' on 'list' is a flag; use --output json".into(),));
                 }
                 opts.output_format = Some(OutputFormat::Json);
                 idx += 1;
             }
             _ => match try_consume_global(args, &mut idx, &mut opts)? {
                 GlobalConsumeResult::Consumed => idx += 1,
-                GlobalConsumeResult::HelpFlag => {
-                    help_requested = true;
-                    idx += 1;
-                }
+                GlobalConsumeResult::HelpFlag => { help_requested = true; idx += 1; }
                 GlobalConsumeResult::VersionFlag => idx += 1,
                 GlobalConsumeResult::NotGlobal => {
-                    return Err(CliError::Usage(format!(
-                        "Unknown argument '{raw}' for 'list'"
-                    )));
+                    return Err(CliError::Usage(format!("Unknown argument '{raw}' for 'list'")));
                 }
             },
         }
     }
 
     if help_requested {
-        return Ok(ParsedCli {
-            options: opts,
-            command: CliCommand::Help {
-                topic: Some("list".into()),
-            },
-        });
+        return Ok(ParsedCli { options: opts, command: CliCommand::Help { topic: Some("list".into()), }, });
     }
 
     if opts.local && remote {
-        return Err(CliError::Usage(
-            "Cannot pass both '--local' and '--remote' to 'list'".into(),
-        ));
+        return Err(CliError::Usage("Cannot pass both '--local' and '--remote' to 'list'".into(),));
     }
 
     let effective_remote = remote || opts.remote;
-    Ok(ParsedCli {
-        options: opts,
-        command: CliCommand::List {
-            category,
-            remote: effective_remote,
-        },
-    })
+    Ok(ParsedCli { options: opts, command: CliCommand::List { category, remote: effective_remote, }, })
 }
 
 fn parse_export_schema_args(
@@ -644,10 +457,7 @@ fn parse_export_schema_args(
         let (flag, eq_val) = split_flag_eq(raw);
         match flag {
             "--format" | "-f" => {
-                let val = match eq_val {
-                    Some(v) => v.to_string(),
-                    None => next_arg_value(args, &mut idx, flag)?,
-                };
+                let val = match eq_val { Some(v) => v.to_string(), None => next_arg_value(args, &mut idx, flag)?, };
                 format = match val.trim().to_ascii_lowercase().as_str() {
                     "cli" => ExportFormat::Cli,
                     "openapi" => ExportFormat::OpenApi,
@@ -663,33 +473,20 @@ fn parse_export_schema_args(
             }
             _ => match try_consume_global(args, &mut idx, &mut opts)? {
                 GlobalConsumeResult::Consumed => idx += 1,
-                GlobalConsumeResult::HelpFlag => {
-                    help_requested = true;
-                    idx += 1;
-                }
+                GlobalConsumeResult::HelpFlag => { help_requested = true; idx += 1; }
                 GlobalConsumeResult::VersionFlag => idx += 1,
                 GlobalConsumeResult::NotGlobal => {
-                    return Err(CliError::Usage(format!(
-                        "Unknown argument '{raw}' for 'export-schema'"
-                    )));
+                    return Err(CliError::Usage(format!("Unknown argument '{raw}' for 'export-schema'")));
                 }
             },
         }
     }
 
     if help_requested {
-        return Ok(ParsedCli {
-            options: opts,
-            command: CliCommand::Help {
-                topic: Some("export-schema".into()),
-            },
-        });
+        return Ok(ParsedCli { options: opts, command: CliCommand::Help { topic: Some("export-schema".into()), }, });
     }
 
-    Ok(ParsedCli {
-        options: opts,
-        command: CliCommand::ExportSchema { format },
-    })
+    Ok(ParsedCli { options: opts, command: CliCommand::ExportSchema { format }, })
 }
 
 fn parse_schema_args(
@@ -706,27 +503,17 @@ fn parse_schema_args(
         let (flag, eq_val) = split_flag_eq(raw);
         match flag {
             "--remote" => {
-                if eq_val.is_some() {
-                    return Err(CliError::Usage("'--remote' does not take a value".into()));
-                }
+                if eq_val.is_some() { return Err(CliError::Usage("'--remote' does not take a value".into())); }
                 remote = true;
                 idx += 1;
             }
-            "--json" => {
-                opts.output_format = Some(OutputFormat::Json);
-                idx += 1;
-            }
+            "--json" => { opts.output_format = Some(OutputFormat::Json); idx += 1; }
             _ if raw.starts_with('-') => match try_consume_global(args, &mut idx, &mut opts)? {
                 GlobalConsumeResult::Consumed => idx += 1,
-                GlobalConsumeResult::HelpFlag => {
-                    help_requested = true;
-                    idx += 1;
-                }
+                GlobalConsumeResult::HelpFlag => { help_requested = true; idx += 1; }
                 GlobalConsumeResult::VersionFlag => idx += 1,
                 GlobalConsumeResult::NotGlobal => {
-                    return Err(CliError::Usage(format!(
-                        "Unknown argument '{raw}' for 'schema'"
-                    )));
+                    return Err(CliError::Usage(format!("Unknown argument '{raw}' for 'schema'")));
                 }
             },
             _ => {
@@ -734,21 +521,14 @@ fn parse_schema_args(
                     action = Some(raw.clone());
                     idx += 1;
                 } else {
-                    return Err(CliError::Usage(format!(
-                        "Unexpected extra positional argument '{raw}' for 'schema'"
-                    )));
+                    return Err(CliError::Usage(format!("Unexpected extra positional argument '{raw}' for 'schema'")));
                 }
             }
         }
     }
 
     if help_requested {
-        return Ok(ParsedCli {
-            options: opts,
-            command: CliCommand::Help {
-                topic: Some("schema".into()),
-            },
-        });
+        return Ok(ParsedCli { options: opts, command: CliCommand::Help { topic: Some("schema".into()), }, });
     }
 
     let action = action.ok_or_else(|| {
@@ -756,19 +536,11 @@ fn parse_schema_args(
     })?;
 
     if opts.local && remote {
-        return Err(CliError::Usage(
-            "Cannot pass both '--local' and '--remote' to 'schema'".into(),
-        ));
+        return Err(CliError::Usage("Cannot pass both '--local' and '--remote' to 'schema'".into(),));
     }
 
     let effective_remote = remote || opts.remote;
-    Ok(ParsedCli {
-        options: opts,
-        command: CliCommand::Schema {
-            action,
-            remote: effective_remote,
-        },
-    })
+    Ok(ParsedCli { options: opts, command: CliCommand::Schema { action, remote: effective_remote, }, })
 }
 
 fn parse_approve_args(
@@ -786,42 +558,27 @@ fn parse_approve_args(
         let (flag, eq_val) = split_flag_eq(raw);
         match flag {
             "--decision" => {
-                let val = match eq_val {
-                    Some(v) => v.to_string(),
-                    None => next_arg_value(args, &mut idx, flag)?,
-                };
+                let val = match eq_val { Some(v) => v.to_string(), None => next_arg_value(args, &mut idx, flag)?, };
                 let normalized = val.trim().to_ascii_lowercase();
                 if normalized != "approve_once" && normalized != "deny" && normalized != "approve" {
                     return Err(CliError::Validation(format!(
                         "Invalid --decision '{val}' (supported: approve_once, deny)"
                     )));
                 }
-                decision = if normalized == "approve" {
-                    "approve_once".to_string()
-                } else {
-                    normalized
-                };
+                decision = if normalized == "approve" { "approve_once".to_string() } else { normalized };
                 idx += 1;
             }
             "--reason" => {
-                let val = match eq_val {
-                    Some(v) => v.to_string(),
-                    None => next_arg_value(args, &mut idx, flag)?,
-                };
+                let val = match eq_val { Some(v) => v.to_string(), None => next_arg_value(args, &mut idx, flag)?, };
                 reason = Some(val);
                 idx += 1;
             }
             _ if raw.starts_with('-') => match try_consume_global(args, &mut idx, &mut opts)? {
                 GlobalConsumeResult::Consumed => idx += 1,
-                GlobalConsumeResult::HelpFlag => {
-                    help_requested = true;
-                    idx += 1;
-                }
+                GlobalConsumeResult::HelpFlag => { help_requested = true; idx += 1; }
                 GlobalConsumeResult::VersionFlag => idx += 1,
                 GlobalConsumeResult::NotGlobal => {
-                    return Err(CliError::Usage(format!(
-                        "Unknown argument '{raw}' for 'approve'"
-                    )));
+                    return Err(CliError::Usage(format!("Unknown argument '{raw}' for 'approve'")));
                 }
             },
             _ => {
@@ -838,26 +595,14 @@ fn parse_approve_args(
     }
 
     if help_requested {
-        return Ok(ParsedCli {
-            options: opts,
-            command: CliCommand::Help {
-                topic: Some("approve".into()),
-            },
-        });
+        return Ok(ParsedCli { options: opts, command: CliCommand::Help { topic: Some("approve".into()), }, });
     }
 
     let gate_id = gate_id.ok_or_else(|| {
         CliError::Usage("Subcommand 'approve' requires a <gate_id> argument".into())
     })?;
 
-    Ok(ParsedCli {
-        options: opts,
-        command: CliCommand::Approve {
-            gate_id,
-            decision,
-            reason,
-        },
-    })
+    Ok(ParsedCli { options: opts, command: CliCommand::Approve { gate_id, decision, reason, }, })
 }
 
 fn parse_action_args(
@@ -877,10 +622,7 @@ fn parse_action_args(
         let (flag, eq_val) = split_flag_eq(raw);
 
         if flag == "--json" {
-            let raw_json = match eq_val {
-                Some(v) => v.to_string(),
-                None => next_arg_value(args, &mut idx, flag)?,
-            };
+            let raw_json = match eq_val { Some(v) => v.to_string(), None => next_arg_value(args, &mut idx, flag)?, };
             let json_str = if raw_json == "-" {
                 if let Some(s) = stdin_override {
                     s.to_string()
@@ -901,41 +643,24 @@ fn parse_action_args(
             let obj = parsed.as_object().ok_or_else(|| {
                 CliError::Validation("--json payload must be a JSON object".into())
             })?;
-            for (k, v) in obj {
-                payload_map.insert(k.clone(), v.clone());
-            }
+            for (k, v) in obj { payload_map.insert(k.clone(), v.clone()); }
             idx += 1;
             continue;
         }
 
         if let Some(arg_spec) = spec.arguments.iter().find(|a| a.flag == flag) {
-            let item_type = action_impl
-                .as_deref()
-                .and_then(|act| infer_array_item_type(act, &arg_spec.name));
+            let item_type = action_impl.as_deref().and_then(|act| infer_array_item_type(act, &arg_spec.name));
 
             if arg_spec.value_type == "boolean" {
-                let bool_val = if let Some(v) = eq_val {
-                    parse_bool_str(flag, v)?
-                } else if idx + 1 < args.len()
-                    && matches!(
-                        args[idx + 1].to_ascii_lowercase().as_str(),
-                        "true" | "false"
-                    )
-                {
-                    idx += 1;
-                    args[idx].eq_ignore_ascii_case("true")
-                } else {
-                    true
-                };
+                let bool_val = if let Some(v) = eq_val { parse_bool_str(flag, v)? } else if idx + 1 < args.len()
+                    && matches!(args[idx + 1].to_ascii_lowercase().as_str(), "true" | "false")
+                { idx += 1; args[idx].eq_ignore_ascii_case("true") } else { true };
                 payload_map.insert(arg_spec.name.clone(), Value::Bool(bool_val));
                 idx += 1;
                 continue;
             }
 
-            let val_str = match eq_val {
-                Some(v) => v.to_string(),
-                None => next_arg_value(args, &mut idx, flag)?,
-            };
+            let val_str = match eq_val { Some(v) => v.to_string(), None => next_arg_value(args, &mut idx, flag)?, };
 
             if arg_spec.value_type == "array"
                 && eq_val.is_none()
@@ -944,9 +669,7 @@ fn parse_action_args(
                 let parsed_arr = parse_array_value(flag, &val_str, item_type.as_deref())?;
                 match payload_map.get_mut(&arg_spec.name) {
                     Some(Value::Array(existing)) => existing.extend(parsed_arr),
-                    _ => {
-                        payload_map.insert(arg_spec.name.clone(), Value::Array(parsed_arr));
-                    }
+                    _ => { payload_map.insert(arg_spec.name.clone(), Value::Array(parsed_arr)); }
                 }
             } else {
                 let parsed_val = parse_typed_arg(arg_spec, &val_str, item_type.as_deref())?;
@@ -954,9 +677,7 @@ fn parse_action_args(
                     if let Value::Array(items) = parsed_val {
                         match payload_map.get_mut(&arg_spec.name) {
                             Some(Value::Array(existing)) => existing.extend(items),
-                            _ => {
-                                payload_map.insert(arg_spec.name.clone(), Value::Array(items));
-                            }
+                            _ => { payload_map.insert(arg_spec.name.clone(), Value::Array(items)); }
                         }
                     }
                 } else {
@@ -969,26 +690,19 @@ fn parse_action_args(
         }
 
         match try_consume_global(args, &mut idx, &mut opts)? {
-            GlobalConsumeResult::Consumed => {
-                idx += 1;
-            }
+            GlobalConsumeResult::Consumed => { idx += 1; }
             GlobalConsumeResult::HelpFlag => {
                 let topic = if namespaced_help {
                     format!("{} {}", spec.category, spec.kebab_name)
                 } else {
                     spec.kebab_name.clone()
                 };
-                return Ok(ParsedCli {
-                    options: opts,
-                    command: CliCommand::Help { topic: Some(topic) },
-                });
+                return Ok(ParsedCli { options: opts, command: CliCommand::Help { topic: Some(topic) }, });
             }
             GlobalConsumeResult::VersionFlag => {
                 return Ok(ParsedCli {
                     options: opts.clone(),
-                    command: CliCommand::Version {
-                        envelope: opts.output_format == Some(OutputFormat::Json),
-                    },
+                    command: CliCommand::Version { envelope: opts.output_format == Some(OutputFormat::Json), },
                 });
             }
             GlobalConsumeResult::NotGlobal => {
@@ -1003,10 +717,7 @@ fn parse_action_args(
     let valid_fields: HashSet<&str> = spec.arguments.iter().map(|a| a.name.as_str()).collect();
     for key in payload_map.keys() {
         if !valid_fields.contains(key.as_str()) {
-            return Err(CliError::Validation(format!(
-                "Unknown input field '{key}' for action '{}'",
-                spec.name
-            )));
+            return Err(CliError::Validation(format!("Unknown input field '{key}' for action '{}'", spec.name)));
         }
     }
 
@@ -1021,32 +732,21 @@ fn parse_action_args(
 
     Ok(ParsedCli {
         options: opts,
-        command: CliCommand::ExecuteAction {
-            action_name: spec.name.clone(),
-            input: Value::Object(payload_map),
-        },
+        command: CliCommand::ExecuteAction { action_name: spec.name.clone(), input: Value::Object(payload_map), },
     })
 }
 
-fn schema_prog_hint() -> &'static str {
-    crate::registry::PROGRAM_NAME
-}
+fn schema_prog_hint() -> &'static str { crate::registry::PROGRAM_NAME }
 
 pub(crate) fn parse_bool_str(flag: &str, raw: &str) -> Result<bool, CliError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" => Ok(true),
         "false" | "0" | "no" => Ok(false),
-        _ => Err(CliError::Validation(format!(
-            "Invalid boolean value '{raw}' for '{flag}'"
-        ))),
+        _ => Err(CliError::Validation(format!("Invalid boolean value '{raw}' for '{flag}'"))),
     }
 }
 
-fn parse_array_value(
-    flag: &str,
-    raw: &str,
-    item_type: Option<&str>,
-) -> Result<Vec<Value>, CliError> {
+fn parse_array_value(flag: &str, raw: &str, item_type: Option<&str>) -> Result<Vec<Value>, CliError> {
     let trimmed = raw.trim();
     if trimmed.starts_with('[') {
         let arr: Vec<Value> = serde_json::from_str(trimmed).map_err(|e| {
@@ -1055,44 +755,30 @@ fn parse_array_value(
         return Ok(arr);
     }
 
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
+    if trimmed.is_empty() { return Ok(Vec::new()); }
 
     let mut out = Vec::new();
     for part in trimmed.split(',') {
         let elem = part.trim();
-        if elem.is_empty() {
-            continue;
-        }
+        if elem.is_empty() { continue; }
         match item_type {
             Some("integer") => {
                 let n = elem.parse::<i64>().map_err(|_| {
-                    CliError::Validation(format!(
-                        "Invalid integer element '{elem}' in array flag '{flag}'"
-                    ))
+                    CliError::Validation(format!("Invalid integer element '{elem}' in array flag '{flag}'"))
                 })?;
                 out.push(Value::Number(Number::from(n)));
             }
             Some("number") => {
                 let f = elem.parse::<f64>().map_err(|_| {
-                    CliError::Validation(format!(
-                        "Invalid numeric element '{elem}' in array flag '{flag}'"
-                    ))
+                    CliError::Validation(format!("Invalid numeric element '{elem}' in array flag '{flag}'"))
                 })?;
                 let num = Number::from_f64(f).ok_or_else(|| {
-                    CliError::Validation(format!(
-                        "Non-finite numeric element '{elem}' in array flag '{flag}'"
-                    ))
+                    CliError::Validation(format!("Non-finite numeric element '{elem}' in array flag '{flag}'"))
                 })?;
                 out.push(Value::Number(num));
             }
-            Some("boolean") => {
-                out.push(Value::Bool(parse_bool_str(flag, elem)?));
-            }
-            Some("string") => {
-                out.push(Value::String(elem.to_string()));
-            }
+            Some("boolean") => { out.push(Value::Bool(parse_bool_str(flag, elem)?)); }
+            Some("string") => { out.push(Value::String(elem.to_string())); }
             _ => {
                 if let Ok(n) = elem.parse::<i64>() {
                     out.push(Value::Number(Number::from(n)));
@@ -1105,11 +791,7 @@ fn parse_array_value(
     Ok(out)
 }
 
-fn parse_typed_arg(
-    spec: &CliArgumentSpec,
-    raw: &str,
-    item_type: Option<&str>,
-) -> Result<Value, CliError> {
+fn parse_typed_arg(spec: &CliArgumentSpec, raw: &str, item_type: Option<&str>) -> Result<Value, CliError> {
     match spec.value_type.as_str() {
         "integer" => {
             if let Ok(n) = raw.trim().parse::<i64>() {
@@ -1117,24 +799,15 @@ fn parse_typed_arg(
             } else if let Ok(u) = raw.trim().parse::<u64>() {
                 Ok(Value::Number(Number::from(u)))
             } else {
-                Err(CliError::Validation(format!(
-                    "Invalid integer value '{raw}' for '{}'",
-                    spec.flag
-                )))
+                Err(CliError::Validation(format!("Invalid integer value '{raw}' for '{}'", spec.flag)))
             }
         }
         "number" => {
             let f = raw.trim().parse::<f64>().map_err(|_| {
-                CliError::Validation(format!(
-                    "Invalid numeric value '{raw}' for '{}'",
-                    spec.flag
-                ))
+                CliError::Validation(format!("Invalid numeric value '{raw}' for '{}'", spec.flag))
             })?;
             let num = Number::from_f64(f).ok_or_else(|| {
-                CliError::Validation(format!(
-                    "Non-finite numeric value '{raw}' for '{}'",
-                    spec.flag
-                ))
+                CliError::Validation(format!("Non-finite numeric value '{raw}' for '{}'", spec.flag))
             })?;
             Ok(Value::Number(num))
         }
@@ -1142,16 +815,10 @@ fn parse_typed_arg(
         "array" => Ok(Value::Array(parse_array_value(&spec.flag, raw, item_type)?)),
         "object" => {
             let val: Value = serde_json::from_str(raw).map_err(|e| {
-                CliError::Validation(format!(
-                    "Invalid JSON object for '{}': {e}",
-                    spec.flag
-                ))
+                CliError::Validation(format!("Invalid JSON object for '{}': {e}", spec.flag))
             })?;
             if !val.is_object() {
-                return Err(CliError::Validation(format!(
-                    "Value for '{}' must be a JSON object",
-                    spec.flag
-                )));
+                return Err(CliError::Validation(format!("Value for '{}' must be a JSON object", spec.flag)));
             }
             Ok(val)
         }
@@ -1169,11 +836,7 @@ fn parse_top_level_workflow_args(
     while idx < args.len() && args[idx].starts_with('-') {
         let raw = &args[idx];
         let (flag, eq_val) = split_flag_eq(raw);
-        if matches!(flag, "-h" | "--help") {
-            help_requested = true;
-            idx += 1;
-            continue;
-        }
+        if matches!(flag, "-h" | "--help") { help_requested = true; idx += 1; continue; }
         leading_flags.push(raw.clone());
         if flag == "--data-dir" && eq_val.is_none() && idx + 1 < args.len() {
             idx += 1;
@@ -1183,12 +846,7 @@ fn parse_top_level_workflow_args(
     }
 
     if idx >= args.len() {
-        return Ok(ParsedCli {
-            options: opts,
-            command: CliCommand::Help {
-                topic: Some("workflow".into()),
-            },
-        });
+        return Ok(ParsedCli { options: opts, command: CliCommand::Help { topic: Some("workflow".into()), }, });
     }
 
     let raw_action = args[idx].as_str();
@@ -1197,17 +855,10 @@ fn parse_top_level_workflow_args(
         "save" | "workflow-save" => "workflow-save",
         "run" | "workflow-run" => "workflow-run",
         "help" => {
-            return Ok(ParsedCli {
-                options: opts,
-                command: CliCommand::Help {
-                    topic: Some("workflow".into()),
-                },
-            });
+            return Ok(ParsedCli { options: opts, command: CliCommand::Help { topic: Some("workflow".into()), }, });
         }
         other => {
-            return Err(CliError::UnknownCommand(format!(
-                "Unknown workflow action '{other}' (expected save|run)"
-            )));
+            return Err(CliError::UnknownCommand(format!("Unknown workflow action '{other}' (expected save|run)")));
         }
     };
 
@@ -1227,17 +878,10 @@ fn parse_top_level_agent_args(
 ) -> Result<ParsedCli, CliError> {
     let tail = &args[idx..];
     let sub = crate::fabushi_harness_cmd::peek_subcommand(args, idx);
-    let tail_has_help = tail
-        .iter()
-        .any(|raw| matches!(split_flag_eq(raw).0, "-h" | "--help"));
+    let tail_has_help = tail.iter().any(|raw| matches!(split_flag_eq(raw).0, "-h" | "--help"));
 
     if sub.is_none() && (tail.is_empty() || help_requested || tail_has_help) {
-        return Ok(ParsedCli {
-            options: opts,
-            command: CliCommand::Help {
-                topic: Some("agent".into()),
-            },
-        });
+        return Ok(ParsedCli { options: opts, command: CliCommand::Help { topic: Some("agent".into()), }, });
     }
 
     if sub == Some("bind-computer") {
@@ -1249,36 +893,25 @@ fn parse_top_level_agent_args(
                 }),
                 UnifiedParseOutcome::Help(_) => Ok(ParsedCli {
                     options: opts,
-                    command: CliCommand::Help {
-                        topic: Some("agent".into()),
-                    },
+                    command: CliCommand::Help { topic: Some("agent".into()), },
                 }),
                 UnifiedParseOutcome::Version => Ok(ParsedCli {
                     options: opts.clone(),
-                    command: CliCommand::Version {
-                        envelope: opts.output_format == Some(OutputFormat::Json),
-                    },
+                    command: CliCommand::Version { envelope: opts.output_format == Some(OutputFormat::Json), },
                 }),
             };
         }
     }
 
     match crate::fabushi_harness_cmd::parse_harness_command("bot", args, idx, &mut opts, help_requested)? {
-        UnifiedParseOutcome::Command(cmd) => Ok(ParsedCli {
-            options: opts,
-            command: CliCommand::Unified(cmd),
-        }),
+        UnifiedParseOutcome::Command(cmd) => Ok(ParsedCli { options: opts, command: CliCommand::Unified(cmd), }),
         UnifiedParseOutcome::Help(_) => Ok(ParsedCli {
             options: opts,
-            command: CliCommand::Help {
-                topic: Some("agent".into()),
-            },
+            command: CliCommand::Help { topic: Some("agent".into()), },
         }),
         UnifiedParseOutcome::Version => Ok(ParsedCli {
             options: opts.clone(),
-            command: CliCommand::Version {
-                envelope: opts.output_format == Some(OutputFormat::Json),
-            },
+            command: CliCommand::Version { envelope: opts.output_format == Some(OutputFormat::Json), },
         }),
     }
 }

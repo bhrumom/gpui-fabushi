@@ -186,7 +186,7 @@ pub struct OpenBotGroupMessageLayout {
 pub fn compute_group_message_layout(
     messages: &[MessageItemModel],
     idx: usize,
-    sender_hue: Option<openbot_contracts::avatar::AvatarHue>,
+    sender_hue: Option<fabushi_ui_specs::contracts::avatar::AvatarHue>,
     sender_color_override: Option<&str>,
 ) -> OpenBotGroupMessageLayout {
     let Some(msg) = messages.get(idx) else {
@@ -199,7 +199,7 @@ pub fn compute_group_message_layout(
             author_name_clickable: false,
             author_label: crate::views::openbot::channel_view::UNAVAILABLE_CHANNEL_AUTHOR_LABEL
                 .to_string(),
-            author_name_color: openbot_contracts::avatar::avatar_head_color(
+            author_name_color: fabushi_ui_specs::contracts::avatar::avatar_head_color(
                 "unavailable",
                 sender_hue,
                 sender_color_override,
@@ -218,7 +218,7 @@ pub fn compute_group_message_layout(
     } else {
         msg.sender_name.clone()
     };
-    let author_name_color = openbot_contracts::avatar::avatar_head_color(
+    let author_name_color = fabushi_ui_specs::contracts::avatar::avatar_head_color(
         &seed,
         sender_hue,
         sender_color_override,
@@ -1082,7 +1082,7 @@ pub fn render_message_row_openbot<V: 'static>(
                                             shape,
                                             color,
                                             15.0,
-                                            openbot_contracts::avatar::AvatarMood::Idle,
+                                            fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
                                             None,
                                             palette.mode.is_dark(),
                                         )
@@ -2431,7 +2431,7 @@ pub fn render_message_row_openbot<V: 'static>(
                                 Some(fab),
                                 &fab.agent_id,
                                 av_size,
-                                openbot_contracts::avatar::AvatarMood::Idle,
+                                fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
                                 None,
                                 false,
                                 crate::components::bloub_avatar::AvatarMotionMode::Hover,
@@ -2477,8 +2477,8 @@ pub fn render_message_row_openbot<V: 'static>(
                             raw_color,
                         );
                         let effective_seed = if parsed.style_flat {
-                            if openbot_contracts::avatar::avatar_style_for_seed(&seed_owned)
-                                == openbot_contracts::avatar::AvatarStyle::Flat
+                            if fabushi_ui_specs::contracts::avatar::avatar_style_for_seed(&seed_owned)
+                                == fabushi_ui_specs::contracts::avatar::AvatarStyle::Flat
                             {
                                 seed_owned.clone()
                             } else {
@@ -2492,7 +2492,7 @@ pub fn render_message_row_openbot<V: 'static>(
                             && parsed.hue.is_none()
                         {
                             Some(
-                                openbot_contracts::avatar::bloub_avatar_profile(
+                                fabushi_ui_specs::contracts::avatar::bloub_avatar_profile(
                                     &seed_owned,
                                     None,
                                     None,
@@ -2512,7 +2512,7 @@ pub fn render_message_row_openbot<V: 'static>(
                             parsed.hue,
                             parsed.color_hex.as_deref().or(auto_hex.as_deref()),
                             av_size,
-                            openbot_contracts::avatar::AvatarMood::Idle,
+                            fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
                             None,
                             false,
                             crate::components::bloub_avatar::AvatarMotionMode::Hover,
@@ -3528,15 +3528,15 @@ fn extract_failed_provider_from_error(raw: &str) -> (Option<String>, Option<Stri
 fn friendly_provider_label_for_error(pid: Option<&str>, kind: Option<&str>) -> String {
     if let Some(sub_kind) = infer_subscription_kind(pid.unwrap_or(""), kind) {
         return match sub_kind {
-            magpie_gateway::SubscriptionKind::CodexChatGpt => "Codex / ChatGPT".to_string(),
-            magpie_gateway::SubscriptionKind::GoogleVertex => "Google Vertex AI".to_string(),
-            magpie_gateway::SubscriptionKind::ClaudeCode => "Claude Code".to_string(),
-            magpie_gateway::SubscriptionKind::GitHubCopilot => "GitHub Copilot".to_string(),
-            magpie_gateway::SubscriptionKind::GeminiCodeAssist => "Gemini".to_string(),
-            magpie_gateway::SubscriptionKind::Antigravity => "Antigravity".to_string(),
-            magpie_gateway::SubscriptionKind::GrokSuperGrok => "SuperGrok".to_string(),
-            magpie_gateway::SubscriptionKind::FabushiCloud => "Fabushi Cloud".to_string(),
-            magpie_gateway::SubscriptionKind::OpenCodeGo => "OpenCode Go".to_string(),
+            fabushi_harness::gateway::SubscriptionKind::CodexChatGpt => "Codex / ChatGPT".to_string(),
+            fabushi_harness::gateway::SubscriptionKind::GoogleVertex => "Google Vertex AI".to_string(),
+            fabushi_harness::gateway::SubscriptionKind::ClaudeCode => "Claude Code".to_string(),
+            fabushi_harness::gateway::SubscriptionKind::GitHubCopilot => "GitHub Copilot".to_string(),
+            fabushi_harness::gateway::SubscriptionKind::GeminiCodeAssist => "Gemini".to_string(),
+            fabushi_harness::gateway::SubscriptionKind::Antigravity => "Antigravity".to_string(),
+            fabushi_harness::gateway::SubscriptionKind::GrokSuperGrok => "SuperGrok".to_string(),
+            fabushi_harness::gateway::SubscriptionKind::FabushiCloud => "Fabushi Cloud".to_string(),
+            fabushi_harness::gateway::SubscriptionKind::OpenCodeGo => "OpenCode Go".to_string(),
         };
     }
     pid.map(str::trim)

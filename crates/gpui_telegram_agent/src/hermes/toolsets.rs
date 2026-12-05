@@ -1583,12 +1583,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "toolset_list",
             ToolsetId::Core,
             "List all Fabushi toolsets, their enabled status, and included tools.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "only_enabled": { "type": "boolean", "description": "If true, list only enabled toolsets" }
-                }
-            }),
+            json!({"type": "object", "properties": {"only_enabled": {"type": "boolean", "description": "If true, list only enabled toolsets"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -1596,13 +1591,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "toolset_enable",
             ToolsetId::Core,
             "Enable a Fabushi toolset, preset bundle, or custom toolset by name.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string", "description": "Toolset, preset, or custom toolset name" }
-                },
-                "required": ["name"]
-            }),
+            json!({"type": "object", "properties": {"name": {"type": "string", "description": "Toolset, preset, or custom toolset name"}}, "required": ["name"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -1610,13 +1599,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "toolset_disable",
             ToolsetId::Core,
             "Disable a Fabushi toolset by name.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string", "description": "Toolset name to disable" }
-                },
-                "required": ["name"]
-            }),
+            json!({"type": "object", "properties": {"name": {"type": "string", "description": "Toolset name to disable"}}, "required": ["name"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -1624,14 +1607,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             fabushi_harness::tools::catalog::META_TOOL_SEARCH,
             ToolsetId::Core,
             "Search available built-in and external MCP tools by keyword or intent using Okapi BM25 ranking without loading all schemas into context.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "Keywords or natural-language task intent" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 25, "description": "Maximum matching tools to return (default 8)" }
-                },
-                "required": ["query"]
-            }),
+            json!({"type": "object", "properties": {"query": {"type": "string", "description": "Keywords or natural-language task intent"}, "limit": {"type": "integer", "minimum": 1, "maximum": 25, "description": "Maximum matching tools to return (default 8)"}}, "required": ["query"]}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -1639,17 +1615,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             fabushi_harness::tools::catalog::META_TOOL_DESCRIBE,
             ToolsetId::Core,
             "Fetch full JSON parameter schema(s) for one or more deferred built-in or MCP tools and hydrate them into the active turn's tool list for subsequent iterations.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string", "description": "Exact tool name to describe and hydrate" },
-                    "names": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional list of exact tool names to describe and hydrate in one call"
-                    }
-                }
-            }),
+            json!({"type": "object", "properties": {"name": {"type": "string", "description": "Exact tool name to describe and hydrate"}, "names": {"type": "array", "items": {"type": "string"}, "description": "Optional list of exact tool names to describe and hydrate in one call"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -1657,14 +1623,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             fabushi_harness::tools::catalog::META_TOOL_CALL,
             ToolsetId::Core,
             "Invoke any permitted built-in or external MCP tool by exact name and JSON arguments object (enforcing the same toolset, policy, TIR, and approval gates).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string", "description": "Exact target tool name" },
-                    "arguments": { "type": "object", "description": "JSON arguments object for the target tool" }
-                },
-                "required": ["name"]
-            }),
+            json!({"type": "object", "properties": {"name": {"type": "string", "description": "Exact target tool name"}, "arguments": {"type": "object", "description": "JSON arguments object for the target tool"}}, "required": ["name"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -1672,67 +1631,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "sleep_and_watch",
             ToolsetId::Core,
             "Enter zero-token Active Sleep ONLY for genuinely long-running tasks (>= 20s) such as background terminal builds/tests, long AI/media generation, downloads, or delayed timers. NEVER use sleep_and_watch for fast browser UI interactions (button clicks, form saves, dropdown selections, SPA tab switches, toast checks, or waits under 20s) — browser actions already settle and return transient toast/alert messages plus a refreshed snapshot inline, and short waits belong in `browser_wait_for`.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "label": { "type": "string", "description": "Concise human-readable title shown in the Background Tasks UI (e.g. 'Run unit tests', '等待 Gemini 生成文章')" },
-                    "resume_goal": { "type": "string", "description": "Clear instruction describing what you will do immediately upon wakeup" },
-                    "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 3600, "description": "Maximum seconds to watch before waking with TimedOut (default 600; use >= 20s for background watch)" },
-                    "targets": {
-                        "type": "array",
-                        "description": "One or more watch targets; whichever fires first wakes the bot",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "type": { "type": "string", "enum": ["terminal_process", "browser_tab", "file_path", "http_endpoint", "timer"] },
-                                "process_id": { "type": "string" },
-                                "wake_on_exit": { "type": "boolean" },
-                                "stdout_pattern": { "type": "string" },
-                                "stderr_pattern": { "type": "string" },
-                                "stall_timeout_secs": { "type": "integer", "minimum": 5 },
-                                "session_id": { "type": "string" },
-                                "selector_present": { "type": "string" },
-                                "selector_gone": { "type": "string" },
-                                "text_contains": { "type": "string" },
-                                "text_absent": { "type": "string" },
-                                "text_stable_secs": { "type": "integer", "minimum": 1 },
-                                "url_contains": { "type": "string" },
-                                "url_changed_from": { "type": "string" },
-                                "js_condition": { "type": "string" },
-                                "wake_on_anomaly": { "type": "boolean" },
-                                "poll_interval_ms": { "type": "integer", "minimum": 400 },
-                                "path": { "type": "string" },
-                                "condition": { "type": "string", "enum": ["exists", "modified", "size_stable", "contains"] },
-                                "needle": { "type": "string" },
-                                "stable_secs": { "type": "integer", "minimum": 1 },
-                                "url": { "type": "string" },
-                                "expect_status": { "type": "integer" },
-                                "body_contains": { "type": "string" },
-                                "wake_on_error": { "type": "boolean" },
-                                "delay_secs": { "type": "integer", "minimum": 1 }
-                            }
-                        }
-                    },
-                    "process_id": { "type": "string", "description": "Shorthand: watch a background terminal process_id until exit or pattern match" },
-                    "stdout_pattern": { "type": "string" },
-                    "stderr_pattern": { "type": "string" },
-                    "browser_session_id": { "type": "string", "description": "Shorthand: watch a browser tab session_id (defaults to active browser tab)" },
-                    "selector_present": { "type": "string" },
-                    "selector_gone": { "type": "string" },
-                    "text_contains": { "type": "string" },
-                    "text_absent": { "type": "string" },
-                    "text_stable_secs": { "type": "integer", "minimum": 1 },
-                    "url_contains": { "type": "string" },
-                    "url_changed_from": { "type": "string" },
-                    "js_condition": { "type": "string" },
-                    "wake_on_anomaly": { "type": "boolean" },
-                    "stall_timeout_secs": { "type": "integer", "minimum": 5 },
-                    "file_path": { "type": "string" },
-                    "http_url": { "type": "string" },
-                    "delay_secs": { "type": "integer", "minimum": 1 }
-                },
-                "required": ["resume_goal"]
-            }),
+            json!({"type": "object", "properties": {"label": {"type": "string", "description": "Concise human-readable title shown in the Background Tasks UI (e.g. 'Run unit tests', '等待 Gemini 生成文章')"}, "resume_goal": {"type": "string", "description": "Clear instruction describing what you will do immediately upon wakeup"}, "timeout_secs": {"type": "integer", "minimum": 5, "maximum": 3600, "description": "Maximum seconds to watch before waking with TimedOut (default 600; use >= 20s for background watch)"}, "targets": {"type": "array", "description": "One or more watch targets; whichever fires first wakes the bot", "items": {"type": "object", "properties": {"type": {"type": "string", "enum": ["terminal_process", "browser_tab", "file_path", "http_endpoint", "timer"]}, "process_id": {"type": "string"}, "wake_on_exit": {"type": "boolean"}, "stdout_pattern": {"type": "string"}, "stderr_pattern": {"type": "string"}, "stall_timeout_secs": {"type": "integer", "minimum": 5}, "session_id": {"type": "string"}, "selector_present": {"type": "string"}, "selector_gone": {"type": "string"}, "text_contains": {"type": "string"}, "text_absent": {"type": "string"}, "text_stable_secs": {"type": "integer", "minimum": 1}, "url_contains": {"type": "string"}, "url_changed_from": {"type": "string"}, "js_condition": {"type": "string"}, "wake_on_anomaly": {"type": "boolean"}, "poll_interval_ms": {"type": "integer", "minimum": 400}, "path": {"type": "string"}, "condition": {"type": "string", "enum": ["exists", "modified", "size_stable", "contains"]}, "needle": {"type": "string"}, "stable_secs": {"type": "integer", "minimum": 1}, "url": {"type": "string"}, "expect_status": {"type": "integer"}, "body_contains": {"type": "string"}, "wake_on_error": {"type": "boolean"}, "delay_secs": {"type": "integer", "minimum": 1}}}}, "process_id": {"type": "string", "description": "Shorthand: watch a background terminal process_id until exit or pattern match"}, "stdout_pattern": {"type": "string"}, "stderr_pattern": {"type": "string"}, "browser_session_id": {"type": "string", "description": "Shorthand: watch a browser tab session_id (defaults to active browser tab)"}, "selector_present": {"type": "string"}, "selector_gone": {"type": "string"}, "text_contains": {"type": "string"}, "text_absent": {"type": "string"}, "text_stable_secs": {"type": "integer", "minimum": 1}, "url_contains": {"type": "string"}, "url_changed_from": {"type": "string"}, "js_condition": {"type": "string"}, "wake_on_anomaly": {"type": "boolean"}, "stall_timeout_secs": {"type": "integer", "minimum": 5}, "file_path": {"type": "string"}, "http_url": {"type": "string"}, "delay_secs": {"type": "integer", "minimum": 1}}, "required": ["resume_goal"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -1740,12 +1639,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "watch_list",
             ToolsetId::Core,
             "List active and recent background watched tasks for this session.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "active_only": { "type": "boolean", "description": "If true, only list currently running/watching tasks" }
-                }
-            }),
+            json!({"type": "object", "properties": {"active_only": {"type": "boolean", "description": "If true, only list currently running/watching tasks"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -1753,14 +1647,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "watch_cancel",
             ToolsetId::Core,
             "Cancel an active background watch task by watch_id (optionally killing its linked background process).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "watch_id": { "type": "string" },
-                    "kill_process": { "type": "boolean", "description": "If true and this watch targets a terminal process, also kill the process" }
-                },
-                "required": ["watch_id"]
-            }),
+            json!({"type": "object", "properties": {"watch_id": {"type": "string"}, "kill_process": {"type": "boolean", "description": "If true and this watch targets a terminal process, also kill the process"}}, "required": ["watch_id"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -1769,18 +1656,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "read_file",
             ToolsetId::File,
             "Read a workspace file with line numbers, optional line range/offset/limit, and binary protection.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" },
-                    "start_line": { "type": "integer", "minimum": 1 },
-                    "end_line": { "type": "integer", "minimum": 1 },
-                    "offset": { "type": "integer", "minimum": 1 },
-                    "limit": { "type": "integer", "minimum": 1 },
-                    "with_line_numbers": { "type": "boolean" }
-                },
-                "required": ["path"]
-            }),
+            json!({"type": "object", "properties": {"path": {"type": "string"}, "start_line": {"type": "integer", "minimum": 1}, "end_line": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 1}, "limit": {"type": "integer", "minimum": 1}, "with_line_numbers": {"type": "boolean"}}, "required": ["path"]}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -1788,15 +1664,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "write_file",
             ToolsetId::File,
             "Create or overwrite a workspace file with automatic pre-write checkpoint snapshot for rollback.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" },
-                    "content": { "type": "string" },
-                    "append": { "type": "boolean" }
-                },
-                "required": ["path", "content"]
-            }),
+            json!({"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}, "append": {"type": "boolean"}}, "required": ["path", "content"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -1804,17 +1672,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "patch",
             ToolsetId::File,
             "Apply exact/fuzzy whitespace search-and-replace or V4A/unified patch hunks with automatic rollback checkpoint.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" },
-                    "old_text": { "type": "string" },
-                    "new_text": { "type": "string" },
-                    "patch": { "type": "string", "description": "Optional V4A or unified diff patch text" },
-                    "replace_all": { "type": "boolean" }
-                },
-                "required": ["path"]
-            }),
+            json!({"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}, "patch": {"type": "string", "description": "Optional V4A or unified diff patch text"}, "replace_all": {"type": "boolean"}}, "required": ["path"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -1822,18 +1680,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "search_files",
             ToolsetId::File,
             "Pure-Rust regex content search and glob file finder respecting workspace ignore rules.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string" },
-                    "path": { "type": "string" },
-                    "glob": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["content", "files"] },
-                    "case_insensitive": { "type": "boolean" },
-                    "is_regex": { "type": "boolean" },
-                    "max_results": { "type": "integer", "minimum": 1 }
-                }
-            }),
+            json!({"type": "object", "properties": {"query": {"type": "string"}, "path": {"type": "string"}, "glob": {"type": "string"}, "mode": {"type": "string", "enum": ["content", "files"]}, "case_insensitive": {"type": "boolean"}, "is_regex": {"type": "boolean"}, "max_results": {"type": "integer", "minimum": 1}}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -1841,15 +1688,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "list_dir",
             ToolsetId::File,
             "List directory contents sorted by directories then files.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" },
-                    "recursive": { "type": "boolean" },
-                    "max_depth": { "type": "integer", "minimum": 1 },
-                    "include_hidden": { "type": "boolean" }
-                }
-            }),
+            json!({"type": "object", "properties": {"path": {"type": "string"}, "recursive": {"type": "boolean"}, "max_depth": {"type": "integer", "minimum": 1}, "include_hidden": {"type": "boolean"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -1857,13 +1696,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "workspace_rollback",
             ToolsetId::Workspace,
             "Inspect file checkpoints or atomically roll back modified/created files for a turn.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["rollback", "list"] },
-                    "turn_index": { "type": "integer" }
-                }
-            }),
+            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["rollback", "list"]}, "turn_index": {"type": "integer"}}}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -1872,25 +1705,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "todo_write",
             ToolsetId::Todo,
             "Update or replace the structured session task checklist. ONLY use for genuinely complex multi-phase tasks (3+ distinct milestones across multiple tool calls); NEVER call for simple replies, single-target checks, brief follow-up turns, or trivial actions.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "todos": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string" },
-                                "content": { "type": "string" },
-                                "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "cancelled"] },
-                                "priority": { "type": "string" }
-                            },
-                            "required": ["content", "status"]
-                        }
-                    }
-                },
-                "required": ["todos"]
-            }),
+            json!({"type": "object", "properties": {"todos": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "content": {"type": "string"}, "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "cancelled"]}, "priority": {"type": "string"}}, "required": ["content", "status"]}}}, "required": ["todos"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -1898,7 +1713,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "todo_read",
             ToolsetId::Todo,
             "Read the current structured session task checklist.",
-            json!({ "type": "object", "properties": {} }),
+            json!({"type": "object", "properties": {}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -1906,16 +1721,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "plan_create",
             ToolsetId::Planning,
             "Create a structured implementation plan with ordered steps and optional todo sync. ONLY use when a task truly requires multi-phase coordination (3+ milestones); skip for simple questions or single-step follow-ups.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "title": { "type": "string" },
-                    "goal": { "type": "string" },
-                    "steps": { "type": "array", "items": { "type": "string" } },
-                    "sync_todos": { "type": "boolean" }
-                },
-                "required": ["title", "steps"]
-            }),
+            json!({"type": "object", "properties": {"title": {"type": "string"}, "goal": {"type": "string"}, "steps": {"type": "array", "items": {"type": "string"}}, "sync_todos": {"type": "boolean"}}, "required": ["title", "steps"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -1924,23 +1730,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "terminal",
             ToolsetId::Terminal,
             "Execute a shell command across Local/Docker/SSH/Singularity/Modal/Daytona backends with TIR & danger gates. For long-running builds/tests/scripts, set `background: true` (and optionally `auto_watch: true` + `label` + `resume_goal`) so the task appears in Background Tasks and wakes you automatically upon completion.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "command": { "type": "string" },
-                    "workdir": { "type": "string" },
-                    "timeout_ms": { "type": "integer", "minimum": 100 },
-                    "background": { "type": "boolean" },
-                    "label": { "type": "string", "description": "Human-readable task label shown in Background Tasks UI when background=true" },
-                    "auto_watch": { "type": "boolean", "description": "When background=true, immediately enter zero-token Active Sleep and wake automatically when the process finishes" },
-                    "resume_goal": { "type": "string", "description": "Instruction for what to do next when woken after the background command completes" },
-                    "watch_timeout_secs": { "type": "integer", "minimum": 5, "maximum": 3600 },
-                    "stall_timeout_secs": { "type": "integer", "minimum": 5 },
-                    "backend": { "type": "string", "enum": ["local", "docker", "ssh", "singularity", "modal", "daytona"] },
-                    "max_output_bytes": { "type": "integer" }
-                },
-                "required": ["command"]
-            }),
+            json!({"type": "object", "properties": {"command": {"type": "string"}, "workdir": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 100}, "background": {"type": "boolean"}, "label": {"type": "string", "description": "Human-readable task label shown in Background Tasks UI when background=true"}, "auto_watch": {"type": "boolean", "description": "When background=true, immediately enter zero-token Active Sleep and wake automatically when the process finishes"}, "resume_goal": {"type": "string", "description": "Instruction for what to do next when woken after the background command completes"}, "watch_timeout_secs": {"type": "integer", "minimum": 5, "maximum": 3600}, "stall_timeout_secs": {"type": "integer", "minimum": 5}, "backend": {"type": "string", "enum": ["local", "docker", "ssh", "singularity", "modal", "daytona"]}, "max_output_bytes": {"type": "integer"}}, "required": ["command"]}),
             ToolRiskLevel::High,
             false,
         ),
@@ -1948,7 +1738,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "process_list",
             ToolsetId::Terminal,
             "List active and recently exited background processes from the ProcessRegistry.",
-            json!({ "type": "object", "properties": {} }),
+            json!({"type": "object", "properties": {}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -1956,14 +1746,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "process_poll",
             ToolsetId::Terminal,
             "Poll stdout/stderr output and exit status for a background process.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "process_id": { "type": "string" },
-                    "wait_ms": { "type": "integer" }
-                },
-                "required": ["process_id"]
-            }),
+            json!({"type": "object", "properties": {"process_id": {"type": "string"}, "wait_ms": {"type": "integer"}}, "required": ["process_id"]}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -1971,15 +1754,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "process_write",
             ToolsetId::Terminal,
             "Write stdin input to a running background process.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "process_id": { "type": "string" },
-                    "input": { "type": "string" },
-                    "eof": { "type": "boolean" }
-                },
-                "required": ["process_id", "input"]
-            }),
+            json!({"type": "object", "properties": {"process_id": {"type": "string"}, "input": {"type": "string"}, "eof": {"type": "boolean"}}, "required": ["process_id", "input"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -1987,13 +1762,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "process_kill",
             ToolsetId::Terminal,
             "Terminate a running background process.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "process_id": { "type": "string" }
-                },
-                "required": ["process_id"]
-            }),
+            json!({"type": "object", "properties": {"process_id": {"type": "string"}}, "required": ["process_id"]}),
             ToolRiskLevel::High,
             false,
         ),
@@ -2001,17 +1770,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "execute_code",
             ToolsetId::CodeExecution,
             "Execute safe pure-Rust expressions or bounded subprocess code (python3/node/sh) with zero env secret leakage.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "language": { "type": "string", "enum": ["expr", "math", "rust_expr", "json", "python", "python3", "node", "javascript", "sh"] },
-                    "code": { "type": "string" },
-                    "timeout_ms": { "type": "integer" },
-                    "allowed_tools": { "type": "array", "items": { "type": "string" } },
-                    "input": {}
-                },
-                "required": ["language", "code"]
-            }),
+            json!({"type": "object", "properties": {"language": {"type": "string", "enum": ["expr", "math", "rust_expr", "json", "python", "python3", "node", "javascript", "sh"]}, "code": {"type": "string"}, "timeout_ms": {"type": "integer"}, "allowed_tools": {"type": "array", "items": {"type": "string"}}, "input": {}}, "required": ["language", "code"]}),
             ToolRiskLevel::High,
             false,
         ),
@@ -2020,16 +1779,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "web_search",
             ToolsetId::Web,
             "Search the web via DuckDuckGo, SearXNG, Tavily, Perplexity, or Brave Search.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string" },
-                    "provider": { "type": "string", "enum": ["duckduckgo", "searxng", "tavily", "perplexity", "brave"] },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 20 },
-                    "endpoint_url": { "type": "string" }
-                },
-                "required": ["query"]
-            }),
+            json!({"type": "object", "properties": {"query": {"type": "string"}, "provider": {"type": "string", "enum": ["duckduckgo", "searxng", "tavily", "perplexity", "brave"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 20}, "endpoint_url": {"type": "string"}}, "required": ["query"]}),
             ToolRiskLevel::Low,
             true,
         ),
@@ -2037,15 +1787,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "web_extract",
             ToolsetId::Web,
             "Fetch a web page and extract clean Markdown content with prompt-injection scanning.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "url": { "type": "string" },
-                    "max_chars": { "type": "integer" },
-                    "include_links": { "type": "boolean" }
-                },
-                "required": ["url"]
-            }),
+            json!({"type": "object", "properties": {"url": {"type": "string"}, "max_chars": {"type": "integer"}, "include_links": {"type": "boolean"}}, "required": ["url"]}),
             ToolRiskLevel::Low,
             true,
         ),
@@ -2053,16 +1795,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_navigate",
             ToolsetId::Browser,
             "Navigate the synchronized built-in browser session to an http/https URL (or `action`: 'back' | 'forward' | 'reload'), update the live preview, and return transient alerts plus a compact refreshed DOM snapshot inline.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "url": { "type": "string", "description": "Target http/https URL (required when action is 'goto' or omitted)" },
-                    "action": { "type": "string", "enum": ["goto", "back", "forward", "reload"], "description": "Navigation action (default 'goto')" },
-                    "include_snapshot": { "type": "boolean", "description": "Attach compact post-navigation DOM snapshot (default true)" },
-                    "session_id": { "type": "string" },
-                    "cdp_url": { "type": "string" }
-                }
-            }),
+            json!({"type": "object", "properties": {"url": {"type": "string", "description": "Target http/https URL (required when action is 'goto' or omitted)"}, "action": {"type": "string", "enum": ["goto", "back", "forward", "reload"], "description": "Navigation action (default 'goto')"}, "include_snapshot": {"type": "boolean", "description": "Attach compact post-navigation DOM snapshot (default true)"}, "session_id": {"type": "string"}, "cdp_url": {"type": "string"}}}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2070,14 +1803,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_snapshot",
             ToolsetId::Browser,
             "Capture a full live DOM interactive control & accessibility snapshot (with Shadow DOM/iframe piercing, enterprise dropdown/overlay items prioritized at the top, stable `ref_id`s like `el_1`/`el_2`, `[readonly]` flags, `<select>` options, active dialogs, inline validation errors, and recently captured transient toast/alert messages). Password/OTP values are forced to [REDACTED]. Note: click/navigate/select/batch already return a compact snapshot inline, so only call this when you need all controls or a fresh inspection.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "cdp_url": { "type": "string" },
-                    "selector": { "type": "string" }
-                }
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "cdp_url": {"type": "string"}, "selector": {"type": "string"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         )
@@ -2086,24 +1812,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_click",
             ToolsetId::Browser,
             "Click a DOM element in the active browser session, adaptively settle in-flight requests/DOM updates, and immediately return any transient toast/alert messages, inline validation errors, and a refreshed compact snapshot inline. ALWAYS prefer `ref_id` (e.g. `el_1`) or semantic locators (`text_anchor`/`text`, `role`, `aria_label`, `test_id`, `name_attr`, `selector`). Only pass CSS viewport (`x`, `y`) as a last resort.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "ref_id": { "type": "string", "description": "Preferred element reference from latest snapshot (e.g. 'el_1', 'el_2')" },
-                    "selector": { "type": "string" },
-                    "test_id": { "type": "string" },
-                    "aria_label": { "type": "string" },
-                    "role": { "type": "string" },
-                    "text_anchor": { "type": "string" },
-                    "text": { "type": "string", "description": "Alias for text_anchor" },
-                    "name_attr": { "type": "string" },
-                    "x": { "type": "number", "description": "Last-resort CSS viewport X coordinate (not Retina image pixels)" },
-                    "y": { "type": "number", "description": "Last-resort CSS viewport Y coordinate (not Retina image pixels)" },
-                    "include_snapshot": { "type": "boolean", "description": "Attach compact refreshed snapshot after click (default true)" },
-                    "cdp_url": { "type": "string" }
-                }
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string", "description": "Preferred element reference from latest snapshot (e.g. 'el_1', 'el_2')"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "text": {"type": "string", "description": "Alias for text_anchor"}, "name_attr": {"type": "string"}, "x": {"type": "number", "description": "Last-resort CSS viewport X coordinate (not Retina image pixels)"}, "y": {"type": "number", "description": "Last-resort CSS viewport Y coordinate (not Retina image pixels)"}, "include_snapshot": {"type": "boolean", "description": "Attach compact refreshed snapshot after click (default true)"}, "cdp_url": {"type": "string"}}}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2111,24 +1820,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_hover",
             ToolsetId::Browser,
             "Move the pointer over a DOM element (by `ref_id`, semantic locator, CSS selector, or CSS viewport `x`/`y`) to reveal hover menus, tooltips, or submenus without clicking. Automatically returns a compact snapshot if hovering opens an overlay or triggers alerts.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "ref_id": { "type": "string", "description": "Preferred element reference from latest snapshot (e.g. 'el_1')" },
-                    "selector": { "type": "string" },
-                    "test_id": { "type": "string" },
-                    "aria_label": { "type": "string" },
-                    "role": { "type": "string" },
-                    "text_anchor": { "type": "string" },
-                    "text": { "type": "string", "description": "Alias for text_anchor" },
-                    "name_attr": { "type": "string" },
-                    "x": { "type": "number" },
-                    "y": { "type": "number" },
-                    "include_snapshot": { "type": "boolean" },
-                    "cdp_url": { "type": "string" }
-                }
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string", "description": "Preferred element reference from latest snapshot (e.g. 'el_1')"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "text": {"type": "string", "description": "Alias for text_anchor"}, "name_attr": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}, "include_snapshot": {"type": "boolean"}, "cdp_url": {"type": "string"}}}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -2136,25 +1828,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_type",
             ToolsetId::Browser,
             "Clear existing editable text and type non-secret text into a focused or selected element (prefer `ref_id` or semantic locator). Refuses password/OTP fields (use vault_request_card / vault_fill). Warns immediately if the input is `[readonly]` or did not accept the text, and surfaces any transient alerts or newly opened autocomplete overlays inline.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "text": { "type": "string" },
-                    "ref_id": { "type": "string", "description": "Preferred element reference from latest snapshot (e.g. 'el_1')" },
-                    "selector": { "type": "string" },
-                    "test_id": { "type": "string" },
-                    "aria_label": { "type": "string" },
-                    "role": { "type": "string" },
-                    "text_anchor": { "type": "string" },
-                    "name_attr": { "type": "string" },
-                    "parameter_name_hint": { "type": "string" },
-                    "submit": { "type": "boolean" },
-                    "include_snapshot": { "type": "boolean" },
-                    "cdp_url": { "type": "string" }
-                },
-                "required": ["text"]
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "text": {"type": "string"}, "ref_id": {"type": "string", "description": "Preferred element reference from latest snapshot (e.g. 'el_1')"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "name_attr": {"type": "string"}, "parameter_name_hint": {"type": "string"}, "submit": {"type": "boolean"}, "include_snapshot": {"type": "boolean"}, "cdp_url": {"type": "string"}}, "required": ["text"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2162,25 +1836,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_select_option",
             ToolsetId::Browser,
             "Select an option from a native `<select>` OR a custom enterprise UI dropdown (Element UI, Ant Design, Naive UI, Arco, Radix, MUI, etc.) in ONE call. Opens the dropdown if needed, picks the matching option by `option`/`label`/`value`/`index`, settles, and returns transient alerts plus a refreshed compact snapshot inline. ALWAYS prefer this over typing into `[readonly]` dropdown inputs.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "ref_id": { "type": "string", "description": "Preferred element reference of the select/combobox trigger (e.g. 'el_5')" },
-                    "selector": { "type": "string" },
-                    "test_id": { "type": "string" },
-                    "aria_label": { "type": "string" },
-                    "role": { "type": "string" },
-                    "text_anchor": { "type": "string" },
-                    "name_attr": { "type": "string" },
-                    "option": { "type": "string", "description": "Visible option text or value to select (matched cleanly against dropdown items)" },
-                    "label": { "type": "string", "description": "Explicit visible option label to match" },
-                    "value": { "type": "string", "description": "Explicit option value attribute to match" },
-                    "index": { "type": "integer", "minimum": 0, "description": "0-based option index fallback" },
-                    "include_snapshot": { "type": "boolean", "description": "Attach compact refreshed snapshot (default true)" },
-                    "cdp_url": { "type": "string" }
-                }
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string", "description": "Preferred element reference of the select/combobox trigger (e.g. 'el_5')"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "name_attr": {"type": "string"}, "option": {"type": "string", "description": "Visible option text or value to select (matched cleanly against dropdown items)"}, "label": {"type": "string", "description": "Explicit visible option label to match"}, "value": {"type": "string", "description": "Explicit option value attribute to match"}, "index": {"type": "integer", "minimum": 0, "description": "0-based option index fallback"}, "include_snapshot": {"type": "boolean", "description": "Attach compact refreshed snapshot (default true)"}, "cdp_url": {"type": "string"}}}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2188,48 +1844,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_batch",
             ToolsetId::Browser,
             "Execute up to 15 ordered browser UI actions (`click`, `type`, `select`, `press_key`, `hover`, `scroll`, `wait`) in ONE fast round-trip (ideal for filling multi-field forms and clicking Save). Automatically micro-settles between steps, stops early on step failure, transient error/warning toast (`stop_on_toast_error`, default true), or URL navigation (`stop_on_navigation`, default true), and returns per-step results, all captured transient toast/alert messages, and a refreshed compact snapshot.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "actions": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 15,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "action": { "type": "string", "enum": ["click", "type", "select", "press_key", "hover", "scroll", "wait"] },
-                                "ref_id": { "type": "string" },
-                                "selector": { "type": "string" },
-                                "test_id": { "type": "string" },
-                                "aria_label": { "type": "string" },
-                                "role": { "type": "string" },
-                                "text_anchor": { "type": "string" },
-                                "name_attr": { "type": "string" },
-                                "text": { "type": "string" },
-                                "option": { "type": "string" },
-                                "label": { "type": "string" },
-                                "value": { "type": "string" },
-                                "index": { "type": "integer" },
-                                "key": { "type": "string" },
-                                "submit": { "type": "boolean" },
-                                "delta_x": { "type": "number" },
-                                "delta_y": { "type": "number" },
-                                "x": { "type": "number" },
-                                "y": { "type": "number" },
-                                "ms": { "type": "integer", "minimum": 10, "maximum": 3000 }
-                            },
-                            "required": ["action"]
-                        }
-                    },
-                    "stop_on_toast_error": { "type": "boolean", "description": "Abort remaining steps immediately if a transient error/warning toast appears (default true)" },
-                    "stop_on_navigation": { "type": "boolean", "description": "Abort remaining steps if page URL changes mid-batch (default true)" },
-                    "include_snapshot": { "type": "boolean", "description": "Attach compact refreshed snapshot at end (default true)" },
-                    "cdp_url": { "type": "string" }
-                },
-                "required": ["actions"]
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "actions": {"type": "array", "minItems": 1, "maxItems": 15, "items": {"type": "object", "properties": {"action": {"type": "string", "enum": ["click", "type", "select", "press_key", "hover", "scroll", "wait"]}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "name_attr": {"type": "string"}, "text": {"type": "string"}, "option": {"type": "string"}, "label": {"type": "string"}, "value": {"type": "string"}, "index": {"type": "integer"}, "key": {"type": "string"}, "submit": {"type": "boolean"}, "delta_x": {"type": "number"}, "delta_y": {"type": "number"}, "x": {"type": "number"}, "y": {"type": "number"}, "ms": {"type": "integer", "minimum": 10, "maximum": 3000}}, "required": ["action"]}}, "stop_on_toast_error": {"type": "boolean", "description": "Abort remaining steps immediately if a transient error/warning toast appears (default true)"}, "stop_on_navigation": {"type": "boolean", "description": "Abort remaining steps if page URL changes mid-batch (default true)"}, "include_snapshot": {"type": "boolean", "description": "Attach compact refreshed snapshot at end (default true)"}, "cdp_url": {"type": "string"}}, "required": ["actions"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2237,16 +1852,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_evaluate",
             ToolsetId::Browser,
             "Evaluate a short, safe JavaScript expression in the active browser tab (pass optional `ref_id` to receive that DOM element as `el`) for reading structured table data, checking form/framework state, or inspecting tricky UI controls. Blocks cookies, web storage, cloud metadata endpoints, and password fields; automatically redacts secrets from output.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "expression": { "type": "string", "description": "JavaScript expression or function body to evaluate (receives optional `el` when ref_id is provided)" },
-                    "ref_id": { "type": "string", "description": "Optional element reference from latest snapshot passed into script as `el`" },
-                    "cdp_url": { "type": "string" }
-                },
-                "required": ["expression"]
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "expression": {"type": "string", "description": "JavaScript expression or function body to evaluate (receives optional `el` when ref_id is provided)"}, "ref_id": {"type": "string", "description": "Optional element reference from latest snapshot passed into script as `el`"}, "cdp_url": {"type": "string"}}, "required": ["expression"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2254,15 +1860,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_screenshot",
             ToolsetId::Browser,
             "Capture a visual PNG screenshot of the active browser session (also returns `viewport_width`, `viewport_height`, `device_pixel_ratio`, and `image_width`/`image_height`). Prefer `browser_snapshot` + `ref_id` for clicking/typing; reserve screenshots for visual inspection or canvas/custom controls (do not open saved PNG files via shell/Preview).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "full_page": { "type": "boolean" },
-                    "output_path": { "type": "string" },
-                    "cdp_url": { "type": "string" }
-                }
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "full_page": {"type": "boolean"}, "output_path": {"type": "string"}, "cdp_url": {"type": "string"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         )
@@ -2271,16 +1869,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_press_key",
             ToolsetId::Browser,
             "Press a keyboard key (e.g. Enter, Tab, Escape, ArrowDown) in the active browser session, returning transient alerts and a refreshed compact snapshot inline.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "key": { "type": "string" },
-                    "include_snapshot": { "type": "boolean" },
-                    "cdp_url": { "type": "string" }
-                },
-                "required": ["key"]
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "key": {"type": "string"}, "include_snapshot": {"type": "boolean"}, "cdp_url": {"type": "string"}}, "required": ["key"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2288,16 +1877,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_scroll",
             ToolsetId::Browser,
             "Scroll the active browser viewport by delta_x and delta_y pixels, returning a refreshed compact snapshot inline.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "delta_x": { "type": "number" },
-                    "delta_y": { "type": "number" },
-                    "include_snapshot": { "type": "boolean" },
-                    "cdp_url": { "type": "string" }
-                }
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "delta_x": {"type": "number"}, "delta_y": {"type": "number"}, "include_snapshot": {"type": "boolean"}, "cdp_url": {"type": "string"}}}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -2305,29 +1885,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_wait_for",
             ToolsetId::Browser,
             "Wait briefly (up to 30s, default 5s) for a UI condition in the active browser tab: an element matching `ref_id`/locator/`selector` to appear, `selector_gone` to disappear, `text_contains` (matches live DOM text OR captured transient toast/alert notifications), `text_absent`, `url_contains`, or `url_changed_from`. With `abort_on_toast_error` (default true), returns IMMEDIATELY if an error/warning toast fires instead of waiting until timeout. Use this (not sleep_and_watch) for short UI waits under 20s.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "ref_id": { "type": "string" },
-                    "selector": { "type": "string" },
-                    "selector_gone": { "type": "string", "description": "Wait until this CSS selector disappears (e.g. loading spinner)" },
-                    "text_contains": { "type": "string", "description": "Wait until page text or a transient toast contains this text" },
-                    "text_absent": { "type": "string", "description": "Wait until this text disappears from page" },
-                    "url_contains": { "type": "string" },
-                    "url_changed_from": { "type": "string" },
-                    "test_id": { "type": "string" },
-                    "aria_label": { "type": "string" },
-                    "role": { "type": "string" },
-                    "text_anchor": { "type": "string" },
-                    "text": { "type": "string" },
-                    "name_attr": { "type": "string" },
-                    "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 30000 },
-                    "abort_on_toast_error": { "type": "boolean", "description": "Stop waiting immediately if an error/warning toast appears (default true)" },
-                    "include_snapshot": { "type": "boolean", "description": "Attach compact refreshed snapshot on return (default true)" },
-                    "cdp_url": { "type": "string" }
-                }
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "selector_gone": {"type": "string", "description": "Wait until this CSS selector disappears (e.g. loading spinner)"}, "text_contains": {"type": "string", "description": "Wait until page text or a transient toast contains this text"}, "text_absent": {"type": "string", "description": "Wait until this text disappears from page"}, "url_contains": {"type": "string"}, "url_changed_from": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "text": {"type": "string"}, "name_attr": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 30000}, "abort_on_toast_error": {"type": "boolean", "description": "Stop waiting immediately if an error/warning toast appears (default true)"}, "include_snapshot": {"type": "boolean", "description": "Attach compact refreshed snapshot on return (default true)"}, "cdp_url": {"type": "string"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         )
@@ -2336,22 +1894,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_extract_text",
             ToolsetId::Browser,
             "Extract visible text from a non-sensitive element matching a `ref_id`, semantic locator, or CSS selector in the active browser session.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "ref_id": { "type": "string" },
-                    "selector": { "type": "string" },
-                    "test_id": { "type": "string" },
-                    "aria_label": { "type": "string" },
-                    "role": { "type": "string" },
-                    "text_anchor": { "type": "string" },
-                    "text": { "type": "string" },
-                    "name_attr": { "type": "string" },
-                    "output_key": { "type": "string" },
-                    "cdp_url": { "type": "string" }
-                }
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "text": {"type": "string"}, "name_attr": {"type": "string"}, "output_key": {"type": "string"}, "cdp_url": {"type": "string"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         )
@@ -2360,16 +1903,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_request_takeover",
             ToolsetId::Browser,
             "Pause AI browser automation, show a live interactive browser preview card in chat ('须采取行动' / '打开预览'), and wait for the user to scan QR codes, sign in, complete 2FA/captcha, or adjust the page directly in the synchronized side-panel browser, then resume with refreshed live DOM state.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string", "description": "Optional browser session_id (defaults to active browser tab)" },
-                    "reason": { "type": "string", "description": "Clear, concise explanation of what the user should complete in the browser" },
-                    "wait_for_finish": { "type": "boolean", "description": "Default true: suspend until the user clicks 'I'm done' / '我已完成' and return refreshed live URL & DOM so you continue seamlessly in the same turn. Only set false if you intentionally want to finish the turn immediately." },
-                    "record_checkpoint": { "type": "boolean" }
-                },
-                "required": ["reason"]
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string", "description": "Optional browser session_id (defaults to active browser tab)"}, "reason": {"type": "string", "description": "Clear, concise explanation of what the user should complete in the browser"}, "wait_for_finish": {"type": "boolean", "description": "Default true: suspend until the user clicks 'I'm done' / '我已完成' and return refreshed live URL & DOM so you continue seamlessly in the same turn. Only set false if you intentionally want to finish the turn immediately."}, "record_checkpoint": {"type": "boolean"}}, "required": ["reason"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2377,13 +1911,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_health",
             ToolsetId::Browser,
             "Inspect live built-in browser tab & engine health (detects renderer crashes, load errors, blocking JS dialogs, frame/paint freezes, or hung CEF engine) and execute self-healing recovery actions (`inspect`, `reload`, `hard_reload`, `dismiss_dialog`, `restart_tab`, `restart_engine`).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string", "description": "Optional browser session_id (defaults to active browser tab)" },
-                    "action": { "type": "string", "enum": ["inspect", "reload", "hard_reload", "dismiss_dialog", "restart_tab", "restart_engine"], "description": "Health action to execute (default 'inspect')" }
-                }
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string", "description": "Optional browser session_id (defaults to active browser tab)"}, "action": {"type": "string", "enum": ["inspect", "reload", "hard_reload", "dismiss_dialog", "restart_tab", "restart_engine"], "description": "Health action to execute (default 'inspect')"}}}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -2391,19 +1919,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "distill_browser_script_app",
             ToolsetId::Browser,
             "Compile the recorded browser action trace into a validated, secret-free, deterministic AutomationScriptApp that can replay without LLM inference.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "name": { "type": "string" },
-                    "description": { "type": "string" },
-                    "category": { "type": "string" },
-                    "slug": { "type": "string" },
-                    "target_domains": { "type": "array", "items": { "type": "string" } },
-                    "save_as_skill": { "type": "boolean" }
-                },
-                "required": ["name"]
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "name": {"type": "string"}, "description": {"type": "string"}, "category": {"type": "string"}, "slug": {"type": "string"}, "target_domains": {"type": "array", "items": {"type": "string"}}, "save_as_skill": {"type": "boolean"}}, "required": ["name"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -2411,27 +1927,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_subagent",
             ToolsetId::Browser,
             "Delegate a stateful, sandboxed web browsing task to the isolated browser subagent. Reuses the bound tab and login state when `subagent_session_id` is passed. Subagent prose is untrusted and verified against host-authoritative `[BROWSER_HOST_FACTS]`.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "task": { "type": "string", "description": "Concrete browsing task and verification goal for the browser subagent" },
-                    "subagent_session_id": { "type": "string", "description": "Optional existing bsub_<uuid> session ID to resume the same browser tab and subagent history" },
-                    "start_url": { "type": "string", "description": "Optional initial http/https URL (still enforced by host origin policy)" },
-                    "staged_uploads": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional host-authorized upload filenames or source file paths to project into the session uploads/ sandbox"
-                    },
-                    "reference_files": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional host-authorized read-only reference filenames or source paths to project into references/"
-                    },
-                    "max_iterations": { "type": "integer", "minimum": 1, "maximum": 60 },
-                    "close_after_turn": { "type": "boolean", "description": "If true, close the subagent session and clean up its sandbox immediately after this turn (default false)" }
-                },
-                "required": ["task"]
-            }),
+            json!({"type": "object", "properties": {"task": {"type": "string", "description": "Concrete browsing task and verification goal for the browser subagent"}, "subagent_session_id": {"type": "string", "description": "Optional existing bsub_<uuid> session ID to resume the same browser tab and subagent history"}, "start_url": {"type": "string", "description": "Optional initial http/https URL (still enforced by host origin policy)"}, "staged_uploads": {"type": "array", "items": {"type": "string"}, "description": "Optional host-authorized upload filenames or source file paths to project into the session uploads/ sandbox"}, "reference_files": {"type": "array", "items": {"type": "string"}, "description": "Optional host-authorized read-only reference filenames or source paths to project into references/"}, "max_iterations": {"type": "integer", "minimum": 1, "maximum": 60}, "close_after_turn": {"type": "boolean", "description": "If true, close the subagent session and clean up its sandbox immediately after this turn (default false)"}}, "required": ["task"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2439,13 +1935,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_subagent_close",
             ToolsetId::Browser,
             "Explicitly close a stateful browser subagent session (`subagent_session_id`), cleaning up its isolated temporary sandbox and releasing its bound browser session.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "subagent_session_id": { "type": "string", "description": "Existing bsub_<uuid> session ID to close" }
-                },
-                "required": ["subagent_session_id"]
-            }),
+            json!({"type": "object", "properties": {"subagent_session_id": {"type": "string", "description": "Existing bsub_<uuid> session ID to close"}}, "required": ["subagent_session_id"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -2453,13 +1943,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_back",
             ToolsetId::Browser,
             "Navigate back one entry in the active browser tab history and return refreshed post-navigation state.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "include_snapshot": { "type": "boolean" }
-                }
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "include_snapshot": {"type": "boolean"}}}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -2467,13 +1951,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_reload",
             ToolsetId::Browser,
             "Reload the active browser tab and return refreshed post-navigation state.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "include_snapshot": { "type": "boolean" }
-                }
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "include_snapshot": {"type": "boolean"}}}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -2481,24 +1959,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_select",
             ToolsetId::Browser,
             "Select an option from a native `<select>` or custom dropdown by `ref_id` / semantic locator and `option`/`label`/`value`/`index`.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "ref_id": { "type": "string" },
-                    "selector": { "type": "string" },
-                    "test_id": { "type": "string" },
-                    "aria_label": { "type": "string" },
-                    "role": { "type": "string" },
-                    "text_anchor": { "type": "string" },
-                    "name_attr": { "type": "string" },
-                    "option": { "type": "string" },
-                    "label": { "type": "string" },
-                    "value": { "type": "string" },
-                    "index": { "type": "integer", "minimum": 0 },
-                    "include_snapshot": { "type": "boolean" }
-                }
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "role": {"type": "string"}, "text_anchor": {"type": "string"}, "name_attr": {"type": "string"}, "option": {"type": "string"}, "label": {"type": "string"}, "value": {"type": "string"}, "index": {"type": "integer", "minimum": 0}, "include_snapshot": {"type": "boolean"}}}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2506,22 +1967,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_wait",
             ToolsetId::Browser,
             "Wait briefly (up to 30s) for a DOM locator or UI condition (`selector_gone`, `text_contains`, `text_absent`, `url_contains`, `url_changed_from`).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "ref_id": { "type": "string" },
-                    "selector": { "type": "string" },
-                    "selector_gone": { "type": "string" },
-                    "text_contains": { "type": "string" },
-                    "text_absent": { "type": "string" },
-                    "url_contains": { "type": "string" },
-                    "url_changed_from": { "type": "string" },
-                    "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 30000 },
-                    "abort_on_toast_error": { "type": "boolean" },
-                    "include_snapshot": { "type": "boolean" }
-                }
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "selector_gone": {"type": "string"}, "text_contains": {"type": "string"}, "text_absent": {"type": "string"}, "url_contains": {"type": "string"}, "url_changed_from": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 30000}, "abort_on_toast_error": {"type": "boolean"}, "include_snapshot": {"type": "boolean"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         )
@@ -2530,23 +1976,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "browser_upload_file",
             ToolsetId::Browser,
             "Upload one or more host-staged files from the session `uploads/` sandbox to a `<input type=\"file\">` element. ONLY accepts single-segment filenames (no path separators or `..`).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "ref_id": { "type": "string" },
-                    "selector": { "type": "string" },
-                    "test_id": { "type": "string" },
-                    "aria_label": { "type": "string" },
-                    "name_attr": { "type": "string" },
-                    "filename": { "type": "string", "description": "Single-segment filename inside session uploads/" },
-                    "files": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "List of single-segment filenames inside session uploads/"
-                    }
-                }
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "ref_id": {"type": "string"}, "selector": {"type": "string"}, "test_id": {"type": "string"}, "aria_label": {"type": "string"}, "name_attr": {"type": "string"}, "filename": {"type": "string", "description": "Single-segment filename inside session uploads/"}, "files": {"type": "array", "items": {"type": "string"}, "description": "List of single-segment filenames inside session uploads/"}}}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2554,14 +1984,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "read_reference_file",
             ToolsetId::Browser,
             "Read a read-only reference file from the browser subagent session `references/` sandbox by single-segment filename. Strictly prohibited from reading `uploads/` or any external host path.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "filename": { "type": "string", "description": "Single-segment filename inside references/" },
-                    "path": { "type": "string", "description": "Alias for filename (must remain strictly inside references/)" },
-                    "max_bytes": { "type": "integer", "minimum": 1, "maximum": 262144 }
-                }
-            }),
+            json!({"type": "object", "properties": {"filename": {"type": "string", "description": "Single-segment filename inside references/"}, "path": {"type": "string", "description": "Alias for filename (must remain strictly inside references/)"}, "max_bytes": {"type": "integer", "minimum": 1, "maximum": 262144}}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -2569,12 +1992,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "vault_list",
             ToolsetId::Browser,
             "List non-secret credential metadata (credential_id, origin, account_hint, has_totp, reuse_policy) stored in the Vault for the active page's true origin. Never returns plaintext secrets.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" }
-                }
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -2582,28 +2000,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "vault_request_card",
             ToolsetId::Browser,
             "Emit a local-only GPUI secure login card so the user can enter username, password, and optional TOTP secret directly into the encrypted Vault without revealing secrets to the AI.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "task_id": { "type": "string" },
-                    "site_title": { "type": "string" },
-                    "username_selector": { "type": "string" },
-                    "password_selector": { "type": "string" },
-                    "totp_selector": { "type": "string" },
-                    "submit_selector": { "type": "string" },
-                    "selectors": {
-                        "type": "object",
-                        "properties": {
-                            "username_selector": { "type": "string" },
-                            "password_selector": { "type": "string" },
-                            "totp_selector": { "type": "string" },
-                            "submit_selector": { "type": "string" }
-                        }
-                    }
-                },
-                "required": ["username_selector", "password_selector"]
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "task_id": {"type": "string"}, "site_title": {"type": "string"}, "username_selector": {"type": "string"}, "password_selector": {"type": "string"}, "totp_selector": {"type": "string"}, "submit_selector": {"type": "string"}, "selectors": {"type": "object", "properties": {"username_selector": {"type": "string"}, "password_selector": {"type": "string"}, "totp_selector": {"type": "string"}, "submit_selector": {"type": "string"}}}}, "required": ["username_selector", "password_selector"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2611,28 +2008,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "vault_fill",
             ToolsetId::Browser,
             "Atomically decrypt and inject Vault credentials (plus optional auto-computed TOTP) directly via CDP Input.insertText after strict origin verification and reuse confirmation. Never exposes secrets to the AI.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "task_id": { "type": "string" },
-                    "credential_id": { "type": "string" },
-                    "username_selector": { "type": "string" },
-                    "password_selector": { "type": "string" },
-                    "totp_selector": { "type": "string" },
-                    "submit_selector": { "type": "string" },
-                    "selectors": {
-                        "type": "object",
-                        "properties": {
-                            "username_selector": { "type": "string" },
-                            "password_selector": { "type": "string" },
-                            "totp_selector": { "type": "string" },
-                            "submit_selector": { "type": "string" }
-                        }
-                    }
-                },
-                "required": ["credential_id", "username_selector", "password_selector"]
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "task_id": {"type": "string"}, "credential_id": {"type": "string"}, "username_selector": {"type": "string"}, "password_selector": {"type": "string"}, "totp_selector": {"type": "string"}, "submit_selector": {"type": "string"}, "selectors": {"type": "object", "properties": {"username_selector": {"type": "string"}, "password_selector": {"type": "string"}, "totp_selector": {"type": "string"}, "submit_selector": {"type": "string"}}}}, "required": ["credential_id", "username_selector", "password_selector"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2640,17 +2016,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "human_assist_qr",
             ToolsetId::Browser,
             "Crop a login QR code element, display it directly on an inline GPUI card AND in the synchronized built-in browser preview, silently refresh every 3s, and resolve automatically when the page redirects or auth cookies appear.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "task_id": { "type": "string" },
-                    "qr_selector": { "type": "string" },
-                    "success_url_contains": { "type": "string" },
-                    "auth_cookie_names": { "type": "array", "items": { "type": "string" } }
-                },
-                "required": ["qr_selector"]
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "task_id": {"type": "string"}, "qr_selector": {"type": "string"}, "success_url_contains": {"type": "string"}, "auth_cookie_names": {"type": "array", "items": {"type": "string"}}}, "required": ["qr_selector"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2658,17 +2024,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "human_assist_click",
             ToolsetId::Browser,
             "Crop a captcha or verification element, display it on a local GPUI click card, wait for user clicks, and dispatch scaled page coordinates.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "task_id": { "type": "string" },
-                    "target_selector": { "type": "string" },
-                    "instruction": { "type": "string" },
-                    "max_clicks": { "type": "integer", "minimum": 1, "maximum": 16 }
-                },
-                "required": ["target_selector", "instruction"]
-            }),
+            json!({"type": "object", "properties": {"session_id": {"type": "string"}, "task_id": {"type": "string"}, "target_selector": {"type": "string"}, "instruction": {"type": "string"}, "max_clicks": {"type": "integer", "minimum": 1, "maximum": 16}}, "required": ["target_selector", "instruction"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2677,17 +2033,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "text_to_speech",
             ToolsetId::AudioTts,
             "Synthesize spoken audio via a configured remote TTS provider (OpenAI / ElevenLabs / custom TTS endpoint). Fails honestly if no real provider is configured.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "text": { "type": "string" },
-                    "provider": { "type": "string", "enum": ["auto", "openai", "elevenlabs", "edge"] },
-                    "voice": { "type": "string" },
-                    "sample_rate": { "type": "integer" },
-                    "output_path": { "type": "string" }
-                },
-                "required": ["text"]
-            }),
+            json!({"type": "object", "properties": {"text": {"type": "string"}, "provider": {"type": "string", "enum": ["auto", "openai", "elevenlabs", "edge"]}, "voice": {"type": "string"}, "sample_rate": {"type": "integer"}, "output_path": {"type": "string"}}, "required": ["text"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -2695,15 +2041,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "speech_to_text",
             ToolsetId::AudioStt,
             "Transcribe audio files via a configured remote Whisper/OpenAI STT provider. Fails honestly if no real provider is configured.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "audio_path": { "type": "string" },
-                    "audio_base64": { "type": "string" },
-                    "provider": { "type": "string", "enum": ["auto", "openai", "whisper"] },
-                    "language": { "type": "string" }
-                }
-            }),
+            json!({"type": "object", "properties": {"audio_path": {"type": "string"}, "audio_base64": {"type": "string"}, "provider": {"type": "string", "enum": ["auto", "openai", "whisper"]}, "language": {"type": "string"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -2711,13 +2049,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "voice_session",
             ToolsetId::Voice,
             "Inspect or transition full-duplex Voice / Talk Mode session state and VAD audio buffer.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["status", "start", "barge_in", "resume", "close"] }
-                },
-                "required": ["action"]
-            }),
+            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["status", "start", "barge_in", "resume", "close"]}}, "required": ["action"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -2725,18 +2057,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "vision_analyze",
             ToolsetId::Vision,
             "Analyze local or remote images by dispatching the image payload to a configured multimodal vision model. Fails honestly if no real vision model is configured.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "prompt": { "type": "string" },
-                    "image_path": { "type": "string" },
-                    "image_base64": { "type": "string" },
-                    "image_url": { "type": "string" },
-                    "detail": { "type": "string", "enum": ["low", "high", "auto"] },
-                    "model": { "type": "string" }
-                },
-                "required": ["prompt"]
-            }),
+            json!({"type": "object", "properties": {"prompt": {"type": "string"}, "image_path": {"type": "string"}, "image_base64": {"type": "string"}, "image_url": {"type": "string"}, "detail": {"type": "string", "enum": ["low", "high", "auto"]}, "model": {"type": "string"}}, "required": ["prompt"]}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -2744,17 +2065,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "image_generate",
             ToolsetId::ImageGen,
             "Generate an image asset via a configured remote image generation provider API. Fails honestly if no real provider is configured.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "prompt": { "type": "string" },
-                    "size": { "type": "string" },
-                    "provider": { "type": "string", "enum": ["auto", "openai"] },
-                    "format": { "type": "string", "enum": ["png", "webp", "jpeg"] },
-                    "output_path": { "type": "string" }
-                },
-                "required": ["prompt"]
-            }),
+            json!({"type": "object", "properties": {"prompt": {"type": "string"}, "size": {"type": "string"}, "provider": {"type": "string", "enum": ["auto", "openai"]}, "format": {"type": "string", "enum": ["png", "webp", "jpeg"]}, "output_path": {"type": "string"}}, "required": ["prompt"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -2762,17 +2073,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "video_generate",
             ToolsetId::VideoGen,
             "Generate a video asset via a configured remote video generation provider API. Fails honestly if no real provider is configured.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "prompt": { "type": "string" },
-                    "duration_secs": { "type": "integer" },
-                    "resolution": { "type": "string" },
-                    "provider": { "type": "string" },
-                    "output_path": { "type": "string" }
-                },
-                "required": ["prompt"]
-            }),
+            json!({"type": "object", "properties": {"prompt": {"type": "string"}, "duration_secs": {"type": "integer"}, "resolution": {"type": "string"}, "provider": {"type": "string"}, "output_path": {"type": "string"}}, "required": ["prompt"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -2781,30 +2082,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "delegate_task",
             ToolsetId::Subagents,
             "Spawn depth-bounded concurrent subagents with isolated toolsets, lineage tracking, and synthesized results.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "task": { "type": "string" },
-                    "role": { "type": "string" },
-                    "toolsets": { "type": "array", "items": { "type": "string" } },
-                    "model": { "type": "string" },
-                    "tasks": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string" },
-                                "role": { "type": "string" },
-                                "prompt": { "type": "string" },
-                                "toolsets": { "type": "array", "items": { "type": "string" } }
-                            },
-                            "required": ["prompt"]
-                        }
-                    },
-                    "max_concurrent": { "type": "integer", "minimum": 1, "maximum": 16 },
-                    "max_depth": { "type": "integer", "minimum": 1, "maximum": 8 }
-                }
-            }),
+            json!({"type": "object", "properties": {"task": {"type": "string"}, "role": {"type": "string"}, "toolsets": {"type": "array", "items": {"type": "string"}}, "model": {"type": "string"}, "tasks": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "role": {"type": "string"}, "prompt": {"type": "string"}, "toolsets": {"type": "array", "items": {"type": "string"}}}, "required": ["prompt"]}}, "max_concurrent": {"type": "integer", "minimum": 1, "maximum": 16}, "max_depth": {"type": "integer", "minimum": 1, "maximum": 8}}}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2812,15 +2090,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             SAND_SEND_TO_AGENT_TOOL_NAME,
             ToolsetId::Subagents,
             "Asynchronously send a message or handoff request to another teammate Fabushi bot or group chat by agent_id or @username.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "targetId": { "type": "string", "description": "Target agent_id, @username, or group id" },
-                    "message": { "type": "string", "description": "Actionable instructions or summary for the target agent" },
-                    "priority": { "type": "boolean", "description": "Interrupt non-user background work on the target agent" }
-                },
-                "required": ["targetId", "message"]
-            }),
+            json!({"type": "object", "properties": {"targetId": {"type": "string", "description": "Target agent_id, @username, or group id"}, "message": {"type": "string", "description": "Actionable instructions or summary for the target agent"}, "priority": {"type": "boolean", "description": "Interrupt non-user background work on the target agent"}}, "required": ["targetId", "message"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2828,16 +2098,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             SAND_CREATE_AGENT_TOOL_NAME,
             ToolsetId::Subagents,
             "Create a new dedicated Fabushi teammate bot with isolated profile, memory, and skills.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "description": { "type": "string" },
-                    "avatarShape": { "type": "string" },
-                    "avatarColor": { "type": "string" }
-                },
-                "required": ["name", "description"]
-            }),
+            json!({"type": "object", "properties": {"name": {"type": "string"}, "description": {"type": "string"}, "avatarShape": {"type": "string"}, "avatarColor": {"type": "string"}}, "required": ["name", "description"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2845,16 +2106,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             SAND_UPDATE_AGENT_TOOL_NAME,
             ToolsetId::Subagents,
             "Update a Fabushi bot's profile identity (name, description, avatarShape, avatarColor).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "targetId": { "type": "string", "description": "Optional target agent_id (defaults to self)" },
-                    "name": { "type": "string" },
-                    "description": { "type": "string" },
-                    "avatarShape": { "type": "string" },
-                    "avatarColor": { "type": "string" }
-                }
-            }),
+            json!({"type": "object", "properties": {"targetId": {"type": "string", "description": "Optional target agent_id (defaults to self)"}, "name": {"type": "string"}, "description": {"type": "string"}, "avatarShape": {"type": "string"}, "avatarColor": {"type": "string"}}}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2862,12 +2114,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "group_workspace_list",
             ToolsetId::Subagents,
             "List all shared keys and artifacts stored in the current group room's SharedGroupWorkspace.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "chat_id": { "type": "integer", "description": "Optional group chat_id (defaults to active chat context)" }
-                }
-            }),
+            json!({"type": "object", "properties": {"chat_id": {"type": "integer", "description": "Optional group chat_id (defaults to active chat context)"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -2875,14 +2122,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "group_workspace_read",
             ToolsetId::Subagents,
             "Read a structured artifact, plan, or note by key from the group room's SharedGroupWorkspace.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "key": { "type": "string", "description": "Workspace key to read" },
-                    "chat_id": { "type": "integer", "description": "Optional group chat_id (defaults to active chat context)" }
-                },
-                "required": ["key"]
-            }),
+            json!({"type": "object", "properties": {"key": {"type": "string", "description": "Workspace key to read"}, "chat_id": {"type": "integer", "description": "Optional group chat_id (defaults to active chat context)"}}, "required": ["key"]}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -2890,16 +2130,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "group_workspace_write",
             ToolsetId::Subagents,
             "Write or update a structured artifact, plan, or note in the group room's SharedGroupWorkspace with optional optimistic revision checking.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "key": { "type": "string", "description": "Workspace key to create or update" },
-                    "value": { "description": "Structured JSON value (object, array, string, number, boolean) to store" },
-                    "expected_revision": { "type": "integer", "minimum": 0, "description": "Optional optimistic lock revision" },
-                    "chat_id": { "type": "integer", "description": "Optional group chat_id (defaults to active chat context)" }
-                },
-                "required": ["key", "value"]
-            }),
+            json!({"type": "object", "properties": {"key": {"type": "string", "description": "Workspace key to create or update"}, "value": {"description": "Structured JSON value (object, array, string, number, boolean) to store"}, "expected_revision": {"type": "integer", "minimum": 0, "description": "Optional optimistic lock revision"}, "chat_id": {"type": "integer", "description": "Optional group chat_id (defaults to active chat context)"}}, "required": ["key", "value"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -2907,20 +2138,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "cronjob_manage",
             ToolsetId::Cronjob,
             "Create, list, pause, resume, delete, preview, inspect history, or run cronjobs now.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["create", "list", "get", "pause", "resume", "delete", "run_now", "history", "preview"] },
-                    "id": { "type": "string" },
-                    "name": { "type": "string" },
-                    "schedule": { "type": "string" },
-                    "timezone": { "type": "string" },
-                    "prompt": { "type": "string" },
-                    "target_chat_id": { "type": "integer" },
-                    "model": { "type": "string" }
-                },
-                "required": ["action"]
-            }),
+            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["create", "list", "get", "pause", "resume", "delete", "run_now", "history", "preview"]}, "id": {"type": "string"}, "name": {"type": "string"}, "schedule": {"type": "string"}, "timezone": {"type": "string"}, "prompt": {"type": "string"}, "target_chat_id": {"type": "integer"}, "model": {"type": "string"}}, "required": ["action"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -2929,7 +2147,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "kanban_list_boards",
             ToolsetId::Kanban,
             "List all Kanban boards.",
-            json!({ "type": "object", "properties": {} }),
+            json!({"type": "object", "properties": {}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -2937,15 +2155,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "kanban_create_board",
             ToolsetId::Kanban,
             "Create a new Kanban board with customizable columns.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "description": { "type": "string" },
-                    "columns": { "type": "array", "items": { "type": "string" } }
-                },
-                "required": ["name"]
-            }),
+            json!({"type": "object", "properties": {"name": {"type": "string"}, "description": {"type": "string"}, "columns": {"type": "array", "items": {"type": "string"}}}, "required": ["name"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -2953,11 +2163,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "kanban_get_board",
             ToolsetId::Kanban,
             "Get a Kanban board with its columns and cards.",
-            json!({
-                "type": "object",
-                "properties": { "board_id": { "type": "string" } },
-                "required": ["board_id"]
-            }),
+            json!({"type": "object", "properties": {"board_id": {"type": "string"}}, "required": ["board_id"]}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -2965,19 +2171,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "kanban_create_card",
             ToolsetId::Kanban,
             "Create a new card on a Kanban board.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "board_id": { "type": "string" },
-                    "title": { "type": "string" },
-                    "description": { "type": "string" },
-                    "column": { "type": "string" },
-                    "priority": { "type": "string" },
-                    "labels": { "type": "array", "items": { "type": "string" } },
-                    "assignee": { "type": "string" }
-                },
-                "required": ["board_id", "title"]
-            }),
+            json!({"type": "object", "properties": {"board_id": {"type": "string"}, "title": {"type": "string"}, "description": {"type": "string"}, "column": {"type": "string"}, "priority": {"type": "string"}, "labels": {"type": "array", "items": {"type": "string"}}, "assignee": {"type": "string"}}, "required": ["board_id", "title"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -2985,11 +2179,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "kanban_get_card",
             ToolsetId::Kanban,
             "Get full details of a Kanban card including comments and checklists.",
-            json!({
-                "type": "object",
-                "properties": { "card_id": { "type": "string" } },
-                "required": ["card_id"]
-            }),
+            json!({"type": "object", "properties": {"card_id": {"type": "string"}}, "required": ["card_id"]}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -2997,17 +2187,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "kanban_update_card",
             ToolsetId::Kanban,
             "Update title, description, priority, or labels on a Kanban card.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "card_id": { "type": "string" },
-                    "title": { "type": "string" },
-                    "description": { "type": "string" },
-                    "priority": { "type": "string" },
-                    "labels": { "type": "array", "items": { "type": "string" } }
-                },
-                "required": ["card_id"]
-            }),
+            json!({"type": "object", "properties": {"card_id": {"type": "string"}, "title": {"type": "string"}, "description": {"type": "string"}, "priority": {"type": "string"}, "labels": {"type": "array", "items": {"type": "string"}}}, "required": ["card_id"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3015,15 +2195,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "kanban_move_card",
             ToolsetId::Kanban,
             "Move a Kanban card to another column or position.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "card_id": { "type": "string" },
-                    "column": { "type": "string" },
-                    "position": { "type": "integer" }
-                },
-                "required": ["card_id", "column"]
-            }),
+            json!({"type": "object", "properties": {"card_id": {"type": "string"}, "column": {"type": "string"}, "position": {"type": "integer"}}, "required": ["card_id", "column"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3031,11 +2203,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "kanban_delete_card",
             ToolsetId::Kanban,
             "Delete a Kanban card by ID.",
-            json!({
-                "type": "object",
-                "properties": { "card_id": { "type": "string" } },
-                "required": ["card_id"]
-            }),
+            json!({"type": "object", "properties": {"card_id": {"type": "string"}}, "required": ["card_id"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -3043,14 +2211,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "kanban_assign_card",
             ToolsetId::Kanban,
             "Assign a Kanban card to a user or agent.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "card_id": { "type": "string" },
-                    "assignee": { "type": "string" }
-                },
-                "required": ["card_id", "assignee"]
-            }),
+            json!({"type": "object", "properties": {"card_id": {"type": "string"}, "assignee": {"type": "string"}}, "required": ["card_id", "assignee"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3058,15 +2219,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "kanban_add_comment",
             ToolsetId::Kanban,
             "Add a comment to a Kanban card.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "card_id": { "type": "string" },
-                    "body": { "type": "string" },
-                    "author": { "type": "string" }
-                },
-                "required": ["card_id", "body"]
-            }),
+            json!({"type": "object", "properties": {"card_id": {"type": "string"}, "body": {"type": "string"}, "author": {"type": "string"}}, "required": ["card_id", "body"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3074,11 +2227,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "kanban_list_comments",
             ToolsetId::Kanban,
             "List comments on a Kanban card.",
-            json!({
-                "type": "object",
-                "properties": { "card_id": { "type": "string" } },
-                "required": ["card_id"]
-            }),
+            json!({"type": "object", "properties": {"card_id": {"type": "string"}}, "required": ["card_id"]}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -3086,15 +2235,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "kanban_add_checklist",
             ToolsetId::Kanban,
             "Add a checklist (with optional initial items) to a Kanban card.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "card_id": { "type": "string" },
-                    "title": { "type": "string" },
-                    "items": { "type": "array", "items": { "type": "string" } }
-                },
-                "required": ["card_id", "title"]
-            }),
+            json!({"type": "object", "properties": {"card_id": {"type": "string"}, "title": {"type": "string"}, "items": {"type": "array", "items": {"type": "string"}}}, "required": ["card_id", "title"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3102,16 +2243,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "kanban_toggle_checklist",
             ToolsetId::Kanban,
             "Toggle or set completion status of a checklist item on a Kanban card.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "card_id": { "type": "string" },
-                    "checklist_id": { "type": "string" },
-                    "item_index": { "type": "integer", "minimum": 0 },
-                    "checked": { "type": "boolean" }
-                },
-                "required": ["card_id"]
-            }),
+            json!({"type": "object", "properties": {"card_id": {"type": "string"}, "checklist_id": {"type": "string"}, "item_index": {"type": "integer", "minimum": 0}, "checked": {"type": "boolean"}}, "required": ["card_id"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3119,16 +2251,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "kanban_search_cards",
             ToolsetId::Kanban,
             "Search Kanban cards by keyword, board, column, assignee, or priority.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string" },
-                    "board_id": { "type": "string" },
-                    "column": { "type": "string" },
-                    "assignee": { "type": "string" },
-                    "priority": { "type": "string" }
-                }
-            }),
+            json!({"type": "object", "properties": {"query": {"type": "string"}, "board_id": {"type": "string"}, "column": {"type": "string"}, "assignee": {"type": "string"}, "priority": {"type": "string"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -3137,16 +2260,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "clarify",
             ToolsetId::Clarify,
             "Ask the user a structured multi-choice or free-text clarification question with inline Telegram buttons.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "question": { "type": "string" },
-                    "options": { "type": "array", "items": { "type": "string" } },
-                    "allow_free_text": { "type": "boolean" },
-                    "multi_select": { "type": "boolean" }
-                },
-                "required": ["question"]
-            }),
+            json!({"type": "object", "properties": {"question": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}, "allow_free_text": {"type": "boolean"}, "multi_select": {"type": "boolean"}}, "required": ["question"]}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -3154,7 +2268,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "desktop_ui_inspect",
             ToolsetId::DesktopUi,
             "Inspect gpui-telegram desktop workbench panels, active destination, and recent UI events.",
-            json!({ "type": "object", "properties": {} }),
+            json!({"type": "object", "properties": {}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -3162,14 +2276,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "desktop_ui_act",
             ToolsetId::DesktopUi,
             "Emit a structured desktop/workbench UI action (e.g. open_panel, launch_talk_mode, open_kanban).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "action_type": { "type": "string" },
-                    "payload": { "type": "object" }
-                },
-                "required": ["action_type"]
-            }),
+            json!({"type": "object", "properties": {"action_type": {"type": "string"}, "payload": {"type": "object"}}, "required": ["action_type"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3177,22 +2284,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "computer_use",
             ToolsetId::ComputerUse,
             "Acquire/release ComputerControlLease and execute generation-fenced Remote Computer CUA actions. In authorized/Yolo sessions or bound online computers, omitting lease_id auto-acquires a lease transparently.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["acquire_lease", "release_lease", "emergency_takeover", "lease_status", "click", "move_cursor", "key_press", "type_string", "screenshot", "wait"] },
-                    "device_id": { "type": "string" },
-                    "computer_id": { "type": "string", "description": "Optional alias for device_id / node_id." },
-                    "lease_id": { "type": "string" },
-                    "x": { "type": "integer" },
-                    "y": { "type": "integer" },
-                    "button": { "type": "string" },
-                    "key": { "type": "string" },
-                    "text": { "type": "string" },
-                    "wait_ms": { "type": "integer" }
-                },
-                "required": ["action"]
-            }),
+            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["acquire_lease", "release_lease", "emergency_takeover", "lease_status", "click", "move_cursor", "key_press", "type_string", "screenshot", "wait"]}, "device_id": {"type": "string"}, "computer_id": {"type": "string", "description": "Optional alias for device_id / node_id."}, "lease_id": {"type": "string"}, "x": {"type": "integer"}, "y": {"type": "integer"}, "button": {"type": "string"}, "key": {"type": "string"}, "text": {"type": "string"}, "wait_ms": {"type": "integer"}}, "required": ["action"]}),
             ToolRiskLevel::High,
             false,
         ),
@@ -3200,10 +2292,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "computer_list",
             ToolsetId::ComputerUse,
             "List all logged-in local computers and configured cloud servers accessible to the user.",
-            json!({
-                "type": "object",
-                "properties": {}
-            }),
+            json!({"type": "object", "properties": {}}),
             ToolRiskLevel::ReadOnly,
             false,
         ),
@@ -3211,13 +2300,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "computer_status",
             ToolsetId::ComputerUse,
             "Inspect accessible computers, online status, active bindings, approval mode, and current ComputerControlLease status.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "node_id": { "type": "string" },
-                    "computer_id": { "type": "string" }
-                }
-            }),
+            json!({"type": "object", "properties": {"node_id": {"type": "string"}, "computer_id": {"type": "string"}}}),
             ToolRiskLevel::ReadOnly,
             false,
         ),
@@ -3225,14 +2308,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "computer_lease_acquire",
             ToolsetId::ComputerUse,
             "Explicitly acquire a ComputerControlLease for a device/node (auto-resolves bound or single online computer when omitted).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "device_id": { "type": "string" },
-                    "node_id": { "type": "string" },
-                    "computer_id": { "type": "string" }
-                }
-            }),
+            json!({"type": "object", "properties": {"device_id": {"type": "string"}, "node_id": {"type": "string"}, "computer_id": {"type": "string"}}}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3240,13 +2316,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "computer_bind",
             ToolsetId::ComputerUse,
             "Bind or unbind the active bot to a local computer or cloud server by node_id.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "node_id": { "type": "string", "nullable": true, "description": "Computer node_id to bind (or null/omitted to unbind)." },
-                    "computer_id": { "type": "string", "nullable": true, "description": "Optional alias for node_id." }
-                }
-            }),
+            json!({"type": "object", "properties": {"node_id": {"type": "string", "nullable": true, "description": "Computer node_id to bind (or null/omitted to unbind)."}, "computer_id": {"type": "string", "nullable": true, "description": "Optional alias for node_id."}}}),
             ToolRiskLevel::Low,
             true,
         ),
@@ -3254,21 +2324,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "computer_configure_cloud",
             ToolsetId::ComputerUse,
             "Configure, connect, and sync a cloud server or sandbox (SSH password, SSH private key, or HTTP agent endpoint + token).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "display_name": { "type": "string" },
-                    "host": { "type": "string" },
-                    "port": { "type": "integer" },
-                    "username": { "type": "string" },
-                    "auth_method": { "type": "string", "enum": ["ssh_password", "ssh_private_key", "agent_http_token"] },
-                    "secret": { "type": "string" },
-                    "agent_endpoint_url": { "type": "string" },
-                    "workdir": { "type": "string" },
-                    "bind_to_bot": { "type": "boolean" }
-                },
-                "required": ["host", "secret"]
-            }),
+            json!({"type": "object", "properties": {"display_name": {"type": "string"}, "host": {"type": "string"}, "port": {"type": "integer"}, "username": {"type": "string"}, "auth_method": {"type": "string", "enum": ["ssh_password", "ssh_private_key", "agent_http_token"]}, "secret": {"type": "string"}, "agent_endpoint_url": {"type": "string"}, "workdir": {"type": "string"}, "bind_to_bot": {"type": "boolean"}}, "required": ["host", "secret"]}),
             ToolRiskLevel::Medium,
             true,
         ),
@@ -3276,17 +2332,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "computer_exec",
             ToolsetId::ComputerUse,
             "Execute a shell command on a bound local computer or configured cloud server. Auto-resolves bound/single online computer and auto-acquires a lease when authorized.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "command": { "type": "string" },
-                    "node_id": { "type": "string" },
-                    "computer_id": { "type": "string", "description": "Optional node_id or display name alias (e.g. GCP-Free-e2-micro)." },
-                    "lease_id": { "type": "string", "description": "Optional lease_id (auto-acquired if omitted in authorized/Yolo sessions)." },
-                    "cwd": { "type": "string" }
-                },
-                "required": ["command"]
-            }),
+            json!({"type": "object", "properties": {"command": {"type": "string"}, "node_id": {"type": "string"}, "computer_id": {"type": "string", "description": "Optional node_id or display name alias (e.g. GCP-Free-e2-micro)."}, "lease_id": {"type": "string", "description": "Optional lease_id (auto-acquired if omitted in authorized/Yolo sessions)."}, "cwd": {"type": "string"}}, "required": ["command"]}),
             ToolRiskLevel::Medium,
             true,
         ),
@@ -3294,18 +2340,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "computer_file",
             ToolsetId::ComputerUse,
             "Read, write, or list files/directories on a bound local computer or configured cloud server. Auto-resolves bound/single online computer and auto-acquires a lease when authorized.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "op": { "type": "string", "enum": ["read", "write", "list"] },
-                    "path": { "type": "string" },
-                    "content": { "type": "string" },
-                    "node_id": { "type": "string" },
-                    "computer_id": { "type": "string" },
-                    "lease_id": { "type": "string" }
-                },
-                "required": ["op", "path"]
-            }),
+            json!({"type": "object", "properties": {"op": {"type": "string", "enum": ["read", "write", "list"]}, "path": {"type": "string"}, "content": {"type": "string"}, "node_id": {"type": "string"}, "computer_id": {"type": "string"}, "lease_id": {"type": "string"}}, "required": ["op", "path"]}),
             ToolRiskLevel::Medium,
             true,
         ),
@@ -3313,20 +2348,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "computer_screen",
             ToolsetId::ComputerUse,
             "Capture screen or send GUI input (click/move/type/key) on a bound local computer or configured cloud desktop. Auto-resolves bound/single online computer and auto-acquires a lease when authorized.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "op": { "type": "string", "enum": ["capture", "click", "move", "type", "key"] },
-                    "node_id": { "type": "string" },
-                    "computer_id": { "type": "string" },
-                    "lease_id": { "type": "string" },
-                    "x": { "type": "integer" },
-                    "y": { "type": "integer" },
-                    "text": { "type": "string" },
-                    "key": { "type": "string" }
-                },
-                "required": ["op"]
-            }),
+            json!({"type": "object", "properties": {"op": {"type": "string", "enum": ["capture", "click", "move", "type", "key"]}, "node_id": {"type": "string"}, "computer_id": {"type": "string"}, "lease_id": {"type": "string"}, "x": {"type": "integer"}, "y": {"type": "integer"}, "text": {"type": "string"}, "key": {"type": "string"}}, "required": ["op"]}),
             ToolRiskLevel::Medium,
             true,
         ),
@@ -3334,26 +2356,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "manage_connections",
             ToolsetId::Connections,
             "Inspect, diagnose, test, or request user reconnection for Marketplace connectors and external integrations with credential redaction.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["list", "diagnose", "request_reconnect", "connect", "disconnect", "test", "get"]
-                    },
-                    "name": { "type": "string", "description": "Connector/integration name, provider (e.g. 'github'), or app_id (e.g. 'connector:github')" },
-                    "provider": { "type": "string" },
-                    "endpoint": { "type": "string" },
-                    "api_key": { "type": "string" },
-                    "reason": { "type": "string", "description": "Human-readable problem description shown on the inline reconnect card" },
-                    "issue_kind": {
-                        "type": "string",
-                        "enum": ["auth_expired", "not_connected", "missing_scope", "connection_error"],
-                        "description": "Structured connector problem classification for request_reconnect cards"
-                    }
-                },
-                "required": ["action"]
-            }),
+            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "diagnose", "request_reconnect", "connect", "disconnect", "test", "get"]}, "name": {"type": "string", "description": "Connector/integration name, provider (e.g. 'github'), or app_id (e.g. 'connector:github')"}, "provider": {"type": "string"}, "endpoint": {"type": "string"}, "api_key": {"type": "string"}, "reason": {"type": "string", "description": "Human-readable problem description shown on the inline reconnect card"}, "issue_kind": {"type": "string", "enum": ["auth_expired", "not_connected", "missing_scope", "connection_error"], "description": "Structured connector problem classification for request_reconnect cards"}}, "required": ["action"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -3361,16 +2364,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "think",
             ToolsetId::Reasoning,
             "Record structured scratchpad thoughts and hypotheses without side effects.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "thought": { "type": "string" },
-                    "hypothesis": { "type": "string" },
-                    "steps": { "type": "array", "items": { "type": "string" } },
-                    "conclusion": { "type": "string" }
-                },
-                "required": ["thought"]
-            }),
+            json!({"type": "object", "properties": {"thought": {"type": "string"}, "hypothesis": {"type": "string"}, "steps": {"type": "array", "items": {"type": "string"}}, "conclusion": {"type": "string"}}, "required": ["thought"]}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -3378,16 +2372,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "reason",
             ToolsetId::Reasoning,
             "Perform explicit multi-step analytical reasoning and confidence scoring.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "problem": { "type": "string" },
-                    "steps": { "type": "array", "items": { "type": "string" } },
-                    "conclusion": { "type": "string" },
-                    "confidence": { "type": "number" }
-                },
-                "required": ["problem"]
-            }),
+            json!({"type": "object", "properties": {"problem": {"type": "string"}, "steps": {"type": "array", "items": {"type": "string"}}, "conclusion": {"type": "string"}, "confidence": {"type": "number"}}, "required": ["problem"]}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -3395,7 +2380,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "mcp_list_tools",
             ToolsetId::Mcp,
             "List all registered Model Context Protocol (MCP) tools and their risk levels.",
-            json!({ "type": "object", "properties": {} }),
+            json!({"type": "object", "properties": {}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -3403,18 +2388,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "mcp_call",
             ToolsetId::Mcp,
             "Invoke an external MCP tool registered in McpRegistry with 4-tier AutoReview & value-bound approval enforcement.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "arguments": { "type": "object" },
-                    "approval_id": { "type": "string", "description": "Optional single-use value-bound approval token ID" },
-                    "approval_target": { "type": "string", "description": "Optional logical target bound to approval_id" },
-                    "working_directory": { "type": "string", "description": "Optional cwd bound to approval_id" },
-                    "content_sha256": { "type": "string", "description": "Optional SHA-256 content hash bound to approval_id" }
-                },
-                "required": ["name"]
-            }),
+            json!({"type": "object", "properties": {"name": {"type": "string"}, "arguments": {"type": "object"}, "approval_id": {"type": "string", "description": "Optional single-use value-bound approval token ID"}, "approval_target": {"type": "string", "description": "Optional logical target bound to approval_id"}, "working_directory": {"type": "string", "description": "Optional cwd bound to approval_id"}, "content_sha256": {"type": "string", "description": "Optional SHA-256 content hash bound to approval_id"}}, "required": ["name"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -3422,14 +2396,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "session_search",
             ToolsetId::SessionSearch,
             "Search past conversation sessions and messages via FTS5 or CJK substring fallback.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
-                },
-                "required": ["query"]
-            }),
+            json!({"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 50}}, "required": ["query"]}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -3437,16 +2404,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "memory",
             ToolsetId::Memory,
             "Read, add, replace, or remove entries in bounded MEMORY.md (2200 chars) or USER.md (1375 chars).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["read", "add", "replace", "remove"] },
-                    "target": { "type": "string", "enum": ["memory", "user"] },
-                    "content": { "type": "string" },
-                    "old_text": { "type": "string" }
-                },
-                "required": ["action"]
-            }),
+            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["read", "add", "replace", "remove"]}, "target": {"type": "string", "enum": ["memory", "user"]}, "content": {"type": "string"}, "old_text": {"type": "string"}}, "required": ["action"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3454,19 +2412,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "skill_manage",
             ToolsetId::Skills,
             "List, view, create, patch, delete, or security-scan agentskills.io SKILL.md skills.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["list", "view", "create", "patch", "delete", "scan"] },
-                    "name": { "type": "string" },
-                    "description": { "type": "string" },
-                    "content": { "type": "string" },
-                    "old_text": { "type": "string" },
-                    "new_text": { "type": "string" },
-                    "tags": { "type": "array", "items": { "type": "string" } }
-                },
-                "required": ["action"]
-            }),
+            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "view", "create", "patch", "delete", "scan"]}, "name": {"type": "string"}, "description": {"type": "string"}, "content": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}}}, "required": ["action"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3474,12 +2420,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "skill_list",
             ToolsetId::Skills,
             "List available bundled, user, and learned skills with optional name/tag filter.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "filter": { "type": "string" }
-                }
-            }),
+            json!({"type": "object", "properties": {"filter": {"type": "string"}}}),
             ToolRiskLevel::ReadOnly,
             false,
         ),
@@ -3487,13 +2428,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "skill_view",
             ToolsetId::Skills,
             "Load the full SKILL.md instructions for a named skill from the Progressive Skills Index.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" }
-                },
-                "required": ["name"]
-            }),
+            json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
             ToolRiskLevel::ReadOnly,
             false,
         ),
@@ -3501,17 +2436,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "honcho_profile",
             ToolsetId::Honcho,
             "Inspect, query, or record observations in Honcho dialectic user modeling.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["profile", "query", "record_observation"] },
-                    "user_id": { "type": "string" },
-                    "query": { "type": "string" },
-                    "observation": { "type": "string" },
-                    "category": { "type": "string" }
-                },
-                "required": ["action"]
-            }),
+            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["profile", "query", "record_observation"]}, "user_id": {"type": "string"}, "query": {"type": "string"}, "observation": {"type": "string"}, "category": {"type": "string"}}, "required": ["action"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3520,18 +2445,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "send_message",
             ToolsetId::PlatformIm,
             "Send a native platform IM message (plain text or rich GenerativeCard) to a chat.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "chat_id": { "type": "integer" },
-                    "text": { "type": "string" },
-                    "generative_card": { "type": "object" },
-                    "reply_to_id": { "type": "integer" },
-                    "topic_id": { "type": "integer" },
-                    "silent": { "type": "boolean" },
-                    "client_nonce": { "type": "string" }
-                }
-            }),
+            json!({"type": "object", "properties": {"chat_id": {"type": "integer"}, "text": {"type": "string"}, "generative_card": {"type": "object"}, "reply_to_id": {"type": "integer"}, "topic_id": {"type": "integer"}, "silent": {"type": "boolean"}, "client_nonce": {"type": "string"}}}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3539,15 +2453,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "edit_message",
             ToolsetId::PlatformIm,
             "Edit an existing message in a platform chat.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "chat_id": { "type": "integer" },
-                    "message_id": { "type": "integer" },
-                    "text": { "type": "string" }
-                },
-                "required": ["message_id", "text"]
-            }),
+            json!({"type": "object", "properties": {"chat_id": {"type": "integer"}, "message_id": {"type": "integer"}, "text": {"type": "string"}}, "required": ["message_id", "text"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3555,15 +2461,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "delete_message",
             ToolsetId::PlatformIm,
             "Delete one or more messages in a platform chat.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "chat_id": { "type": "integer" },
-                    "message_id": { "type": "integer" },
-                    "message_ids": { "type": "array", "items": { "type": "integer" } },
-                    "revoke": { "type": "boolean" }
-                }
-            }),
+            json!({"type": "object", "properties": {"chat_id": {"type": "integer"}, "message_id": {"type": "integer"}, "message_ids": {"type": "array", "items": {"type": "integer"}}, "revoke": {"type": "boolean"}}}),
             ToolRiskLevel::High,
             false,
         ),
@@ -3571,15 +2469,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "pin_message",
             ToolsetId::PlatformIm,
             "Pin or unpin a message in a platform chat.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "chat_id": { "type": "integer" },
-                    "message_id": { "type": "integer" },
-                    "unpin": { "type": "boolean" }
-                },
-                "required": ["message_id"]
-            }),
+            json!({"type": "object", "properties": {"chat_id": {"type": "integer"}, "message_id": {"type": "integer"}, "unpin": {"type": "boolean"}}, "required": ["message_id"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -3587,17 +2477,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "add_reaction",
             ToolsetId::PlatformIm,
             "Add or toggle an emoji reaction on a message.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "chat_id": { "type": "integer" },
-                    "message_id": { "type": "integer" },
-                    "emoji": { "type": "string" },
-                    "reaction": { "type": "string" },
-                    "action": { "type": "string", "enum": ["add", "remove", "toggle"] }
-                },
-                "required": ["message_id"]
-            }),
+            json!({"type": "object", "properties": {"chat_id": {"type": "integer"}, "message_id": {"type": "integer"}, "emoji": {"type": "string"}, "reaction": {"type": "string"}, "action": {"type": "string", "enum": ["add", "remove", "toggle"]}}, "required": ["message_id"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3605,15 +2485,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "search_messages",
             ToolsetId::PlatformIm,
             "Search platform messages across accessible chats using Tantivy / Hybrid Memory.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string" },
-                    "chat_id": { "type": "integer" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
-                },
-                "required": ["query"]
-            }),
+            json!({"type": "object", "properties": {"query": {"type": "string"}, "chat_id": {"type": "integer"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, "required": ["query"]}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -3621,18 +2493,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "create_channel",
             ToolsetId::PlatformIm,
             "Create a new channel or group chat with optional forum topics and initial members.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "title": { "type": "string" },
-                    "chat_type": { "type": "string", "enum": ["channel", "group", "supergroup"] },
-                    "about": { "type": "string" },
-                    "username": { "type": "string" },
-                    "is_forum": { "type": "boolean" },
-                    "member_ids": { "type": "array", "items": { "type": "integer" } }
-                },
-                "required": ["title"]
-            }),
+            json!({"type": "object", "properties": {"title": {"type": "string"}, "chat_type": {"type": "string", "enum": ["channel", "group", "supergroup"]}, "about": {"type": "string"}, "username": {"type": "string"}, "is_forum": {"type": "boolean"}, "member_ids": {"type": "array", "items": {"type": "integer"}}}, "required": ["title"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -3640,19 +2501,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "manage_topic",
             ToolsetId::PlatformIm,
             "Create, update, list, or delete forum topics in a supergroup chat.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "chat_id": { "type": "integer" },
-                    "action": { "type": "string", "enum": ["create", "update", "delete", "list"] },
-                    "topic_id": { "type": "integer" },
-                    "title": { "type": "string" },
-                    "is_pinned": { "type": "boolean" },
-                    "is_closed": { "type": "boolean" },
-                    "is_hidden": { "type": "boolean" }
-                },
-                "required": ["action"]
-            }),
+            json!({"type": "object", "properties": {"chat_id": {"type": "integer"}, "action": {"type": "string", "enum": ["create", "update", "delete", "list"]}, "topic_id": {"type": "integer"}, "title": {"type": "string"}, "is_pinned": {"type": "boolean"}, "is_closed": {"type": "boolean"}, "is_hidden": {"type": "boolean"}}, "required": ["action"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -3660,12 +2509,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "list_members",
             ToolsetId::PlatformIm,
             "List members and roles in a platform chat or channel.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "chat_id": { "type": "integer" }
-                }
-            }),
+            json!({"type": "object", "properties": {"chat_id": {"type": "integer"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -3673,14 +2517,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "kick_member",
             ToolsetId::PlatformIm,
             "Remove a member from a platform group or channel.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "chat_id": { "type": "integer" },
-                    "user_id": { "type": "integer" }
-                },
-                "required": ["user_id"]
-            }),
+            json!({"type": "object", "properties": {"chat_id": {"type": "integer"}, "user_id": {"type": "integer"}}, "required": ["user_id"]}),
             ToolRiskLevel::High,
             false,
         ),
@@ -3688,20 +2525,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "create_poll",
             ToolsetId::PlatformIm,
             "Create a native interactive poll message in a chat.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "chat_id": { "type": "integer" },
-                    "question": { "type": "string" },
-                    "options": { "type": "array", "items": { "type": "string" } },
-                    "is_anonymous": { "type": "boolean" },
-                    "multiple_choice": { "type": "boolean" },
-                    "is_quiz": { "type": "boolean" },
-                    "correct_option_id": { "type": "integer" },
-                    "topic_id": { "type": "integer" }
-                },
-                "required": ["question", "options"]
-            }),
+            json!({"type": "object", "properties": {"chat_id": {"type": "integer"}, "question": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}, "is_anonymous": {"type": "boolean"}, "multiple_choice": {"type": "boolean"}, "is_quiz": {"type": "boolean"}, "correct_option_id": {"type": "integer"}, "topic_id": {"type": "integer"}}, "required": ["question", "options"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3709,16 +2533,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "vote_poll",
             ToolsetId::PlatformIm,
             "Cast vote(s) on an active native poll.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "chat_id": { "type": "integer" },
-                    "poll_id": { "type": ["string", "integer"], "description": "Poll identifier (string or numeric poll ID)." },
-                    "option_ids": { "type": "array", "items": { "type": "integer" } },
-                    "option_index": { "type": "integer" }
-                },
-                "required": ["poll_id"]
-            }),
+            json!({"type": "object", "properties": {"chat_id": {"type": "integer"}, "poll_id": {"type": ["string", "integer"], "description": "Poll identifier (string or numeric poll ID)."}, "option_ids": {"type": "array", "items": {"type": "integer"}}, "option_index": {"type": "integer"}}, "required": ["poll_id"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3726,16 +2541,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "launch_miniapp",
             ToolsetId::PlatformIm,
             "Launch a registered MiniApp session and retrieve its state & AgentManifest.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "bot_username": { "type": "string" },
-                    "short_name": { "type": "string" },
-                    "chat_id": { "type": "integer" },
-                    "start_param": { "type": "string" }
-                },
-                "required": ["bot_username", "short_name"]
-            }),
+            json!({"type": "object", "properties": {"bot_username": {"type": "string"}, "short_name": {"type": "string"}, "chat_id": {"type": "integer"}, "start_param": {"type": "string"}}, "required": ["bot_username", "short_name"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3743,20 +2549,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "invoke_miniapp_action",
             ToolsetId::PlatformIm,
             "Invoke a declared action on a MiniApp via its dual-surface contract.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "bot_username": { "type": "string" },
-                    "short_name": { "type": "string" },
-                    "action_type": { "type": "string" },
-                    "widget_id": { "type": "string" },
-                    "value": {},
-                    "data": { "type": "string" },
-                    "chat_id": { "type": "integer" },
-                    "query_id": { "type": "string" }
-                },
-                "required": ["bot_username", "short_name", "action_type"]
-            }),
+            json!({"type": "object", "properties": {"bot_username": {"type": "string"}, "short_name": {"type": "string"}, "action_type": {"type": "string"}, "widget_id": {"type": "string"}, "value": {}, "data": {"type": "string"}, "chat_id": {"type": "integer"}, "query_id": {"type": "string"}}, "required": ["bot_username", "short_name", "action_type"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -3764,12 +2557,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "webmcp_list_miniapps",
             ToolsetId::PlatformIm,
             "List available or published Mini Apps across the platform (not limited to the current bot) with bot_username, short_name, title, and web_url.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "Optional search keyword to filter Mini Apps." }
-                }
-            }),
+            json!({"type": "object", "properties": {"query": {"type": "string", "description": "Optional search keyword to filter Mini Apps."}}}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3777,15 +2565,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "webmcp_discover",
             ToolsetId::PlatformIm,
             "Open or attach any Mini App in the user's real-time floating window, discover all live WebMCP tools (navigator.modelContext + universal page controls), and read its current live state.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "bot_username": { "type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App." },
-                    "short_name": { "type": "string", "description": "Optional Mini App short_name; defaults to the bot's primary Mini App." },
-                    "chat_id": { "type": "integer" },
-                    "start_param": { "type": "string" }
-                }
-            }),
+            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name; defaults to the bot's primary Mini App."}, "chat_id": {"type": "integer"}, "start_param": {"type": "string"}}}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3793,18 +2573,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "webmcp_call_tool",
             ToolsetId::PlatformIm,
             "Execute a WebMCP tool in real time on a Mini App (live floating WebView or server fallback), returning verified execution output and live state.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "bot_username": { "type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App." },
-                    "short_name": { "type": "string", "description": "Optional Mini App short_name; defaults to the bot's primary Mini App." },
-                    "tool_name": { "type": "string" },
-                    "arguments": { "type": "object" },
-                    "status_message": { "type": "string", "description": "Short Chinese/user-language progress status displayed in the Mini App floating window." },
-                    "chat_id": { "type": "integer" }
-                },
-                "required": ["tool_name"]
-            }),
+            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name; defaults to the bot's primary Mini App."}, "tool_name": {"type": "string"}, "arguments": {"type": "object"}, "status_message": {"type": "string", "description": "Short Chinese/user-language progress status displayed in the Mini App floating window."}, "chat_id": {"type": "integer"}}, "required": ["tool_name"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -3812,17 +2581,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "miniapp_request_takeover",
             ToolsetId::PlatformIm,
             "Pause AI control of a Mini App and prompt the user via the floating window to take over manually (e.g. login, payment, manual selection), optionally waiting until the user clicks finish.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "bot_username": { "type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App." },
-                    "short_name": { "type": "string", "description": "Optional Mini App short_name; defaults to the bot's primary Mini App." },
-                    "reason": { "type": "string" },
-                    "wait_for_finish": { "type": "boolean" },
-                    "chat_id": { "type": "integer" }
-                },
-                "required": ["reason"]
-            }),
+            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name; defaults to the bot's primary Mini App."}, "reason": {"type": "string"}, "wait_for_finish": {"type": "boolean"}, "chat_id": {"type": "integer"}}, "required": ["reason"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -3830,28 +2589,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "create_book",
             ToolsetId::PlatformIm,
             "Create a rich multi-chapter book draft saved to the caller's private cloud creations (Apple Books format, ready for review submission).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "title": { "type": "string", "description": "Book title (1..=120 chars)." },
-                    "subtitle": { "type": "string" },
-                    "summary": { "type": "string", "description": "Book synopsis (10..=2000 chars for review readiness)." },
-                    "author": { "type": "string", "description": "Optional author display name; defaults to caller's user profile name." },
-                    "language": { "type": "string", "description": "BCP-47 language tag (e.g. zh-CN, en-US)." },
-                    "genres": { "type": "array", "items": { "type": "string" } },
-                    "tags": { "type": "array", "items": { "type": "string" } },
-                    "series_name": { "type": "string" },
-                    "series_index": { "type": "integer", "minimum": 1, "maximum": u32::MAX },
-                    "blurb": { "type": "string" },
-                    "cover": { "type": "object" },
-                    "chapters": {
-                        "type": "array",
-                        "description": "Optional chapters (BookChapter objects or simplified { title, content/paragraphs } objects). Auto-synthesized into readable multi-chapter content if omitted.",
-                        "items": { "type": "object" }
-                    }
-                },
-                "required": ["title"]
-            }),
+            json!({"type": "object", "properties": {"title": {"type": "string", "description": "Book title (1..=120 chars)."}, "subtitle": {"type": "string"}, "summary": {"type": "string", "description": "Book synopsis (10..=2000 chars for review readiness)."}, "author": {"type": "string", "description": "Optional author display name; defaults to caller's user profile name."}, "language": {"type": "string", "description": "BCP-47 language tag (e.g. zh-CN, en-US)."}, "genres": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "series_name": {"type": "string"}, "series_index": {"type": "integer", "minimum": 1, "maximum": u32::MAX}, "blurb": {"type": "string"}, "cover": {"type": "object"}, "chapters": {"type": "array", "description": "Optional chapters (BookChapter objects or simplified { title, content/paragraphs } objects). Auto-synthesized into readable multi-chapter content if omitted.", "items": {"type": "object"}}}, "required": ["title"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3859,32 +2597,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "create_music",
             ToolsetId::PlatformIm,
             "Compose a playable music creation draft saved to the caller's private cloud creations (Apple Music format with melody, chords, synced lyrics, optional synthesized WAV audio & 5-bit waveform).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "title": { "type": "string", "description": "Track or album title (1..=120 chars)." },
-                    "subtitle": { "type": "string" },
-                    "summary": { "type": "string" },
-                    "artist": { "type": "string" },
-                    "album_title": { "type": "string" },
-                    "primary_genre": { "type": "string" },
-                    "mood_tags": { "type": "array", "items": { "type": "string" } },
-                    "bpm": { "type": "integer", "minimum": 30, "maximum": 300 },
-                    "musical_key": { "type": "string" },
-                    "time_signature": { "type": "string" },
-                    "language": { "type": "string" },
-                    "genres": { "type": "array", "items": { "type": "string" } },
-                    "tags": { "type": "array", "items": { "type": "string" } },
-                    "cover": { "type": "object" },
-                    "tracks": {
-                        "type": "array",
-                        "description": "Optional structured MusicTrack array; if omitted, synthesizes a complete playable track with melody, chords, synced lyrics, WAV audio in CAS, and 5-bit waveform.",
-                        "items": { "type": "object" }
-                    },
-                    "synthesize_audio": { "type": "boolean", "description": "Synthesize real PCM/WAV + 5-bit waveform into CAS (default true)." }
-                },
-                "required": ["title"]
-            }),
+            json!({"type": "object", "properties": {"title": {"type": "string", "description": "Track or album title (1..=120 chars)."}, "subtitle": {"type": "string"}, "summary": {"type": "string"}, "artist": {"type": "string"}, "album_title": {"type": "string"}, "primary_genre": {"type": "string"}, "mood_tags": {"type": "array", "items": {"type": "string"}}, "bpm": {"type": "integer", "minimum": 30, "maximum": 300}, "musical_key": {"type": "string"}, "time_signature": {"type": "string"}, "language": {"type": "string"}, "genres": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "cover": {"type": "object"}, "tracks": {"type": "array", "description": "Optional structured MusicTrack array; if omitted, synthesizes a complete playable track with melody, chords, synced lyrics, WAV audio in CAS, and 5-bit waveform.", "items": {"type": "object"}}, "synthesize_audio": {"type": "boolean", "description": "Synthesize real PCM/WAV + 5-bit waveform into CAS (default true)."}}, "required": ["title"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3892,28 +2605,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "create_game",
             ToolsetId::PlatformIm,
             "Build a playable mini-game draft saved to the caller's private cloud creations (Apple Games format supporting grid_puzzle, trivia_quiz, interactive_fiction, arcade_dodge, snake_grid, card_match, mini_app_html).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "title": { "type": "string", "description": "Game title (1..=120 chars)." },
-                    "subtitle": { "type": "string" },
-                    "summary": { "type": "string" },
-                    "developer": { "type": "string" },
-                    "category": { "type": "string", "enum": ["puzzle", "arcade", "trivia", "text_adventure", "strategy", "rhythm", "card_match"] },
-                    "engine_kind": { "type": "string", "enum": ["grid_puzzle", "trivia_quiz", "interactive_fiction", "arcade_dodge", "snake_grid", "card_match", "mini_app_html"] },
-                    "controls_hint": { "type": "string" },
-                    "rules_markdown": { "type": "string" },
-                    "supports_leaderboard": { "type": "boolean" },
-                    "estimated_session_mins": { "type": "integer", "minimum": 1, "maximum": u32::MAX },
-                    "language": { "type": "string" },
-                    "genres": { "type": "array", "items": { "type": "string" } },
-                    "tags": { "type": "array", "items": { "type": "string" } },
-                    "cover": { "type": "object" },
-                    "spec": { "type": "object", "description": "Optional tagged GameSpec matching engine_kind; auto-synthesized as a playable spec if omitted." },
-                    "achievements": { "type": "array", "items": { "type": "object" } }
-                },
-                "required": ["title"]
-            }),
+            json!({"type": "object", "properties": {"title": {"type": "string", "description": "Game title (1..=120 chars)."}, "subtitle": {"type": "string"}, "summary": {"type": "string"}, "developer": {"type": "string"}, "category": {"type": "string", "enum": ["puzzle", "arcade", "trivia", "text_adventure", "strategy", "rhythm", "card_match"]}, "engine_kind": {"type": "string", "enum": ["grid_puzzle", "trivia_quiz", "interactive_fiction", "arcade_dodge", "snake_grid", "card_match", "mini_app_html"]}, "controls_hint": {"type": "string"}, "rules_markdown": {"type": "string"}, "supports_leaderboard": {"type": "boolean"}, "estimated_session_mins": {"type": "integer", "minimum": 1, "maximum": u32::MAX}, "language": {"type": "string"}, "genres": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "cover": {"type": "object"}, "spec": {"type": "object", "description": "Optional tagged GameSpec matching engine_kind; auto-synthesized as a playable spec if omitted."}, "achievements": {"type": "array", "items": {"type": "object"}}}, "required": ["title"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3921,25 +2613,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "update_my_creation",
             ToolsetId::PlatformIm,
             "Update metadata or payload of one of the caller's own cloud creations (supports optimistic locking via expected_revision).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "creation_id": { "type": "string" },
-                    "expected_revision": { "type": "integer", "minimum": 0, "maximum": i64::MAX },
-                    "title": { "type": "string" },
-                    "subtitle": { "type": "string" },
-                    "summary": { "type": "string" },
-                    "author_display_name": { "type": "string" },
-                    "language": { "type": "string" },
-                    "genres": { "type": "array", "items": { "type": "string" } },
-                    "tags": { "type": "array", "items": { "type": "string" } },
-                    "cover": { "type": "object" },
-                    "age_rating": { "type": "string" },
-                    "visibility": { "type": "string", "enum": ["private", "unlisted", "public"] },
-                    "payload": { "type": "object" }
-                },
-                "required": ["creation_id"]
-            }),
+            json!({"type": "object", "properties": {"creation_id": {"type": "string"}, "expected_revision": {"type": "integer", "minimum": 0, "maximum": i64::MAX}, "title": {"type": "string"}, "subtitle": {"type": "string"}, "summary": {"type": "string"}, "author_display_name": {"type": "string"}, "language": {"type": "string"}, "genres": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "cover": {"type": "object"}, "age_rating": {"type": "string"}, "visibility": {"type": "string", "enum": ["private", "unlisted", "public"]}, "payload": {"type": "object"}}, "required": ["creation_id"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3947,15 +2621,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "list_my_creations",
             ToolsetId::PlatformIm,
             "List ONLY the caller's own cloud creations, optionally filtered by kind, review status, or search query.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "kind": { "type": "string", "enum": ["all", "book", "music", "game", "app"] },
-                    "status": { "type": "string", "enum": ["all", "draft", "pending_review", "published", "rejected", "unpublished"] },
-                    "q": { "type": "string" },
-                    "query": { "type": "string" }
-                }
-            }),
+            json!({"type": "object", "properties": {"kind": {"type": "string", "enum": ["all", "book", "music", "game", "app"]}, "status": {"type": "string", "enum": ["all", "draft", "pending_review", "published", "rejected", "unpublished"]}, "q": {"type": "string"}, "query": {"type": "string"}}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -3963,15 +2629,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "submit_creation_for_review",
             ToolsetId::PlatformIm,
             "Validate and submit one of the caller's own cloud creations for publishing review (transitions Draft/Rejected/Published-update to PendingReview; returns structured validation_errors if incomplete).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "creation_id": { "type": "string" },
-                    "visibility": { "type": "string", "enum": ["public", "unlisted"] },
-                    "notes": { "type": "string" }
-                },
-                "required": ["creation_id"]
-            }),
+            json!({"type": "object", "properties": {"creation_id": {"type": "string"}, "visibility": {"type": "string", "enum": ["public", "unlisted"]}, "notes": {"type": "string"}}, "required": ["creation_id"]}),
             ToolRiskLevel::Low,
             false,
         ),
@@ -3979,18 +2637,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "search_public_catalog",
             ToolsetId::PlatformIm,
             "Search the physically isolated public published catalog across Books, Music, Games, and App Store (published + public creations only).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string" },
-                    "q": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["all", "book", "music", "game", "app"] },
-                    "genre": { "type": "string" },
-                    "sort": { "type": "string", "enum": ["featured", "popular", "top_rated", "newest"] },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
-                    "offset": { "type": "integer", "minimum": 0, "maximum": i64::MAX }
-                }
-            }),
+            json!({"type": "object", "properties": {"query": {"type": "string"}, "q": {"type": "string"}, "kind": {"type": "string", "enum": ["all", "book", "music", "game", "app"]}, "genre": {"type": "string"}, "sort": {"type": "string", "enum": ["featured", "popular", "top_rated", "newest"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}, "offset": {"type": "integer", "minimum": 0, "maximum": i64::MAX}}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),
@@ -3998,16 +2645,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             "recommend_public_creations",
             ToolsetId::PlatformIm,
             "Get ranked public published content recommendations with canonical tg://apple/<section>/<creation_id> deep links (published + public creations only).",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string" },
-                    "q": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["all", "book", "music", "game", "app"] },
-                    "genre": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
-                }
-            }),
+            json!({"type": "object", "properties": {"query": {"type": "string"}, "q": {"type": "string"}, "kind": {"type": "string", "enum": ["all", "book", "music", "game", "app"]}, "genre": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 50}}}),
             ToolRiskLevel::ReadOnly,
             true,
         ),

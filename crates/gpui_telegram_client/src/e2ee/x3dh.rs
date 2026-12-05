@@ -40,8 +40,7 @@ pub fn x3dh_initiator(
     }
 
     let mut okm = Zeroizing::new([0u8; 32]);
-    Hkdf::<Sha256>::new(None, &ikm)
-        .expand(X3DH_HKDF_INFO, &mut *okm)
+    Hkdf::<Sha256>::new(None, &ikm).expand(X3DH_HKDF_INFO, &mut *okm)
         .map_err(|_| E2eeError::X3dhFailed("HKDF expand failed".into()))?;
 
     let ik_a_pub = x25519_pub_from_secret(ik_a_sec);
@@ -49,10 +48,7 @@ pub fn x3dh_initiator(
     associated_data.extend_from_slice(&ik_a_pub);
     associated_data.extend_from_slice(&ik_b_pub);
 
-    Ok(X3dhOutput {
-        shared_secret: okm,
-        associated_data,
-    })
+    Ok(X3dhOutput { shared_secret: okm, associated_data, })
 }
 
 pub fn x3dh_responder(
@@ -72,14 +68,10 @@ pub fn x3dh_responder(
     ikm.extend_from_slice(&dh2);
     ikm.extend_from_slice(&dh3);
 
-    if let Some(opk_sec) = opk_b_sec {
-        let dh4 = x25519_dh(opk_sec, ek_a_pub)?;
-        ikm.extend_from_slice(&dh4);
-    }
+    if let Some(opk_sec) = opk_b_sec { let dh4 = x25519_dh(opk_sec, ek_a_pub)?; ikm.extend_from_slice(&dh4); }
 
     let mut okm = Zeroizing::new([0u8; 32]);
-    Hkdf::<Sha256>::new(None, &ikm)
-        .expand(X3DH_HKDF_INFO, &mut *okm)
+    Hkdf::<Sha256>::new(None, &ikm).expand(X3DH_HKDF_INFO, &mut *okm)
         .map_err(|_| E2eeError::X3dhFailed("HKDF expand failed".into()))?;
 
     let ik_b_pub = x25519_pub_from_secret(ik_b_sec);
@@ -87,8 +79,5 @@ pub fn x3dh_responder(
     associated_data.extend_from_slice(ik_a_pub);
     associated_data.extend_from_slice(&ik_b_pub);
 
-    Ok(X3dhOutput {
-        shared_secret: okm,
-        associated_data,
-    })
+    Ok(X3dhOutput { shared_secret: okm, associated_data, })
 }

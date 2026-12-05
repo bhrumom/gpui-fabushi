@@ -1,6 +1,6 @@
 //! Pure-Rust plush felt sRGB-linear `tint_ramp`, character specs, eye pad pieces & lid math.
 
-use openbot_contracts::avatar::{BloubColorId, BloubShape, EngineShapeId};
+use crate::contracts::avatar::{BloubColorId, BloubShape, EngineShapeId};
 use serde::{Deserialize, Serialize};
 
 use super::eyefit_data::{EyeSpec, GazeAngles};

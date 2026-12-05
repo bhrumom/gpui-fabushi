@@ -33,10 +33,7 @@ impl CasStore {
     /// Creates a CAS store rooted at the given base directory.
     pub fn new(base_dir: impl Into<PathBuf>) -> Self {
         let base_dir = base_dir.into();
-        Self {
-            base_dir,
-            upload_locks: Arc::new(SyncMutex::new(HashMap::new())),
-        }
+        Self { base_dir, upload_locks: Arc::new(SyncMutex::new(HashMap::new())), }
     }
 
     /// Creates an isolated temporary CAS store (ideal for tests).
@@ -49,14 +46,8 @@ impl CasStore {
 
     fn acquire_upload_lock(&self, upload_id: &str) -> Arc<AsyncMutex<()>> {
         let mut map = self.upload_locks.lock();
-        if map.len() > 256 {
-            map.retain(|_, weak| weak.strong_count() > 0);
-        }
-        if let Some(weak) = map.get(upload_id) {
-            if let Some(strong) = weak.upgrade() {
-                return strong;
-            }
-        }
+        if map.len() > 256 { map.retain(|_, weak| weak.strong_count() > 0); }
+        if let Some(weak) = map.get(upload_id) { if let Some(strong) = weak.upgrade() { return strong; } }
         let arc = Arc::new(AsyncMutex::new(()));
         map.insert(upload_id.to_string(), Arc::downgrade(&arc));
         arc
@@ -66,9 +57,7 @@ impl CasStore {
     pub fn validate_upload_id(upload_id: &str) -> Result<()> {
         if upload_id.is_empty()
             || upload_id.len() > 128
-            || !upload_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            || !upload_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         {
             return Err(TelegramError::Validation(format!(
                 "Invalid upload_id '{upload_id}': must match [A-Za-z0-9_-]{{1,128}}"
@@ -88,27 +77,19 @@ impl CasStore {
     }
 
     /// Base storage directory path.
-    pub fn base_dir(&self) -> &Path {
-        &self.base_dir
-    }
+    pub fn base_dir(&self) -> &Path { &self.base_dir }
 
     /// Staging directory where chunked uploads reside before promotion.
-    pub fn staging_dir(&self) -> PathBuf {
-        self.base_dir.join("staging")
-    }
+    pub fn staging_dir(&self) -> PathBuf { self.base_dir.join("staging") }
 
     /// CAS root directory.
-    pub fn cas_dir(&self) -> PathBuf {
-        self.base_dir.join("cas")
-    }
+    pub fn cas_dir(&self) -> PathBuf { self.base_dir.join("cas") }
 
     /// Returns the deterministic filesystem path for a given SHA-256 hash.
     /// Hierarchy: `cas/{hash[0..2]}/{hash[2..4]}/{hash}`
     pub fn cas_path(&self, sha256_hash: &str) -> PathBuf {
         let clean = sha256_hash.to_ascii_lowercase();
-        if clean.len() < 4 {
-            return self.cas_dir().join(&clean);
-        }
+        if clean.len() < 4 { return self.cas_dir().join(&clean); }
         let prefix1 = &clean[0..2];
         let prefix2 = &clean[2..4];
         self.cas_dir().join(prefix1).join(prefix2).join(&clean)
@@ -116,21 +97,11 @@ impl CasStore {
 
     /// Resolves the file path if the blob exists in CAS.
     pub fn resolve_cas_path(&self, sha256_hash: &str) -> Option<PathBuf> {
-        if Self::validate_sha256_hex(sha256_hash).is_err() {
-            return None;
-        }
+        if Self::validate_sha256_hex(sha256_hash).is_err() { return None; }
         let path = self.cas_path(sha256_hash);
-        if path.is_file() {
-            Some(path)
-        } else {
-            None
-        }
+        if path.is_file() { Some(path) } else { None }
     }
 
-    /// Checks if a blob exists in the CAS hierarchy.
-    pub fn cas_file_exists(&self, sha256_hash: &str) -> bool {
-        self.resolve_cas_path(sha256_hash).is_some()
-    }
 
     /// Staging part file path: `staging/{upload_id}.part`.
     pub fn staging_part_path(&self, upload_id: &str) -> PathBuf {
@@ -154,17 +125,12 @@ impl CasStore {
 
     async fn write_meta_atomic(&self, upload_id: &str, session: &ChunkedUploadSession) -> Result<()> {
         let meta_path = self.validated_staging_meta_path(upload_id)?;
-        let temp_path = self.staging_dir().join(format!(
-            "{upload_id}.meta.{}.tmp",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let temp_path = self.staging_dir().join(format!("{upload_id}.meta.{}.tmp", uuid::Uuid::new_v4().simple()));
         let meta_json = serde_json::to_vec_pretty(session)
             .map_err(|e| TelegramError::Internal(format!("Failed to serialize session meta: {e}")))?;
-        fs::write(&temp_path, meta_json)
-            .await
+        fs::write(&temp_path, meta_json).await
             .map_err(|e| TelegramError::Internal(format!("Failed to write temp session meta: {e}")))?;
-        fs::rename(&temp_path, &meta_path)
-            .await
+        fs::rename(&temp_path, &meta_path).await
             .map_err(|e| TelegramError::Internal(format!("Failed to commit session meta: {e}")))?;
         Ok(())
     }
@@ -175,8 +141,7 @@ impl CasStore {
             return Err(TelegramError::NotFound(format!("Upload session {upload_id} not found")));
         }
 
-        let bytes = fs::read(&meta_path)
-            .await
+        let bytes = fs::read(&meta_path).await
             .map_err(|e| TelegramError::Internal(format!("Failed to read session meta: {e}")))?;
         let session: ChunkedUploadSession = serde_json::from_slice(&bytes)
             .map_err(|e| TelegramError::Internal(format!("Failed to deserialize session meta: {e}")))?;
@@ -187,9 +152,7 @@ impl CasStore {
     fn verify_owner(session: &ChunkedUploadSession, caller_user_id: Option<u64>) -> Result<()> {
         if let Some(caller) = caller_user_id {
             if session.owner_user_id != Some(caller) {
-                return Err(TelegramError::PermissionDenied(
-                    "Caller does not own this upload session".into(),
-                ));
+                return Err(TelegramError::PermissionDenied("Caller does not own this upload session".into(),));
             }
         }
         Ok(())
@@ -208,25 +171,21 @@ impl CasStore {
         }
 
         if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)
-                .await
+            fs::create_dir_all(parent).await
                 .map_err(|e| TelegramError::Internal(format!("Failed to create CAS parent dir: {e}")))?;
         }
 
         // Write atomically via a temporary file in staging
         let staging_dir = self.staging_dir();
-        fs::create_dir_all(&staging_dir)
-            .await
+        fs::create_dir_all(&staging_dir).await
             .map_err(|e| TelegramError::Internal(format!("Failed to create staging dir: {e}")))?;
 
         let temp_path = staging_dir.join(format!("{}.tmp", uuid::Uuid::new_v4()));
-        fs::write(&temp_path, data)
-            .await
+        fs::write(&temp_path, data).await
             .map_err(|e| TelegramError::Internal(format!("Failed to write blob to temp file: {e}")))?;
 
         // Atomic rename into CAS
-        fs::rename(&temp_path, &target_path)
-            .await
+        fs::rename(&temp_path, &target_path).await
             .map_err(|e| TelegramError::Internal(format!("Failed to promote temp file to CAS: {e}")))?;
 
         Ok(hash)
@@ -239,9 +198,7 @@ impl CasStore {
         let hash = format!("{:x}", hasher.finalize());
 
         let target_path = self.cas_path(&hash);
-        if target_path.is_file() {
-            return Ok(hash);
-        }
+        if target_path.is_file() { return Ok(hash); }
 
         if let Some(parent) = target_path.parent() {
             std::fs::create_dir_all(parent)
@@ -265,12 +222,9 @@ impl CasStore {
     /// Reads an entire blob from CAS into memory.
     pub async fn read_blob(&self, sha256_hash: &str) -> Result<Vec<u8>> {
         Self::validate_sha256_hex(sha256_hash)?;
-        let path = self
-            .resolve_cas_path(sha256_hash)
+        let path = self.resolve_cas_path(sha256_hash)
             .ok_or_else(|| TelegramError::NotFound(format!("Blob {sha256_hash} not found in CAS")))?;
-        fs::read(&path)
-            .await
-            .map_err(|e| TelegramError::Internal(format!("Failed to read CAS blob: {e}")))
+        fs::read(&path).await.map_err(|e| TelegramError::Internal(format!("Failed to read CAS blob: {e}")))
     }
 
     /// Initializes a new chunked upload session and creates staging files.
@@ -281,8 +235,7 @@ impl CasStore {
         part_size: u32,
         expected_sha256: Option<String>,
     ) -> Result<ChunkedUploadSession> {
-        self.init_chunked_upload_inner(upload_id, None, total_size, part_size, expected_sha256)
-            .await
+        self.init_chunked_upload_inner(upload_id, None, total_size, part_size, expected_sha256).await
     }
 
     /// Initializes a new user-owned chunked upload session and creates staging files.
@@ -294,14 +247,7 @@ impl CasStore {
         part_size: u32,
         expected_sha256: Option<String>,
     ) -> Result<ChunkedUploadSession> {
-        self.init_chunked_upload_inner(
-            upload_id,
-            Some(owner_user_id),
-            total_size,
-            part_size,
-            expected_sha256,
-        )
-        .await
+        self.init_chunked_upload_inner(upload_id, Some(owner_user_id), total_size, part_size, expected_sha256).await
     }
 
     async fn init_chunked_upload_inner(
@@ -317,26 +263,19 @@ impl CasStore {
         let _guard = lock.lock().await;
 
         let mut session = ChunkedUploadSession::new(upload_id, total_size, part_size)?;
-        if let Some(exp) = expected_sha256 {
-            session = session.with_expected_sha256(exp);
-        }
-        if let Some(uid) = owner_user_id {
-            session = session.with_owner_user_id(uid);
-        }
+        if let Some(exp) = expected_sha256 { session = session.with_expected_sha256(exp); }
+        if let Some(uid) = owner_user_id { session = session.with_owner_user_id(uid); }
 
         let staging_dir = self.staging_dir();
-        fs::create_dir_all(&staging_dir)
-            .await
+        fs::create_dir_all(&staging_dir).await
             .map_err(|e| TelegramError::Internal(format!("Failed to create staging dir: {e}")))?;
 
         // Pre-allocate or create empty staging part file
         let part_path = self.validated_staging_part_path(upload_id)?;
-        let file = File::create(&part_path)
-            .await
+        let file = File::create(&part_path).await
             .map_err(|e| TelegramError::Internal(format!("Failed to create staging part file: {e}")))?;
         if total_size > 0 {
-            file.set_len(total_size)
-                .await
+            file.set_len(total_size).await
                 .map_err(|e| TelegramError::Internal(format!("Failed to pre-allocate part file: {e}")))?;
         }
 
@@ -344,11 +283,6 @@ impl CasStore {
         Ok(session)
     }
 
-    /// Retrieves an active chunked upload session from staging metadata.
-    pub async fn get_upload_session(&self, upload_id: &str) -> Result<ChunkedUploadSession> {
-        Self::validate_upload_id(upload_id)?;
-        self.read_meta_unlocked(upload_id).await
-    }
 
     /// Retrieves an active chunked upload session and verifies ownership.
     pub async fn get_upload_session_for_user(
@@ -374,10 +308,7 @@ impl CasStore {
         caller_user_id: u64,
         chunk_index: u32,
         data: &[u8],
-    ) -> Result<bool> {
-        self.write_chunk_inner(upload_id, Some(caller_user_id), chunk_index, data)
-            .await
-    }
+    ) -> Result<bool> { self.write_chunk_inner(upload_id, Some(caller_user_id), chunk_index, data).await }
 
     async fn write_chunk_inner(
         &self,
@@ -410,22 +341,14 @@ impl CasStore {
         }
 
         let part_path = self.validated_staging_part_path(upload_id)?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .open(&part_path)
-            .await
+        let mut file = OpenOptions::new().write(true).open(&part_path).await
             .map_err(|e| TelegramError::Internal(format!("Failed to open staging part file: {e}")))?;
 
         let offset = (chunk_index as u64) * (session.part_size as u64);
-        file.seek(SeekFrom::Start(offset))
-            .await
+        file.seek(SeekFrom::Start(offset)).await
             .map_err(|e| TelegramError::Internal(format!("Failed to seek part file: {e}")))?;
-        file.write_all(data)
-            .await
-            .map_err(|e| TelegramError::Internal(format!("Failed to write chunk: {e}")))?;
-        file.flush()
-            .await
-            .map_err(|e| TelegramError::Internal(format!("Failed to flush part file: {e}")))?;
+        file.write_all(data).await.map_err(|e| TelegramError::Internal(format!("Failed to write chunk: {e}")))?;
+        file.flush().await.map_err(|e| TelegramError::Internal(format!("Failed to flush part file: {e}")))?;
 
         session.mark_part_received(chunk_index)?;
         self.write_meta_atomic(upload_id, &session).await?;
@@ -440,20 +363,11 @@ impl CasStore {
     }
 
     /// Finalizes a completed chunked upload after verifying upload session ownership.
-    pub async fn complete_chunked_upload_for_user(
-        &self,
-        upload_id: &str,
-        caller_user_id: u64,
-    ) -> Result<String> {
-        self.complete_chunked_upload_inner(upload_id, Some(caller_user_id))
-            .await
+    pub async fn complete_chunked_upload_for_user(&self, upload_id: &str, caller_user_id: u64) -> Result<String> {
+        self.complete_chunked_upload_inner(upload_id, Some(caller_user_id)).await
     }
 
-    async fn complete_chunked_upload_inner(
-        &self,
-        upload_id: &str,
-        caller_user_id: Option<u64>,
-    ) -> Result<String> {
+    async fn complete_chunked_upload_inner(&self, upload_id: &str, caller_user_id: Option<u64>) -> Result<String> {
         Self::validate_upload_id(upload_id)?;
         let lock = self.acquire_upload_lock(upload_id);
         let _guard = lock.lock().await;
@@ -471,20 +385,15 @@ impl CasStore {
         }
 
         let part_path = self.validated_staging_part_path(upload_id)?;
-        let mut file = File::open(&part_path)
-            .await
+        let mut file = File::open(&part_path).await
             .map_err(|e| TelegramError::Internal(format!("Failed to open staging file for hashing: {e}")))?;
 
         let mut hasher = Sha256::new();
         let mut buffer = [0u8; 64 * 1024];
         loop {
-            let n = file
-                .read(&mut buffer)
-                .await
+            let n = file.read(&mut buffer).await
                 .map_err(|e| TelegramError::Internal(format!("Failed to stream staging file: {e}")))?;
-            if n == 0 {
-                break;
-            }
+            if n == 0 { break; }
             hasher.update(&buffer[..n]);
         }
         let computed_hash = format!("{:x}", hasher.finalize());
@@ -502,8 +411,7 @@ impl CasStore {
         // Promote to CAS directory atomically
         let target_path = self.cas_path(&computed_hash);
         if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)
-                .await
+            fs::create_dir_all(parent).await
                 .map_err(|e| TelegramError::Internal(format!("Failed to create CAS target parent dir: {e}")))?;
         }
 
@@ -511,8 +419,7 @@ impl CasStore {
             // Already exists in CAS (deduplication) - remove staging file
             let _ = fs::remove_file(&part_path).await;
         } else {
-            fs::rename(&part_path, &target_path)
-                .await
+            fs::rename(&part_path, &target_path).await
                 .map_err(|e| TelegramError::Internal(format!("Failed to promote staging part to CAS: {e}")))?;
         }
 
@@ -523,27 +430,4 @@ impl CasStore {
         Ok(computed_hash)
     }
 
-    /// Reads a specific byte range directly from a CAS blob.
-    pub async fn read_range(&self, sha256_hash: &str, range: &ByteRange) -> Result<Vec<u8>> {
-        Self::validate_sha256_hex(sha256_hash)?;
-        let path = self
-            .resolve_cas_path(sha256_hash)
-            .ok_or_else(|| TelegramError::NotFound(format!("Blob {sha256_hash} not found in CAS")))?;
-
-        let mut file = File::open(&path)
-            .await
-            .map_err(|e| TelegramError::Internal(format!("Failed to open CAS file: {e}")))?;
-
-        file.seek(SeekFrom::Start(range.start))
-            .await
-            .map_err(|e| TelegramError::Internal(format!("Failed to seek in CAS file: {e}")))?;
-
-        let length = range.length() as usize;
-        let mut buffer = vec![0u8; length];
-        file.read_exact(&mut buffer)
-            .await
-            .map_err(|e| TelegramError::Internal(format!("Failed to read byte range from CAS: {e}")))?;
-
-        Ok(buffer)
-    }
 }

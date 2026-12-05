@@ -14,28 +14,14 @@ pub struct PtsUpdate {
 }
 
 impl PtsUpdate {
-    pub fn new(
-        chat_id: ChatId,
-        pts: u64,
-        pts_count: u32,
-        event: UpdateEvent,
-        timestamp_ms: i64,
-    ) -> Self {
-        Self {
-            chat_id,
-            pts,
-            pts_count,
-            event,
-            timestamp_ms,
-        }
+    pub fn new(chat_id: ChatId, pts: u64, pts_count: u32, event: UpdateEvent, timestamp_ms: i64) -> Self {
+        Self { chat_id, pts, pts_count, event, timestamp_ms, }
     }
 
     /// Computes the PTS state preceding this update.
     /// Invariant: prev_pts = pts - pts_count.
     #[inline]
-    pub fn prev_pts(&self) -> u64 {
-        self.pts.saturating_sub(self.pts_count as u64)
-    }
+    pub fn prev_pts(&self) -> u64 { self.pts.saturating_sub(self.pts_count as u64) }
 
     /// Determines if this update connects contiguously to the client's current PTS.
     /// Ephemeral updates (pts_count == 0) do not advance sequence numbering and are
@@ -52,18 +38,12 @@ impl PtsUpdate {
     /// Returns the missing half-open range `(current_pts + 1)..=prev_pts`.
     pub fn gap(&self, current_pts: u64) -> Option<RangeInclusive<u64>> {
         let prev = self.prev_pts();
-        if prev > current_pts {
-            Some((current_pts + 1)..=prev)
-        } else {
-            None
-        }
+        if prev > current_pts { Some((current_pts + 1)..=prev) } else { None }
     }
 
     /// Determines if this update is duplicate or stale relative to current PTS.
     #[inline]
-    pub fn is_stale_or_duplicate(&self, current_pts: u64) -> bool {
-        self.pts <= current_pts && self.pts_count > 0
-    }
+    pub fn is_stale_or_duplicate(&self, current_pts: u64) -> bool { self.pts <= current_pts && self.pts_count > 0 }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,10 +82,7 @@ impl SyncGetDifferenceRequest {
         }
     }
 
-    pub fn with_filter(mut self, filter: impl Into<String>) -> Self {
-        self.filter = Some(filter.into());
-        self
-    }
+    pub fn with_filter(mut self, filter: impl Into<String>) -> Self { self.filter = Some(filter.into()); self }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

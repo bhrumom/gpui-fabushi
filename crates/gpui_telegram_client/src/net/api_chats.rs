@@ -85,10 +85,7 @@ impl HttpClient {
         let path = format!("/api/v1/chats/{}/ttl", chat_id);
         let body = serde_json::json!({ "ttl_seconds": ttl_seconds });
         let resp: serde_json::Value = self.request_json(Method::POST, &path, Some(token), Some(&body)).await?;
-        Ok(resp
-            .get("ttl_seconds")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(ttl_seconds as u64) as u32)
+        Ok(resp.get("ttl_seconds").and_then(|v| v.as_u64()).unwrap_or(ttl_seconds as u64) as u32)
     }
 
     pub async fn list_invites(&self, token: &str, chat_id: i64) -> Result<Vec<InviteLinkDto>, HttpClientError> {
@@ -131,21 +128,12 @@ impl HttpClient {
         let bearer = token.to_string();
         let json_body = serde_json::json!({ "code": code });
         self.run_on_tokio(async move {
-            let resp = client
-                .request(Method::POST, &url)
-                .bearer_auth(&bearer)
-                .json(&json_body)
-                .send()
-                .await?;
+            let resp = client.request(Method::POST, &url).bearer_auth(&bearer).json(&json_body).send().await?;
             let status = resp.status();
             let text = resp.text().await?;
-            if !status.is_success() {
-                return Err(extract_api_error(status, &text));
-            }
-            JoinInviteOutcomeDto::from_status_and_body(status.as_u16(), &text)
-                .map_err(HttpClientError::from)
-        })
-        .await
+            if !status.is_success() { return Err(extract_api_error(status, &text)); }
+            JoinInviteOutcomeDto::from_status_and_body(status.as_u16(), &text).map_err(HttpClientError::from)
+        }).await
     }
 
     pub async fn list_folders(&self, token: &str) -> Result<Vec<ChatFolderDto>, HttpClientError> {
@@ -172,8 +160,7 @@ impl HttpClient {
         folder_id: i64,
     ) -> Result<Vec<FolderShareLinkDto>, HttpClientError> {
         let path = format!("/api/v1/folders/{}/links", folder_id);
-        self.request_vec_or_field(Method::GET, &path, Some(token), &["links", "items"])
-            .await
+        self.request_vec_or_field(Method::GET, &path, Some(token), &["links", "items"]).await
     }
 
     pub async fn create_folder_link(
@@ -185,67 +172,23 @@ impl HttpClient {
     ) -> Result<FolderShareLinkDto, HttpClientError> {
         let path = format!("/api/v1/folders/{}/links", folder_id);
         let mut body = serde_json::Map::new();
-        if let Some(t) = title {
-            body.insert("title".to_string(), serde_json::json!(t));
-        }
-        if let Some(ids) = chat_ids {
-            body.insert("chat_ids".to_string(), serde_json::json!(ids));
-        }
+        if let Some(t) = title { body.insert("title".to_string(), serde_json::json!(t)); }
+        if let Some(ids) = chat_ids { body.insert("chat_ids".to_string(), serde_json::json!(ids)); }
         let val = serde_json::Value::Object(body);
-        self.request_json(Method::POST, &path, Some(token), Some(&val))
-            .await
+        self.request_json(Method::POST, &path, Some(token), Some(&val)).await
     }
 
-    pub async fn delete_folder_link(
-        &self,
-        token: &str,
-        folder_id: i64,
-        slug: &str,
-    ) -> Result<(), HttpClientError> {
-        let path = format!(
-            "/api/v1/folders/{}/links/{}",
-            folder_id,
-            percent_encode_rfc3986(slug)
-        );
-        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>)
-            .await
+    pub async fn delete_folder_link(&self, token: &str, folder_id: i64, slug: &str) -> Result<(), HttpClientError> {
+        let path = format!("/api/v1/folders/{}/links/{}", folder_id, percent_encode_rfc3986(slug));
+        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>).await
     }
 
-    pub async fn preview_folder_link(
-        &self,
-        token: &str,
-        slug: &str,
-    ) -> Result<FolderShareLinkDto, HttpClientError> {
-        let clean = slug
-            .trim()
-            .rsplit("/addlist/")
-            .next()
-            .unwrap_or(slug.trim())
-            .split(['?', '#'])
-            .next()
-            .unwrap_or(slug.trim());
-        let path = format!("/api/v1/folders/links/{}", percent_encode_rfc3986(clean));
-        self.request_json(Method::GET, &path, Some(token), None::<&()>)
-            .await
-    }
 
-    pub async fn import_folder_link(
-        &self,
-        token: &str,
-        slug: &str,
-    ) -> Result<ChatFolderDto, HttpClientError> {
-        let clean = slug
-            .trim()
-            .rsplit("/addlist/")
-            .next()
-            .unwrap_or(slug.trim())
-            .split(['?', '#'])
-            .next()
+    pub async fn import_folder_link(&self, token: &str, slug: &str) -> Result<ChatFolderDto, HttpClientError> {
+        let clean = slug.trim().rsplit("/addlist/").next().unwrap_or(slug.trim()).split(['?', '#']).next()
             .unwrap_or(slug.trim());
         let path = format!("/api/v1/folders/links/{}/join", percent_encode_rfc3986(clean));
-        let val: serde_json::Value = self
-            .request_json(Method::POST, &path, Some(token), None::<&()>)
-            .await?;
+        let val: serde_json::Value = self.request_json(Method::POST, &path, Some(token), None::<&()>).await?;
         let target = val.get("folder").cloned().unwrap_or(val);
         Ok(serde_json::from_value(target)?)
     }
@@ -299,21 +242,15 @@ impl HttpClient {
             None => format!("/api/v1/chats/{}/draft", chat_id),
         };
         let val: serde_json::Value = self.request_json(Method::GET, &path, Some(token), None::<&()>).await?;
-        if val.is_null() {
-            return Ok(None);
-        }
-        if let Some(inner) = val.get("draft") {
-            return Ok(serde_json::from_value(inner.clone())?);
-        }
+        if val.is_null() { return Ok(None); }
+        if let Some(inner) = val.get("draft") { return Ok(serde_json::from_value(inner.clone())?); }
         Ok(Some(serde_json::from_value(val)?))
     }
 
     pub async fn save_draft(&self, token: &str, chat_id: i64, draft: &DraftDto) -> Result<DraftDto, HttpClientError> {
         let path = format!("/api/v1/chats/{}/draft", chat_id);
         let val: serde_json::Value = self.request_json(Method::PUT, &path, Some(token), Some(draft)).await?;
-        if let Some(inner) = val.get("draft") {
-            return Ok(serde_json::from_value(inner.clone())?);
-        }
+        if let Some(inner) = val.get("draft") { return Ok(serde_json::from_value(inner.clone())?); }
         Ok(serde_json::from_value(val)?)
     }
 
@@ -398,7 +335,4 @@ impl HttpClient {
         self.request_json(Method::POST, &path, Some(token), Some(req)).await
     }
 
-    pub async fn sync_get_difference(&self, token: &str, req: &SyncGetDifferenceRequest) -> Result<SyncGetDifferenceResponse, HttpClientError> {
-        self.request_json(Method::POST, "/api/v1/sync/get_difference", Some(token), Some(req)).await
-    }
 }

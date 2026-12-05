@@ -14,7 +14,6 @@ members = [
     "crates/gpui_telegram_media",
     "crates/gpui_telegram_webrtc",
     "crates/gpui_telegram_agent",
-    "crates/gpui_telegram_coding",
     "crates/gpui_telegram_server",
     "crates/gpui_telegram_client",
     "crates/gpui_telegram_desktop",
@@ -26,19 +25,12 @@ members = [
     "crates/fabushi_remote_daemon",
     "crates/fabushi_miniapp",
     "crates/fabushi_subscription",
-    "crates/magpie_gateway",
     "crates/bot-browser",
     "crates/browser-policy",
-    "crates/openbot_contracts",
-    "crates/openbot_storage",
-    "crates/openbot_runtime",
     "crates/opencode_core",
     "crates/fabushi_harness",
     "crates/fabushi_ui_specs",
-    "crates/orca_core",
-    "crates/orca_bots",
     "crates/orca_ide",
-    "tests/e2e_magpie_gateway",
     "tests/e2e_suite",
 
     # Inherited Production Domain Crates (fabushi-unified-design-20261105)
@@ -83,7 +75,6 @@ gpui_telegram_community = { path = "crates/gpui_telegram_community" }
 gpui_telegram_media = { path = "crates/gpui_telegram_media" }
 gpui_telegram_webrtc = { path = "crates/gpui_telegram_webrtc" }
 gpui_telegram_agent = { path = "crates/gpui_telegram_agent" }
-gpui_telegram_coding = { path = "crates/gpui_telegram_coding" }
 gpui_telegram_server = { path = "crates/gpui_telegram_server" }
 gpui_telegram_client = { path = "crates/gpui_telegram_client" }
 gpui_telegram_desktop = { path = "crates/gpui_telegram_desktop" }
@@ -93,17 +84,11 @@ fabushi_remote_engine = { path = "crates/fabushi_remote_engine" }
 fabushi_remote_daemon = { path = "crates/fabushi_remote_daemon" }
 fabushi_miniapp = { path = "crates/fabushi_miniapp" }
 fabushi_subscription = { path = "crates/fabushi_subscription" }
-magpie_gateway = { path = "crates/magpie_gateway" }
 bot-browser = { path = "crates/bot-browser" }
 browser-policy = { path = "crates/browser-policy" }
-openbot_contracts = { path = "crates/openbot_contracts" }
-openbot_storage = { path = "crates/openbot_storage" }
-openbot_runtime = { path = "crates/openbot_runtime" }
 opencode_core = { path = "crates/opencode_core" }
 fabushi_harness = { path = "crates/fabushi_harness" }
 fabushi_ui_specs = { path = "crates/fabushi_ui_specs" }
-orca_core = { path = "crates/orca_core" }
-orca_bots = { path = "crates/orca_bots" }
 orca_ide = { path = "crates/orca_ide" }
 
 # --- Inherited Domain Crates ---

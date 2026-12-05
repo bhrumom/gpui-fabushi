@@ -74,8 +74,7 @@ impl ServerDatabase {
             }
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let effective_close_date_ms = ext
-            .close_date_ms
+        let effective_close_date_ms = ext.close_date_ms
             .or_else(|| ext.close_date.map(|s| if s > 10_000_000_000 { s } else { s * 1000 }))
             .or_else(|| ext.close_period.filter(|&p| p > 0).map(|p| now_ms + (p as i64) * 1000));
         let effective_close_date_secs = effective_close_date_ms.map(|ms| ms / 1000);
@@ -223,28 +222,11 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE messages SET reply_markup_json = COALESCE(?1, reply_markup_json), via_bot_id = COALESCE(?2, via_bot_id) WHERE chat_id = ?3 AND message_id = ?4",
                 params![reply_markup_json, via_bot_id, chat_id.0, message_id.0],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
 
-    pub fn get_message_reply_markup_and_via_bot(
-        &self,
-        chat_id: ChatId,
-        message_id: MsgId,
-    ) -> Result<(Option<String>, Option<i64>)> {
-        self.pool.with_reader(|conn| {
-            conn.query_row(
-                "SELECT reply_markup_json, via_bot_id FROM messages WHERE chat_id = ?1 AND message_id = ?2",
-                params![chat_id.0, message_id.0],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_db()
-            .map(|o| o.unwrap_or((None, None)))
-        })
-    }
 
     pub fn get_poll_id_by_message(&self, chat_id: ChatId, message_id: MsgId) -> Result<Option<i64>> {
         self.pool.with_reader(|conn| {
@@ -252,9 +234,7 @@ impl ServerDatabase {
                 "SELECT poll_id FROM polls WHERE chat_id = ?1 AND message_id = ?2",
                 params![chat_id.0, message_id.0],
                 |r| r.get(0),
-            )
-            .optional()
-            .map_db()
+            ).optional().map_db()
         })
     }
 
@@ -264,9 +244,7 @@ impl ServerDatabase {
                 "SELECT creator_id FROM polls WHERE poll_id = ?1",
                 params![poll_id],
                 |r| Ok(UserId(r.get::<_, i64>(0)? as u64)),
-            )
-            .optional()
-            .map_db()
+            ).optional().map_db()
         })
     }
 
@@ -302,12 +280,10 @@ impl ServerDatabase {
                      ORDER BY m.message_id ASC LIMIT ?5"
                 );
                 let mut stmt = conn.prepare(&sql).map_db()?;
-                let mapped = stmt
-                    .query_map(
+                let mapped = stmt.query_map(
                         params![chat_id.0, after, topic_id.map(|t| t.0), viewer_id.map(|u| u.0 as i64), query_limit],
                         crate::db::im_parity_store::map_message_record_row,
-                    )
-                    .map_db()?;
+                    ).map_db()?;
                 mapped.collect::<std::result::Result<Vec<_>, _>>().map_db()?
             } else {
                 let sql = format!(
@@ -317,19 +293,15 @@ impl ServerDatabase {
                      ORDER BY m.message_id DESC LIMIT ?5"
                 );
                 let mut stmt = conn.prepare(&sql).map_db()?;
-                let mapped = stmt
-                    .query_map(
+                let mapped = stmt.query_map(
                         params![chat_id.0, before_id, topic_id.map(|t| t.0), viewer_id.map(|u| u.0 as i64), query_limit],
                         crate::db::im_parity_store::map_message_record_row,
-                    )
-                    .map_db()?;
+                    ).map_db()?;
                 mapped.collect::<std::result::Result<Vec<_>, _>>().map_db()?
             };
             let has_more = rows_vec.len() > fetch_limit;
             rows_vec.truncate(fetch_limit);
-            if after_id.is_none() {
-                rows_vec.reverse();
-            }
+            if after_id.is_none() { rows_vec.reverse(); }
             Ok((rows_vec, has_more))
         })
     }

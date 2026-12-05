@@ -1,10 +1,6 @@
 use crate::routes::{err_resp, map_telegram_err};
 use crate::server::{AppState, AuthBearer};
-use axum::{
-    extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Json, Response},
-};
+use axum::{ extract::{Path, Query, State}, http::{HeaderMap, StatusCode}, response::{IntoResponse, Json, Response}, };
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use chrono::Utc;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -19,8 +15,7 @@ use std::sync::Arc;
 const SPK_SIGN_DOMAIN: &[u8] = b"gpui-e2ee-spk-v1";
 
 fn decode_fixed_b64<const N: usize>(val: &str, field: &str) -> Result<[u8; N], Response> {
-    let bytes = BASE64_STD
-        .decode(val.trim())
+    let bytes = BASE64_STD.decode(val.trim())
         .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "invalid_key_encoding", &format!("{field} must be valid base64")))?;
     if bytes.len() != N {
         return Err(err_resp(
@@ -35,17 +30,10 @@ fn decode_fixed_b64<const N: usize>(val: &str, field: &str) -> Result<[u8; N], R
 }
 
 fn resolve_device_id(explicit: Option<&str>, headers: &HeaderMap, session_dev: &str) -> String {
-    if let Some(s) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return s.to_string();
-    }
-    if let Some(hdr) = headers
-        .get("x-device-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
+    if let Some(s) = explicit.map(str::trim).filter(|s| !s.is_empty()) { return s.to_string(); }
+    if let Some(hdr) = headers.get("x-device-id").and_then(|v| v.to_str().ok()).map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        return hdr.to_string();
-    }
+    { return hdr.to_string(); }
     session_dev.trim().to_string()
 }
 
@@ -93,9 +81,7 @@ pub async fn publish_prekeys(
     }
 
     for otpk in &req.one_time_prekeys {
-        if let Err(r) = decode_fixed_b64::<32>(&otpk.public_key, "one_time_prekey.public_key") {
-            return r;
-        }
+        if let Err(r) = decode_fixed_b64::<32>(&otpk.public_key, "one_time_prekey.public_key") { return r; }
     }
 
     let now_ms = Utc::now().timestamp_millis();
@@ -109,8 +95,7 @@ pub async fn publish_prekeys(
                 remaining_one_time_prekeys: remaining,
                 updated_at_ms: now_ms,
             }),
-        )
-            .into_response(),
+        ).into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -129,28 +114,16 @@ pub async fn fetch_user_prekey_bundles(
         Ok(None) => return err_resp(StatusCode::NOT_FOUND, "user_not_found", "Target user not found"),
         Err(e) => return map_telegram_err(e),
     }
-    let device_filter = params
-        .get("device_id")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let device_filter = params.get("device_id").map(String::as_str).map(str::trim).filter(|s| !s.is_empty());
     let now_ms = Utc::now().timestamp_millis();
-    match state
-        .db
-        .consume_user_prekey_bundles(UserId(target_user_id), device_filter, now_ms)
+    match state.db.consume_user_prekey_bundles(UserId(target_user_id), device_filter, now_ms)
     {
         Ok(devices) if devices.is_empty() => err_resp(
             StatusCode::NOT_FOUND,
             "prekeys_not_found",
             "No active E2EE prekey bundles found for user",
         ),
-        Ok(devices) => (
-            StatusCode::OK,
-            Json(UserPreKeyBundlesResponse {
-                user_id: target_user_id,
-                devices,
-            }),
-        )
+        Ok(devices) => (StatusCode::OK, Json(UserPreKeyBundlesResponse { user_id: target_user_id, devices, }))
             .into_response(),
         Err(e) => map_telegram_err(e),
     }
@@ -176,8 +149,7 @@ pub async fn prekey_count(
                 remaining_one_time_prekeys: remaining,
                 has_signed_prekey: has_spk,
             }),
-        )
-            .into_response(),
+        ).into_response(),
         Ok(None) => (
             StatusCode::OK,
             Json(PreKeyCountResponse {
@@ -186,8 +158,7 @@ pub async fn prekey_count(
                 remaining_one_time_prekeys: 0,
                 has_signed_prekey: false,
             }),
-        )
-            .into_response(),
+        ).into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -198,9 +169,7 @@ pub async fn revoke_device(
     Path(device_id): Path<String>,
 ) -> Response {
     let now_ms = Utc::now().timestamp_millis();
-    match state
-        .db
-        .deactivate_e2ee_device(auth.user_id, device_id.trim(), now_ms)
+    match state.db.deactivate_e2ee_device(auth.user_id, device_id.trim(), now_ms)
     {
         Ok(true) => (StatusCode::OK, Json(json!({ "revoked": true, "device_id": device_id }))).into_response(),
         Ok(false) => err_resp(StatusCode::NOT_FOUND, "device_not_found", "Active E2EE device not found"),

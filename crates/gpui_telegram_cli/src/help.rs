@@ -12,21 +12,9 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "USAGE:");
-    let _ = writeln!(
-        out,
-        "  {} [GLOBAL OPTIONS] <COMMAND> [SUBCOMMAND] [ARGS...]",
-        schema.program_name
-    );
-    let _ = writeln!(
-        out,
-        "  {} [GLOBAL OPTIONS] <ACTION> [ARGS...]",
-        schema.program_name
-    );
-    let _ = writeln!(
-        out,
-        "  {} [GLOBAL OPTIONS] <CATEGORY> <ACTION> [ARGS...]",
-        schema.program_name
-    );
+    let _ = writeln!(out, "  {} [GLOBAL OPTIONS] <COMMAND> [SUBCOMMAND] [ARGS...]", schema.program_name);
+    let _ = writeln!(out, "  {} [GLOBAL OPTIONS] <ACTION> [ARGS...]", schema.program_name);
+    let _ = writeln!(out, "  {} [GLOBAL OPTIONS] <CATEGORY> <ACTION> [ARGS...]", schema.program_name);
     let _ = writeln!(out);
     let _ = writeln!(out, "GLOBAL OPTIONS:");
     let _ = writeln!(
@@ -53,10 +41,7 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
         out,
         "      --remote                      Prefer remote HTTP server over local Desktop/Daemon IPC"
     );
-    let _ = writeln!(
-        out,
-        "      --user-id <U64>               Caller user_id for --local ActionContext"
-    );
+    let _ = writeln!(out, "      --user-id <U64>               Caller user_id for --local ActionContext");
     let _ = writeln!(
         out,
         "  -y, --yes, --approve              Approve High/CriticalDestructive action gates automatically"
@@ -73,10 +58,7 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
         out,
         "      --output <json|text>          Output format (default: json for unified commands, text for list)"
     );
-    let _ = writeln!(
-        out,
-        "      --json-output                 Alias for --output json"
-    );
+    let _ = writeln!(out, "      --json-output                 Alias for --output json");
     let _ = writeln!(out, "      --compact                     Print compact single-line JSON");
     let _ = writeln!(out, "  -h, --help                        Show help information");
     let _ = writeln!(out, "  -V, --version                     Show version information");
@@ -131,10 +113,7 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
     let _ = writeln!(out, "  task list|create|approve");
     let _ = writeln!(out);
     let _ = writeln!(out, "ACTION BUS META SUBCOMMANDS:");
-    let _ = writeln!(
-        out,
-        "  list [--category <cat>] [--remote] [--local]  List available Platform Actions"
-    );
+    let _ = writeln!(out, "  list [--category <cat>] [--remote] [--local]  List available Platform Actions");
     let _ = writeln!(
         out,
         "  export-schema [--format cli|openapi|mcp|fabushi] Export Action Bus schema (default: cli; tool schema primary: fabushi, alias: hermes)"
@@ -151,11 +130,7 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
     let _ = writeln!(out);
     let _ = writeln!(out, "ACTION SUBCOMMANDS (generated from Action Bus schema):");
     for sub in &schema.subcommands {
-        let approval_badge = if sub.requires_approval {
-            " [approval required]"
-        } else {
-            ""
-        };
+        let approval_badge = if sub.requires_approval { " [approval required]" } else { "" };
         let _ = writeln!(
             out,
             "  {:<24} [{:<9}] ({:?}){} - {}",
@@ -185,11 +160,7 @@ pub fn format_action_help(program_name: &str, sub: &CliSubcommandSpec) -> String
     let _ = writeln!(out);
     let _ = writeln!(out, "USAGE:");
     let _ = writeln!(out, "  {program_name} {} [OPTIONS]", sub.kebab_name);
-    let _ = writeln!(
-        out,
-        "  {program_name} {} {} [OPTIONS]",
-        sub.category, sub.kebab_name
-    );
+    let _ = writeln!(out, "  {program_name} {} {} [OPTIONS]", sub.category, sub.kebab_name);
     let _ = writeln!(out);
     let _ = writeln!(out, "ACTION FLAGS:");
     let _ = writeln!(
@@ -198,78 +169,44 @@ pub fn format_action_help(program_name: &str, sub: &CliSubcommandSpec) -> String
     );
     for arg in &sub.arguments {
         let req_tag = if arg.required { "required" } else { "optional" };
-        let default_tag = arg
-            .default_value
-            .as_ref()
-            .map(|d| format!(", default: {d}"))
-            .unwrap_or_default();
-        let desc = if arg.description.is_empty() {
-            String::new()
-        } else {
-            format!(" — {}", arg.description)
-        };
-        let _ = writeln!(
-            out,
-            "      {:<26} <{}> [{}{}]{}",
-            arg.flag, arg.value_type, req_tag, default_tag, desc
-        );
+        let default_tag = arg.default_value.as_ref().map(|d| format!(", default: {d}")).unwrap_or_default();
+        let desc = if arg.description.is_empty() { String::new() } else { format!(" — {}", arg.description) };
+        let _ = writeln!(out, "      {:<26} <{}> [{}{}]{}", arg.flag, arg.value_type, req_tag, default_tag, desc);
     }
     out
 }
 
 pub fn format_category_help(schema: &CliSchemaExport, category: &str) -> String {
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "{} {} — Category '{}'",
-        schema.program_name, schema.version, category
-    );
+    let _ = writeln!(out, "{} {} — Category '{}'", schema.program_name, schema.version, category);
     let _ = writeln!(out);
     let _ = writeln!(out, "USAGE:");
-    let _ = writeln!(
-        out,
-        "  {} {} <ACTION> [OPTIONS]",
-        schema.program_name, category
-    );
+    let _ = writeln!(out, "  {} {} <ACTION> [OPTIONS]", schema.program_name, category);
     let _ = writeln!(out);
     let _ = writeln!(out, "ACTIONS IN CATEGORY '{category}':");
     let mut count = 0usize;
-    for sub in schema
-        .subcommands
-        .iter()
-        .filter(|s| s.category == category)
+    for sub in schema.subcommands.iter().filter(|s| s.category == category)
     {
         count += 1;
-        let approval_badge = if sub.requires_approval {
-            " [approval required]"
-        } else {
-            ""
-        };
+        let approval_badge = if sub.requires_approval { " [approval required]" } else { "" };
         let _ = writeln!(
             out,
             "  {:<24} ({:?}){} - {}",
             sub.kebab_name, sub.risk_level, approval_badge, sub.description
         );
     }
-    if count == 0 {
-        let _ = writeln!(out, "  (no actions registered in this category)");
-    }
+    if count == 0 { let _ = writeln!(out, "  (no actions registered in this category)"); }
     out
 }
 
 pub fn format_topic_help(schema: &CliSchemaExport, topic: Option<&str>) -> Option<String> {
-    let Some(topic) = topic else {
-        return Some(format_top_level_help(schema));
-    };
+    let Some(topic) = topic else { return Some(format_top_level_help(schema)); };
 
     if let Some((cat, act)) = topic.split_once(' ') {
-        return resolve_category_action(schema, cat, act)
-            .map(|sub| format_action_help(&schema.program_name, sub));
+        return resolve_category_action(schema, cat, act).map(|sub| format_action_help(&schema.program_name, sub));
     }
 
-    if let Some(sub) = resolve_action(schema, topic) {
-        return Some(format_action_help(&schema.program_name, sub));
-    }
+    if let Some(sub) = resolve_action(schema, topic) { return Some(format_action_help(&schema.program_name, sub)); }
 
     let p = &schema.program_name;
     let unified_help = match topic {
@@ -325,47 +262,23 @@ pub fn format_topic_help(schema: &CliSchemaExport, topic: Option<&str>) -> Optio
         _ => None,
     };
 
-    if unified_help.is_some() {
-        return unified_help;
-    }
+    if unified_help.is_some() { return unified_help; }
 
-    if let Some(cat) = resolve_category(topic) {
-        return Some(format_category_help(schema, cat.as_str()));
-    }
+    if let Some(cat) = resolve_category(topic) { return Some(format_category_help(schema, cat.as_str())); }
 
     None
 }
 
 pub fn format_actions_table(actions: &[Value]) -> String {
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "{:<24} {:<12} {:<20} {:<10} DESCRIPTION",
-        "ACTION", "CATEGORY", "RISK", "APPROVAL"
-    );
+    let _ = writeln!(out, "{:<24} {:<12} {:<20} {:<10} DESCRIPTION", "ACTION", "CATEGORY", "RISK", "APPROVAL");
     let _ = writeln!(out, "{}", "-".repeat(94));
     for item in actions {
-        let name = item
-            .get("kebab_name")
-            .or_else(|| item.get("name"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("-");
-        let category = item
-            .get("category")
-            .and_then(|v| v.as_str())
-            .unwrap_or("-");
-        let risk = item
-            .get("risk_level")
-            .and_then(|v| v.as_str())
-            .unwrap_or("-");
-        let requires_approval = item
-            .get("requires_approval")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let desc = item
-            .get("description")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let name = item.get("kebab_name").or_else(|| item.get("name")).and_then(|v| v.as_str()).unwrap_or("-");
+        let category = item.get("category").and_then(|v| v.as_str()).unwrap_or("-");
+        let risk = item.get("risk_level").and_then(|v| v.as_str()).unwrap_or("-");
+        let requires_approval = item.get("requires_approval").and_then(|v| v.as_bool()).unwrap_or(false);
+        let desc = item.get("description").and_then(|v| v.as_str()).unwrap_or("");
         let _ = writeln!(
             out,
             "{:<24} {:<12} {:<20} {:<10} {}",

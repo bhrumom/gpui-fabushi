@@ -50,9 +50,7 @@ pub async fn stickers_create_set(auth: AuthBearer, State(state): State<Arc<AppSt
         if emoji.is_empty() || (file_id.is_empty() && lottie_json.as_deref().unwrap_or("").trim().is_empty()) {
             return err_resp(StatusCode::BAD_REQUEST, "invalid_sticker", "Each sticker requires emoji and file_id or lottie_json");
         }
-        let mime_type = s
-            .get("mime_type")
-            .and_then(|v| v.as_str())
+        let mime_type = s.get("mime_type").and_then(|v| v.as_str())
             .unwrap_or(if is_video { "video/webm" } else if is_animated { "application/x-tgsticker" } else { "image/webp" })
             .to_string();
         let width = s.get("width").and_then(|v| v.as_u64()).unwrap_or(512) as u32;
@@ -76,10 +74,8 @@ pub async fn stickers_install(auth: AuthBearer, State(state): State<Arc<AppState
     let install = if body.is_empty() {
         true
     } else {
-        serde_json::from_slice::<Value>(&body)
-            .ok()
-            .and_then(|v| v.get("install").or_else(|| v.get("installed")).and_then(|b| b.as_bool()))
-            .unwrap_or(true)
+        serde_json::from_slice::<Value>(&body).ok()
+            .and_then(|v| v.get("install").or_else(|| v.get("installed")).and_then(|b| b.as_bool())).unwrap_or(true)
     };
     match state.db.install_sticker_set(auth.user_id, &set_id, install) {
         Ok(true) => (StatusCode::OK, Json(json!({ "set_id": set_id, "installed": install, "success": true }))).into_response(),
@@ -91,9 +87,7 @@ pub async fn stickers_install(auth: AuthBearer, State(state): State<Arc<AppState
 pub async fn gifs_create(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
     let file_id = payload.get("file_id").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
-    if file_id.is_empty() {
-        return err_resp(StatusCode::BAD_REQUEST, "missing_file_id", "file_id is required");
-    }
+    if file_id.is_empty() { return err_resp(StatusCode::BAD_REQUEST, "missing_file_id", "file_id is required"); }
     if !state.db.user_can_access_media(auth.user_id, file_id).unwrap_or(false) {
         return err_resp(StatusCode::FORBIDDEN, "forbidden", "You do not have access to the referenced GIF media");
     }
@@ -138,13 +132,7 @@ fn extract_u64_array(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Vec
     let mut out = Vec::new();
     for key in keys {
         if let Some(arr) = obj.get(*key).and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(id) = item.as_u64() {
-                    if !out.contains(&id) {
-                        out.push(id);
-                    }
-                }
-            }
+            for item in arr { if let Some(id) = item.as_u64() { if !out.contains(&id) { out.push(id); } } }
         }
     }
     out
@@ -176,74 +164,39 @@ pub async fn stories_create(auth: AuthBearer, State(state): State<Arc<AppState>>
     let media_type = payload.get("media_type").and_then(|v| v.as_str()).unwrap_or("photo");
     let caption = payload.get("caption").and_then(|v| v.as_str());
 
-    let mut allow_ids = payload
-        .as_object()
-        .map(|obj| {
-            extract_u64_array(
-                obj,
-                &["allow_user_ids", "allowed_user_ids", "selected_user_ids", "close_friend_ids"],
-            )
-        })
-        .unwrap_or_default();
-    let mut deny_ids = payload
-        .as_object()
-        .map(|obj| extract_u64_array(obj, &["deny_user_ids", "excluded_user_ids"]))
+    let mut allow_ids = payload.as_object().map(|obj| {
+            extract_u64_array(obj, &["allow_user_ids", "allowed_user_ids", "selected_user_ids", "close_friend_ids"])
+        }).unwrap_or_default();
+    let mut deny_ids = payload.as_object().map(|obj| extract_u64_array(obj, &["deny_user_ids", "excluded_user_ids"]))
         .unwrap_or_default();
 
     let (mode_str, had_obj) = match payload.get("privacy") {
         None | Some(Value::Null) => ("contacts", false),
         Some(Value::String(s)) => match normalize_story_privacy_mode(s) {
             Some(m) => (m, false),
-            None => {
-                return err_resp(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_privacy",
-                    "Unknown story privacy mode",
-                )
-            }
+            None => { return err_resp(StatusCode::BAD_REQUEST, "invalid_privacy", "Unknown story privacy mode",) }
         },
         Some(Value::Object(obj)) => {
-            let raw_mode = obj
-                .get("mode")
-                .and_then(|v| v.as_str())
-                .unwrap_or("contacts");
+            let raw_mode = obj.get("mode").and_then(|v| v.as_str()).unwrap_or("contacts");
             let Some(m) = normalize_story_privacy_mode(raw_mode) else {
-                return err_resp(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_privacy",
-                    "Unknown story privacy mode",
-                );
+                return err_resp(StatusCode::BAD_REQUEST, "invalid_privacy", "Unknown story privacy mode");
             };
             for id in extract_u64_array(
                 obj,
                 &["allow_user_ids", "allowed_user_ids", "selected_user_ids", "close_friend_ids"],
-            ) {
-                if !allow_ids.contains(&id) {
-                    allow_ids.push(id);
-                }
-            }
+            ) { if !allow_ids.contains(&id) { allow_ids.push(id); } }
             for id in extract_u64_array(obj, &["deny_user_ids", "excluded_user_ids"]) {
-                if !deny_ids.contains(&id) {
-                    deny_ids.push(id);
-                }
+                if !deny_ids.contains(&id) { deny_ids.push(id); }
             }
             (m, true)
         }
         Some(_) => {
-            return err_resp(
-                StatusCode::BAD_REQUEST,
-                "invalid_privacy",
-                "privacy must be a string or object",
-            )
+            return err_resp(StatusCode::BAD_REQUEST, "invalid_privacy", "privacy must be a string or object")
         }
     };
 
     let privacy_storage = if had_obj || !allow_ids.is_empty() || !deny_ids.is_empty() {
-        serde_json::to_string(&json!({
-            "mode": mode_str,
-            "allow_user_ids": allow_ids,
-            "deny_user_ids": deny_ids,
-        }))
+        serde_json::to_string(&json!({ "mode": mode_str, "allow_user_ids": allow_ids, "deny_user_ids": deny_ids, }))
         .unwrap_or_else(|_| mode_str.to_string())
     } else {
         mode_str.to_string()
@@ -256,28 +209,16 @@ pub async fn stories_create(auth: AuthBearer, State(state): State<Arc<AppState>>
             recipients.insert(auth.user_id.0);
             if let Ok(contacts) = state.db.list_contacts(auth.user_id) {
                 for c in contacts {
-                    if state
-                        .db
-                        .can_viewer_see_story(&story.story_id, UserId(c.user_id))
-                        .unwrap_or(false)
-                    {
-                        recipients.insert(c.user_id);
-                    }
+                    if state.db.can_viewer_see_story(&story.story_id, UserId(c.user_id)).unwrap_or(false)
+                    { recipients.insert(c.user_id); }
                 }
             }
             for uid in allow_ids {
-                if state
-                    .db
-                    .can_viewer_see_story(&story.story_id, UserId(uid))
-                    .unwrap_or(false)
-                {
-                    recipients.insert(uid);
-                }
+                if state.db.can_viewer_see_story(&story.story_id, UserId(uid)).unwrap_or(false)
+                { recipients.insert(uid); }
             }
             let frame = WsServerFrame::Update(UpdateEvent::StoryUpdated { story: story.clone() });
-            for uid in recipients {
-                state.gateway_hub.broadcast_to_user(UserId(uid), frame.clone());
-            }
+            for uid in recipients { state.gateway_hub.broadcast_to_user(UserId(uid), frame.clone()); }
             (StatusCode::CREATED, Json(story)).into_response()
         }
         Err(e) => map_telegram_err(e),
@@ -312,9 +253,7 @@ pub async fn stories_delete(auth: AuthBearer, State(state): State<Arc<AppState>>
             let frame = WsServerFrame::Update(UpdateEvent::StoryUpdated { story: deleted_sentinel });
             state.gateway_hub.broadcast_to_user(auth.user_id, frame.clone());
             if let Ok(contacts) = state.db.list_contacts(auth.user_id) {
-                for c in contacts {
-                    state.gateway_hub.broadcast_to_user(UserId(c.user_id), frame.clone());
-                }
+                for c in contacts { state.gateway_hub.broadcast_to_user(UserId(c.user_id), frame.clone()); }
             }
             (StatusCode::OK, Json(json!({ "deleted": true, "story_id": story_id }))).into_response()
         }
@@ -339,22 +278,12 @@ async fn resolve_call_peer_from_chat(
     let members = state.db.get_chat_members(chat_id).unwrap_or_default();
     let mut peer_candidates = Vec::new();
     for member_id in members {
-        if member_id != caller_id {
-            if let Ok(Some(u)) = state.db.get_user(member_id) {
-                peer_candidates.push(u);
-            }
-        }
+        if member_id != caller_id { if let Ok(Some(u)) = state.db.get_user(member_id) { peer_candidates.push(u); } }
     }
     if peer_candidates.is_empty() && crate::server::is_welcome_bot_chat(chat_id) {
-        if let Ok(Some(bot)) = state.db.get_user(UserId(777_000)) {
-            peer_candidates.push(bot);
-        }
+        if let Ok(Some(bot)) = state.db.get_user(UserId(777_000)) { peer_candidates.push(bot); }
     }
-    let peer = peer_candidates
-        .iter()
-        .find(|u| u.is_bot)
-        .cloned()
-        .or_else(|| peer_candidates.into_iter().next())
+    let peer = peer_candidates.iter().find(|u| u.is_bot).cloned().or_else(|| peer_candidates.into_iter().next())
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "user_not_found", "Callee user not found"))?;
     Ok((peer, chat))
 }
@@ -375,18 +304,12 @@ pub async fn calls_invite(auth: AuthBearer, State(state): State<Arc<AppState>>, 
             if let Some(cand_cid) = i64::try_from(req.callee_id).ok().filter(|_| req.callee_id > 0) {
                 if let Ok(Some(_)) = state.db.get_chat(ChatId(cand_cid)) {
                     match resolve_call_peer_from_chat(&state, auth.user_id, ChatId(cand_cid)).await {
-                        Ok((peer, chat)) => {
-                            resolved_chat = Some(chat);
-                            peer
-                        }
+                        Ok((peer, chat)) => { resolved_chat = Some(chat); peer }
                         Err(resp) => return resp,
                     }
                 } else if let Some(explicit_cid) = req.chat_id {
                     match resolve_call_peer_from_chat(&state, auth.user_id, ChatId(explicit_cid)).await {
-                        Ok((peer, chat)) => {
-                            resolved_chat = Some(chat);
-                            peer
-                        }
+                        Ok((peer, chat)) => { resolved_chat = Some(chat); peer }
                         Err(resp) => return resp,
                     }
                 } else {
@@ -394,10 +317,7 @@ pub async fn calls_invite(auth: AuthBearer, State(state): State<Arc<AppState>>, 
                 }
             } else if let Some(explicit_cid) = req.chat_id {
                 match resolve_call_peer_from_chat(&state, auth.user_id, ChatId(explicit_cid)).await {
-                    Ok((peer, chat)) => {
-                        resolved_chat = Some(chat);
-                        peer
-                    }
+                    Ok((peer, chat)) => { resolved_chat = Some(chat); peer }
                     Err(resp) => return resp,
                 }
             } else {
@@ -410,14 +330,8 @@ pub async fn calls_invite(auth: AuthBearer, State(state): State<Arc<AppState>>, 
     if target_user.user_id == auth.user_id {
         return err_resp(StatusCode::BAD_REQUEST, "invalid_callee", "Cannot call yourself");
     }
-    if state
-        .db
-        .is_user_blocked(target_user.user_id, auth.user_id)
-        .unwrap_or(false)
-        || state
-            .db
-            .is_user_blocked(auth.user_id, target_user.user_id)
-            .unwrap_or(false)
+    if state.db.is_user_blocked(target_user.user_id, auth.user_id).unwrap_or(false)
+        || state.db.is_user_blocked(auth.user_id, target_user.user_id).unwrap_or(false)
     {
         return err_resp(
             StatusCode::FORBIDDEN,
@@ -443,9 +357,7 @@ pub async fn calls_invite(auth: AuthBearer, State(state): State<Arc<AppState>>, 
 
     let resolved_chat_id = resolved_chat.as_ref().map(|c| c.chat_id).or(req.chat_id.map(ChatId));
     let is_ai_bot = target_user.is_bot
-        || resolved_chat
-            .as_ref()
-            .is_some_and(|c| c.chat_type == 4 || crate::server::is_welcome_bot_chat(c.chat_id));
+        || resolved_chat.as_ref().is_some_and(|c| c.chat_type == 4 || crate::server::is_welcome_bot_chat(c.chat_id));
 
     let call_id = format!("call_{}", Uuid::new_v4().simple());
     let now_ms = Utc::now().timestamp_millis();
@@ -461,31 +373,21 @@ pub async fn calls_invite(auth: AuthBearer, State(state): State<Arc<AppState>>, 
         started_at_ms: now_ms,
         ended_at_ms: None,
     };
-    if let Err(e) = state.db.save_call(&rec, resolved_chat_id) {
-        return map_telegram_err(e);
-    }
+    if let Err(e) = state.db.save_call(&rec, resolved_chat_id) { return map_telegram_err(e); }
 
     if is_ai_bot {
         let talk_session_id = format!("talk_{}_{}", auth.user_id.0, Uuid::new_v4().simple());
         let (talk_state, talk_generation, talk_signal_seq) = {
             let mut sessions = state.talk_sessions.write();
-            let coord = sessions
-                .entry(talk_session_id.clone())
+            let coord = sessions.entry(talk_session_id.clone())
                 .or_insert_with(gpui_telegram_agent::TalkCoordinator::new);
             coord.session_id = talk_session_id.clone();
             coord.generation = coord.generation.saturating_add(1);
             coord.signal_seq = coord.signal_seq.saturating_add(1);
             coord.state = gpui_telegram_agent::TalkSessionState::Listening;
-            (
-                coord.state,
-                coord.generation,
-                coord.signal_seq,
-            )
+            (coord.state, coord.generation, coord.signal_seq)
         };
-        state
-            .user_active_talk_sessions
-            .write()
-            .insert(auth.user_id, talk_session_id.clone());
+        state.user_active_talk_sessions.write().insert(auth.user_id, talk_session_id.clone());
         let transcript_seed = json!([
             {
                 "role": "system",
@@ -498,13 +400,7 @@ pub async fn calls_invite(auth: AuthBearer, State(state): State<Arc<AppState>>, 
                 "started_at_ms": now_ms
             }
         ]);
-        let _ = state.db.upsert_talk_session(
-            &talk_session_id,
-            auth.user_id.0,
-            "listening",
-            &transcript_seed,
-            now_ms,
-        );
+        let _ = state.db.upsert_talk_session(&talk_session_id, auth.user_id.0, "listening", &transcript_seed, now_ms);
         let tap_chat = resolved_chat_id.unwrap_or(ChatId(target_user.user_id.0 as i64));
         let ai_tap = Arc::new(gpui_telegram_webrtc::media::DefaultAiMediaTap::new(48_000, 1, 0.05));
         state.signaling_hub.join_sfu_room(tap_chat, auth.user_id);
@@ -539,8 +435,7 @@ pub async fn calls_invite(auth: AuthBearer, State(state): State<Arc<AppState>>, 
                 "talk_generation": talk_generation,
                 "talk_signal_seq": talk_signal_seq,
             })),
-        )
-            .into_response();
+        ).into_response();
     }
 
     let frame = SignalingFrame::Invite {
@@ -573,8 +468,7 @@ pub async fn calls_invite(auth: AuthBearer, State(state): State<Arc<AppState>>, 
             "ended_at_ms": Value::Null,
             "mode": "rtc",
         })),
-    )
-        .into_response()
+    ).into_response()
 }
 
 pub async fn calls_signal(auth: AuthBearer, State(state): State<Arc<AppState>>, Json(req): Json<CallSignalRequest>) -> Response {
@@ -646,59 +540,25 @@ pub async fn calls_signal(auth: AuthBearer, State(state): State<Arc<AppState>>, 
     (StatusCode::OK, Json(json!({ "call_id": req.call_id, "user_id": auth.user_id.0, "status": "relayed", "call": updated }))).into_response()
 }
 
-async fn apply_call_lifecycle_alias(
-    auth: AuthBearer,
-    state: Arc<AppState>,
-    body: Bytes,
-    action: &str,
-) -> Response {
-    let payload = match parse_json_object(&body) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let call_id = match payload
-        .get("call_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+async fn apply_call_lifecycle_alias(auth: AuthBearer, state: Arc<AppState>, body: Bytes, action: &str) -> Response {
+    let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r, };
+    let call_id = match payload.get("call_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
     {
         Some(id) => id.to_string(),
-        None => {
-            return err_resp(
-                StatusCode::BAD_REQUEST,
-                "invalid_payload",
-                "call_id is required",
-            );
-        }
+        None => { return err_resp(StatusCode::BAD_REQUEST, "invalid_payload", "call_id is required",); }
     };
-    let reason = payload
-        .get("reason")
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string);
+    let reason = payload.get("reason").and_then(|v| v.as_str()).map(ToString::to_string);
 
-    let updated = match state.db.apply_call_signal(
-        &call_id,
-        auth.user_id.0,
-        action,
-        Utc::now().timestamp_millis(),
-    ) {
+    let updated = match state.db.apply_call_signal(&call_id, auth.user_id.0, action, Utc::now().timestamp_millis(),) {
         Ok(CallSignalOutcome::Applied(c)) => c,
-        Ok(CallSignalOutcome::NotFound) => {
-            return err_resp(StatusCode::NOT_FOUND, "not_found", "Call not found");
-        }
-        Ok(CallSignalOutcome::Forbidden(msg)) => {
-            return err_resp(StatusCode::FORBIDDEN, "forbidden", msg);
-        }
-        Ok(CallSignalOutcome::Conflict { code, message }) => {
-            return err_resp(StatusCode::CONFLICT, code, message);
-        }
+        Ok(CallSignalOutcome::NotFound) => { return err_resp(StatusCode::NOT_FOUND, "not_found", "Call not found"); }
+        Ok(CallSignalOutcome::Forbidden(msg)) => { return err_resp(StatusCode::FORBIDDEN, "forbidden", msg); }
+        Ok(CallSignalOutcome::Conflict { code, message }) => { return err_resp(StatusCode::CONFLICT, code, message); }
         Err(e) => return map_telegram_err(e),
     };
 
     let frame = match action {
-        "accept" => SignalingFrame::Accept {
-            call_id: call_id.clone(),
-        },
+        "accept" => SignalingFrame::Accept { call_id: call_id.clone(), },
         _ => SignalingFrame::Hangup {
             call_id: call_id.clone(),
             reason: reason.clone().unwrap_or_else(|| action.to_string()),
@@ -739,27 +599,15 @@ async fn apply_call_lifecycle_alias(
     (StatusCode::OK, Json(updated)).into_response()
 }
 
-pub async fn calls_accept(
-    auth: AuthBearer,
-    State(state): State<Arc<AppState>>,
-    body: Bytes,
-) -> Response {
+pub async fn calls_accept(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     apply_call_lifecycle_alias(auth, state, body, "accept").await
 }
 
-pub async fn calls_decline(
-    auth: AuthBearer,
-    State(state): State<Arc<AppState>>,
-    body: Bytes,
-) -> Response {
+pub async fn calls_decline(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     apply_call_lifecycle_alias(auth, state, body, "decline").await
 }
 
-pub async fn calls_hangup(
-    auth: AuthBearer,
-    State(state): State<Arc<AppState>>,
-    body: Bytes,
-) -> Response {
+pub async fn calls_hangup(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     apply_call_lifecycle_alias(auth, state, body, "hangup").await
 }
 
@@ -787,10 +635,7 @@ pub async fn calls_rate(auth: AuthBearer, State(state): State<Arc<AppState>>, Pa
     }
 }
 
-pub async fn webrtc_turn_credentials_clean(
-    auth: AuthBearer,
-    State(state): State<Arc<AppState>>,
-) -> Response {
+pub async fn webrtc_turn_credentials_clean(auth: AuthBearer, State(state): State<Arc<AppState>>,) -> Response {
     if state.config.turn_enabled() {
         let mut uris = state.config.stun_urls.clone();
         uris.extend(state.config.turn_urls.iter().cloned());
@@ -807,8 +652,7 @@ pub async fn webrtc_turn_credentials_clean(
                 "ttl_seconds": 43200,
                 "expires_at": token.expires_at.to_rfc3339(),
             })),
-        )
-            .into_response()
+        ).into_response()
     } else {
         let uris = state.config.stun_urls.clone();
         (
@@ -822,7 +666,6 @@ pub async fn webrtc_turn_credentials_clean(
                 "ttl_seconds": 0,
                 "expires_at": Value::Null,
             })),
-        )
-            .into_response()
+        ).into_response()
     }
 }

@@ -16,7 +16,6 @@ mahayana-host-runtime = { path = "../../inherited/host" }
 mahayana-node-agent-coordinator = { path = "../../inherited/node-agent-coordinator" }
 fabushi-messaging-core = { path = "../../inherited/mahayana-messaging" }
 mahayana-host-protocol = { workspace = true }
-magpie_gateway = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }

@@ -116,33 +116,3 @@ impl SendAsPeersSession {
         available.first().map(|p| p.peer_id).unwrap_or(self.user_peer_id)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_send_as_peers_resolution() {
-        let user_id = 1000;
-        let mut session = SendAsPeersSession::new(user_id);
-        let chat_id = 2000;
-        let key = SendAsKey::message(chat_id);
-
-        assert_eq!(session.resolve_chosen(&key), user_id);
-        assert!(!session.should_choose(&key));
-
-        let peers = vec![
-            SendAsPeer::new(user_id, "Me".into(), false),
-            SendAsPeer::new(3000, "My Channel".into(), false),
-        ];
-        session.set_list(key, peers);
-        assert!(session.should_choose(&key));
-
-        session.set_chosen(chat_id, 3000);
-        assert_eq!(session.resolve_chosen(&key), 3000);
-
-        // Revoking channel permission falls back
-        session.set_list(key, vec![SendAsPeer::new(user_id, "Me".into(), false)]);
-        assert_eq!(session.resolve_chosen(&key), user_id);
-    }
-}

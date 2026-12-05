@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use gpui::{ObjectFit, ParentElement, Styled, StyledImage, div, img, px};
-use openbot_contracts::avatar::{
+use fabushi_ui_specs::contracts::avatar::{
     AvatarHue, AvatarMood, BloubShape, EngineShapeId, PlushState, PlushTransition,
 };
 use parking_lot::Mutex;

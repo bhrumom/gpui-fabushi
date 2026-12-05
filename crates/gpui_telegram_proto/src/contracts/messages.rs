@@ -3,9 +3,7 @@ use crate::cards::PollCard;
 pub use crate::message::{InlineKeyboardButton, ReplyMarkup};
 use crate::message::{MessageContent, MessageEntity, ReactionCount};
 
-fn is_false(v: &bool) -> bool {
-    !*v
-}
+fn is_false(v: &bool) -> bool { !*v }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct SendMessageHttpRequest {
@@ -131,9 +129,7 @@ pub struct ReactionHttpResponse {
 }
 
 impl ReactionHttpResponse {
-    pub fn has_authoritative_reactions(&self) -> bool {
-        self.reactions_authoritative
-    }
+    pub fn has_authoritative_reactions(&self) -> bool { self.reactions_authoritative }
 }
 
 impl From<ReactionHttpResponseWire> for ReactionHttpResponse {
@@ -141,10 +137,7 @@ impl From<ReactionHttpResponseWire> for ReactionHttpResponse {
         let (reactions, details, reactions_authoritative) = match (wire.reactions, wire.details) {
             (Some(rx), det) => (rx, det.unwrap_or_default(), true),
             (None, Some(det)) => {
-                let derived = det
-                    .iter()
-                    .map(|d| ReactionCount::new(d.emoji.clone(), d.count, d.chosen))
-                    .collect();
+                let derived = det.iter().map(|d| ReactionCount::new(d.emoji.clone(), d.count, d.chosen)).collect();
                 (derived, det, true)
             }
             (None, None) => (Vec::new(), Vec::new(), false),
@@ -182,9 +175,7 @@ pub struct CreatePollHttpRequest {
     pub client_nonce: Option<u64>,
 }
 
-fn default_true() -> bool {
-    true
-}
+fn default_true() -> bool { true }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VotePollHttpRequest {

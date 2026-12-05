@@ -4,11 +4,7 @@ use crate::db::auth_store::PhoneChallengeRecord;
 use crate::db::schema::UserRecord;
 use crate::routes::{err_resp, issue_persistent_session, map_telegram_err};
 use crate::server::AppState;
-use axum::{
-    extract::State,
-    http::StatusCode,
-    response::{IntoResponse, Json, Response},
-};
+use axum::{ extract::State, http::StatusCode, response::{IntoResponse, Json, Response}, };
 use chrono::Utc;
 use gpui_telegram_core::types::UserId;
 use gpui_telegram_proto::contracts::{
@@ -20,14 +16,9 @@ use serde_json::json;
 use std::sync::Arc;
 use uuid::Uuid;
 
-fn normalize_phone(raw: &str) -> String {
-    raw.trim().chars().filter(|c| c.is_ascii_digit() || *c == '+').collect()
-}
+fn normalize_phone(raw: &str) -> String { raw.trim().chars().filter(|c| c.is_ascii_digit() || *c == '+').collect() }
 
-pub async fn phone_send_code(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<PhoneSendCodeRequest>,
-) -> Response {
+pub async fn phone_send_code(State(state): State<Arc<AppState>>, Json(req): Json<PhoneSendCodeRequest>,) -> Response {
     let phone = normalize_phone(&req.phone);
     if phone.len() < 7 || phone.len() > 20 {
         return err_resp(StatusCode::BAD_REQUEST, "invalid_phone", "Valid phone number is required");
@@ -38,8 +29,7 @@ pub async fn phone_send_code(
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(json!({ "error": "rate_limited", "resend_after_ms": prev.cooldown_until_ms })),
-            )
-                .into_response();
+            ).into_response();
         }
     }
     let code = generate_verification_code();
@@ -57,14 +47,8 @@ pub async fn phone_send_code(
         expires_at_ms,
         created_at_ms: now_ms,
     };
-    if let Err(e) = state.db.save_phone_challenge(&rec) {
-        return map_telegram_err(e);
-    }
-    let debug_code = if state.config.should_expose_debug_otp() {
-        Some(code)
-    } else {
-        None
-    };
+    if let Err(e) = state.db.save_phone_challenge(&rec) { return map_telegram_err(e); }
+    let debug_code = if state.config.should_expose_debug_otp() { Some(code) } else { None };
     (
         StatusCode::OK,
         Json(PhoneSendCodeResponse {
@@ -75,14 +59,10 @@ pub async fn phone_send_code(
             resend_after_ms: cooldown_until_ms,
             debug_code,
         }),
-    )
-        .into_response()
+    ).into_response()
 }
 
-pub async fn phone_verify(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<PhoneVerifyRequest>,
-) -> Response {
+pub async fn phone_verify(State(state): State<Arc<AppState>>, Json(req): Json<PhoneVerifyRequest>,) -> Response {
     let phone = normalize_phone(&req.phone);
     if phone.is_empty() || req.code.trim().is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "invalid_request", "Phone and verification code required");
@@ -111,8 +91,7 @@ pub async fn phone_verify(
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "invalid_code", "attempts_left": left })),
-        )
-            .into_response();
+        ).into_response();
     }
     let _ = state.db.delete_phone_challenge(&challenge.challenge_id);
 
@@ -133,9 +112,7 @@ pub async fn phone_verify(
                 is_bot: false, is_verified: false, is_support: false, is_scam: false, is_fake: false,
                 profile_photo_file_id: None, account_generation: 1, created_at_ms: now_ms, updated_at_ms: now_ms,
             };
-            if let Err(e) = state.db.create_user(&new_u) {
-                return map_telegram_err(e);
-            }
+            if let Err(e) = state.db.create_user(&new_u) { return map_telegram_err(e); }
             new_u
         }
     };
@@ -146,8 +123,7 @@ pub async fn phone_verify(
             return (
                 StatusCode::OK,
                 Json(json!({ "requires_2fa": true, "challenge_token": challenge_token, "hint": status.hint })),
-            )
-                .into_response();
+            ).into_response();
         }
     }
     let dev = req.device_name.as_deref().unwrap_or("GPUI Desktop");
@@ -203,9 +179,7 @@ pub async fn two_factor_disable(
             return err_resp(StatusCode::UNAUTHORIZED, "invalid_current_password", "Current cloud password incorrect");
         }
     }
-    if let Err(e) = state.db.delete_two_factor_auth(auth.user_id) {
-        return map_telegram_err(e);
-    }
+    if let Err(e) = state.db.delete_two_factor_auth(auth.user_id) { return map_telegram_err(e); }
     (StatusCode::OK, Json(json!({ "has_password": false }))).into_response()
 }
 

@@ -23,14 +23,7 @@ impl CardActionButton {
         label: impl Into<String>,
         action_type: CardActionType,
         payload: impl Into<String>,
-    ) -> Self {
-        Self {
-            id: id.into(),
-            label: label.into(),
-            action_type,
-            payload: payload.into(),
-        }
-    }
+    ) -> Self { Self { id: id.into(), label: label.into(), action_type, payload: payload.into(), } }
 }
 
 fn deserialize_string_or_int<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -45,21 +38,13 @@ where
             formatter.write_str("a string or integer identifier")
         }
 
-        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-            Ok(v.to_string())
-        }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> { Ok(v.to_string()) }
 
-        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-            Ok(v)
-        }
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> { Ok(v) }
 
-        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
-            Ok(v.to_string())
-        }
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> { Ok(v.to_string()) }
 
-        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
-            Ok(v.to_string())
-        }
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> { Ok(v.to_string()) }
     }
     deserializer.deserialize_any(StringOrIntVisitor)
 }
@@ -80,13 +65,7 @@ pub struct TodoItem {
 
 impl TodoItem {
     pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            title: title.into(),
-            completed: false,
-            assignee: None,
-            completed_at_ms: None,
-        }
+        Self { id: id.into(), title: title.into(), completed: false, assignee: None, completed_at_ms: None, }
     }
 
     pub fn with_assignee(mut self, assignee: impl Into<String>) -> Self {
@@ -134,11 +113,7 @@ impl TodoCard {
     }
 
     pub fn completion_percentage(&self) -> f32 {
-        if self.items.is_empty() {
-            0.0
-        } else {
-            (self.completed_count as f32 / self.items.len() as f32) * 100.0
-        }
+        if self.items.is_empty() { 0.0 } else { (self.completed_count as f32 / self.items.len() as f32) * 100.0 }
     }
 
     pub fn toggle_item(&mut self, item_id: &str) -> bool {
@@ -157,25 +132,19 @@ impl TodoCard {
     }
 
     pub fn add_item(&mut self, item: TodoItem) {
-        if item.completed {
-            self.completed_count += 1;
-        }
+        if item.completed { self.completed_count += 1; }
         self.items.push(item);
     }
 
     pub fn remove_item(&mut self, item_id: &str) -> bool {
         if let Some(pos) = self.items.iter().position(|i| i.id == item_id) {
             let removed = self.items.remove(pos);
-            if removed.completed {
-                self.completed_count = self.completed_count.saturating_sub(1);
-            }
+            if removed.completed { self.completed_count = self.completed_count.saturating_sub(1); }
             true
         } else {
             false
         }
     }
 
-    pub fn add_action_button(&mut self, button: CardActionButton) {
-        self.action_buttons.push(button);
-    }
+    pub fn add_action_button(&mut self, button: CardActionButton) { self.action_buttons.push(button); }
 }

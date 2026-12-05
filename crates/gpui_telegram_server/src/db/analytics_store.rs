@@ -106,40 +106,29 @@ impl ServerDatabase {
             tx.execute(
                 "INSERT OR IGNORE INTO wallet_balances (user_id, stars_balance, ton_nano, updated_at_ms) VALUES (?1, 0, 0, ?2)",
                 params![user_id.0 as i64, now_ms],
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
-            let current: i64 = tx
-                .query_row(
+            ).map_err(|e| TelegramError::Database(e.to_string()))?;
+            let current: i64 = tx.query_row(
                     "SELECT stars_balance FROM wallet_balances WHERE user_id = ?1",
                     params![user_id.0 as i64],
                     |r| r.get(0),
-                )
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
             let withdraw_amt = amount_stars.unwrap_or(current);
             if withdraw_amt < MIN_WITHDRAW_STARS {
-                return Err(TelegramError::Validation(format!(
-                    "Minimum withdrawal is {} Stars",
-                    MIN_WITHDRAW_STARS
-                )));
+                return Err(TelegramError::Validation(format!("Minimum withdrawal is {} Stars", MIN_WITHDRAW_STARS)));
             }
             if current < withdraw_amt {
-                return Err(TelegramError::Validation(
-                    "Insufficient Stars balance for withdrawal".into(),
-                ));
+                return Err(TelegramError::Validation("Insufficient Stars balance for withdrawal".into(),));
             }
             let ton_credit = withdraw_amt.saturating_mul(TON_NANO_PER_STAR);
             tx.execute(
                 "UPDATE wallet_balances SET stars_balance = stars_balance - ?1, ton_nano = ton_nano + ?2, updated_at_ms = ?3 WHERE user_id = ?4",
                 params![withdraw_amt, ton_credit, now_ms, user_id.0 as i64],
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            ).map_err(|e| TelegramError::Database(e.to_string()))?;
             tx.execute(
                 "INSERT INTO wallet_transactions (tx_id, user_id, peer_user_id, kind, amount_stars, description, created_at_ms) VALUES (?1, ?2, NULL, 'withdraw', ?3, ?4, ?5)",
                 params![tx_id, user_id.0 as i64, -withdraw_amt, desc, now_ms],
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
-            let bal = tx
-                .query_row(
+            ).map_err(|e| TelegramError::Database(e.to_string()))?;
+            let bal = tx.query_row(
                     "SELECT user_id, stars_balance, ton_nano, updated_at_ms FROM wallet_balances WHERE user_id = ?1",
                     params![user_id.0 as i64],
                     |r| {
@@ -150,8 +139,7 @@ impl ServerDatabase {
                             updated_at_ms: r.get(3)?,
                         })
                     },
-                )
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
             let entry = WalletTransactionDto {
                 tx_id,
                 peer_user_id: None,
@@ -201,9 +189,6 @@ impl ServerDatabase {
         })
     }
 
-    pub fn export_chat_payload(&self, chat_id: ChatId, limit: u32) -> Result<Value> {
-        self.export_chat_payload_for_user(chat_id, None, limit)
-    }
 
     pub fn export_chat_payload_for_user(&self, chat_id: ChatId, viewer_id: Option<UserId>, limit: u32) -> Result<Value> {
         let chat = self.get_chat(chat_id)?.ok_or_else(|| TelegramError::NotFound("Chat not found".into()))?;
@@ -232,9 +217,7 @@ impl ServerDatabase {
             let mut stmt = conn
                 .prepare("SELECT chat_id FROM chat_members WHERE user_id = ?1 AND LOWER(TRIM(role)) NOT IN ('kicked', 'banned', 'left') UNION SELECT chat_id FROM chats WHERE creator_id = ?1")
                 .map_db()?;
-            let rows = stmt
-                .query_map(params![user_id.0 as i64], |r| Ok(ChatId(r.get(0)?)))
-                .map_db()?;
+            let rows = stmt.query_map(params![user_id.0 as i64], |r| Ok(ChatId(r.get(0)?))).map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
     }
@@ -247,8 +230,7 @@ impl ServerDatabase {
             let mut stmt = conn
                 .prepare("SELECT message_id, chat_id, sender_id, date_ms, content_json, media_type FROM messages WHERE deleted_at_ms IS NULL AND content_json NOT LIKE '%\"type\":\"Encrypted\"%' ORDER BY date_ms DESC LIMIT ?1")
                 .map_db()?;
-            let rows = stmt
-                .query_map(params![limit as i64], |r| {
+            let rows = stmt.query_map(params![limit as i64], |r| {
                     let mid: i64 = r.get(0)?;
                     let cid: i64 = r.get(1)?;
                     let sid: u64 = r.get::<_, i64>(2)? as u64;
@@ -256,40 +238,22 @@ impl ServerDatabase {
                     let raw: String = r.get(4)?;
                     let db_media_type: Option<String> = r.get(5)?;
                     let val: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-                    if val.get("type").and_then(|v| v.as_str()) == Some("Encrypted") {
-                        return Ok(None);
-                    }
+                    if val.get("type").and_then(|v| v.as_str()) == Some("Encrypted") { return Ok(None); }
                     let data = val.get("data");
-                    let text = val
-                        .get("text")
-                        .or_else(|| {
+                    let text = val.get("text").or_else(|| {
                             data.and_then(|d| {
-                                d.get("text")
-                                    .or_else(|| d.get("caption"))
-                                    .or_else(|| d.get("question"))
-                                    .or_else(|| d.get("title"))
-                                    .or_else(|| d.get("file_name"))
+                                d.get("text").or_else(|| d.get("caption")).or_else(|| d.get("question"))
+                                    .or_else(|| d.get("title")).or_else(|| d.get("file_name"))
                             })
-                        })
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                        }).and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let media_type = db_media_type.or_else(|| {
-                        val.get("media_type")
-                            .or_else(|| val.get("type"))
-                            .and_then(|v| v.as_str())
-                            .filter(|t| *t != "Text")
-                            .map(|t| t.to_ascii_lowercase())
+                        val.get("media_type").or_else(|| val.get("type")).and_then(|v| v.as_str())
+                            .filter(|t| *t != "Text").map(|t| t.to_ascii_lowercase())
                     });
                     Ok(Some((mid, cid, sid, date_ms, text, media_type)))
-                })
-                .map_db()?;
+                }).map_db()?;
             let mut out = Vec::new();
-            for row in rows {
-                if let Some(entry) = row.map_db()? {
-                    out.push(entry);
-                }
-            }
+            for row in rows { if let Some(entry) = row.map_db()? { out.push(entry); } }
             Ok(out)
         })
     }

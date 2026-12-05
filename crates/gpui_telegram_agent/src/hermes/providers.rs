@@ -1,6 +1,6 @@
 use crate::computer::{parse_cloud_credentials_from_prompt, redact_cloud_secrets};
 use chrono::Utc;
-pub use magpie_gateway::{
+pub use fabushi_harness::gateway::{
     all_presets, discover_syncable_subscriptions_in_home, find_preset,
     is_cross_device_syncable_subscription, is_local_proxy_model_alias, is_loopback_server_url,
     parse_dotenv_providers, parse_magpie_import_link, parse_vertex_adc_credentials,
@@ -10,7 +10,7 @@ pub use magpie_gateway::{
     StreamingUnmasker, SubscriptionAccount, SubscriptionKind, SubscriptionRegistry,
     VertexAdcCredentials, VertexTokenManager,
 };
-use magpie_gateway::{
+use fabushi_harness::gateway::{
     build_gemini_generate_content_payload, discover_subscriptions_in_home, extract_jwt_exp_ms,
     is_cloudcode_pa_url, parse_gemini_response_json, parse_gemini_sse_data,
     parse_retry_after_header, resolve_anthropic_messages_url, resolve_gemini_endpoint_url,
@@ -21,8 +21,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -722,130 +720,73 @@ pub fn estimate_token_cost_usd(
         return 0.0;
     }
 
-    // (input_per_1m, cached_input_per_1m, cache_write_per_1m, output_per_1m)
-    let rates: Option<(f64, f64, f64, f64)> = if m.contains("claude-fable-5-1") || m.contains("claude-fable-5.1") {
-        Some((10.0, 0.25, 20.0, 50.0))
-    } else if m.contains("claude-fable-5") {
-        Some((10.0, 1.0, 20.0, 50.0))
-    } else if m.contains("claude-opus-5-5") || m.contains("claude-opus-5.5") {
-        Some((4.0, 0.20, 8.0, 20.0))
-    } else if m.contains("claude-opus-4-5")
-        || m.contains("claude-opus-4.5")
-        || m.contains("claude-opus-4-6")
-        || m.contains("claude-opus-4.6")
-        || m.contains("claude-opus-4-7")
-        || m.contains("claude-opus-4-8")
-        || m.contains("claude-opus-5")
-    {
-        Some((5.0, 0.50, 10.0, 25.0))
-    } else if m.contains("claude-opus") || m.contains("claude-4-opus") {
-        Some((15.0, 1.50, 18.75, 75.0))
-    } else if m.contains("claude-sonnet-5-5") || m.contains("claude-sonnet-5.5") {
-        Some((2.0, 0.10, 4.0, 10.0))
-    } else if m.contains("claude-sonnet-5") {
-        Some((2.0, 0.20, 4.0, 10.0))
-    } else if m.contains("claude-sonnet") || m.contains("claude-3-7-sonnet") || m.contains("claude-3-5-sonnet") {
-        Some((3.0, 0.30, 3.75, 15.0))
-    } else if m.contains("claude-haiku-5") {
-        Some((0.10, 0.01, 0.20, 0.50))
-    } else if m.contains("claude-haiku-4-5") || m.contains("claude-haiku-4.5") {
-        Some((1.0, 0.10, 2.00, 5.0))
-    } else if m.contains("claude-3-5-haiku") {
-        Some((0.80, 0.08, 1.00, 4.0))
-    } else if m.contains("claude-haiku") {
-        Some((0.25, 0.03, 0.30, 1.25))
-    } else if m.contains("gpt-6-astra") {
-        Some((10.0, 1.0, 12.5, 50.0))
-    } else if m.contains("gpt-6.2-astra") {
-        Some((8.0, 0.40, 10.0, 40.0))
-    } else if m.contains("gpt-6.2-sol") || m.contains("gpt-6.1-sol") {
-        Some((2.0, 0.10, 2.50, 10.0))
-    } else if m.contains("gpt-6-sol") {
-        Some((2.0, 0.20, 2.50, 10.0))
-    } else if m.contains("gpt-6.1-terra") {
-        Some((1.0, 0.05, 1.25, 5.0))
-    } else if m.contains("gpt-6-luna") {
-        Some((0.10, 0.01, 0.125, 0.50))
-    } else if m.contains("gpt-5.6-sol") {
-        Some((4.0, 0.40, 5.0, 20.0))
-    } else if m.contains("gpt-5.6-terra") {
-        Some((2.0, 0.20, 2.50, 12.0))
-    } else if m.contains("gpt-5.6-luna") {
-        Some((0.20, 0.02, 0.25, 1.20))
-    } else if m.contains("gpt-5.5") {
-        Some((5.0, 0.50, 5.0, 30.0))
-    } else if m.contains("gpt-5-nano") {
-        Some((0.05, 0.005, 0.0, 0.40))
-    } else if m.contains("gpt-5-mini") {
-        Some((0.25, 0.025, 0.0, 2.00))
-    } else if m.contains("gpt-5.4") || m.contains("gpt-5.3") || m.contains("gpt-5.2") || m.contains("gpt-5-pro") {
-        Some((2.50, 0.25, 0.0, 15.0))
-    } else if m.contains("gpt-5") {
-        Some((1.25, 0.125, 0.0, 10.0))
-    } else if m.contains("gpt-4.1-nano") {
-        Some((0.10, 0.025, 0.0, 0.40))
-    } else if m.contains("gpt-4.1-mini") {
-        Some((0.40, 0.10, 0.0, 1.60))
-    } else if m.contains("gpt-4.1") {
+    // (needles_any, input_per_1m, cached_input_per_1m, cache_write_per_1m, output_per_1m)
+    const RATE_TABLE: &[(&[&str], (f64, f64, f64, f64))] = &[
+        (&["claude-fable-5-1", "claude-fable-5.1"], (10.0, 0.25, 20.0, 50.0)),
+        (&["claude-fable-5"], (10.0, 1.0, 20.0, 50.0)),
+        (&["claude-opus-5-5", "claude-opus-5.5"], (4.0, 0.20, 8.0, 20.0)),
+        (&["claude-opus-4-5", "claude-opus-4.5", "claude-opus-4-6", "claude-opus-4.6", "claude-opus-4-7", "claude-opus-4-8", "claude-opus-5"], (5.0, 0.50, 10.0, 25.0)),
+        (&["claude-opus", "claude-4-opus"], (15.0, 1.50, 18.75, 75.0)),
+        (&["claude-sonnet-5-5", "claude-sonnet-5.5"], (2.0, 0.10, 4.0, 10.0)),
+        (&["claude-sonnet-5"], (2.0, 0.20, 4.0, 10.0)),
+        (&["claude-sonnet", "claude-3-7-sonnet", "claude-3-5-sonnet"], (3.0, 0.30, 3.75, 15.0)),
+        (&["claude-haiku-5"], (0.10, 0.01, 0.20, 0.50)),
+        (&["claude-haiku-4-5", "claude-haiku-4.5"], (1.0, 0.10, 2.00, 5.0)),
+        (&["claude-3-5-haiku"], (0.80, 0.08, 1.00, 4.0)),
+        (&["claude-haiku"], (0.25, 0.03, 0.30, 1.25)),
+        (&["gpt-6-astra"], (10.0, 1.0, 12.5, 50.0)),
+        (&["gpt-6.2-astra"], (8.0, 0.40, 10.0, 40.0)),
+        (&["gpt-6.2-sol", "gpt-6.1-sol"], (2.0, 0.10, 2.50, 10.0)),
+        (&["gpt-6-sol"], (2.0, 0.20, 2.50, 10.0)),
+        (&["gpt-6.1-terra"], (1.0, 0.05, 1.25, 5.0)),
+        (&["gpt-6-luna"], (0.10, 0.01, 0.125, 0.50)),
+        (&["gpt-5.6-sol"], (4.0, 0.40, 5.0, 20.0)),
+        (&["gpt-5.6-terra"], (2.0, 0.20, 2.50, 12.0)),
+        (&["gpt-5.6-luna"], (0.20, 0.02, 0.25, 1.20)),
+        (&["gpt-5.5"], (5.0, 0.50, 5.0, 30.0)),
+        (&["gpt-5-nano"], (0.05, 0.005, 0.0, 0.40)),
+        (&["gpt-5-mini"], (0.25, 0.025, 0.0, 2.00)),
+        (&["gpt-5.4", "gpt-5.3", "gpt-5.2", "gpt-5-pro"], (2.50, 0.25, 0.0, 15.0)),
+        (&["gpt-5"], (1.25, 0.125, 0.0, 10.0)),
+        (&["gpt-4.1-nano"], (0.10, 0.025, 0.0, 0.40)),
+        (&["gpt-4.1-mini"], (0.40, 0.10, 0.0, 1.60)),
+        (&["gpt-4.1"], (2.00, 0.50, 0.0, 8.00)),
+        (&["gpt-4o-mini"], (0.15, 0.075, 0.0, 0.60)),
+        (&["gpt-4o"], (2.50, 1.25, 0.0, 10.0)),
+        (&["codex-mini"], (1.50, 0.375, 0.0, 6.00)),
+        (&["o3-mini", "o4-mini"], (1.10, 0.275, 0.0, 4.40)),
+        (&["o1-mini"], (1.10, 0.55, 0.0, 4.40)),
+        (&["grok-build"], (1.0, 0.20, 0.0, 2.0)),
+        (&["grok-4.6", "grok-4.7"], (2.0, 0.50, 0.0, 6.0)),
+        (&["grok-3-mini", "grok-4-fast", "grok-code-fast"], (0.30, 0.075, 0.0, 0.50)),
+        (&["grok"], (3.00, 0.75, 0.0, 15.0)),
+        (&["gemini-4-neon"], (3.0, 0.15, 0.0, 15.0)),
+        (&["gemini-4-argon", "gemini-4-carbon"], (2.0, 0.10, 0.0, 10.0)),
+        (&["gemini-4-hydrogen"], (1.50, 0.075, 0.0, 7.50)),
+        (&["gemini-3.8-flash"], (0.75, 0.075, 0.0, 3.75)),
+        (&["gemini-2.5-pro", "gemini-3-pro", "gemini-3.1-pro", "gemini-1.5-pro"], (1.25, 0.3125, 0.0, 10.0)),
+        (&["gemini-2.5-flash-lite", "gemini-2.0-flash-lite"], (0.10, 0.025, 0.0, 0.40)),
+        (&["gemini-2.5-flash", "gemini-3-flash"], (0.30, 0.075, 0.0, 2.50)),
+        (&["deepseek-reasoner", "deepseek-r1"], (0.55, 0.14, 0.0, 2.19)),
+        (&["deepseek"], (0.27, 0.07, 0.0, 1.10)),
+        (&["qwen3-coder", "qwen-max"], (1.20, 0.30, 0.0, 6.00)),
+        (&["qwen"], (0.30, 0.08, 0.0, 1.20)),
+        (&["kimi", "moonshot"], (0.60, 0.15, 0.0, 2.50)),
+        (&["glm"], (0.50, 0.12, 0.0, 2.00)),
+        (&["minimax"], (0.30, 0.08, 0.0, 1.20)),
+        (&["mistral-large"], (2.00, 0.50, 0.0, 6.00)),
+        (&["mistral", "codestral"], (0.30, 0.08, 0.0, 0.90)),
+    ];
+    let rates: Option<(f64, f64, f64, f64)> = if m.starts_with("o3") && !m.contains("o3-mini") {
         Some((2.00, 0.50, 0.0, 8.00))
-    } else if m.contains("gpt-4o-mini") {
-        Some((0.15, 0.075, 0.0, 0.60))
-    } else if m.contains("gpt-4o") {
-        Some((2.50, 1.25, 0.0, 10.0))
-    } else if m.contains("codex-mini") {
-        Some((1.50, 0.375, 0.0, 6.00))
-    } else if m.contains("o3-mini") || m.contains("o4-mini") {
-        Some((1.10, 0.275, 0.0, 4.40))
-    } else if m.starts_with("o3") {
-        Some((2.00, 0.50, 0.0, 8.00))
-    } else if m.contains("o1-mini") {
-        Some((1.10, 0.55, 0.0, 4.40))
-    } else if m.starts_with("o1") {
+    } else if m.starts_with("o1") && !m.contains("o1-mini") {
         Some((15.0, 7.50, 0.0, 60.0))
-    } else if m.contains("grok-build") {
-        Some((1.0, 0.20, 0.0, 2.0))
-    } else if m.contains("grok-4.6") || m.contains("grok-4.7") {
-        Some((2.0, 0.50, 0.0, 6.0))
-    } else if m.contains("grok-3-mini") || m.contains("grok-4-fast") || m.contains("grok-code-fast") {
-        Some((0.30, 0.075, 0.0, 0.50))
-    } else if m.contains("grok") {
-        Some((3.00, 0.75, 0.0, 15.0))
-    } else if m.contains("gemini-4-neon") {
-        Some((3.0, 0.15, 0.0, 15.0))
-    } else if m.contains("gemini-4-argon") || m.contains("gemini-4-carbon") {
-        Some((2.0, 0.10, 0.0, 10.0))
-    } else if m.contains("gemini-4-hydrogen") {
-        Some((1.50, 0.075, 0.0, 7.50))
-    } else if m.contains("gemini-3.8-flash") {
-        Some((0.75, 0.075, 0.0, 3.75))
-    } else if m.contains("gemini-2.5-pro") || m.contains("gemini-3-pro") || m.contains("gemini-3.1-pro") || m.contains("gemini-1.5-pro") {
-        Some((1.25, 0.3125, 0.0, 10.0))
-    } else if m.contains("gemini-2.5-flash-lite") || m.contains("gemini-2.0-flash-lite") {
-        Some((0.10, 0.025, 0.0, 0.40))
-    } else if m.contains("gemini-2.5-flash") || m.contains("gemini-3-flash") {
-        Some((0.30, 0.075, 0.0, 2.50))
-    } else if m.contains("gemini") && m.contains("flash") {
-        Some((0.10, 0.025, 0.0, 0.40))
-    } else if m.contains("deepseek-reasoner") || m.contains("deepseek-r1") {
-        Some((0.55, 0.14, 0.0, 2.19))
-    } else if m.contains("deepseek") {
-        Some((0.27, 0.07, 0.0, 1.10))
-    } else if m.contains("qwen3-coder") || m.contains("qwen-max") {
-        Some((1.20, 0.30, 0.0, 6.00))
-    } else if m.contains("qwen") {
-        Some((0.30, 0.08, 0.0, 1.20))
-    } else if m.contains("kimi") || m.contains("moonshot") {
-        Some((0.60, 0.15, 0.0, 2.50))
-    } else if m.contains("glm") {
-        Some((0.50, 0.12, 0.0, 2.00))
-    } else if m.contains("minimax") {
-        Some((0.30, 0.08, 0.0, 1.20))
-    } else if m.contains("mistral-large") {
-        Some((2.00, 0.50, 0.0, 6.00))
-    } else if m.contains("mistral") || m.contains("codestral") {
-        Some((0.30, 0.08, 0.0, 0.90))
     } else {
-        None
+        RATE_TABLE
+            .iter()
+            .find(|(keys, _)| keys.iter().any(|k| m.contains(k)))
+            .map(|(_, r)| *r)
+            .or_else(|| (m.contains("gemini") && m.contains("flash")).then_some((0.10, 0.025, 0.0, 0.40)))
     };
 
     let Some((in_rate, cached_rate, cache_write_rate, out_rate)) = rates else {
@@ -1718,7 +1659,7 @@ impl ProviderRouter {
 
         let http_client = Arc::new(std::sync::RwLock::new(Self::build_http_client()));
         let http_client_proxy_fp = Arc::new(std::sync::RwLock::new(
-            magpie_gateway::current_proxy_fingerprint(),
+            fabushi_harness::gateway::current_proxy_fingerprint(),
         ));
 
         Self {
@@ -1747,13 +1688,13 @@ impl ProviderRouter {
         }
     }
 
-    fn build_http_client_with_ip_preference(pref: magpie_gateway::IpPreference) -> reqwest::Client {
-        magpie_gateway::build_proxy_aware_http_client_builder_with_ip_preference(pref)
+    fn build_http_client_with_ip_preference(pref: fabushi_harness::gateway::IpPreference) -> reqwest::Client {
+        fabushi_harness::gateway::build_proxy_aware_http_client_builder_with_ip_preference(pref)
             .connect_timeout(Duration::from_secs(15))
             .user_agent("hermes-rust/1.0")
             .build()
             .unwrap_or_else(|_| {
-                magpie_gateway::build_proxy_aware_http_client_with_ip_preference(
+                fabushi_harness::gateway::build_proxy_aware_http_client_with_ip_preference(
                     pref,
                     Some(Duration::from_secs(15)),
                     None,
@@ -1762,14 +1703,14 @@ impl ProviderRouter {
     }
 
     fn build_http_client() -> reqwest::Client {
-        Self::build_http_client_with_ip_preference(magpie_gateway::default_ip_preference())
+        Self::build_http_client_with_ip_preference(fabushi_harness::gateway::default_ip_preference())
     }
 
     /// Returns a cloned handle to the current proxy-aware HTTP client, automatically rebuilding
     /// the connection pool whenever OS/app/shell proxy settings change at runtime (because
     /// `hyper-util` pools connections by destination authority rather than proxy URL).
     pub fn http_client(&self) -> reqwest::Client {
-        let current_fp = magpie_gateway::current_proxy_fingerprint();
+        let current_fp = fabushi_harness::gateway::current_proxy_fingerprint();
         let needs_rebuild = {
             let fp_guard = self
                 .http_client_proxy_fp
@@ -1800,7 +1741,7 @@ impl ProviderRouter {
         *self
             .http_client_proxy_fp
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = magpie_gateway::current_proxy_fingerprint();
+            .unwrap_or_else(|e| e.into_inner()) = fabushi_harness::gateway::current_proxy_fingerprint();
     }
 
     /// Clears transient per-seat cooldowns and circuit-breaker rests so previously cooled models
@@ -1808,14 +1749,14 @@ impl ProviderRouter {
     pub fn clear_route_cooldowns(&self) {
         let mut m = self.route_metrics.lock().unwrap_or_else(|e| e.into_inner());
         m.seats.clear();
-        m.circuit_breaker = magpie_gateway::CircuitBreaker::default();
+        m.circuit_breaker = fabushi_harness::gateway::CircuitBreaker::default();
     }
 
     /// Invalidates the OS system-proxy cache, rebuilds the HTTP client pool, and clears stale
     /// route cooldowns so proxy toggles (Clash/V2Ray/Surge/VPN) and "Refresh & Activate" take
     /// effect immediately without restarting the app.
     pub fn refresh_http_client(&self) {
-        magpie_gateway::invalidate_system_proxy_cache();
+        fabushi_harness::gateway::invalidate_system_proxy_cache();
         self.refresh_http_client_pool_only();
         self.clear_route_cooldowns();
     }
@@ -3970,7 +3911,7 @@ impl ProviderRouter {
             }
             if let Some(acc) = access_tok {
                 if let Some(exp_ms) = extract_jwt_exp_ms(&acc) {
-                    mgr.set_cached_token(magpie_gateway::CachedVertexToken {
+                    mgr.set_cached_token(fabushi_harness::gateway::CachedVertexToken {
                         access_token: acc,
                         expires_at_ms: exp_ms,
                     });
@@ -5196,7 +5137,7 @@ impl ProviderRouter {
             let should_retry_network = match &res {
                 Err(first_err) => {
                     !is_offline_test_mode()
-                        && !magpie_gateway::is_loopback_server_url(base_url)
+                        && !fabushi_harness::gateway::is_loopback_server_url(base_url)
                         && !first_err.to_string().contains(" (tried ")
                         && is_retryable_pre_response_network_error(first_err)
                 }
@@ -5209,14 +5150,14 @@ impl ProviderRouter {
                     .map(ToString::to_string)
                     .unwrap_or_default();
                 self.refresh_http_client();
-                let retry_http = if magpie_gateway::current_effective_proxy_config().is_empty() {
-                    let alt_pref = match magpie_gateway::default_ip_preference() {
-                        magpie_gateway::IpPreference::Ipv4First => {
-                            magpie_gateway::IpPreference::Ipv6First
+                let retry_http = if fabushi_harness::gateway::current_effective_proxy_config().is_empty() {
+                    let alt_pref = match fabushi_harness::gateway::default_ip_preference() {
+                        fabushi_harness::gateway::IpPreference::Ipv4First => {
+                            fabushi_harness::gateway::IpPreference::Ipv6First
                         }
-                        magpie_gateway::IpPreference::Ipv6First
-                        | magpie_gateway::IpPreference::System => {
-                            magpie_gateway::IpPreference::Ipv4First
+                        fabushi_harness::gateway::IpPreference::Ipv6First
+                        | fabushi_harness::gateway::IpPreference::System => {
+                            fabushi_harness::gateway::IpPreference::Ipv4First
                         }
                     };
                     Self::build_http_client_with_ip_preference(alt_pref)
@@ -5596,7 +5537,7 @@ impl ProviderRouter {
                 .map_err(|e| {
                     ProviderError::Transport(format!(
                         "Read Vertex body failed: {}",
-                        magpie_gateway::format_reqwest_error_chain(&e)
+                        fabushi_harness::gateway::format_reqwest_error_chain(&e)
                     ))
                 })?;
             let parsed = parse_gemini_response_json(&cfg.id, &wire_req.model, &body)
@@ -6369,48 +6310,10 @@ fn parse_codex_config_toml(raw: &str) -> CodexConfigData {
 }
 
 fn decode_base64_url(input: &str) -> Option<Vec<u8>> {
-    let mut vals = Vec::with_capacity(input.len());
-    for b in input.bytes() {
-        if b.is_ascii_whitespace() {
-            continue;
-        }
-        if b == b'=' {
-            break;
-        }
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return None,
-        };
-        vals.push(v);
-    }
-    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
-    let mut i = 0usize;
-    while i < vals.len() {
-        match vals.len() - i {
-            0 => break,
-            1 => return None,
-            2 => {
-                out.push((vals[i] << 2) | (vals[i + 1] >> 4));
-                break;
-            }
-            3 => {
-                out.push((vals[i] << 2) | (vals[i + 1] >> 4));
-                out.push(((vals[i + 1] & 0x0f) << 4) | (vals[i + 2] >> 2));
-                break;
-            }
-            _ => {
-                out.push((vals[i] << 2) | (vals[i + 1] >> 4));
-                out.push(((vals[i + 1] & 0x0f) << 4) | (vals[i + 2] >> 2));
-                out.push(((vals[i + 2] & 0x03) << 6) | vals[i + 3]);
-                i += 4;
-            }
-        }
-    }
-    Some(out)
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(input.trim().trim_end_matches('='))
+        .ok()
 }
 
 fn extract_jwt_auth_claims(token: &str) -> (Option<String>, Option<String>) {
@@ -6558,77 +6461,7 @@ fn derive_magpie_codex_url(url: &str) -> Option<String> {
     Some(format!("{scheme}://{authority}/backend-api/codex"))
 }
 
-fn parse_http_url_parts(url: &str) -> Option<(String, u16, String, String)> {
-    let rest = url.trim().strip_prefix("http://")?;
-    let (authority, path) = match rest.split_once('/') {
-        Some((auth, tail)) => (auth, format!("/{tail}")),
-        None => (rest, "/".to_string()),
-    };
-    if authority.is_empty() {
-        return None;
-    }
-    let (host, port) = if authority.starts_with('[') {
-        let close = authority.find(']')?;
-        let host_part = authority[1..close].to_string();
-        let after = &authority[close + 1..];
-        let port = if let Some(p) = after.strip_prefix(':') {
-            p.parse::<u16>().ok()?
-        } else if after.is_empty() {
-            80
-        } else {
-            return None;
-        };
-        (host_part, port)
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        if let Ok(parsed_port) = p.parse::<u16>() {
-            (h.to_string(), parsed_port)
-        } else {
-            (authority.to_string(), 80)
-        }
-    } else {
-        (authority.to_string(), 80)
-    };
-    Some((host, port, authority.to_string(), path))
-}
-
-fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
-    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-        return Some((pos, pos + 4));
-    }
-    if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
-        return Some((pos, pos + 2));
-    }
-    None
-}
-
 const MAX_SYNC_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
-
-fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut cursor = 0usize;
-    while cursor < raw.len() {
-        let rel_end = raw[cursor..].windows(2).position(|w| w == b"\r\n")?;
-        let size_end = cursor.checked_add(rel_end)?;
-        let size_line = std::str::from_utf8(&raw[cursor..size_end]).ok()?;
-        let hex_part = size_line.split(';').next()?.trim();
-        let size = usize::from_str_radix(hex_part, 16).ok()?;
-        cursor = size_end.checked_add(2)?;
-        if size == 0 {
-            return Some(out);
-        }
-        let chunk_end = cursor.checked_add(size)?;
-        let next_cursor = chunk_end.checked_add(2)?;
-        if raw.len() < next_cursor {
-            return None;
-        }
-        if out.len().checked_add(size)? > MAX_SYNC_HTTP_BODY_BYTES {
-            return None;
-        }
-        out.extend_from_slice(&raw[cursor..chunk_end]);
-        cursor = next_cursor;
-    }
-    None
-}
 
 fn shared_sync_https_runtime() -> Option<&'static (tokio::runtime::Runtime, reqwest::Client)> {
     static SHARED: std::sync::OnceLock<Option<(tokio::runtime::Runtime, reqwest::Client)>> =
@@ -6653,145 +6486,33 @@ fn shared_sync_https_runtime() -> Option<&'static (tokio::runtime::Runtime, reqw
 }
 
 fn http_get_json_sync(url: &str, headers: &[(String, String)], timeout: Duration) -> Option<Value> {
-    if url.starts_with("https://") {
-        let (rt, client) = shared_sync_https_runtime()?;
-        let client = client.clone();
-        let url_owned = url.to_string();
-        let headers_owned = headers.to_vec();
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        rt.handle().spawn(async move {
-            let res = async {
-                let mut req = client.get(&url_owned).timeout(timeout);
-                for (k, v) in headers_owned {
-                    req = req.header(k.as_str(), v.as_str());
-                }
-                let mut resp = req.send().await.ok()?;
-                if !resp.status().is_success() {
-                    return None;
-                }
-                let body = fabushi_harness::read_body_bounded(&mut resp, MAX_SYNC_HTTP_BODY_BYTES)
-                    .await
-                    .ok()?;
-                serde_json::from_slice::<Value>(&body).ok()
-            }
-            .await;
-            let _ = tx.send(res);
-        });
-        return rx.recv_timeout(timeout + Duration::from_secs(2)).ok().flatten();
-    }
-
-    let (host, port, authority, path) = parse_http_url_parts(url)?;
-    let addrs: Vec<_> = (host.as_str(), port).to_socket_addrs().ok()?.collect();
-    if addrs.is_empty() {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
         return None;
     }
-
-    let deadline = Instant::now() + timeout;
-    let mut stream_opt = None;
-    for addr in addrs {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        let rem = deadline.saturating_duration_since(now);
-        if let Ok(s) = TcpStream::connect_timeout(&addr, rem) {
-            stream_opt = Some(s);
-            break;
-        }
-    }
-    let mut stream = stream_opt?;
-    let rem = deadline.saturating_duration_since(Instant::now());
-    if rem.is_zero() {
-        return None;
-    }
-    let _ = stream.set_write_timeout(Some(rem));
-    let _ = stream.set_read_timeout(Some(rem));
-
-    let mut req_buf = format!(
-        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: application/json\r\nConnection: close\r\n"
-    );
-    for (k, v) in headers {
-        if !k.trim().is_empty() {
-            req_buf.push_str(&format!("{k}: {v}\r\n"));
-        }
-    }
-    req_buf.push_str("\r\n");
-    stream.write_all(req_buf.as_bytes()).ok()?;
-
-    let mut raw = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
-    let mut parsed_headers: Option<(u16, usize, Option<usize>, bool)> = None;
-
-    while Instant::now() < deadline {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            break;
-        }
-        let _ = stream.set_read_timeout(Some(rem.max(Duration::from_millis(25))));
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                raw.extend_from_slice(&chunk[..n]);
-                if parsed_headers.is_none() {
-                    if let Some((hdr_end, body_start)) = find_header_end(&raw) {
-                        let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
-                        let mut lines = hdr_str.lines();
-                        let status_line = lines.next().unwrap_or("");
-                        let status_code = status_line
-                            .split_whitespace()
-                            .nth(1)
-                            .and_then(|s| s.parse::<u16>().ok())
-                            .unwrap_or(0);
-                        if !(200..300).contains(&status_code) {
-                            return None;
-                        }
-                        let mut content_length = None;
-                        let mut is_chunked = false;
-                        for line in lines {
-                            if let Some((k, v)) = line.split_once(':') {
-                                let kl = k.trim().to_ascii_lowercase();
-                                let vl = v.trim().to_ascii_lowercase();
-                                if kl == "content-length" {
-                                    content_length = vl.parse::<usize>().ok();
-                                } else if kl == "transfer-encoding" && vl.contains("chunked") {
-                                    is_chunked = true;
-                                }
-                            }
-                        }
-                        parsed_headers = Some((status_code, body_start, content_length, is_chunked));
-                    }
-                }
-                if let Some((_, body_start, content_length, is_chunked)) = parsed_headers {
-                    let body = &raw[body_start..];
-                    if is_chunked {
-                        if let Some(decoded) = decode_chunked_body(body) {
-                            return serde_json::from_slice::<Value>(&decoded).ok();
-                        }
-                    } else if let Some(cl) = content_length {
-                        if body.len() >= cl {
-                            return serde_json::from_slice::<Value>(&body[..cl]).ok();
-                        }
-                    }
-                }
+    let (rt, client) = shared_sync_https_runtime()?;
+    let client = client.clone();
+    let url_owned = url.to_string();
+    let headers_owned = headers.to_vec();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    rt.handle().spawn(async move {
+        let res = async {
+            let mut req = client.get(&url_owned).timeout(timeout);
+            for (k, v) in headers_owned {
+                req = req.header(k.as_str(), v.as_str());
             }
-            Err(_) => break,
+            let mut resp = req.send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let body = fabushi_harness::read_body_bounded(&mut resp, MAX_SYNC_HTTP_BODY_BYTES)
+                .await
+                .ok()?;
+            serde_json::from_slice::<Value>(&body).ok()
         }
-    }
-
-    let (_, body_start, content_length, is_chunked) = parsed_headers?;
-    let body = &raw[body_start..];
-    if is_chunked {
-        let decoded = decode_chunked_body(body)?;
-        serde_json::from_slice::<Value>(&decoded).ok()
-    } else if let Some(cl) = content_length {
-        if body.len() >= cl {
-            serde_json::from_slice::<Value>(&body[..cl]).ok()
-        } else {
-            None
-        }
-    } else {
-        serde_json::from_slice::<Value>(body).ok()
-    }
+        .await;
+        let _ = tx.send(res);
+    });
+    rx.recv_timeout(timeout + Duration::from_secs(2)).ok().flatten()
 }
 
 fn parse_models_list_json(val: &Value) -> Vec<String> {
@@ -7381,19 +7102,13 @@ pub fn build_chat_completions_payload(req: &ProviderRequest) -> Value {
     let mut messages_json = Vec::new();
     let system_text = req.combined_system_prompt();
     if !system_text.is_empty() {
-        messages_json.push(json!({
-            "role": "system",
-            "content": system_text,
-        }));
+        messages_json.push(json!({"role": "system", "content": system_text, }));
     }
 
     for msg in &sanitized_messages {
         match msg.role {
             ProviderMessageRole::System => {
-                messages_json.push(json!({
-                    "role": "system",
-                    "content": msg.content,
-                }));
+                messages_json.push(json!({"role": "system", "content": msg.content, }));
             }
             ProviderMessageRole::User => {
                 let content_val = if !msg.images.is_empty() {
@@ -7402,12 +7117,7 @@ pub fn build_chat_completions_payload(req: &ProviderRequest) -> Value {
                         parts.push(json!({ "type": "text", "text": msg.content }));
                     }
                     for img in &msg.images {
-                        parts.push(json!({
-                            "type": "image_url",
-                            "image_url": {
-                                "url": format!("data:{};base64,{}", img.mime_type, img.data_base64)
-                            }
-                        }));
+                        parts.push(json!({"type": "image_url", "image_url": {"url": format!("data:{};base64,{}", img.mime_type, img.data_base64)}}));
                     }
                     Value::Array(parts)
                 } else {
@@ -7419,27 +7129,13 @@ pub fn build_chat_completions_payload(req: &ProviderRequest) -> Value {
                 }));
             }
             ProviderMessageRole::Assistant => {
-                let mut obj = json!({
-                    "role": "assistant",
-                    "content": if msg.content.is_empty() && !msg.tool_calls.is_empty() {
-                        Value::Null
-                    } else {
-                        Value::String(msg.content.clone())
-                    }
-                });
+                let mut obj = json!({"role": "assistant", "content": if msg.content.is_empty() && !msg.tool_calls.is_empty() {Value::Null} else {Value::String(msg.content.clone())}});
                 if !msg.tool_calls.is_empty() {
                     let tcs: Vec<Value> = msg
                         .tool_calls
                         .iter()
                         .map(|tc| {
-                            json!({
-                                "id": tc.id,
-                                "type": "function",
-                                "function": {
-                                    "name": tc.name,
-                                    "arguments": tc.arguments,
-                                }
-                            })
+                            json!({"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments, }})
                         })
                         .collect();
                     obj["tool_calls"] = Value::Array(tcs);
@@ -7447,10 +7143,7 @@ pub fn build_chat_completions_payload(req: &ProviderRequest) -> Value {
                 messages_json.push(obj);
             }
             ProviderMessageRole::Tool => {
-                let mut obj = json!({
-                    "role": "tool",
-                    "content": msg.content,
-                });
+                let mut obj = json!({"role": "tool", "content": msg.content, });
                 if let Some(id) = &msg.tool_call_id {
                     obj["tool_call_id"] = Value::String(id.clone());
                 }
@@ -7462,25 +7155,14 @@ pub fn build_chat_completions_payload(req: &ProviderRequest) -> Value {
         }
     }
 
-    let mut payload = json!({
-        "model": req.model,
-        "messages": messages_json,
-        "stream": req.stream,
-    });
+    let mut payload = json!({"model": req.model, "messages": messages_json, "stream": req.stream, });
 
     if !req.tools.is_empty() {
         payload["tools"] = Value::Array(
             req.tools
                 .iter()
                 .map(|t| {
-                    json!({
-                        "type": "function",
-                        "function": {
-                            "name": t.name,
-                            "description": t.description,
-                            "parameters": t.parameters,
-                        }
-                    })
+                    json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.parameters, }})
                 })
                 .collect(),
         );
@@ -7522,10 +7204,7 @@ pub fn build_codex_responses_payload(req: &ProviderRequest) -> Value {
                         parts.push(json!({ "type": "input_text", "text": msg.content }));
                     }
                     for img in &msg.images {
-                        parts.push(json!({
-                            "type": "input_image",
-                            "image_url": format!("data:{};base64,{}", img.mime_type, img.data_base64),
-                        }));
+                        parts.push(json!({"type": "input_image", "image_url": format!("data:{};base64,{}", img.mime_type, img.data_base64), }));
                     }
                     Value::Array(parts)
                 } else {
@@ -7539,11 +7218,7 @@ pub fn build_codex_responses_payload(req: &ProviderRequest) -> Value {
             }
             ProviderMessageRole::Assistant => {
                 if !msg.content.is_empty() {
-                    let mut item = json!({
-                        "type": "message",
-                        "role": "assistant",
-                        "content": msg.content,
-                    });
+                    let mut item = json!({"type": "message", "role": "assistant", "content": msg.content, });
                     if let Some(ref phase) = msg.phase {
                         if !phase.trim().is_empty() {
                             item["phase"] = Value::String(phase.clone());
@@ -7557,20 +7232,11 @@ pub fn build_codex_responses_payload(req: &ProviderRequest) -> Value {
                     } else {
                         tc.id.clone()
                     };
-                    input_items.push(json!({
-                        "type": "function_call",
-                        "call_id": call_id,
-                        "name": tc.name,
-                        "arguments": tc.arguments,
-                    }));
+                    input_items.push(json!({"type": "function_call", "call_id": call_id, "name": tc.name, "arguments": tc.arguments, }));
                 }
             }
             ProviderMessageRole::Tool => {
-                input_items.push(json!({
-                    "type": "function_call_output",
-                    "call_id": msg.tool_call_id.clone().unwrap_or_default(),
-                    "output": msg.content,
-                }));
+                input_items.push(json!({"type": "function_call_output", "call_id": msg.tool_call_id.clone().unwrap_or_default(), "output": msg.content, }));
             }
         }
     }
@@ -7581,16 +7247,7 @@ pub fn build_codex_responses_payload(req: &ProviderRequest) -> Value {
         _ => "medium",
     };
 
-    let mut payload = json!({
-        "model": req.model,
-        "input": input_items,
-        "stream": req.stream,
-        "store": false,
-        "reasoning": {
-            "effort": effort,
-            "summary": "auto",
-        },
-    });
+    let mut payload = json!({"model": req.model, "input": input_items, "stream": req.stream, "store": false, "reasoning": {"effort": effort, "summary": "auto", }, });
 
     let instructions = req.combined_system_prompt();
     if !instructions.is_empty() {
@@ -7602,12 +7259,7 @@ pub fn build_codex_responses_payload(req: &ProviderRequest) -> Value {
             req.tools
                 .iter()
                 .map(|t| {
-                    json!({
-                        "type": "function",
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.parameters,
-                    })
+                    json!({"type": "function", "name": t.name, "description": t.description, "parameters": t.parameters, })
                 })
                 .collect(),
         );
@@ -7630,10 +7282,7 @@ pub fn build_anthropic_messages_payload(req: &ProviderRequest) -> Value {
         if tier.text.trim().is_empty() {
             continue;
         }
-        let mut block = json!({
-            "type": "text",
-            "text": tier.text,
-        });
+        let mut block = json!({"type": "text", "text": tier.text, });
         if tier.cache_ephemeral || idx == 0 {
             block["cache_control"] = json!({ "type": "ephemeral" });
         }
@@ -7645,29 +7294,16 @@ pub fn build_anthropic_messages_payload(req: &ProviderRequest) -> Value {
         match msg.role {
             ProviderMessageRole::System => {
                 if !msg.content.trim().is_empty() {
-                    system_blocks.push(json!({
-                        "type": "text",
-                        "text": msg.content,
-                    }));
+                    system_blocks.push(json!({"type": "text", "text": msg.content, }));
                 }
             }
             ProviderMessageRole::User => {
                 let mut blocks = Vec::new();
                 for img in &msg.images {
-                    blocks.push(json!({
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": img.mime_type,
-                            "data": img.data_base64,
-                        }
-                    }));
+                    blocks.push(json!({"type": "image", "source": {"type": "base64", "media_type": img.mime_type, "data": img.data_base64, }}));
                 }
                 if !msg.content.is_empty() || blocks.is_empty() {
-                    let mut block = json!({
-                        "type": "text",
-                        "text": msg.content,
-                    });
+                    let mut block = json!({"type": "text", "text": msg.content, });
                     if let Some(cc) = &msg.cache_control {
                         block["cache_control"] = json!({ "type": cc.cache_type });
                     }
@@ -7699,40 +7335,22 @@ pub fn build_anthropic_messages_payload(req: &ProviderRequest) -> Value {
                 let mut blocks = Vec::new();
                 if let Some(reasoning) = &msg.reasoning {
                     if !reasoning.trim().is_empty() {
-                        blocks.push(json!({
-                            "type": "thinking",
-                            "thinking": reasoning,
-                        }));
+                        blocks.push(json!({"type": "thinking", "thinking": reasoning, }));
                     }
                 }
                 if !msg.content.is_empty() {
-                    blocks.push(json!({
-                        "type": "text",
-                        "text": msg.content,
-                    }));
+                    blocks.push(json!({"type": "text", "text": msg.content, }));
                 }
                 for tc in &msg.tool_calls {
-                    blocks.push(json!({
-                        "type": "tool_use",
-                        "id": tc.id,
-                        "name": tc.name,
-                        "input": tc.arguments_json(),
-                    }));
+                    blocks.push(json!({"type": "tool_use", "id": tc.id, "name": tc.name, "input": tc.arguments_json(), }));
                 }
                 if blocks.is_empty() {
                     blocks.push(json!({ "type": "text", "text": "" }));
                 }
-                raw_messages.push(json!({
-                    "role": "assistant",
-                    "content": blocks,
-                }));
+                raw_messages.push(json!({"role": "assistant", "content": blocks, }));
             }
             ProviderMessageRole::Tool => {
-                let mut block = json!({
-                    "type": "tool_result",
-                    "tool_use_id": msg.tool_call_id.clone().unwrap_or_default(),
-                    "content": msg.content,
-                });
+                let mut block = json!({"type": "tool_result", "tool_use_id": msg.tool_call_id.clone().unwrap_or_default(), "content": msg.content, });
                 if let Some(cc) = &msg.cache_control {
                     block["cache_control"] = json!({ "type": cc.cache_type });
                 }
@@ -7771,12 +7389,7 @@ pub fn build_anthropic_messages_payload(req: &ProviderRequest) -> Value {
         }
     }
 
-    let mut payload = json!({
-        "model": req.model,
-        "max_tokens": req.max_tokens.unwrap_or(4096),
-        "messages": raw_messages,
-        "stream": req.stream,
-    });
+    let mut payload = json!({"model": req.model, "max_tokens": req.max_tokens.unwrap_or(4096), "messages": raw_messages, "stream": req.stream, });
 
     if !system_blocks.is_empty() {
         payload["system"] = Value::Array(system_blocks);
@@ -7787,11 +7400,7 @@ pub fn build_anthropic_messages_payload(req: &ProviderRequest) -> Value {
             req.tools
                 .iter()
                 .map(|t| {
-                    json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "input_schema": t.parameters,
-                    })
+                    json!({"name": t.name, "description": t.description, "input_schema": t.parameters, })
                 })
                 .collect(),
         );
@@ -7801,10 +7410,7 @@ pub fn build_anthropic_messages_payload(req: &ProviderRequest) -> Value {
     }
     if let Some(budget) = req.thinking_budget_tokens {
         if budget >= 1024 {
-            payload["thinking"] = json!({
-                "type": "enabled",
-                "budget_tokens": budget,
-            });
+            payload["thinking"] = json!({"type": "enabled", "budget_tokens": budget, });
         }
     }
 
@@ -7816,11 +7422,11 @@ pub fn build_anthropic_messages_payload(req: &ProviderRequest) -> Value {
 // ============================================================================
 
 fn format_provider_http_error(url: &str, err: &reqwest::Error) -> String {
-    let chain = magpie_gateway::format_reqwest_error_chain(err);
+    let chain = fabushi_harness::gateway::format_reqwest_error_chain(err);
     if chain.contains("for url (") {
         format!("HTTP request failed: {chain}")
     } else {
-        let safe_url = magpie_gateway::redact_url_query_secrets(url);
+        let safe_url = fabushi_harness::gateway::redact_url_query_secrets(url);
         format!("HTTP request to {safe_url} failed: {chain}")
     }
 }
@@ -7867,7 +7473,7 @@ async fn read_next_sse_chunk(
                 res.map_err(|e| {
                     ProviderError::Transport(format!(
                         "{context}: {}",
-                        magpie_gateway::format_reqwest_error_chain(&e)
+                        fabushi_harness::gateway::format_reqwest_error_chain(&e)
                     ))
                 })?
             }
@@ -7878,7 +7484,7 @@ async fn read_next_sse_chunk(
             .map_err(|e| {
                 ProviderError::Transport(format!(
                     "{context}: {}",
-                    magpie_gateway::format_reqwest_error_chain(&e)
+                    fabushi_harness::gateway::format_reqwest_error_chain(&e)
                 ))
             })?
     };
@@ -8129,7 +7735,7 @@ async fn send_provider_http_json_with_recovery(
 ) -> Result<reqwest::Response, ProviderError> {
     let body_bytes = serde_json::to_vec(payload)
         .map_err(|e| ProviderError::Protocol(format!("Failed to serialize provider payload: {e}")))?;
-    let safe_url = magpie_gateway::redact_url_query_secrets(url);
+    let safe_url = fabushi_harness::gateway::redact_url_query_secrets(url);
     let is_loopback = is_loopback_server_url(url);
     let offline_test = is_offline_test_mode();
     let parsed_url = reqwest::Url::parse(url).ok();
@@ -8146,7 +7752,7 @@ async fn send_provider_http_json_with_recovery(
 
     let (first_was_timeout, first_cause) = match first_attempt {
         Ok(Ok(resp)) => return Ok(resp),
-        Ok(Err(err)) => (false, magpie_gateway::format_reqwest_error_chain(&err)),
+        Ok(Err(err)) => (false, fabushi_harness::gateway::format_reqwest_error_chain(&err)),
         Err(_) => (true, "operation timed out".to_string()),
     };
 
@@ -8162,8 +7768,8 @@ async fn send_provider_http_json_with_recovery(
             r.refresh_http_client_pool_only();
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let fresh = magpie_gateway::build_http_client_for_route(
-            &magpie_gateway::ProxyRouteCandidate::Direct,
+        let fresh = fabushi_harness::gateway::build_http_client_for_route(
+            &fabushi_harness::gateway::ProxyRouteCandidate::Direct,
             Some(timeout.min(Duration::from_secs(5))),
             None,
             true,
@@ -8190,15 +7796,15 @@ async fn send_provider_http_json_with_recovery(
 
     // External provider transport failure: invalidate OS/PAC proxy cache, flush stale router pool,
     // and execute ordered multi-route recovery.
-    magpie_gateway::invalidate_system_proxy_cache();
+    fabushi_harness::gateway::invalidate_system_proxy_cache();
     if let Some(r) = router {
         r.refresh_http_client_pool_only();
     }
 
     let candidates = parsed_url
         .as_ref()
-        .map(magpie_gateway::resolve_proxy_route_candidates)
-        .unwrap_or_else(|| vec![magpie_gateway::ProxyRouteCandidate::Direct]);
+        .map(fabushi_harness::gateway::resolve_proxy_route_candidates)
+        .unwrap_or_else(|| vec![fabushi_harness::gateway::ProxyRouteCandidate::Direct]);
 
     send_provider_http_json_recovery_candidates(
         router,
@@ -8221,17 +7827,17 @@ async fn send_provider_http_json_recovery_candidates(
     headers: &reqwest::header::HeaderMap,
     body_bytes: Vec<u8>,
     timeout: Duration,
-    candidates: &[magpie_gateway::ProxyRouteCandidate],
+    candidates: &[fabushi_harness::gateway::ProxyRouteCandidate],
     initial_cause: String,
 ) -> Result<reqwest::Response, ProviderError> {
     let mut tried_labels: Vec<String> = Vec::new();
     let mut last_cause = initial_cause;
 
-    let default_pref = magpie_gateway::default_ip_preference();
+    let default_pref = fabushi_harness::gateway::default_ip_preference();
     let alt_pref = match default_pref {
-        magpie_gateway::IpPreference::Ipv4First => magpie_gateway::IpPreference::Ipv6First,
-        magpie_gateway::IpPreference::Ipv6First | magpie_gateway::IpPreference::System => {
-            magpie_gateway::IpPreference::Ipv4First
+        fabushi_harness::gateway::IpPreference::Ipv4First => fabushi_harness::gateway::IpPreference::Ipv6First,
+        fabushi_harness::gateway::IpPreference::Ipv6First | fabushi_harness::gateway::IpPreference::System => {
+            fabushi_harness::gateway::IpPreference::Ipv4First
         }
     };
 
@@ -8240,8 +7846,8 @@ async fn send_provider_http_json_recovery_candidates(
     // - Up to 3 distinct alternative routes (HTTP <-> SOCKS5h <-> login-shell proxy <-> Direct)
     // - If only Direct exists, retry once more with the alternate IP family (IPv4 <-> IPv6).
     let mut plan: Vec<(
-        magpie_gateway::ProxyRouteCandidate,
-        magpie_gateway::IpPreference,
+        fabushi_harness::gateway::ProxyRouteCandidate,
+        fabushi_harness::gateway::IpPreference,
         Duration,
     )> = Vec::new();
     for (idx, cand) in candidates.iter().take(4).enumerate() {
@@ -8250,7 +7856,7 @@ async fn send_provider_http_json_recovery_candidates(
         } else {
             Duration::from_millis(80)
         };
-        plan.push((cand.clone(), magpie_gateway::IpPreference::Ipv4First, backoff));
+        plan.push((cand.clone(), fabushi_harness::gateway::IpPreference::Ipv4First, backoff));
     }
     if plan.len() == 1 {
         plan.push((plan[0].0.clone(), alt_pref, Duration::from_millis(250)));
@@ -8276,7 +7882,7 @@ async fn send_provider_http_json_recovery_candidates(
         } else {
             timeout
         };
-        let retry_client = magpie_gateway::build_http_client_for_route_with_ip_preference(
+        let retry_client = fabushi_harness::gateway::build_http_client_for_route_with_ip_preference(
             &cand,
             ip_pref,
             Some(connect_timeout),
@@ -8297,7 +7903,7 @@ async fn send_provider_http_json_recovery_candidates(
         {
             Ok(Ok(resp)) => {
                 if let Some(pu) = parsed_url {
-                    magpie_gateway::note_working_route_for_url(pu, &cand);
+                    fabushi_harness::gateway::note_working_route_for_url(pu, &cand);
                 }
                 if is_alt_route {
                     if let Some(r) = router {
@@ -8305,7 +7911,7 @@ async fn send_provider_http_json_recovery_candidates(
                     }
                 }
                 tracing::info!(
-                    url = %magpie_gateway::redact_url_query_secrets(url),
+                    url = %fabushi_harness::gateway::redact_url_query_secrets(url),
                     route = %label,
                     retry_index = idx + 1,
                     "Provider HTTP transport recovered via fresh route"
@@ -8313,9 +7919,9 @@ async fn send_provider_http_json_recovery_candidates(
                 return Ok(resp);
             }
             Ok(Err(err)) => {
-                last_cause = magpie_gateway::format_reqwest_error_chain(&err);
+                last_cause = fabushi_harness::gateway::format_reqwest_error_chain(&err);
                 tracing::debug!(
-                    url = %magpie_gateway::redact_url_query_secrets(url),
+                    url = %fabushi_harness::gateway::redact_url_query_secrets(url),
                     route = %label,
                     retry_index = idx + 1,
                     error = %last_cause,
@@ -8325,7 +7931,7 @@ async fn send_provider_http_json_recovery_candidates(
             Err(_) => {
                 last_cause = "operation timed out".to_string();
                 tracing::debug!(
-                    url = %magpie_gateway::redact_url_query_secrets(url),
+                    url = %fabushi_harness::gateway::redact_url_query_secrets(url),
                     route = %label,
                     retry_index = idx + 1,
                     "Provider HTTP recovery attempt timed out"
@@ -8339,7 +7945,7 @@ async fn send_provider_http_json_recovery_candidates(
     } else {
         format!(" (tried {})", tried_labels.join(", "))
     };
-    let safe_url = magpie_gateway::redact_url_query_secrets(url);
+    let safe_url = fabushi_harness::gateway::redact_url_query_secrets(url);
     if last_cause.contains("for url (") {
         Err(ProviderError::Transport(format!(
             "HTTP request failed{route_suffix}: {last_cause}"
@@ -8405,7 +8011,7 @@ async fn execute_chat_completions(
             .map_err(|e| {
                 ProviderError::Transport(format!(
                     "Read body failed: {}",
-                    magpie_gateway::format_reqwest_error_chain(&e)
+                    fabushi_harness::gateway::format_reqwest_error_chain(&e)
                 ))
             })?;
         return parse_chat_completions_json(&cfg.id, &wire_req.model, &body);
@@ -9069,7 +8675,7 @@ async fn execute_codex_responses(
             .map_err(|e| {
                 ProviderError::Transport(format!(
                     "Read Codex body failed: {}",
-                    magpie_gateway::format_reqwest_error_chain(&e)
+                    fabushi_harness::gateway::format_reqwest_error_chain(&e)
                 ))
             })?;
         let parsed = parse_codex_responses_json(&cfg.id, &wire_req.model, &body)?;
@@ -9996,7 +9602,7 @@ async fn execute_anthropic_messages(
             .map_err(|e| {
                 ProviderError::Transport(format!(
                     "Read Anthropic body failed: {}",
-                    magpie_gateway::format_reqwest_error_chain(&e)
+                    fabushi_harness::gateway::format_reqwest_error_chain(&e)
                 ))
             })?;
         return parse_anthropic_messages_json(&cfg.id, &wire_req.model, &body);
@@ -10398,7 +10004,7 @@ fn provider_request_to_unified(req: &ProviderRequest) -> UnifiedRequest {
                 images: m
                     .images
                     .iter()
-                    .map(|img| magpie_gateway::UnifiedImageAttachment {
+                    .map(|img| fabushi_harness::gateway::UnifiedImageAttachment {
                         mime_type: img.mime_type.clone(),
                         data_base64: img.data_base64.clone(),
                         filename: img.filename.clone(),
@@ -10423,7 +10029,7 @@ fn provider_request_to_unified(req: &ProviderRequest) -> UnifiedRequest {
 }
 
 fn unified_to_provider_response(
-    parsed: magpie_gateway::UnifiedResponse,
+    parsed: fabushi_harness::gateway::UnifiedResponse,
     api_mode: ApiMode,
 ) -> ProviderResponse {
     ProviderResponse {
@@ -10612,7 +10218,7 @@ async fn execute_gemini_generate_content(
             .map_err(|e| {
                 ProviderError::Transport(format!(
                     "Read Gemini body failed: {}",
-                    magpie_gateway::format_reqwest_error_chain(&e)
+                    fabushi_harness::gateway::format_reqwest_error_chain(&e)
                 ))
             })?;
         let parsed = parse_gemini_response_json(&cfg.id, &wire_req.model, &body)
@@ -11832,16 +11438,6 @@ mod tests {
 
         let long_cjk = CredentialEntry::new("long", "法布施密钥测试令牌9876", "long");
         assert_eq!(long_cjk.masked_key(), "法布施密...9876");
-    }
-
-    #[test]
-    fn test_decode_chunked_body_rejects_overflow_and_oversized_payloads() {
-        assert_eq!(
-            decode_chunked_body(b"5\r\nhello\r\n0\r\n\r\n").as_deref(),
-            Some(b"hello".as_slice())
-        );
-        assert!(decode_chunked_body(b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n").is_none());
-        assert!(decode_chunked_body(b"500000\r\n").is_none());
     }
 
     #[test]

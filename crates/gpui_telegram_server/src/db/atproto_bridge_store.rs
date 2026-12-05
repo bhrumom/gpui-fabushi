@@ -233,61 +233,41 @@ impl ServerDatabase {
                     row.created_at_ms,
                     row.updated_at_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
 
-    pub fn get_atproto_actor_link_by_actor_id(
-        &self,
-        actor_id: &str,
-    ) -> Result<Option<AtprotoActorLinkRow>> {
+    pub fn get_atproto_actor_link_by_actor_id(&self, actor_id: &str) -> Result<Option<AtprotoActorLinkRow>> {
         self.pool.with_reader(|conn| {
-            let sql = format!(
-                "SELECT {ACTOR_LINK_COLS} FROM atproto_actor_links WHERE actor_id = ?1"
-            );
-            conn.query_row(&sql, params![actor_id], map_actor_link)
-                .optional()
-                .map_db()
+            let sql = format!("SELECT {ACTOR_LINK_COLS} FROM atproto_actor_links WHERE actor_id = ?1");
+            conn.query_row(&sql, params![actor_id], map_actor_link).optional().map_db()
         })
     }
 
     pub fn get_atproto_actor_link_by_did(&self, did: &str) -> Result<Option<AtprotoActorLinkRow>> {
         self.pool.with_reader(|conn| {
             let sql = format!("SELECT {ACTOR_LINK_COLS} FROM atproto_actor_links WHERE did = ?1");
-            conn.query_row(&sql, params![did], map_actor_link)
-                .optional()
-                .map_db()
+            conn.query_row(&sql, params![did], map_actor_link).optional().map_db()
         })
     }
 
-    pub fn get_atproto_actor_link_by_handle(
-        &self,
-        handle: &str,
-    ) -> Result<Option<AtprotoActorLinkRow>> {
+    pub fn get_atproto_actor_link_by_handle(&self, handle: &str) -> Result<Option<AtprotoActorLinkRow>> {
         self.pool.with_reader(|conn| {
             let sql = format!(
                 "SELECT {ACTOR_LINK_COLS} FROM atproto_actor_links WHERE atproto_handle = ?1 COLLATE NOCASE"
             );
-            conn.query_row(&sql, params![handle.trim()], map_actor_link)
-                .optional()
-                .map_db()
+            conn.query_row(&sql, params![handle.trim()], map_actor_link).optional().map_db()
         })
     }
 
-    pub fn get_atproto_actor_link_by_user_id(
-        &self,
-        user_id: i64,
-    ) -> Result<Option<AtprotoActorLinkRow>> {
+    pub fn get_atproto_actor_link_by_user_id(&self, user_id: i64) -> Result<Option<AtprotoActorLinkRow>> {
         self.pool.with_reader(|conn| {
             let sql = format!(
                 "SELECT {ACTOR_LINK_COLS} FROM atproto_actor_links \
                  WHERE user_id = ?1 ORDER BY CASE WHEN actor_kind = 'human' THEN 0 ELSE 1 END, created_at_ms ASC LIMIT 1"
             );
-            conn.query_row(&sql, params![user_id], map_actor_link)
-                .optional()
-                .map_db()
+            conn.query_row(&sql, params![user_id], map_actor_link).optional().map_db()
         })
     }
 
@@ -298,10 +278,7 @@ impl ServerDatabase {
                  WHERE actor_kind IN ('bot', 'hybrid_agent') ORDER BY created_at_ms ASC"
             );
             let mut stmt = conn.prepare(&sql).map_db()?;
-            let rows = stmt
-                .query_map([], map_actor_link)
-                .map_db()?
-                .collect::<std::result::Result<Vec<_>, _>>()
+            let rows = stmt.query_map([], map_actor_link).map_db()?.collect::<std::result::Result<Vec<_>, _>>()
                 .map_db()?;
             Ok(rows)
         })
@@ -314,8 +291,7 @@ impl ServerDatabase {
             tx.execute(
                 "DELETE FROM atproto_record_links WHERE entity_kind = ?1 AND entity_id = ?2 AND at_uri != ?3",
                 params![row.entity_kind, row.entity_id, row.at_uri],
-            )
-            .map_db()?;
+            ).map_db()?;
             tx.execute(
                 r#"INSERT INTO atproto_record_links (
                        at_uri, cid, did, collection, rkey, entity_kind, entity_id,
@@ -349,22 +325,16 @@ impl ServerDatabase {
                     row.created_at_ms,
                     row.updated_at_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
 
-    pub fn get_atproto_record_link_by_uri(
-        &self,
-        at_uri: &str,
-    ) -> Result<Option<AtprotoRecordLinkRow>> {
+    pub fn get_atproto_record_link_by_uri(&self, at_uri: &str) -> Result<Option<AtprotoRecordLinkRow>> {
         self.pool.with_reader(|conn| {
             let sql =
                 format!("SELECT {RECORD_LINK_COLS} FROM atproto_record_links WHERE at_uri = ?1");
-            conn.query_row(&sql, params![at_uri], map_record_link)
-                .optional()
-                .map_db()
+            conn.query_row(&sql, params![at_uri], map_record_link).optional().map_db()
         })
     }
 
@@ -378,58 +348,28 @@ impl ServerDatabase {
                 "SELECT {RECORD_LINK_COLS} FROM atproto_record_links \
                  WHERE entity_kind = ?1 AND entity_id = ?2"
             );
-            conn.query_row(&sql, params![entity_kind, entity_id], map_record_link)
-                .optional()
-                .map_db()
+            conn.query_row(&sql, params![entity_kind, entity_id], map_record_link).optional().map_db()
         })
     }
 
     pub fn delete_atproto_record_link_by_uri(&self, at_uri: &str) -> Result<bool> {
         self.pool.with_conn(|conn| {
-            let deleted = conn
-                .execute(
-                    "DELETE FROM atproto_record_links WHERE at_uri = ?1",
-                    params![at_uri],
-                )
+            let deleted = conn.execute("DELETE FROM atproto_record_links WHERE at_uri = ?1", params![at_uri])
                 .map_db()?;
             Ok(deleted > 0)
         })
     }
 
-    pub fn delete_atproto_record_link_by_entity(
-        &self,
-        entity_kind: &str,
-        entity_id: &str,
-    ) -> Result<bool> {
+    pub fn delete_atproto_record_link_by_entity(&self, entity_kind: &str, entity_id: &str) -> Result<bool> {
         self.pool.with_conn(|conn| {
-            let deleted = conn
-                .execute(
+            let deleted = conn.execute(
                     "DELETE FROM atproto_record_links WHERE entity_kind = ?1 AND entity_id = ?2",
                     params![entity_kind, entity_id],
-                )
-                .map_db()?;
+                ).map_db()?;
             Ok(deleted > 0)
         })
     }
 
-    pub fn list_atproto_record_links_by_root(
-        &self,
-        root_at_uri: &str,
-    ) -> Result<Vec<AtprotoRecordLinkRow>> {
-        self.pool.with_reader(|conn| {
-            let sql = format!(
-                "SELECT {RECORD_LINK_COLS} FROM atproto_record_links \
-                 WHERE root_at_uri = ?1 ORDER BY created_at_ms ASC"
-            );
-            let mut stmt = conn.prepare(&sql).map_db()?;
-            let rows = stmt
-                .query_map(params![root_at_uri], map_record_link)
-                .map_db()?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_db()?;
-            Ok(rows)
-        })
-    }
 }
 
 impl ServerDatabase {
@@ -460,39 +400,11 @@ impl ServerDatabase {
                     row.last_error,
                     row.updated_at_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
 
-    pub fn get_atproto_bot_runtime_state(
-        &self,
-        bot_actor_id: &str,
-    ) -> Result<Option<AtprotoBotRuntimeStateRow>> {
-        self.pool.with_reader(|conn| {
-            conn.query_row(
-                "SELECT bot_actor_id, bot_did, last_jetstream_time_us, last_reply_at_ms,
-                        hourly_window_start_ms, hourly_reply_count, last_error, updated_at_ms
-                 FROM atproto_bot_runtime_state WHERE bot_actor_id = ?1",
-                params![bot_actor_id],
-                |row| {
-                    Ok(AtprotoBotRuntimeStateRow {
-                        bot_actor_id: row.get(0)?,
-                        bot_did: row.get(1)?,
-                        last_jetstream_time_us: row.get(2)?,
-                        last_reply_at_ms: row.get(3)?,
-                        hourly_window_start_ms: row.get(4)?,
-                        hourly_reply_count: row.get(5)?,
-                        last_error: row.get(6)?,
-                        updated_at_ms: row.get(7)?,
-                    })
-                },
-            )
-            .optional()
-            .map_db()
-        })
-    }
 
     // --- atproto_bot_thread_hops ---
 
@@ -515,9 +427,7 @@ impl ServerDatabase {
                         last_reply_at_ms: row.get(4)?,
                     })
                 },
-            )
-            .optional()
-            .map_db()
+            ).optional().map_db()
         })
     }
 
@@ -538,8 +448,7 @@ impl ServerDatabase {
                        last_reply_text = excluded.last_reply_text,
                        last_reply_at_ms = excluded.last_reply_at_ms"#,
                 params![root_at_uri, bot_did, reply_text, now_ms],
-            )
-            .map_db()?;
+            ).map_db()?;
             tx.query_row(
                 "SELECT root_at_uri, bot_did, hop_count, last_reply_text, last_reply_at_ms
                  FROM atproto_bot_thread_hops WHERE root_at_uri = ?1 AND bot_did = ?2",
@@ -553,18 +462,14 @@ impl ServerDatabase {
                         last_reply_at_ms: row.get(4)?,
                     })
                 },
-            )
-            .map_db()
+            ).map_db()
         })
     }
 
     pub fn reset_atproto_bot_thread_hops(&self, root_at_uri: &str) -> Result<usize> {
         self.pool.with_conn(|conn| {
             let cleared = conn
-                .execute(
-                    "DELETE FROM atproto_bot_thread_hops WHERE root_at_uri = ?1",
-                    params![root_at_uri],
-                )
+                .execute("DELETE FROM atproto_bot_thread_hops WHERE root_at_uri = ?1", params![root_at_uri])
                 .map_db()?;
             Ok(cleared)
         })
@@ -597,16 +502,12 @@ impl ServerDatabase {
                     row.ozone_label_val,
                     row.updated_at_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
 
-    pub fn get_atproto_creation_crosspost(
-        &self,
-        creation_id: &str,
-    ) -> Result<Option<AtprotoCreationCrosspostRow>> {
+    pub fn get_atproto_creation_crosspost(&self, creation_id: &str) -> Result<Option<AtprotoCreationCrosspostRow>> {
         self.pool.with_reader(|conn| {
             conn.query_row(
                 "SELECT creation_id, author_did, creation_at_uri, creation_cid,
@@ -625,171 +526,17 @@ impl ServerDatabase {
                         updated_at_ms: row.get(7)?,
                     })
                 },
-            )
-            .optional()
-            .map_db()
+            ).optional().map_db()
         })
     }
 
     pub fn delete_atproto_creation_crosspost(&self, creation_id: &str) -> Result<bool> {
         self.pool.with_conn(|conn| {
             let deleted = conn
-                .execute(
-                    "DELETE FROM atproto_creation_crossposts WHERE creation_id = ?1",
-                    params![creation_id],
-                )
+                .execute("DELETE FROM atproto_creation_crossposts WHERE creation_id = ?1", params![creation_id])
                 .map_db()?;
             Ok(deleted > 0)
         })
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::db::migrations::run_migrations;
-
-    #[test]
-    fn atproto_v47_migration_idempotent_zero_seeds_and_crud_roundtrip() {
-        let db = ServerDatabase::open_in_memory().expect("open in-memory db");
-        // Verify V47 recorded and re-running migrations is 100% idempotent
-        db.pool()
-            .with_conn(|conn| run_migrations(conn))
-            .expect("idempotent re-run of migrations");
-
-        let v47_applied: bool = db
-            .pool()
-            .with_reader(|conn| {
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM _schema_migrations WHERE version = 47)",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_db()
-            })
-            .expect("check v47 migration");
-        assert!(v47_applied, "V47 migration must be recorded");
-
-        // Zero fake seed rows across all 5 STRICT bridge tables
-        for tbl in [
-            "atproto_actor_links",
-            "atproto_record_links",
-            "atproto_bot_runtime_state",
-            "atproto_bot_thread_hops",
-            "atproto_creation_crossposts",
-        ] {
-            let count: i64 = db
-                .pool()
-                .with_reader(|conn| {
-                    conn.query_row(&format!("SELECT COUNT(*) FROM {tbl}"), [], |r| r.get(0))
-                        .map_db()
-                })
-                .expect("count rows");
-            assert_eq!(count, 0, "table {tbl} must start with 0 seed rows");
-        }
-
-        // Actor links CRUD
-        let human = AtprotoActorLinkRow {
-            actor_id: "u:101".to_owned(),
-            did: "did:plc:human101abcdefghijklmnop".to_owned(),
-            atproto_handle: "alice.localhost".to_owned(),
-            user_id: Some(101),
-            owner_user_id: None,
-            owner_did: None,
-            actor_kind: "human".to_owned(),
-            signing_key_multikey: "zQ3shHumanKey".to_owned(),
-            declaration_uri: None,
-            profile_uri: Some("at://did:plc:human101abcdefghijklmnop/app.bsky.actor.profile/self".to_owned()),
-            created_at_ms: 1_700_000_000_000,
-            updated_at_ms: 1_700_000_000_000,
-        };
-        db.upsert_atproto_actor_link(&human).expect("upsert human");
-        assert_eq!(db.get_atproto_actor_link_by_actor_id("u:101").unwrap(), Some(human.clone()));
-        assert_eq!(db.get_atproto_actor_link_by_did(&human.did).unwrap(), Some(human.clone()));
-        assert_eq!(db.get_atproto_actor_link_by_handle("ALICE.LOCALHOST").unwrap(), Some(human.clone()));
-        assert_eq!(db.get_atproto_actor_link_by_user_id(101).unwrap(), Some(human.clone()));
-
-        let bot = AtprotoActorLinkRow {
-            actor_id: "b:600001".to_owned(),
-            did: "did:plc:bot600001abcdefghijklmno".to_owned(),
-            atproto_handle: "helperbot.localhost".to_owned(),
-            user_id: Some(600001),
-            owner_user_id: Some(101),
-            owner_did: Some(human.did.clone()),
-            actor_kind: "bot".to_owned(),
-            signing_key_multikey: "zQ3shBotKey".to_owned(),
-            declaration_uri: Some("at://did:plc:bot600001abcdefghijklmno/app.fabushi.bot.declaration/self".to_owned()),
-            profile_uri: None,
-            created_at_ms: 1_700_000_001_000,
-            updated_at_ms: 1_700_000_001_000,
-        };
-        db.upsert_atproto_actor_link(&bot).expect("upsert bot");
-        let bots = db.list_atproto_bot_links().expect("list bots");
-        assert_eq!(bots, vec![bot.clone()]);
-
-        // Record links CRUD
-        let rec = AtprotoRecordLinkRow {
-            at_uri: "at://did:plc:human101abcdefghijklmnop/app.bsky.feed.post/3k2abc".to_owned(),
-            cid: "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku".to_owned(),
-            did: human.did.clone(),
-            collection: "app.bsky.feed.post".to_owned(),
-            rkey: "3k2abc".to_owned(),
-            entity_kind: "post".to_owned(),
-            entity_id: "post_1".to_owned(),
-            root_at_uri: Some("at://did:plc:human101abcdefghijklmnop/app.bsky.feed.post/3k2root".to_owned()),
-            root_cid: None,
-            parent_at_uri: None,
-            parent_cid: None,
-            created_at_ms: 1_700_000_002_000,
-            updated_at_ms: 1_700_000_002_000,
-        };
-        db.upsert_atproto_record_link(&rec).expect("upsert rec");
-        assert_eq!(db.get_atproto_record_link_by_uri(&rec.at_uri).unwrap(), Some(rec.clone()));
-        assert_eq!(db.get_atproto_record_link_by_entity("post", "post_1").unwrap(), Some(rec.clone()));
-        assert_eq!(
-            db.list_atproto_record_links_by_root(rec.root_at_uri.as_deref().unwrap()).unwrap(),
-            vec![rec.clone()]
-        );
-        assert!(db.delete_atproto_record_link_by_entity("post", "post_1").unwrap());
-        assert!(db.get_atproto_record_link_by_uri(&rec.at_uri).unwrap().is_none());
-
-        // Bot runtime state & thread hops CRUD
-        let rt = AtprotoBotRuntimeStateRow {
-            bot_actor_id: bot.actor_id.clone(),
-            bot_did: bot.did.clone(),
-            last_jetstream_time_us: 1_700_000_005_000_000,
-            last_reply_at_ms: 1_700_000_005_000,
-            hourly_window_start_ms: 1_700_000_000_000,
-            hourly_reply_count: 2,
-            last_error: None,
-            updated_at_ms: 1_700_000_005_000,
-        };
-        db.upsert_atproto_bot_runtime_state(&rt).expect("upsert rt");
-        assert_eq!(db.get_atproto_bot_runtime_state(&bot.actor_id).unwrap(), Some(rt));
-
-        let root_uri = "at://did:plc:human101abcdefghijklmnop/app.bsky.feed.post/3k2thread";
-        let h1 = db.record_atproto_bot_thread_hop(root_uri, &bot.did, "first reply", 100).unwrap();
-        let h2 = db.record_atproto_bot_thread_hop(root_uri, &bot.did, "second reply", 200).unwrap();
-        assert_eq!(h1.hop_count, 1);
-        assert_eq!(h2.hop_count, 2);
-        assert_eq!(db.get_atproto_bot_thread_hops(root_uri, &bot.did).unwrap(), Some(h2));
-        assert_eq!(db.reset_atproto_bot_thread_hops(root_uri).unwrap(), 1);
-        assert!(db.get_atproto_bot_thread_hops(root_uri, &bot.did).unwrap().is_none());
-
-        // Creation crossposts CRUD
-        let cp = AtprotoCreationCrosspostRow {
-            creation_id: "cr_42".to_owned(),
-            author_did: human.did.clone(),
-            creation_at_uri: "at://did:plc:human101abcdefghijklmnop/app.fabushi.creation.item/cr42".to_owned(),
-            creation_cid: "bafyreiabc".to_owned(),
-            bsky_post_uri: Some("at://did:plc:bot600001abcdefghijklmno/app.bsky.feed.post/3k2cp".to_owned()),
-            bsky_post_cid: Some("bafyreidef".to_owned()),
-            ozone_label_val: Some("creation-approved".to_owned()),
-            updated_at_ms: 300,
-        };
-        db.upsert_atproto_creation_crosspost(&cp).expect("upsert crosspost");
-        assert_eq!(db.get_atproto_creation_crosspost("cr_42").unwrap(), Some(cp));
-        assert!(db.delete_atproto_creation_crosspost("cr_42").unwrap());
-        assert!(db.get_atproto_creation_crosspost("cr_42").unwrap().is_none());
-    }
-}

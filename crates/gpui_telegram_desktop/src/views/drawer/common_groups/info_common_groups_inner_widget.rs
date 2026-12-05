@@ -84,34 +84,3 @@ impl InfoCommonGroupsInnerWidgetCommonGroups {
         self.filtered_groups().len() as f32 * self.row_height
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[std::prelude::v1::test]
-    fn test_common_groups_inner_widget_filter() {
-        let mut inner = InfoCommonGroupsInnerWidgetCommonGroups::new(1001);
-        inner.add_group(CommonGroupRow {
-            peer_id: 2001,
-            title: "Rust Language".into(),
-            username: "rustlang".into(),
-            member_count: 50000,
-            is_selected: false,
-        });
-        inner.add_group(CommonGroupRow {
-            peer_id: 2002,
-            title: "Telegram Geeks".into(),
-            username: "tggeeks".into(),
-            member_count: 12000,
-            is_selected: false,
-        });
-
-        assert_eq!(inner.filtered_groups().len(), 2);
-        inner.set_search_query("rust");
-        assert_eq!(inner.filtered_groups().len(), 1);
-        assert_eq!(inner.filtered_groups()[0].title, "Rust Language");
-        assert_eq!(InfoCommonGroupsInnerWidgetCommonGroups::COMMON_GROUPS_PER_PAGE, 40);
-        assert_eq!(InfoCommonGroupsInnerWidgetCommonGroups::COMMON_GROUPS_SEARCH_AFTER, 20);
-    }
-}

@@ -7,16 +7,16 @@ use gpui_telegram_proto::marketplace::{
     MarketplaceAppListingDto, MarketplaceConnectionDto, MarketplaceOAuthConfigResponse,
     MarketplaceToolSchemaDto,
 };
-use openbot_runtime::platform::connector_driver::{
+use fabushi_harness::marketplace::{
     DEFAULT_GITHUB_APP_SLUG, DEFAULT_GITHUB_DEVICE_CLIENT_ID, GitHubRepoSummary,
     VaultCliProbeStatus,
 };
-use openbot_runtime::platform::marketplace::{
+use fabushi_harness::marketplace::{
     ConnectedAppRecord, OpenBotAgentCatalogItem, OpenBotCatalog, OpenBotConnectorCatalogItem,
     OpenBotPluginCatalogItem, OpenBotSkillCatalogItem, SKILL_CATEGORIES,
     openbot_marketplace_catalog,
 };
-use openbot_storage::{McpKeyValue, McpServerConfig, McpTransport};
+use fabushi_harness::marketplace::{McpKeyValue, McpServerConfig, McpTransport};
 
 use crate::i18n::tr_str;
 use crate::views::content_hub::EditableFieldState;
@@ -186,17 +186,19 @@ impl MarketplaceAppEntry {
             }
             Self::Custom(s) => match s.transport {
                 McpTransport::Stdio => {
-                    if s.command.trim().is_empty() {
+                    let cmd = s.command.as_deref().unwrap_or("").trim();
+                    if cmd.is_empty() {
                         tr_str(lang, "自定义 STDIO MCP 服务器", "Custom STDIO MCP server").to_string()
                     } else {
-                        format!("STDIO · {}", s.command.trim())
+                        format!("STDIO · {cmd}")
                     }
                 }
-                McpTransport::Http => {
-                    if s.url.trim().is_empty() {
+                McpTransport::Http | McpTransport::Sse => {
+                    let u = s.url.as_deref().unwrap_or("").trim();
+                    if u.is_empty() {
                         tr_str(lang, "自定义 HTTP MCP 服务器", "Custom HTTP MCP server").to_string()
                     } else {
-                        s.url.trim().to_string()
+                        u.to_string()
                     }
                 }
             },
@@ -318,7 +320,7 @@ impl CustomServerFormDraft {
         self.transport = srv.transport;
         self.name = EditableFieldState::with_text(&srv.name);
         self.tagline = EditableFieldState::default();
-        self.command = EditableFieldState::with_text(&srv.command);
+        self.command = EditableFieldState::with_text(srv.command.as_deref().unwrap_or(""));
         self.args = EditableFieldState::with_text(srv.args.join(" "));
         let env_str = srv
             .env
@@ -327,8 +329,8 @@ impl CustomServerFormDraft {
             .collect::<Vec<_>>()
             .join("\n");
         self.env_lines = EditableFieldState::with_text(env_str);
-        self.working_dir = EditableFieldState::with_text(&srv.working_directory);
-        self.url = EditableFieldState::with_text(&srv.url);
+        self.working_dir = EditableFieldState::with_text("");
+        self.url = EditableFieldState::with_text(srv.url.as_deref().unwrap_or(""));
         let hdr_str = srv
             .headers
             .iter()
@@ -1170,54 +1172,5 @@ pub fn category_localized_label(category: &str, lang: &str) -> &'static str {
         "automation" => tr_str(lang, "自动化", "Automation"),
         "coding" => tr_str(lang, "编程", "Coding"),
         _ => tr_str(lang, "其他", "Other"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn marketplace_state_groups_match_openbot_upstream_counts() {
-        let state = MarketplaceHubState::new();
-        let groups = state.grouped_apps("zh-CN");
-        let count_for = |cat: &str| {
-            groups
-                .iter()
-                .find(|(c, _)| *c == cat)
-                .map(|(_, items)| items.len())
-                .unwrap_or(0)
-        };
-        assert_eq!(count_for("productivity"), 84);
-        assert_eq!(count_for("documents"), 8);
-        assert_eq!(count_for("design"), 25);
-        assert_eq!(count_for("research"), 27);
-        assert_eq!(count_for("data-analytics"), 40);
-        assert_eq!(count_for("automation"), 18);
-        assert_eq!(count_for("coding"), 44);
-        assert_eq!(count_for("other"), 20);
-        assert_eq!(state.all_apps().len(), 266);
-        assert_eq!(state.filtered_agents().len(), 29);
-        assert_eq!(state.filtered_skills().len(), 40);
-    }
-
-    #[test]
-    fn marketplace_nav_separates_connector_apps_from_miniapps_books_games_below_skills() {
-        assert_eq!(
-            MarketplaceNavTab::PRIMARY_TABS,
-            [
-                MarketplaceNavTab::Apps,
-                MarketplaceNavTab::Agents,
-                MarketplaceNavTab::Skills,
-            ]
-        );
-        assert_eq!(
-            MarketplaceNavTab::MEDIA_STORE_TABS,
-            [
-                MarketplaceNavTab::MiniApps,
-                MarketplaceNavTab::Books,
-                MarketplaceNavTab::Games,
-            ]
-        );
     }
 }

@@ -43,6 +43,9 @@ futures = { workspace = true }
 url = "2"
 notify = "8.2.0"
 fs2 = "0.4"
+flate2 = "1"
+tar = "0.4"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]

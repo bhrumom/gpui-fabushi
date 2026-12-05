@@ -14,13 +14,7 @@ pub struct PollOption {
 
 impl PollOption {
     pub fn new(option_id: u8, text: impl Into<String>) -> Self {
-        Self {
-            option_id,
-            text: text.into(),
-            vote_count: 0,
-            is_chosen: false,
-            percentage: 0.0,
-        }
+        Self { option_id, text: text.into(), vote_count: 0, is_chosen: false, percentage: 0.0, }
     }
 }
 
@@ -35,12 +29,7 @@ pub struct PollAnswer {
 
 impl From<&PollOption> for PollAnswer {
     fn from(opt: &PollOption) -> Self {
-        Self {
-            text: opt.text.clone(),
-            option_id: opt.option_id,
-            voters: opt.vote_count,
-            chosen: opt.is_chosen,
-        }
+        Self { text: opt.text.clone(), option_id: opt.option_id, voters: opt.vote_count, chosen: opt.is_chosen, }
     }
 }
 
@@ -113,29 +102,19 @@ impl PollCard {
         self.total_voters = total;
         self.total_votes = total;
         if total > 0 {
-            for opt in &mut self.options {
-                opt.percentage = (opt.vote_count as f32 / total as f32) * 100.0;
-            }
+            for opt in &mut self.options { opt.percentage = (opt.vote_count as f32 / total as f32) * 100.0; }
         } else {
-            for opt in &mut self.options {
-                opt.percentage = 0.0;
-            }
+            for opt in &mut self.options { opt.percentage = 0.0; }
         }
         self.answers = self.options.iter().map(PollAnswer::from).collect();
     }
 
     pub fn vote_percentage(&self, option_id: u8) -> f32 {
-        self.options
-            .iter()
-            .find(|o| o.option_id == option_id)
-            .map(|o| o.percentage)
-            .unwrap_or(0.0)
+        self.options.iter().find(|o| o.option_id == option_id).map(|o| o.percentage).unwrap_or(0.0)
     }
 
     pub fn cast_vote(&mut self, option_id: u8) -> bool {
-        if self.is_closed {
-            return false;
-        }
+        if self.is_closed { return false; }
 
         if !self.allows_multiple_answers {
             // Unset other chosen options
@@ -162,7 +141,5 @@ impl PollCard {
         }
     }
 
-    pub fn close(&mut self) {
-        self.is_closed = true;
-    }
+    pub fn close(&mut self) { self.is_closed = true; }
 }

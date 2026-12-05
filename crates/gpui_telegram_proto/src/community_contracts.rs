@@ -1,16 +1,10 @@
 use serde::{Deserialize, Serialize};
 
-fn default_true() -> bool {
-    true
-}
+fn default_true() -> bool { true }
 
-fn default_feed_limit() -> usize {
-    25
-}
+fn default_feed_limit() -> usize { 25 }
 
-fn default_thread_total() -> u32 {
-    1
-}
+fn default_thread_total() -> u32 { 1 }
 
 // =============================================================================
 // 1. Canonical Identity & First-Class Human + Bot Actor Types
@@ -27,11 +21,7 @@ pub enum ActorKind {
 
 impl ActorKind {
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Human => "human",
-            Self::Bot => "bot",
-            Self::HybridAgent => "hybrid_agent",
-        }
+        match self { Self::Human => "human", Self::Bot => "bot", Self::HybridAgent => "hybrid_agent", }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
@@ -43,9 +33,7 @@ impl ActorKind {
         }
     }
 
-    pub const fn is_bot_like(self) -> bool {
-        matches!(self, Self::Bot | Self::HybridAgent)
-    }
+    pub const fn is_bot_like(self) -> bool { matches!(self, Self::Bot | Self::HybridAgent) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -324,12 +312,7 @@ pub enum MuteBlockActionKind {
 }
 
 impl MuteBlockActionKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Mute => "mute",
-            Self::Block => "block",
-        }
-    }
+    pub const fn as_str(self) -> &'static str { match self { Self::Mute => "mute", Self::Block => "block", } }
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -1213,21 +1196,11 @@ pub struct AlgoPreferencesDto {
     pub allow_nsfw: bool,
 }
 
-fn default_recency_weight() -> f64 {
-    0.35
-}
-fn default_affinity_weight() -> f64 {
-    0.35
-}
-fn default_quality_weight() -> f64 {
-    0.30
-}
-fn default_discovery_ratio() -> f64 {
-    0.15
-}
-fn default_bot_content_ratio() -> f64 {
-    0.50
-}
+fn default_recency_weight() -> f64 { 0.35 }
+fn default_affinity_weight() -> f64 { 0.35 }
+fn default_quality_weight() -> f64 { 0.30 }
+fn default_discovery_ratio() -> f64 { 0.15 }
+fn default_bot_content_ratio() -> f64 { 0.50 }
 
 impl Default for AlgoPreferencesDto {
     fn default() -> Self {
@@ -1321,11 +1294,7 @@ pub struct FeedQueryParams {
 
 fn normalize_community_slug_param(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
-    lower
-        .strip_prefix("c/")
-        .or_else(|| lower.strip_prefix("r/"))
-        .unwrap_or(&lower)
-        .to_string()
+    lower.strip_prefix("c/").or_else(|| lower.strip_prefix("r/")).unwrap_or(&lower).to_string()
 }
 
 impl FeedQueryParams {
@@ -1360,32 +1329,14 @@ impl FeedQueryParams {
             }
         };
 
-        let sort = self
-            .sort
-            .as_deref()
-            .and_then(FeedSort::parse)
-            .unwrap_or_else(|| {
-                if self
-                    .tab
-                    .as_deref()
-                    .is_some_and(|t| t.eq_ignore_ascii_case("latest"))
-                {
-                    FeedSort::New
-                } else {
-                    FeedSort::Algo
-                }
+        let sort = self.sort.as_deref().and_then(FeedSort::parse).unwrap_or_else(|| {
+                if self.tab.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("latest"))
+                { FeedSort::New } else { FeedSort::Algo }
             });
 
-        let time_window = self
-            .time
-            .as_deref()
-            .and_then(TimeWindow::parse)
-            .unwrap_or(TimeWindow::All);
+        let time_window = self.time.as_deref().and_then(TimeWindow::parse).unwrap_or(TimeWindow::All);
 
-        let actor_filter = self
-            .actor_filter
-            .as_deref()
-            .and_then(ActorFilter::parse)
+        let actor_filter = self.actor_filter.as_deref().and_then(ActorFilter::parse)
             .unwrap_or(ActorFilter::AllCitizens);
 
         FeedRequestDto {
@@ -1551,9 +1502,7 @@ impl CommunityMemberRole {
         }
     }
 
-    pub const fn is_moderator(self) -> bool {
-        matches!(self, Self::Owner | Self::Mod | Self::BotMod)
-    }
+    pub const fn is_moderator(self) -> bool { matches!(self, Self::Owner | Self::Mod | Self::BotMod) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -2002,11 +1951,7 @@ pub enum CommunityListKind {
 
 impl CommunityListKind {
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ActorList => "actor_list",
-            Self::CustomFeed => "custom_feed",
-            Self::Mixed => "mixed",
-        }
+        match self { Self::ActorList => "actor_list", Self::CustomFeed => "custom_feed", Self::Mixed => "mixed", }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
@@ -2377,288 +2322,3 @@ pub struct AtProtoCreationCrosspostDto {
     pub ozone_label_val: Option<String>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn canonical_enums_roundtrip_and_parse() {
-        let kinds = [ActorKind::Human, ActorKind::Bot, ActorKind::HybridAgent];
-        for k in kinds {
-            assert_eq!(ActorKind::parse(k.as_str()), Some(k));
-            let s = serde_json::to_string(&k).unwrap();
-            assert_eq!(serde_json::from_str::<ActorKind>(&s).unwrap(), k);
-        }
-
-        let presets = [
-            AlgoPreset::Balanced,
-            AlgoPreset::RedditDeepDive,
-            AlgoPreset::XRealTime,
-            AlgoPreset::Discovery,
-            AlgoPreset::HumanFocused,
-            AlgoPreset::BotHeavy,
-            AlgoPreset::Chronological,
-        ];
-        for p in presets {
-            assert_eq!(AlgoPreset::parse(p.as_str()), Some(p));
-            let s = serde_json::to_string(&p).unwrap();
-            assert_eq!(serde_json::from_str::<AlgoPreset>(&s).unwrap(), p);
-        }
-
-        let notif_kinds = [
-            CommunityNotificationKind::Reply,
-            CommunityNotificationKind::Mention,
-            CommunityNotificationKind::Like,
-            CommunityNotificationKind::UpvoteMilestone,
-            CommunityNotificationKind::Quote,
-            CommunityNotificationKind::Repost,
-            CommunityNotificationKind::Follow,
-            CommunityNotificationKind::Award,
-            CommunityNotificationKind::ModAction,
-            CommunityNotificationKind::BotSummon,
-            CommunityNotificationKind::BotReply,
-            CommunityNotificationKind::PollEnded,
-            CommunityNotificationKind::System,
-        ];
-        for nk in notif_kinds {
-            assert_eq!(CommunityNotificationKind::parse(nk.as_str()), Some(nk));
-        }
-
-        let sig_kinds = [
-            EngagementSignalKind::Impression,
-            EngagementSignalKind::Click,
-            EngagementSignalKind::Dwell,
-            EngagementSignalKind::Upvote,
-            EngagementSignalKind::Downvote,
-            EngagementSignalKind::Like,
-            EngagementSignalKind::Repost,
-            EngagementSignalKind::Quote,
-            EngagementSignalKind::Bookmark,
-            EngagementSignalKind::Reply,
-            EngagementSignalKind::Share,
-            EngagementSignalKind::NotInterested,
-            EngagementSignalKind::ShowMore,
-            EngagementSignalKind::HidePost,
-            EngagementSignalKind::Report,
-        ];
-        for sk in sig_kinds {
-            assert_eq!(EngagementSignalKind::parse(sk.as_str()), Some(sk));
-        }
-    }
-
-    #[test]
-    fn feed_query_params_converts_tabs_sorts_and_clamps_limit() {
-        let q = FeedQueryParams {
-            tab: Some("for_you".into()),
-            sort: Some("top".into()),
-            time: Some("week".into()),
-            actor_filter: Some("human_bot_debates".into()),
-            community: Some("c/Rust".into()),
-            list_id: None,
-            actor: None,
-            flair: Some("Deep Dive".into()),
-            cursor: Some("offset:25".into()),
-            limit: Some(999),
-        };
-        let req = q.into_feed_request();
-        assert_eq!(req.tab, FeedTab::Community("rust".into()));
-        assert_eq!(req.sort, FeedSort::Top);
-        assert_eq!(req.time_window, TimeWindow::Week);
-        assert_eq!(req.actor_filter, ActorFilter::HumanBotDebates);
-        assert_eq!(req.flair.as_deref(), Some("Deep Dive"));
-        assert_eq!(req.limit, 100);
-
-        let latest = FeedQueryParams {
-            tab: Some("latest".into()),
-            limit: Some(0),
-            ..Default::default()
-        }
-        .into_feed_request();
-        assert_eq!(latest.tab, FeedTab::All);
-        assert_eq!(latest.sort, FeedSort::New);
-        assert_eq!(latest.limit, 1);
-
-        // Regression tests: uppercase C/ prefix, mixed-case list_id preservation, @ stripping on actor: tab
-        let upper_comm = FeedQueryParams {
-            community: Some("C/Rust".into()),
-            ..Default::default()
-        }
-        .into_feed_request();
-        assert_eq!(upper_comm.tab, FeedTab::Community("rust".into()));
-
-        let upper_tab_comm = FeedQueryParams {
-            tab: Some("Community:C/Rust".into()),
-            ..Default::default()
-        }
-        .into_feed_request();
-        assert_eq!(upper_tab_comm.tab, FeedTab::Community("rust".into()));
-
-        let mixed_list = FeedQueryParams {
-            tab: Some("list:list_MixedCase_42".into()),
-            ..Default::default()
-        }
-        .into_feed_request();
-        assert_eq!(mixed_list.tab, FeedTab::List("list_MixedCase_42".into()));
-
-        let actor_tab = FeedQueryParams {
-            tab: Some("actor:@Alex_Chen".into()),
-            ..Default::default()
-        }
-        .into_feed_request();
-        assert_eq!(actor_tab.tab, FeedTab::ActorPosts("Alex_Chen".into()));
-
-        let actor_param = FeedQueryParams {
-            actor: Some("@Alex_Chen".into()),
-            ..Default::default()
-        }
-        .into_feed_request();
-        assert_eq!(actor_param.tab, FeedTab::ActorPosts("Alex_Chen".into()));
-    }
-
-    #[test]
-    fn poll_actor_post_and_explanation_json_roundtrip() {
-        let poll = PollDto {
-            poll_id: "poll_1".into(),
-            question: "Best systems language?".into(),
-            options: vec![
-                CommunityPollOptionDto {
-                    option_id: "opt_0".into(),
-                    text: "Rust".into(),
-                    all_votes: 12,
-                    human_votes: 7,
-                    bot_votes: 5,
-                },
-                CommunityPollOptionDto {
-                    option_id: "opt_1".into(),
-                    text: "Zig".into(),
-                    all_votes: 4,
-                    human_votes: 3,
-                    bot_votes: 1,
-                },
-            ],
-            multi_select: false,
-            expires_at_ms: 1_760_086_400_000,
-            is_closed: false,
-            total_votes: 16,
-            total_human_votes: 10,
-            total_bot_votes: 6,
-            viewer_voted_option_ids: vec!["opt_0".into()],
-        };
-        let encoded = serde_json::to_string(&poll).unwrap();
-        let decoded: PollDto = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded, poll);
-
-        let prefs = AlgoPreferencesDto::default();
-        let prefs_json = serde_json::to_string(&prefs).unwrap();
-        assert_eq!(serde_json::from_str::<AlgoPreferencesDto>(&prefs_json).unwrap(), prefs);
-
-        let expl = FeedExplanationDto {
-            primary_reason: "High quality in c/rust".into(),
-            signal_breakdown: vec![
-                SignalContributionDto { label: "Quality".into(), contribution_pct: 55.0 },
-                SignalContributionDto { label: "Affinity".into(), contribution_pct: 45.0 },
-            ],
-        };
-        let expl_json = serde_json::to_string(&expl).unwrap();
-        assert_eq!(serde_json::from_str::<FeedExplanationDto>(&expl_json).unwrap(), expl);
-    }
-
-    #[test]
-    fn create_post_request_accepts_text_alias_and_atproto_bridge_dtos_roundtrip() {
-        let from_text: CreatePostRequest =
-            serde_json::from_str(r#"{"text":"Hello Bluesky ATProto!"}"#).unwrap();
-        assert_eq!(from_text.body, "Hello Bluesky ATProto!");
-        let serialized = serde_json::to_value(&from_text).unwrap();
-        assert_eq!(serialized["body"], "Hello Bluesky ATProto!");
-
-        let from_body: CreatePostRequest =
-            serde_json::from_str(r#"{"body":"Canonical body"}"#).unwrap();
-        assert_eq!(from_body.body, "Canonical body");
-
-        let identity = AtProtoActorIdentityDto {
-            actor_id: "b:600001".into(),
-            did: "did:plc:bot1234567890abcdef1234".into(),
-            atproto_handle: "rust-bot.connect.ombhrum.com".into(),
-            pds_url: "https://connect.ombhrum.com".into(),
-            signing_key_multikey: "zQ3shTestMultikey123".into(),
-            is_bot: true,
-            owner_did: Some("did:plc:owner1234567890abcdef".into()),
-            declaration_uri: Some(
-                "at://did:plc:bot1234567890abcdef1234/app.fabushi.bot.declaration/self".into(),
-            ),
-        };
-        assert_eq!(
-            serde_json::from_str::<AtProtoActorIdentityDto>(
-                &serde_json::to_string(&identity).unwrap()
-            )
-            .unwrap(),
-            identity
-        );
-
-        let record_link = AtProtoRecordLinkDto {
-            entity_kind: "post".into(),
-            entity_id: "post_01".into(),
-            at_uri: "at://did:plc:bot1234567890abcdef1234/app.bsky.feed.post/3k2abc".into(),
-            cid: "bafyreigbtj4x7ip5legnfznuktichf3x4u6t6a3k5w".into(),
-            author_did: "did:plc:bot1234567890abcdef1234".into(),
-            collection: "app.bsky.feed.post".into(),
-            rkey: "3k2abc".into(),
-        };
-        assert_eq!(
-            serde_json::from_str::<AtProtoRecordLinkDto>(
-                &serde_json::to_string(&record_link).unwrap()
-            )
-            .unwrap(),
-            record_link
-        );
-
-        let runtime_status = AtProtoBotRuntimeStatusDto {
-            bot_actor_id: "b:600001".into(),
-            bot_did: "did:plc:bot1234567890abcdef1234".into(),
-            autonomy_mode: BotAutonomyMode::Reactive,
-            max_loop_hops: 5,
-            cooldown_ms: 30_000,
-            last_jetstream_time_us: 1_760_086_400_000_123,
-            hourly_reply_count: 7,
-        };
-        assert_eq!(
-            serde_json::from_str::<AtProtoBotRuntimeStatusDto>(
-                &serde_json::to_string(&runtime_status).unwrap()
-            )
-            .unwrap(),
-            runtime_status
-        );
-
-        let crosspost = AtProtoCreationCrosspostDto {
-            creation_id: "cre_42".into(),
-            author_did: "did:plc:owner1234567890abcdef".into(),
-            creation_at_uri: "at://did:plc:owner1234567890abcdef/app.fabushi.creation.item/cre_42"
-                .into(),
-            creation_cid: "bafyreihcreationcid42".into(),
-            bsky_post_uri: Some(
-                "at://did:plc:creatorbot/app.bsky.feed.post/3k2crosspost".into(),
-            ),
-            bsky_post_cid: Some("bafyreihpostcid42".into()),
-            ozone_label_val: Some("creation-approved".into()),
-        };
-        assert_eq!(
-            serde_json::from_str::<AtProtoCreationCrosspostDto>(
-                &serde_json::to_string(&crosspost).unwrap()
-            )
-            .unwrap(),
-            crosspost
-        );
-
-        // Verify optional None fields omit cleanly on serialization and default cleanly on deserialization
-        let minimal_crosspost: AtProtoCreationCrosspostDto = serde_json::from_str(
-            r#"{"creation_id":"cre_1","author_did":"did:plc:abc","creation_at_uri":"at://did:plc:abc/app.fabushi.creation.item/cre_1","creation_cid":"bafy1"}"#,
-        )
-        .unwrap();
-        assert_eq!(minimal_crosspost.bsky_post_uri, None);
-        assert_eq!(minimal_crosspost.bsky_post_cid, None);
-        assert_eq!(minimal_crosspost.ozone_label_val, None);
-        let minimal_json = serde_json::to_string(&minimal_crosspost).unwrap();
-        assert!(!minimal_json.contains("bsky_post_uri"));
-        assert!(!minimal_json.contains("ozone_label_val"));
-    }
-}

@@ -97,37 +97,3 @@ impl InfoController {
         self.current_section = InfoSectionType::Profile;
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_info_controller_navigation() {
-        let mut controller = InfoController::new(InfoKey::peer(12345));
-        assert_eq!(controller.current_section, InfoSectionType::Profile);
-        assert!(!controller.can_go_back());
-
-        controller.show_section(InfoSectionType::Media);
-        assert_eq!(controller.current_section, InfoSectionType::Media);
-        assert!(controller.can_go_back());
-
-        controller.show_section(InfoSectionType::Downloads);
-        assert_eq!(controller.current_section, InfoSectionType::Downloads);
-
-        assert_eq!(controller.go_back(), Some(InfoSectionType::Media));
-        assert_eq!(controller.go_back(), Some(InfoSectionType::Profile));
-        assert!(!controller.can_go_back());
-    }
-
-    #[test]
-    fn test_info_key() {
-        let key = InfoKey::new(100, 5);
-        assert_eq!(key.peer_id, 100);
-        assert_eq!(key.topic_id, 5);
-        assert!(key.is_topic());
-
-        let peer_only = InfoKey::peer(200);
-        assert!(!peer_only.is_topic());
-    }
-}

@@ -19,8 +19,7 @@ const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 3;
 
 pub fn router() -> Router<Arc<AppState>> {
-    Router::new()
-        .route("/api/v1/media/webpage-preview", post(webpage_preview_handler))
+    Router::new().route("/api/v1/media/webpage-preview", post(webpage_preview_handler))
         .route("/api/v1/iv/fetch", get(instant_view_fetch_handler))
 }
 
@@ -32,28 +31,17 @@ struct FetchedHtml {
 
 async fn fetch_html_ssrf_safe(state: &AppState, raw_url: &str) -> Result<FetchedHtml, Response> {
     let mut current_url = raw_url.trim().to_string();
-    if current_url.is_empty() {
-        return Err(err_resp(StatusCode::BAD_REQUEST, "invalid_url", "url is required"));
-    }
+    if current_url.is_empty() { return Err(err_resp(StatusCode::BAD_REQUEST, "invalid_url", "url is required")); }
 
     for hop in 0..=MAX_REDIRECT_HOPS {
-        let validated = validate_outbound_url(&current_url, state.config.ssrf_allow_private_nets)
-            .await
+        let validated = validate_outbound_url(&current_url, state.config.ssrf_allow_private_nets).await
             .map_err(|reason| err_resp(StatusCode::BAD_REQUEST, "ssrf_blocked", &reason))?;
 
-        let client = build_ssrf_safe_http_client(
-            &validated,
-            Duration::from_secs(5),
-            Duration::from_secs(10),
-        )
+        let client = build_ssrf_safe_http_client(&validated, Duration::from_secs(5), Duration::from_secs(10),)
         .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, "http_client_error", &e.to_string()))?;
 
-        let mut resp = client
-            .get(validated.url.clone())
-            .header("User-Agent", "FabushiLinkPreview/2.2")
-            .header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
-            .send()
-            .await
+        let mut resp = client.get(validated.url.clone()).header("User-Agent", "FabushiLinkPreview/2.2")
+            .header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8").send().await
             .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, "upstream_fetch_failed", &e.to_string()))?;
 
         let status = resp.status();
@@ -61,16 +49,10 @@ async fn fetch_html_ssrf_safe(state: &AppState, raw_url: &str) -> Result<Fetched
             if hop >= MAX_REDIRECT_HOPS {
                 return Err(err_resp(StatusCode::BAD_REQUEST, "too_many_redirects", "Exceeded maximum redirect hops"));
             }
-            let loc = resp
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
+            let loc = resp.headers().get("location").and_then(|v| v.to_str().ok()).map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| err_resp(StatusCode::BAD_GATEWAY, "invalid_redirect", "Redirect missing Location header"))?;
-            let next_url = validated
-                .url
-                .join(loc)
+            let next_url = validated.url.join(loc)
                 .map_err(|e| err_resp(StatusCode::BAD_REQUEST, "invalid_redirect_url", &e.to_string()))?;
             current_url = next_url.to_string();
             continue;
@@ -84,36 +66,22 @@ async fn fetch_html_ssrf_safe(state: &AppState, raw_url: &str) -> Result<Fetched
             ));
         }
 
-        let content_type = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("text/html")
+        let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("text/html")
             .to_string();
 
         let mut buf: Vec<u8> = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
+        while let Some(chunk) = resp.chunk().await
             .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, "upstream_read_failed", &e.to_string()))?
         {
             let remaining = MAX_HTML_BYTES.saturating_sub(buf.len());
-            if remaining == 0 {
-                break;
-            }
+            if remaining == 0 { break; }
             let take = chunk.len().min(remaining);
             buf.extend_from_slice(&chunk[..take]);
-            if buf.len() >= MAX_HTML_BYTES {
-                break;
-            }
+            if buf.len() >= MAX_HTML_BYTES { break; }
         }
 
         let body = String::from_utf8_lossy(&buf).into_owned();
-        return Ok(FetchedHtml {
-            final_url: validated.url,
-            content_type,
-            body,
-        });
+        return Ok(FetchedHtml { final_url: validated.url, content_type, body, });
     }
 
     Err(err_resp(StatusCode::BAD_REQUEST, "too_many_redirects", "Exceeded maximum redirect hops"))
@@ -146,11 +114,7 @@ pub fn decode_html_entities(input: &str) -> String {
                     }
                     _ => None,
                 };
-                if let Some(rep) = decoded {
-                    out.push_str(&rep);
-                    i = semi + 1;
-                    continue;
-                }
+                if let Some(rep) = decoded { out.push_str(&rep); i = semi + 1; continue; }
             }
         }
         let ch = input[i..].chars().next().unwrap_or(' ');
@@ -160,9 +124,7 @@ pub fn decode_html_entities(input: &str) -> String {
     out
 }
 
-fn collapse_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+fn collapse_whitespace(s: &str) -> String { s.split_whitespace().collect::<Vec<_>>().join(" ") }
 
 fn parse_tag_attrs(tag_inner: &str) -> HashMap<String, String> {
     let mut attrs = HashMap::new();
@@ -176,47 +138,29 @@ fn parse_tag_attrs(tag_inner: &str) -> HashMap<String, String> {
     let bytes = rest.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') { i += 1; }
+        if i >= bytes.len() { break; }
         let key_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
-            i += 1;
-        }
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' { i += 1; }
         let key = rest[key_start..i].to_ascii_lowercase();
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
         if i < bytes.len() && bytes[i] == b'=' {
             i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
             let val = if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
                 let quote = bytes[i];
                 i += 1;
                 let v_start = i;
-                while i < bytes.len() && bytes[i] != quote {
-                    i += 1;
-                }
+                while i < bytes.len() && bytes[i] != quote { i += 1; }
                 let slice = &rest[v_start..i];
-                if i < bytes.len() {
-                    i += 1;
-                }
+                if i < bytes.len() { i += 1; }
                 slice.to_string()
             } else {
                 let v_start = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
-                    i += 1;
-                }
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' { i += 1; }
                 rest[v_start..i].to_string()
             };
-            if !key.is_empty() {
-                attrs.insert(key, decode_html_entities(&val));
-            }
+            if !key.is_empty() { attrs.insert(key, decode_html_entities(&val)); }
         }
     }
     attrs
@@ -230,38 +174,23 @@ pub fn strip_tag_blocks(html: &str, tag_names: &[&str]) -> String {
         let mut search_from = 0usize;
         while search_from < current.len() {
             let lower = current.to_ascii_lowercase();
-            let Some(rel_start) = lower[search_from..].find(&open_pat) else {
-                break;
-            };
+            let Some(rel_start) = lower[search_from..].find(&open_pat) else { break; };
             let start = search_from + rel_start;
             let after_tag = start + open_pat.len();
             if after_tag < lower.len() {
                 let next = lower.as_bytes()[after_tag];
-                if !matches!(next, b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/') {
-                    search_from = after_tag;
-                    continue;
-                }
+                if !matches!(next, b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/') { search_from = after_tag; continue; }
             }
             let mut close_search = after_tag;
             let mut found_end: Option<usize> = None;
             while close_search < lower.len() {
-                let Some(close_rel) = lower[close_search..].find(&close_pat) else {
-                    break;
-                };
+                let Some(close_rel) = lower[close_search..].find(&close_pat) else { break; };
                 let close_start = close_search + close_rel;
                 let after_close = close_start + close_pat.len();
                 if after_close < lower.len()
-                    && !matches!(
-                        lower.as_bytes()[after_close],
-                        b' ' | b'\t' | b'\n' | b'\r' | b'>'
-                    )
-                {
-                    close_search = after_close;
-                    continue;
-                }
-                if let Some(gt_rel) = lower[after_close..].find('>') {
-                    found_end = Some(after_close + gt_rel + 1);
-                }
+                    && !matches!(lower.as_bytes()[after_close], b' ' | b'\t' | b'\n' | b'\r' | b'>')
+                { close_search = after_close; continue; }
+                if let Some(gt_rel) = lower[after_close..].find('>') { found_end = Some(after_close + gt_rel + 1); }
                 break;
             }
             if let Some(end) = found_end {
@@ -285,10 +214,7 @@ fn strip_html_tags(fragment: &str) -> String {
     let mut in_tag = false;
     for ch in fragment.chars() {
         match ch {
-            '<' => {
-                in_tag = true;
-                out.push(' ');
-            }
+            '<' => { in_tag = true; out.push(' '); }
             '>' => in_tag = false,
             _ if !in_tag => out.push(ch),
             _ => {}
@@ -370,21 +296,15 @@ fn extract_open_graph(html: &str, base_url: &Url) -> OpenGraphMeta {
             let attrs = parse_tag_attrs(trimmed);
             if attrs.get("rel").is_some_and(|r| r.eq_ignore_ascii_case("canonical")) {
                 if let Some(href) = attrs.get("href").filter(|s| !s.trim().is_empty()) {
-                    if canonical_url.is_none() {
-                        canonical_url = Some(href.trim().to_string());
-                    }
+                    if canonical_url.is_none() { canonical_url = Some(href.trim().to_string()); }
                 }
             }
         }
         idx = end + 1;
     }
 
-    let html_title = extract_tag_inner(html, "title")
-        .map(strip_html_tags)
-        .filter(|s| !s.is_empty());
-    let resolve_rel = |raw: String| -> String {
-        base_url.join(raw.trim()).map(|u| u.to_string()).unwrap_or(raw)
-    };
+    let html_title = extract_tag_inner(html, "title").map(strip_html_tags).filter(|s| !s.is_empty());
+    let resolve_rel = |raw: String| -> String { base_url.join(raw.trim()).map(|u| u.to_string()).unwrap_or(raw) };
 
     OpenGraphMeta {
         title: og_title.or(tw_title).or(html_title),
@@ -399,10 +319,8 @@ fn extract_open_graph(html: &str, base_url: &Url) -> OpenGraphMeta {
 
 fn extract_instant_view_blocks(html: &str, base_url: &Url) -> (Vec<Value>, String) {
     let cleaned = strip_tag_blocks(html, &["script", "style", "noscript", "svg", "nav", "footer", "aside"]);
-    let scoped = extract_tag_inner(&cleaned, "article")
-        .or_else(|| extract_tag_inner(&cleaned, "main"))
-        .or_else(|| extract_tag_inner(&cleaned, "body"))
-        .unwrap_or(&cleaned);
+    let scoped = extract_tag_inner(&cleaned, "article").or_else(|| extract_tag_inner(&cleaned, "main"))
+        .or_else(|| extract_tag_inner(&cleaned, "body")).unwrap_or(&cleaned);
 
     let lower = scoped.to_ascii_lowercase();
     let mut blocks: Vec<Value> = Vec::new();
@@ -414,10 +332,7 @@ fn extract_instant_view_blocks(html: &str, base_url: &Url) -> (Vec<Value>, Strin
         let Some(gt_rel) = lower[start..].find('>') else { break; };
         let open_end = start + gt_rel + 1;
         let tag_header = scoped[start + 1..start + gt_rel].trim();
-        let tag_name = tag_header
-            .split(|c: char| c.is_whitespace() || c == '/')
-            .next()
-            .unwrap_or("")
+        let tag_name = tag_header.split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("")
             .to_ascii_lowercase();
 
         match tag_name.as_str() {
@@ -480,21 +395,15 @@ fn extract_instant_view_blocks(html: &str, base_url: &Url) -> (Vec<Value>, Strin
                         let li_start = lpos + li_rel;
                         let Some(li_gt) = list_lower[li_start..].find('>') else { break; };
                         let li_body_start = li_start + li_gt + 1;
-                        let li_end = list_lower[li_body_start..]
-                            .find("</li>")
-                            .map(|r| li_body_start + r)
+                        let li_end = list_lower[li_body_start..].find("</li>").map(|r| li_body_start + r)
                             .unwrap_or(list_html.len());
                         let item_text = strip_html_tags(&list_html[li_body_start..li_end]);
-                        if !item_text.is_empty() {
-                            items.push(item_text);
-                        }
+                        if !item_text.is_empty() { items.push(item_text); }
                         lpos = (li_end + 5).min(list_html.len());
                     }
                     if !items.is_empty() {
                         let ordered = tag_name == "ol";
-                        let md_lines: Vec<String> = items
-                            .iter()
-                            .enumerate()
+                        let md_lines: Vec<String> = items.iter().enumerate()
                             .map(|(i, it)| if ordered { format!("{}. {it}", i + 1) } else { format!("- {it}") })
                             .collect();
                         md_parts.push(md_lines.join("\n"));
@@ -523,17 +432,13 @@ fn extract_instant_view_blocks(html: &str, base_url: &Url) -> (Vec<Value>, Strin
                             let c_start = cpos + cell_rel;
                             let Some(c_gt) = row_lower[c_start..].find('>') else { break; };
                             let c_body = c_start + c_gt + 1;
-                            let c_end = row_lower[c_body..]
-                                .find("</td>")
-                                .or_else(|| row_lower[c_body..].find("</th>"))
-                                .map(|r| c_body + r)
+                            let c_end = row_lower[c_body..].find("</td>")
+                                .or_else(|| row_lower[c_body..].find("</th>")).map(|r| c_body + r)
                                 .unwrap_or(row_slice.len());
                             cells.push(strip_html_tags(&row_slice[c_body..c_end]));
                             cpos = (c_end + 5).min(row_slice.len());
                         }
-                        if !cells.is_empty() {
-                            rows.push(cells);
-                        }
+                        if !cells.is_empty() { rows.push(cells); }
                         rpos = (tr_end + 5).min(tbl_html.len());
                     }
                     if !rows.is_empty() {
@@ -575,26 +480,14 @@ fn extract_instant_view_blocks(html: &str, base_url: &Url) -> (Vec<Value>, Strin
     (blocks, md_parts.join("\n\n"))
 }
 
-pub async fn webpage_preview_handler(
-    _auth: AuthBearer,
-    State(state): State<Arc<AppState>>,
-    body: Bytes,
-) -> Response {
-    let payload = match parse_json_object(&body) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+pub async fn webpage_preview_handler(_auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r, };
     let raw_url = payload.get("url").and_then(|v| v.as_str()).unwrap_or("");
-    let fetched = match fetch_html_ssrf_safe(&state, raw_url).await {
-        Ok(f) => f,
-        Err(r) => return r,
-    };
+    let fetched = match fetch_html_ssrf_safe(&state, raw_url).await { Ok(f) => f, Err(r) => return r, };
     let og = extract_open_graph(&fetched.body, &fetched.final_url);
     let (blocks, _) = extract_instant_view_blocks(&fetched.body, &fetched.final_url);
     let final_url_str = og.canonical_url.unwrap_or_else(|| fetched.final_url.to_string());
-    let display_url = fetched
-        .final_url
-        .host_str()
+    let display_url = fetched.final_url.host_str()
         .map(|h| format!("{h}{}", fetched.final_url.path().trim_end_matches('/')))
         .unwrap_or_else(|| final_url_str.clone());
     (
@@ -609,8 +502,7 @@ pub async fn webpage_preview_handler(
             "media_type": og.media_type.unwrap_or_else(|| if fetched.content_type.contains("html") { "article".into() } else { fetched.content_type }),
             "has_instant_view": !blocks.is_empty(),
         })),
-    )
-        .into_response()
+    ).into_response()
 }
 
 pub async fn instant_view_fetch_handler(
@@ -619,10 +511,7 @@ pub async fn instant_view_fetch_handler(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let raw_url = q.get("url").map(String::as_str).unwrap_or("");
-    let fetched = match fetch_html_ssrf_safe(&state, raw_url).await {
-        Ok(f) => f,
-        Err(r) => return r,
-    };
+    let fetched = match fetch_html_ssrf_safe(&state, raw_url).await { Ok(f) => f, Err(r) => return r, };
     let og = extract_open_graph(&fetched.body, &fetched.final_url);
     let (blocks, markdown) = extract_instant_view_blocks(&fetched.body, &fetched.final_url);
     let final_url_str = og.canonical_url.unwrap_or_else(|| fetched.final_url.to_string());
@@ -638,6 +527,5 @@ pub async fn instant_view_fetch_handler(
             "blocks": blocks,
             "markdown": markdown,
         })),
-    )
-        .into_response()
+    ).into_response()
 }

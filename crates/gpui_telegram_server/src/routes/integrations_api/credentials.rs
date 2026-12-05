@@ -12,7 +12,7 @@ use axum::{
     response::{IntoResponse, Json, Response},
 };
 use chrono::Utc;
-use magpie_gateway::{
+use fabushi_harness::gateway::{
     parse_legacy_opencode_auth_json, revoke_provider_credential, CredentialValue,
     CredentialsExportPayload, RevokeRequest,
 };
@@ -66,19 +66,13 @@ pub struct PatchCredentialRequest {
 fn validate_credential_value(value: &CredentialValue) -> Result<(), &'static str> {
     match value {
         CredentialValue::Key { api_key } => {
-            if api_key.trim().is_empty() {
-                return Err("api_key cannot be empty");
-            }
+            if api_key.trim().is_empty() { return Err("api_key cannot be empty"); }
         }
         CredentialValue::OAuth { access_token, .. } => {
-            if access_token.trim().is_empty() {
-                return Err("OAuth access_token cannot be empty");
-            }
+            if access_token.trim().is_empty() { return Err("OAuth access_token cannot be empty"); }
         }
         CredentialValue::External { method_id, .. } => {
-            if method_id.trim().is_empty() {
-                return Err("external method_id cannot be empty");
-            }
+            if method_id.trim().is_empty() { return Err("external method_id cannot be empty"); }
         }
     }
     Ok(())
@@ -89,21 +83,11 @@ pub async fn list_credentials_handler(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ListCredentialsQuery>,
 ) -> Response {
-    let key = match derive_credential_key(&state) {
-        Ok(k) => k,
-        Err(e) => return map_telegram_err(e),
-    };
+    let key = match derive_credential_key(&state) { Ok(k) => k, Err(e) => return map_telegram_err(e), };
     match list_credentials(&state.db, &key, auth.user_id, query.integration_id.as_deref()) {
         Ok(credentials) => {
             let total = credentials.len();
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "credentials": credentials,
-                    "total": total,
-                })),
-            )
-                .into_response()
+            (StatusCode::OK, Json(json!({ "credentials": credentials, "total": total, }))).into_response()
         }
         Err(e) => map_telegram_err(e),
     }
@@ -114,17 +98,10 @@ pub async fn get_credential(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
-    let key = match derive_credential_key(&state) {
-        Ok(k) => k,
-        Err(e) => return map_telegram_err(e),
-    };
+    let key = match derive_credential_key(&state) { Ok(k) => k, Err(e) => return map_telegram_err(e), };
     match get_credential_summary(&state.db, &key, auth.user_id, &id) {
         Ok(Some(summary)) => (StatusCode::OK, Json(summary)).into_response(),
-        Ok(None) => err_resp(
-            StatusCode::NOT_FOUND,
-            "credential_not_found",
-            "Credential not found",
-        ),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "credential_not_found", "Credential not found"),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -136,32 +113,15 @@ pub async fn create_credential(
 ) -> Response {
     let integration_id = req.integration_id.trim();
     if integration_id.is_empty() {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "invalid_integration_id",
-            "integration_id cannot be empty",
-        );
+        return err_resp(StatusCode::BAD_REQUEST, "invalid_integration_id", "integration_id cannot be empty");
     }
     if let Err(msg) = validate_credential_value(&req.value) {
         return err_resp(StatusCode::BAD_REQUEST, "invalid_credential_value", msg);
     }
-    let key = match derive_credential_key(&state) {
-        Ok(k) => k,
-        Err(e) => return map_telegram_err(e),
-    };
-    let method_id = req
-        .method_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+    let key = match derive_credential_key(&state) { Ok(k) => k, Err(e) => return map_telegram_err(e), };
+    let method_id = req.method_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned)
         .unwrap_or_else(|| req.value.kind_str().to_string());
-    let label = req
-        .label
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+    let label = req.label.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("{integration_id} ({method_id})"));
 
     let input = InsertCredentialInput {
@@ -191,13 +151,8 @@ pub async fn patch_credential(
 ) -> Response {
     if let Some(ref val) = req.value
         && let Err(msg) = validate_credential_value(val)
-    {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_credential_value", msg);
-    }
-    let key = match derive_credential_key(&state) {
-        Ok(k) => k,
-        Err(e) => return map_telegram_err(e),
-    };
+    { return err_resp(StatusCode::BAD_REQUEST, "invalid_credential_value", msg); }
+    let key = match derive_credential_key(&state) { Ok(k) => k, Err(e) => return map_telegram_err(e), };
     let input = UpdateCredentialInput {
         label: req.label,
         metadata: req.metadata,
@@ -209,11 +164,7 @@ pub async fn patch_credential(
             super::sync_active_integration_to_magpie(&state, auth.user_id, &summary.integration_id);
             (StatusCode::OK, Json(summary)).into_response()
         }
-        Ok(None) => err_resp(
-            StatusCode::NOT_FOUND,
-            "credential_not_found",
-            "Credential not found",
-        ),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "credential_not_found", "Credential not found"),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -223,19 +174,10 @@ pub async fn delete_credential(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
-    let key = match derive_credential_key(&state) {
-        Ok(k) => k,
-        Err(e) => return map_telegram_err(e),
-    };
+    let key = match derive_credential_key(&state) { Ok(k) => k, Err(e) => return map_telegram_err(e), };
     let existing = match get_credential_decrypted(&state.db, &key, auth.user_id, &id) {
         Ok(Some(cred)) => cred,
-        Ok(None) => {
-            return err_resp(
-                StatusCode::NOT_FOUND,
-                "credential_not_found",
-                "Credential not found",
-            );
-        }
+        Ok(None) => { return err_resp(StatusCode::NOT_FOUND, "credential_not_found", "Credential not found",); }
         Err(e) => return map_telegram_err(e),
     };
 
@@ -244,26 +186,16 @@ pub async fn delete_credential(
         CredentialValue::OAuth {
             access_token,
             refresh_token,
-            client_id,
-            ..
+            client_id,..
         } => {
-            let (token, hint) = match refresh_token
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let (token, hint) = match refresh_token.as_deref().map(str::trim).filter(|s| !s.is_empty())
             {
                 Some(rt) => (rt.to_string(), Some("refresh_token".to_string())),
                 None => (access_token.clone(), Some("access_token".to_string())),
             };
-            let instance_url = existing
-                .summary
-                .metadata
-                .get("instanceUrl")
-                .and_then(Value::as_str)
+            let instance_url = existing.summary.metadata.get("instanceUrl").and_then(Value::as_str)
                 .map(ToOwned::to_owned);
-            let endpoint_override = state
-                .integrations_runtime
-                .revoke_override_for(&existing.summary.integration_id);
+            let endpoint_override = state.integrations_runtime.revoke_override_for(&existing.summary.integration_id);
             let target_hint = endpoint_override.as_deref().or(instance_url.as_deref());
             if let Ok(http) = build_http_client(target_hint) {
                 let req = RevokeRequest {
@@ -295,14 +227,9 @@ pub async fn delete_credential(
                     "fallback_active_credential_id": outcome.fallback_active_credential_id,
                     "revoke": revoke_report,
                 })),
-            )
-                .into_response()
+            ).into_response()
         }
-        Ok(None) => err_resp(
-            StatusCode::NOT_FOUND,
-            "credential_not_found",
-            "Credential not found",
-        ),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "credential_not_found", "Credential not found"),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -312,32 +239,19 @@ pub async fn activate_credential(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
-    let key = match derive_credential_key(&state) {
-        Ok(k) => k,
-        Err(e) => return map_telegram_err(e),
-    };
+    let key = match derive_credential_key(&state) { Ok(k) => k, Err(e) => return map_telegram_err(e), };
     match db_activate_credential(&state.db, &key, auth.user_id, &id) {
         Ok(Some(summary)) => {
             super::sync_active_integration_to_magpie(&state, auth.user_id, &summary.integration_id);
             (StatusCode::OK, Json(summary)).into_response()
         }
-        Ok(None) => err_resp(
-            StatusCode::NOT_FOUND,
-            "credential_not_found",
-            "Credential not found",
-        ),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "credential_not_found", "Credential not found"),
         Err(e) => map_telegram_err(e),
     }
 }
 
-pub async fn export_credentials(
-    auth: AuthBearer,
-    State(state): State<Arc<AppState>>,
-) -> Response {
-    let key = match derive_credential_key(&state) {
-        Ok(k) => k,
-        Err(e) => return map_telegram_err(e),
-    };
+pub async fn export_credentials(auth: AuthBearer, State(state): State<Arc<AppState>>,) -> Response {
+    let key = match derive_credential_key(&state) { Ok(k) => k, Err(e) => return map_telegram_err(e), };
     let records = match export_user_credentials(&state.db, &key, auth.user_id) {
         Ok(r) => r,
         Err(e) => return map_telegram_err(e),
@@ -348,31 +262,18 @@ pub async fn export_credentials(
         credentials: records,
     };
     let mut resp = (StatusCode::OK, Json(payload)).into_response();
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
 
-pub async fn import_credentials(
-    auth: AuthBearer,
-    State(state): State<Arc<AppState>>,
-    body: Bytes,
-) -> Response {
+pub async fn import_credentials(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     if body.is_empty() {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "empty_body",
-            "Import JSON payload cannot be empty",
-        );
+        return err_resp(StatusCode::BAD_REQUEST, "empty_body", "Import JSON payload cannot be empty");
     }
     let root: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
-            return err_resp(
-                StatusCode::BAD_REQUEST,
-                "invalid_json",
-                &format!("Malformed import JSON: {e}"),
-            );
+            return err_resp(StatusCode::BAD_REQUEST, "invalid_json", &format!("Malformed import JSON: {e}"),);
         }
     };
     let Some(obj) = root.as_object() else {
@@ -395,10 +296,7 @@ pub async fn import_credentials(
                     );
                 }
             };
-            let mapped = export
-                .credentials
-                .into_iter()
-                .map(|r| ImportCredentialItem {
+            let mapped = export.credentials.into_iter().map(|r| ImportCredentialItem {
                     credential_id: Some(r.credential_id),
                     integration_id: r.integration_id,
                     label: r.label,
@@ -408,8 +306,7 @@ pub async fn import_credentials(
                     metadata: r.metadata,
                     created_at_ms: Some(r.created_at_ms),
                     updated_at_ms: Some(r.updated_at_ms),
-                })
-                .collect();
+                }).collect();
             ("opencode_export", mapped)
         } else {
             let raw_str = match std::str::from_utf8(&body) {
@@ -424,13 +321,9 @@ pub async fn import_credentials(
             };
             let legacy = match parse_legacy_opencode_auth_json(raw_str) {
                 Ok(list) => list,
-                Err(e) => {
-                    return err_resp(StatusCode::BAD_REQUEST, "invalid_legacy_auth_json", &e);
-                }
+                Err(e) => { return err_resp(StatusCode::BAD_REQUEST, "invalid_legacy_auth_json", &e); }
             };
-            let mapped = legacy
-                .into_iter()
-                .map(|r| ImportCredentialItem {
+            let mapped = legacy.into_iter().map(|r| ImportCredentialItem {
                     credential_id: None,
                     integration_id: r.integration_id,
                     label: r.label,
@@ -440,8 +333,7 @@ pub async fn import_credentials(
                     metadata: r.metadata,
                     created_at_ms: None,
                     updated_at_ms: None,
-                })
-                .collect();
+                }).collect();
             ("legacy_auth_json", mapped)
         };
 
@@ -451,20 +343,13 @@ pub async fn import_credentials(
         }
     }
 
-    let key = match derive_credential_key(&state) {
-        Ok(k) => k,
-        Err(e) => return map_telegram_err(e),
-    };
+    let key = match derive_credential_key(&state) { Ok(k) => k, Err(e) => return map_telegram_err(e), };
     match import_credentials_batch(&state.db, &key, auth.user_id, items) {
         Ok(outcome) => {
             let mut synced_integrations = std::collections::BTreeSet::new();
             for cred in &outcome.imported {
                 if synced_integrations.insert(cred.integration_id.clone()) {
-                    super::sync_active_integration_to_magpie(
-                        &state,
-                        auth.user_id,
-                        &cred.integration_id,
-                    );
+                    super::sync_active_integration_to_magpie(&state, auth.user_id, &cred.integration_id);
                 }
             }
             (
@@ -478,8 +363,7 @@ pub async fn import_credentials(
                     "skipped_ids": outcome.skipped_ids,
                     "credentials": outcome.imported,
                 })),
-            )
-                .into_response()
+            ).into_response()
         }
         Err(e) => map_telegram_err(e),
     }

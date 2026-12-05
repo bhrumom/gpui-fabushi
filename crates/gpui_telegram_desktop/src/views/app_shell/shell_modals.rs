@@ -194,9 +194,9 @@ fn sync_magpie_app_proxy_override(cfg: Option<&ClientProxyConfig>) {
             }
             None => format!("{scheme}://{formatted_host}:{}", c.port),
         };
-        Some(magpie_gateway::SystemProxyConfig::from_all_proxy_url(url))
+        Some(fabushi_harness::gateway::SystemProxyConfig::from_all_proxy_url(url))
     });
-    magpie_gateway::set_app_proxy_override(override_cfg);
+    fabushi_harness::gateway::set_app_proxy_override(override_cfg);
 }
 
 impl AppShell {

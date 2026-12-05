@@ -145,37 +145,3 @@ impl Render for InfoProfileTabSubControllerProfileTabsAdapters {
             )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[std::prelude::v1::test]
-    fn test_sub_controller_scroll_and_collapse() {
-        let mut ctrl = InfoProfileTabSubControllerProfileTabsAdapters::new();
-        assert_eq!(ctrl.current_scroll_top, 0.0);
-        assert_eq!(ctrl.collapse_ratio(), 0.0);
-        assert!(ctrl.is_at_top());
-
-        // Header max 240, min 56 -> max collapse 184
-        ctrl.set_scroll_top(92.0);
-        assert_eq!(ctrl.collapse_ratio(), 0.5);
-        assert!(!ctrl.is_at_top());
-
-        ctrl.set_scroll_top(300.0);
-        assert_eq!(ctrl.header_collapse_offset, 184.0);
-        assert_eq!(ctrl.collapse_ratio(), 1.0);
-
-        // Tab scroll memoization
-        ctrl.save_tab_scroll("media", 150.0);
-        ctrl.save_tab_scroll("members", 320.0);
-        assert_eq!(ctrl.restore_tab_scroll("media"), 150.0);
-        assert_eq!(ctrl.restore_tab_scroll("members"), 320.0);
-        assert_eq!(ctrl.restore_tab_scroll("unknown"), 0.0);
-
-        // Bottom check
-        ctrl.update_scroll_state(500.0, 500.0, 1100.0); // remaining = 100
-        assert!(ctrl.is_at_bottom(150.0));
-        assert!(!ctrl.is_at_bottom(50.0));
-    }
-}

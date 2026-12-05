@@ -38,14 +38,7 @@ pub fn extract_media_metadata(bytes: &[u8], mime_type: &str, is_voice: bool, is_
         None
     };
 
-    ExtractedMediaMetadata {
-        width,
-        height,
-        duration_seconds,
-        waveform,
-        thumbnail_data_url,
-        sha256,
-    }
+    ExtractedMediaMetadata { width, height, duration_seconds, waveform, thumbnail_data_url, sha256, }
 }
 
 fn detect_image_dimensions(bytes: &[u8], mime: &str) -> Option<(Option<u32>, Option<u32>)> {
@@ -60,9 +53,7 @@ fn detect_image_dimensions(bytes: &[u8], mime: &str) -> Option<(Option<u32>, Opt
         return Some((Some(w), Some(h)));
     }
     if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
-        if let Some((w, h)) = parse_jpeg_dims(bytes) {
-            return Some((Some(w), Some(h)));
-        }
+        if let Some((w, h)) = parse_jpeg_dims(bytes) { return Some((Some(w), Some(h))); }
     }
     if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         if &bytes[12..16] == b"VP8X" {
@@ -80,9 +71,7 @@ fn detect_image_dimensions(bytes: &[u8], mime: &str) -> Option<(Option<u32>, Opt
             return Some((Some(w), Some(h)));
         }
     }
-    if mime.starts_with("image/") {
-        return Some((Some(640), Some(480)));
-    }
+    if mime.starts_with("image/") { return Some((Some(640), Some(480))); }
     None
 }
 
@@ -96,10 +85,7 @@ fn parse_jpeg_dims(bytes: &[u8]) -> Option<(u32, u32)> {
             let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32;
             return Some((w, h));
         }
-        if marker == 0xD8 || marker == 0xD9 || marker == 0x00 || (0xD0..=0xD7).contains(&marker) {
-            i += 2;
-            continue;
-        }
+        if marker == 0xD8 || marker == 0xD9 || marker == 0x00 || (0xD0..=0xD7).contains(&marker) { i += 2; continue; }
         if i + 4 >= bytes.len() { break; }
         let seg_len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
         if seg_len < 2 { break; }
@@ -117,18 +103,13 @@ fn extract_audio_waveform(bytes: &[u8]) -> (u32, Vec<u8>) {
         let sample_rate = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]).max(8000);
         let bits_per_sample = u16::from_le_bytes([bytes[34], bytes[35]]).max(8) as u32;
         let byte_rate = sample_rate * channels * (bits_per_sample / 8);
-        if byte_rate > 0 {
-            duration_secs = ((bytes.len().saturating_sub(44) as u32) / byte_rate).max(1);
-        }
+        if byte_rate > 0 { duration_secs = ((bytes.len().saturating_sub(44) as u32) / byte_rate).max(1); }
         pcm_slice = &bytes[44..];
     }
 
     let bars = 100usize;
     let mut out = Vec::with_capacity(bars);
-    if pcm_slice.is_empty() {
-        out.resize(bars, 0);
-        return (duration_secs, out);
-    }
+    if pcm_slice.is_empty() { out.resize(bars, 0); return (duration_secs, out); }
     let chunk = (pcm_slice.len() / bars).max(1);
     for idx in 0..bars {
         let start = (idx * pcm_slice.len()) / bars;

@@ -123,16 +123,9 @@ pub struct AutomationAppRunRecord {
 
 #[derive(Debug, Clone)]
 pub enum PublishAutomationAppOutcome {
-    Published {
-        app: AutomationAppRecord,
-        version: AutomationAppVersionRecord,
-        created_new_app: bool,
-    },
+    Published { app: AutomationAppRecord, version: AutomationAppVersionRecord, created_new_app: bool, },
     ForbiddenOwner,
-    DuplicateVersion {
-        app_id: String,
-        version: String,
-    },
+    DuplicateVersion { app_id: String, version: String, },
 }
 
 #[derive(Debug, Clone)]
@@ -149,53 +142,30 @@ pub enum InstallAutomationAppOutcome {
 
 #[derive(Debug, Clone)]
 pub enum RecordAutomationRunOutcome {
-    Recorded {
-        app: AutomationAppRecord,
-        last_run_at_ms: i64,
-    },
+    Recorded { app: AutomationAppRecord, last_run_at_ms: i64, },
     NotFound,
-    VersionNotFound {
-        version: String,
-    },
+    VersionNotFound { version: String, },
 }
 
 pub(crate) fn normalize_domain_host(raw: &str) -> Option<String> {
     let mut s = raw.trim().to_ascii_lowercase();
-    if s.is_empty() {
-        return None;
-    }
+    if s.is_empty() { return None; }
     if let Some((_, rest)) = s.split_once("://") {
         s = rest.to_string();
     }
-    if let Some((host_port, _)) = s.split_once(['/', '?', '#']) {
-        s = host_port.to_string();
-    }
-    if let Some((_, host_port)) = s.rsplit_once('@') {
-        s = host_port.to_string();
-    }
+    if let Some((host_port, _)) = s.split_once(['/', '?', '#']) { s = host_port.to_string(); }
+    if let Some((_, host_port)) = s.rsplit_once('@') { s = host_port.to_string(); }
     if let Some((host, port)) = s.rsplit_once(':') {
-        if port.chars().all(|c| c.is_ascii_digit()) {
-            s = host.to_string();
-        }
+        if port.chars().all(|c| c.is_ascii_digit()) { s = host.to_string(); }
     }
-    while let Some(stripped) = s.strip_prefix("*.") {
-        s = stripped.to_string();
-    }
+    while let Some(stripped) = s.strip_prefix("*.") { s = stripped.to_string(); }
     let trimmed = s.trim_matches('.').trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
 }
 
 pub(crate) fn domain_matches_target_list(target_domains_json: &str, filter_domain: &str) -> bool {
-    let Some(needle) = normalize_domain_host(filter_domain) else {
-        return true;
-    };
-    let Ok(domains) = serde_json::from_str::<Vec<String>>(target_domains_json) else {
-        return false;
-    };
+    let Some(needle) = normalize_domain_host(filter_domain) else { return true; };
+    let Ok(domains) = serde_json::from_str::<Vec<String>>(target_domains_json) else { return false; };
     domains.iter().any(|entry| {
         normalize_domain_host(entry).is_some_and(|dom| {
             dom == needle
@@ -225,10 +195,7 @@ fn row_to_app_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationAppR
     })
 }
 
-fn load_app_record_conn(
-    conn: &rusqlite::Connection,
-    app_id: &str,
-) -> Result<Option<AutomationAppRecord>> {
+fn load_app_record_conn(conn: &rusqlite::Connection, app_id: &str) -> Result<Option<AutomationAppRecord>> {
     conn.query_row(
         r#"
         SELECT a.app_id, a.slug, a.author_user_id, u.username, a.name, a.description,
@@ -240,9 +207,7 @@ fn load_app_record_conn(
         "#,
         params![app_id],
         row_to_app_record,
-    )
-    .optional()
-    .map_db()
+    ).optional().map_db()
 }
 
 impl ServerDatabase {
@@ -262,32 +227,25 @@ impl ServerDatabase {
         now_ms: i64,
     ) -> Result<PublishAutomationAppOutcome> {
         self.pool.with_transaction(|tx| {
-            let existing: Option<(i64, i64)> = tx
-                .query_row(
+            let existing: Option<(i64, i64)> = tx.query_row(
                     "SELECT author_user_id, created_at_ms FROM automation_apps WHERE app_id = ?1",
                     params![app_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
 
             let created_new_app = match existing {
                 Some((existing_author, _)) => {
-                    if existing_author != author_user_id {
-                        return Ok(PublishAutomationAppOutcome::ForbiddenOwner);
-                    }
+                    if existing_author != author_user_id { return Ok(PublishAutomationAppOutcome::ForbiddenOwner); }
                     false
                 }
                 None => true,
             };
 
-            let dup_version: bool = tx
-                .query_row(
+            let dup_version: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM automation_app_versions WHERE app_id = ?1 AND version = ?2)",
                     params![app_id, version],
                     |r| r.get(0),
-                )
-                .map_db()?;
+                ).map_db()?;
             if dup_version {
                 return Ok(PublishAutomationAppOutcome::DuplicateVersion {
                     app_id: app_id.to_string(),
@@ -331,8 +289,7 @@ impl ServerDatabase {
                     created_at_ms,
                     now_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
 
             tx.execute(
                 r#"
@@ -341,8 +298,7 @@ impl ServerDatabase {
                 ) VALUES (?1, ?2, ?3, ?4, ?5)
                 "#,
                 params![app_id, version, manifest_json, content_sha256, now_ms],
-            )
-            .map_db()?;
+            ).map_db()?;
 
             let app = load_app_record_conn(tx, app_id)?.ok_or_else(|| {
                 gpui_telegram_core::error::TelegramError::Database(
@@ -357,11 +313,7 @@ impl ServerDatabase {
                 created_at_ms: now_ms,
             };
 
-            Ok(PublishAutomationAppOutcome::Published {
-                app,
-                version: ver,
-                created_new_app,
-            })
+            Ok(PublishAutomationAppOutcome::Published { app, version: ver, created_new_app, })
         })
     }
 
@@ -374,15 +326,12 @@ impl ServerDatabase {
         offset: usize,
     ) -> Result<(Vec<AutomationAppRecord>, usize)> {
         let q_lower = query.trim().to_ascii_lowercase();
-        let cat_lower = category
-            .map(str::trim)
-            .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("all"))
+        let cat_lower = category.map(str::trim).filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("all"))
             .map(|c| c.to_ascii_lowercase());
         let dom_filter = domain.and_then(normalize_domain_host);
 
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT a.app_id, a.slug, a.author_user_id, u.username, a.name, a.description,
                            a.category, a.target_domains_json, a.latest_version, a.manifest_json,
@@ -392,22 +341,15 @@ impl ServerDatabase {
                     WHERE a.is_published = 1
                     ORDER BY a.install_count DESC, a.run_count DESC, a.updated_at_ms DESC, a.app_id ASC
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
 
             let rows = stmt.query_map([], row_to_app_record).map_db()?;
             let mut filtered = Vec::new();
             for row in rows {
                 let rec = row.map_db()?;
-                if let Some(ref cat) = cat_lower {
-                    if rec.category.trim().to_ascii_lowercase() != *cat {
-                        continue;
-                    }
-                }
+                if let Some(ref cat) = cat_lower { if rec.category.trim().to_ascii_lowercase() != *cat { continue; } }
                 if let Some(ref dom) = dom_filter {
-                    if !domain_matches_target_list(&rec.target_domains_json, dom) {
-                        continue;
-                    }
+                    if !domain_matches_target_list(&rec.target_domains_json, dom) { continue; }
                 }
                 if !q_lower.is_empty() {
                     let hay = format!(
@@ -418,11 +360,8 @@ impl ServerDatabase {
                         rec.description,
                         rec.category,
                         rec.target_domains_json
-                    )
-                    .to_ascii_lowercase();
-                    if !hay.contains(&q_lower) {
-                        continue;
-                    }
+                    ).to_ascii_lowercase();
+                    if !hay.contains(&q_lower) { continue; }
                 }
                 filtered.push(rec);
             }
@@ -433,27 +372,20 @@ impl ServerDatabase {
     }
 
     pub fn get_automation_app(&self, app_id: &str) -> Result<Option<AutomationAppRecord>> {
-        self.pool
-            .with_reader(|conn| load_app_record_conn(conn, app_id))
+        self.pool.with_reader(|conn| load_app_record_conn(conn, app_id))
     }
 
-    pub fn list_automation_app_versions(
-        &self,
-        app_id: &str,
-    ) -> Result<Vec<AutomationAppVersionRecord>> {
+    pub fn list_automation_app_versions(&self, app_id: &str) -> Result<Vec<AutomationAppVersionRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT app_id, version, manifest_json, content_sha256, created_at_ms
                     FROM automation_app_versions
                     WHERE app_id = ?1
                     ORDER BY created_at_ms DESC, rowid DESC
                     "#,
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map(params![app_id], |r| {
+                ).map_db()?;
+            let rows = stmt.query_map(params![app_id], |r| {
                     Ok(AutomationAppVersionRecord {
                         app_id: r.get(0)?,
                         version: r.get(1)?,
@@ -461,28 +393,21 @@ impl ServerDatabase {
                         content_sha256: r.get(3)?,
                         created_at_ms: r.get(4)?,
                     })
-                })
-                .map_db()?;
+                }).map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
     }
 
-    pub fn is_automation_app_installed_map(
-        &self,
-        user_id: i64,
-    ) -> Result<HashMap<String, UserAutomationAppRecord>> {
+    pub fn is_automation_app_installed_map(&self, user_id: i64) -> Result<HashMap<String, UserAutomationAppRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT user_id, app_id, installed_version, installed_at_ms, last_run_at_ms
                     FROM user_automation_apps
                     WHERE user_id = ?1
                     "#,
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map(params![user_id], |r| {
+                ).map_db()?;
+            let rows = stmt.query_map(params![user_id], |r| {
                     Ok(UserAutomationAppRecord {
                         user_id: r.get(0)?,
                         app_id: r.get(1)?,
@@ -490,39 +415,28 @@ impl ServerDatabase {
                         installed_at_ms: r.get(3)?,
                         last_run_at_ms: r.get(4)?,
                     })
-                })
-                .map_db()?;
+                }).map_db()?;
             let mut out = HashMap::new();
-            for row in rows {
-                let rec = row.map_db()?;
-                out.insert(rec.app_id.clone(), rec);
-            }
+            for row in rows { let rec = row.map_db()?; out.insert(rec.app_id.clone(), rec); }
             Ok(out)
         })
     }
 
     pub fn get_user_local_run_counts(&self, user_id: i64) -> Result<HashMap<String, u64>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT app_id, COUNT(*)
                     FROM automation_app_runs
                     WHERE user_id = ?1
                     GROUP BY app_id
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
             let rows = stmt
-                .query_map(params![user_id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
-                })
+                .query_map(params![user_id], |r| { Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)) })
                 .map_db()?;
             let mut out = HashMap::new();
-            for row in rows {
-                let (app_id, cnt) = row.map_db()?;
-                out.insert(app_id, cnt);
-            }
+            for row in rows { let (app_id, cnt) = row.map_db()?; out.insert(app_id, cnt); }
             Ok(out)
         })
     }
@@ -533,8 +447,7 @@ impl ServerDatabase {
     ) -> Result<Vec<(AutomationAppRecord, UserAutomationAppRecord, String, u64)>> {
         let run_counts = self.get_user_local_run_counts(user_id)?;
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT a.app_id, a.slug, a.author_user_id, usr.username, a.name, a.description,
                            a.category, a.target_domains_json, a.latest_version,
@@ -550,10 +463,8 @@ impl ServerDatabase {
                     WHERE ua.user_id = ?1
                     ORDER BY ua.installed_at_ms DESC, ua.app_id ASC
                     "#,
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map(params![user_id], |r| {
+                ).map_db()?;
+            let rows = stmt.query_map(params![user_id], |r| {
                     let app = row_to_app_record(r)?;
                     let install = UserAutomationAppRecord {
                         user_id: r.get(15)?,
@@ -570,8 +481,7 @@ impl ServerDatabase {
                     };
                     let local_runs = run_counts.get(&app.app_id).copied().unwrap_or(0);
                     Ok((app, install, content_sha256, local_runs))
-                })
-                .map_db()?;
+                }).map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
     }
@@ -590,8 +500,7 @@ impl ServerDatabase {
                 return Ok(InstallAutomationAppOutcome::NotFound);
             }
 
-            let existing: Option<UserAutomationAppRecord> = tx
-                .query_row(
+            let existing: Option<UserAutomationAppRecord> = tx.query_row(
                     r#"
                     SELECT user_id, app_id, installed_version, installed_at_ms, last_run_at_ms
                     FROM user_automation_apps
@@ -607,9 +516,7 @@ impl ServerDatabase {
                             last_run_at_ms: r.get(4)?,
                         })
                     },
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
 
             let newly_installed = existing.is_none();
             if newly_installed {
@@ -620,19 +527,16 @@ impl ServerDatabase {
                     ) VALUES (?1, ?2, ?3, ?4, NULL)
                     "#,
                     params![user_id, app_id, app.latest_version, now_ms],
-                )
-                .map_db()?;
+                ).map_db()?;
                 tx.execute(
                     "UPDATE automation_apps SET install_count = install_count + 1, updated_at_ms = ?1 WHERE app_id = ?2",
                     params![now_ms, app_id],
-                )
-                .map_db()?;
+                ).map_db()?;
             } else {
                 tx.execute(
                     "UPDATE user_automation_apps SET installed_version = ?1 WHERE user_id = ?2 AND app_id = ?3",
                     params![app.latest_version, user_id, app_id],
-                )
-                .map_db()?;
+                ).map_db()?;
             }
 
             let updated_app = load_app_record_conn(tx, app_id)?.ok_or_else(|| {
@@ -640,8 +544,7 @@ impl ServerDatabase {
                     "automation_apps row missing after install".to_string(),
                 )
             })?;
-            let install = tx
-                .query_row(
+            let install = tx.query_row(
                     r#"
                     SELECT user_id, app_id, installed_version, installed_at_ms, last_run_at_ms
                     FROM user_automation_apps
@@ -657,26 +560,18 @@ impl ServerDatabase {
                             last_run_at_ms: r.get(4)?,
                         })
                     },
-                )
-                .map_db()?;
-            let content_sha256: String = tx
-                .query_row(
+                ).map_db()?;
+            let content_sha256: String = tx.query_row(
                     "SELECT content_sha256 FROM automation_app_versions WHERE app_id = ?1 AND version = ?2",
                     params![app_id, install.installed_version],
                     |r| r.get(0),
-                )
-                .optional()
-                .map_db()?
-                .unwrap_or_else(|| {
-                    crate::db::mcp_oauth_store::sha256_hex(&updated_app.manifest_json)
-                });
-            let local_run_count: u64 = tx
-                .query_row(
+                ).optional().map_db()?
+                .unwrap_or_else(|| { crate::db::mcp_oauth_store::sha256_hex(&updated_app.manifest_json) });
+            let local_run_count: u64 = tx.query_row(
                     "SELECT COUNT(*) FROM automation_app_runs WHERE user_id = ?1 AND app_id = ?2",
                     params![user_id, app_id],
                     |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
-                )
-                .map_db()?;
+                ).map_db()?;
 
             Ok(InstallAutomationAppOutcome::Installed {
                 app: updated_app,
@@ -688,41 +583,26 @@ impl ServerDatabase {
         })
     }
 
-    pub fn uninstall_automation_app(
-        &self,
-        user_id: i64,
-        app_id: &str,
-        now_ms: i64,
-    ) -> Result<Option<bool>> {
+    pub fn uninstall_automation_app(&self, user_id: i64, app_id: &str, now_ms: i64) -> Result<Option<bool>> {
         self.pool.with_transaction(|tx| {
-            let app_row: Option<(i64, bool)> = tx
-                .query_row(
+            let app_row: Option<(i64, bool)> = tx.query_row(
                     "SELECT author_user_id, is_published != 0 FROM automation_apps WHERE app_id = ?1",
                     params![app_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_db()?;
-            let Some((author_user_id, is_published)) = app_row else {
-                return Ok(None);
-            };
-            let deleted = tx
-                .execute(
+                ).optional().map_db()?;
+            let Some((author_user_id, is_published)) = app_row else { return Ok(None); };
+            let deleted = tx.execute(
                     "DELETE FROM user_automation_apps WHERE user_id = ?1 AND app_id = ?2",
                     params![user_id, app_id],
-                )
-                .map_db()?;
+                ).map_db()?;
             if deleted > 0 {
                 tx.execute(
                     "UPDATE automation_apps SET install_count = MAX(0, install_count - 1), updated_at_ms = ?1 WHERE app_id = ?2",
                     params![now_ms, app_id],
-                )
-                .map_db()?;
+                ).map_db()?;
                 return Ok(Some(true));
             }
-            if !is_published && author_user_id != user_id {
-                return Ok(None);
-            }
+            if !is_published && author_user_id != user_id { return Ok(None); }
             Ok(Some(false))
         })
     }
@@ -744,23 +624,17 @@ impl ServerDatabase {
             let Some(app) = load_app_record_conn(tx, app_id)? else {
                 return Ok(RecordAutomationRunOutcome::NotFound);
             };
-            if !app.is_published && app.author_user_id != user_id {
-                return Ok(RecordAutomationRunOutcome::NotFound);
-            }
+            if !app.is_published && app.author_user_id != user_id { return Ok(RecordAutomationRunOutcome::NotFound); }
 
             let run_version =
                 if let Some(explicit_ver) = version.map(str::trim).filter(|v| !v.is_empty()) {
-                    let exists: bool = tx
-                        .query_row(
+                    let exists: bool = tx.query_row(
                             "SELECT EXISTS(SELECT 1 FROM automation_app_versions WHERE app_id = ?1 AND version = ?2)",
                             params![app_id, explicit_ver],
                             |r| r.get(0),
-                        )
-                        .map_db()?;
+                        ).map_db()?;
                     if !exists {
-                        return Ok(RecordAutomationRunOutcome::VersionNotFound {
-                            version: explicit_ver.to_string(),
-                        });
+                        return Ok(RecordAutomationRunOutcome::VersionNotFound { version: explicit_ver.to_string(), });
                     }
                     explicit_ver
                 } else {
@@ -785,20 +659,17 @@ impl ServerDatabase {
                     error,
                     now_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
 
             tx.execute(
                 "UPDATE automation_apps SET run_count = run_count + 1, updated_at_ms = ?1 WHERE app_id = ?2",
                 params![now_ms, app_id],
-            )
-            .map_db()?;
+            ).map_db()?;
 
             tx.execute(
                 "UPDATE user_automation_apps SET last_run_at_ms = ?1 WHERE user_id = ?2 AND app_id = ?3",
                 params![now_ms, user_id, app_id],
-            )
-            .map_db()?;
+            ).map_db()?;
 
             let updated_app = load_app_record_conn(tx, app_id)?.ok_or_else(|| {
                 gpui_telegram_core::error::TelegramError::Database(
@@ -806,48 +677,8 @@ impl ServerDatabase {
                 )
             })?;
 
-            Ok(RecordAutomationRunOutcome::Recorded {
-                app: updated_app,
-                last_run_at_ms: now_ms,
-            })
+            Ok(RecordAutomationRunOutcome::Recorded { app: updated_app, last_run_at_ms: now_ms, })
         })
     }
 
-    pub fn list_automation_app_runs(
-        &self,
-        app_id: &str,
-        limit: usize,
-    ) -> Result<Vec<AutomationAppRunRecord>> {
-        self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    r#"
-                    SELECT run_id, app_id, user_id, version, success, steps_executed,
-                           total_duration_ms, used_llm, error, recorded_at_ms
-                    FROM automation_app_runs
-                    WHERE app_id = ?1
-                    ORDER BY recorded_at_ms DESC, run_id DESC
-                    LIMIT ?2
-                    "#,
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map(params![app_id, limit as i64], |r| {
-                    Ok(AutomationAppRunRecord {
-                        run_id: r.get(0)?,
-                        app_id: r.get(1)?,
-                        user_id: r.get(2)?,
-                        version: r.get(3)?,
-                        success: r.get::<_, i64>(4)? != 0,
-                        steps_executed: r.get(5)?,
-                        total_duration_ms: r.get(6)?,
-                        used_llm: r.get::<_, i64>(7)? != 0,
-                        error: r.get(8)?,
-                        recorded_at_ms: r.get(9)?,
-                    })
-                })
-                .map_db()?;
-            rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
-        })
-    }
 }

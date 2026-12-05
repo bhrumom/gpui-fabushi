@@ -54,26 +54,14 @@ pub async fn on_creation_approved(
 ) -> Result<AtprotoCreationCrosspostRow, String> {
     if creation.review_status != CreationReviewStatus::Published
         || creation.visibility != CreationVisibility::Public
-    {
-        return Err(
-            "Zero-leak guard: only Published Public creations may be published to ATProto".into(),
-        );
-    }
+    { return Err("Zero-leak guard: only Published Public creations may be published to ATProto".into(),); }
 
     let owner_link = ensure_human_atproto_identity(state, creation.owner_user_id).await?;
-    let owner_did = Did::parse(&owner_link.did)
-        .map_err(|e| format!("invalid owner DID '{}': {e}", owner_link.did))?;
+    let owner_did = Did::parse(&owner_link.did).map_err(|e| format!("invalid owner DID '{}': {e}", owner_link.did))?;
 
-    let creator_bot_did = if state
-        .db
-        .get_bot_by_user_id(CREATOR_STUDIO_BOT_USER_ID as i64)
-        .ok()
-        .flatten()
-        .is_some()
+    let creator_bot_did = if state.db.get_bot_by_user_id(CREATOR_STUDIO_BOT_USER_ID as i64).ok().flatten().is_some()
     {
-        ensure_bot_atproto_identity(state, CREATOR_STUDIO_BOT_USER_ID as i64)
-            .await
-            .ok()
+        ensure_bot_atproto_identity(state, CREATOR_STUDIO_BOT_USER_ID as i64).await.ok()
             .and_then(|l| Did::parse(&l.did).ok())
     } else {
         None
@@ -84,12 +72,8 @@ pub async fn on_creation_approved(
         state.atproto.public_url.trim_end_matches('/'),
         creation.creation_id
     );
-    let item_tags: Vec<String> = creation
-        .tags
-        .iter()
-        .filter_map(|t| clamp_opt_text(Some(t.trim_start_matches('#')), 640, 64))
-        .take(16)
-        .collect();
+    let item_tags: Vec<String> = creation.tags.iter()
+        .filter_map(|t| clamp_opt_text(Some(t.trim_start_matches('#')), 640, 64)).take(16).collect();
 
     let mut item = CreationItem::new(
         map_creation_kind(creation.kind),
@@ -108,19 +92,14 @@ pub async fn on_creation_approved(
         "version": creation.version,
         "kind": creation.kind.as_str(),
     }));
-    item.validate()
-        .map_err(|e| format!("invalid CreationItem: {e}"))?;
+    item.validate().map_err(|e| format!("invalid CreationItem: {e}"))?;
 
-    let item_col = Nsid::parse(CREATION_ITEM_COLLECTION)
-        .map_err(|e| format!("invalid creation item NSID: {e}"))?;
+    let item_col = Nsid::parse(CREATION_ITEM_COLLECTION).map_err(|e| format!("invalid creation item NSID: {e}"))?;
     let item_rkey = RecordKey::parse(&normalize_atproto_rkey_from_id(&creation.creation_id))
         .map_err(|e| format!("invalid creation item rkey: {e}"))?;
     let item_json =
         serde_json::to_value(&item).map_err(|e| format!("failed encoding CreationItem: {e}"))?;
-    let item_out = state
-        .atproto
-        .pds
-        .put_record_internal(&owner_did, &item_col, item_rkey, item_json, Some(true))
+    let item_out = state.atproto.pds.put_record_internal(&owner_did, &item_col, item_rkey, item_json, Some(true))
         .map_err(|e| format!("failed committing app.fabushi.creation.item: {e}"))?;
 
     let now_ms = Utc::now().timestamp_millis();
@@ -131,11 +110,7 @@ pub async fn on_creation_approved(
         cid: item_cid.clone(),
         did: owner_did.as_str().to_owned(),
         collection: CREATION_ITEM_COLLECTION.to_owned(),
-        rkey: item_out
-            .uri
-            .rkey()
-            .map(|r| r.as_str().to_owned())
-            .unwrap_or_default(),
+        rkey: item_out.uri.rkey().map(|r| r.as_str().to_owned()).unwrap_or_default(),
         entity_kind: "creation".to_owned(),
         entity_id: creation.creation_id.clone(),
         root_at_uri: Some(item_uri.clone()),
@@ -155,10 +130,7 @@ pub async fn on_creation_approved(
             negate_label_vals: Vec::new(),
             duration_in_hours: None,
         }),
-        subject: OzoneSubject::StrongRef(StrongRef {
-            uri: item_out.uri.clone(),
-            cid: item_out.cid,
-        }),
+        subject: OzoneSubject::StrongRef(StrongRef { uri: item_out.uri.clone(), cid: item_out.cid, }),
         subject_blob_cids: None,
         created_by: state.atproto.service_did.clone(),
         mod_tool: Some(ModTool {
@@ -167,10 +139,7 @@ pub async fn on_creation_approved(
         }),
         external_id: Some(format!("creation-approved:{}", creation.creation_id)),
     };
-    state
-        .atproto
-        .ozone
-        .emit_event(&caller, &label_input)
+    state.atproto.ozone.emit_event(&caller, &label_input)
         .map_err(|e| format!("failed emitting Ozone creation-approved label: {e}"))?;
 
     let _ = state.atproto.flush_pds_events().await;
@@ -178,21 +147,11 @@ pub async fn on_creation_approved(
     // Cross-post Bluesky rich external card from CreatorStudioBot (or owner if bot absent)
     let poster_did = creator_bot_did.unwrap_or_else(|| owner_did.clone());
     let post_tags: Vec<String> = item_tags.iter().take(8).cloned().collect();
-    let hashtag_tail = post_tags
-        .iter()
-        .map(|t| format!("#{t}"))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let hashtag_tail = post_tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ");
     let raw_post_text = if hashtag_tail.is_empty() {
         format!("New {}: {} — {}", creation.kind.as_str(), creation.title, creation.summary)
     } else {
-        format!(
-            "New {}: {} — {} {}",
-            creation.kind.as_str(),
-            creation.title,
-            creation.summary,
-            hashtag_tail
-        )
+        format!("New {}: {} — {} {}", creation.kind.as_str(), creation.title, creation.summary, hashtag_tail)
     };
     let post_text = clamp_text_limits(&raw_post_text, 3_000, 300);
     let facets = build_post_facets(state, &post_text);
@@ -219,10 +178,7 @@ pub async fn on_creation_approved(
         RecordKey::parse(&normalize_atproto_rkey_from_id(&format!("crx-{}", creation.creation_id))),
         post_rec.to_record_json(),
     ) {
-        match state
-            .atproto
-            .pds
-            .put_record_internal(&poster_did, &post_col, post_rkey, post_json, Some(true))
+        match state.atproto.pds.put_record_internal(&poster_did, &post_col, post_rkey, post_json, Some(true))
         {
             Ok(out) => {
                 let uri_s = out.uri.as_str().to_owned();
@@ -246,9 +202,7 @@ pub async fn on_creation_approved(
         ozone_label_val: Some(CREATION_APPROVED_LABEL.to_owned()),
         updated_at_ms: Utc::now().timestamp_millis(),
     };
-    state
-        .db
-        .upsert_atproto_creation_crosspost(&row)
+    state.db.upsert_atproto_creation_crosspost(&row)
         .map_err(|e| format!("failed saving creation crosspost link: {e}"))?;
     Ok(row)
 }
@@ -256,14 +210,9 @@ pub async fn on_creation_approved(
 /// Negates Ozone `"creation-approved"` label, deletes `app.fabushi.creation.item` and
 /// the Bluesky cross-post from PDS, and clears bridge rows when a creation is unpublished/deleted.
 pub async fn on_creation_unpublished_or_deleted(state: &AppState, creation_id: &str) {
-    let Ok(Some(row)) = state.db.get_atproto_creation_crosspost(creation_id) else {
-        return;
-    };
+    let Ok(Some(row)) = state.db.get_atproto_creation_crosspost(creation_id) else { return; };
 
-    if let (Ok(item_uri), Ok(item_cid)) = (
-        AtUri::parse(&row.creation_at_uri),
-        CidV1::from_str(&row.creation_cid),
-    ) {
+    if let (Ok(item_uri), Ok(item_cid)) = (AtUri::parse(&row.creation_at_uri), CidV1::from_str(&row.creation_cid),) {
         let caller = OzoneCaller::admin(state.atproto.service_did.clone());
         let negate_input = EmitEventInput {
             event: ModEvent::Label(ModEventLabel {
@@ -272,10 +221,7 @@ pub async fn on_creation_unpublished_or_deleted(state: &AppState, creation_id: &
                 negate_label_vals: vec![CREATION_APPROVED_LABEL.to_owned()],
                 duration_in_hours: None,
             }),
-            subject: OzoneSubject::StrongRef(StrongRef {
-                uri: item_uri.clone(),
-                cid: item_cid,
-            }),
+            subject: OzoneSubject::StrongRef(StrongRef { uri: item_uri.clone(), cid: item_cid, }),
             subject_blob_cids: None,
             created_by: state.atproto.service_did.clone(),
             mod_tool: Some(ModTool {
@@ -290,9 +236,7 @@ pub async fn on_creation_unpublished_or_deleted(state: &AppState, creation_id: &
             Did::parse(&row.author_did),
             item_uri.collection(),
             item_uri.rkey(),
-        ) {
-            let _ = state.atproto.pds.delete_record_internal(&did, col, rkey);
-        }
+        ) { let _ = state.atproto.pds.delete_record_internal(&did, col, rkey); }
     }
 
     if let Some(ref bsky_uri_str) = row.bsky_post_uri
@@ -302,13 +246,9 @@ pub async fn on_creation_unpublished_or_deleted(state: &AppState, creation_id: &
             bsky_uri.collection(),
             bsky_uri.rkey(),
         )
-    {
-        let _ = state.atproto.pds.delete_record_internal(&did, col, rkey);
-    }
+    { let _ = state.atproto.pds.delete_record_internal(&did, col, rkey); }
 
-    let _ = state
-        .db
-        .delete_atproto_record_link_by_entity("creation", creation_id);
+    let _ = state.db.delete_atproto_record_link_by_entity("creation", creation_id);
     let _ = state.db.delete_atproto_creation_crosspost(creation_id);
     let _ = state.atproto.flush_pds_events().await;
 }

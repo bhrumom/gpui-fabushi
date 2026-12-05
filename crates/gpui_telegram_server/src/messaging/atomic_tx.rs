@@ -51,8 +51,7 @@ pub fn commit_incoming_message_tx(
                     "SELECT {} FROM messages WHERE chat_id = ?1 AND message_id = ?2",
                     crate::db::im_parity_store::MESSAGE_SELECT_COLS
                 );
-                let rec = tx
-                    .query_row(&sql, params![cid, mid], crate::db::im_parity_store::map_message_record_row)
+                let rec = tx.query_row(&sql, params![cid, mid], crate::db::im_parity_store::map_message_record_row)
                     .map_err(|e| TelegramError::Database(e.to_string()))?;
                 let existing_item = record_to_item(&rec)?;
                 if check_conflict && !messages_equal_semantically(&existing_item, &msg) {
@@ -155,8 +154,7 @@ pub fn edit_message_tx(
         );
         let rec = tx
             .query_row(&sql, params![chat_id.0, message_id.0], crate::db::im_parity_store::map_message_record_row)
-            .optional()
-            .map_err(|e| TelegramError::Database(e.to_string()))?
+            .optional().map_err(|e| TelegramError::Database(e.to_string()))?
             .ok_or_else(|| TelegramError::NotFound(format!("Message not found: {}:{}", chat_id, message_id)))?;
         let mut item = record_to_item(&rec)?;
         item.content = new_content.clone();
@@ -181,12 +179,8 @@ pub fn delete_messages_tx(db: &ServerDatabase, chat_id: ChatId, message_ids: Vec
             tx.execute(
                 "UPDATE messages SET deleted_at_ms = ?1 WHERE chat_id = ?2 AND message_id = ?3 AND deleted_at_ms IS NULL",
                 params![now_ms, chat_id.0, id.0],
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
-            tx.execute(
-                "DELETE FROM pinned_messages WHERE chat_id = ?1 AND message_id = ?2",
-                params![chat_id.0, id.0],
-            )
+            ).map_err(|e| TelegramError::Database(e.to_string()))?;
+            tx.execute("DELETE FROM pinned_messages WHERE chat_id = ?1 AND message_id = ?2", params![chat_id.0, id.0])
             .map_err(|e| TelegramError::Database(e.to_string()))?;
         }
         if !message_ids.is_empty() {
@@ -217,8 +211,7 @@ pub fn delete_messages_tx(db: &ServerDatabase, chat_id: ChatId, message_ids: Vec
                  updated_at_ms = ?2
                  WHERE chat_id = ?1",
                 params![chat_id.0, now_ms],
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            ).map_err(|e| TelegramError::Database(e.to_string()))?;
         }
         let tombstone = DeleteTombstone::new(PeerId::Chat(chat_id), message_ids, for_everyone);
         let ev = UpdateEvent::DeleteMessages(tombstone);

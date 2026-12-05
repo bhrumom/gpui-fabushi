@@ -36,9 +36,7 @@ pub struct SignalingHub {
 
 impl SignalingHub {
     /// Creates a new SignalingHub instance.
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub fn new() -> Self { Self::default() }
 
     /// Registers an active client channel (e.g. from an active WebSocket).
     pub fn register_client(&self, user_id: UserId, tx: mpsc::Sender<SignalingFrame>) {
@@ -46,9 +44,7 @@ impl SignalingHub {
     }
 
     /// Unregisters an active client channel upon disconnect.
-    pub fn unregister_client(&self, user_id: UserId) {
-        self.user_channels.write().remove(&user_id);
-    }
+    pub fn unregister_client(&self, user_id: UserId) { self.user_channels.write().remove(&user_id); }
 
     /// Registers a device-addressed client channel so multiple devices on the same
     /// user account can route WebRTC signaling independently.
@@ -59,54 +55,14 @@ impl SignalingHub {
         tx: mpsc::Sender<SignalingFrame>,
     ) {
         let dev = device_id.into().trim().to_string();
-        if dev.is_empty() {
-            self.register_client(user_id, tx);
-            return;
-        }
+        if dev.is_empty() { self.register_client(user_id, tx); return; }
         self.device_channels.write().insert((user_id, dev), tx);
     }
 
-    /// Unregisters a device-addressed client channel upon disconnect.
-    pub fn unregister_device_client(&self, user_id: UserId, device_id: &str) {
-        let dev = device_id.trim().to_string();
-        if !dev.is_empty() {
-            self.device_channels.write().remove(&(user_id, dev));
-        }
-    }
 
-    /// Returns whether a user is currently connected to the signaling gateway.
-    pub fn is_client_online(&self, user_id: UserId) -> bool {
-        self.user_channels.read().contains_key(&user_id)
-            || self
-                .device_channels
-                .read()
-                .keys()
-                .any(|(uid, _)| *uid == user_id)
-    }
 
-    /// Returns whether a specific `(user_id, device_id)` endpoint is connected.
-    pub fn is_device_online(&self, user_id: UserId, device_id: &str) -> bool {
-        let dev = device_id.trim();
-        !dev.is_empty()
-            && self
-                .device_channels
-                .read()
-                .contains_key(&(user_id, dev.to_string()))
-    }
 
-    /// Lists all online device IDs registered for `user_id`.
-    pub fn online_devices_for_user(&self, user_id: UserId) -> Vec<String> {
-        self.device_channels
-            .read()
-            .keys()
-            .filter_map(|(uid, dev)| if *uid == user_id { Some(dev.clone()) } else { None })
-            .collect()
-    }
 
-    /// Returns the `(caller_peer, callee_peer)` device endpoints for a device-routed call.
-    pub fn get_device_route(&self, call_id: &str) -> Option<(DevicePeer, DevicePeer)> {
-        self.device_routes.read().get(call_id).cloned()
-    }
 
     /// Dispatches a device-addressed signaling frame supporting same-account multi-device WebRTC.
     pub async fn dispatch_device_frame(
@@ -118,14 +74,9 @@ impl SignalingHub {
     ) -> Result<()> {
         let sender_dev = sender_device_id.trim().to_string();
         if sender_dev.is_empty() {
-            return Err(TelegramError::Validation(
-                "sender_device_id is required for device signaling".into(),
-            ));
+            return Err(TelegramError::Validation("sender_device_id is required for device signaling".into(),));
         }
-        let sender_peer = DevicePeer {
-            user_id: sender_user,
-            device_id: sender_dev.clone(),
-        };
+        let sender_peer = DevicePeer { user_id: sender_user, device_id: sender_dev.clone(), };
 
         match frame {
             SignalingFrame::Invite {
@@ -135,18 +86,11 @@ impl SignalingHub {
                 is_video,
             } => {
                 if from_user != sender_user {
-                    return Err(TelegramError::PermissionDenied(
-                        "Sender ID mismatch on invite".into(),
-                    ));
+                    return Err(TelegramError::PermissionDenied("Sender ID mismatch on invite".into(),));
                 }
-                let target_dev = target_device_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
+                let target_dev = target_device_id.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string)
                     .ok_or_else(|| {
-                        TelegramError::Validation(
-                            "target_device_id is required for device-addressed invite".into(),
-                        )
+                        TelegramError::Validation("target_device_id is required for device-addressed invite".into(),)
                     })?;
 
                 if from_user == to_user && sender_dev == target_dev {
@@ -155,15 +99,10 @@ impl SignalingHub {
                     ));
                 }
 
-                let target_peer = DevicePeer {
-                    user_id: to_user,
-                    device_id: target_dev,
-                };
+                let target_peer = DevicePeer { user_id: to_user, device_id: target_dev, };
                 let session = ServerCallSession::new(call_id.clone(), from_user, to_user, is_video);
                 self.sessions.write().insert(call_id.clone(), session);
-                self.device_routes
-                    .write()
-                    .insert(call_id.clone(), (sender_peer, target_peer.clone()));
+                self.device_routes.write().insert(call_id.clone(), (sender_peer, target_peer.clone()));
                 self.record_signal(call_id, frame.clone());
                 self.relay_to_device(&target_peer, frame).await?;
             }
@@ -280,9 +219,7 @@ impl SignalingHub {
                     }
                 };
                 self.record_signal(call_id, frame.clone());
-                if let Some(peer) = target {
-                    let _ = self.relay_to_device(&peer, frame).await;
-                }
+                if let Some(peer) = target { let _ = self.relay_to_device(&peer, frame).await; }
             }
         }
         Ok(())
@@ -300,9 +237,7 @@ impl SignalingHub {
                 if from_user != sender_id {
                     return Err(TelegramError::PermissionDenied("Sender ID mismatch on invite".into()));
                 }
-                if from_user == to_user {
-                    return Err(TelegramError::Validation("Cannot call self".into()));
-                }
+                if from_user == to_user { return Err(TelegramError::Validation("Cannot call self".into())); }
 
                 let session = ServerCallSession::new(call_id.clone(), from_user, to_user, is_video);
                 self.sessions.write().insert(call_id.clone(), session);
@@ -313,8 +248,7 @@ impl SignalingHub {
             SignalingFrame::Ringing { ref call_id } => {
                 let caller = {
                     let mut sessions = self.sessions.write();
-                    let session = sessions
-                        .get_mut(call_id)
+                    let session = sessions.get_mut(call_id)
                         .ok_or_else(|| TelegramError::NotFound(format!("Call session {call_id} not found")))?;
                     if session.callee() != sender_id {
                         return Err(TelegramError::PermissionDenied("Only callee can acknowledge ringing".into()));
@@ -328,8 +262,7 @@ impl SignalingHub {
             SignalingFrame::Accept { ref call_id } => {
                 let caller = {
                     let mut sessions = self.sessions.write();
-                    let session = sessions
-                        .get_mut(call_id)
+                    let session = sessions.get_mut(call_id)
                         .ok_or_else(|| TelegramError::NotFound(format!("Call session {call_id} not found")))?;
                     if session.callee() != sender_id {
                         return Err(TelegramError::PermissionDenied("Only callee can accept call".into()));
@@ -346,8 +279,7 @@ impl SignalingHub {
             } => {
                 let peer = {
                     let mut sessions = self.sessions.write();
-                    let session = sessions
-                        .get_mut(call_id)
+                    let session = sessions.get_mut(call_id)
                         .ok_or_else(|| TelegramError::NotFound(format!("Call session {call_id} not found")))?;
                     session.sdp_offer = Some(sdp.clone());
                     session.peer_of(sender_id)?
@@ -361,8 +293,7 @@ impl SignalingHub {
             } => {
                 let peer = {
                     let mut sessions = self.sessions.write();
-                    let session = sessions
-                        .get_mut(call_id)
+                    let session = sessions.get_mut(call_id)
                         .ok_or_else(|| TelegramError::NotFound(format!("Call session {call_id} not found")))?;
                     session.sdp_answer = Some(sdp.clone());
                     session.transition_to(CallState::Connected)?;
@@ -374,8 +305,7 @@ impl SignalingHub {
             SignalingFrame::IceCandidate { ref call_id, .. } => {
                 let peer = {
                     let sessions = self.sessions.read();
-                    let session = sessions
-                        .get(call_id)
+                    let session = sessions.get(call_id)
                         .ok_or_else(|| TelegramError::NotFound(format!("Call session {call_id} not found")))?;
                     session.peer_of(sender_id)?
                 };
@@ -397,9 +327,7 @@ impl SignalingHub {
                     }
                 };
                 self.record_signal(call_id, frame.clone());
-                if let Some(peer_id) = peer {
-                    let _ = self.relay_to_user(peer_id, frame).await;
-                }
+                if let Some(peer_id) = peer { let _ = self.relay_to_user(peer_id, frame).await; }
             }
         }
         Ok(())
@@ -407,11 +335,7 @@ impl SignalingHub {
 
     /// Records signaling history for a call ID (retains backward compatibility).
     pub fn record_signal(&self, call_id: &str, frame: SignalingFrame) {
-        self.active_calls
-            .write()
-            .entry(call_id.to_string())
-            .or_default()
-            .push(frame);
+        self.active_calls.write().entry(call_id.to_string()).or_default().push(frame);
     }
 
     /// Retrieves session snapshot if existing.
@@ -419,10 +343,6 @@ impl SignalingHub {
         self.sessions.read().get(call_id).cloned()
     }
 
-    /// Retrieves current call FSM state.
-    pub fn get_call_state(&self, call_id: &str) -> Option<CallState> {
-        self.sessions.read().get(call_id).map(|s| s.state())
-    }
 
     /// Adds a user to an SFU conference room.
     pub fn join_sfu_room(&self, chat_id: ChatId, user_id: UserId) {
@@ -445,9 +365,7 @@ impl SignalingHub {
     }
 
     /// Detaches any `AiMediaTap` from an SFU room.
-    pub fn detach_ai_tap(&self, chat_id: ChatId) {
-        self.sfu_bridge.write().detach_ai_tap(chat_id);
-    }
+    pub fn detach_ai_tap(&self, chat_id: ChatId) { self.sfu_bridge.write().detach_ai_tap(chat_id); }
 
     /// Retrieves the `AiMediaTap` attached to an SFU room, if any.
     pub fn get_ai_tap(&self, chat_id: ChatId) -> Option<Arc<dyn AiMediaTap>> {
@@ -467,11 +385,7 @@ impl SignalingHub {
         pcm: &[i16],
         sample_rate: u32,
         channels: u16,
-    ) {
-        self.sfu_bridge
-            .read()
-            .route_incoming_pcm(chat_id, sender_id, pcm, sample_rate, channels);
-    }
+    ) { self.sfu_bridge.read().route_incoming_pcm(chat_id, sender_id, pcm, sample_rate, channels); }
 
     /// Routes an outgoing AI TTS PCM frame through the SFU room's `AiMediaTap` and room subscribers.
     pub fn route_outgoing_tts_pcm(
@@ -481,47 +395,19 @@ impl SignalingHub {
         pcm: &[i16],
         sample_rate: u32,
         channels: u16,
-    ) {
-        self.sfu_bridge
-            .read()
-            .route_outgoing_tts_pcm(chat_id, bot_user_id, pcm, sample_rate, channels);
-    }
+    ) { self.sfu_bridge.read().route_outgoing_tts_pcm(chat_id, bot_user_id, pcm, sample_rate, channels); }
 
-    /// Multicasts a signaling frame to all SFU room members except the sender.
-    /// Returns the number of successfully delivered frames.
-    pub async fn broadcast_to_sfu_room(
-        &self,
-        chat_id: ChatId,
-        sender_id: UserId,
-        frame: SignalingFrame,
-    ) -> usize {
-        let subs = self.get_sfu_subscribers(chat_id);
-        let mut delivered = 0;
-        for user_id in subs {
-            if user_id != sender_id {
-                if self.relay_to_user(user_id, frame.clone()).await.is_ok() {
-                    delivered += 1;
-                }
-            }
-        }
-        delivered
-    }
 
     /// Relays a frame directly to a connected client channel.
     async fn relay_to_user(&self, target_user: UserId, frame: SignalingFrame) -> Result<()> {
         let tx = {
             self.user_channels.read().get(&target_user).cloned().or_else(|| {
-                self.device_channels
-                    .read()
-                    .iter()
-                    .find(|((uid, _), _)| *uid == target_user)
+                self.device_channels.read().iter().find(|((uid, _), _)| *uid == target_user)
                     .map(|(_, sender)| sender.clone())
             })
         };
         if let Some(sender) = tx {
-            sender
-                .send(frame)
-                .await
+            sender.send(frame).await
                 .map_err(|_| TelegramError::Internal("Client signaling channel disconnected".into()))?;
             Ok(())
         } else {
@@ -531,32 +417,18 @@ impl SignalingHub {
 
     /// Relays a frame strictly to a specific `(UserId, device_id)` endpoint.
     async fn relay_to_device(&self, target: &DevicePeer, frame: SignalingFrame) -> Result<()> {
-        let tx = {
-            self.device_channels
-                .read()
-                .get(&(target.user_id, target.device_id.clone()))
-                .cloned()
-        };
+        let tx = { self.device_channels.read().get(&(target.user_id, target.device_id.clone())).cloned() };
         if let Some(sender) = tx {
-            sender
-                .send(frame)
-                .await
+            sender.send(frame).await
                 .map_err(|_| TelegramError::Internal("Device signaling channel disconnected".into()))?;
             Ok(())
         } else {
-            Err(TelegramError::NotFound(format!(
-                "Device ({}, {}) is offline",
-                target.user_id, target.device_id
-            )))
+            Err(TelegramError::NotFound(format!("Device ({}, {}) is offline", target.user_id, target.device_id)))
         }
     }
 }
 
-fn counterpart_device(
-    caller: &DevicePeer,
-    callee: &DevicePeer,
-    sender: &DevicePeer,
-) -> Result<DevicePeer> {
+fn counterpart_device(caller: &DevicePeer, callee: &DevicePeer, sender: &DevicePeer) -> Result<DevicePeer> {
     if sender == caller {
         Ok(callee.clone())
     } else if sender == callee {
@@ -581,21 +453,11 @@ fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
 
 /// Generates RFC 5389 / RFC 5766 / coturn REST API ephemeral STUN/TURN credentials
 /// (`credential = base64(HMAC-SHA1(turn_secret, "{expiry}:{user_id}"))`).
-pub fn generate_turn_token(
-    user_id: UserId,
-    turn_secret: &str,
-    turn_uris: Vec<String>,
-    ttl_hours: i64,
-) -> TurnToken {
+pub fn generate_turn_token(user_id: UserId, turn_secret: &str, turn_uris: Vec<String>, ttl_hours: i64) -> TurnToken {
     let expires_at: DateTime<Utc> = Utc::now() + Duration::hours(ttl_hours);
     let username = format!("{}:{}", expires_at.timestamp(), user_id.raw());
     let mac = hmac_sha1(turn_secret.as_bytes(), username.as_bytes());
     let credential = BASE64.encode(mac);
 
-    TurnToken {
-        username,
-        credential,
-        uris: turn_uris,
-        expires_at,
-    }
+    TurnToken { username, credential, uris: turn_uris, expires_at, }
 }

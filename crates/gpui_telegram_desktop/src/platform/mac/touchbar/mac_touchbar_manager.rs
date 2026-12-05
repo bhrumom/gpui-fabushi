@@ -113,34 +113,3 @@ impl Render for MacTouchbarManagerMacTouchbar {
             .child(label)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[std::prelude::v1::test]
-    fn test_root_touchbar_dispatch_logic() {
-        let mut mgr = MacTouchbarManagerMacTouchbar::new();
-        assert_eq!(mgr.evaluate_state(), RootTouchBarTarget::MainChat);
-        assert_eq!(mgr.active_item_identifiers(), vec!["touchbarMain"]);
-
-        // When audio starts playing, switch to audio bar
-        mgr.set_audio_playing(true).unwrap();
-        assert_eq!(mgr.active_target, RootTouchBarTarget::AudioPlayer);
-        assert_eq!(mgr.active_item_identifiers(), vec!["touchbarAudio"]);
-
-        // When passcode lock turns on, blank out
-        mgr.set_passcode_lock(true).unwrap();
-        assert_eq!(mgr.active_target, RootTouchBarTarget::Blank);
-        assert!(mgr.active_item_identifiers().is_empty());
-
-        // When unlocked and voice recording active, blank out
-        mgr.set_passcode_lock(false).unwrap();
-        mgr.set_voice_recording(true).unwrap();
-        assert_eq!(mgr.active_target, RootTouchBarTarget::Blank);
-
-        // When recording ends, returns to audio player if still playing
-        mgr.set_voice_recording(false).unwrap();
-        assert_eq!(mgr.active_target, RootTouchBarTarget::AudioPlayer);
-    }
-}

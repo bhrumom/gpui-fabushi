@@ -32,9 +32,7 @@ impl SearchDocument {
     }
 
     /// Accessor for message body (alias for content).
-    pub fn body(&self) -> &str {
-        &self.content
-    }
+    pub fn body(&self) -> &str { &self.content }
 }
 
 /// Query parameters for scoped search across chats, senders, dates, and media types.
@@ -64,38 +62,14 @@ impl Default for SearchQueryParams {
 }
 
 impl SearchQueryParams {
-    pub fn new(query: impl Into<String>) -> Self {
-        Self {
-            query: query.into(),
-            ..Default::default()
-        }
-    }
+    pub fn new(query: impl Into<String>) -> Self { Self { query: query.into(),..Default::default() } }
 
-    pub fn with_chat_id(mut self, chat_id: impl Into<String>) -> Self {
-        self.chat_id = Some(chat_id.into());
-        self
-    }
+    pub fn with_chat_id(mut self, chat_id: impl Into<String>) -> Self { self.chat_id = Some(chat_id.into()); self }
 
-    pub fn with_sender_id(mut self, sender_id: impl Into<String>) -> Self {
-        self.sender_id = Some(sender_id.into());
-        self
-    }
 
-    pub fn with_media_type(mut self, media_type: impl Into<String>) -> Self {
-        self.media_type = Some(media_type.into());
-        self
-    }
 
-    pub fn with_date_range(mut self, from_date: Option<i64>, to_date: Option<i64>) -> Self {
-        self.from_date = from_date;
-        self.to_date = to_date;
-        self
-    }
 
-    pub fn with_limit(mut self, limit: usize) -> Self {
-        self.limit = limit;
-        self
-    }
+    pub fn with_limit(mut self, limit: usize) -> Self { self.limit = limit; self }
 }
 
 /// A search result hit with BM25 score and rich text highlighted snippet.
@@ -131,20 +105,10 @@ impl MessageSearchFields {
         let f_body = builder.add_text_field("body", TEXT | STORED);
         let f_media_type = builder.add_text_field("media_type", STRING | STORED | FAST);
 
-        Self {
-            schema: builder.build(),
-            f_message_id,
-            f_chat_id,
-            f_sender_id,
-            f_date,
-            f_body,
-            f_media_type,
-        }
+        Self { schema: builder.build(), f_message_id, f_chat_id, f_sender_id, f_date, f_body, f_media_type, }
     }
 }
 
 impl Default for MessageSearchFields {
-    fn default() -> Self {
-        Self::new()
-    }
+    fn default() -> Self { Self::new() }
 }

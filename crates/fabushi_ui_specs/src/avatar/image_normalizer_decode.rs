@@ -8,7 +8,7 @@ use base64::Engine as _;
 use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::{AnimationDecoder, ImageFormat, RgbaImage};
-use openbot_contracts::limits::AVATAR_IMAGE_LIMITS;
+use crate::contracts::limits::AVATAR_IMAGE_LIMITS;
 use serde::{Deserialize, Serialize};
 
 pub const OUTPUT_SIZES: [u32; 4] = [512, 448, 384, 320];

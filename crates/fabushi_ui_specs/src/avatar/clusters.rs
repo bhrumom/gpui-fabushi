@@ -3,11 +3,11 @@
 use std::collections::BTreeSet;
 
 use base64::Engine as _;
-use openbot_contracts::avatar::{
+use crate::contracts::avatar::{
     AvatarHue, AvatarMood, AvatarStyle, BloubExpression, BloubShape, PlushState, ShapeSafeStateId,
     avatar_mood_presentation, avatar_style_for_seed, bloub_avatar_profile, plush_mood_presentation,
 };
-use openbot_contracts::channels::{ChannelIcon, ChannelIconName, ChannelMember};
+use crate::contracts::channels::{ChannelIcon, ChannelIconName, ChannelMember};
 use serde::{Deserialize, Serialize};
 
 pub const WORKING_FACE_NOMINAL_MS: u64 = 1_800;

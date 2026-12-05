@@ -24,11 +24,7 @@ use crate::net::http_helpers::percent_encode_rfc3986;
 #[derive(Debug, Error)]
 pub enum FabushiClientError {
     #[error("Fabushi API error ({status}, {code}): {message}")]
-    Api {
-        status: u16,
-        code: String,
-        message: String,
-    },
+    Api { status: u16, code: String, message: String, },
     #[error("Network error: {0}")]
     Network(#[from] reqwest::Error),
     #[error("Proxy error: {0}")]
@@ -44,30 +40,14 @@ impl FabushiClientError {
     pub fn from_response(status: u16, body: &str) -> Self {
         let trimmed = body.trim();
         let (code, message) = extract_fabushi_error_fields(status, trimmed);
-        Self::Api {
-            status,
-            code,
-            message,
-        }
+        Self::Api { status, code, message, }
     }
 
-    pub fn code(&self) -> Option<&str> {
-        match self {
-            Self::Api { code, .. } => Some(code.as_str()),
-            _ => None,
-        }
-    }
+    pub fn code(&self) -> Option<&str> { match self { Self::Api { code, .. } => Some(code.as_str()), _ => None, } }
 
-    pub fn status(&self) -> Option<u16> {
-        match self {
-            Self::Api { status, .. } => Some(*status),
-            _ => None,
-        }
-    }
+    pub fn status(&self) -> Option<u16> { match self { Self::Api { status, .. } => Some(*status), _ => None, } }
 
-    pub fn is_code(&self, expected: &str) -> bool {
-        self.code() == Some(expected)
-    }
+    pub fn is_code(&self, expected: &str) -> bool { self.code() == Some(expected) }
 }
 
 impl From<FabushiClientError> for HttpClientError {
@@ -76,16 +56,8 @@ impl From<FabushiClientError> for HttpClientError {
             FabushiClientError::Network(e) => Self::Network(e),
             FabushiClientError::Proxy(msg) => Self::Proxy(msg),
             FabushiClientError::Serialization(e) => Self::Serialization(e),
-            FabushiClientError::Api {
-                status: 401,
-                message,
-                ..
-            } => Self::Unauthorized(message),
-            FabushiClientError::Api {
-                status: 409,
-                code,
-                message,
-            } => Self::Conflict(format!("{code}: {message}")),
+            FabushiClientError::Api { status: 401, message,.. } => Self::Unauthorized(message),
+            FabushiClientError::Api { status: 409, code, message, } => Self::Conflict(format!("{code}: {message}")),
             FabushiClientError::Api {
                 status,
                 code,
@@ -109,11 +81,7 @@ impl From<HttpClientError> for FabushiClientError {
                 code: "unauthorized".to_string(),
                 message: msg,
             },
-            HttpClientError::Conflict(msg) => Self::Api {
-                status: 409,
-                code: "conflict".to_string(),
-                message: msg,
-            },
+            HttpClientError::Conflict(msg) => Self::Api { status: 409, code: "conflict".to_string(), message: msg, },
             HttpClientError::Api { status, message } => Self::Api {
                 status,
                 code: default_code_for_status(status).to_string(),
@@ -146,32 +114,18 @@ pub fn extract_fabushi_error_fields(status: u16, body: &str) -> (String, String)
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
         let code = val
             .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(Value::as_str)
-            .or_else(|| {
-                val.get("error_detail")
-                    .and_then(|e| e.get("code"))
-                    .and_then(Value::as_str)
-            })
+            .and_then(|e| e.get("code")).and_then(Value::as_str)
+            .or_else(|| { val.get("error_detail").and_then(|e| e.get("code")).and_then(Value::as_str) })
             .or_else(|| val.get("error").and_then(Value::as_str))
-            .or_else(|| val.get("code").and_then(Value::as_str))
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| default_code_for_status(status))
-            .to_string();
+            .or_else(|| val.get("code").and_then(Value::as_str)).filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_code_for_status(status)).to_string();
 
         let message = val
             .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(Value::as_str)
-            .or_else(|| {
-                val.get("error_detail")
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
-            })
-            .or_else(|| val.get("message").and_then(Value::as_str))
-            .filter(|s| !s.trim().is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("HTTP {status}: {code}"));
+            .and_then(|e| e.get("message")).and_then(Value::as_str)
+            .or_else(|| { val.get("error_detail").and_then(|e| e.get("message")).and_then(Value::as_str) })
+            .or_else(|| val.get("message").and_then(Value::as_str)).filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned).unwrap_or_else(|| format!("HTTP {status}: {code}"));
 
         return (code, message);
     }
@@ -185,22 +139,6 @@ pub fn extract_fabushi_error_fields(status: u16, body: &str) -> (String, String)
     (code, message)
 }
 
-/// Builds a URL path with RFC 3986 percent-encoded query parameters.
-pub fn build_query_path(base: &str, params: &[(&str, String)]) -> String {
-    if params.is_empty() {
-        return base.to_string();
-    }
-    let mut out = String::from(base);
-    let mut sep = if base.contains('?') { '&' } else { '?' };
-    for (k, v) in params {
-        out.push(sep);
-        out.push_str(&percent_encode_rfc3986(k));
-        out.push('=');
-        out.push_str(&percent_encode_rfc3986(v));
-        sep = '&';
-    }
-    out
-}
 
 /// Shared authenticated JSON HTTP request helper over [`HttpClient`] preserving structured
 /// [`FabushiClientError`] codes.
@@ -214,30 +152,18 @@ pub async fn send_fabushi_json<B: Serialize + ?Sized, R: DeserializeOwned + Send
     let client = http.client.clone();
     let url = http.endpoint_url(path);
     let bearer = token.map(ToOwned::to_owned);
-    let json_body = match body {
-        Some(b) => Some(serde_json::to_value(b)?),
-        None => None,
-    };
-    let (status, text) = http
-        .run_on_tokio(async move {
+    let json_body = match body { Some(b) => Some(serde_json::to_value(b)?), None => None, };
+    let (status, text) = http.run_on_tokio(async move {
             let mut req = client.request(method, &url);
-            if let Some(ref t) = bearer {
-                req = req.bearer_auth(t);
-            }
-            if let Some(ref val) = json_body {
-                req = req.json(val);
-            }
+            if let Some(ref t) = bearer { req = req.bearer_auth(t); }
+            if let Some(ref val) = json_body { req = req.json(val); }
             let resp = req.send().await?;
             let status = resp.status().as_u16();
             let text = resp.text().await?;
             Ok((status, text))
-        })
-        .await
-        .map_err(FabushiClientError::from)?;
+        }).await.map_err(FabushiClientError::from)?;
 
-    if !(200..300).contains(&status) {
-        return Err(FabushiClientError::from_response(status, &text));
-    }
+    if !(200..300).contains(&status) { return Err(FabushiClientError::from_response(status, &text)); }
     Ok(serde_json::from_str(&text)?)
 }
 
@@ -250,37 +176,23 @@ pub struct FabushiClient {
 
 impl fmt::Debug for FabushiClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FabushiClient")
-            .field("base_url", &self.http.base_url)
-            .field("has_token", &self.token.is_some())
-            .finish()
+        f.debug_struct("FabushiClient").field("base_url", &self.http.base_url)
+            .field("has_token", &self.token.is_some()).finish()
     }
 }
 
 impl FabushiClient {
-    pub fn new(http: HttpClient) -> Self {
-        Self { http, token: None }
-    }
+    pub fn new(http: HttpClient) -> Self { Self { http, token: None } }
 
     pub fn from_url(base_url: impl Into<String>, token: Option<String>) -> Self {
-        Self {
-            http: HttpClient::new(base_url.into()),
-            token,
-        }
+        Self { http: HttpClient::new(base_url.into()), token, }
     }
 
-    pub fn with_token(mut self, token: impl Into<String>) -> Self {
-        self.token = Some(token.into());
-        self
-    }
+    pub fn with_token(mut self, token: impl Into<String>) -> Self { self.token = Some(token.into()); self }
 
-    pub fn http(&self) -> &HttpClient {
-        &self.http
-    }
+    pub fn http(&self) -> &HttpClient { &self.http }
 
-    pub fn token(&self) -> Option<&str> {
-        self.token.as_deref()
-    }
+    pub fn token(&self) -> Option<&str> { self.token.as_deref() }
 
     pub async fn send_json<B: Serialize + ?Sized, R: DeserializeOwned + Send + 'static>(
         &self,
@@ -292,33 +204,15 @@ impl FabushiClient {
     }
 
     pub async fn harness_status(&self) -> Result<FabushiHarnessHealthDto, FabushiClientError> {
-        self.send_json(Method::GET, "/api/v1/fabushi/harness/status", None::<&()>)
-            .await
+        self.send_json(Method::GET, "/api/v1/fabushi/harness/status", None::<&()>).await
     }
 
     pub async fn harness_overview(&self) -> Result<FabushiHarnessOverviewDto, FabushiClientError> {
-        self.send_json(Method::GET, "/api/v1/fabushi/harness/overview", None::<&()>)
-            .await
+        self.send_json(Method::GET, "/api/v1/fabushi/harness/overview", None::<&()>).await
     }
 
-    pub async fn harness_tools(
-        &self,
-        query: Option<&str>,
-        limit: Option<usize>,
-    ) -> Result<FabushiHarnessToolCatalogResponse, FabushiClientError> {
-        let mut params = Vec::new();
-        if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
-            params.push(("q", q.trim().to_string()));
-        }
-        if let Some(lim) = limit {
-            params.push(("limit", lim.to_string()));
-        }
-        let path = build_query_path("/api/v1/fabushi/harness/tools", &params);
-        self.send_json(Method::GET, &path, None::<&()>).await
-    }
 
     pub async fn rpc(&self, req: &FabushiRpcRequest) -> Result<FabushiRpcResponse, FabushiClientError> {
-        self.send_json(Method::POST, "/api/v1/fabushi/rpc", Some(req))
-            .await
+        self.send_json(Method::POST, "/api/v1/fabushi/rpc", Some(req)).await
     }
 }

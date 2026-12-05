@@ -497,7 +497,7 @@ pub fn render_openbot_agent_empty_state(
         active_fabushi_bot,
         &seed,
         layout.avatar_px,
-        openbot_contracts::avatar::AvatarMood::Idle,
+        fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
         None,
         false,
         crate::components::bloub_avatar::AvatarMotionMode::Hover,

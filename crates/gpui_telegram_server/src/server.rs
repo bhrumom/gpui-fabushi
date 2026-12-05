@@ -228,17 +228,6 @@ impl gpui_telegram_agent::GroupWorkspaceBridge for ServerGroupWorkspaceBridge {
     }
 }
 
-/// Per-account isolated Orca runtime bundle (Bots fleet, IDE worktrees/diffs/plugins/artifacts,
-/// handover lineage, webhook delivery log, and Telegram chat link table).
-pub struct UserOrcaContext {
-    pub user_id: UserId,
-    pub bots: Arc<orca_bots::OrcaBotsFacade>,
-    pub ide: Arc<orca_ide::OrcaIdeFacade>,
-    pub handover_lineage: Arc<orca_bots::InMemoryWorkspaceLineage>,
-    pub webhook_calls: Arc<RwLock<HashMap<String, Vec<orca_bots::WebhookCallRecord>>>>,
-    pub telegram_links: Arc<RwLock<HashMap<String, i64>>>,
-}
-
 /// Atomic server observability counters exported via `GET /metrics`.
 #[derive(Debug, Default)]
 pub struct ServerMetrics {
@@ -301,20 +290,12 @@ pub struct AppState {
     pub community_search_indexer: Arc<gpui_telegram_community::CommunitySearchIndexer>,
     pub community_bot_guard: Arc<gpui_telegram_community::BotLoopGuard>,
     pub community_ticker_started: Arc<std::sync::atomic::AtomicBool>,
-    pub orca_bots: Arc<orca_bots::OrcaBotsFacade>,
-    pub orca_ide: Arc<orca_ide::OrcaIdeFacade>,
-    pub user_orca_contexts: Arc<RwLock<HashMap<u64, Arc<UserOrcaContext>>>>,
-    pub orca_webhook_owners: Arc<RwLock<HashMap<String, UserId>>>,
-    orca_root: std::path::PathBuf,
-    pub orca_wake_hub: Arc<crate::routes::orca_share_wake::OrcaWakeHub>,
-    pub orca_handover_lineage: Arc<orca_bots::InMemoryWorkspaceLineage>,
-    pub orca_webhook_calls: Arc<RwLock<HashMap<String, Vec<orca_bots::WebhookCallRecord>>>>,
-    pub orca_telegram_links: Arc<RwLock<HashMap<String, i64>>>,
+    harness_workspace_root: std::path::PathBuf,
     pub marketplace_oauth_broker: Arc<crate::routes::marketplace::MarketplaceOAuthBroker>,
     pub atproto: Arc<crate::atproto_bridge::AtprotoStack>,
     pub billing_actor_signer: Arc<fabushi_subscription::actor_jwt::ActorJwtSigner>,
-    pub oauth_attempts: Arc<magpie_gateway::OAuthAttemptManager>,
-    pub wellknown_registry: Arc<magpie_gateway::WellKnownRegistry>,
+    pub oauth_attempts: Arc<fabushi_harness::gateway::OAuthAttemptManager>,
+    pub wellknown_registry: Arc<fabushi_harness::gateway::WellKnownRegistry>,
     pub integrations_runtime: Arc<crate::routes::integrations_api::IntegrationsRuntime>,
     pub opencode_runtime: Arc<crate::routes::hermes_opencode::OpenCodeHttpRuntime>,
 }
@@ -370,35 +351,28 @@ impl AppState {
     pub fn try_harness_workspace_for_user(
         &self,
         user_id: UserId,
-    ) -> Result<Arc<UserOrcaContext>, Response> {
+    ) -> Result<Arc<crate::harness_service::FabushiUserWorkspace>, Response> {
         self.harness.try_workspace_for_user(
             user_id,
             self.config.normalized_public_base_url(),
-            Some(&self.orca_root),
+            Some(&self.harness_workspace_root),
         )
     }
 
-    /// Returns a strictly account-isolated workspace bundle keyed by `user_id`, propagating
-    /// an HTTP 500 `Response` on initialization failure instead of panicking or falling back
-    /// to shared state. Delegates to [`FabushiHarnessService`].
-    pub fn try_orca_for_user(&self, user_id: UserId) -> Result<Arc<UserOrcaContext>, Response> {
-        self.try_harness_workspace_for_user(user_id)
-    }
-
-    pub fn register_orca_webhook_owner(&self, hook_id: impl Into<String>, user_id: UserId) {
+    pub fn register_harness_webhook_owner(&self, hook_id: impl Into<String>, user_id: UserId) {
         self.harness.register_webhook_owner(hook_id, user_id);
     }
 
-    pub fn resolve_orca_for_webhook(
+    pub fn resolve_harness_workspace_for_webhook(
         &self,
         hook_id: &str,
         opt_user_id: Option<UserId>,
-    ) -> Option<Arc<UserOrcaContext>> {
+    ) -> Option<Arc<crate::harness_service::FabushiUserWorkspace>> {
         self.harness.resolve_workspace_for_webhook(
             hook_id,
             opt_user_id,
             self.config.normalized_public_base_url(),
-            Some(&self.orca_root),
+            Some(&self.harness_workspace_root),
         )
     }
 
@@ -406,10 +380,6 @@ impl AppState {
         self.fabushi_bots.acp_runner()
     }
 
-    pub fn with_acp_runner(self, runner: gpui_telegram_agent::acp::AcpRunner) -> Self {
-        self.fabushi_bots.set_acp_runner(Arc::new(runner));
-        self
-    }
 
     pub fn with_db(config: ServerConfig, db: Arc<crate::db::ServerDatabase>) -> Self {
         Self::try_with_db(config, db).expect("Failed to initialize AppState")
@@ -1007,15 +977,7 @@ impl AppState {
             )?,
         );
         let user_hermes_cores = Arc::clone(harness.user_agents());
-        let orca_bots = Arc::clone(harness.default_orca_bots());
-        let orca_ide = Arc::clone(harness.default_orca_ide());
-        let user_orca_contexts = Arc::clone(harness.user_orca_contexts());
-        let orca_webhook_owners = Arc::clone(harness.webhook_owners());
-        let orca_root = harness.workspace_root().to_path_buf();
-        let orca_wake_hub = Arc::new(crate::routes::orca_share_wake::OrcaWakeHub::new());
-        let orca_handover_lineage = Arc::new(orca_bots::InMemoryWorkspaceLineage::new());
-        let orca_webhook_calls = Arc::new(RwLock::new(HashMap::new()));
-        let orca_telegram_links = Arc::new(RwLock::new(HashMap::new()));
+        let harness_workspace_root = harness.workspace_root().to_path_buf();
 
         let bot_event_hub = Arc::new(crate::ws::bot_event_hub::BotEventHub::new());
         let atproto = Arc::new(crate::atproto_bridge::AtprotoStack::try_new(
@@ -1042,7 +1004,7 @@ impl AppState {
             )
             .map_err(|e| format!("invalid BILLING_ACTOR_JWT_PRIVATE_KEY: {e}"))?,
         );
-        let oauth_attempts = Arc::new(magpie_gateway::OAuthAttemptManager::new());
+        let oauth_attempts = Arc::new(fabushi_harness::gateway::OAuthAttemptManager::new());
         let integrations_runtime =
             Arc::new(crate::routes::integrations_api::IntegrationsRuntime::new());
         if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
@@ -1051,7 +1013,7 @@ impl AppState {
             let mut shutdown_rx = gateway_hub.subscribe_shutdown();
             rt_handle.spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_millis(
-                    magpie_gateway::SCRUB_INTERVAL_MS,
+                    fabushi_harness::gateway::SCRUB_INTERVAL_MS,
                 ));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 interval.tick().await;
@@ -1072,11 +1034,11 @@ impl AppState {
         }
         let wellknown_cache_dir =
             std::path::PathBuf::from(&config.media_storage_path).join("wellknown_cache");
-        let wellknown_registry = Arc::new(magpie_gateway::WellKnownRegistry::new(Some(
+        let wellknown_registry = Arc::new(fabushi_harness::gateway::WellKnownRegistry::new(Some(
             wellknown_cache_dir,
         )));
         let opencode_data_root = if config.is_in_memory() {
-            orca_root.join("opencode")
+            harness_workspace_root.join("opencode")
         } else {
             std::path::PathBuf::from(&config.media_storage_path).join("opencode")
         };
@@ -1137,15 +1099,7 @@ impl AppState {
             community_search_indexer,
             community_bot_guard,
             community_ticker_started,
-            orca_bots,
-            orca_ide,
-            user_orca_contexts,
-            orca_webhook_owners,
-            orca_root,
-            orca_wake_hub,
-            orca_handover_lineage,
-            orca_webhook_calls,
-            orca_telegram_links,
+            harness_workspace_root,
             marketplace_oauth_broker: Arc::new(crate::routes::marketplace::MarketplaceOAuthBroker::new()),
             atproto,
             billing_actor_signer,
@@ -1162,10 +1116,6 @@ impl AppState {
         self.session_store.set_event_bus(bus);
     }
 
-    pub fn with_event_bus(mut self, bus: Arc<dyn crate::bus::CrossNodeEventBus>) -> Self {
-        self.set_event_bus(bus);
-        self
-    }
 
     pub fn shutdown(&self) {
         self.gateway_hub.shutdown();
@@ -1188,18 +1138,6 @@ impl AppState {
         }
     }
 
-    pub fn with_runtime_instances(
-        config: ServerConfig,
-        acp_runner: Arc<gpui_telegram_agent::acp::AcpRunner>,
-        task_registry: Arc<tokio::sync::RwLock<HashMap<String, gpui_telegram_agent::tasks::TaskFsm>>>,
-        approval_gates: Arc<tokio::sync::RwLock<HashMap<String, gpui_telegram_agent::tasks::ApprovalGate>>>,
-    ) -> Self {
-        let mut state = Self::new(config);
-        state.fabushi_bots.set_acp_runner(acp_runner);
-        state.task_registry = task_registry;
-        state.approval_gates = approval_gates;
-        state
-    }
 }
 
 fn init_kdf_fake_salt_secret(db: &crate::db::ServerDatabase) -> [u8; 32] {
@@ -9641,13 +9579,13 @@ mod alipay_rsa2_tests {
     }
 
     #[test]
-    fn test_try_orca_for_user_returns_http_500_without_panicking_on_init_error() {
+    fn test_try_harness_workspace_for_user_returns_http_500_without_panicking_on_init_error() {
         let dir = tempfile::Builder::new()
-            .prefix("gpui_orca_err_")
+            .prefix("gpui_harness_err_")
             .tempdir()
             .expect("tempdir");
         let mut cfg = ServerConfig::default();
-        cfg.database_url = format!("sqlite://{}", dir.path().join("orca.db").display());
+        cfg.database_url = format!("sqlite://{}", dir.path().join("harness.db").display());
         cfg.media_storage_path = dir.path().join("media").to_string_lossy().into_owned();
         cfg.host = "0.0.0.0".to_string();
         cfg.port = 8080;
@@ -9655,20 +9593,18 @@ mod alipay_rsa2_tests {
         std::fs::create_dir_all(&cfg.media_storage_path).unwrap();
 
         let mut state = AppState::try_new(cfg).expect("AppState::try_new");
-        // Verify normal user creation uses normalized_public_base_url, never 0.0.0.0
-        let ok_ctx = state.try_orca_for_user(UserId(5001)).expect("valid user orca ctx");
-        assert_eq!(
-            ok_ctx.bots.config().webhook_base_url,
-            "https://connect.example.com"
-        );
+        let ok_ws = state
+            .try_harness_workspace_for_user(UserId(5001))
+            .expect("valid user harness workspace");
+        assert_eq!(ok_ws.webhook_base_url, "https://connect.example.com");
 
-        // Point orca_root at a regular file so directory/facade initialization fails cleanly
+        // Point harness_workspace_root at a regular file so initialization fails cleanly
         let blocking_file = dir.path().join("not_a_dir");
         std::fs::write(&blocking_file, b"blocker").unwrap();
-        state.orca_root = blocking_file;
+        state.harness_workspace_root = blocking_file;
 
         let err_resp = state
-            .try_orca_for_user(UserId(5002))
+            .try_harness_workspace_for_user(UserId(5002))
             .err()
             .expect("must return Err(Response) instead of panicking");
         assert_eq!(err_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);

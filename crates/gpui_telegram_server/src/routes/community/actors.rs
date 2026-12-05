@@ -20,9 +20,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use chrono::Utc;
-use gpui_telegram_community::identity::{
-    can_user_act_as, human_actor_id, new_bot_actor, new_human_actor,
-};
+use gpui_telegram_community::identity::{ can_user_act_as, human_actor_id, new_bot_actor, new_human_actor, };
 use gpui_telegram_community::store::ops;
 use gpui_telegram_core::error::TelegramError;
 use gpui_telegram_core::types::UserId;
@@ -54,23 +52,12 @@ pub async fn get_identities(auth: ActorAuth, State(state): State<Arc<AppState>>)
 
     let owner_uid = auth.owner_user_id.unwrap_or(0);
     let human_id = human_actor_id(owner_uid);
-    match state
-        .db
-        .pool()
-        .with_reader(|conn| ops::list_identities_for_user_conn(conn, owner_uid))
+    match state.db.pool().with_reader(|conn| ops::list_identities_for_user_conn(conn, owner_uid))
     {
         Ok(all_actors) => {
-            for actor in &all_actors {
-                let _ = ensure_actor_atproto_identity(&state, actor).await;
-            }
-            let human_actor = all_actors
-                .iter()
-                .find(|a| a.actor_id == human_id)
-                .cloned();
-            let bot_actors: Vec<CommunityActorDto> = all_actors
-                .iter()
-                .filter(|a| a.actor_id != human_id)
-                .cloned()
+            for actor in &all_actors { let _ = ensure_actor_atproto_identity(&state, actor).await; }
+            let human_actor = all_actors.iter().find(|a| a.actor_id == human_id).cloned();
+            let bot_actors: Vec<CommunityActorDto> = all_actors.iter().filter(|a| a.actor_id != human_id).cloned()
                 .collect();
             let resp = CommunityIdentitiesResponse {
                 active_actor_id: auth.actor_id,
@@ -88,31 +75,21 @@ pub async fn get_identities(auth: ActorAuth, State(state): State<Arc<AppState>>)
 
 fn reindex_actor_posts_in_search(state: &AppState, actor_id: &str) {
     let posts = state.db.pool().with_reader(|conn| {
-        let mut stmt = conn
-            .prepare(
+        let mut stmt = conn.prepare(
                 "SELECT post_id FROM community_posts
                  WHERE author_actor_id = ?1 AND status = 'published' AND is_removed = 0
                  ORDER BY created_at_ms DESC LIMIT 500",
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
-        let ids: Vec<String> = stmt
-            .query_map(params![actor_id], |r| r.get::<_, String>(0))
-            .map_err(|e| TelegramError::Database(e.to_string()))?
-            .collect::<Result<Vec<_>, _>>()
+            ).map_err(|e| TelegramError::Database(e.to_string()))?;
+        let ids: Vec<String> = stmt.query_map(params![actor_id], |r| r.get::<_, String>(0))
+            .map_err(|e| TelegramError::Database(e.to_string()))?.collect::<Result<Vec<_>, _>>()
             .map_err(|e| TelegramError::Database(e.to_string()))?;
         let mut out = Vec::with_capacity(ids.len());
-        for pid in ids {
-            if let Some(p) = ops::get_post_conn(conn, &pid, None)? {
-                out.push(p);
-            }
-        }
+        for pid in ids { if let Some(p) = ops::get_post_conn(conn, &pid, None)? { out.push(p); } }
         Ok(out)
     });
     if let Ok(posts) = posts {
         if !posts.is_empty() {
-            for p in &posts {
-                let _ = state.community_search_indexer.index_post(p);
-            }
+            for p in &posts { let _ = state.community_search_indexer.index_post(p); }
             let _ = state.community_search_indexer.commit();
         }
     }
@@ -124,69 +101,41 @@ pub async fn register_human_identity(
     Json(req): Json<RegisterHumanActorRequest>,
 ) -> Response {
     if auth.mode == ActorAuthMode::DirectBotToken {
-        return err_resp(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Bot token cannot register a human identity",
-        );
+        return err_resp(StatusCode::FORBIDDEN, "forbidden", "Bot token cannot register a human identity");
     }
     let Some(owner_uid) = auth.owner_user_id else {
         return err_resp(StatusCode::UNAUTHORIZED, "unauthorized", "Missing human user");
     };
 
-    let media_refs: Vec<&str> = [
-        req.avatar_media_id.as_deref(),
-        req.banner_media_id.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
+    let media_refs: Vec<&str> = [req.avatar_media_id.as_deref(), req.banner_media_id.as_deref()].into_iter().flatten()
     .collect();
-    if let Err(resp) = validate_community_media_access_for_auth(&state, &auth, &media_refs) {
-        return resp;
-    }
+    if let Err(resp) = validate_community_media_access_for_auth(&state, &auth, &media_refs) { return resp; }
 
     let now_ms = Utc::now().timestamp_millis();
     let res = state.db.pool().with_transaction(|tx| {
         let dto = new_human_actor(owner_uid, &req, now_ms)?;
-        let handle_owner: Option<String> = tx
-            .query_row(
+        let handle_owner: Option<String> = tx.query_row(
                 "SELECT actor_id FROM community_actors WHERE handle = ?1 COLLATE NOCASE",
                 params![&dto.handle],
                 |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
         if let Some(existing_aid) = handle_owner {
             if existing_aid != dto.actor_id {
-                return Err(TelegramError::Validation(format!(
-                    "Handle @{} is already taken",
-                    dto.handle
-                )));
+                return Err(TelegramError::Validation(format!("Handle @{} is already taken", dto.handle)));
             }
         }
 
-        let existing_handle: Option<String> = tx
-            .query_row(
+        let existing_handle: Option<String> = tx.query_row(
                 "SELECT handle FROM community_actors WHERE actor_id = ?1",
                 params![&dto.actor_id],
                 |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
 
         if existing_handle.is_some() {
             let bio_opt = req.bio.as_deref().map(|s| s.trim().to_string());
-            let shape_opt = req
-                .avatar_shape
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let shape_opt = req.avatar_shape.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 .map(|_| dto.avatar_shape.clone());
-            let color_opt = req
-                .avatar_color
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let color_opt = req.avatar_color.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 .map(|_| dto.avatar_color.clone());
             tx.execute(
                 "UPDATE community_actors SET
@@ -215,8 +164,7 @@ pub async fn register_human_identity(
                     color_opt,
                     now_ms,
                 ],
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            ).map_err(|e| TelegramError::Database(e.to_string()))?;
         } else {
             ops::upsert_actor_conn(tx, &dto, now_ms)?;
         }
@@ -224,17 +172,14 @@ pub async fn register_human_identity(
         let persisted = ops::get_actor_conn(tx, &dto.actor_id, None)?.ok_or_else(|| {
             TelegramError::Database(format!("Failed to reload actor '{}'", dto.actor_id))
         })?;
-        let handle_changed = existing_handle
-            .as_deref()
+        let handle_changed = existing_handle.as_deref()
             .is_some_and(|old| !old.eq_ignore_ascii_case(&persisted.handle));
         Ok((persisted, handle_changed))
     });
 
     match res {
         Ok((persisted, handle_changed)) => {
-            if handle_changed {
-                reindex_actor_posts_in_search(&state, &persisted.actor_id);
-            }
+            if handle_changed { reindex_actor_posts_in_search(&state, &persisted.actor_id); }
             let _ = sync_actor_profile_and_declaration(&state, &persisted).await;
             let mut val = serde_json::to_value(&persisted).unwrap_or_default();
             enrich_actor_value(&state.db, &mut val);
@@ -248,51 +193,33 @@ fn derive_compliant_bot_username_in_tx(
     tx: &rusqlite::Transaction<'_>,
     normalized_handle: &str,
 ) -> Result<String, TelegramError> {
-    if let Ok(valid) = validate_bot_username(normalized_handle) {
-        return Ok(valid);
-    }
+    if let Ok(valid) = validate_bot_username(normalized_handle) { return Ok(valid); }
     let mut base = normalized_handle.to_string();
-    if !base.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
-        base = format!("b_{base}");
-    }
+    if !base.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) { base = format!("b_{base}"); }
     let suffix = "_bot";
     let stem_max = 32 - suffix.len();
     let stem: String = base.chars().take(stem_max).collect();
     let first = format!("{stem}{suffix}");
     if let Ok(valid) = validate_bot_username(&first) {
         let taken: Option<i64> = tx
-            .query_row(
-                "SELECT user_id FROM users WHERE LOWER(username) = LOWER(?1)",
-                params![valid],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
-        if taken.is_none() {
-            return Ok(valid);
-        }
+            .query_row("SELECT user_id FROM users WHERE LOWER(username) = LOWER(?1)", params![valid], |r| r.get(0),)
+            .optional().map_err(|e| TelegramError::Database(e.to_string()))?;
+        if taken.is_none() { return Ok(valid); }
     }
     for n in 2..=9999u32 {
         let extra = format!("_{n}_bot");
         let stem_lim = 32usize.saturating_sub(extra.len());
         let candidate = format!("{}{extra}", base.chars().take(stem_lim).collect::<String>());
         if let Ok(valid) = validate_bot_username(&candidate) {
-            let taken: Option<i64> = tx
-                .query_row(
+            let taken: Option<i64> = tx.query_row(
                     "SELECT user_id FROM users WHERE LOWER(username) = LOWER(?1)",
                     params![valid],
                     |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
-            if taken.is_none() {
-                return Ok(valid);
-            }
+                ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
+            if taken.is_none() { return Ok(valid); }
         }
     }
-    Err(TelegramError::Validation(
-        "Unable to allocate a unique Telegram bot username".into(),
-    ))
+    Err(TelegramError::Validation("Unable to allocate a unique Telegram bot username".into(),))
 }
 
 pub async fn register_bot_identity(
@@ -311,20 +238,11 @@ pub async fn register_bot_identity(
         return err_resp(StatusCode::UNAUTHORIZED, "unauthorized", "Missing owner session");
     };
 
-    let media_refs: Vec<&str> = [
-        req.avatar_media_id.as_deref(),
-        req.banner_media_id.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
+    let media_refs: Vec<&str> = [req.avatar_media_id.as_deref(), req.banner_media_id.as_deref()].into_iter().flatten()
     .collect();
-    if let Err(resp) = validate_community_media_access_for_auth(&state, &auth, &media_refs) {
-        return resp;
-    }
+    if let Err(resp) = validate_community_media_access_for_auth(&state, &auth, &media_refs) { return resp; }
 
-    let is_admin = auth
-        .caller_user_id
-        .is_some_and(|u| crate::routes::hermes::caller_is_admin(&state, u));
+    let is_admin = auth.caller_user_id.is_some_and(|u| crate::routes::hermes::caller_is_admin(&state, u));
     let now_ms = Utc::now().timestamp_millis();
 
     let tx_res = state.db.pool().with_transaction(|tx| {
@@ -332,60 +250,35 @@ pub async fn register_bot_identity(
             req.bot_user_id
         {
             let bot = ServerDatabase::get_bot_by_user_id_in_tx(tx, existing_bot_id)?
-                .ok_or_else(|| {
-                    TelegramError::NotFound(format!("Bot user {existing_bot_id} not found"))
-                })?;
+                .ok_or_else(|| { TelegramError::NotFound(format!("Bot user {existing_bot_id} not found")) })?;
             if bot.owner_user_id != owner_uid && !is_admin {
-                return Err(TelegramError::PermissionDenied(
-                    "Caller does not own the requested bot_user_id".into(),
-                ));
+                return Err(TelegramError::PermissionDenied("Caller does not own the requested bot_user_id".into(),));
             }
             let dto = new_bot_actor(bot.owner_user_id, bot.bot_user_id, &req, now_ms)?;
-            let handle_owner: Option<String> = tx
-                .query_row(
+            let handle_owner: Option<String> = tx.query_row(
                     "SELECT actor_id FROM community_actors WHERE handle = ?1 COLLATE NOCASE",
                     params![&dto.handle],
                     |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
             if let Some(existing_aid) = handle_owner {
                 if existing_aid != dto.actor_id {
-                    return Err(TelegramError::Validation(format!(
-                        "Handle @{} is already taken",
-                        dto.handle
-                    )));
+                    return Err(TelegramError::Validation(format!("Handle @{} is already taken", dto.handle)));
                 }
             }
-            let existing_handle: Option<String> = tx
-                .query_row(
+            let existing_handle: Option<String> = tx.query_row(
                     "SELECT handle FROM community_actors WHERE actor_id = ?1",
                     params![&dto.actor_id],
                     |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
 
             if existing_handle.is_some() {
                 let actor_kind_opt = req.actor_kind.map(|k| k.as_str());
                 let bio_opt = req.bio.as_deref().map(|s| s.trim().to_string());
-                let shape_opt = req
-                    .avatar_shape
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                let shape_opt = req.avatar_shape.as_deref().map(str::trim).filter(|s| !s.is_empty())
                     .map(|_| dto.avatar_shape.clone());
-                let color_opt = req
-                    .avatar_color
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                let color_opt = req.avatar_color.as_deref().map(str::trim).filter(|s| !s.is_empty())
                     .map(|_| dto.avatar_color.clone());
-                let badge_opt = req
-                    .bot_badge
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                let badge_opt = req.bot_badge.as_deref().map(str::trim).filter(|s| !s.is_empty())
                     .and_then(|_| dto.bot_badge.clone());
                 let caps_json = serde_json::to_string(&dto.bot_capabilities)
                     .map_err(|e| TelegramError::Internal(e.to_string()))?;
@@ -423,29 +316,21 @@ pub async fn register_bot_identity(
                         dto.bot_persona,
                         now_ms,
                     ],
-                )
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
             } else {
                 ops::upsert_actor_conn(tx, &dto, now_ms)?;
             }
-            let changed = existing_handle
-                .as_deref()
-                .is_some_and(|old| !old.eq_ignore_ascii_case(&dto.handle));
+            let changed = existing_handle.as_deref().is_some_and(|old| !old.eq_ignore_ascii_case(&dto.handle));
             (bot, dto.actor_id, changed)
         } else {
             let preview = new_bot_actor(owner_uid, 0, &req, now_ms)?;
-            let handle_taken: bool = tx
-                .query_row(
+            let handle_taken: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM community_actors WHERE handle = ?1 COLLATE NOCASE)",
                     params![&preview.handle],
                     |r| r.get(0),
-                )
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
             if handle_taken {
-                return Err(TelegramError::Validation(format!(
-                    "Handle @{} is already taken",
-                    preview.handle
-                )));
+                return Err(TelegramError::Validation(format!("Handle @{} is already taken", preview.handle)));
             }
             let bot_username = derive_compliant_bot_username_in_tx(tx, &preview.handle)?;
             let bot = ServerDatabase::insert_registered_bot_in_tx(
@@ -469,8 +354,7 @@ pub async fn register_bot_identity(
             tx.execute(
                 "UPDATE community_actors SET bot_rate_limit_per_hour = ?1 WHERE actor_id = ?2",
                 params![max_hr.clamp(1, 500) as i64, target_actor_id],
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            ).map_err(|e| TelegramError::Database(e.to_string()))?;
         }
         let persisted = ops::get_actor_conn(tx, &target_actor_id, None)?.ok_or_else(|| {
             TelegramError::Database(format!("Failed to reload actor '{target_actor_id}'"))
@@ -480,23 +364,13 @@ pub async fn register_bot_identity(
 
     match tx_res {
         Ok((persisted, bot_rec, handle_changed)) => {
-            if handle_changed {
-                reindex_actor_posts_in_search(&state, &persisted.actor_id);
-            }
-            crate::routes::bots_miniapps::provision_fabushi_bot_with_host(
-                &state.db,
-                &state.fabushi_bots,
-                &bot_rec,
-            );
+            if handle_changed { reindex_actor_posts_in_search(&state, &persisted.actor_id); }
+            crate::routes::bots_miniapps::provision_fabushi_bot_with_host(&state.db, &state.fabushi_bots, &bot_rec);
             // Provision ATProto identity ONLY AFTER legacy SQLite TX succeeded (zero orphan PDS repos on 409)
             let atp_link = if req.bot_user_id.is_some() {
-                sync_actor_profile_and_declaration(&state, &persisted)
-                    .await
-                    .ok()
+                sync_actor_profile_and_declaration(&state, &persisted).await.ok()
             } else {
-                ensure_bot_atproto_identity(&state, bot_rec.bot_user_id)
-                    .await
-                    .ok()
+                ensure_bot_atproto_identity(&state, bot_rec.bot_user_id).await.ok()
             };
             let mut actor_val = serde_json::to_value(&persisted).unwrap_or_default();
             enrich_actor_value(&state.db, &mut actor_val);
@@ -529,20 +403,15 @@ pub async fn get_actor_profile(
             .ok_or_else(|| TelegramError::NotFound(format!("Actor '{handle_or_id}' not found")))?;
 
         let post_ids: Vec<String> = {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     "SELECT post_id FROM community_posts
                      WHERE author_actor_id = ?1 AND status = 'published' AND is_removed = 0
                      ORDER BY created_at_ms DESC LIMIT 20",
-                )
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![actor.actor_id], |r| r.get::<_, String>(0))
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
+            let rows = stmt.query_map(params![actor.actor_id], |r| r.get::<_, String>(0))
                 .map_err(|e| TelegramError::Database(e.to_string()))?;
             let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| TelegramError::Database(e.to_string()))?);
-            }
+            for r in rows { out.push(r.map_err(|e| TelegramError::Database(e.to_string()))?); }
             out
         };
         let mut recent_posts = Vec::with_capacity(post_ids.len());
@@ -554,8 +423,7 @@ pub async fn get_actor_profile(
         }
 
         let recent_comments: Vec<CommunityCommentDto> = {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     "SELECT c.comment_id, c.post_id, c.parent_comment_id, c.depth, c.path,
                             p.author_actor_id, c.body_markdown, c.media_json,
                             c.upvotes, c.downvotes, c.score, c.likes_count,
@@ -567,10 +435,8 @@ pub async fn get_actor_profile(
                        AND c.is_removed = 0 AND c.is_deleted = 0
                        AND p.status = 'published' AND p.is_removed = 0
                      ORDER BY c.created_at_ms DESC LIMIT 20",
-                )
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![actor.actor_id], |r| {
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
+            let rows = stmt.query_map(params![actor.actor_id], |r| {
                     let post_author_id: String = r.get(5)?;
                     let media_json: String = r.get(7)?;
                     let media = serde_json::from_str(&media_json).unwrap_or_default();
@@ -607,40 +473,27 @@ pub async fn get_actor_profile(
                         created_at_ms: r.get(16)?,
                         updated_at_ms: r.get(17)?,
                     })
-                })
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                }).map_err(|e| TelegramError::Database(e.to_string()))?;
             let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| TelegramError::Database(e.to_string()))?);
-            }
+            for r in rows { out.push(r.map_err(|e| TelegramError::Database(e.to_string()))?); }
             out
         };
 
         let moderated_communities: Vec<String> = {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     "SELECT c.slug FROM community_memberships m
                      JOIN communities c ON c.community_id = m.community_id
                      WHERE m.actor_id = ?1 AND m.role IN ('owner', 'mod', 'bot_mod')
                      ORDER BY c.slug ASC",
-                )
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![actor.actor_id], |r| r.get::<_, String>(0))
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
+            let rows = stmt.query_map(params![actor.actor_id], |r| r.get::<_, String>(0))
                 .map_err(|e| TelegramError::Database(e.to_string()))?;
             let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| TelegramError::Database(e.to_string()))?);
-            }
+            for r in rows { out.push(r.map_err(|e| TelegramError::Database(e.to_string()))?); }
             out
         };
 
-        Ok(ActorProfileResponse {
-            actor,
-            recent_posts,
-            recent_comments,
-            moderated_communities,
-        })
+        Ok(ActorProfileResponse { actor, recent_posts, recent_comments, moderated_communities, })
     });
 
     match res {
@@ -660,10 +513,7 @@ pub async fn patch_actor_profile(
     Path(actor_id): Path<String>,
     Json(req): Json<UpdateCommunityActorRequest>,
 ) -> Response {
-    let target = match state
-        .db
-        .pool()
-        .with_reader(|conn| ops::get_actor_conn(conn, &actor_id, None))
+    let target = match state.db.pool().with_reader(|conn| ops::get_actor_conn(conn, &actor_id, None))
     {
         Ok(Some(a)) => a,
         Ok(None) => return err_resp(StatusCode::NOT_FOUND, "not_found", "Actor not found"),
@@ -672,9 +522,7 @@ pub async fn patch_actor_profile(
 
     let allowed = auth.actor_id == target.actor_id
         || (auth.mode != ActorAuthMode::DirectBotToken
-            && auth
-                .owner_user_id
-                .is_some_and(|uid| can_user_act_as(uid, &target)));
+            && auth.owner_user_id.is_some_and(|uid| can_user_act_as(uid, &target)));
     if !allowed {
         return err_resp(
             StatusCode::FORBIDDEN,
@@ -683,29 +531,19 @@ pub async fn patch_actor_profile(
         );
     }
 
-    let media_refs: Vec<&str> = [
-        req.avatar_media_id.as_deref(),
-        req.banner_media_id.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
+    let media_refs: Vec<&str> = [req.avatar_media_id.as_deref(), req.banner_media_id.as_deref()].into_iter().flatten()
     .collect();
     let mut allowed_uids = authorized_media_user_ids_for_auth(&state.db, &auth);
     if let Some(linked) = target.linked_user_id.filter(|&id| id > 0) {
         let uid = UserId(linked as u64);
-        if !allowed_uids.contains(&uid) {
-            allowed_uids.push(uid);
-        }
+        if !allowed_uids.contains(&uid) { allowed_uids.push(uid); }
     }
     if let Err(e) = validate_community_media_access_db(&state.db, &allowed_uids, &media_refs) {
         return map_community_err(e);
     }
 
     let now_ms = Utc::now().timestamp_millis();
-    match state
-        .db
-        .pool()
-        .with_transaction(|tx| ops::update_actor_tx(tx, &target.actor_id, &req, now_ms))
+    match state.db.pool().with_transaction(|tx| ops::update_actor_tx(tx, &target.actor_id, &req, now_ms))
     {
         Ok(updated) => {
             let _ = sync_actor_profile_and_declaration(&state, &updated).await;
@@ -727,8 +565,7 @@ pub async fn follow_actor(
         let target = ops::get_actor_conn(tx, &actor_id, None)?
             .ok_or_else(|| TelegramError::NotFound(format!("Actor '{actor_id}' not found")))?;
         ops::follow_actor_tx(tx, &auth.actor_id, &target.actor_id, now_ms)?;
-        let refreshed = ops::get_actor_conn(tx, &target.actor_id, Some(&auth.actor_id))?
-            .unwrap_or(target);
+        let refreshed = ops::get_actor_conn(tx, &target.actor_id, Some(&auth.actor_id))?.unwrap_or(target);
         Ok(FollowActionResponse {
             actor_id: refreshed.actor_id,
             is_following: true,
@@ -763,8 +600,7 @@ pub async fn unfollow_actor(
         let target = ops::get_actor_conn(tx, &actor_id, None)?
             .ok_or_else(|| TelegramError::NotFound(format!("Actor '{actor_id}' not found")))?;
         ops::unfollow_actor_tx(tx, &auth.actor_id, &target.actor_id)?;
-        let refreshed = ops::get_actor_conn(tx, &target.actor_id, Some(&auth.actor_id))?
-            .unwrap_or(target);
+        let refreshed = ops::get_actor_conn(tx, &target.actor_id, Some(&auth.actor_id))?.unwrap_or(target);
         Ok(FollowActionResponse {
             actor_id: refreshed.actor_id,
             is_following: false,
@@ -782,10 +618,7 @@ pub async fn unfollow_actor(
 }
 
 pub async fn list_mutes_blocks(auth: ActorAuth, State(state): State<Arc<AppState>>) -> Response {
-    match state
-        .db
-        .pool()
-        .with_reader(|conn| ops::list_mutes_blocks_conn(conn, &auth.actor_id))
+    match state.db.pool().with_reader(|conn| ops::list_mutes_blocks_conn(conn, &auth.actor_id))
     {
         Ok(items) => (StatusCode::OK, Json(MuteBlockListResponse { items })).into_response(),
         Err(e) => map_community_err(e),
@@ -800,11 +633,7 @@ struct ShorthandMuteBlockRequest {
     reason: Option<String>,
 }
 
-pub async fn set_mute_block(
-    auth: ActorAuth,
-    State(state): State<Arc<AppState>>,
-    body: Bytes,
-) -> Response {
+pub async fn set_mute_block(auth: ActorAuth, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let req: MuteBlockRequest = match serde_json::from_slice::<MuteBlockRequest>(&body) {
         Ok(r) => r,
         Err(_) => match serde_json::from_slice::<ShorthandMuteBlockRequest>(&body) {
@@ -841,10 +670,7 @@ pub async fn set_mute_block(
         },
     };
     let now_ms = Utc::now().timestamp_millis();
-    match state
-        .db
-        .pool()
-        .with_transaction(|tx| ops::set_mute_block_tx(tx, &auth.actor_id, &req, now_ms))
+    match state.db.pool().with_transaction(|tx| ops::set_mute_block_tx(tx, &auth.actor_id, &req, now_ms))
     {
         Ok(saved) => {
             if saved.target_kind == MuteBlockTargetKind::Actor {
@@ -882,11 +708,7 @@ pub async fn delete_mute_block(
         match serde_json::from_slice(&body) {
             Ok(v) => Some(v),
             Err(e) => {
-                return err_resp(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_json",
-                    &format!("Invalid mute/block body: {e}"),
-                )
+                return err_resp(StatusCode::BAD_REQUEST, "invalid_json", &format!("Invalid mute/block body: {e}"),)
             }
         }
     };
@@ -894,11 +716,7 @@ pub async fn delete_mute_block(
     let (target_kind, target_value, action) = if let Some(b) = parsed_body {
         (b.target_kind, b.target_value, b.action)
     } else {
-        let Some(tk) = query
-            .target_kind
-            .as_deref()
-            .map(str::trim)
-            .and_then(MuteBlockTargetKind::parse)
+        let Some(tk) = query.target_kind.as_deref().map(str::trim).and_then(MuteBlockTargetKind::parse)
         else {
             return err_resp(
                 StatusCode::BAD_REQUEST,
@@ -906,11 +724,7 @@ pub async fn delete_mute_block(
                 "target_kind (actor|community|keyword) is required",
             );
         };
-        let Some(tv) = query
-            .target_value
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let Some(tv) = query.target_value.as_deref().map(str::trim).filter(|s| !s.is_empty())
         else {
             return err_resp(
                 StatusCode::BAD_REQUEST,
@@ -918,11 +732,7 @@ pub async fn delete_mute_block(
                 "target_value is required",
             );
         };
-        let Some(act) = query
-            .action
-            .as_deref()
-            .map(str::trim)
-            .and_then(MuteBlockActionKind::parse)
+        let Some(act) = query.action.as_deref().map(str::trim).and_then(MuteBlockActionKind::parse)
         else {
             return err_resp(
                 StatusCode::BAD_REQUEST,
@@ -950,16 +760,10 @@ pub async fn delete_mute_block(
             (
                 StatusCode::OK,
                 Json(DeleteEntityResponse {
-                    id: format!(
-                        "{}:{}:{}",
-                        target_kind.as_str(),
-                        action.as_str(),
-                        target_value
-                    ),
+                    id: format!("{}:{}:{}", target_kind.as_str(), action.as_str(), target_value),
                     deleted,
                 }),
-            )
-                .into_response()
+            ).into_response()
         }
         Err(e) => map_community_err(e),
     }

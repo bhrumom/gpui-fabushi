@@ -16,9 +16,7 @@ use axum::{
     Router,
 };
 use gpui_telegram_agent::hermes::state_db::SessionRecord;
-use gpui_telegram_agent::opencode::agents_config::{
-    AgentMode, Delivery, SessionAgentModeState,
-};
+use gpui_telegram_agent::opencode::agents_config::{ AgentMode, Delivery, SessionAgentModeState, };
 use gpui_telegram_agent::opencode::permissions::{
     PermissionPolicyEngine, PermissionReplyDecision, PermissionReplyRequest,
 };
@@ -76,31 +74,17 @@ impl OpenCodeHttpRuntime {
     pub fn remember_workspace(&self, session_id: &str, workspace_dir: &Path) {
         if let Ok(mut guard) = self.session_workspaces.write() {
             if guard.len() >= MAX_OPENCODE_SESSION_MAP_ENTRIES && !guard.contains_key(session_id) {
-                if let Some(evict) = guard.keys().next().cloned() {
-                    guard.remove(&evict);
-                }
+                if let Some(evict) = guard.keys().next().cloned() { guard.remove(&evict); }
             }
             guard.insert(session_id.to_string(), workspace_dir.to_path_buf());
         }
     }
 
-    pub fn remember_prompt(&self, session_id: &str, prompt: &str) {
-        if let Ok(mut guard) = self.session_prompts.write() {
-            if guard.len() >= MAX_OPENCODE_SESSION_MAP_ENTRIES && !guard.contains_key(session_id) {
-                if let Some(evict) = guard.keys().next().cloned() {
-                    guard.remove(&evict);
-                }
-            }
-            guard.insert(session_id.to_string(), prompt.to_string());
-        }
-    }
 
     fn remember_mode(&self, session_id: &str, mode_state: SessionAgentModeState) {
         if let Ok(mut guard) = self.session_modes.write() {
             if guard.len() >= MAX_OPENCODE_SESSION_MAP_ENTRIES && !guard.contains_key(session_id) {
-                if let Some(evict) = guard.keys().next().cloned() {
-                    guard.remove(&evict);
-                }
+                if let Some(evict) = guard.keys().next().cloned() { guard.remove(&evict); }
             }
             guard.insert(session_id.to_string(), mode_state);
         }
@@ -109,9 +93,7 @@ impl OpenCodeHttpRuntime {
     fn remember_share_owner(&self, token: &str, user_id: u64) {
         if let Ok(mut guard) = self.share_token_owners.write() {
             if guard.len() >= MAX_OPENCODE_SESSION_MAP_ENTRIES && !guard.contains_key(token) {
-                if let Some(evict) = guard.keys().next().cloned() {
-                    guard.remove(&evict);
-                }
+                if let Some(evict) = guard.keys().next().cloned() { guard.remove(&evict); }
             }
             guard.insert(token.to_string(), user_id);
         }
@@ -132,10 +114,7 @@ pub fn router() -> Router<Arc<AppState>> {
         // (distinct from canonical `/api/v1/fabushi/worktrees` on `orca_ide`).
         // All other `/api/v1/hermes/sessions/*` and `/api/v1/hermes/shares/{token}` paths rewrite
         // automatically onto `/api/v1/fabushi/*` via `attach_legacy_prefix_rewrite_fallback`.
-        .route(
-            "/api/v1/hermes/worktrees",
-            get(worktrees_list_get).post(worktrees_create_post),
-        )
+        .route("/api/v1/hermes/worktrees", get(worktrees_list_get).post(worktrees_create_post),)
         .route("/api/v1/hermes/worktrees/{id}", delete(worktree_delete))
         // --- Canonical `/api/v1/fabushi/*` Session Endpoints ---
         .route("/api/v1/fabushi/sessions/import", post(session_import_post))
@@ -144,16 +123,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/v1/fabushi/sessions/{id}/revert", post(session_revert_post))
         .route("/api/v1/fabushi/sessions/{id}/unrevert", post(session_unrevert_post))
         .route("/api/v1/fabushi/sessions/{id}/take-back", post(session_take_back_post))
-        .route(
-            "/api/v1/fabushi/sessions/{id}/share",
-            post(session_share_post).delete(session_share_delete),
-        )
+        .route("/api/v1/fabushi/sessions/{id}/share", post(session_share_post).delete(session_share_delete),)
         .route("/api/v1/fabushi/shares/{token}", get(shared_session_public_get))
         .route("/api/v1/fabushi/sessions/{id}/mode", post(session_mode_post))
-        .route(
-            "/api/v1/fabushi/sessions/{id}/permission-reply",
-            post(session_permission_reply_post),
-        )
+        .route("/api/v1/fabushi/sessions/{id}/permission-reply", post(session_permission_reply_post),)
         .route("/api/v1/fabushi/sessions/{id}/btw", post(session_btw_post))
         .route("/api/v1/fabushi/sessions/{id}/goal", post(session_goal_post))
 }
@@ -162,20 +135,10 @@ pub fn router() -> Router<Arc<AppState>> {
 // Authorization & Store Helpers
 // ============================================================================
 
-fn authorize_opencode_session(
-    state: &AppState,
-    auth: &AuthBearer,
-    sess: &SessionRecord,
-) -> Result<(), Response> {
-    if crate::routes::hermes::caller_is_admin(state, auth.user_id) {
-        return Ok(());
-    }
+fn authorize_opencode_session(state: &AppState, auth: &AuthBearer, sess: &SessionRecord) -> Result<(), Response> {
+    if crate::routes::hermes::caller_is_admin(state, auth.user_id) { return Ok(()); }
     if let Some(cid) = sess.chat_id {
-        crate::routes::check_active_membership(
-            state,
-            gpui_telegram_core::types::ChatId(cid),
-            auth.user_id,
-        )?;
+        crate::routes::check_active_membership(state, gpui_telegram_core::types::ChatId(cid), auth.user_id)?;
         return Ok(());
     }
     let caller_str = auth.user_id.0.to_string();
@@ -186,11 +149,7 @@ fn authorize_opencode_session(
         _ => false,
     };
     if !is_owner {
-        return Err(err_resp(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Caller is not authorized to access this session",
-        ));
+        return Err(err_resp(StatusCode::FORBIDDEN, "forbidden", "Caller is not authorized to access this session"));
     }
     Ok(())
 }
@@ -203,10 +162,7 @@ fn ensure_authorized_session(
     let engine = state.try_harness_agent_for_user(auth.user_id)?;
     let store = engine.store().clone();
     match store.get_session(session_id) {
-        Ok(Some(sess)) => {
-            authorize_opencode_session(state, auth, &sess)?;
-            Ok((engine, sess))
-        }
+        Ok(Some(sess)) => { authorize_opencode_session(state, auth, &sess)?; Ok((engine, sess)) }
         Ok(None) => {
             let sess =
                 ensure_session_record(&store, session_id, Some(&auth.user_id.0.to_string()))
@@ -264,11 +220,7 @@ fn confine_user_workspace_path(
             ));
         }
     }
-    let candidate = if input.is_absolute() {
-        input.to_path_buf()
-    } else {
-        canon_root.join(input)
-    };
+    let candidate = if input.is_absolute() { input.to_path_buf() } else { canon_root.join(input) };
     let resolved = if candidate.exists() {
         std::fs::canonicalize(&candidate).map_err(|e| {
             err_resp(
@@ -306,9 +258,7 @@ fn confine_user_workspace_path(
                 &format!("Failed to resolve workspace ancestor: {e}"),
             )
         })?;
-        for seg in tail.into_iter().rev() {
-            rebuilt.push(seg);
-        }
+        for seg in tail.into_iter().rev() { rebuilt.push(seg); }
         rebuilt
     };
 
@@ -330,10 +280,7 @@ fn resolve_workspace_dir(
 ) -> Result<PathBuf, Response> {
     let raw = payload
         .get("workspace_dir")
-        .or_else(|| payload.get("directory"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .or_else(|| payload.get("directory")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
 
     if let Some(dir_str) = raw {
         let confined = confine_user_workspace_path(state, user_id, dir_str)?;
@@ -345,9 +292,7 @@ fn resolve_workspace_dir(
         if let Some(cached) = guard.get(session_id) {
             if let Ok(confined) =
                 confine_user_workspace_path(state, user_id, &cached.to_string_lossy())
-            {
-                return Ok(confined);
-            }
+            { return Ok(confined); }
         }
     }
 
@@ -358,9 +303,7 @@ fn resolve_workspace_dir(
 
 fn map_snapshot_err(err: SnapshotError) -> Response {
     match err {
-        SnapshotError::InvalidPath { .. } => {
-            err_resp(StatusCode::BAD_REQUEST, "invalid_path", &err.to_string())
-        }
+        SnapshotError::InvalidPath { .. } => { err_resp(StatusCode::BAD_REQUEST, "invalid_path", &err.to_string()) }
         SnapshotError::NoStagedRevert { .. } => {
             err_resp(StatusCode::CONFLICT, "no_staged_revert", &err.to_string())
         }
@@ -403,9 +346,7 @@ fn map_session_ops_err(err: SessionOpsError) -> Response {
 
 fn map_goal_err(err: GoalError) -> Response {
     match err {
-        GoalError::EmptyObjective => {
-            err_resp(StatusCode::BAD_REQUEST, "empty_objective", &err.to_string())
-        }
+        GoalError::EmptyObjective => { err_resp(StatusCode::BAD_REQUEST, "empty_objective", &err.to_string()) }
         GoalError::NotFound(_) => err_resp(StatusCode::NOT_FOUND, "goal_not_found", &err.to_string()),
         GoalError::InvalidTransition { .. } => {
             err_resp(StatusCode::BAD_REQUEST, "invalid_transition", &err.to_string())
@@ -421,12 +362,8 @@ fn map_worktree_err(err: WorktreeError) -> Response {
         WorktreeError::InvalidRepo(_) | WorktreeError::InvalidBranch(_) => {
             err_resp(StatusCode::BAD_REQUEST, "invalid_worktree_request", &err.to_string())
         }
-        WorktreeError::NotFound(_) => {
-            err_resp(StatusCode::NOT_FOUND, "worktree_not_found", &err.to_string())
-        }
-        WorktreeError::DirtyWorktree { .. } => {
-            err_resp(StatusCode::CONFLICT, "dirty_worktree", &err.to_string())
-        }
+        WorktreeError::NotFound(_) => { err_resp(StatusCode::NOT_FOUND, "worktree_not_found", &err.to_string()) }
+        WorktreeError::DirtyWorktree { .. } => { err_resp(StatusCode::CONFLICT, "dirty_worktree", &err.to_string()) }
         WorktreeError::GitCommandFailed(_) => err_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
             "git_worktree_failed",
@@ -446,33 +383,18 @@ pub async fn session_diff_post(
     AxumPath(session_id): AxumPath<String>,
     payload: Option<Json<Value>>,
 ) -> Response {
-    if let Err(resp) = ensure_authorized_session(&state, &auth, &session_id) {
-        return resp;
-    }
+    if let Err(resp) = ensure_authorized_session(&state, &auth, &session_id) { return resp; }
     let body = payload.map(|Json(v)| v).unwrap_or_else(|| json!({}));
     let ws_dir = match resolve_workspace_dir(&state, auth.user_id, &session_id, &body) {
         Ok(dir) => dir,
         Err(resp) => return resp,
     };
-    let context_lines = body
-        .get("context_lines")
-        .and_then(Value::as_u64)
-        .unwrap_or(3) as usize;
-    let paths: Option<Vec<String>> = body
-        .get("paths")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(ToString::to_string)
-                .collect()
-        });
+    let context_lines = body.get("context_lines").and_then(Value::as_u64).unwrap_or(3) as usize;
+    let paths: Option<Vec<String>> = body.get("paths").and_then(Value::as_array)
+        .map(|arr| { arr.iter().filter_map(Value::as_str).map(ToString::to_string).collect() });
 
     let project_id = format!("user_{}", auth.user_id.0);
-    let snap_engine = state
-        .opencode_runtime
-        .snapshots
-        .engine_for_workspace(&project_id, &ws_dir);
+    let snap_engine = state.opencode_runtime.snapshots.engine_for_workspace(&project_id, &ws_dir);
 
     let baseline = match snap_engine.ensure_session_baseline(&session_id) {
         Ok(Some(tree)) => tree,
@@ -487,8 +409,7 @@ pub async fn session_diff_post(
                     "files": [],
                     "changes": [],
                 })),
-            )
-                .into_response();
+            ).into_response();
         }
         Err(err) => return map_snapshot_err(err),
     };
@@ -504,8 +425,7 @@ pub async fn session_diff_post(
                 "files": diffs,
                 "changes": diffs,
             })),
-        )
-            .into_response(),
+        ).into_response(),
         Err(err) => map_snapshot_err(err),
     }
 }
@@ -517,34 +437,19 @@ pub async fn session_revert_post(
     AxumPath(session_id): AxumPath<String>,
     payload: Option<Json<Value>>,
 ) -> Response {
-    if let Err(resp) = ensure_authorized_session(&state, &auth, &session_id) {
-        return resp;
-    }
+    if let Err(resp) = ensure_authorized_session(&state, &auth, &session_id) { return resp; }
     let body = payload.map(|Json(v)| v).unwrap_or_else(|| json!({}));
     let ws_dir = match resolve_workspace_dir(&state, auth.user_id, &session_id, &body) {
         Ok(dir) => dir,
         Err(resp) => return resp,
     };
     let apply_files = body.get("files").and_then(Value::as_bool).unwrap_or(true);
-    let message_id = body
-        .get("message_id")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    let paths: Option<Vec<String>> = body
-        .get("paths")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(ToString::to_string)
-                .collect()
-        });
+    let message_id = body.get("message_id").and_then(Value::as_str).map(ToString::to_string);
+    let paths: Option<Vec<String>> = body.get("paths").and_then(Value::as_array)
+        .map(|arr| { arr.iter().filter_map(Value::as_str).map(ToString::to_string).collect() });
 
     let project_id = format!("user_{}", auth.user_id.0);
-    let snap_engine = state
-        .opencode_runtime
-        .snapshots
-        .engine_for_workspace(&project_id, &ws_dir);
+    let snap_engine = state.opencode_runtime.snapshots.engine_for_workspace(&project_id, &ws_dir);
 
     match snap_engine.stage_revert(&session_id, message_id, None, apply_files, paths) {
         Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
@@ -559,19 +464,14 @@ pub async fn session_unrevert_post(
     AxumPath(session_id): AxumPath<String>,
     payload: Option<Json<Value>>,
 ) -> Response {
-    if let Err(resp) = ensure_authorized_session(&state, &auth, &session_id) {
-        return resp;
-    }
+    if let Err(resp) = ensure_authorized_session(&state, &auth, &session_id) { return resp; }
     let body = payload.map(|Json(v)| v).unwrap_or_else(|| json!({}));
     let ws_dir = match resolve_workspace_dir(&state, auth.user_id, &session_id, &body) {
         Ok(dir) => dir,
         Err(resp) => return resp,
     };
     let project_id = format!("user_{}", auth.user_id.0);
-    let snap_engine = state
-        .opencode_runtime
-        .snapshots
-        .engine_for_workspace(&project_id, &ws_dir);
+    let snap_engine = state.opencode_runtime.snapshots.engine_for_workspace(&project_id, &ws_dir);
 
     match snap_engine.unrevert(&session_id) {
         Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
@@ -596,43 +496,21 @@ pub async fn session_take_back_post(
         Err(resp) => return resp,
     };
     let files = body.get("files").and_then(Value::as_bool).unwrap_or(false);
-    let message_id = body
-        .get("message_id")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
+    let message_id = body.get("message_id").and_then(Value::as_str).map(ToString::to_string);
 
-    let prompt_text = body
-        .get("prompt")
-        .or_else(|| body.get("draft"))
-        .and_then(Value::as_str)
+    let prompt_text = body.get("prompt").or_else(|| body.get("draft")).and_then(Value::as_str)
         .map(ToString::to_string)
+        .or_else(|| { state.opencode_runtime.session_prompts.read().ok().and_then(|g| g.get(&session_id).cloned()) })
         .or_else(|| {
-            state
-                .opencode_runtime
-                .session_prompts
-                .read()
-                .ok()
-                .and_then(|g| g.get(&session_id).cloned())
-        })
-        .or_else(|| {
-            engine
-                .store()
-                .get_messages(&session_id, None)
-                .ok()
-                .and_then(|msgs| {
-                    msgs.into_iter()
-                        .rev()
+            engine.store().get_messages(&session_id, None).ok().and_then(|msgs| {
+                    msgs.into_iter().rev()
                         .find(|m| m.role.eq_ignore_ascii_case("user"))
                         .map(|m| m.content)
                 })
-        })
-        .unwrap_or_default();
+        }).unwrap_or_default();
 
     let project_id = format!("user_{}", auth.user_id.0);
-    let snap_engine = state
-        .opencode_runtime
-        .snapshots
-        .engine_for_workspace(&project_id, &ws_dir);
+    let snap_engine = state.opencode_runtime.snapshots.engine_for_workspace(&project_id, &ws_dir);
 
     match snap_engine.take_back(&session_id, message_id, prompt_text, files) {
         Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
@@ -656,17 +534,9 @@ pub async fn session_fork_post(
         Err(resp) => return resp,
     };
     let body = payload.map(|Json(v)| v).unwrap_or_else(|| json!({}));
-    let before_message_id = body
-        .get("before_message_id")
-        .or_else(|| body.get("before"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let title = body
-        .get("title")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
+    let before_message_id = body.get("before_message_id").or_else(|| body.get("before")).and_then(Value::as_str)
+        .map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+    let title = body.get("title").and_then(Value::as_str).map(ToString::to_string);
 
     let store = engine.store().clone();
     let req = ForkSessionRequest {
@@ -703,22 +573,11 @@ pub async fn session_export_get(
 }
 
 /// `POST /api/v1/hermes/sessions/import`
-pub async fn session_import_post(
-    auth: AuthBearer,
-    State(state): State<Arc<AppState>>,
-    body: Bytes,
-) -> Response {
+pub async fn session_import_post(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let Ok(raw_str) = std::str::from_utf8(&body) else {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "invalid_utf8",
-            "Session import payload must be valid UTF-8 JSON",
-        );
+        return err_resp(StatusCode::BAD_REQUEST, "invalid_utf8", "Session import payload must be valid UTF-8 JSON");
     };
-    let engine = match state.try_harness_agent_for_user(auth.user_id) {
-        Ok(eng) => eng,
-        Err(resp) => return resp,
-    };
+    let engine = match state.try_harness_agent_for_user(auth.user_id) { Ok(eng) => eng, Err(resp) => return resp, };
     let store = engine.store().clone();
     match import_session_json_str(&store, raw_str, Some(&auth.user_id.0.to_string())) {
         Ok(res) => (StatusCode::CREATED, Json(res)).into_response(),
@@ -739,26 +598,16 @@ pub async fn session_share_post(
         Err(resp) => return resp,
     };
     let mut extra_secrets = Vec::new();
-    if let Some(auth_hdr) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
+    if let Some(auth_hdr) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
     {
-        let raw_tok = auth_hdr
-            .trim()
-            .strip_prefix("Bearer ")
-            .or_else(|| auth_hdr.trim().strip_prefix("bearer "))
-            .unwrap_or(auth_hdr.trim())
-            .trim();
-        if raw_tok.len() >= 8 {
-            extra_secrets.push(raw_tok.to_string());
-        }
+        let raw_tok = auth_hdr.trim().strip_prefix("Bearer ").or_else(|| auth_hdr.trim().strip_prefix("bearer "))
+            .unwrap_or(auth_hdr.trim()).trim();
+        if raw_tok.len() >= 8 { extra_secrets.push(raw_tok.to_string()); }
     }
     let store = engine.store().clone();
     match share_session(&store, &session_id, &extra_secrets) {
         Ok(res) => {
-            state
-                .opencode_runtime
-                .remember_share_owner(&res.share_token, auth.user_id.0);
+            state.opencode_runtime.remember_share_owner(&res.share_token, auth.user_id.0);
             (StatusCode::CREATED, Json(res)).into_response()
         }
         Err(err) => map_session_ops_err(err),
@@ -787,12 +636,7 @@ pub async fn shared_session_public_get(
     State(state): State<Arc<AppState>>,
     AxumPath(token): AxumPath<String>,
 ) -> Response {
-    let owner_uid = state
-        .opencode_runtime
-        .share_token_owners
-        .read()
-        .ok()
-        .and_then(|g| g.get(&token).copied());
+    let owner_uid = state.opencode_runtime.share_token_owners.read().ok().and_then(|g| g.get(&token).copied());
     if let Some(uid) = owner_uid {
         if let Ok(eng) = state.try_harness_agent_for_user(gpui_telegram_core::types::UserId(uid)) {
             if let Ok(snapshot) = get_shared_snapshot(eng.store(), &token) {
@@ -800,13 +644,8 @@ pub async fn shared_session_public_get(
             }
         }
     }
-    let cached_engines: Vec<Arc<gpui_telegram_agent::hermes::HermesEngine>> = state
-        .harness
-        .user_agents()
-        .read()
-        .values()
-        .cloned()
-        .collect();
+    let cached_engines: Vec<Arc<gpui_telegram_agent::hermes::HermesEngine>> = state.harness.user_agents().read()
+        .values().cloned().collect();
     for eng in cached_engines {
         if let Ok(snapshot) = get_shared_snapshot(eng.store(), &token) {
             return (StatusCode::OK, Json(snapshot)).into_response();
@@ -834,32 +673,18 @@ pub async fn session_mode_post(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let raw_mode = body
-        .get("mode")
-        .or_else(|| body.get("agent"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let raw_mode = body.get("mode").or_else(|| body.get("agent")).and_then(Value::as_str).unwrap_or("");
     let next_mode = match AgentMode::parse(raw_mode) {
         Ok(mode) => mode,
-        Err(err) => {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_agent_mode", &err.to_string());
-        }
+        Err(err) => { return err_resp(StatusCode::BAD_REQUEST, "invalid_agent_mode", &err.to_string()); }
     };
-    let delivery = match body
-        .get("delivery")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
+    let delivery = match body.get("delivery").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase())
         .as_deref()
-    {
-        Some("queue") => Delivery::Queue,
-        _ => Delivery::Steer,
-    };
+    { Some("queue") => Delivery::Queue, _ => Delivery::Steer, };
 
     let result = engine.set_session_agent_mode(&session_id, next_mode, delivery);
     let synced_state = engine.session_agent_mode_state(&session_id);
-    state
-        .opencode_runtime
-        .remember_mode(&session_id, synced_state);
+    state.opencode_runtime.remember_mode(&session_id, synced_state);
     (StatusCode::OK, Json(result)).into_response()
 }
 
@@ -870,43 +695,17 @@ pub async fn session_permission_reply_post(
     AxumPath(session_id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(resp) = ensure_authorized_session(&state, &auth, &session_id) {
-        return resp;
-    }
-    let request_id = body
-        .get("request_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("perm_req")
-        .to_string();
-    let raw_decision = body
-        .get("decision")
-        .or_else(|| body.get("reply"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    if let Err(resp) = ensure_authorized_session(&state, &auth, &session_id) { return resp; }
+    let request_id = body.get("request_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+        .unwrap_or("perm_req").to_string();
+    let raw_decision = body.get("decision").or_else(|| body.get("reply")).and_then(Value::as_str).unwrap_or("");
     let decision = match PermissionReplyDecision::parse(raw_decision) {
         Ok(d) => d,
-        Err(err) => {
-            return err_resp(
-                StatusCode::BAD_REQUEST,
-                "invalid_permission_decision",
-                &err.to_string(),
-            );
-        }
+        Err(err) => { return err_resp(StatusCode::BAD_REQUEST, "invalid_permission_decision", &err.to_string(),); }
     };
-    let action = body
-        .get("action")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    let pattern = body
-        .get("pattern")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    let guidance = body
-        .get("guidance")
-        .or_else(|| body.get("message"))
-        .and_then(Value::as_str)
+    let action = body.get("action").and_then(Value::as_str).map(ToString::to_string);
+    let pattern = body.get("pattern").and_then(Value::as_str).map(ToString::to_string);
+    let guidance = body.get("guidance").or_else(|| body.get("message")).and_then(Value::as_str)
         .map(ToString::to_string);
 
     let Ok(mut perms_map) = state.opencode_runtime.permissions.write() else {
@@ -918,23 +717,11 @@ pub async fn session_permission_reply_post(
     };
     if perms_map.len() >= MAX_OPENCODE_SESSION_MAP_ENTRIES
         && !perms_map.contains_key(&auth.user_id.0)
-    {
-        if let Some(evict) = perms_map.keys().next().copied() {
-            perms_map.remove(&evict);
-        }
-    }
-    let user_perms = perms_map
-        .entry(auth.user_id.0)
-        .or_insert_with(PermissionPolicyEngine::new);
+    { if let Some(evict) = perms_map.keys().next().copied() { perms_map.remove(&evict); } }
+    let user_perms = perms_map.entry(auth.user_id.0).or_insert_with(PermissionPolicyEngine::new);
     let outcome = user_perms.apply_reply(
         &session_id,
-        PermissionReplyRequest {
-            request_id,
-            decision,
-            action,
-            pattern,
-            guidance,
-        },
+        PermissionReplyRequest { request_id, decision, action, pattern, guidance, },
     );
     (StatusCode::OK, Json(outcome)).into_response()
 }
@@ -954,39 +741,18 @@ pub async fn session_btw_post(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let question = body
-        .get("question")
-        .or_else(|| body.get("prompt"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
+    let question = body.get("question").or_else(|| body.get("prompt")).and_then(Value::as_str).unwrap_or("").trim()
         .to_string();
     if question.is_empty() {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "empty_question",
-            "question or prompt is required for /btw",
-        );
+        return err_resp(StatusCode::BAD_REQUEST, "empty_question", "question or prompt is required for /btw");
     }
 
     // Read-only snapshot of main session messages; `/btw` NEVER appends to main transcript.
-    let context_snapshot: Vec<BtwContextMessage> = engine
-        .store()
-        .get_messages(&session_id, None)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|m| BtwContextMessage {
-            role: m.role,
-            content: m.content,
-        })
-        .collect();
+    let context_snapshot: Vec<BtwContextMessage> = engine.store().get_messages(&session_id, None).unwrap_or_default()
+        .into_iter().map(|m| BtwContextMessage { role: m.role, content: m.content, }).collect();
 
     match state.opencode_runtime.btw.answer_side_question(
-        BtwRequest {
-            session_id,
-            question,
-            context_snapshot,
-        },
+        BtwRequest { session_id, question, context_snapshot, },
         None,
     ) {
         Ok(resp) => (
@@ -1003,8 +769,7 @@ pub async fn session_btw_post(
                 "context_messages_read": resp.context_messages_read,
                 "created_at_ms": resp.created_at_ms,
             })),
-        )
-            .into_response(),
+        ).into_response(),
         Err(msg) => err_resp(StatusCode::BAD_REQUEST, "btw_error", &msg),
     }
 }
@@ -1016,21 +781,10 @@ pub async fn session_goal_post(
     AxumPath(session_id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(resp) = ensure_authorized_session(&state, &auth, &session_id) {
-        return resp;
-    }
-    let action_raw = body
-        .get("action")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase());
-    let objective = body
-        .get("objective")
-        .or_else(|| body.get("goal"))
-        .or_else(|| body.get("prompt"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
+    if let Err(resp) = ensure_authorized_session(&state, &auth, &session_id) { return resp; }
+    let action_raw = body.get("action").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase());
+    let objective = body.get("objective").or_else(|| body.get("goal")).or_else(|| body.get("prompt"))
+        .and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
 
     let cmd = match action_raw.as_deref() {
         Some("start") | Some("set") | Some("arm") => GoalCommand::Start { objective },
@@ -1067,8 +821,7 @@ pub async fn session_goal_post(
                 "pause_reason": goal_state.pause_reason,
                 "goal": goal_state,
             })),
-        )
-            .into_response(),
+        ).into_response(),
         Err(err) => map_goal_err(err),
     }
 }
@@ -1093,18 +846,10 @@ pub async fn worktrees_create_post(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let repo_raw = body
-        .get("repo_path")
-        .or_else(|| body.get("directory"))
-        .and_then(Value::as_str)
-        .map(str::trim)
+    let repo_raw = body.get("repo_path").or_else(|| body.get("directory")).and_then(Value::as_str).map(str::trim)
         .filter(|s| !s.is_empty());
     let Some(repo_str) = repo_raw else {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "missing_repo_path",
-            "repo_path or directory is required",
-        );
+        return err_resp(StatusCode::BAD_REQUEST, "missing_repo_path", "repo_path or directory is required");
     };
     let confined_repo = match confine_user_workspace_path(&state, auth.user_id, repo_str) {
         Ok(p) => p,
@@ -1114,10 +859,7 @@ pub async fn worktrees_create_post(
     let base_ref = body.get("base_ref").and_then(Value::as_str);
     let owner_id = auth.user_id.0.to_string();
 
-    match state
-        .opencode_runtime
-        .worktrees
-        .create_worktree(&owner_id, &confined_repo, branch, base_ref)
+    match state.opencode_runtime.worktrees.create_worktree(&owner_id, &confined_repo, branch, base_ref)
     {
         Ok(rec) => (
             StatusCode::CREATED,
@@ -1133,8 +875,7 @@ pub async fn worktrees_create_post(
                 "head_sha": rec.head_sha,
                 "created_at_ms": rec.created_at_ms,
             })),
-        )
-            .into_response(),
+        ).into_response(),
         Err(err) => map_worktree_err(err),
     }
 }
@@ -1146,12 +887,7 @@ pub async fn worktrees_list_get(
     Query(q): Query<WorktreeListQuery>,
 ) -> Response {
     let owner_id = auth.user_id.0.to_string();
-    let repo_filter = match q
-        .repo_path
-        .as_deref()
-        .or(q.directory.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let repo_filter = match q.repo_path.as_deref().or(q.directory.as_deref()).map(str::trim).filter(|s| !s.is_empty())
     {
         Some(raw) => match confine_user_workspace_path(&state, auth.user_id, raw) {
             Ok(p) => Some(p),
@@ -1161,31 +897,12 @@ pub async fn worktrees_list_get(
     };
     let branch_query = q.branch.as_deref().or(q.q.as_deref());
 
-    let items = state.opencode_runtime.worktrees.list_worktrees(
-        &owner_id,
-        repo_filter.as_deref(),
-        branch_query,
-    );
-    let branches = repo_filter
-        .as_deref()
-        .and_then(|repo| {
-            state
-                .opencode_runtime
-                .worktrees
-                .search_branches(repo, branch_query)
-                .ok()
-        })
+    let items = state.opencode_runtime.worktrees.list_worktrees(&owner_id, repo_filter.as_deref(), branch_query);
+    let branches = repo_filter.as_deref()
+        .and_then(|repo| { state.opencode_runtime.worktrees.search_branches(repo, branch_query).ok() })
         .unwrap_or_default();
 
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "worktrees": items,
-            "items": items,
-            "branches": branches,
-        })),
-    )
+    (StatusCode::OK, Json(json!({ "ok": true, "worktrees": items, "items": items, "branches": branches, })))
         .into_response()
 }
 
@@ -1197,10 +914,7 @@ pub async fn worktree_delete(
     Query(q): Query<WorktreeDeleteQuery>,
 ) -> Response {
     let owner_id = auth.user_id.0.to_string();
-    match state
-        .opencode_runtime
-        .worktrees
-        .delete_worktree(&owner_id, &worktree_id, q.force)
+    match state.opencode_runtime.worktrees.delete_worktree(&owner_id, &worktree_id, q.force)
     {
         Ok(rec) => (
             StatusCode::OK,
@@ -1211,8 +925,7 @@ pub async fn worktree_delete(
                 "id": rec.id,
                 "branch": rec.branch,
             })),
-        )
-            .into_response(),
+        ).into_response(),
         Err(err) => map_worktree_err(err),
     }
 }

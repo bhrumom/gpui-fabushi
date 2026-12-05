@@ -7,9 +7,7 @@ use std::future::Future;
 
 impl TelegramClient {
     /// Builds the self-hosted Bot WebSocket Gateway URL for a given bot token.
-    pub fn bot_ws_url(&self, bot_token: &str) -> String {
-        self.http_client.bot_ws_url(bot_token)
-    }
+    pub fn bot_ws_url(&self, bot_token: &str) -> String { self.http_client.bot_ws_url(bot_token) }
 
     // ------------------------------------------------------------------------
     // A. Scheduled Messages (TD-F27)
@@ -23,9 +21,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .list_scheduled_messages(&token, chat_id)
-                .await
+            self.http_client.list_scheduled_messages(&token, chat_id).await
         }
     }
 
@@ -39,9 +35,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .edit_scheduled_message(&token, chat_id, scheduled_id, req)
-                .await
+            self.http_client.edit_scheduled_message(&token, chat_id, scheduled_id, req).await
         }
     }
 
@@ -54,9 +48,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .delete_scheduled_message(&token, chat_id, scheduled_id)
-                .await
+            self.http_client.delete_scheduled_message(&token, chat_id, scheduled_id).await
         }
     }
 
@@ -70,9 +62,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .send_scheduled_now(&token, chat_id, scheduled_id)
-                .await
+            self.http_client.send_scheduled_now(&token, chat_id, scheduled_id).await
         }
     }
 
@@ -89,10 +79,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            let resp = self
-                .http_client
-                .delete_messages_scoped(&token, req)
-                .await?;
+            let resp = self.http_client.delete_messages_scoped(&token, req).await?;
             if self.ensure_pinned_session(expected_epoch, &token).is_ok() {
                 let ids: Vec<MessageId> = if !resp.deleted_ids.is_empty() {
                     resp.deleted_ids.iter().copied().map(MessageId).collect()
@@ -118,9 +105,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .list_join_requests(&token, chat_id, status)
-                .await
+            self.http_client.list_join_requests(&token, chat_id, status).await
         }
     }
 
@@ -133,9 +118,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .approve_join_request(&token, chat_id, user_id)
-                .await
+            self.http_client.approve_join_request(&token, chat_id, user_id).await
         }
     }
 
@@ -148,9 +131,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .decline_join_request(&token, chat_id, user_id)
-                .await
+            self.http_client.decline_join_request(&token, chat_id, user_id).await
         }
     }
 
@@ -167,9 +148,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .update_chat_permissions(&token, chat_id, req)
-                .await
+            self.http_client.update_chat_permissions(&token, chat_id, req).await
         }
     }
 
@@ -183,9 +162,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .restrict_chat_member(&token, chat_id, user_id, req)
-                .await
+            self.http_client.restrict_chat_member(&token, chat_id, user_id, req).await
         }
     }
 
@@ -199,9 +176,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .update_chat_member_rights(&token, chat_id, user_id, req)
-                .await
+            self.http_client.update_chat_member_rights(&token, chat_id, user_id, req).await
         }
     }
 
@@ -215,9 +190,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .update_chat_settings_extended(&token, chat_id, req)
-                .await
+            self.http_client.update_chat_settings_extended(&token, chat_id, req).await
         }
     }
 
@@ -231,9 +204,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .transfer_chat_ownership(&token, chat_id, req)
-                .await
+            self.http_client.transfer_chat_ownership(&token, chat_id, req).await
         }
     }
 
@@ -248,9 +219,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .get_channel_post_comments(&token, chat_id, message_id, limit)
-                .await
+            self.http_client.get_channel_post_comments(&token, chat_id, message_id, limit).await
         }
     }
 
@@ -267,9 +236,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .get_chat_admin_log(&token, chat_id, query)
-                .await
+            self.http_client.get_chat_admin_log(&token, chat_id, query).await
         }
     }
 
@@ -339,16 +306,9 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            let resp = self
-                .http_client
-                .toggle_todo_item(&token, chat_id, message_id, item_id, completed)
-                .await?;
+            let resp = self.http_client.toggle_todo_item(&token, chat_id, message_id, item_id, completed).await?;
             if self.ensure_pinned_session(expected_epoch, &token).is_ok() {
-                self.local_store.update_todo(
-                    ChatId(chat_id),
-                    MessageId(message_id),
-                    resp.todo.clone(),
-                );
+                self.local_store.update_todo(ChatId(chat_id), MessageId(message_id), resp.todo.clone(),);
             }
             Ok(resp)
         }
@@ -364,16 +324,9 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            let resp = self
-                .http_client
-                .append_todo_items(&token, chat_id, message_id, items)
-                .await?;
+            let resp = self.http_client.append_todo_items(&token, chat_id, message_id, items).await?;
             if self.ensure_pinned_session(expected_epoch, &token).is_ok() {
-                self.local_store.update_todo(
-                    ChatId(chat_id),
-                    MessageId(message_id),
-                    resp.todo.clone(),
-                );
+                self.local_store.update_todo(ChatId(chat_id), MessageId(message_id), resp.todo.clone(),);
             }
             Ok(resp)
         }
@@ -390,9 +343,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .get_poll_voters(&token, poll_id, option_id, limit, offset)
-                .await
+            self.http_client.get_poll_voters(&token, poll_id, option_id, limit, offset).await
         }
     }
 
@@ -417,15 +368,11 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .create_poll_extended(&token, chat_id, req)
-                .await
+            self.http_client.create_poll_extended(&token, chat_id, req).await
         }
     }
 
-    pub fn list_saved_tags(
-        &self,
-    ) -> impl Future<Output = Result<Vec<SavedTagDto>, HttpClientError>> + Send + '_ {
+    pub fn list_saved_tags(&self,) -> impl Future<Output = Result<Vec<SavedTagDto>, HttpClientError>> + Send + '_ {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
@@ -455,9 +402,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .delete_saved_tag(&token, tag, message_id)
-                .await
+            self.http_client.delete_saved_tag(&token, tag, message_id).await
         }
     }
 
@@ -470,18 +415,10 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            let resp = self
-                .http_client
-                .mark_chat_unread(&token, chat_id, unread)
-                .await?;
+            let resp = self.http_client.mark_chat_unread(&token, chat_id, unread).await?;
             if self.ensure_pinned_session(expected_epoch, &token).is_ok() {
-                let effective_unread = if resp.marked_unread {
-                    resp.unread_count.max(1)
-                } else {
-                    resp.unread_count
-                };
-                self.local_store
-                    .set_chat_unread_count(ChatId(chat_id), effective_unread);
+                let effective_unread = if resp.marked_unread { resp.unread_count.max(1) } else { resp.unread_count };
+                self.local_store.set_chat_unread_count(ChatId(chat_id), effective_unread);
             }
             Ok(resp)
         }
@@ -572,9 +509,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .list_shared_media(&token, chat_id, query)
-                .await
+            self.http_client.list_shared_media(&token, chat_id, query).await
         }
     }
 
@@ -586,9 +521,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .search_unified_extended(&token, query)
-                .await
+            self.http_client.search_unified_extended(&token, query).await
         }
     }
 
@@ -604,8 +537,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.reply_to_story_with_token(&token, expected_epoch, story_id, text)
-                .await
+            self.reply_to_story_with_token(&token, expected_epoch, story_id, text).await
         }
     }
 
@@ -664,10 +596,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            let resp = self
-                .http_client
-                .destroy_secret_chat(&token, chat_id)
-                .await?;
+            let resp = self.http_client.destroy_secret_chat(&token, chat_id).await?;
             if self.ensure_pinned_session(expected_epoch, &token).is_ok() {
                 self.local_store.remove_chat(ChatId(chat_id));
             }
@@ -731,9 +660,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .mute_group_call_participant(&token, req)
-                .await
+            self.http_client.mute_group_call_participant(&token, req).await
         }
     }
 
@@ -746,9 +673,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .raise_hand_group_call(&token, chat_id, hand_raised)
-                .await
+            self.http_client.raise_hand_group_call(&token, chat_id, hand_raised).await
         }
     }
 
@@ -761,9 +686,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .screen_share_group_call(&token, chat_id, active)
-                .await
+            self.http_client.screen_share_group_call(&token, chat_id, active).await
         }
     }
 
@@ -804,9 +727,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .get_bot_localized_info(&token, bot_id, language_code)
-                .await
+            self.http_client.get_bot_localized_info(&token, bot_id, language_code).await
         }
     }
 
@@ -819,9 +740,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .update_bot_localized_info(&token, bot_id, req)
-                .await
+            self.http_client.update_bot_localized_info(&token, bot_id, req).await
         }
     }
 
@@ -834,9 +753,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .list_bot_media_previews(&token, bot_id, language_code)
-                .await
+            self.http_client.list_bot_media_previews(&token, bot_id, language_code).await
         }
     }
 
@@ -849,9 +766,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .add_bot_media_preview(&token, bot_id, req)
-                .await
+            self.http_client.add_bot_media_preview(&token, bot_id, req).await
         }
     }
 
@@ -864,9 +779,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .delete_bot_media_preview(&token, bot_id, preview_id)
-                .await
+            self.http_client.delete_bot_media_preview(&token, bot_id, preview_id).await
         }
     }
 
@@ -879,9 +792,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .transfer_bot_ownership(&token, bot_id, req)
-                .await
+            self.http_client.transfer_bot_ownership(&token, bot_id, req).await
         }
     }
 
@@ -894,9 +805,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .update_bot_privacy_mode(&token, bot_id, can_read_all_group_messages)
-                .await
+            self.http_client.update_bot_privacy_mode(&token, bot_id, can_read_all_group_messages).await
         }
     }
 
@@ -920,9 +829,7 @@ impl TelegramClient {
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client
-                .report_chosen_inline_result(&token, req)
-                .await
+            self.http_client.report_chosen_inline_result(&token, req).await
         }
     }
 }

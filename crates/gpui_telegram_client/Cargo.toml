@@ -8,7 +8,6 @@ license.workspace = true
 gpui_telegram_core = { workspace = true }
 gpui_telegram_proto = { workspace = true }
 opencode_core = { path = "../opencode_core" }
-orca_core = { workspace = true }
 gpui_telegram_community = { workspace = true, features = ["sqlite"] }
 atproto_core = { workspace = true }
 zstd = { workspace = true }

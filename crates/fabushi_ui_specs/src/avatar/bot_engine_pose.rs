@@ -3,7 +3,7 @@
 use std::f64::consts::{PI, TAU};
 use std::sync::LazyLock;
 
-use openbot_contracts::{BloubExpression, BloubParametricState, EngineShapeId};
+use crate::contracts::{BloubExpression, BloubParametricState, EngineShapeId};
 use serde::{Deserialize, Serialize};
 
 use super::eyefit_data::{

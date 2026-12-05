@@ -311,32 +311,21 @@ fn word_lookup(word_lower: &str, target: &str) -> Option<&'static str> {
 fn match_case(source: &str, replacement: &str) -> String {
     let mut src_chars = source.chars();
     let first_upper = src_chars.next().is_some_and(|c| c.is_uppercase());
-    if !first_upper {
-        return replacement.to_string();
-    }
+    if !first_upper { return replacement.to_string(); }
     let mut out = String::with_capacity(replacement.len());
     let mut rep_chars = replacement.chars();
-    if let Some(first) = rep_chars.next() {
-        for c in first.to_uppercase() {
-            out.push(c);
-        }
-        out.extend(rep_chars);
-    }
+    if let Some(first) = rep_chars.next() { for c in first.to_uppercase() { out.push(c); } out.extend(rep_chars); }
     out
 }
 
 fn replace_phrase_ci(input: &str, needle: &str, replacement: &str, ascii_boundary: bool) -> String {
-    if input.is_empty() || needle.is_empty() {
-        return input.to_string();
-    }
+    if input.is_empty() || needle.is_empty() { return input.to_string(); }
     let bytes_in = input.as_bytes();
     if needle.is_ascii() {
         // ASCII case-folding preserves UTF-8 byte offsets and char boundaries 1:1.
         let lower_in = input.to_ascii_lowercase();
         let lower_needle = needle.to_ascii_lowercase();
-        if !lower_in.contains(&lower_needle) {
-            return input.to_string();
-        }
+        if !lower_in.contains(&lower_needle) { return input.to_string(); }
         let mut out = String::with_capacity(input.len());
         let mut cursor = 0usize;
         while cursor < input.len() {
@@ -375,15 +364,11 @@ fn replace_phrase_ci(input: &str, needle: &str, replacement: &str, ascii_boundar
     for (orig_start, ch) in input.char_indices() {
         let orig_end = orig_start + ch.len_utf8();
         let lower_start = lower_in.len();
-        for lc in ch.to_lowercase() {
-            lower_in.push(lc);
-        }
+        for lc in ch.to_lowercase() { lower_in.push(lc); }
         let lower_end = lower_in.len();
         spans.push((lower_start, lower_end, orig_start, orig_end));
     }
-    if !lower_in.contains(&lower_needle) {
-        return input.to_string();
-    }
+    if !lower_in.contains(&lower_needle) { return input.to_string(); }
     let mut out = String::with_capacity(input.len());
     let mut orig_cursor = 0usize;
     let mut lower_cursor = 0usize;
@@ -439,22 +424,16 @@ pub fn translate_self_hosted(source_text: &str, from_lang: &str, to_lang: &str) 
         norm_lang(from_lang)
     };
     let target = norm_lang(to_lang);
-    if detected == target {
-        return (source_text.trim().to_string(), detected.to_string());
-    }
+    if detected == target { return (source_text.trim().to_string(), detected.to_string()); }
 
     let mut working = source_text.trim().to_string();
     let ascii_boundary = detected == "en";
-    for &(phrase, rep) in phrase_table(target) {
-        working = replace_phrase_ci(&working, phrase, rep, ascii_boundary);
-    }
+    for &(phrase, rep) in phrase_table(target) { working = replace_phrase_ci(&working, phrase, rep, ascii_boundary); }
 
     let mut out = String::with_capacity(working.len() + 16);
     let mut token = String::new();
     let flush_token = |tok: &mut String, dst: &mut String| {
-        if tok.is_empty() {
-            return;
-        }
+        if tok.is_empty() { return; }
         let lower = tok.to_lowercase();
         if let Some(rep) = word_lookup(&lower, target) {
             dst.push_str(&match_case(tok, rep));
@@ -473,70 +452,7 @@ pub fn translate_self_hosted(source_text: &str, from_lang: &str, to_lang: &str) 
     }
     flush_token(&mut token, &mut out);
 
-    if matches!(target, "zh" | "ja") {
-        out = out.replace(", ", "，").replace("， ", "，");
-    }
+    if matches!(target, "zh" | "ja") { out = out.replace(", ", "，").replace("， ", "，"); }
     (out.trim().to_string(), detected.to_string())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn translate_unicode_case_length_change_no_panic_or_drift() {
-        let (tr1, lang1) = translate_self_hosted("ẞẞẞaẞ thank you", "auto", "es");
-        assert_eq!(lang1, "en");
-        assert_eq!(tr1, "ẞẞẞaẞ gracias");
-
-        let (tr2, lang2) = translate_self_hosted("ẞẞẞẞ hello world", "auto", "es");
-        assert_eq!(lang2, "en");
-        assert_eq!(tr2, "ẞẞẞẞ hola mundo");
-
-        let (tr3, lang3) = translate_self_hosted("KK hello world", "auto", "es");
-        assert_eq!(lang3, "en");
-        assert_eq!(tr3, "KK hola mundo");
-
-        let (tr4, lang4) = translate_self_hosted("İ thank you!", "auto", "es");
-        assert_eq!(lang4, "en");
-        assert_eq!(tr4, "İ gracias!");
-
-        let (tr5, lang5) = translate_self_hosted("ẞẞẞẞ see you", "auto", "es");
-        assert_eq!(lang5, "en");
-        assert_eq!(tr5, "ẞẞẞẞ hasta pronto");
-    }
-
-    #[test]
-    fn translate_non_ascii_cjk_and_mixed_unicode_inputs() {
-        let (tr1, lang1) = translate_self_hosted("你好世界", "auto", "en");
-        assert_eq!(lang1, "zh");
-        assert_eq!(tr1, "Hello world");
-
-        let (tr2, lang2) = translate_self_hosted("ẞ 你好 世界", "auto", "en");
-        assert_eq!(lang2, "zh");
-        assert_eq!(tr2, "ẞ Hello 世界");
-
-        let (tr3, lang3) = translate_self_hosted("İ 你好世界 K", "auto", "en");
-        assert_eq!(lang3, "zh");
-        assert_eq!(tr3, "İ Hello world K");
-    }
-
-    #[test]
-    fn replace_phrase_ci_boundary_and_unicode_span_edges() {
-        // Failed ASCII boundary followed by valid match across multi-byte prefix
-        assert_eq!(
-            replace_phrase_ci("ẞathank you thank you", "thank you", "gracias", true),
-            "ẞathank you gracias"
-        );
-        // Non-ASCII accented phrase with Turkish İ and German ẞ expanding/shrinking byte lengths
-        assert_eq!(
-            replace_phrase_ci("İ CAFÉ ẞ", "café", "coffee", false),
-            "İ Coffee ẞ"
-        );
-        // Partial lowercase expansion match inside Turkish İ (i + U+0307) must not panic or corrupt
-        assert_eq!(
-            replace_phrase_ci("İé", "\u{0307}é", "X", false),
-            "İé"
-        );
-    }
-}

@@ -21,10 +21,7 @@ pub struct MessagePipeline {
 
 impl std::fmt::Debug for MessagePipeline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MessagePipeline")
-            .field("dedup", &self.dedup)
-            .field("pts_engine", &self.pts_engine)
-            .finish()
+        f.debug_struct("MessagePipeline").field("dedup", &self.dedup).field("pts_engine", &self.pts_engine).finish()
     }
 }
 
@@ -32,11 +29,7 @@ impl MessagePipeline {
     /// Creates a new MessagePipeline wrapping deduplication and PTS engine.
     pub fn new(dedup: MessageNonceDedup, pts_engine: PtsEngine) -> Self {
         let db = pts_engine.db().clone();
-        Self {
-            dedup,
-            pts_engine,
-            db,
-        }
+        Self { dedup, pts_engine, db, }
     }
 
     /// Creates an in-memory MessagePipeline instance.
@@ -46,17 +39,11 @@ impl MessagePipeline {
         Ok(Self::new(dedup, pts_engine))
     }
 
-    pub fn dedup(&self) -> &MessageNonceDedup {
-        &self.dedup
-    }
+    pub fn dedup(&self) -> &MessageNonceDedup { &self.dedup }
 
-    pub fn pts_engine(&self) -> &PtsEngine {
-        &self.pts_engine
-    }
+    pub fn pts_engine(&self) -> &PtsEngine { &self.pts_engine }
 
-    pub fn db(&self) -> &Arc<ServerDatabase> {
-        &self.db
-    }
+    pub fn db(&self) -> &Arc<ServerDatabase> { &self.db }
 
     /// Processes an incoming message with two-tier deduplication and atomic PTS assignment.
     /// Idempotency guarantee: retrying with the same `(sender_id, client_nonce)` returns the
@@ -126,11 +113,7 @@ impl MessagePipeline {
                     self.dedup.insert(
                         item.sender_id.0,
                         nonce,
-                        CachedNonceEntry {
-                            message: item,
-                            pts: update.pts,
-                            timestamp_ms: cached_at_ms,
-                        },
+                        CachedNonceEntry { message: item, pts: update.pts, timestamp_ms: cached_at_ms, },
                     );
                 }
                 Ok(update)
@@ -144,11 +127,7 @@ impl MessagePipeline {
                     self.dedup.insert(
                         item.sender_id.0,
                         nonce,
-                        CachedNonceEntry {
-                            message: item.clone(),
-                            pts,
-                            timestamp_ms: cached_at_ms,
-                        },
+                        CachedNonceEntry { message: item.clone(), pts, timestamp_ms: cached_at_ms, },
                     );
                 }
                 Ok(PtsUpdate {
@@ -163,24 +142,14 @@ impl MessagePipeline {
     }
 
     /// Edits an existing message and advances PTS atomically in one transaction.
-    pub fn edit_message(
-        &self,
-        chat_id: ChatId,
-        message_id: MsgId,
-        new_content: MessageContent,
-    ) -> Result<PtsUpdate> {
+    pub fn edit_message(&self, chat_id: ChatId, message_id: MsgId, new_content: MessageContent) -> Result<PtsUpdate> {
         let _chat_guard = self.pts_engine.lock_chat(chat_id);
         let (update, _item) = edit_message_tx(&self.db, chat_id, message_id, new_content, Self::record_to_item)?;
         Ok(update)
     }
 
     /// Soft-deletes messages and records a DeleteMessages update atomically.
-    pub fn delete_messages(
-        &self,
-        chat_id: ChatId,
-        message_ids: Vec<MsgId>,
-        for_everyone: bool,
-    ) -> Result<PtsUpdate> {
+    pub fn delete_messages(&self, chat_id: ChatId, message_ids: Vec<MsgId>, for_everyone: bool) -> Result<PtsUpdate> {
         let _chat_guard = self.pts_engine.lock_chat(chat_id);
         delete_messages_tx(&self.db, chat_id, message_ids, for_everyone)
     }
@@ -190,26 +159,13 @@ impl MessagePipeline {
         let content: MessageContent = serde_json::from_str(&rec.content_json)
             .map_err(|e| TelegramError::Serialization(e.to_string()))?;
         let to_peer = PeerId::from_raw(rec.to_peer_raw);
-        let date = chrono::DateTime::from_timestamp_millis(rec.date_ms)
-            .unwrap_or_else(chrono::Utc::now);
+        let date = chrono::DateTime::from_timestamp_millis(rec.date_ms).unwrap_or_else(chrono::Utc::now);
         let edit_date = rec.edit_date_ms.and_then(chrono::DateTime::from_timestamp_millis);
-        let reply_to = rec
-            .reply_to_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok());
-        let forward_info = rec
-            .forward_info_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok());
-        let reactions = rec
-            .reactions_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
+        let reply_to = rec.reply_to_json.as_deref().and_then(|s| serde_json::from_str(s).ok());
+        let forward_info = rec.forward_info_json.as_deref().and_then(|s| serde_json::from_str(s).ok());
+        let reactions = rec.reactions_json.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
 
-        let reply_markup: Option<gpui_telegram_proto::message::ReplyMarkup> = rec
-            .reply_markup_json
-            .as_deref()
+        let reply_markup: Option<gpui_telegram_proto::message::ReplyMarkup> = rec.reply_markup_json.as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
         let inline_keyboard = match &reply_markup {
             Some(gpui_telegram_proto::message::ReplyMarkup::InlineKeyboard(ikb)) => {
@@ -217,10 +173,7 @@ impl MessagePipeline {
             }
             _ => None,
         };
-        let expires_at_ms = rec
-            .ttl_seconds
-            .filter(|&s| s > 0)
-            .map(|s| rec.date_ms + (s as i64) * 1000);
+        let expires_at_ms = rec.ttl_seconds.filter(|&s| s > 0).map(|s| rec.date_ms + (s as i64) * 1000);
 
         Ok(MessageItem {
             id: rec.message_id,

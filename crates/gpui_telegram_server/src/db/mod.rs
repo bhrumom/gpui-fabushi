@@ -43,14 +43,10 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub(crate) trait SqliteResultExt<T> {
-    fn map_db(self) -> Result<T>;
-}
+pub(crate) trait SqliteResultExt<T> { fn map_db(self) -> Result<T>; }
 
 impl<T> SqliteResultExt<T> for std::result::Result<T, rusqlite::Error> {
-    fn map_db(self) -> Result<T> {
-        self.map_err(|e| TelegramError::Database(e.to_string()))
-    }
+    fn map_db(self) -> Result<T> { self.map_err(|e| TelegramError::Database(e.to_string())) }
 }
 
 /// ServerDatabase provides the persistence abstraction for GPUI Telegram Server.
@@ -74,35 +70,25 @@ impl ServerDatabase {
         Ok(Self { pool })
     }
 
-    pub fn pool(&self) -> &SqlitePool {
-        &self.pool
-    }
+    pub fn pool(&self) -> &SqlitePool { &self.pool }
 
     /// Performs a genuine SQLite read + transactional write health check using a TEMP table
     /// so persistent schema and WAL stay clean while verifying full RW availability.
     pub fn check_read_write_health(&self) -> Result<()> {
-        let one: i64 = self.pool.with_reader(|conn| {
-            conn.query_row("SELECT 1", [], |r| r.get(0)).map_db()
-        })?;
-        if one != 1 {
-            return Err(TelegramError::Database("SQLite read probe failed".into()));
-        }
+        let one: i64 = self.pool.with_reader(|conn| { conn.query_row("SELECT 1", [], |r| r.get(0)).map_db() })?;
+        if one != 1 { return Err(TelegramError::Database("SQLite read probe failed".into())); }
         self.pool.with_transaction(|tx| {
             tx.execute_batch(
                 "CREATE TEMP TABLE IF NOT EXISTS _ready_probe (id INTEGER PRIMARY KEY);
                  INSERT OR REPLACE INTO _ready_probe (id) VALUES (1);
                  DELETE FROM _ready_probe WHERE id = 1;",
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            ).map_err(|e| TelegramError::Database(e.to_string()))?;
             Ok(())
         })
     }
 
     pub fn is_inactive_member_role(role: &str) -> bool {
-        matches!(
-            role.trim().to_ascii_lowercase().as_str(),
-            "kicked" | "banned" | "left"
-        )
+        matches!(role.trim().to_ascii_lowercase().as_str(), "kicked" | "banned" | "left")
     }
 
     pub fn is_admin_member_role(role: &str) -> bool {
@@ -157,24 +143,21 @@ impl ServerDatabase {
                     user.created_at_ms,
                     user.updated_at_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
 
     pub fn get_user(&self, user_id: UserId) -> Result<Option<UserRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT user_id, username, phone, first_name, last_name, bio,
                            password_hash, is_bot, is_verified, is_support, is_scam, is_fake,
                            profile_photo_file_id, account_generation, created_at_ms, updated_at_ms
                     FROM users WHERE user_id = ?1
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
 
             let mut rows = stmt.query(params![user_id.0 as i64]).map_db()?;
 
@@ -205,16 +188,14 @@ impl ServerDatabase {
 
     pub fn get_user_by_username(&self, username: &str) -> Result<Option<UserRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT user_id, username, phone, first_name, last_name, bio,
                            password_hash, is_bot, is_verified, is_support, is_scam, is_fake,
                            profile_photo_file_id, account_generation, created_at_ms, updated_at_ms
                     FROM users WHERE username = ?1 COLLATE NOCASE
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
 
             let mut rows = stmt.query(params![username]).map_db()?;
 
@@ -243,44 +224,28 @@ impl ServerDatabase {
         })
     }
 
-    pub fn get_max_user_id(&self) -> Result<u64> {
-        self.pool.with_reader(|conn| {
-            let max_id: Option<i64> = conn
-                .query_row(
-                    "SELECT MAX(user_id) FROM users",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_db()?;
-            Ok(max_id.unwrap_or(100_000) as u64)
-        })
-    }
 
     pub fn get_max_human_user_id(&self) -> Result<u64> {
         self.pool.with_reader(|conn| {
-            let max_id: Option<i64> = conn
-                .query_row(
+            let max_id: Option<i64> = conn.query_row(
                     "SELECT COALESCE(MAX(user_id), 100000) FROM users WHERE is_bot = 0 AND user_id < 500000",
                     [],
                     |row| row.get(0),
-                )
-                .map_db()?;
+                ).map_db()?;
             Ok(max_id.unwrap_or(100_000) as u64)
         })
     }
 
     pub fn get_user_by_email(&self, email: &str) -> Result<Option<UserRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT user_id, username, phone, first_name, last_name, bio,
                            password_hash, is_bot, is_verified, is_support, is_scam, is_fake,
                            profile_photo_file_id, account_generation, created_at_ms, updated_at_ms
                     FROM users WHERE email = ?1 COLLATE NOCASE
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
 
             let mut rows = stmt.query(params![email]).map_db()?;
             if let Some(row) = rows.next().map_db()? {
@@ -313,8 +278,7 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE users SET email = ?1, email_verified = 1 WHERE user_id = ?2",
                 params![email, user_id.0 as i64],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
@@ -324,16 +288,14 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE users SET alipay_user_id = ?1, alipay_nickname = ?2 WHERE user_id = ?3",
                 params![alipay_user_id, nickname, user_id.0 as i64],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
 
     pub fn get_user_by_alipay_id(&self, alipay_user_id: &str) -> Result<Option<UserRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT user_id, username, phone, first_name, last_name, bio,
                            password_hash, is_bot, is_verified, is_support, is_scam,
@@ -341,8 +303,7 @@ impl ServerDatabase {
                            created_at_ms, updated_at_ms
                     FROM users WHERE alipay_user_id = ?1
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
 
             let mut rows = stmt.query(params![alipay_user_id]).map_db()?;
             if let Some(row) = rows.next().map_db()? {
@@ -392,16 +353,14 @@ impl ServerDatabase {
                     challenge.expires_at_ms,
                     challenge.created_at_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
 
     pub fn get_latest_email_challenge(&self, email: &str) -> Result<Option<EmailChallengeRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT challenge_id, email, code_hash, attempts_left,
                            cooldown_until_ms, expires_at_ms, created_at_ms
@@ -410,8 +369,7 @@ impl ServerDatabase {
                     ORDER BY created_at_ms DESC
                     LIMIT 1
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
 
             let mut rows = stmt.query(params![email]).map_db()?;
             if let Some(row) = rows.next().map_db()? {
@@ -435,25 +393,19 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE account_email_challenges SET attempts_left = MAX(0, attempts_left - 1) WHERE challenge_id = ?1",
                 params![challenge_id],
-            )
-            .map_db()?;
-            let remaining: i32 = conn
-                .query_row(
+            ).map_db()?;
+            let remaining: i32 = conn.query_row(
                     "SELECT attempts_left FROM account_email_challenges WHERE challenge_id = ?1",
                     params![challenge_id],
                     |row| row.get(0),
-                )
-                .unwrap_or(0);
+                ).unwrap_or(0);
             Ok(remaining)
         })
     }
 
     pub fn delete_email_challenge(&self, challenge_id: &str) -> Result<()> {
         self.pool.with_conn(|conn| {
-            conn.execute(
-                "DELETE FROM account_email_challenges WHERE challenge_id = ?1",
-                params![challenge_id],
-            )
+            conn.execute("DELETE FROM account_email_challenges WHERE challenge_id = ?1", params![challenge_id])
             .map_db()?;
             Ok(())
         })
@@ -482,23 +434,20 @@ impl ServerDatabase {
                     attempt.expires_at_ms,
                     attempt.created_at_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
 
     pub fn get_oauth_attempt(&self, attempt_id: &str) -> Result<Option<OAuthAttemptRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT attempt_id, provider, state, status,
                            session_json, delivered_at_ms, expires_at_ms, created_at_ms
                     FROM account_oauth_attempts WHERE attempt_id = ?1
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
 
             let mut rows = stmt.query(params![attempt_id]).map_db()?;
             if let Some(row) = rows.next().map_db()? {
@@ -520,15 +469,13 @@ impl ServerDatabase {
 
     pub fn get_oauth_attempt_by_state(&self, state: &str) -> Result<Option<OAuthAttemptRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT attempt_id, provider, state, status,
                            session_json, delivered_at_ms, expires_at_ms, created_at_ms
                     FROM account_oauth_attempts WHERE state = ?1
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
 
             let mut rows = stmt.query(params![state]).map_db()?;
             if let Some(row) = rows.next().map_db()? {
@@ -553,52 +500,37 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE account_oauth_attempts SET status = ?1 WHERE attempt_id = ?2",
                 params![status, attempt_id],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
 
     pub fn complete_oauth_attempt(&self, attempt_id: &str, session_json: &str) -> Result<bool> {
         self.pool.with_conn(|conn| {
-            let rows = conn
-                .execute(
+            let rows = conn.execute(
                     "UPDATE account_oauth_attempts SET status = 'completed', session_json = ?1 WHERE attempt_id = ?2 AND status = 'pending'",
                     params![session_json, attempt_id],
-                )
-                .map_db()?;
+                ).map_db()?;
             Ok(rows > 0)
         })
     }
 
-    pub fn claim_oauth_attempt_session(
-        &self,
-        attempt_id: &str,
-        delivered_at_ms: i64,
-    ) -> Result<Option<String>> {
+    pub fn claim_oauth_attempt_session(&self, attempt_id: &str, delivered_at_ms: i64) -> Result<Option<String>> {
         self.pool.with_conn(|conn| {
             let tx = conn.transaction().map_db()?;
-            let session_json: Option<String> = tx
-                .query_row(
+            let session_json: Option<String> = tx.query_row(
                     "SELECT session_json FROM account_oauth_attempts WHERE attempt_id = ?1 AND status = 'completed' AND delivered_at_ms IS NULL",
                     params![attempt_id],
                     |row| row.get(0),
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
 
             if let Some(json_str) = session_json {
-                let changes = tx
-                    .execute(
+                let changes = tx.execute(
                         "UPDATE account_oauth_attempts SET session_json = NULL, delivered_at_ms = ?1 WHERE attempt_id = ?2 AND delivered_at_ms IS NULL",
                         params![delivered_at_ms, attempt_id],
-                    )
-                    .map_db()?;
+                    ).map_db()?;
 
-                if changes > 0 {
-                    tx.commit().map_db()?;
-                    return Ok(Some(json_str));
-                }
+                if changes > 0 { tx.commit().map_db()?; return Ok(Some(json_str)); }
             }
             Ok(None)
         })
@@ -635,24 +567,21 @@ impl ServerDatabase {
                     session.expires_at_ms,
                     session.revoked_at_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
 
     pub fn get_session(&self, session_id: &str) -> Result<Option<SessionRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT session_id, user_id, device_id, client_type, app_version,
                            ip_address, location_desc, account_generation, token_hash,
                            created_at_ms, last_active_ms, expires_at_ms, revoked_at_ms
                     FROM sessions WHERE session_id = ?1
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
 
             let mut rows = stmt.query(params![session_id]).map_db()?;
 
@@ -681,10 +610,7 @@ impl ServerDatabase {
     pub fn revoke_session(&self, session_id: &str) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
-            conn.execute(
-                "UPDATE sessions SET revoked_at_ms = ?1 WHERE session_id = ?2",
-                params![now_ms, session_id],
-            )
+            conn.execute("UPDATE sessions SET revoked_at_ms = ?1 WHERE session_id = ?2", params![now_ms, session_id])
             .map_db()?;
             Ok(())
         })
@@ -725,8 +651,7 @@ impl ServerDatabase {
                 chat.created_at_ms,
                 chat.updated_at_ms,
             ],
-        )
-        .map_db()?;
+        ).map_db()?;
         Ok(())
     }
 
@@ -738,9 +663,7 @@ impl ServerDatabase {
     pub fn create_chat_with_members(&self, chat: &ChatRecord, members: &[ChatMemberRecord]) -> Result<()> {
         self.pool.with_transaction(|tx| {
             Self::insert_chat_conn(tx, chat)?;
-            for member in members {
-                Self::upsert_chat_member_conn(tx, member)?;
-            }
+            for member in members { Self::upsert_chat_member_conn(tx, member)?; }
             Ok(())
         })
     }
@@ -756,11 +679,8 @@ impl ServerDatabase {
         let mut st_mem = tx
             .prepare("SELECT user_id FROM chat_members WHERE chat_id = ?1 AND user_id != ?2 AND LOWER(TRIM(role)) NOT IN ('kicked', 'banned', 'left')")
             .map_db()?;
-        let peers: Vec<i64> = st_mem
-            .query_map(params![chat_id.0, sender_id.0 as i64], |r| r.get(0))
-            .map_db()?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_db()?;
+        let peers: Vec<i64> = st_mem.query_map(params![chat_id.0, sender_id.0 as i64], |r| r.get(0)).map_db()?
+            .collect::<std::result::Result<Vec<_>, _>>().map_db()?;
         let topic_key = topic_id.map(|t| t.0).unwrap_or(0);
         for peer_uid in peers {
             tx.execute(
@@ -769,8 +689,7 @@ impl ServerDatabase {
                    ON CONFLICT(chat_id, user_id, topic_id) DO UPDATE SET
                        unread_count = read_states.unread_count + 1, updated_at_ms = excluded.updated_at_ms"#,
                 params![chat_id.0, peer_uid, topic_key, now_ms],
-            )
-            .map_db()?;
+            ).map_db()?;
         }
         Ok(())
     }
@@ -802,8 +721,7 @@ impl ServerDatabase {
 
     pub fn get_chat(&self, chat_id: ChatId) -> Result<Option<ChatRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT chat_id, chat_type, peer_type, title, username, about,
                            creator_id, is_forum, flags, photo_file_id, slowmode_seconds,
@@ -812,8 +730,7 @@ impl ServerDatabase {
                            created_at_ms, updated_at_ms
                     FROM chats WHERE chat_id = ?1
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
 
             let mut rows = stmt.query(params![chat_id.0]).map_db()?;
             if let Some(row) = rows.next().map_db()? {
@@ -826,8 +743,7 @@ impl ServerDatabase {
 
     pub fn get_chat_by_username(&self, username: &str) -> Result<Option<ChatRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT chat_id, chat_type, peer_type, title, username, about,
                            creator_id, is_forum, flags, photo_file_id, slowmode_seconds,
@@ -836,8 +752,7 @@ impl ServerDatabase {
                            created_at_ms, updated_at_ms
                     FROM chats WHERE username = ?1 COLLATE NOCASE
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
             let mut rows = stmt.query(params![username]).map_db()?;
             if let Some(row) = rows.next().map_db()? {
                 Ok(Some(Self::row_to_chat_record(row).map_db()?))
@@ -885,8 +800,7 @@ impl ServerDatabase {
                 member.invited_by.map(|u| u.0 as i64),
                 member.updated_at_ms,
             ],
-        )
-        .map_db()?;
+        ).map_db()?;
         Ok(())
     }
 
@@ -896,16 +810,14 @@ impl ServerDatabase {
 
     pub fn get_chat_member(&self, chat_id: ChatId, user_id: UserId) -> Result<Option<ChatMemberRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT chat_id, user_id, role, permissions_bitmask, admin_title,
                            admin_rights, banned_rights, until_date_ms, joined_at_ms,
                            invited_by, updated_at_ms
                     FROM chat_members WHERE chat_id = ?1 AND user_id = ?2
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
 
             let mut rows = stmt.query(params![chat_id.0, user_id.0 as i64]).map_db()?;
 
@@ -964,16 +876,14 @@ impl ServerDatabase {
                     topic.unread_count as i64,
                     topic.created_at_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
 
     pub fn list_forum_topics(&self, chat_id: ChatId) -> Result<Vec<ForumTopicRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT chat_id, topic_id, title, icon_color, icon_emoji_id,
                            creator_id, is_pinned, is_closed, is_hidden,
@@ -982,11 +892,9 @@ impl ServerDatabase {
                     WHERE chat_id = ?1
                     ORDER BY is_pinned DESC, topic_id ASC
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
 
-            let rows = stmt
-                .query_map(params![chat_id.0], |row| {
+            let rows = stmt.query_map(params![chat_id.0], |row| {
                     Ok(ForumTopicRecord {
                         chat_id: ChatId(row.get(0)?),
                         topic_id: TopicId(row.get(1)?),
@@ -1001,119 +909,17 @@ impl ServerDatabase {
                         unread_count: row.get::<_, i64>(10)? as u32,
                         created_at_ms: row.get(11)?,
                     })
-                })
-                .map_db()?;
+                }).map_db()?;
 
             let mut topics = Vec::new();
-            for r in rows {
-                topics.push(r.map_db()?);
-            }
+            for r in rows { topics.push(r.map_db()?); }
             Ok(topics)
         })
     }
 
     // --- Message Operations ---
 
-    pub fn save_message(&self, msg: &MessageRecord) -> Result<()> {
-        self.pool.with_transaction(|tx| {
-            tx.execute(
-                r#"
-                INSERT INTO messages (
-                    chat_id, message_id, sender_id, to_peer_raw, topic_id,
-                    reply_to_id, pts, date_ms, content_json, media_type,
-                    flags_bitmask, client_nonce, edit_date_ms, deleted_at_ms,
-                    reply_to_json, forward_info_json, reactions_json,
-                    grouped_id, media_spoiler, invert_caption, ttl_seconds,
-                    reply_markup_json, via_bot_id, effect_id
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
-                "#,
-                params![
-                    msg.chat_id.0,
-                    msg.message_id.0,
-                    msg.sender_id.0 as i64,
-                    msg.to_peer_raw as i64,
-                    msg.topic_id.map(|t| t.0),
-                    msg.reply_to_id.map(|r| r.0),
-                    msg.pts as i64,
-                    msg.date_ms,
-                    msg.content_json,
-                    msg.media_type,
-                    msg.flags_bitmask as i64,
-                    msg.client_nonce.map(|n| n as i64),
-                    msg.edit_date_ms,
-                    msg.deleted_at_ms,
-                    msg.reply_to_json,
-                    msg.forward_info_json,
-                    msg.reactions_json,
-                    msg.grouped_id,
-                    msg.media_spoiler as i64,
-                    msg.invert_caption as i64,
-                    msg.ttl_seconds.map(|v| v as i64),
-                    msg.reply_markup_json,
-                    msg.via_bot_id,
-                    msg.effect_id,
-                ],
-            )
-            .map_db()?;
 
-            // Synchronously update chat dialog summary fields
-            let _ = tx.execute(
-                r#"
-                UPDATE chats SET
-                    pts = MAX(pts, ?1),
-                    last_message_id = MAX(last_message_id, ?2),
-                    last_message_date_ms = MAX(last_message_date_ms, ?3),
-                    updated_at_ms = MAX(updated_at_ms, ?3)
-                WHERE chat_id = ?4
-                "#,
-                params![
-                    msg.pts as i64,
-                    msg.message_id.0,
-                    msg.date_ms,
-                    msg.chat_id.0,
-                ],
-            );
-
-            Ok(())
-        })
-    }
-
-    pub fn update_message(&self, msg: &MessageRecord) -> Result<()> {
-        self.pool.with_conn(|conn| {
-            let count = conn.execute(
-                r#"
-                UPDATE messages SET
-                    pts = ?1,
-                    content_json = ?2,
-                    media_type = ?3,
-                    flags_bitmask = ?4,
-                    edit_date_ms = ?5,
-                    deleted_at_ms = ?6,
-                    reactions_json = ?7
-                WHERE chat_id = ?8 AND message_id = ?9
-                "#,
-                params![
-                    msg.pts as i64,
-                    msg.content_json,
-                    msg.media_type,
-                    msg.flags_bitmask as i64,
-                    msg.edit_date_ms,
-                    msg.deleted_at_ms,
-                    msg.reactions_json,
-                    msg.chat_id.0,
-                    msg.message_id.0,
-                ],
-            )
-            .map_db()?;
-            if count == 0 {
-                return Err(TelegramError::NotFound(format!(
-                    "Message {}:{} not found",
-                    msg.chat_id, msg.message_id
-                )));
-            }
-            Ok(())
-        })
-    }
 
     pub fn get_message(&self, chat_id: ChatId, message_id: MsgId) -> Result<Option<MessageRecord>> {
         self.pool.with_reader(|conn| {
@@ -1121,29 +927,18 @@ impl ServerDatabase {
                 "SELECT {} FROM messages WHERE chat_id = ?1 AND message_id = ?2",
                 crate::db::im_parity_store::MESSAGE_SELECT_COLS
             );
-            conn.query_row(
-                &sql,
-                params![chat_id.0, message_id.0],
-                crate::db::im_parity_store::map_message_record_row,
-            )
-            .optional()
-            .map_db()
+            conn.query_row(&sql, params![chat_id.0, message_id.0], crate::db::im_parity_store::map_message_record_row)
+            .optional().map_db()
         })
     }
 
     pub fn next_message_id(&self, chat_id: ChatId) -> Result<MsgId> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
-            let next_id: i64 = tx
-                .query_row(
+            let next_id: i64 = tx.query_row(
                     r#"
                     INSERT INTO chat_message_sequences (chat_id, next_msg_id, account_generation, updated_at_ms)
-                    VALUES (
-                        ?1,
-                        COALESCE((SELECT MAX(message_id) FROM messages WHERE chat_id = ?1), 0) + 1,
-                        1,
-                        ?2
-                    )
+                    VALUES (?1, COALESCE((SELECT MAX(message_id) FROM messages WHERE chat_id = ?1), 0) + 1, 1, ?2)
                     ON CONFLICT(chat_id) DO UPDATE SET
                         next_msg_id = chat_message_sequences.next_msg_id + 1,
                         updated_at_ms = excluded.updated_at_ms
@@ -1151,74 +946,21 @@ impl ServerDatabase {
                     "#,
                     params![chat_id.0, now_ms],
                     |row| row.get(0),
-                )
-                .map_err(|e| TelegramError::Database(format!("Failed to increment next_message_id: {}", e)))?;
+                ).map_err(|e| TelegramError::Database(format!("Failed to increment next_message_id: {}", e)))?;
             Ok(MsgId(next_id))
         })
     }
 
     // --- Deduplication Table Operations ---
 
-    pub fn find_dedup_message(&self, sender_id: u64, nonce: u64) -> Result<Option<MessageDedupRecord>> {
-        self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    r#"
-                    SELECT sender_id, client_nonce, message_id, chat_id, pts, created_at_ms
-                    FROM message_dedup WHERE sender_id = ?1 AND client_nonce = ?2
-                    "#,
-                )
-                .map_db()?;
 
-            let mut rows = stmt.query(params![sender_id as i64, nonce as i64]).map_db()?;
-
-            if let Some(row) = rows.next().map_db()? {
-                Ok(Some(MessageDedupRecord {
-                    sender_id: UserId(row.get::<_, i64>(0).map_db()? as u64),
-                    client_nonce: row.get::<_, i64>(1).map_db()? as u64,
-                    message_id: MsgId(row.get(2).map_db()?),
-                    chat_id: ChatId(row.get(3).map_db()?),
-                    pts: row.get::<_, i64>(4).map_db()? as u64,
-                    created_at_ms: row.get(5).map_db()?,
-                }))
-            } else {
-                Ok(None)
-            }
-        })
-    }
-
-    pub fn insert_dedup_record(&self, record: &MessageDedupRecord) -> Result<()> {
-        self.pool.with_conn(|conn| {
-            conn.execute(
-                r#"
-                INSERT INTO message_dedup (sender_id, client_nonce, message_id, chat_id, pts, created_at_ms)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                ON CONFLICT(sender_id, client_nonce) DO NOTHING
-                "#,
-                params![
-                    record.sender_id.0 as i64,
-                    record.client_nonce as i64,
-                    record.message_id.0,
-                    record.chat_id.0,
-                    record.pts as i64,
-                    record.created_at_ms,
-                ],
-            )
-            .map_db()?;
-            Ok(())
-        })
-    }
 
     // --- PTS State Queries ---
 
     pub fn get_current_pts(&self, chat_id: ChatId) -> Result<u64> {
         self.pool.with_reader(|conn| {
             let pts: i64 = conn
-                .query_row(
-                    "SELECT pts FROM pts_sequences WHERE chat_id = ?1",
-                    params![chat_id.0],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT pts FROM pts_sequences WHERE chat_id = ?1", params![chat_id.0], |row| row.get(0),)
                 .unwrap_or(0);
             Ok(pts as u64)
         })
@@ -1226,24 +968,20 @@ impl ServerDatabase {
 
     pub fn get_journal_floor_pts(&self, chat_id: ChatId) -> Result<u64> {
         self.pool.with_reader(|conn| {
-            let floor: Option<i64> = conn
-                .query_row(
+            let floor: Option<i64> = conn.query_row(
                     "SELECT MIN(pts) FROM pts_updates WHERE chat_id = ?1",
                     params![chat_id.0],
                     |row| row.get(0),
-                )
-                .unwrap_or(None);
+                ).unwrap_or(None);
 
             if let Some(f) = floor {
                 Ok(f as u64)
             } else {
-                let current: i64 = conn
-                    .query_row(
+                let current: i64 = conn.query_row(
                         "SELECT pts FROM pts_sequences WHERE chat_id = ?1",
                         params![chat_id.0],
                         |row| row.get(0),
-                    )
-                    .unwrap_or(0);
+                    ).unwrap_or(0);
                 Ok(current as u64)
             }
         })
@@ -1273,8 +1011,7 @@ impl ServerDatabase {
                     state.unread_count as i64,
                     state.updated_at_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
@@ -1286,18 +1023,14 @@ impl ServerDatabase {
         topic_id: TopicId,
     ) -> Result<Option<ReadStateRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT chat_id, user_id, topic_id, inbox_max_id, outbox_max_id, unread_count, updated_at_ms
                     FROM read_states WHERE chat_id = ?1 AND user_id = ?2 AND topic_id = ?3
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
 
-            let mut rows = stmt
-                .query(params![chat_id.0, user_id.0 as i64, topic_id.0])
-                .map_db()?;
+            let mut rows = stmt.query(params![chat_id.0, user_id.0 as i64, topic_id.0]).map_db()?;
 
             if let Some(row) = rows.next().map_db()? {
                 Ok(Some(ReadStateRecord {
@@ -1322,13 +1055,11 @@ impl ServerDatabase {
     /// Allocates the next sequential ChatId.
     pub fn next_chat_id(&self) -> Result<ChatId> {
         self.pool.with_reader(|conn| {
-            let max_id: i64 = conn
-                .query_row(
+            let max_id: i64 = conn.query_row(
                     "SELECT COALESCE(MAX(chat_id), 0) FROM chats WHERE chat_id < 500000000",
                     rusqlite::params![],
                     |row| row.get(0),
-                )
-                .map_db()?;
+                ).map_db()?;
             Ok(ChatId(max_id + 1))
         })
     }
@@ -1399,8 +1130,7 @@ impl ServerDatabase {
                     chat.created_at_ms,
                     chat.updated_at_ms,
                 ],
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            ).map_err(|e| TelegramError::Database(e.to_string()))?;
 
             // Insert creator as owner in chat_members
             tx.execute(
@@ -1424,8 +1154,7 @@ impl ServerDatabase {
                     Option::<i64>::None,
                     now_ms,
                 ],
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            ).map_err(|e| TelegramError::Database(e.to_string()))?;
 
             // Insert any extra member IDs
             for &member_id in member_ids {
@@ -1451,8 +1180,7 @@ impl ServerDatabase {
                             Some(creator_id.0 as i64),
                             now_ms,
                         ],
-                    )
-                    .map_err(|e| TelegramError::Database(e.to_string()))?;
+                    ).map_err(|e| TelegramError::Database(e.to_string()))?;
                 }
             }
 
@@ -1464,8 +1192,7 @@ impl ServerDatabase {
                 ON CONFLICT(chat_id) DO NOTHING
                 "#,
                 params![chat.chat_id.0, now_ms],
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
+            ).map_err(|e| TelegramError::Database(e.to_string()))?;
 
             Ok(chat)
         })
@@ -1474,8 +1201,7 @@ impl ServerDatabase {
     /// Retrieves all user IDs belonging to a chat, ordered by join time.
     pub fn get_chat_members(&self, chat_id: ChatId) -> Result<Vec<UserId>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT DISTINCT user_id FROM (
                         SELECT user_id, joined_at_ms FROM chat_members WHERE chat_id = ?1 AND LOWER(TRIM(role)) NOT IN ('kicked', 'banned', 'left')
@@ -1484,33 +1210,22 @@ impl ServerDatabase {
                     )
                     ORDER BY joined_at_ms ASC
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
 
-            let rows = stmt
-                .query_map(params![chat_id.0], |row| {
-                    Ok(UserId(row.get::<_, i64>(0)? as u64))
-                })
+            let rows = stmt.query_map(params![chat_id.0], |row| { Ok(UserId(row.get::<_, i64>(0)? as u64)) })
                 .map_db()?;
 
             let mut members = Vec::new();
-            for r in rows {
-                members.push(r.map_db()?);
-            }
+            for r in rows { members.push(r.map_db()?); }
             Ok(members)
         })
     }
 
-    /// Alias for get_chat_members.
-    pub fn get_chat_member_ids(&self, chat_id: ChatId) -> Result<Vec<UserId>> {
-        self.get_chat_members(chat_id)
-    }
 
     /// Lists dialog records for all chats where `user_id` is a member or creator.
     pub fn list_user_chats(&self, user_id: UserId) -> Result<Vec<ChatRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT c.chat_id, c.chat_type, c.peer_type, c.title, c.username, c.about,
                            c.creator_id, c.is_forum, c.flags, c.photo_file_id, c.slowmode_seconds,
@@ -1532,11 +1247,9 @@ impl ServerDatabase {
                              CASE WHEN c.last_message_id > 0 THEN c.last_message_date_ms ELSE 0 END DESC,
                              c.chat_id ASC
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
 
-            let rows = stmt
-                .query_map(rusqlite::params![user_id.0 as i64], |row| {
+            let rows = stmt.query_map(rusqlite::params![user_id.0 as i64], |row| {
                     Ok(ChatRecord {
                         chat_id: ChatId(row.get(0)?),
                         chat_type: row.get::<_, i64>(1)? as u8,
@@ -1559,64 +1272,18 @@ impl ServerDatabase {
                         created_at_ms: row.get(18)?,
                         updated_at_ms: row.get(19)?,
                     })
-                })
-                .map_db()?;
+                }).map_db()?;
 
             let mut chats = Vec::new();
-            for r in rows {
-                chats.push(r.map_db()?);
-            }
+            for r in rows { chats.push(r.map_db()?); }
             Ok(chats)
         })
     }
 
-    /// Lists dialog summaries for all chats where `user_id` is a member or creator.
-    pub fn list_user_chat_summaries(&self, user_id: UserId) -> Result<Vec<ChatSummary>> {
-        let chats = self.list_user_chats(user_id)?;
-        let mut summaries = Vec::with_capacity(chats.len());
-        for c in chats {
-            let kind = match c.chat_type {
-                0 => "direct",
-                1 => "group",
-                2 => "channel",
-                3 => "saved",
-                4 => "secret",
-                _ => "group",
-            };
-            let timestamp = if c.last_message_date_ms > 0 {
-                c.last_message_date_ms
-            } else {
-                c.created_at_ms
-            };
-            summaries.push(ChatSummary {
-                chat_id: c.chat_id.0,
-                title: c.title,
-                kind: kind.to_string(),
-                chat_type: c.chat_type,
-                creator_id: c.creator_id.0,
-                pts: c.pts,
-                unread_count: c.unread_count,
-                last_message: String::new(),
-                last_message_id: c.last_message_id.0,
-                timestamp,
-                updated_at_ms: c.updated_at_ms,
-                is_pinned: false,
-                is_muted: false,
-                current_pts: c.pts,
-                draft: None,
-            });
-        }
-        Ok(summaries)
-    }
 
     /// Lists messages in a chat with backward pagination and deleted message filtering.
     /// Returns items sorted chronologically (oldest to newest within the requested page).
-    pub fn list_messages(
-        &self,
-        chat_id: ChatId,
-        offset_id: Option<i64>,
-        limit: u32,
-    ) -> Result<Vec<MessageRecord>> {
+    pub fn list_messages(&self, chat_id: ChatId, offset_id: Option<i64>, limit: u32) -> Result<Vec<MessageRecord>> {
         self.list_messages_for_user(chat_id, offset_id, limit, None)
     }
 
@@ -1640,16 +1307,12 @@ impl ServerDatabase {
                 crate::db::im_parity_store::MESSAGE_SELECT_COLS
             );
             let mut stmt = conn.prepare(&sql).map_db()?;
-            let rows = stmt
-                .query_map(
+            let rows = stmt.query_map(
                     params![chat_id.0, offset_id, viewer_id.map(|u| u.0 as i64), fetch_limit as i64],
                     crate::db::im_parity_store::map_message_record_row,
-                )
-                .map_db()?;
+                ).map_db()?;
             let mut items = Vec::new();
-            for r in rows {
-                items.push(r.map_db()?);
-            }
+            for r in rows { items.push(r.map_db()?); }
             items.reverse();
             Ok(items)
         })
@@ -1681,23 +1344,20 @@ impl ServerDatabase {
                     order.created_at_ms,
                     order.updated_at_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
 
     pub fn get_order(&self, order_id: &str) -> Result<Option<OrderRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT order_id, user_id, username, plan, amount, original_amount,
                            is_admin_order, status, platform, created_at_ms, updated_at_ms
                     FROM orders WHERE order_id = ?1
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
             let mut rows = stmt.query(params![order_id]).map_db()?;
             if let Some(row) = rows.next().map_db()? {
                 Ok(Some(OrderRecord {
@@ -1719,18 +1379,6 @@ impl ServerDatabase {
         })
     }
 
-    pub fn update_order_status(&self, order_id: &str, status: &str) -> Result<bool> {
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        self.pool.with_conn(|conn| {
-            let count = conn
-                .execute(
-                    "UPDATE orders SET status = ?1, updated_at_ms = ?2 WHERE order_id = ?3",
-                    params![status, now_ms, order_id],
-                )
-                .map_db()?;
-            Ok(count > 0)
-        })
-    }
 
     pub fn create_redeem_code(&self, code: &str, days: u32, plan_type: &str) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1741,142 +1389,22 @@ impl ServerDatabase {
                 VALUES (?1, ?2, ?3, 0, ?4)
                 "#,
                 params![code, days as i64, plan_type, now_ms],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
 
-    pub fn get_redeem_code(&self, code: &str) -> Result<Option<RedeemCodeRecord>> {
-        self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    r#"
-                    SELECT code, days, plan_type, used, used_by_user_id, used_at_ms, created_at_ms
-                    FROM redeem_codes WHERE code = ?1
-                    "#,
-                )
-                .map_db()?;
-            let mut rows = stmt.query(params![code]).map_db()?;
-            if let Some(row) = rows.next().map_db()? {
-                Ok(Some(RedeemCodeRecord {
-                    code: row.get(0).map_db()?,
-                    days: row.get::<_, i64>(1).map_db()? as u32,
-                    plan_type: row.get(2).map_db()?,
-                    used: row.get::<_, i64>(3).map_db()? != 0,
-                    used_by_user_id: row.get::<_, Option<i64>>(4).map_db()?.map(|u| UserId(u as u64)),
-                    used_at_ms: row.get(5).map_db()?,
-                    created_at_ms: row.get(6).map_db()?,
-                }))
-            } else {
-                Ok(None)
-            }
-        })
-    }
 
-    /// Atomically redeems a code with anti-double-spend concurrency barrier.
-    pub fn use_redeem_code_atomic(
-        &self,
-        user_id: UserId,
-        username: &str,
-        code: &str,
-    ) -> Result<UseRedeemCodeResult> {
-        let trimmed_code = code.trim().to_uppercase();
-        if trimmed_code.len() < 8 || trimmed_code.len() > 64 || !trimmed_code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-            return Err(TelegramError::Validation("兑换码格式无效".into()));
-        }
-
-        let now_ms = chrono::Utc::now().timestamp_millis();
-
-        self.pool.with_transaction(|tx| {
-            // Concurrency race defense: Insert claim first; fails if already claimed by any user.
-            let claim_res = tx.execute(
-                "INSERT INTO redeem_claims (code, user_id, username, claimed_at_ms) VALUES (?1, ?2, ?3, ?4)",
-                params![trimmed_code, user_id.0 as i64, username, now_ms],
-            );
-            if claim_res.is_err() {
-                return Err(TelegramError::Validation("兑换码不存在或已使用".into()));
-            }
-
-            // Check redeem code existence and state
-            let mut stmt = tx
-                .prepare("SELECT days, plan_type, used FROM redeem_codes WHERE code = ?1")
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
-            let mut rows = stmt
-                .query(params![trimmed_code])
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
-            let (days, plan_type, used): (i64, String, i64) = match rows.next().map_err(|e| TelegramError::Database(e.to_string()))? {
-                Some(r) => (
-                    r.get(0).map_err(|e| TelegramError::Database(e.to_string()))?,
-                    r.get(1).map_err(|e| TelegramError::Database(e.to_string()))?,
-                    r.get(2).map_err(|e| TelegramError::Database(e.to_string()))?,
-                ),
-                None => return Err(TelegramError::NotFound("兑换码不存在或已使用".into())),
-            };
-
-            if used != 0 {
-                return Err(TelegramError::Validation("兑换码不存在或已使用".into()));
-            }
-
-            // Mark code as used
-            tx.execute(
-                "UPDATE redeem_codes SET used = 1, used_by_user_id = ?1, used_at_ms = ?2 WHERE code = ?3 AND used = 0",
-                params![user_id.0 as i64, now_ms, trimmed_code],
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
-
-            // Fetch current expiry to stack duration
-            let current_expiry: Option<i64> = tx
-                .query_row(
-                    "SELECT expires_at_ms FROM user_memberships WHERE user_id = ?1",
-                    params![user_id.0 as i64],
-                    |row| row.get(0),
-                )
-                .unwrap_or(None);
-
-            let start_ms = match current_expiry {
-                Some(exp) if exp > now_ms => exp,
-                _ => now_ms,
-            };
-            let duration_ms = days * 86_400_000;
-            let new_expiry_ms = start_ms + duration_ms;
-
-            // Upsert user_memberships
-            tx.execute(
-                r#"
-                INSERT INTO user_memberships (user_id, is_active, membership_type, expires_at_ms, updated_at_ms)
-                VALUES (?1, 1, ?2, ?3, ?4)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    is_active = 1,
-                    membership_type = excluded.membership_type,
-                    expires_at_ms = excluded.expires_at_ms,
-                    updated_at_ms = excluded.updated_at_ms
-                "#,
-                params![user_id.0 as i64, plan_type, new_expiry_ms, now_ms],
-            )
-            .map_err(|e| TelegramError::Database(e.to_string()))?;
-
-            Ok(UseRedeemCodeResult {
-                success: true,
-                message: format!("兑换成功！获得{}天会员", days),
-                days_added: days as u32,
-                expires_at_ms: new_expiry_ms,
-                plan_type,
-            })
-        })
-    }
 
     pub fn get_user_membership(&self, user_id: UserId) -> Result<UserMembershipRecord> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT user_id, is_active, membership_type, expires_at_ms, updated_at_ms
                     FROM user_memberships WHERE user_id = ?1
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
             let mut rows = stmt.query(params![user_id.0 as i64]).map_db()?;
             if let Some(row) = rows.next().map_db()? {
                 let is_active_raw: i64 = row.get(1).map_db()?;
@@ -1909,13 +1437,9 @@ impl ServerDatabase {
         use gpui_telegram_proto::{BillingInvoice, BillingPaymentRail, BillingPlanId};
 
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let order = self
-            .get_order(order_id)?
-            .ok_or_else(|| TelegramError::NotFound("Order not found".into()))?;
+        let order = self.get_order(order_id)?.ok_or_else(|| TelegramError::NotFound("Order not found".into()))?;
 
-        if order.status == "PAID" {
-            return self.get_user_membership(order.user_id);
-        }
+        if order.status == "PAID" { return self.get_user_membership(order.user_id); }
 
         let days: i64 = match order.plan.as_str() {
             "yearly" => 365,
@@ -1934,18 +1458,13 @@ impl ServerDatabase {
                 params![order_id, trade_no, order_amount, now_ms],
             ).map_err(|e| TelegramError::Database(e.to_string()))?;
 
-            let current_expiry: Option<i64> = tx
-                .query_row(
+            let current_expiry: Option<i64> = tx.query_row(
                     "SELECT expires_at_ms FROM user_memberships WHERE user_id = ?1",
                     params![order_user_id.0 as i64],
                     |row| row.get(0),
-                )
-                .unwrap_or(None);
+                ).unwrap_or(None);
 
-            let start_ms = match current_expiry {
-                Some(exp) if exp > now_ms => exp,
-                _ => now_ms,
-            };
+            let start_ms = match current_expiry { Some(exp) if exp > now_ms => exp, _ => now_ms, };
             let new_expiry_ms = start_ms + duration_ms;
 
             tx.execute(
@@ -1986,11 +1505,7 @@ impl ServerDatabase {
 
         // Mirror legacy Alipay fulfillment into canonical V51 `billing_store` so `/api/v1/billing/summary`
         // and `/api/v1/billing/invoices` immediately reflect the active plan and paid invoice.
-        let display_name = self
-            .get_user(order_user_id)
-            .ok()
-            .flatten()
-            .and_then(|u| u.username)
+        let display_name = self.get_user(order_user_id).ok().flatten().and_then(|u| u.username)
             .unwrap_or_else(|| format!("user_{}", order_user_id.raw()));
         let ws = self.billing_ensure_personal_workspace(order_user_id, &display_name)?;
         let plan_id = match order_plan.trim().to_ascii_lowercase().as_str() {
@@ -1998,17 +1513,10 @@ impl ServerDatabase {
             "go_plus" | "go-plus" | "pro" | "yearly" => BillingPlanId::GoPlus,
             _ => BillingPlanId::Go,
         };
-        let seats = fabushi_subscription::catalog::plan_entry(plan_id)
-            .min_seats
-            .max(1);
+        let seats = fabushi_subscription::catalog::plan_entry(plan_id).min_seats.max(1);
         let trade_no = provider_trade_no.unwrap_or(order_id);
-        let amount_micros = order_amount
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .map(|v| (v * 1_000_000.0).round() as i64)
-            .unwrap_or(0);
+        let amount_micros = order_amount.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| (v * 1_000_000.0).round() as i64).unwrap_or(0);
 
         if let Some(existing_inv) = self.billing_get_invoice_by_order_id(order_id)? {
             if existing_inv.status != "paid" {
@@ -2045,27 +1553,19 @@ impl ServerDatabase {
         // stacked `period_start_ms..period_end_ms` (30d monthly / 90d quarterly / 365d yearly).
         let ws_id = ws.workspace_id.clone();
         self.pool.with_transaction(|tx| {
-            let existing_sub: Option<(String, i64, i64, i64)> = tx
-                .query_row(
+            let existing_sub: Option<(String, i64, i64, i64)> = tx.query_row(
                     "SELECT sub_id, current_period_start_ms, current_period_end_ms, created_at_ms
                      FROM billing_subscriptions
                      WHERE workspace_id = ?1 AND status = 'active'
                      ORDER BY updated_at_ms DESC LIMIT 1",
                     params![&ws_id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
             let (sub_id, start_ms, end_ms, created_at_ms) = match existing_sub {
                 Some((sid, prev_start, prev_end, created)) => {
                     (sid, prev_start.min(period_start_ms), prev_end.max(period_end_ms), created)
                 }
-                None => (
-                    format!("sub_{}", uuid::Uuid::new_v4().simple()),
-                    period_start_ms,
-                    period_end_ms,
-                    now_ms,
-                ),
+                None => (format!("sub_{}", uuid::Uuid::new_v4().simple()), period_start_ms, period_end_ms, now_ms),
             };
             tx.execute(
                 "INSERT INTO billing_subscriptions (
@@ -2095,20 +1595,17 @@ impl ServerDatabase {
                     created_at_ms,
                     now_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             if plan_id == BillingPlanId::GoTeam {
                 tx.execute(
                     "UPDATE billing_workspaces SET plan_tier = ?1, extra_usage_enabled = 1, updated_at_ms = ?2 WHERE workspace_id = ?3",
                     params![plan_id.as_str(), now_ms, &ws_id],
-                )
-                .map_db()?;
+                ).map_db()?;
             } else {
                 tx.execute(
                     "UPDATE billing_workspaces SET plan_tier = ?1, updated_at_ms = ?2 WHERE workspace_id = ?3",
                     params![plan_id.as_str(), now_ms, &ws_id],
-                )
-                .map_db()?;
+                ).map_db()?;
             }
             Ok(())
         })?;
@@ -2122,8 +1619,7 @@ impl ServerDatabase {
 
     pub fn get_chat_member_details(&self, chat_id: ChatId) -> Result<Vec<ChatMemberDetail>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT m.chat_id, m.user_id, u.username, u.first_name, u.last_name, u.profile_photo_file_id,
                            m.role, m.permissions_bitmask, m.admin_title, m.admin_rights, m.banned_rights, m.joined_at_ms,
@@ -2134,11 +1630,9 @@ impl ServerDatabase {
                     WHERE m.chat_id = ?1 AND LOWER(TRIM(m.role)) NOT IN ('kicked', 'banned', 'left')
                     ORDER BY m.joined_at_ms ASC
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
 
-            let rows = stmt
-                .query_map(params![chat_id.0], |row| {
+            let rows = stmt.query_map(params![chat_id.0], |row| {
                     let uid_i64: i64 = row.get(1)?;
                     let username: Option<String> = row.get(2)?;
                     let is_bot_flag = row.get::<_, i64>(12).unwrap_or(0) != 0;
@@ -2151,11 +1645,7 @@ impl ServerDatabase {
                         || raw_shape.is_some()
                         || raw_color.is_some();
                     let (agent_id, avatar_shape, avatar_color) = if is_bot {
-                        let aid = raw_agent_id
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
+                        let aid = raw_agent_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
                             .unwrap_or_else(|| {
                                 gpui_telegram_proto::miniapp_contracts::derive_safe_agent_id(
                                     None,
@@ -2196,25 +1686,20 @@ impl ServerDatabase {
                         avatar_shape,
                         avatar_color,
                     })
-                })
-                .map_db()?;
+                }).map_db()?;
 
             let mut members = Vec::new();
-            for r in rows {
-                members.push(r.map_db()?);
-            }
+            for r in rows { members.push(r.map_db()?); }
             Ok(members)
         })
     }
 
     pub fn remove_chat_member(&self, chat_id: ChatId, user_id: UserId) -> Result<bool> {
         self.pool.with_conn(|conn| {
-            let count = conn
-                .execute(
+            let count = conn.execute(
                     "DELETE FROM chat_members WHERE chat_id = ?1 AND user_id = ?2",
                     params![chat_id.0, user_id.0 as i64],
-                )
-                .map_db()?;
+                ).map_db()?;
             Ok(count > 0)
         })
     }
@@ -2250,25 +1735,18 @@ impl ServerDatabase {
             }
 
             params_vec.push(chat_id.0.into());
-            let query = format!(
-                "UPDATE chats SET {} WHERE chat_id = ?{}",
-                sets.join(", "),
-                params_vec.len()
-            );
+            let query = format!("UPDATE chats SET {} WHERE chat_id = ?{}", sets.join(", "), params_vec.len());
 
-            conn.execute(&query, rusqlite::params_from_iter(params_vec))
-                .map_db()?;
+            conn.execute(&query, rusqlite::params_from_iter(params_vec)).map_db()?;
             Ok(())
         })?;
 
-        self.get_chat(chat_id)?
-            .ok_or_else(|| TelegramError::NotFound("Chat not found".into()))
+        self.get_chat(chat_id)?.ok_or_else(|| TelegramError::NotFound("Chat not found".into()))
     }
 
     pub fn get_forum_topic(&self, chat_id: ChatId, topic_id: TopicId) -> Result<Option<ForumTopicRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT chat_id, topic_id, title, icon_color, icon_emoji_id,
                            creator_id, is_pinned, is_closed, is_hidden, last_message_id,
@@ -2276,8 +1754,7 @@ impl ServerDatabase {
                     FROM forum_topics
                     WHERE chat_id = ?1 AND topic_id = ?2
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
             let mut rows = stmt.query(params![chat_id.0, topic_id.0]).map_db()?;
             if let Some(row) = rows.next().map_db()? {
                 Ok(Some(ForumTopicRecord {
@@ -2351,8 +1828,7 @@ impl ServerDatabase {
                     chat_idx,
                     topic_idx
                 );
-                conn.execute(&query, rusqlite::params_from_iter(params_vec))
-                    .map_db()?;
+                conn.execute(&query, rusqlite::params_from_iter(params_vec)).map_db()?;
             }
             Ok(())
         })?;
@@ -2363,12 +1839,10 @@ impl ServerDatabase {
 
     pub fn delete_forum_topic(&self, chat_id: ChatId, topic_id: TopicId) -> Result<bool> {
         self.pool.with_conn(|conn| {
-            let count = conn
-                .execute(
+            let count = conn.execute(
                     "DELETE FROM forum_topics WHERE chat_id = ?1 AND topic_id = ?2",
                     params![chat_id.0, topic_id.0],
-                )
-                .map_db()?;
+                ).map_db()?;
             Ok(count > 0)
         })
     }
@@ -2409,19 +1883,13 @@ impl ServerDatabase {
             }
 
             params_vec.push((user_id.0 as i64).into());
-            let query = format!(
-                "UPDATE users SET {} WHERE user_id = ?{}",
-                sets.join(", "),
-                params_vec.len()
-            );
+            let query = format!("UPDATE users SET {} WHERE user_id = ?{}", sets.join(", "), params_vec.len());
 
-            conn.execute(&query, rusqlite::params_from_iter(params_vec))
-                .map_db()?;
+            conn.execute(&query, rusqlite::params_from_iter(params_vec)).map_db()?;
             Ok(())
         })?;
 
-        self.get_user(user_id)?
-            .ok_or_else(|| TelegramError::NotFound("User not found".into()))
+        self.get_user(user_id)?.ok_or_else(|| TelegramError::NotFound("User not found".into()))
     }
 
     pub fn list_messages_with_topic(
@@ -2456,8 +1924,7 @@ impl ServerDatabase {
                 crate::db::im_parity_store::MESSAGE_SELECT_COLS
             );
             let mut stmt = conn.prepare(&sql).map_db()?;
-            let rows = stmt
-                .query_map(
+            let rows = stmt.query_map(
                     params![
                         chat_id.0,
                         offset_id,
@@ -2466,12 +1933,9 @@ impl ServerDatabase {
                         fetch_limit as i64,
                     ],
                     crate::db::im_parity_store::map_message_record_row,
-                )
-                .map_db()?;
+                ).map_db()?;
             let mut items = Vec::new();
-            for r in rows {
-                items.push(r.map_db()?);
-            }
+            for r in rows { items.push(r.map_db()?); }
             Ok(items)
         })
     }
@@ -2505,59 +1969,18 @@ impl ServerDatabase {
                     record.created_at_ms,
                     record.updated_at_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
 
-    pub fn get_user_push_tokens(&self, user_id: UserId) -> Result<Vec<crate::db::schema::DevicePushTokenRecord>> {
-        self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    r#"
-                    SELECT token, user_id, platform, device_id, endpoint,
-                           p256dh, auth_secret, app_version, created_at_ms, updated_at_ms
-                    FROM device_push_tokens
-                    WHERE user_id = ?1
-                    ORDER BY updated_at_ms DESC
-                    "#,
-                )
-                .map_db()?;
-
-            let rows = stmt
-                .query_map(rusqlite::params![user_id.0 as i64], |row| {
-                    Ok(crate::db::schema::DevicePushTokenRecord {
-                        token: row.get(0)?,
-                        user_id: UserId(row.get::<_, i64>(1)? as u64),
-                        platform: row.get(2)?,
-                        device_id: row.get(3)?,
-                        endpoint: row.get(4)?,
-                        p256dh: row.get(5)?,
-                        auth_secret: row.get(6)?,
-                        app_version: row.get(7)?,
-                        created_at_ms: row.get(8)?,
-                        updated_at_ms: row.get(9)?,
-                    })
-                })
-                .map_db()?;
-
-            let mut list = Vec::new();
-            for r in rows {
-                list.push(r.map_db()?);
-            }
-            Ok(list)
-        })
-    }
 
     pub fn delete_device_push_token(&self, user_id: UserId, token: &str) -> Result<bool> {
         self.pool.with_writer(|conn| {
-            let count = conn
-                .execute(
+            let count = conn.execute(
                     "DELETE FROM device_push_tokens WHERE user_id = ?1 AND token = ?2",
                     rusqlite::params![user_id.0 as i64, token],
-                )
-                .map_db()?;
+                ).map_db()?;
             Ok(count > 0)
         })
     }

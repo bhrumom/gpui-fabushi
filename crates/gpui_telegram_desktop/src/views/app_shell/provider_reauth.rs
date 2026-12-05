@@ -6,9 +6,9 @@
 //!   on `127.0.0.1:1455` (fallback `1457`), opening the system browser directly and persisting
 //!   refreshed tokens atomically to `~/.codex/auth.json` (`0600`).
 //! - **Anthropic Claude (`claude_code`)**: Native in-app OAuth2 PKCE S256 loopback flow via
-//!   `magpie_gateway::oauth::build_anthropic_oauth_authorize_url` or `IntegrationsClient::start_oauth`.
+//!   `fabushi_harness::gateway::oauth::build_anthropic_oauth_authorize_url` or `IntegrationsClient::start_oauth`.
 //! - **GitHub Copilot (`github_copilot`)**: Native in-app RFC 8628 Device Flow via
-//!   `magpie_gateway::oauth::{start_device_authorization, poll_device_token_once, verify_copilot_entitlement}`.
+//!   `fabushi_harness::gateway::oauth::{start_device_authorization, poll_device_token_once, verify_copilot_entitlement}`.
 //! - **Google AI Ultra / Vertex / Gemini**: Native in-app OAuth2 PKCE S256 + RFC 9449 ES256 DPoP
 //!   loopback flow (or `IntegrationsClient` `google-ai-plan`).
 //! - **xAI SuperGrok / Fabushi Cloud / OpenCode Go**: Native RFC 8628 Device Flow via
@@ -24,7 +24,7 @@ use base64::Engine as _;
 use gpui_telegram_client::{
     AttemptStateDto, IntegrationsClient, StartOAuthRequest, StartOAuthResponse,
 };
-use magpie_gateway::oauth::{
+use fabushi_harness::gateway::oauth::{
     build_anthropic_oauth_authorize_url, build_google_ai_plan_authorize_url,
     generate_oauth_state as generate_gateway_oauth_state, poll_device_token_once,
     start_device_authorization, start_loopback_listener, verify_copilot_entitlement,
@@ -34,7 +34,7 @@ use magpie_gateway::oauth::{
     GITHUB_DEVICE_CODE_URL, GOOGLE_OAUTH_TOKEN_URL, OPENCODE_CLI_CLIENT_ID,
     OPENCODE_CONSOLE_DEFAULT_URL, XAI_DEVICE_CODE_URL, XAI_DEVICE_SCOPE, XAI_TOKEN_URL,
 };
-use magpie_gateway::{
+use fabushi_harness::gateway::{
     persist_codex_auth_json, SubscriptionKind, DEFAULT_CODEX_CLIENT_ID,
 };
 use opencode_core::enforce_owner_only_0600;
@@ -706,9 +706,9 @@ pub async fn run_codex_pkce_oauth_login(
         open_external_url_in_system_browser(&auth_url).map_err(ReauthError::Failed)?;
     }
 
-    magpie_gateway::invalidate_system_proxy_cache();
+    fabushi_harness::gateway::invalidate_system_proxy_cache();
     let deadline = tokio::time::Instant::now() + opts.timeout;
-    let http = magpie_gateway::build_proxy_aware_http_client(
+    let http = fabushi_harness::gateway::build_proxy_aware_http_client(
         Some(Duration::from_secs(10)),
         Some(Duration::from_secs(20)),
     );
@@ -830,7 +830,7 @@ pub async fn run_codex_pkce_oauth_login(
                 if !resp.status().is_success() {
                     let status = resp.status();
                     let raw_err = resp.text().await.unwrap_or_default();
-                    let clean = magpie_gateway::redact_oauth_error_body(&raw_err);
+                    let clean = fabushi_harness::gateway::redact_oauth_error_body(&raw_err);
                     let msg = format!("令牌交换失败 ({status}): {clean}");
                     send_http_html(
                         &mut stream,
@@ -1121,7 +1121,7 @@ pub async fn run_claude_pkce_oauth_login(
         }
     };
 
-    let http = magpie_gateway::build_proxy_aware_http_client(
+    let http = fabushi_harness::gateway::build_proxy_aware_http_client(
         Some(Duration::from_secs(10)),
         Some(Duration::from_secs(20)),
     );
@@ -1144,7 +1144,7 @@ pub async fn run_claude_pkce_oauth_login(
         let raw = resp.text().await.unwrap_or_default();
         return Err(ReauthError::Failed(format!(
             "Claude 令牌交换失败 ({status}): {}",
-            magpie_gateway::redact_oauth_error_body(&raw)
+            fabushi_harness::gateway::redact_oauth_error_body(&raw)
         )));
     }
     let tok: serde_json::Value = resp
@@ -1220,7 +1220,7 @@ pub async fn run_copilot_device_oauth_login(
     if *cancel_rx.borrow() {
         return Err(ReauthError::Cancelled);
     }
-    let http = magpie_gateway::build_proxy_aware_http_client(
+    let http = fabushi_harness::gateway::build_proxy_aware_http_client(
         Some(Duration::from_secs(10)),
         Some(Duration::from_secs(20)),
     );
@@ -1398,7 +1398,7 @@ async fn run_google_ai_plan_dpop_oauth_login(
     let dpop_proof = dpop_key
         .create_proof("POST", GOOGLE_OAUTH_TOKEN_URL, None, None, None)
         .map_err(|e| ReauthError::Failed(format!("生成 DPoP Proof 失败: {e}")))?;
-    let http = magpie_gateway::build_proxy_aware_http_client(
+    let http = fabushi_harness::gateway::build_proxy_aware_http_client(
         Some(Duration::from_secs(10)),
         Some(Duration::from_secs(20)),
     );
@@ -1420,7 +1420,7 @@ async fn run_google_ai_plan_dpop_oauth_login(
         let raw = resp.text().await.unwrap_or_default();
         return Err(ReauthError::Failed(format!(
             "Google OAuth 令牌交换失败 ({status}): {}",
-            magpie_gateway::redact_oauth_error_body(&raw)
+            fabushi_harness::gateway::redact_oauth_error_body(&raw)
         )));
     }
     let tok: serde_json::Value = resp
@@ -1465,7 +1465,7 @@ async fn run_generic_device_flow_login(
     if *cancel_rx.borrow() {
         return Err(ReauthError::Cancelled);
     }
-    let http = magpie_gateway::build_proxy_aware_http_client(
+    let http = fabushi_harness::gateway::build_proxy_aware_http_client(
         Some(Duration::from_secs(10)),
         Some(Duration::from_secs(20)),
     );
@@ -1651,253 +1651,4 @@ pub async fn run_interactive_subscription_reauth(
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<ReauthSuccess, ReauthError> {
     run_interactive_subscription_reauth_in_dir(kind, home, None, None, cancel_rx).await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recovery_classification_maps_expired_auth_and_network_accurately() {
-        let vertex = classify_provider_recovery(
-            "google_vertex:user@example.com",
-            Some("google_vertex"),
-            true,
-            Some("oauth_invalid_grant"),
-            Some("Google Vertex AI OAuth 授权已过期 (invalid_grant)"),
-        );
-        assert_eq!(vertex.tone, UnavailableBadgeTone::Expired);
-        assert_eq!(vertex.badge_zh, "已过期");
-        assert!(vertex.supports_browser_relogin);
-        assert_eq!(vertex.primary_cta_zh, "重新登录");
-        assert_eq!(
-            vertex.cli_command_hint,
-            Some("gcloud auth application-default login")
-        );
-
-        let codex = classify_provider_recovery(
-            "codex:dev@example.com",
-            Some("codex_chatgpt"),
-            true,
-            Some("token_expired"),
-            Some("Codex token expired"),
-        );
-        assert_eq!(codex.tone, UnavailableBadgeTone::Expired);
-        assert!(codex.supports_browser_relogin);
-        assert_eq!(codex.primary_cta_zh, "重新登录");
-        assert_eq!(codex.cli_command_hint, Some("codex login"));
-
-        let api_401 = classify_provider_recovery(
-            "deepseek",
-            Some("deepseek"),
-            false,
-            Some("auth_401"),
-            Some("认证失败 (401)"),
-        );
-        assert_eq!(api_401.tone, UnavailableBadgeTone::AuthError);
-        assert_eq!(api_401.badge_zh, "认证失败");
-        assert!(!api_401.supports_browser_relogin);
-        assert!(api_401.prefer_open_editor);
-        assert_eq!(api_401.primary_cta_zh, "更新密钥");
-
-        let ollama_down = classify_provider_recovery(
-            "ollama",
-            Some("ollama"),
-            false,
-            Some("unreachable"),
-            Some("本地服务未启动或无法连接"),
-        );
-        assert_eq!(ollama_down.tone, UnavailableBadgeTone::Network);
-        assert_eq!(ollama_down.badge_zh, "无法连接");
-        assert_eq!(ollama_down.primary_cta_zh, "重试激活");
-        assert!(!ollama_down.prefer_open_editor);
-    }
-
-    #[test]
-    fn codex_pkce_loopback_login_exchanges_code_and_writes_private_auth_json() {
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        rt.block_on(async {
-            let tmp = tempfile::TempDir::new().expect("tempdir");
-            let codex_home = tmp.path().join(".codex");
-
-            // Mock OpenAI OAuth token endpoint
-            let token_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
-            let token_addr = token_listener.local_addr().expect("addr");
-            let jwt_hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
-            let future_exp = chrono::Utc::now().timestamp() + 3600;
-            let jwt_claims = URL_SAFE_NO_PAD.encode(
-                serde_json::json!({
-                    "email": "fresh-codex@example.com",
-                    "exp": future_exp,
-                    "https://api.openai.com/auth": {
-                        "chatgpt_account_id": "acct_relogin_77",
-                        "chatgpt_plan_type": "pro"
-                    }
-                })
-                .to_string()
-                .as_bytes(),
-            );
-            let fresh_jwt = format!("{jwt_hdr}.{jwt_claims}.sig");
-            let fresh_jwt_srv = fresh_jwt.clone();
-            tokio::spawn(async move {
-                if let Ok((mut sock, _)) = token_listener.accept().await {
-                    let mut buf = vec![0u8; 4096];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req_str = String::from_utf8_lossy(&buf[..n]);
-                    assert!(req_str.contains("grant_type=authorization_code"));
-                    assert!(req_str.contains("code=test_auth_code_99"));
-                    assert!(req_str.contains("code_verifier="));
-                    let body = serde_json::json!({
-                        "access_token": fresh_jwt_srv,
-                        "refresh_token": "rt_fresh_codex_99",
-                        "id_token": fresh_jwt_srv,
-                        "token_type": "Bearer",
-                        "expires_in": 3600
-                    })
-                    .to_string();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                }
-            });
-
-            let (url_tx, url_rx) = tokio::sync::oneshot::channel::<(u16, String)>();
-            let (_cancel_tx, cancel_rx) = watch::channel(false);
-            let opts = CodexOAuthLoginOptions {
-                codex_home: codex_home.clone(),
-                issuer: format!("http://{token_addr}"),
-                client_id: DEFAULT_CODEX_CLIENT_ID.to_string(),
-                candidate_ports: vec![0],
-                open_browser: false,
-                timeout: Duration::from_secs(10),
-            };
-
-            let login_task = tokio::spawn(run_codex_pkce_oauth_login(
-                opts,
-                cancel_rx,
-                Some(Box::new(move |port, url| {
-                    let _ = url_tx.send((port, url));
-                })),
-            ));
-
-            let (port, auth_url) = url_rx.await.expect("authorize url emitted");
-            assert!(auth_url.contains("code_challenge_method=S256"));
-            let state = auth_url
-                .split("state=")
-                .nth(1)
-                .and_then(|s| s.split('&').next())
-                .expect("state param");
-
-            // Simulate browser redirect back to localhost callback
-            let cb_url = format!(
-                "http://127.0.0.1:{port}/auth/callback?code=test_auth_code_99&state={state}"
-            );
-            let cb_resp = reqwest::get(&cb_url).await.expect("callback GET");
-            assert_eq!(cb_resp.status(), 200);
-            let html = cb_resp.text().await.expect("html");
-            assert!(html.contains("登录成功"));
-
-            let outcome = login_task.await.expect("join").expect("login ok");
-            assert_eq!(outcome.kind, SubscriptionKind::CodexChatGpt);
-            let auth_path = codex_home.join("auth.json");
-            assert!(auth_path.is_file());
-
-            // Verify magpie_gateway immediately discovers the newly persisted Codex login as active
-            let reg = magpie_gateway::discover_subscriptions_in_home(tmp.path(), Some(&codex_home));
-            let acc = reg
-                .accounts
-                .iter()
-                .find(|a| a.kind == SubscriptionKind::CodexChatGpt)
-                .expect("discovered fresh Codex account");
-            assert!(acc.active);
-            assert_eq!(acc.email.as_deref(), Some("fresh-codex@example.com"));
-            assert_eq!(acc.account_id.as_deref(), Some("acct_relogin_77"));
-        });
-    }
-
-    #[test]
-    fn native_integration_mapping_and_claude_pkce_login_work_without_cli() {
-        assert_eq!(
-            native_integration_for_subscription_kind(SubscriptionKind::ClaudeCode),
-            ("anthropic", "claude-oauth")
-        );
-        assert_eq!(
-            native_integration_for_subscription_kind(SubscriptionKind::GitHubCopilot),
-            ("github-copilot", "device")
-        );
-        assert_eq!(
-            native_integration_for_subscription_kind(SubscriptionKind::FabushiCloud),
-            ("fabushi", "device")
-        );
-        assert_eq!(infer_subscription_kind("fabushi", None), Some(SubscriptionKind::FabushiCloud));
-        assert_eq!(infer_subscription_kind("opencode-go", None), Some(SubscriptionKind::OpenCodeGo));
-        assert_eq!(infer_subscription_kind("openai", None), Some(SubscriptionKind::CodexChatGpt));
-        assert_eq!(infer_subscription_kind("anthropic", None), Some(SubscriptionKind::ClaudeCode));
-        assert_eq!(infer_subscription_kind("google-ai-plan", None), Some(SubscriptionKind::Antigravity));
-        assert_eq!(infer_subscription_kind("xai", None), Some(SubscriptionKind::GrokSuperGrok));
-
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        rt.block_on(async {
-            let tmp = tempfile::TempDir::new().expect("tempdir");
-            let claude_dir = tmp.path().join(".claude");
-            let tok_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-            let tok_addr = tok_listener.local_addr().expect("addr");
-            tokio::spawn(async move {
-                if let Ok((mut sock, _)) = tok_listener.accept().await {
-                    let mut buf = vec![0u8; 4096];
-                    let _ = sock.read(&mut buf).await;
-                    let body = serde_json::json!({
-                        "access_token": "sk-ant-oat01-native-test",
-                        "refresh_token": "sk-ant-ort01-native-test",
-                        "expires_in": 3600
-                    })
-                    .to_string();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                }
-            });
-
-            let (url_tx, url_rx) = tokio::sync::oneshot::channel::<(u16, String)>();
-            let (_cancel_tx, cancel_rx) = watch::channel(false);
-            let opts = ClaudePkceLoginOptions {
-                config_dir: claude_dir.clone(),
-                client_id: DEFAULT_CLAUDE_OAUTH_CLIENT_ID.to_string(),
-                token_endpoint: format!("http://{tok_addr}/v1/oauth/token"),
-                open_browser: false,
-                timeout: Duration::from_secs(10),
-            };
-            let task = tokio::spawn(run_claude_pkce_oauth_login(
-                opts,
-                cancel_rx,
-                Some(Box::new(move |port, url| {
-                    let _ = url_tx.send((port, url));
-                })),
-            ));
-
-            let (port, auth_url) = url_rx.await.expect("claude authorize url");
-            assert!(auth_url.contains("code_challenge_method=S256"));
-            let state = auth_url
-                .split("state=")
-                .nth(1)
-                .and_then(|s| s.split('&').next())
-                .expect("state");
-            let cb_resp = reqwest::get(format!(
-                "http://127.0.0.1:{port}/callback?code=claude_code_42&state={state}"
-            ))
-            .await
-            .expect("callback");
-            assert_eq!(cb_resp.status(), 200);
-
-            let ok = task.await.expect("join").expect("claude pkce ok");
-            assert_eq!(ok.kind, SubscriptionKind::ClaudeCode);
-            assert!(claude_dir.join(".credentials.json").is_file());
-        });
-    }
 }

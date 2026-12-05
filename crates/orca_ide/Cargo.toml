@@ -3,43 +3,6 @@ name = "orca_ide"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Retired legacy workspace anchor; all runtime capabilities now live in fabushi_harness."
 
 [dependencies]
-orca_core = { workspace = true }
-orca_bots = { workspace = true }
-fabushi_harness = { workspace = true }
-async-trait = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-chrono = { workspace = true }
-uuid = { workspace = true }
-thiserror = { workspace = true }
-tokio = { workspace = true }
-tokio-util = { version = "0.7", features = ["io", "codec"] }
-bytes = "1"
-http = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
-rusqlite = { workspace = true }
-regex = "1"
-walkdir = "2"
-parking_lot = { workspace = true }
-tracing = { workspace = true }
-sha1 = { workspace = true }
-sha2 = { workspace = true }
-zeroize = { workspace = true }
-getrandom = { workspace = true }
-hex = "0.4"
-base64 = { workspace = true }
-subtle = "2.6"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3", default-features = false, features = ["apple-native"] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-keyring = { version = "3", default-features = false, features = ["windows-native"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
-
-[dev-dependencies]
-tempfile = "3"

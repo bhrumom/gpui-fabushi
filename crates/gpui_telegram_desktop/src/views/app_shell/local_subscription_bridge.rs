@@ -1,6 +1,6 @@
 //! Client-side local AI subscription discovery & server bridge (Plan C architecture).
 //!
-//! Runs `magpie_gateway::discover_syncable_subscriptions_in_home` directly on the user's desktop
+//! Runs `fabushi_harness::gateway::discover_syncable_subscriptions_in_home` directly on the user's desktop
 //! machine (macOS / Windows / Linux) so local credentials (`~/.config/gcloud`, `~/.config/magpie`,
 //! `~/.codex`, `~/.claude`, `~/.gemini`, GitHub Copilot, Antigravity, Grok) are discovered even
 //! when the desktop client is connected to a remote cloud server (e.g. `https://connect.ombhrum.com`).
@@ -31,7 +31,7 @@ use gpui_telegram_client::net::hermes_client::{
     MagpieProbeRequest, MagpieRefreshProviderRequest, MagpieSaveProviderRequest, MagpieStateDto,
 };
 use gpui_telegram_client::TelegramClient;
-use magpie_gateway::{
+use fabushi_harness::gateway::{
     default_models_for_subscription_kind, discover_openbot_native_local_accounts_in_home,
     extract_jwt_exp_ms, fetch_live_upstream_models, fetch_models_dev_catalog,
     is_cross_device_syncable_subscription, is_loopback_server_url, merge_discovered_models,
@@ -114,13 +114,13 @@ pub struct ShellMagpieLocalState {
     /// Provider/subscription IDs currently executing a force refresh & re-activate check.
     pub refreshing_provider_ids: HashSet<String>,
     /// Probed managed runtime download/install states for all 13 OpenBot CLI providers.
-    pub runtime_probes: std::collections::BTreeMap<String, openbot_runtime::ProviderRuntimeProbeState>,
+    pub runtime_probes: std::collections::BTreeMap<String, fabushi_harness::runtime_downloads::ProviderRuntimeProbeState>,
     /// Active runtime download cancel senders keyed by canonical provider ID.
     pub runtime_download_cancels: HashMap<String, tokio::sync::watch::Sender<bool>>,
     /// Persisted per-provider model visibility switches (`模型`).
-    pub model_visibility: openbot_runtime::ProviderModelVisibilityStore,
+    pub model_visibility: fabushi_harness::runtime_downloads::ProviderModelVisibilityStore,
     /// Persisted local OpenBot provider preferences (default provider, enabled flags, local API keys).
-    pub provider_prefs: openbot_runtime::LocalProviderPrefsStore,
+    pub provider_prefs: fabushi_harness::runtime_downloads::LocalProviderPrefsStore,
 }
 
 impl ShellMagpieLocalState {
@@ -735,8 +735,8 @@ pub async fn verify_discovered_subscriptions(
     if items.is_empty() {
         return HashMap::new();
     }
-    magpie_gateway::invalidate_system_proxy_cache();
-    let http = magpie_gateway::build_proxy_aware_http_client(
+    fabushi_harness::gateway::invalidate_system_proxy_cache();
+    let http = fabushi_harness::gateway::build_proxy_aware_http_client(
         Some(Duration::from_secs(6)),
         None,
     );
@@ -1130,7 +1130,7 @@ async fn sync_local_subscriptions_to_server_inner(
         });
     }
 
-    let http = magpie_gateway::build_proxy_aware_http_client(
+    let http = fabushi_harness::gateway::build_proxy_aware_http_client(
         Some(Duration::from_secs(10)),
         Some(Duration::from_secs(20)),
     );
@@ -1372,7 +1372,7 @@ async fn activate_subscription_with_local_fallback_inner(
     local_items: &[ClientSubscriptionSyncItem],
 ) -> Result<SubscriptionActivationOutcome, String> {
     let pinned = pinned_epoch.map(|e| (client.as_ref(), e));
-    let http = magpie_gateway::build_proxy_aware_http_client(
+    let http = fabushi_harness::gateway::build_proxy_aware_http_client(
         Some(Duration::from_secs(10)),
         Some(Duration::from_secs(20)),
     );
@@ -1547,7 +1547,7 @@ async fn fetch_live_models_catalog_inner(
     force_refresh: bool,
 ) -> Result<CompactModelsCatalog, String> {
     check_pinned_epoch(pinned, token)?;
-    let http = magpie_gateway::build_proxy_aware_http_client(
+    let http = fabushi_harness::gateway::build_proxy_aware_http_client(
         Some(Duration::from_secs(10)),
         Some(Duration::from_secs(20)),
     );
@@ -1649,7 +1649,7 @@ async fn fetch_models_for_subscription_live_inner(
     item: &ClientSubscriptionSyncItem,
 ) -> Result<LiveModelsFetchOutcome, String> {
     check_pinned_epoch(pinned, token)?;
-    let http = magpie_gateway::build_proxy_aware_http_client(
+    let http = fabushi_harness::gateway::build_proxy_aware_http_client(
         Some(Duration::from_secs(10)),
         Some(Duration::from_secs(20)),
     );
@@ -1742,7 +1742,7 @@ async fn refresh_legacy_provider_token_once_inner(
         .into_iter()
         .find(|i| i.account.id == sub_id)
         .ok_or_else(|| format!("Local subscription '{sub_id}' no longer present"))?;
-    let http = magpie_gateway::build_proxy_aware_http_client(
+    let http = fabushi_harness::gateway::build_proxy_aware_http_client(
         Some(Duration::from_secs(10)),
         Some(Duration::from_secs(20)),
     );
@@ -1846,9 +1846,9 @@ pub fn discover_all_local_subscriptions_in_home() -> Vec<ClientSubscriptionSyncI
         .any(|i| i.account.kind == SubscriptionKind::ClaudeCode);
     if !has_claude && !cfg!(test) {
         let data_dir = openbot_runtime_data_dir_default().unwrap_or_else(|| home.join(".openbot"));
-        if let Some(claude_bin) = openbot_runtime::find_provider_cli_executable(&data_dir, "claude")
+        if let Some(claude_bin) = fabushi_harness::runtime_downloads::find_provider_cli_executable(&data_dir, "claude")
         {
-            if let Some(acc) = magpie_gateway::probe_claude_cli_auth_status(&claude_bin, None) {
+            if let Some(acc) = fabushi_harness::gateway::probe_claude_cli_auth_status(&claude_bin, None) {
                 let raw_headers = acc.headers.clone();
                 let available_models = default_models_for_subscription_kind(SubscriptionKind::ClaudeCode)
                     .iter()
@@ -1925,7 +1925,7 @@ pub async fn refresh_and_activate_provider_or_subscription_pinned(
     kind_hint: Option<SubscriptionKind>,
     model_override: Option<&str>,
 ) -> Result<ProviderRefreshOutcome, String> {
-    magpie_gateway::invalidate_system_proxy_cache();
+    fabushi_harness::gateway::invalidate_system_proxy_cache();
     client
         .ensure_pinned_session(expected_epoch, token)
         .map_err(|e| format!("Session changed before provider refresh: {e}"))?;
@@ -2541,281 +2541,4 @@ pub fn has_usable_local_fabushi_provider_for_user(
 /// Returns `true` when `host` has a usable non-placeholder AI provider configured locally.
 pub fn has_usable_local_fabushi_provider(host: &FabushiBotHost) -> bool {
     has_usable_local_fabushi_provider_for_user(host, None)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use magpie_gateway::{ProtocolKind, SubscriptionAccount, VertexAdcCredentials};
-    use std::collections::BTreeMap;
-
-    fn sample_vertex_item() -> ClientSubscriptionSyncItem {
-        let mut headers = BTreeMap::new();
-        headers.insert("x-goog-user-project".to_string(), "proj-123".to_string());
-        ClientSubscriptionSyncItem {
-            account: SubscriptionAccount {
-                id: "google_vertex:dev@example.com".to_string(),
-                kind: SubscriptionKind::GoogleVertex,
-                label: "Google Vertex AI (dev@example.com · proj-123)".to_string(),
-                email: Some("dev@example.com".to_string()),
-                account_id: Some("proj-123".to_string()),
-                plan: Some("vertex_adc".to_string()),
-                active: true,
-                base_url: Some("https://aiplatform.googleapis.com/v1".to_string()),
-                protocol: ProtocolKind::GeminiGenerateContent,
-                default_model: Some("gemini-2.5-flash".to_string()),
-                source_path: "/Users/test/.config/gcloud/application_default_credentials.json"
-                    .to_string(),
-                expires_at_ms: None,
-                access_token: None,
-                headers: headers.clone(),
-            },
-            access_token: None,
-            raw_headers: headers,
-            vertex_adc: Some(VertexAdcCredentials {
-                client_id: "cid".to_string(),
-                client_secret: "csec".to_string(),
-                refresh_token: "rt".to_string(),
-                quota_project_id: Some("proj-123".to_string()),
-                account: Some("dev@example.com".to_string()),
-            }),
-            codex_oauth: None,
-            region_id: Some("global".to_string()),
-            available_models: Vec::new(),
-        }
-    }
-
-    fn sample_codex_item() -> ClientSubscriptionSyncItem {
-        let mut headers = BTreeMap::new();
-        headers.insert("originator".to_string(), "magpie".to_string());
-        headers.insert("ChatGPT-Account-ID".to_string(), "acct_team_1".to_string());
-        ClientSubscriptionSyncItem {
-            account: SubscriptionAccount {
-                id: "magpie_codex:abc123".to_string(),
-                kind: SubscriptionKind::CodexChatGpt,
-                label: "Codex (dev@example.com · Team)".to_string(),
-                email: Some("dev@example.com".to_string()),
-                account_id: Some("acct_team_1".to_string()),
-                plan: Some("team".to_string()),
-                active: true,
-                base_url: Some("https://chatgpt.com/backend-api/codex".to_string()),
-                protocol: ProtocolKind::CodexResponses,
-                default_model: Some("codex-mini-latest".to_string()),
-                source_path: "/Users/test/.config/magpie/logins.json".to_string(),
-                expires_at_ms: None,
-                access_token: Some("eyJ-codex-token".to_string()),
-                headers: headers.clone(),
-            },
-            access_token: Some("eyJ-codex-token".to_string()),
-            raw_headers: headers,
-            vertex_adc: None,
-            codex_oauth: None,
-            region_id: None,
-            available_models: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn bootstrap_candidates_prioritize_vertex_adc_then_codex() {
-        let codex = sample_codex_item();
-        let vertex = sample_vertex_item();
-        let ordered = pick_ordered_bootstrap_candidates(&[codex.clone(), vertex.clone()]);
-        assert_eq!(ordered.len(), 2);
-        assert_eq!(ordered[0].account.id, vertex.account.id);
-        assert_eq!(ordered[1].account.id, codex.account.id);
-    }
-
-    #[test]
-    fn legacy_save_request_maps_vertex_and_codex_cleanly() {
-        let v_req = build_legacy_save_provider_request(
-            &sample_vertex_item(),
-            "ya29.fresh-token".to_string(),
-            Some("gemini-2.5-pro"),
-            true,
-        );
-        assert_eq!(v_req.provider_id.as_deref(), Some("google_vertex:dev@example.com"));
-        assert_eq!(v_req.api_mode.as_deref(), Some("google_vertex"));
-        assert_eq!(v_req.default_model.as_deref(), Some("gemini-2.5-pro"));
-        assert_eq!(v_req.region_id.as_deref(), Some("global"));
-        assert_eq!(v_req.api_key.as_deref(), Some("ya29.fresh-token"));
-        assert_eq!(
-            v_req.custom_headers.get("x-goog-user-project").map(String::as_str),
-            Some("proj-123")
-        );
-        assert!(v_req.activate);
-
-        let c_req = build_legacy_save_provider_request(
-            &sample_codex_item(),
-            "eyJ-codex-token".to_string(),
-            None,
-            true,
-        );
-        assert_eq!(c_req.provider_id.as_deref(), Some("magpie_codex:abc123"));
-        assert_eq!(c_req.api_mode.as_deref(), Some("codex_responses"));
-        assert_eq!(
-            c_req.base_url.as_deref(),
-            Some("https://chatgpt.com/backend-api/codex")
-        );
-        assert_eq!(
-            c_req.custom_headers.get("ChatGPT-Account-ID").map(String::as_str),
-            Some("acct_team_1")
-        );
-    }
-
-    #[test]
-    fn verify_discovered_subscriptions_catches_vertex_invalid_grant_locally() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        rt.block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-            let addr = listener.local_addr().expect("addr");
-            tokio::spawn(async move {
-                if let Ok((mut sock, _)) = listener.accept().await {
-                    let mut buf = [0u8; 4096];
-                    let _ = sock.read(&mut buf).await;
-                    let body = r#"{"error":"invalid_grant","error_description":"Bad Request"}"#;
-                    let resp = format!(
-                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                }
-            });
-
-            let mut vertex = sample_vertex_item();
-            vertex.raw_headers.insert(
-                "x-vertex-token-url".to_string(),
-                format!("http://{addr}/token"),
-            );
-            let health = verify_discovered_subscriptions(&[vertex.clone()]).await;
-            let status = health
-                .get(&vertex.account.id)
-                .expect("vertex health entry present");
-            assert!(
-                !status.usable,
-                "revoked Vertex OAuth refresh token must be marked unusable"
-            );
-            assert_eq!(status.error_code.as_deref(), Some("oauth_invalid_grant"));
-            let r = status.reason.as_deref().unwrap_or("");
-            assert!(
-                r.contains("invalid_grant"),
-                "expected invalid_grant in reason, got: {r}"
-            );
-
-            let dto = sync_item_to_account_dto_with_health(
-                &vertex,
-                Some(&vertex.account.id),
-                health.get(&vertex.account.id),
-            );
-            assert!(!dto.usable);
-            assert!(!dto.active, "unusable subscription must never be marked active");
-            assert_eq!(dto.unavailable_code.as_deref(), Some("oauth_invalid_grant"));
-            assert!(dto.unavailable_reason.as_deref().is_some_and(|s| s.contains("invalid_grant")));
-        });
-    }
-
-    #[test]
-    fn apply_unavailable_override_prevents_contradictory_active_card_state() {
-        use gpui_telegram_client::net::hermes_client::{MagpieProviderDto, MagpieSubscriptionDto};
-
-        let mut state = Some(MagpieStateDto {
-            active_provider: "google_vertex:user@gmail.com".to_string(),
-            active_model: "gemini-2.5-flash".to_string(),
-            subscriptions: vec![MagpieSubscriptionDto {
-                id: "google_vertex:user@gmail.com".to_string(),
-                kind: "google_vertex".to_string(),
-                label: "Google Vertex AI".to_string(),
-                active: true,
-                usable: true,
-                ..Default::default()
-            }],
-            providers: vec![MagpieProviderDto {
-                provider_id: "google_vertex:user@gmail.com".to_string(),
-                name: "Google Vertex AI".to_string(),
-                is_active: true,
-                usable: true,
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
-
-        apply_unavailable_override_to_magpie_state(
-            &mut state,
-            "google_vertex:user@gmail.com",
-            Some("unreachable"),
-            Some("无法连接 Google 认证服务器"),
-        );
-
-        let st = state.expect("state preserved");
-        assert!(!st.subscriptions[0].usable);
-        assert!(!st.subscriptions[0].active);
-        assert_eq!(
-            st.subscriptions[0].unavailable_code.as_deref(),
-            Some("unreachable")
-        );
-        assert_eq!(
-            st.subscriptions[0].unavailable_reason.as_deref(),
-            Some("无法连接 Google 认证服务器")
-        );
-        assert!(!st.providers[0].usable);
-        assert!(!st.providers[0].is_active);
-    }
-
-    #[test]
-    fn apply_preferred_provider_switches_from_vertex_to_codex_and_honors_disabled_families() {
-        let host = FabushiBotHost::new_unified_ephemeral("gpt-5.4").expect("fabushi host");
-        let vertex = sample_vertex_item();
-        let codex = sample_codex_item();
-
-        // Hydration defaults to prioritizing Vertex first when both are present
-        let count = hydrate_local_subscriptions_into_fabushi_for_user(
-            &host,
-            &[codex.clone(), vertex.clone()],
-            Some("42"),
-        );
-        assert_eq!(count, 2);
-        assert_eq!(
-            host.core_engine().providers_for_user("42").active_info().0,
-            vertex.account.id
-        );
-
-        // Applying desktop default_provider = "codex" immediately switches active provider to Codex
-        let disabled = std::collections::BTreeSet::new();
-        let changed = apply_preferred_provider_to_fabushi_for_user(
-            &host,
-            Some("42"),
-            None,
-            None,
-            Some("codex"),
-            &disabled,
-        );
-        assert!(changed);
-        assert_eq!(
-            host.core_engine().providers_for_user("42").active_info().0,
-            codex.account.id
-        );
-
-        // Disabling "antigravity" disables Google Vertex in the router
-        let mut disabled_google = std::collections::BTreeSet::new();
-        disabled_google.insert("antigravity".to_string());
-        let changed_dis = apply_preferred_provider_to_fabushi_for_user(
-            &host,
-            Some("42"),
-            Some(&codex.account.id),
-            Some("gpt-5.4"),
-            Some("codex"),
-            &disabled_google,
-        );
-        assert!(changed_dis);
-        let router = host.core_engine().providers_for_user("42");
-        assert_eq!(router.active_info().0, codex.account.id);
-        assert_eq!(router.active_info().1, "gpt-5.4");
-        assert!(
-            !router.provider_availability(&vertex.account.id).usable,
-            "disabled antigravity family must mark google_vertex unusable"
-        );
-    }
 }

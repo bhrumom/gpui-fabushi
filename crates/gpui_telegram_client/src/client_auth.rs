@@ -10,9 +10,7 @@ use crate::net::{
     UserMeResponse, UserPrivacySettingsDto, UserProfileDto,
 };
 
-pub fn auth_from_proto(p: ProtoAuthResponse) -> AuthResponse {
-    AuthResponse::from(p)
-}
+pub fn auth_from_proto(p: ProtoAuthResponse) -> AuthResponse { AuthResponse::from(p) }
 
 impl TelegramClient {
     pub async fn check_health(&self) -> std::result::Result<bool, HttpClientError> {
@@ -29,14 +27,9 @@ impl TelegramClient {
         Ok(auth)
     }
 
-    pub async fn login_with_2fa(
-        &self,
-        req: &LoginRequest,
-    ) -> std::result::Result<AuthStepOutcome, HttpClientError> {
+    pub async fn login_with_2fa(&self, req: &LoginRequest) -> std::result::Result<AuthStepOutcome, HttpClientError> {
         let outcome = self.http_client.login_with_2fa(req).await?;
-        if let AuthStepOutcome::Authenticated(ref auth) = outcome {
-            self.set_auth_session(auth.clone());
-        }
+        if let AuthStepOutcome::Authenticated(ref auth) = outcome { self.set_auth_session(auth.clone()); }
         Ok(outcome)
     }
 
@@ -45,24 +38,17 @@ impl TelegramClient {
         req: &SplitKeyLoginRequest,
     ) -> std::result::Result<AuthStepOutcome, HttpClientError> {
         let outcome = self.http_client.login_split_key_with_2fa(req).await?;
-        if let AuthStepOutcome::Authenticated(ref auth) = outcome {
-            self.set_auth_session(auth.clone());
-        }
+        if let AuthStepOutcome::Authenticated(ref auth) = outcome { self.set_auth_session(auth.clone()); }
         Ok(outcome)
     }
 
-    pub async fn register(
-        &self,
-        req: &RegisterRequest,
-    ) -> std::result::Result<AuthResponse, HttpClientError> {
+    pub async fn register(&self, req: &RegisterRequest) -> std::result::Result<AuthResponse, HttpClientError> {
         let auth = self.http_client.register(req).await?;
         self.set_auth_session(auth.clone());
         Ok(auth)
     }
 
-    pub fn logout(
-        &self,
-    ) -> impl std::future::Future<Output = std::result::Result<(), HttpClientError>> + Send + '_ {
+    pub fn logout(&self,) -> impl std::future::Future<Output = std::result::Result<(), HttpClientError>> + Send + '_ {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
@@ -72,20 +58,12 @@ impl TelegramClient {
         }
     }
 
-    pub async fn phone_send_code(
-        &self,
-        phone: &str,
-    ) -> std::result::Result<PhoneSendCodeResponse, HttpClientError> {
-        let req = PhoneSendCodeRequest {
-            phone: phone.to_string(),
-        };
+    pub async fn phone_send_code(&self, phone: &str) -> std::result::Result<PhoneSendCodeResponse, HttpClientError> {
+        let req = PhoneSendCodeRequest { phone: phone.to_string(), };
         self.http_client.phone_send_code(&req).await
     }
 
-    pub async fn phone_verify(
-        &self,
-        req: &PhoneVerifyRequest,
-    ) -> std::result::Result<AuthResponse, HttpClientError> {
+    pub async fn phone_verify(&self, req: &PhoneVerifyRequest) -> std::result::Result<AuthResponse, HttpClientError> {
         let auth = auth_from_proto(self.http_client.phone_verify(req).await?);
         self.set_auth_session(auth.clone());
         Ok(auth)
@@ -96,16 +74,11 @@ impl TelegramClient {
         req: &PhoneVerifyRequest,
     ) -> std::result::Result<AuthStepOutcome, HttpClientError> {
         let outcome = self.http_client.phone_verify_with_2fa(req).await?;
-        if let AuthStepOutcome::Authenticated(ref auth) = outcome {
-            self.set_auth_session(auth.clone());
-        }
+        if let AuthStepOutcome::Authenticated(ref auth) = outcome { self.set_auth_session(auth.clone()); }
         Ok(outcome)
     }
 
-    pub async fn email_send_code(
-        &self,
-        email: &str,
-    ) -> std::result::Result<EmailSendCodeResponse, HttpClientError> {
+    pub async fn email_send_code(&self, email: &str) -> std::result::Result<EmailSendCodeResponse, HttpClientError> {
         self.http_client.email_send_code(email).await
     }
 
@@ -152,18 +125,14 @@ impl TelegramClient {
         Ok(auth)
     }
 
-    pub fn upgrade_split_key<'a>(
-        &'a self,
-        req: &'a UpgradeSplitKeyRequest,
-    ) -> impl std::future::Future<
+    pub fn upgrade_split_key<'a>(&'a self, req: &'a UpgradeSplitKeyRequest) -> impl std::future::Future<
         Output = std::result::Result<AuthCustodyUpdateResponse, HttpClientError>,
     > + Send
            + 'a {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.upgrade_split_key_with_token(&token, expected_epoch, req)
-                .await
+            self.upgrade_split_key_with_token(&token, expected_epoch, req).await
         }
     }
 
@@ -177,10 +146,7 @@ impl TelegramClient {
         self.http_client.upgrade_split_key(token, req).await
     }
 
-    pub fn change_password<'a>(
-        &'a self,
-        req: &'a ChangePasswordRequest,
-    ) -> impl std::future::Future<
+    pub fn change_password<'a>(&'a self, req: &'a ChangePasswordRequest) -> impl std::future::Future<
         Output = std::result::Result<AuthCustodyUpdateResponse, HttpClientError>,
     > + Send
            + 'a {
@@ -192,11 +158,7 @@ impl TelegramClient {
         }
     }
 
-    pub async fn email_verify(
-        &self,
-        email: &str,
-        code: &str,
-    ) -> std::result::Result<AuthResponse, HttpClientError> {
+    pub async fn email_verify(&self, email: &str, code: &str) -> std::result::Result<AuthResponse, HttpClientError> {
         let auth = auth_from_proto(self.http_client.email_verify(email, code).await?);
         self.set_auth_session(auth.clone());
         Ok(auth)
@@ -206,10 +168,7 @@ impl TelegramClient {
         self.http_client.qr_pair_init().await
     }
 
-    pub async fn qr_pair_poll(
-        &self,
-        pair_token: &str,
-    ) -> std::result::Result<QrPairPollResponse, HttpClientError> {
+    pub async fn qr_pair_poll(&self, pair_token: &str) -> std::result::Result<QrPairPollResponse, HttpClientError> {
         let res = self.http_client.qr_pair_poll(pair_token).await?;
         if let Some(ref sess) = res.session {
             self.set_auth_session(auth_from_proto(sess.clone()));
@@ -226,8 +185,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.qr_pair_accept_with_token(&token, expected_epoch, pair_token)
-                .await
+            self.qr_pair_accept_with_token(&token, expected_epoch, pair_token).await
         }
     }
 
@@ -255,9 +213,7 @@ impl TelegramClient {
         Ok(res)
     }
 
-    pub fn get_2fa_status(
-        &self,
-    ) -> impl std::future::Future<
+    pub fn get_2fa_status(&self,) -> impl std::future::Future<
         Output = std::result::Result<TwoFactorStatusResponse, HttpClientError>,
     > + Send
            + '_ {
@@ -277,10 +233,7 @@ impl TelegramClient {
         self.http_client.get_2fa_status(token).await
     }
 
-    pub fn set_2fa<'a>(
-        &'a self,
-        req: &'a TwoFactorSetRequest,
-    ) -> impl std::future::Future<
+    pub fn set_2fa<'a>(&'a self, req: &'a TwoFactorSetRequest) -> impl std::future::Future<
         Output = std::result::Result<TwoFactorStatusResponse, HttpClientError>,
     > + Send
            + 'a {
@@ -308,8 +261,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.disable_2fa_with_token(&token, expected_epoch, current_password)
-                .await
+            self.disable_2fa_with_token(&token, expected_epoch, current_password).await
         }
     }
 
@@ -378,8 +330,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.register_passkey_with_token(&token, expected_epoch, body)
-                .await
+            self.register_passkey_with_token(&token, expected_epoch, body).await
         }
     }
 
@@ -400,8 +351,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.delete_passkey_with_token(&token, expected_epoch, passkey_id)
-                .await
+            self.delete_passkey_with_token(&token, expected_epoch, passkey_id).await
         }
     }
 
@@ -415,9 +365,7 @@ impl TelegramClient {
         self.http_client.delete_passkey(token, passkey_id).await
     }
 
-    pub fn get_me(
-        &self,
-    ) -> impl std::future::Future<Output = std::result::Result<UserMeResponse, HttpClientError>>
+    pub fn get_me(&self,) -> impl std::future::Future<Output = std::result::Result<UserMeResponse, HttpClientError>>
            + Send
            + '_ {
         let pinned = self.snapshot_pinned_session();
@@ -456,8 +404,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.revoke_session_with_token(&token, expected_epoch, session_id)
-                .await
+            self.revoke_session_with_token(&token, expected_epoch, session_id).await
         }
     }
 
@@ -480,8 +427,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.update_profile_with_token(&token, expected_epoch, req)
-                .await
+            self.update_profile_with_token(&token, expected_epoch, req).await
         }
     }
 
@@ -504,8 +450,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.get_user_profile_with_token(&token, expected_epoch, user_id)
-                .await
+            self.get_user_profile_with_token(&token, expected_epoch, user_id).await
         }
     }
 
@@ -533,10 +478,7 @@ impl TelegramClient {
         }
     }
 
-    pub fn resolve_peer_typed<'a>(
-        &'a self,
-        username: &'a str,
-    ) -> impl std::future::Future<
+    pub fn resolve_peer_typed<'a>(&'a self, username: &'a str) -> impl std::future::Future<
         Output = std::result::Result<crate::net::m2_dtos::ResolvedPeerDto, HttpClientError>,
     > + Send
            + 'a {
@@ -569,18 +511,14 @@ impl TelegramClient {
         self.http_client.list_contacts(token).await
     }
 
-    pub fn add_contact(
-        &self,
-        payload: AddContactHttpRequest,
-    ) -> impl std::future::Future<
+    pub fn add_contact(&self, payload: AddContactHttpRequest) -> impl std::future::Future<
         Output = std::result::Result<AddContactHttpResponse, HttpClientError>,
     > + Send
            + '_ {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.add_contact_with_token(&token, expected_epoch, payload)
-                .await
+            self.add_contact_with_token(&token, expected_epoch, payload).await
         }
     }
 
@@ -633,8 +571,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.revoke_other_sessions_with_token(&token, expected_epoch)
-                .await
+            self.revoke_other_sessions_with_token(&token, expected_epoch).await
         }
     }
 
@@ -655,8 +592,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.list_blocked_users_with_token(&token, expected_epoch)
-                .await
+            self.list_blocked_users_with_token(&token, expected_epoch).await
         }
     }
 
@@ -678,8 +614,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.block_user_with_token(&token, expected_epoch, user_id)
-                .await
+            self.block_user_with_token(&token, expected_epoch, user_id).await
         }
     }
 
@@ -700,8 +635,7 @@ impl TelegramClient {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.unblock_user_with_token(&token, expected_epoch, user_id)
-                .await
+            self.unblock_user_with_token(&token, expected_epoch, user_id).await
         }
     }
 
@@ -715,17 +649,14 @@ impl TelegramClient {
         self.http_client.unblock_user(token, user_id).await
     }
 
-    pub fn get_my_settings(
-        &self,
-    ) -> impl std::future::Future<
+    pub fn get_my_settings(&self,) -> impl std::future::Future<
         Output = std::result::Result<UserPrivacySettingsDto, HttpClientError>,
     > + Send
            + '_ {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.get_my_settings_with_token(&token, expected_epoch)
-                .await
+            self.get_my_settings_with_token(&token, expected_epoch).await
         }
     }
 
@@ -738,18 +669,14 @@ impl TelegramClient {
         self.http_client.get_my_settings(token).await
     }
 
-    pub fn save_my_settings<'a>(
-        &'a self,
-        settings: &'a UserPrivacySettingsDto,
-    ) -> impl std::future::Future<
+    pub fn save_my_settings<'a>(&'a self, settings: &'a UserPrivacySettingsDto) -> impl std::future::Future<
         Output = std::result::Result<UserPrivacySettingsDto, HttpClientError>,
     > + Send
            + 'a {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.save_my_settings_with_token(&token, expected_epoch, settings)
-                .await
+            self.save_my_settings_with_token(&token, expected_epoch, settings).await
         }
     }
 
@@ -769,20 +696,13 @@ impl TelegramClient {
     ) -> std::result::Result<(), HttpClientError> {
         let _ = crate::net::proxy::ClientProxyConfig::validate_record(&proxy)?;
         let mut state = crate::session_persistence::SessionPersistenceBridge::load_state_from_disk();
-        if proxy.enabled {
-            for existing in &mut state.proxies {
-                existing.enabled = false;
-            }
-        }
+        if proxy.enabled { for existing in &mut state.proxies { existing.enabled = false; } }
         if let Some(slot) = state.proxies.iter_mut().find(|p| p.id == proxy.id) {
             *slot = proxy;
         } else {
             state.proxies.push(proxy);
         }
-        let active_proxy_rec = state
-            .proxies
-            .iter()
-            .find(|p| p.enabled && !p.kind.eq_ignore_ascii_case("Direct"))
+        let active_proxy_rec = state.proxies.iter().find(|p| p.enabled && !p.kind.eq_ignore_ascii_case("Direct"))
             .or_else(|| state.proxies.iter().find(|p| p.enabled));
         let active_cfg = match active_proxy_rec {
             Some(rec) => crate::net::proxy::ClientProxyConfig::validate_record(rec)?,
@@ -796,10 +716,7 @@ impl TelegramClient {
     pub async fn list_proxies(
         &self,
     ) -> std::result::Result<Vec<crate::session_persistence::ProxyEndpointRecord>, HttpClientError>
-    {
-        let state = crate::session_persistence::SessionPersistenceBridge::load_state_from_disk();
-        Ok(state.proxies)
-    }
+    { let state = crate::session_persistence::SessionPersistenceBridge::load_state_from_disk(); Ok(state.proxies) }
 
     pub async fn upsert_proxy_with_token(
         &self,
@@ -810,29 +727,20 @@ impl TelegramClient {
         self.ensure_pinned_session(expected_epoch, token)?;
         let _ = crate::net::proxy::ClientProxyConfig::validate_record(&proxy)?;
         let mut state = crate::session_persistence::SessionPersistenceBridge::load_state_from_disk();
-        if proxy.enabled {
-            for existing in &mut state.proxies {
-                existing.enabled = false;
-            }
-        }
+        if proxy.enabled { for existing in &mut state.proxies { existing.enabled = false; } }
         if let Some(slot) = state.proxies.iter_mut().find(|p| p.id == proxy.id) {
             *slot = proxy;
         } else {
             state.proxies.push(proxy);
         }
-        let active_proxy_rec = state
-            .proxies
-            .iter()
-            .find(|p| p.enabled && !p.kind.eq_ignore_ascii_case("Direct"))
+        let active_proxy_rec = state.proxies.iter().find(|p| p.enabled && !p.kind.eq_ignore_ascii_case("Direct"))
             .or_else(|| state.proxies.iter().find(|p| p.enabled));
         let active_cfg = match active_proxy_rec {
             Some(rec) => crate::net::proxy::ClientProxyConfig::validate_record(rec)?,
             None => None,
         };
         if !self.is_same_session_epoch(expected_epoch) {
-            return Err(HttpClientError::Unauthorized(
-                "Session changed before saving proxy".to_string(),
-            ));
+            return Err(HttpClientError::Unauthorized("Session changed before saving proxy".to_string(),));
         }
         self.apply_proxy(active_cfg)?;
         crate::session_persistence::SessionPersistenceBridge::save_state_to_disk(&state);
@@ -861,11 +769,7 @@ impl TelegramClient {
             None => {
                 if !self.is_same_session_epoch(expected_epoch)
                     || self.token().is_some_and(|cur| !cur.trim().is_empty())
-                {
-                    return Err(HttpClientError::Unauthorized(
-                        "Session changed before saving proxy".to_string(),
-                    ));
-                }
+                { return Err(HttpClientError::Unauthorized("Session changed before saving proxy".to_string(),)); }
                 self.upsert_proxy(proxy).await
             }
         }
@@ -882,11 +786,7 @@ impl TelegramClient {
             None => {
                 if !self.is_same_session_epoch(expected_epoch)
                     || self.token().is_some_and(|cur| !cur.trim().is_empty())
-                {
-                    return Err(HttpClientError::Unauthorized(
-                        "Session changed before listing proxies".to_string(),
-                    ));
-                }
+                { return Err(HttpClientError::Unauthorized("Session changed before listing proxies".to_string(),)); }
                 self.list_proxies().await
             }
         }

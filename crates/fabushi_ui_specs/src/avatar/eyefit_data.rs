@@ -1,7 +1,7 @@
 //! 3D spherical gaze basis, horizon culling/fade, 16 rest expressions, eye capsule paths,
 //! and `LazyLock` 12-angle x 8-step binary-search contour `decalage` (`BloubBot-RRilvzPQ.js:L142-L399, L750-L753, L1356-L1524, L1750-L1766`).
 
-use openbot_contracts::BloubExpression;
+use crate::contracts::BloubExpression;
 use serde::{Deserialize, Serialize};
 
 use super::silhouettes::{fmt_svg_num, radius_at_angle, Silhouette};

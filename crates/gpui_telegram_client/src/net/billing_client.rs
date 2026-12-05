@@ -50,19 +50,15 @@ pub struct PriorityLaneDispatcher {
 }
 
 impl Default for PriorityLaneDispatcher {
-    fn default() -> Self {
-        Self::new(DEFAULT_MAX_CONCURRENT_REQUESTS)
-    }
+    fn default() -> Self { Self::new(DEFAULT_MAX_CONCURRENT_REQUESTS) }
 }
 
 impl fmt::Debug for PriorityLaneDispatcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let g = self.state.lock();
         f.debug_struct("PriorityLaneDispatcher")
-            .field("in_flight", &g.in_flight)
-            .field("max_concurrent", &g.max_concurrent)
-            .field("pending_control", &g.router.control_len())
-            .field("pending_session", &g.router.session_len())
+            .field("in_flight", &g.in_flight).field("max_concurrent", &g.max_concurrent)
+            .field("pending_control", &g.router.control_len()).field("pending_session", &g.router.session_len())
             .finish()
     }
 }
@@ -78,21 +74,13 @@ impl PriorityLaneDispatcher {
         }
     }
 
-    pub fn max_concurrent(&self) -> usize {
-        self.state.lock().max_concurrent
-    }
+    pub fn max_concurrent(&self) -> usize { self.state.lock().max_concurrent }
 
-    pub fn in_flight(&self) -> usize {
-        self.state.lock().in_flight
-    }
+    pub fn in_flight(&self) -> usize { self.state.lock().in_flight }
 
-    pub fn pending_control(&self) -> usize {
-        self.state.lock().router.control_len()
-    }
+    pub fn pending_control(&self) -> usize { self.state.lock().router.control_len() }
 
-    pub fn pending_session(&self) -> usize {
-        self.state.lock().router.session_len()
-    }
+    pub fn pending_session(&self) -> usize { self.state.lock().router.session_len() }
 
     /// Acquires an execution slot on `lane`, waiting in `PriorityWriteRouter` if saturated.
     /// Cancellation-safe across drop before or immediately after permit handoff.
@@ -109,17 +97,11 @@ impl PriorityLaneDispatcher {
             }
         };
         if let Some(rx) = maybe_rx {
-            let mut pending = PendingPermitGuard {
-                state: self.state.clone(),
-                rx,
-                armed: true,
-            };
+            let mut pending = PendingPermitGuard { state: self.state.clone(), rx, armed: true, };
             let _ = (&mut pending.rx).await;
             pending.armed = false;
         }
-        PriorityLanePermit {
-            state: self.state.clone(),
-        }
+        PriorityLanePermit { state: self.state.clone(), }
     }
 }
 
@@ -131,32 +113,21 @@ struct PendingPermitGuard {
 
 impl Drop for PendingPermitGuard {
     fn drop(&mut self) {
-        if self.armed {
-            self.rx.close();
-            if self.rx.try_recv().is_ok() {
-                release_slot(&self.state);
-            }
-        }
+        if self.armed { self.rx.close(); if self.rx.try_recv().is_ok() { release_slot(&self.state); } }
     }
 }
 
-pub(crate) struct PriorityLanePermit {
-    state: Arc<Mutex<DispatcherState>>,
-}
+pub(crate) struct PriorityLanePermit { state: Arc<Mutex<DispatcherState>>, }
 
 impl Drop for PriorityLanePermit {
-    fn drop(&mut self) {
-        release_slot(&self.state);
-    }
+    fn drop(&mut self) { release_slot(&self.state); }
 }
 
 fn release_slot(state: &Arc<Mutex<DispatcherState>>) {
     let mut guard = state.lock();
     loop {
         if let Some(next) = guard.router.pop_next() {
-            if next.payload.send(()).is_ok() {
-                return;
-            }
+            if next.payload.send(()).is_ok() { return; }
         } else {
             guard.in_flight = guard.in_flight.saturating_sub(1);
             return;
@@ -180,7 +151,6 @@ impl ApiWireError {
     pub fn new(wire: WireError, api_code: Option<String>, status: Option<u16>) -> Self {
         Self { wire, api_code, status }
     }
-    pub fn wire_error(&self) -> &WireError { &self.wire }
     pub fn kind(&self) -> &WireKind { &self.wire.kind }
     pub fn api_code(&self) -> Option<&str> { self.api_code.as_deref() }
     pub fn status(&self) -> Option<u16> { self.status }
@@ -206,12 +176,8 @@ impl From<ApiWireError> for HttpClientError {
 
 pub(crate) fn parse_retry_after_ms(raw: &str, now_ms: i64) -> Option<u64> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(secs) = trimmed.parse::<u64>() {
-        return Some(secs.saturating_mul(1_000));
-    }
+    if trimmed.is_empty() { return None; }
+    if let Ok(secs) = trimmed.parse::<u64>() { return Some(secs.saturating_mul(1_000)); }
     if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
         return Some(dt.timestamp_millis().saturating_sub(now_ms).max(0) as u64);
     }
@@ -222,9 +188,7 @@ pub(crate) fn parse_retry_after_ms(raw: &str, now_ms: i64) -> Option<u64> {
 }
 
 pub(crate) fn extract_server_error_fields(body: &str) -> (Option<String>, Option<String>) {
-    let Ok(val) = serde_json::from_str::<Value>(body.trim()) else {
-        return (None, None);
-    };
+    let Ok(val) = serde_json::from_str::<Value>(body.trim()) else { return (None, None); };
     let code = val
         .get("error").and_then(|e| e.get("code")).and_then(Value::as_str)
         .or_else(|| val.get("error_detail").and_then(|e| e.get("code")).and_then(Value::as_str))
@@ -270,9 +234,7 @@ pub(crate) fn classify_and_build_error(
     retry_after_ms: Option<u64>,
 ) -> Option<ApiWireError> {
     let mut wire = classify_http_response(status, content_type, body, location)?;
-    if let Some(ms) = retry_after_ms {
-        wire = wire.with_retry_after(ms);
-    }
+    if let Some(ms) = retry_after_ms { wire = wire.with_retry_after(ms); }
     let (api_code, parsed_msg) = extract_server_error_fields(body);
     if matches!(wire.kind, WireKind::HttpStatus(_))
         && let Some(msg) = parsed_msg
@@ -479,12 +441,9 @@ pub struct UpsertByokProviderRequest {
 
 impl fmt::Debug for UpsertByokProviderRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UpsertByokProviderRequest")
-            .field("slug", &self.slug)
-            .field("provider_kind", &self.provider_kind)
-            .field("base_url", &self.base_url)
-            .field("has_api_key_secret", &self.api_key_secret.is_some())
-            .finish()
+        f.debug_struct("UpsertByokProviderRequest").field("slug", &self.slug)
+            .field("provider_kind", &self.provider_kind).field("base_url", &self.base_url)
+            .field("has_api_key_secret", &self.api_key_secret.is_some()).finish()
     }
 }
 
@@ -522,10 +481,8 @@ pub struct BillingClient {
 
 impl fmt::Debug for BillingClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BillingClient")
-            .field("base_url", &self.http.base_url)
-            .field("has_token", &self.token.is_some())
-            .field("workspace_id", &self.workspace_id)
+        f.debug_struct("BillingClient").field("base_url", &self.http.base_url)
+            .field("has_token", &self.token.is_some()).field("workspace_id", &self.workspace_id)
             .field("dispatcher", self.transport.dispatcher())
             .finish()
     }
@@ -550,16 +507,8 @@ impl BillingClient {
         client
     }
 
-    pub fn with_token(mut self, token: impl Into<String>) -> Self {
-        self.token = Some(token.into());
-        self
-    }
+    pub fn with_token(mut self, token: impl Into<String>) -> Self { self.token = Some(token.into()); self }
 
-    pub fn with_workspace_id(mut self, workspace_id: impl Into<String>) -> Self {
-        let trimmed = workspace_id.into().trim().to_string();
-        self.workspace_id = (!trimmed.is_empty()).then_some(trimmed);
-        self
-    }
 
     pub fn with_dispatcher(mut self, dispatcher: PriorityLaneDispatcher) -> Self {
         self.transport = self.transport.with_dispatcher(dispatcher);
@@ -617,9 +566,6 @@ impl BillingClient {
         self.send_json(WriteLane::Session("billing:portal".into()), Method::POST, "/api/v1/billing/portal", None::<&()>).await
     }
 
-    pub async fn verify_iap(&self, req: &VerifyIapRequest) -> Result<VerifyIapResponse, BillingClientError> {
-        self.send_json(WriteLane::Session("billing:iap_verify".into()), Method::POST, "/api/v1/billing/iap/verify", Some(req)).await
-    }
 
     pub async fn pay_subscription_with_credit(&self, req: &PaySubscriptionWithCreditRequest) -> Result<PayWithCreditResponse, BillingClientError> {
         self.send_json(WriteLane::Session("billing:pay_with_credit".into()), Method::POST, "/api/v1/billing/subscription/pay-with-credit", Some(req)).await
@@ -655,10 +601,6 @@ impl BillingClient {
         self.send_json(WriteLane::Session("billing:go_usage".into()), Method::GET, "/api/v1/inference/go/v1/usage", None::<&()>).await
     }
 
-    pub async fn export_usage_json(&self, days: u32) -> Result<UsageExportJsonResponse, BillingClientError> {
-        let path = format!("/api/v1/billing/usage/export?days={days}&format=json");
-        self.send_json(WriteLane::Session("billing:usage_export_json".into()), Method::GET, &path, None::<&()>).await
-    }
 
     pub async fn export_usage_csv(&self, days: u32) -> Result<String, BillingClientError> {
         let path = format!("/api/v1/billing/usage/export?days={days}&format=csv");

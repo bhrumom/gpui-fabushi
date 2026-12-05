@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{AsyncApp, Context, WeakEntity};
-use gpui_telegram_coding::{
+use crate::views::app_shell::local_coding_runtime::{
     probe_local_coding_providers, CodingHostRuntimeConfig, LocalCodingHostRuntime,
 };
 use gpui_telegram_proto::{CodingHostCommand, CodingHostEvent};

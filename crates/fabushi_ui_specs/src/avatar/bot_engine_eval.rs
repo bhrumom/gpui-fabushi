@@ -2,7 +2,7 @@
 
 use std::f64::consts::{PI, TAU};
 
-use openbot_contracts::{BloubParametricState, EngineShapeId};
+use crate::contracts::{BloubParametricState, EngineShapeId};
 
 use super::bot_engine_pose::*;
 use super::eyefit_data::{ComposedEyeTransform, ExpressionDef, EyeSpec, GazeAngles};

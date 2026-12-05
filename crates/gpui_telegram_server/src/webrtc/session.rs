@@ -31,25 +31,15 @@ impl ServerCallSession {
         }
     }
 
-    pub fn call_id(&self) -> &str {
-        &self.inner.call_id
-    }
+    pub fn call_id(&self) -> &str { &self.inner.call_id }
 
-    pub fn caller(&self) -> UserId {
-        self.inner.caller
-    }
+    pub fn caller(&self) -> UserId { self.inner.caller }
 
-    pub fn callee(&self) -> UserId {
-        self.inner.callee
-    }
+    pub fn callee(&self) -> UserId { self.inner.callee }
 
-    pub fn is_video(&self) -> bool {
-        self.inner.is_video
-    }
+    pub fn is_video(&self) -> bool { self.inner.is_video }
 
-    pub fn state(&self) -> CallState {
-        self.inner.state
-    }
+    pub fn state(&self) -> CallState { self.inner.state }
 
     /// Advances the FSM state, validating against illegal transitions.
     pub fn transition_to(&mut self, next_state: CallState) -> Result<()> {
@@ -65,10 +55,6 @@ impl ServerCallSession {
         Ok(())
     }
 
-    /// Checks if a user is either the caller or callee in this session.
-    pub fn is_participant(&self, user_id: UserId) -> bool {
-        self.inner.caller == user_id || self.inner.callee == user_id
-    }
 
     /// Returns the counterpart peer of the given participant.
     pub fn peer_of(&self, user_id: UserId) -> Result<UserId> {

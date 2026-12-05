@@ -50,25 +50,18 @@ use crate::routes::mcp_oauth::resolve_public_base_url;
 use crate::routes::{err_resp, map_telegram_err};
 use crate::server::{AppState, AuthBearer};
 
-fn build_http_client() -> reqwest::Client {
-    crate::security::ssrf::shared_http_client().clone()
-}
+fn build_http_client() -> reqwest::Client { crate::security::ssrf::shared_http_client().clone() }
 
 fn to_proto_tools(tools: &[McpDiscoveredTool]) -> Vec<MarketplaceToolSchemaDto> {
-    tools
-        .iter()
-        .map(|t| MarketplaceToolSchemaDto {
+    tools.iter().map(|t| MarketplaceToolSchemaDto {
             name: t.name.clone(),
             description: t.description.clone(),
             input_schema: t.input_schema.clone(),
-        })
-        .collect()
+        }).collect()
 }
 
 fn mcp_server_id_for_user_app(user_id: u64, app_id: &str) -> String {
-    let clean: String = app_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+    let clean: String = app_id.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
         .collect();
     format!("mkt_u{user_id}_{clean}")
 }
@@ -82,11 +75,7 @@ fn tool_risk_for_name(name: &str) -> ToolRiskLevel {
         || lower.contains("create")
         || lower.contains("update")
         || lower.contains("write")
-    {
-        ToolRiskLevel::Medium
-    } else {
-        ToolRiskLevel::ReadOnly
-    }
+    { ToolRiskLevel::Medium } else { ToolRiskLevel::ReadOnly }
 }
 
 /// Attempts to refresh an expiring GitHub App user token (`ghu_*`) in place using its stored
@@ -96,20 +85,12 @@ async fn try_refresh_github_token_in_place(
     client: &reqwest::Client,
     hydrated: &mut HydratedMarketplaceConnection,
 ) -> bool {
-    let Some(refresh_tok) = hydrated
-        .secret
-        .refresh_token
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-    else {
-        return false;
-    };
+    let Some(refresh_tok) = hydrated.secret.refresh_token.clone().filter(|s| !s.trim().is_empty())
+    else { return false; };
     let (client_id, _) = resolve_github_app_config();
     let client_secret = resolve_github_client_secret().unwrap_or_default();
-    let token_url = non_empty_env("GITHUB_OAUTH_TOKEN_URL")
-        .unwrap_or_else(|| GITHUB_ACCESS_TOKEN_URL.to_string());
-    match refresh_github_user_token_at(client, &token_url, &client_id, &client_secret, &refresh_tok)
-        .await
+    let token_url = non_empty_env("GITHUB_OAUTH_TOKEN_URL").unwrap_or_else(|| GITHUB_ACCESS_TOKEN_URL.to_string());
+    match refresh_github_user_token_at(client, &token_url, &client_id, &client_secret, &refresh_tok).await
     {
         Ok(refreshed) => {
             hydrated.secret.credential = refreshed.access_token;
@@ -131,14 +112,9 @@ async fn try_refresh_github_connection_and_persist(
     user_id: gpui_telegram_core::types::UserId,
     hydrated: &mut HydratedMarketplaceConnection,
 ) -> bool {
-    if !try_refresh_github_token_in_place(client, hydrated).await {
-        return false;
-    }
+    if !try_refresh_github_token_in_place(client, hydrated).await { return false; }
     let now_ms = Utc::now().timestamp_millis();
-    let server_id = hydrated
-        .dto
-        .mcp_server_id
-        .clone()
+    let server_id = hydrated.dto.mcp_server_id.clone()
         .unwrap_or_else(|| mcp_server_id_for_user_app(user_id.0, &hydrated.dto.app_id));
     if let Ok(dto) = db.upsert_marketplace_user_connection(
         user_id,
@@ -158,11 +134,7 @@ async fn try_refresh_github_connection_and_persist(
     ) {
         hydrated.dto = dto;
         sync_mcp_servers_db_row(db, user_id.0, &hydrated.dto, &server_id);
-        register_live_connection_in_mcp_registry_with_db(
-            mcp_registry,
-            Some(Arc::clone(db)),
-            hydrated,
-        );
+        register_live_connection_in_mcp_registry_with_db(mcp_registry, Some(Arc::clone(db)), hydrated);
     }
     true
 }
@@ -172,9 +144,7 @@ async fn try_refresh_github_connection_and_persist(
 pub fn register_live_connection_in_mcp_registry(
     mcp_registry: &Arc<RwLock<McpRegistry>>,
     conn: &HydratedMarketplaceConnection,
-) {
-    register_live_connection_in_mcp_registry_with_db(mcp_registry, None, conn);
-}
+) { register_live_connection_in_mcp_registry_with_db(mcp_registry, None, conn); }
 
 fn mark_connection_unhealthy_in_db_and_registry(
     db: &ServerDatabase,
@@ -186,12 +156,7 @@ fn mark_connection_unhealthy_in_db_and_registry(
     err_msg: &str,
 ) {
     let sanitized = redact_secrets(err_msg);
-    let _ = db.update_marketplace_user_connection_status(
-        user_id,
-        app_id,
-        next_status,
-        Some(&sanitized),
-    );
+    let _ = db.update_marketplace_user_connection_status(user_id, app_id, next_status, Some(&sanitized),);
     let (health_state, requires_reauth) =
         ConnectedIntegrationSummary::derive_health(next_status, Some(&sanitized));
     let recovery_hint = if requires_reauth {
@@ -220,90 +185,48 @@ pub fn register_live_connection_in_mcp_registry_with_db(
     db_opt: Option<Arc<ServerDatabase>>,
     conn: &HydratedMarketplaceConnection,
 ) {
-    let server_id = conn
-        .dto
-        .mcp_server_id
-        .clone()
+    let server_id = conn.dto.mcp_server_id.clone()
         .unwrap_or_else(|| mcp_server_id_for_user_app(conn.user_id, &conn.dto.app_id));
 
-    let Ok(mut reg) = mcp_registry.write() else {
-        return;
-    };
+    let Ok(mut reg) = mcp_registry.write() else { return; };
     reg.remove_by_server_id(&server_id);
-    if conn.dto.status.eq_ignore_ascii_case("disconnected") {
-        reg.remove_integration(&conn.dto.app_id);
-        return;
-    }
+    if conn.dto.status.eq_ignore_ascii_case("disconnected") { reg.remove_integration(&conn.dto.app_id); return; }
 
     let is_native = conn.dto.kind == "connector";
-    let connector_id = conn
-        .dto
-        .metadata
-        .get("connector_id")
-        .cloned()
-        .unwrap_or_else(|| {
-            conn.dto
-                .app_id
-                .strip_prefix("connector:")
-                .unwrap_or(&conn.dto.app_id)
-                .to_string()
-        });
+    let connector_id = conn.dto.metadata.get("connector_id").cloned()
+        .unwrap_or_else(|| { conn.dto.app_id.strip_prefix("connector:").unwrap_or(&conn.dto.app_id).to_string() });
     let (health_state, requires_reauth) = ConnectedIntegrationSummary::derive_health(
         &conn.dto.status,
         conn.dto.last_error.as_deref(),
     );
     let error_code = if requires_reauth || health_state != "healthy" {
-        let low = conn
-            .dto
-            .last_error
-            .as_deref()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let low = conn.dto.last_error.as_deref().unwrap_or("").to_ascii_lowercase();
         if low.contains("401")
             || low.contains("bad credentials")
             || low.contains("unauthorized")
             || low.contains("invalid_token")
-        {
-            Some("http_401_bad_credentials".to_string())
-        } else if low.contains("403")
+        { Some("http_401_bad_credentials".to_string()) } else if low.contains("403")
             || low.contains("forbidden")
             || low.contains("insufficient")
             || low.contains("scope")
-        {
-            Some("http_403_missing_scope".to_string())
-        } else {
-            Some(health_state.clone())
-        }
+        { Some("http_403_missing_scope".to_string()) } else { Some(health_state.clone()) }
     } else {
         None
     };
     let recovery_hint = if requires_reauth {
-        Some(format!(
-            "Open Marketplace > Apps > {} to refresh or re-authorize.",
-            conn.dto.name
-        ))
+        Some(format!("Open Marketplace > Apps > {} to refresh or re-authorize.", conn.dto.name))
     } else if health_state != "healthy" {
-        Some(format!(
-            "Open Marketplace > Apps > {} to inspect connection health and retry.",
-            conn.dto.name
-        ))
+        Some(format!("Open Marketplace > Apps > {} to inspect connection health and retry.", conn.dto.name))
     } else {
         None
     };
 
     let detail_summary = if connector_id.eq_ignore_ascii_case("github") {
-        conn.dto
-            .metadata
-            .get("github_repos_json")
-            .and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok())
-            .filter(|arr| !arr.is_empty())
-            .map(|arr| {
+        conn.dto.metadata.get("github_repos_json").and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok())
+            .filter(|arr| !arr.is_empty()).map(|arr| {
                 let total = arr.len();
-                let names: Vec<String> = arr
-                    .iter()
-                    .take(8)
-                    .filter_map(|r| r.get("full_name").and_then(Value::as_str).map(str::to_string))
-                    .collect();
+                let names: Vec<String> = arr.iter().take(8)
+                    .filter_map(|r| r.get("full_name").and_then(Value::as_str).map(str::to_string)).collect();
                 if total > names.len() {
                     format!("{total} authorized repos: {}, …", names.join(", "))
                 } else {
@@ -342,35 +265,24 @@ pub fn register_live_connection_in_mcp_registry_with_db(
     let endpoint = conn.dto.endpoint.clone().unwrap_or_default();
     let server_name = conn.dto.name.clone();
     let credential = conn.secret.credential.clone();
-    let headers: Vec<McpKeyValue> = conn
-        .secret
-        .headers
-        .iter()
-        .map(|h| McpKeyValue {
-            key: h.key.clone(),
-            value: h.value.clone(),
-        })
-        .collect();
+    let headers: Vec<McpKeyValue> = conn.secret.headers.iter()
+        .map(|h| McpKeyValue { key: h.key.clone(), value: h.value.clone(), }).collect();
     let metadata = conn.dto.metadata.clone();
 
     // Merge canonical native connector tools (e.g. all 16 GitHub tools) with persisted
     // discovered_tools so previously connected accounts automatically gain newly added tools
     // AND upgraded parameter schemas (such as pagination & compact flags) without reconnecting.
     let effective_tools = if is_native {
-        let mut merged: Vec<MarketplaceToolSchemaDto> = native_connector_tools(&connector_id)
-            .into_iter()
+        let mut merged: Vec<MarketplaceToolSchemaDto> = native_connector_tools(&connector_id).into_iter()
             .map(|canonical| MarketplaceToolSchemaDto {
                 name: canonical.name,
                 description: canonical.description,
                 input_schema: canonical.input_schema,
-            })
-            .collect();
+            }).collect();
         let mut seen: std::collections::HashSet<String> =
             merged.iter().map(|t| t.name.clone()).collect();
         for persisted in &conn.dto.discovered_tools {
-            if seen.insert(persisted.name.clone()) {
-                merged.push(persisted.clone());
-            }
+            if seen.insert(persisted.name.clone()) { merged.push(persisted.clone()); }
         }
         merged
     } else {
@@ -387,8 +299,7 @@ pub fn register_live_connection_in_mcp_registry_with_db(
             tool.description.clone(),
             schema_str,
             tool_risk_for_name(&tool.name),
-        )
-        .with_server_id(server_id.clone());
+        ).with_server_id(server_id.clone());
 
         if is_native {
             let cid = connector_id.clone();
@@ -410,16 +321,13 @@ pub fn register_live_connection_in_mcp_registry_with_db(
                 run_async_blocking(async move {
                     let client = build_http_client();
                     let mut live_hydrated = db_for_call.as_ref().and_then(|db| {
-                        db.get_marketplace_user_connection_with_secret(owner_uid, &app_id)
-                            .ok()
-                            .flatten()
+                        db.get_marketplace_user_connection_with_secret(owner_uid, &app_id).ok().flatten()
                     });
                     let (cred, meta) = match &live_hydrated {
                         Some(h) => (h.secret.credential.clone(), h.dto.metadata.clone()),
                         None => (fallback_cred, fallback_meta),
                     };
-                    match execute_native_connector_tool(&client, &cid, &cred, &meta, &tname, &args)
-                        .await
+                    match execute_native_connector_tool(&client, &cid, &cred, &meta, &tname, &args).await
                     {
                         Ok(val) => Ok(val),
                         Err(MarketplaceDriverError::Unauthorized(err_detail)) => {
@@ -431,8 +339,7 @@ pub fn register_live_connection_in_mcp_registry_with_db(
                                         &reg_for_call,
                                         owner_uid,
                                         h,
-                                    )
-                                    .await
+                                    ).await
                                     {
                                         return execute_native_connector_tool(
                                             &client,
@@ -441,9 +348,7 @@ pub fn register_live_connection_in_mcp_registry_with_db(
                                             &h.dto.metadata,
                                             &tname,
                                             &args,
-                                        )
-                                        .await
-                                        .map_err(|e| redact_secrets(&e.to_string()));
+                                        ).await.map_err(|e| redact_secrets(&e.to_string()));
                                     }
                                 }
                             }
@@ -491,19 +396,11 @@ pub fn register_live_connection_in_mcp_registry_with_db(
                 run_async_blocking(async move {
                     let client = build_http_client();
                     let (ep, hdrs) = match db_for_call.as_ref().and_then(|db| {
-                        db.get_marketplace_user_connection_with_secret(owner_uid, &app_id)
-                            .ok()
-                            .flatten()
+                        db.get_marketplace_user_connection_with_secret(owner_uid, &app_id).ok().flatten()
                     }) {
                         Some(h) => (
                             h.dto.endpoint.unwrap_or(fallback_ep),
-                            h.secret
-                                .headers
-                                .into_iter()
-                                .map(|kv| McpKeyValue {
-                                    key: kv.key,
-                                    value: kv.value,
-                                })
+                            h.secret.headers.into_iter().map(|kv| McpKeyValue { key: kv.key, value: kv.value, })
                                 .collect(),
                         ),
                         None => (fallback_ep, fallback_hdrs),
@@ -516,9 +413,7 @@ pub fn register_live_connection_in_mcp_registry_with_db(
                         &hdrs,
                         "tools/call",
                         json!({ "name": tname, "arguments": args_obj }),
-                    )
-                    .await
-                    .map_err(|(e, _)| redact_secrets(&e.to_string()))
+                    ).await.map_err(|(e, _)| redact_secrets(&e.to_string()))
                 })
             });
             reg.register_with_handler(def, handler);
@@ -558,18 +453,12 @@ where
             return tokio::task::block_in_place(|| handle.block_on(fut));
         }
         return std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
                 .map_err(|e| format!("Failed to construct runtime for MCP tool call: {e}"))?;
             rt.block_on(fut)
-        })
-        .join()
-        .map_err(|_| "MCP tool worker thread panicked".to_string())?;
+        }).join().map_err(|_| "MCP tool worker thread panicked".to_string())?;
     }
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
         .map_err(|e| format!("Failed to construct runtime for MCP tool call: {e}"))?;
     rt.block_on(fut)
 }
@@ -580,13 +469,9 @@ pub fn hydrate_marketplace_connections_into_mcp_registry(
     db: &Arc<ServerDatabase>,
     mcp_registry: &Arc<RwLock<McpRegistry>>,
 ) -> usize {
-    let Ok(rows) = db.list_all_marketplace_connections_with_secrets() else {
-        return 0;
-    };
+    let Ok(rows) = db.list_all_marketplace_connections_with_secrets() else { return 0; };
     let count = rows.len();
-    for conn in &rows {
-        register_live_connection_in_mcp_registry_with_db(mcp_registry, Some(Arc::clone(db)), conn);
-    }
+    for conn in &rows { register_live_connection_in_mcp_registry_with_db(mcp_registry, Some(Arc::clone(db)), conn); }
     count
 }
 
@@ -596,37 +481,22 @@ fn sync_mcp_servers_db_row(
     conn: &MarketplaceConnectionDto,
     server_id: &str,
 ) {
-    let defs: Vec<McpToolDefinition> = conn
-        .discovered_tools
-        .iter()
-        .map(|t| {
+    let defs: Vec<McpToolDefinition> = conn.discovered_tools.iter().map(|t| {
             McpToolDefinition::new(
                 t.name.clone(),
                 t.description.clone(),
                 serde_json::to_string(&t.input_schema).unwrap_or_else(|_| "{}".into()),
                 tool_risk_for_name(&t.name),
-            )
-            .with_server_id(server_id.to_string())
-        })
-        .collect();
+            ).with_server_id(server_id.to_string())
+        }).collect();
     let endpoint = conn.endpoint.as_deref().unwrap_or("");
     let tools_val = serde_json::to_value(&defs).unwrap_or_else(|_| json!([]));
-    let _ = db.upsert_mcp_server_for_user(
-        owner_user_id,
-        server_id,
-        &conn.name,
-        endpoint,
-        &conn.status,
-        &tools_val,
-    );
+    let _ = db.upsert_mcp_server_for_user(owner_user_id, server_id, &conn.name, endpoint, &conn.status, &tools_val);
 }
 
 /// `GET /api/v1/marketplace/catalog` — returns full server-published OpenBot Marketplace catalog
 /// from SQLite along with real install counts and the caller's live verified connections.
-pub async fn marketplace_catalog_get(
-    auth: AuthBearer,
-    State(state): State<Arc<AppState>>,
-) -> Response {
+pub async fn marketplace_catalog_get(auth: AuthBearer, State(state): State<Arc<AppState>>,) -> Response {
     let apps = match state.db.list_marketplace_apps(None, None) {
         Ok(list) => list,
         Err(err) => return map_telegram_err(err),
@@ -662,8 +532,7 @@ pub async fn marketplace_catalog_get(
             total_published_custom,
             synced_at_ms: Utc::now().timestamp_millis(),
         }),
-    )
-        .into_response()
+    ).into_response()
 }
 
 /// `GET /api/v1/marketplace/apps` — search/filter published connectors & MCP plugins in SQLite.
@@ -675,39 +544,23 @@ pub async fn marketplace_apps_list(
     let category = params.get("category").map(String::as_str);
     let q = params.get("q").map(String::as_str);
     match state.db.list_marketplace_apps(category, q) {
-        Ok(apps) => (
-            StatusCode::OK,
-            Json(json!({ "apps": apps, "total": apps.len() })),
-        )
-            .into_response(),
+        Ok(apps) => (StatusCode::OK, Json(json!({ "apps": apps, "total": apps.len() })),).into_response(),
         Err(err) => map_telegram_err(err),
     }
 }
 
 /// `POST /api/v1/marketplace/apps` — publishes a real new connector / MCP server into `marketplace_apps`.
-pub async fn marketplace_apps_publish(
-    auth: AuthBearer,
-    State(state): State<Arc<AppState>>,
-    body: Bytes,
-) -> Response {
+pub async fn marketplace_apps_publish(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let req: PublishMarketplaceAppRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
-            return err_resp(
-                StatusCode::BAD_REQUEST,
-                "invalid_json",
-                &format!("Malformed publish payload: {e}"),
-            );
+            return err_resp(StatusCode::BAD_REQUEST, "invalid_json", &format!("Malformed publish payload: {e}"),);
         }
     };
 
     if req.verify_before_publish && req.transport.eq_ignore_ascii_case("http") {
         let Some(ref target_url) = req.url else {
-            return err_resp(
-                StatusCode::BAD_REQUEST,
-                "missing_url",
-                "HTTP MCP connector requires a valid url.",
-            );
+            return err_resp(StatusCode::BAD_REQUEST, "missing_url", "HTTP MCP connector requires a valid url.");
         };
         let client = build_http_client();
         let probe = probe_http_mcp_endpoint(&client, "publish-probe", &req.name, target_url, &[]).await;
@@ -715,45 +568,24 @@ pub async fn marketplace_apps_publish(
             return err_resp(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "mcp_unreachable",
-                probe
-                    .error
-                    .as_deref()
+                probe.error.as_deref()
                     .unwrap_or("Failed to reach MCP server endpoint during pre-publish verification."),
             );
         }
     }
 
-    let creator_name = state
-        .db
-        .get_user(auth.user_id)
-        .ok()
-        .flatten()
-        .map(|u| {
-            u.username
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(u.first_name)
-        })
+    let creator_name = state.db.get_user(auth.user_id).ok().flatten()
+        .map(|u| { u.username.filter(|s| !s.trim().is_empty()).unwrap_or(u.first_name) })
         .unwrap_or_else(|| format!("user_{}", auth.user_id.0));
 
-    match state
-        .db
-        .publish_custom_marketplace_app(auth.user_id, &creator_name, &req)
-    {
-        Ok(listing) => (StatusCode::CREATED, Json(listing)).into_response(),
-        Err(err) => map_telegram_err(err),
-    }
+    match state.db.publish_custom_marketplace_app(auth.user_id, &creator_name, &req)
+    { Ok(listing) => (StatusCode::CREATED, Json(listing)).into_response(), Err(err) => map_telegram_err(err), }
 }
 
 /// `GET /api/v1/marketplace/connections` — lists caller's real connections from SQLite.
-pub async fn marketplace_connections_list(
-    auth: AuthBearer,
-    State(state): State<Arc<AppState>>,
-) -> Response {
+pub async fn marketplace_connections_list(auth: AuthBearer, State(state): State<Arc<AppState>>,) -> Response {
     match state.db.list_marketplace_user_connections(auth.user_id) {
-        Ok(connections) => (
-            StatusCode::OK,
-            Json(json!({ "connections": connections, "total": connections.len() })),
-        )
+        Ok(connections) => (StatusCode::OK, Json(json!({ "connections": connections, "total": connections.len() })),)
             .into_response(),
         Err(err) => map_telegram_err(err),
     }
@@ -770,53 +602,27 @@ pub async fn marketplace_connections_connect(
     let req: ConnectMarketplaceAppRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
-            return err_resp(
-                StatusCode::BAD_REQUEST,
-                "invalid_json",
-                &format!("Malformed connect payload: {e}"),
-            );
+            return err_resp(StatusCode::BAD_REQUEST, "invalid_json", &format!("Malformed connect payload: {e}"),);
         }
     };
 
     let app_id = req.app_id.trim();
-    if app_id.is_empty() {
-        return err_resp(StatusCode::BAD_REQUEST, "missing_app_id", "app_id is required.");
-    }
+    if app_id.is_empty() { return err_resp(StatusCode::BAD_REQUEST, "missing_app_id", "app_id is required."); }
 
-    let listing = state
-        .db
-        .get_marketplace_app(app_id)
-        .ok()
-        .flatten()
-        .or_else(|| {
-            req.slug
-                .as_deref()
-                .and_then(|s| state.db.get_marketplace_app(s).ok().flatten())
-        });
+    let listing = state.db.get_marketplace_app(app_id).ok().flatten()
+        .or_else(|| { req.slug.as_deref().and_then(|s| state.db.get_marketplace_app(s).ok().flatten()) });
 
-    let effective_kind = req
-        .kind
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| listing.as_ref().map(|l| l.kind.as_str()))
-        .unwrap_or(if app_id.starts_with("connector:") {
+    let effective_kind = req.kind.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        .or_else(|| listing.as_ref().map(|l| l.kind.as_str())).unwrap_or(if app_id.starts_with("connector:") {
             "connector"
         } else if app_id.starts_with("custom:") {
             "custom"
         } else {
             "plugin"
-        })
-        .to_string();
+        }).to_string();
 
-    let effective_name = req
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| listing.as_ref().map(|l| l.name.as_str()))
-        .unwrap_or(app_id)
-        .to_string();
+    let effective_name = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        .or_else(|| listing.as_ref().map(|l| l.name.as_str())).unwrap_or(app_id).to_string();
 
     let server_id = mcp_server_id_for_user_app(auth.user_id.0, app_id);
     let client = build_http_client();
@@ -824,24 +630,16 @@ pub async fn marketplace_connections_connect(
 
     // Branch A: Native OpenBot Connector (`Slack`, `Discord`, `Telegram`, `WhatsApp`, `GitHub`, `X`, Vault CLIs)
     if effective_kind == "connector" {
-        let connector_id = app_id
-            .strip_prefix("connector:")
-            .or(req.slug.as_deref())
-            .unwrap_or(app_id)
+        let connector_id = app_id.strip_prefix("connector:").or(req.slug.as_deref()).unwrap_or(app_id)
             .to_ascii_lowercase();
-        let is_local_vault_cli = matches!(
-            connector_id.as_str(),
-            "onepassword" | "bitwarden" | "protonpass"
-        );
+        let is_local_vault_cli = matches!(connector_id.as_str(), "onepassword" | "bitwarden" | "protonpass");
 
         let (verified_account, status, endpoint, tools_proto, out_meta, verified_at_ms) =
             if is_local_vault_cli && !req.verify_live && !req.local_discovered_tools.is_empty() {
                 let mut m = req.metadata.clone();
                 m.insert("connector_id".into(), connector_id.clone());
                 (
-                    req.account_label
-                        .clone()
-                        .unwrap_or_else(|| effective_name.clone()),
+                    req.account_label.clone().unwrap_or_else(|| effective_name.clone()),
                     "connected".to_string(),
                     format!("cli://{connector_id}"),
                     req.local_discovered_tools.clone(),
@@ -855,8 +653,7 @@ pub async fn marketplace_connections_connect(
                     req.account_label.as_deref().unwrap_or(""),
                     req.credential.as_deref(),
                     &req.metadata,
-                )
-                .await
+                ).await
                 {
                     Ok(v) => (
                         v.verified_account,
@@ -876,17 +673,9 @@ pub async fn marketplace_connections_connect(
                 }
             };
 
-        let existing_refresh_token = state
-            .db
-            .get_marketplace_user_connection_with_secret(auth.user_id, app_id)
-            .ok()
-            .flatten()
-            .and_then(|prev| prev.secret.refresh_token)
-            .filter(|s| !s.trim().is_empty());
-        let effective_refresh_token = req
-            .refresh_token
-            .clone()
-            .filter(|s| !s.trim().is_empty())
+        let existing_refresh_token = state.db.get_marketplace_user_connection_with_secret(auth.user_id, app_id).ok()
+            .flatten().and_then(|prev| prev.secret.refresh_token).filter(|s| !s.trim().is_empty());
+        let effective_refresh_token = req.refresh_token.clone().filter(|s| !s.trim().is_empty())
             .or(existing_refresh_token);
 
         let secret = StoredConnectorSecret {
@@ -913,23 +702,13 @@ pub async fn marketplace_connections_connect(
             &tools_proto,
             None,
             verified_at_ms,
-        ) {
-            Ok(d) => d,
-            Err(err) => return map_telegram_err(err),
-        };
-        let install_count = state
-            .db
-            .increment_marketplace_app_installs(app_id)
-            .unwrap_or(0);
+        ) { Ok(d) => d, Err(err) => return map_telegram_err(err), };
+        let install_count = state.db.increment_marketplace_app_installs(app_id).unwrap_or(0);
         sync_mcp_servers_db_row(&state.db, auth.user_id.0, &dto, &server_id);
         register_live_connection_in_mcp_registry_with_db(
             &state.mcp_registry,
             Some(Arc::clone(&state.db)),
-            &HydratedMarketplaceConnection {
-                user_id: auth.user_id.0,
-                dto: dto.clone(),
-                secret,
-            },
+            &HydratedMarketplaceConnection { user_id: auth.user_id.0, dto: dto.clone(), secret, },
         );
         return (
             StatusCode::OK,
@@ -940,33 +719,19 @@ pub async fn marketplace_connections_connect(
                 www_authenticate: None,
                 local_access_token: None,
             }),
-        )
-            .into_response();
+        ).into_response();
     }
 
     // Branch B: Upstream Fabushi MCP Plugin, User-Published Connector, or Custom STDIO/HTTP MCP Server
-    let effective_transport = req
-        .transport
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| listing.as_ref().map(|l| l.transport.as_str()))
-        .unwrap_or("http")
-        .to_ascii_lowercase();
+    let effective_transport = req.transport.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        .or_else(|| listing.as_ref().map(|l| l.transport.as_str())).unwrap_or("http").to_ascii_lowercase();
 
     let mut headers: Vec<MarketplaceEnvPairDto> = req.headers.clone();
-    let mut env_pairs: Vec<MarketplaceEnvPairDto> = listing
-        .as_ref()
-        .map(|l| l.env.clone())
-        .unwrap_or_default();
+    let mut env_pairs: Vec<MarketplaceEnvPairDto> = listing.as_ref().map(|l| l.env.clone()).unwrap_or_default();
 
     if let Some(ref l) = listing {
         for field in &l.auth_fields {
-            let val = req
-                .auth_values
-                .get(&field.id)
-                .map(|s| s.trim())
-                .unwrap_or("");
+            let val = req.auth_values.get(&field.id).map(|s| s.trim()).unwrap_or("");
             if val.is_empty() && !field.optional && req.verify_live {
                 return err_resp(
                     StatusCode::BAD_REQUEST,
@@ -974,32 +739,20 @@ pub async fn marketplace_connections_connect(
                     &format!("Missing required credential field '{}'.", field.label),
                 );
             }
-            if val.is_empty() {
-                continue;
-            }
+            if val.is_empty() { continue; }
             let full_val = match &field.prefix {
                 Some(pref) if !val.starts_with(pref) => format!("{pref}{val}"),
                 _ => val.to_string(),
             };
             if let Some(ref hdr) = field.header {
-                headers.push(MarketplaceEnvPairDto {
-                    key: hdr.clone(),
-                    value: full_val,
-                });
+                headers.push(MarketplaceEnvPairDto { key: hdr.clone(), value: full_val, });
             } else if let Some(ref env_k) = field.env {
-                env_pairs.push(MarketplaceEnvPairDto {
-                    key: env_k.clone(),
-                    value: full_val,
-                });
+                env_pairs.push(MarketplaceEnvPairDto { key: env_k.clone(), value: full_val, });
             }
         }
     }
 
-    if let Some(tok) = req
-        .auth_values
-        .get("oauth_token")
-        .or(req.credential.as_ref())
-        .map(|s| s.trim())
+    if let Some(tok) = req.auth_values.get("oauth_token").or(req.credential.as_ref()).map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
         if !headers.iter().any(|h| h.key.eq_ignore_ascii_case("authorization")) {
@@ -1014,14 +767,8 @@ pub async fn marketplace_connections_connect(
         }
     }
 
-    let endpoint = req
-        .override_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| listing.as_ref().and_then(|l| l.url.clone()))
-        .or_else(|| req.command.clone())
+    let endpoint = req.override_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+        .or_else(|| listing.as_ref().and_then(|l| l.url.clone())).or_else(|| req.command.clone())
         .or_else(|| listing.as_ref().and_then(|l| l.command.clone()));
 
     let mut status = "connected".to_string();
@@ -1039,21 +786,9 @@ pub async fn marketplace_connections_connect(
                 "HTTP MCP plugin is missing its endpoint URL.",
             );
         };
-        let kv_headers: Vec<McpKeyValue> = headers
-            .iter()
-            .map(|h| McpKeyValue {
-                key: h.key.clone(),
-                value: h.value.clone(),
-            })
-            .collect();
-        let probe = probe_http_mcp_endpoint(
-            &client,
-            &server_id,
-            &effective_name,
-            target_url,
-            &kv_headers,
-        )
-        .await;
+        let kv_headers: Vec<McpKeyValue> = headers.iter()
+            .map(|h| McpKeyValue { key: h.key.clone(), value: h.value.clone(), }).collect();
+        let probe = probe_http_mcp_endpoint(&client, &server_id, &effective_name, target_url, &kv_headers).await;
         match probe.status.as_str() {
             "ready" => {
                 status = "connected".to_string();
@@ -1073,56 +808,35 @@ pub async fn marketplace_connections_connect(
                 return err_resp(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "mcp_auth_failed",
-                    probe
-                        .error
-                        .as_deref()
-                        .unwrap_or("MCP server rejected the supplied API key or token."),
+                    probe.error.as_deref().unwrap_or("MCP server rejected the supplied API key or token."),
                 );
             }
             _ => {
                 return err_resp(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "mcp_probe_failed",
-                    probe
-                        .error
-                        .as_deref()
-                        .unwrap_or("Failed to handshake with MCP server."),
+                    probe.error.as_deref().unwrap_or("Failed to handshake with MCP server."),
                 );
             }
         }
     }
 
-    let existing_mcp_refresh = state
-        .db
-        .get_marketplace_user_connection_with_secret(auth.user_id, app_id)
-        .ok()
-        .flatten()
-        .and_then(|prev| prev.secret.refresh_token)
-        .filter(|s| !s.trim().is_empty());
+    let existing_mcp_refresh = state.db.get_marketplace_user_connection_with_secret(auth.user_id, app_id).ok()
+        .flatten().and_then(|prev| prev.secret.refresh_token).filter(|s| !s.trim().is_empty());
     let secret = StoredConnectorSecret {
         credential: req.credential.clone().unwrap_or_default(),
         headers,
         env: env_pairs,
-        command: req
-            .command
-            .clone()
-            .or_else(|| listing.as_ref().and_then(|l| l.command.clone())),
+        command: req.command.clone().or_else(|| listing.as_ref().and_then(|l| l.command.clone())),
         args: if !req.args.is_empty() {
             req.args.clone()
         } else {
             listing.as_ref().map(|l| l.args.clone()).unwrap_or_default()
         },
-        refresh_token: req
-            .refresh_token
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or(existing_mcp_refresh),
+        refresh_token: req.refresh_token.clone().filter(|s| !s.trim().is_empty()).or(existing_mcp_refresh),
     };
 
-    let account_label = req
-        .account_label
-        .clone()
-        .or_else(|| endpoint.clone())
+    let account_label = req.account_label.clone().or_else(|| endpoint.clone())
         .or_else(|| Some(effective_name.clone()));
 
     let dto = match state.db.upsert_marketplace_user_connection(
@@ -1140,26 +854,16 @@ pub async fn marketplace_connections_connect(
         &discovered_tools,
         last_error.as_deref(),
         verified_at_ms,
-    ) {
-        Ok(d) => d,
-        Err(err) => return map_telegram_err(err),
-    };
+    ) { Ok(d) => d, Err(err) => return map_telegram_err(err), };
 
     let install_count = if status == "connected" {
         sync_mcp_servers_db_row(&state.db, auth.user_id.0, &dto, &server_id);
         register_live_connection_in_mcp_registry_with_db(
             &state.mcp_registry,
             Some(Arc::clone(&state.db)),
-            &HydratedMarketplaceConnection {
-                user_id: auth.user_id.0,
-                dto: dto.clone(),
-                secret,
-            },
+            &HydratedMarketplaceConnection { user_id: auth.user_id.0, dto: dto.clone(), secret, },
         );
-        state
-            .db
-            .increment_marketplace_app_installs(app_id)
-            .unwrap_or(0)
+        state.db.increment_marketplace_app_installs(app_id).unwrap_or(0)
     } else {
         listing.map(|l| l.install_count).unwrap_or(0)
     };
@@ -1173,8 +877,7 @@ pub async fn marketplace_connections_connect(
             www_authenticate,
             local_access_token: None,
         }),
-    )
-        .into_response()
+    ).into_response()
 }
 
 /// `POST /api/v1/marketplace/connections/{app_id}/probe` — live re-probes a stored connection.
@@ -1183,9 +886,7 @@ pub async fn marketplace_connection_probe(
     State(state): State<Arc<AppState>>,
     Path(app_id): Path<String>,
 ) -> Response {
-    let Some(mut hydrated) = (match state
-        .db
-        .get_marketplace_user_connection_with_secret(auth.user_id, &app_id)
+    let Some(mut hydrated) = (match state.db.get_marketplace_user_connection_with_secret(auth.user_id, &app_id)
     {
         Ok(v) => v,
         Err(err) => return map_telegram_err(err),
@@ -1195,18 +896,11 @@ pub async fn marketplace_connection_probe(
 
     let client = build_http_client();
     let now_ms = Utc::now().timestamp_millis();
-    let server_id = hydrated
-        .dto
-        .mcp_server_id
-        .clone()
+    let server_id = hydrated.dto.mcp_server_id.clone()
         .unwrap_or_else(|| mcp_server_id_for_user_app(auth.user_id.0, &app_id));
 
     if hydrated.dto.kind == "connector" {
-        let connector_id = hydrated
-            .dto
-            .metadata
-            .get("connector_id")
-            .cloned()
+        let connector_id = hydrated.dto.metadata.get("connector_id").cloned()
             .unwrap_or_else(|| app_id.strip_prefix("connector:").unwrap_or(&app_id).to_string());
         let mut verify_res = verify_native_connector(
             &client,
@@ -1214,8 +908,7 @@ pub async fn marketplace_connection_probe(
             hydrated.dto.account_label.as_deref().unwrap_or(""),
             (!hydrated.secret.credential.is_empty()).then_some(hydrated.secret.credential.as_str()),
             &hydrated.dto.metadata,
-        )
-        .await;
+        ).await;
         if verify_res.is_err() && connector_id == "github" {
             if try_refresh_github_token_in_place(&client, &mut hydrated).await {
                 verify_res = verify_native_connector(
@@ -1224,8 +917,7 @@ pub async fn marketplace_connection_probe(
                     hydrated.dto.account_label.as_deref().unwrap_or(""),
                     Some(hydrated.secret.credential.as_str()),
                     &hydrated.dto.metadata,
-                )
-                .await;
+                ).await;
             }
         }
         match verify_res {
@@ -1246,13 +938,9 @@ pub async fn marketplace_connection_probe(
                     &tools_proto,
                     None,
                     Some(now_ms),
-                ) {
-                    Ok(d) => d,
-                    Err(err) => return map_telegram_err(err),
-                };
+                ) { Ok(d) => d, Err(err) => return map_telegram_err(err), };
                 let synced_local_token = (connector_id == "github"
-                    && !hydrated.secret.credential.trim().is_empty())
-                .then(|| hydrated.secret.credential.clone());
+                    && !hydrated.secret.credential.trim().is_empty()).then(|| hydrated.secret.credential.clone());
                 sync_mcp_servers_db_row(&state.db, auth.user_id.0, &dto, &server_id);
                 register_live_connection_in_mcp_registry_with_db(
                     &state.mcp_registry,
@@ -1267,28 +955,18 @@ pub async fn marketplace_connection_probe(
                     StatusCode::OK,
                     Json(ConnectMarketplaceAppResponse {
                         connection: dto,
-                        install_count: state
-                            .db
-                            .get_marketplace_app(&app_id)
-                            .ok()
-                            .flatten()
-                            .map(|a| a.install_count)
+                        install_count: state.db.get_marketplace_app(&app_id).ok().flatten().map(|a| a.install_count)
                             .unwrap_or(0),
                         requires_oauth: false,
                         www_authenticate: None,
                         local_access_token: synced_local_token,
                     }),
-                )
-                    .into_response();
+                ).into_response();
             }
             Err(err) => {
                 let is_unauth = matches!(err, MarketplaceDriverError::Unauthorized(_));
                 let next_status = if is_unauth { "needs_reauth" } else { "error" };
-                let err_code = if is_unauth {
-                    Some("http_401_bad_credentials")
-                } else {
-                    Some("probe_failed")
-                };
+                let err_code = if is_unauth { Some("http_401_bad_credentials") } else { Some("probe_failed") };
                 let sanitized = redact_secrets(&err.to_string());
                 mark_connection_unhealthy_in_db_and_registry(
                     &state.db,
@@ -1314,33 +992,14 @@ pub async fn marketplace_connection_probe(
                 www_authenticate: None,
                 local_access_token: None,
             }),
-        )
-            .into_response();
+        ).into_response();
     }
 
     let endpoint = hydrated.dto.endpoint.as_deref().unwrap_or("");
-    let kv_headers: Vec<McpKeyValue> = hydrated
-        .secret
-        .headers
-        .iter()
-        .map(|h| McpKeyValue {
-            key: h.key.clone(),
-            value: h.value.clone(),
-        })
-        .collect();
-    let probe = probe_http_mcp_endpoint(
-        &client,
-        &server_id,
-        &hydrated.dto.name,
-        endpoint,
-        &kv_headers,
-    )
-    .await;
-    let next_status = if probe.status == "ready" {
-        "connected"
-    } else {
-        probe.status.as_str()
-    };
+    let kv_headers: Vec<McpKeyValue> = hydrated.secret.headers.iter()
+        .map(|h| McpKeyValue { key: h.key.clone(), value: h.value.clone(), }).collect();
+    let probe = probe_http_mcp_endpoint(&client, &server_id, &hydrated.dto.name, endpoint, &kv_headers).await;
+    let next_status = if probe.status == "ready" { "connected" } else { probe.status.as_str() };
     let tools_proto = to_proto_tools(&probe.tool_defs);
     let verified_at = (next_status == "connected").then_some(now_ms);
     let dto = match state.db.upsert_marketplace_user_connection(
@@ -1358,38 +1017,24 @@ pub async fn marketplace_connection_probe(
         &tools_proto,
         probe.error.as_deref(),
         verified_at,
-    ) {
-        Ok(d) => d,
-        Err(err) => return map_telegram_err(err),
-    };
+    ) { Ok(d) => d, Err(err) => return map_telegram_err(err), };
     sync_mcp_servers_db_row(&state.db, auth.user_id.0, &dto, &server_id);
     register_live_connection_in_mcp_registry_with_db(
         &state.mcp_registry,
         Some(Arc::clone(&state.db)),
-        &HydratedMarketplaceConnection {
-            user_id: auth.user_id.0,
-            dto: dto.clone(),
-            secret: hydrated.secret,
-        },
+        &HydratedMarketplaceConnection { user_id: auth.user_id.0, dto: dto.clone(), secret: hydrated.secret, },
     );
 
     (
         StatusCode::OK,
         Json(ConnectMarketplaceAppResponse {
             connection: dto,
-            install_count: state
-                .db
-                .get_marketplace_app(&app_id)
-                .ok()
-                .flatten()
-                .map(|a| a.install_count)
-                .unwrap_or(0),
+            install_count: state.db.get_marketplace_app(&app_id).ok().flatten().map(|a| a.install_count).unwrap_or(0),
             requires_oauth: probe.status == "needs_sign_in",
             www_authenticate: probe.www_authenticate,
             local_access_token: None,
         }),
-    )
-        .into_response()
+    ).into_response()
 }
 
 /// `POST /api/v1/marketplace/connections/{app_id}/call` — executes a real live tool call against
@@ -1404,16 +1049,10 @@ pub async fn marketplace_connection_call(
     let req: CallMarketplaceToolRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
-            return err_resp(
-                StatusCode::BAD_REQUEST,
-                "invalid_json",
-                &format!("Malformed tool call payload: {e}"),
-            );
+            return err_resp(StatusCode::BAD_REQUEST, "invalid_json", &format!("Malformed tool call payload: {e}"),);
         }
     };
-    let Some(mut hydrated) = (match state
-        .db
-        .get_marketplace_user_connection_with_secret(auth.user_id, &app_id)
+    let Some(mut hydrated) = (match state.db.get_marketplace_user_connection_with_secret(auth.user_id, &app_id)
     {
         Ok(v) => v,
         Err(err) => return map_telegram_err(err),
@@ -1423,11 +1062,7 @@ pub async fn marketplace_connection_call(
 
     let client = build_http_client();
     let res = if hydrated.dto.kind == "connector" {
-        let connector_id = hydrated
-            .dto
-            .metadata
-            .get("connector_id")
-            .cloned()
+        let connector_id = hydrated.dto.metadata.get("connector_id").cloned()
             .unwrap_or_else(|| app_id.strip_prefix("connector:").unwrap_or(&app_id).to_string());
         match execute_native_connector_tool(
             &client,
@@ -1436,8 +1071,7 @@ pub async fn marketplace_connection_call(
             &hydrated.dto.metadata,
             &req.tool_name,
             &req.arguments,
-        )
-        .await
+        ).await
         {
             Ok(val) => Ok(val),
             Err(MarketplaceDriverError::Unauthorized(err_detail)) => {
@@ -1448,8 +1082,7 @@ pub async fn marketplace_connection_call(
                         &state.mcp_registry,
                         auth.user_id,
                         &mut hydrated,
-                    )
-                    .await
+                    ).await
                 {
                     execute_native_connector_tool(
                         &client,
@@ -1458,9 +1091,7 @@ pub async fn marketplace_connection_call(
                         &hydrated.dto.metadata,
                         &req.tool_name,
                         &req.arguments,
-                    )
-                    .await
-                    .map_err(|e| redact_secrets(&e.to_string()))
+                    ).await.map_err(|e| redact_secrets(&e.to_string()))
                 } else {
                     let msg = if connector_id == "github" {
                         "GitHub API HTTP 401: Bad credentials. Reconnect or click Refresh in Marketplace > Apps > GitHub."
@@ -1484,20 +1115,9 @@ pub async fn marketplace_connection_call(
         }
     } else if hydrated.dto.transport.eq_ignore_ascii_case("http") {
         let ep = hydrated.dto.endpoint.as_deref().unwrap_or("");
-        let kv_headers: Vec<McpKeyValue> = hydrated
-            .secret
-            .headers
-            .iter()
-            .map(|h| McpKeyValue {
-                key: h.key.clone(),
-                value: h.value.clone(),
-            })
-            .collect();
-        let args_obj = if req.arguments.is_object() {
-            req.arguments.clone()
-        } else {
-            json!({})
-        };
+        let kv_headers: Vec<McpKeyValue> = hydrated.secret.headers.iter()
+            .map(|h| McpKeyValue { key: h.key.clone(), value: h.value.clone(), }).collect();
+        let args_obj = if req.arguments.is_object() { req.arguments.clone() } else { json!({}) };
         call_http_mcp_endpoint_jsonrpc(
             &client,
             &hydrated.dto.name,
@@ -1505,9 +1125,7 @@ pub async fn marketplace_connection_call(
             &kv_headers,
             "tools/call",
             json!({ "name": req.tool_name, "arguments": args_obj }),
-        )
-        .await
-        .map_err(|(e, _)| redact_secrets(&e.to_string()))
+        ).await.map_err(|(e, _)| redact_secrets(&e.to_string()))
     } else {
         Err("Local STDIO MCP servers execute directly on the user's desktop client.".to_string())
     };
@@ -1515,14 +1133,8 @@ pub async fn marketplace_connection_call(
     match res {
         Ok(val) => (
             StatusCode::OK,
-            Json(CallMarketplaceToolResponse {
-                app_id,
-                tool_name: req.tool_name,
-                is_error: false,
-                result: val,
-            }),
-        )
-            .into_response(),
+            Json(CallMarketplaceToolResponse { app_id, tool_name: req.tool_name, is_error: false, result: val, }),
+        ).into_response(),
         Err(err_msg) => (
             StatusCode::OK,
             Json(CallMarketplaceToolResponse {
@@ -1531,8 +1143,7 @@ pub async fn marketplace_connection_call(
                 is_error: true,
                 result: json!({ "error": err_msg }),
             }),
-        )
-            .into_response(),
+        ).into_response(),
     }
 }
 
@@ -1542,15 +1153,11 @@ pub async fn marketplace_connection_disconnect(
     State(state): State<Arc<AppState>>,
     Path(app_id): Path<String>,
 ) -> Response {
-    match state
-        .db
-        .delete_marketplace_user_connection(auth.user_id, &app_id)
+    match state.db.delete_marketplace_user_connection(auth.user_id, &app_id)
     {
         Ok(Some(mcp_server_id)) => {
             if !mcp_server_id.is_empty() {
-                let _ = state
-                    .db
-                    .delete_mcp_server_for_user(auth.user_id.0, &mcp_server_id);
+                let _ = state.db.delete_mcp_server_for_user(auth.user_id.0, &mcp_server_id);
                 if let Ok(mut reg) = state.mcp_registry.write() {
                     reg.remove_by_server_id(&mcp_server_id);
                     reg.remove_integration(&app_id);
@@ -1558,17 +1165,9 @@ pub async fn marketplace_connection_disconnect(
             } else if let Ok(mut reg) = state.mcp_registry.write() {
                 reg.remove_integration(&app_id);
             }
-            (
-                StatusCode::OK,
-                Json(json!({ "disconnected": true, "appId": app_id })),
-            )
-                .into_response()
+            (StatusCode::OK, Json(json!({ "disconnected": true, "appId": app_id }))).into_response()
         }
-        Ok(None) => (
-            StatusCode::OK,
-            Json(json!({ "disconnected": false, "appId": app_id })),
-        )
-            .into_response(),
+        Ok(None) => (StatusCode::OK, Json(json!({ "disconnected": false, "appId": app_id }))).into_response(),
         Err(err) => map_telegram_err(err),
     }
 }
@@ -1580,13 +1179,7 @@ pub async fn marketplace_agent_install(
     Path(slug): Path<String>,
 ) -> Response {
     match state.db.increment_marketplace_agent_installs(&slug) {
-        Ok(install_count) => (
-            StatusCode::OK,
-            Json(MarketplaceInstallResponse {
-                slug,
-                install_count,
-            }),
-        )
+        Ok(install_count) => (StatusCode::OK, Json(MarketplaceInstallResponse { slug, install_count, }))
             .into_response(),
         Err(err) => map_telegram_err(err),
     }
@@ -1599,13 +1192,7 @@ pub async fn marketplace_skill_install(
     Path(slug): Path<String>,
 ) -> Response {
     match state.db.increment_marketplace_skill_installs(&slug) {
-        Ok(install_count) => (
-            StatusCode::OK,
-            Json(MarketplaceInstallResponse {
-                slug,
-                install_count,
-            }),
-        )
+        Ok(install_count) => (StatusCode::OK, Json(MarketplaceInstallResponse { slug, install_count, }))
             .into_response(),
         Err(err) => map_telegram_err(err),
     }
@@ -1644,9 +1231,7 @@ pub struct MarketplaceOAuthBroker {
 }
 
 impl MarketplaceOAuthBroker {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub fn new() -> Self { Self::default() }
 
     pub fn insert(&self, attempt: PendingConnectorOAuthAttempt) {
         let now_ms = Utc::now().timestamp_millis();
@@ -1661,12 +1246,7 @@ impl MarketplaceOAuthBroker {
         guard.get(attempt_id).cloned()
     }
 
-    pub fn mark_connected(
-        &self,
-        attempt_id: &str,
-        connection: MarketplaceConnectionDto,
-        install_count: u64,
-    ) {
+    pub fn mark_connected(&self, attempt_id: &str, connection: MarketplaceConnectionDto, install_count: u64) {
         self.mark_connected_with_token(attempt_id, connection, install_count, None);
     }
 
@@ -1699,22 +1279,14 @@ impl MarketplaceOAuthBroker {
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    std::env::var(name).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 fn sanitize_loopback_return_url(raw: Option<&str>) -> Option<String> {
     let url_str = raw?.trim();
     let parsed = url::Url::parse(url_str).ok()?;
-    if parsed.scheme() != "http" {
-        return None;
-    }
-    match parsed.host_str() {
-        Some("127.0.0.1") | Some("localhost") => Some(parsed.to_string()),
-        _ => None,
-    }
+    if parsed.scheme() != "http" { return None; }
+    match parsed.host_str() { Some("127.0.0.1") | Some("localhost") => Some(parsed.to_string()), _ => None, }
 }
 
 fn html_escape(input: &str) -> String {
@@ -1778,10 +1350,7 @@ fn render_oauth_result_html(title: &str, subtitle: &str, is_ok: bool) -> Html<St
 /// `GET /oauth/mcp-client.json` — serves the OAuth 2.1 Client ID Metadata Document (CIMD)
 /// for Fabushi desktop MCP OAuth (`draft-ietf-oauth-client-id-metadata-document-00`), matching
 /// OpenBot's `https://openbot.run/oauth/mcp-client.json`.
-pub async fn marketplace_mcp_client_metadata(
-    headers: HeaderMap,
-    State(state): State<Arc<AppState>>,
-) -> Response {
+pub async fn marketplace_mcp_client_metadata(headers: HeaderMap, State(state): State<Arc<AppState>>,) -> Response {
     let base_url = resolve_public_base_url(&headers, &state);
     let client_id = non_empty_env("MCP_CLIENT_METADATA_URL")
         .unwrap_or_else(|| format!("{base_url}/oauth/mcp-client.json"));
@@ -1800,8 +1369,7 @@ pub async fn marketplace_mcp_client_metadata(
             "token_endpoint_auth_method": "none",
             "application_type": "native"
         })),
-    )
-        .into_response()
+    ).into_response()
 }
 
 /// `GET /oauth/mcp-callback` — relays browser OAuth callbacks to the local desktop loopback listener
@@ -1811,15 +1379,7 @@ pub async fn marketplace_mcp_oauth_callback_relay(RawQuery(raw_query): RawQuery)
     if let Some(q) = raw_query.filter(|s| !s.trim().is_empty()) {
         return Redirect::temporary(&format!("{loopback}?{q}")).into_response();
     }
-    (
-        StatusCode::OK,
-        render_oauth_result_html(
-            "授权已返回",
-            "如果桌面客户端未自动接管，请返回 Fabushi 继续操作。",
-            true,
-        ),
-    )
-        .into_response()
+    (StatusCode::OK, render_oauth_result_html("授权已返回", "如果桌面客户端未自动接管，请返回 Fabushi 继续操作。", true)).into_response()
 }
 
 /// `GET /api/v1/marketplace/oauth/config` — exposes live OAuth/Device-Flow capabilities configured
@@ -1837,8 +1397,7 @@ pub async fn marketplace_oauth_config_get(
     let discord_oauth_enabled = non_empty_env("DISCORD_CLIENT_ID").is_some()
         && non_empty_env("DISCORD_CLIENT_SECRET").is_some();
     let telegram_bot_username = if non_empty_env("TELEGRAM_CONNECTOR_BOT_TOKEN").is_some() {
-        non_empty_env("TELEGRAM_CONNECTOR_BOT_USERNAME")
-            .map(|u| u.trim_start_matches('@').to_string())
+        non_empty_env("TELEGRAM_CONNECTOR_BOT_USERNAME").map(|u| u.trim_start_matches('@').to_string())
             .filter(|u| !u.is_empty())
     } else {
         None
@@ -1864,8 +1423,7 @@ pub async fn marketplace_oauth_config_get(
             mcp_client_metadata_url,
             public_base_url,
         }),
-    )
-        .into_response()
+    ).into_response()
 }
 
 /// `POST /api/v1/marketplace/oauth/{connector}/start` — initiates a real browser OAuth redirect
@@ -1913,15 +1471,10 @@ pub async fn marketplace_connector_oauth_start(
             let custom_pair = match (
                 req.custom_client_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                 req.custom_client_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            ) {
-                (Some(id), Some(sec)) => Some((id.to_string(), sec.to_string())),
-                _ => None,
-            };
+            ) { (Some(id), Some(sec)) => Some((id.to_string(), sec.to_string())), _ => None, };
             let Some((client_id, client_secret)) = custom_pair.or_else(|| {
                 let sec = resolve_github_client_secret()?;
-                if default_client_id.is_empty() {
-                    return None;
-                }
+                if default_client_id.is_empty() { return None; }
                 Some((default_client_id, sec))
             }) else {
                 return err_resp(
@@ -1951,9 +1504,7 @@ pub async fn marketplace_connector_oauth_start(
                 &attempt_id,
                 Some(&pkce.code_challenge),
             );
-            state
-                .marketplace_oauth_broker
-                .insert(PendingConnectorOAuthAttempt {
+            state.marketplace_oauth_broker.insert(PendingConnectorOAuthAttempt {
                     attempt_id: attempt_id.clone(),
                     user_id: auth.user_id,
                     connector_id: "github".into(),
@@ -1982,22 +1533,15 @@ pub async fn marketplace_connector_oauth_start(
                     bot_username: None,
                     pair_code: None,
                 }),
-            )
-                .into_response()
+            ).into_response()
         }
         "slack" => {
             let custom_pair = match (
                 req.custom_client_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                 req.custom_client_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            ) {
-                (Some(id), Some(sec)) => Some((id.to_string(), sec.to_string())),
-                _ => None,
-            };
+            ) { (Some(id), Some(sec)) => Some((id.to_string(), sec.to_string())), _ => None, };
             let Some((client_id, client_secret)) = custom_pair.or_else(|| {
-                Some((
-                    non_empty_env("SLACK_CLIENT_ID")?,
-                    non_empty_env("SLACK_CLIENT_SECRET")?,
-                ))
+                Some((non_empty_env("SLACK_CLIENT_ID")?, non_empty_env("SLACK_CLIENT_SECRET")?,))
             }) else {
                 return err_resp(
                     StatusCode::BAD_REQUEST,
@@ -2009,9 +1553,7 @@ pub async fn marketplace_connector_oauth_start(
                 format!("{oauth_public_base_url}/api/v1/marketplace/oauth/slack/callback");
             let authorize_url =
                 build_slack_oauth_authorize_url(&client_id, &redirect_uri, &attempt_id);
-            state
-                .marketplace_oauth_broker
-                .insert(PendingConnectorOAuthAttempt {
+            state.marketplace_oauth_broker.insert(PendingConnectorOAuthAttempt {
                     attempt_id: attempt_id.clone(),
                     user_id: auth.user_id,
                     connector_id: "slack".into(),
@@ -2040,22 +1582,15 @@ pub async fn marketplace_connector_oauth_start(
                     bot_username: None,
                     pair_code: None,
                 }),
-            )
-                .into_response()
+            ).into_response()
         }
         "discord" => {
             let custom_pair = match (
                 req.custom_client_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                 req.custom_client_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            ) {
-                (Some(id), Some(sec)) => Some((id.to_string(), sec.to_string())),
-                _ => None,
-            };
+            ) { (Some(id), Some(sec)) => Some((id.to_string(), sec.to_string())), _ => None, };
             let Some((client_id, client_secret)) = custom_pair.or_else(|| {
-                Some((
-                    non_empty_env("DISCORD_CLIENT_ID")?,
-                    non_empty_env("DISCORD_CLIENT_SECRET")?,
-                ))
+                Some((non_empty_env("DISCORD_CLIENT_ID")?, non_empty_env("DISCORD_CLIENT_SECRET")?,))
             }) else {
                 return err_resp(
                     StatusCode::BAD_REQUEST,
@@ -2067,9 +1602,7 @@ pub async fn marketplace_connector_oauth_start(
                 format!("{oauth_public_base_url}/api/v1/marketplace/oauth/discord/callback");
             let authorize_url =
                 build_discord_oauth_authorize_url(&client_id, &redirect_uri, &attempt_id);
-            state
-                .marketplace_oauth_broker
-                .insert(PendingConnectorOAuthAttempt {
+            state.marketplace_oauth_broker.insert(PendingConnectorOAuthAttempt {
                     attempt_id: attempt_id.clone(),
                     user_id: auth.user_id,
                     connector_id: "discord".into(),
@@ -2098,8 +1631,7 @@ pub async fn marketplace_connector_oauth_start(
                     bot_username: None,
                     pair_code: None,
                 }),
-            )
-                .into_response()
+            ).into_response()
         }
         "telegram" => {
             let Some(bot_token) = non_empty_env("TELEGRAM_CONNECTOR_BOT_TOKEN") else {
@@ -2110,8 +1642,7 @@ pub async fn marketplace_connector_oauth_start(
                 );
             };
             let Some(bot_username) = non_empty_env("TELEGRAM_CONNECTOR_BOT_USERNAME")
-                .map(|u| u.trim_start_matches('@').to_string())
-                .filter(|u| !u.is_empty())
+                .map(|u| u.trim_start_matches('@').to_string()).filter(|u| !u.is_empty())
             else {
                 return err_resp(
                     StatusCode::BAD_REQUEST,
@@ -2120,19 +1651,14 @@ pub async fn marketplace_connector_oauth_start(
                 );
             };
             let pair_code = format!("fb_{}", &attempt_id[..12]);
-            let is_group = req
-                .place
-                .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case("group"));
+            let is_group = req.place.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("group"));
             let authorize_url = build_self_hosted_bot_link_url(
                 &oauth_public_base_url,
                 &bot_username,
                 &pair_code,
                 is_group,
             );
-            state
-                .marketplace_oauth_broker
-                .insert(PendingConnectorOAuthAttempt {
+            state.marketplace_oauth_broker.insert(PendingConnectorOAuthAttempt {
                     attempt_id: attempt_id.clone(),
                     user_id: auth.user_id,
                     connector_id: "telegram".into(),
@@ -2167,51 +1693,33 @@ pub async fn marketplace_connector_oauth_start(
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
                 while tokio::time::Instant::now() < deadline {
                     if let Some(att) = bg_state.marketplace_oauth_broker.get(&bg_attempt_id) {
-                        if att.status != "pending" {
-                            return;
-                        }
+                        if att.status != "pending" { return; }
                     } else {
                         return;
                     }
-                    let url = format!(
-                        "{tg_base}/bot{bot_token}/getUpdates?timeout=5&limit=25&offset={offset}"
-                    );
+                    let url = format!("{tg_base}/bot{bot_token}/getUpdates?timeout=5&limit=25&offset={offset}");
                     if let Ok(resp) = client.get(&url).send().await {
                         if let Ok(val) = resp.json::<Value>().await {
                             if let Some(arr) = val.get("result").and_then(Value::as_array) {
                                 for upd in arr {
                                     if let Some(uid) = upd.get("update_id").and_then(Value::as_i64) {
-                                        if uid >= offset {
-                                            offset = uid + 1;
-                                        }
+                                        if uid >= offset { offset = uid + 1; }
                                     }
                                     let msg = upd.get("message").or_else(|| upd.get("channel_post"));
                                     let Some(msg) = msg else { continue };
                                     let text = msg.get("text").and_then(Value::as_str).unwrap_or("");
-                                    if !text.contains(&bg_code) {
-                                        continue;
-                                    }
+                                    if !text.contains(&bg_code) { continue; }
                                     let chat = msg.get("chat");
-                                    let chat_id = chat
-                                        .and_then(|c| c.get("id"))
-                                        .and_then(Value::as_i64)
-                                        .map(|i| i.to_string())
-                                        .unwrap_or_default();
-                                    let chat_title = chat
-                                        .and_then(|c| {
-                                            c.get("title")
-                                                .or_else(|| c.get("username"))
-                                                .or_else(|| c.get("first_name"))
-                                                .and_then(Value::as_str)
-                                        })
-                                        .unwrap_or(&bg_bot_username)
-                                        .to_string();
+                                    let chat_id = chat.and_then(|c| c.get("id")).and_then(Value::as_i64)
+                                        .map(|i| i.to_string()).unwrap_or_default();
+                                    let chat_title = chat.and_then(|c| {
+                                            c.get("title").or_else(|| c.get("username"))
+                                                .or_else(|| c.get("first_name")).and_then(Value::as_str)
+                                        }).unwrap_or(&bg_bot_username).to_string();
                                     let mut meta = BTreeMap::new();
                                     meta.insert("connector_id".into(), "telegram".into());
                                     meta.insert("bot_username".into(), bg_bot_username.clone());
-                                    if !chat_id.is_empty() {
-                                        meta.insert("chat_id".into(), chat_id.clone());
-                                    }
+                                    if !chat_id.is_empty() { meta.insert("chat_id".into(), chat_id.clone()); }
                                     meta.insert("linked_chat_title".into(), chat_title.clone());
                                     meta.insert("auth_method".into(), "telegram_deep_link".into());
                                     let verified = verify_native_connector(
@@ -2220,8 +1728,7 @@ pub async fn marketplace_connector_oauth_start(
                                         &chat_title,
                                         Some(&bot_token),
                                         &meta,
-                                    )
-                                    .await;
+                                    ).await;
                                     let (label, tools_proto, out_meta, ep) = match verified {
                                         Ok(v) => (
                                             format!("@{} ({})", bg_bot_username, chat_title),
@@ -2263,16 +1770,9 @@ pub async fn marketplace_connector_oauth_start(
                                         None,
                                         Some(now_ms),
                                     ) {
-                                        let cnt = bg_state
-                                            .db
-                                            .increment_marketplace_app_installs("connector:telegram")
+                                        let cnt = bg_state.db.increment_marketplace_app_installs("connector:telegram")
                                             .unwrap_or(0);
-                                        sync_mcp_servers_db_row(
-                                            &bg_state.db,
-                                            bg_user_id.0,
-                                            &dto,
-                                            &server_id,
-                                        );
+                                        sync_mcp_servers_db_row(&bg_state.db, bg_user_id.0, &dto, &server_id);
                                         register_live_connection_in_mcp_registry_with_db(
                                             &bg_state.mcp_registry,
                                             Some(Arc::clone(&bg_state.db)),
@@ -2283,20 +1783,13 @@ pub async fn marketplace_connector_oauth_start(
                                             },
                                         );
                                         if !chat_id.is_empty() {
-                                            let _ = client
-                                                .post(format!("{tg_base}/bot{bot_token}/sendMessage"))
+                                            let _ = client.post(format!("{tg_base}/bot{bot_token}/sendMessage"))
                                                 .json(&json!({
                                                     "chat_id": chat_id,
                                                     "text": "✅ 已成功连接到 Fabushi 助手！现在你可以直接在这里收发消息。"
-                                                }))
-                                                .send()
-                                                .await;
+                                                })).send().await;
                                         }
-                                        bg_state.marketplace_oauth_broker.mark_connected(
-                                            &bg_attempt_id,
-                                            dto,
-                                            cnt,
-                                        );
+                                        bg_state.marketplace_oauth_broker.mark_connected(&bg_attempt_id, dto, cnt);
                                         return;
                                     }
                                 }
@@ -2317,8 +1810,7 @@ pub async fn marketplace_connector_oauth_start(
                     bot_username: Some(bot_username),
                     pair_code: Some(pair_code),
                 }),
-            )
-                .into_response()
+            ).into_response()
         }
         other => err_resp(
             StatusCode::BAD_REQUEST,
@@ -2345,62 +1837,33 @@ pub async fn marketplace_github_oauth_callback(
     {
         return (
             StatusCode::OK,
-            render_oauth_result_html(
-                "GitHub 仓库权限已更新",
-                "你可以关闭此页面，返回 Fabushi 点击「刷新」即可同步最新仓库列表。",
-                true,
-            ),
-        )
-            .into_response();
+            render_oauth_result_html("GitHub 仓库权限已更新", "你可以关闭此页面，返回 Fabushi 点击「刷新」即可同步最新仓库列表。", true),
+        ).into_response();
     }
 
     let Some(attempt) = state.marketplace_oauth_broker.get(state_id) else {
         return (
             StatusCode::BAD_REQUEST,
-            render_oauth_result_html(
-                "GitHub 授权已过期",
-                "未找到对应的授权会话，请返回 Fabushi 重新点击连接。",
-                false,
-            ),
-        )
-            .into_response();
+            render_oauth_result_html("GitHub 授权已过期", "未找到对应的授权会话，请返回 Fabushi 重新点击连接。", false),
+        ).into_response();
     };
     if attempt.connector_id != "github" {
-        return (
-            StatusCode::BAD_REQUEST,
-            render_oauth_result_html("授权状态无效", "回调会话类型不匹配。", false),
-        )
-            .into_response();
+        return (StatusCode::BAD_REQUEST, render_oauth_result_html("授权状态无效", "回调会话类型不匹配。", false)).into_response();
     }
     if let Some(err) = params.get("error").filter(|s| !s.trim().is_empty()) {
-        let desc = params
-            .get("error_description")
-            .cloned()
-            .unwrap_or_else(|| err.clone());
-        state
-            .marketplace_oauth_broker
-            .mark_error(&attempt.attempt_id, desc.clone());
-        return (
-            StatusCode::OK,
-            render_oauth_result_html("GitHub 授权已取消", &desc, false),
-        )
-            .into_response();
+        let desc = params.get("error_description").cloned().unwrap_or_else(|| err.clone());
+        state.marketplace_oauth_broker.mark_error(&attempt.attempt_id, desc.clone());
+        return (StatusCode::OK, render_oauth_result_html("GitHub 授权已取消", &desc, false)).into_response();
     }
     let code = params.get("code").map(String::as_str).unwrap_or("").trim();
     if code.is_empty() {
-        state
-            .marketplace_oauth_broker
-            .mark_error(&attempt.attempt_id, "GitHub 回调缺少授权码 (code)。".into());
-        return (
-            StatusCode::BAD_REQUEST,
-            render_oauth_result_html("GitHub 授权失败", "回调缺少 code 参数。", false),
-        )
+        state.marketplace_oauth_broker.mark_error(&attempt.attempt_id, "GitHub 回调缺少授权码 (code)。".into());
+        return (StatusCode::BAD_REQUEST, render_oauth_result_html("GitHub 授权失败", "回调缺少 code 参数。", false))
             .into_response();
     }
 
     let client = build_http_client();
-    let token_url = non_empty_env("GITHUB_OAUTH_TOKEN_URL")
-        .unwrap_or_else(|| GITHUB_ACCESS_TOKEN_URL.to_string());
+    let token_url = non_empty_env("GITHUB_OAUTH_TOKEN_URL").unwrap_or_else(|| GITHUB_ACCESS_TOKEN_URL.to_string());
     let token_set = match exchange_github_oauth_code_at(
         &client,
         &token_url,
@@ -2409,20 +1872,13 @@ pub async fn marketplace_github_oauth_callback(
         code,
         &attempt.redirect_uri,
         attempt.pkce_verifier.as_deref(),
-    )
-    .await
+    ).await
     {
         Ok(ts) => ts,
         Err(e) => {
             let msg = redact_secrets(&e.to_string());
-            state
-                .marketplace_oauth_broker
-                .mark_error(&attempt.attempt_id, msg.clone());
-            return (
-                StatusCode::OK,
-                render_oauth_result_html("GitHub 连接失败", &msg, false),
-            )
-                .into_response();
+            state.marketplace_oauth_broker.mark_error(&attempt.attempt_id, msg.clone());
+            return (StatusCode::OK, render_oauth_result_html("GitHub 连接失败", &msg, false)).into_response();
         }
     };
 
@@ -2430,34 +1886,17 @@ pub async fn marketplace_github_oauth_callback(
     meta.insert("connector_id".into(), "github".into());
     meta.insert("auth_method".into(), "github_oauth_web".into());
     if let Some(ref slug) = attempt.app_slug {
-        if !slug.trim().is_empty() {
-            meta.insert("github_app_slug".into(), slug.clone());
-        }
+        if !slug.trim().is_empty() { meta.insert("github_app_slug".into(), slug.clone()); }
     }
-    if let Some(api_base) = non_empty_env("GITHUB_API_BASE") {
-        meta.insert("api_base_url".into(), api_base);
-    }
+    if let Some(api_base) = non_empty_env("GITHUB_API_BASE") { meta.insert("api_base_url".into(), api_base); }
 
-    let verified = match verify_native_connector(
-        &client,
-        "github",
-        "",
-        Some(&token_set.access_token),
-        &meta,
-    )
-    .await
+    let verified = match verify_native_connector(&client, "github", "", Some(&token_set.access_token), &meta).await
     {
         Ok(v) => v,
         Err(e) => {
             let msg = redact_secrets(&e.to_string());
-            state
-                .marketplace_oauth_broker
-                .mark_error(&attempt.attempt_id, msg.clone());
-            return (
-                StatusCode::OK,
-                render_oauth_result_html("GitHub 验证失败", &msg, false),
-            )
-                .into_response();
+            state.marketplace_oauth_broker.mark_error(&attempt.attempt_id, msg.clone());
+            return (StatusCode::OK, render_oauth_result_html("GitHub 验证失败", &msg, false)).into_response();
         }
     };
 
@@ -2492,35 +1931,18 @@ pub async fn marketplace_github_oauth_callback(
         Ok(d) => d,
         Err(e) => {
             let msg = format!("保存 GitHub 连接失败: {e}");
-            state
-                .marketplace_oauth_broker
-                .mark_error(&attempt.attempt_id, msg.clone());
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                render_oauth_result_html("保存失败", &msg, false),
-            )
-                .into_response();
+            state.marketplace_oauth_broker.mark_error(&attempt.attempt_id, msg.clone());
+            return (StatusCode::INTERNAL_SERVER_ERROR, render_oauth_result_html("保存失败", &msg, false)).into_response();
         }
     };
-    let install_count = state
-        .db
-        .increment_marketplace_app_installs(app_id)
-        .unwrap_or(0);
+    let install_count = state.db.increment_marketplace_app_installs(app_id).unwrap_or(0);
     sync_mcp_servers_db_row(&state.db, attempt.user_id.0, &dto, &server_id);
     register_live_connection_in_mcp_registry_with_db(
         &state.mcp_registry,
         Some(Arc::clone(&state.db)),
-        &HydratedMarketplaceConnection {
-            user_id: attempt.user_id.0,
-            dto: dto.clone(),
-            secret,
-        },
+        &HydratedMarketplaceConnection { user_id: attempt.user_id.0, dto: dto.clone(), secret, },
     );
-    let repo_count = verified
-        .metadata
-        .get("github_repo_count")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0);
+    let repo_count = verified.metadata.get("github_repo_count").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
     state.marketplace_oauth_broker.mark_connected_with_token(
         &attempt.attempt_id,
         dto,
@@ -2528,25 +1950,13 @@ pub async fn marketplace_github_oauth_callback(
         Some(token_set.access_token),
     );
 
-    if let Some(ref ret) = attempt.return_url {
-        return Redirect::temporary(ret).into_response();
-    }
+    if let Some(ref ret) = attempt.return_url { return Redirect::temporary(ret).into_response(); }
     let subtitle = if repo_count > 0 {
-        format!(
-            "账号「{}」已绑定到 Fabushi（当前可访问 {} 个仓库）。你可以关闭此页面并返回应用。",
-            verified.verified_account, repo_count
-        )
+        format!("账号「{}」已绑定到 Fabushi（当前可访问 {} 个仓库）。你可以关闭此页面并返回应用。", verified.verified_account, repo_count)
     } else {
-        format!(
-            "账号「{}」已绑定到 Fabushi。你可以关闭此页面返回应用，并点击「选择仓库」勾选仓库。",
-            verified.verified_account
-        )
+        format!("账号「{}」已绑定到 Fabushi。你可以关闭此页面返回应用，并点击「选择仓库」勾选仓库。", verified.verified_account)
     };
-    (
-        StatusCode::OK,
-        render_oauth_result_html("GitHub 已成功连接", &subtitle, true),
-    )
-        .into_response()
+    (StatusCode::OK, render_oauth_result_html("GitHub 已成功连接", &subtitle, true)).into_response()
 }
 
 /// `GET /api/v1/marketplace/oauth/slack/callback` — completes the official Slack OAuth v2
@@ -2560,44 +1970,21 @@ pub async fn marketplace_slack_oauth_callback(
     let Some(attempt) = state.marketplace_oauth_broker.get(state_id) else {
         return (
             StatusCode::BAD_REQUEST,
-            render_oauth_result_html(
-                "Slack 授权已过期",
-                "未找到对应的授权会话，请返回 Fabushi 重新点击连接。",
-                false,
-            ),
-        )
-            .into_response();
+            render_oauth_result_html("Slack 授权已过期", "未找到对应的授权会话，请返回 Fabushi 重新点击连接。", false),
+        ).into_response();
     };
     if attempt.connector_id != "slack" {
-        return (
-            StatusCode::BAD_REQUEST,
-            render_oauth_result_html("授权状态无效", "回调会话类型不匹配。", false),
-        )
-            .into_response();
+        return (StatusCode::BAD_REQUEST, render_oauth_result_html("授权状态无效", "回调会话类型不匹配。", false)).into_response();
     }
     if let Some(err) = params.get("error").filter(|s| !s.trim().is_empty()) {
-        let desc = params
-            .get("error_description")
-            .cloned()
-            .unwrap_or_else(|| err.clone());
-        state
-            .marketplace_oauth_broker
-            .mark_error(&attempt.attempt_id, desc.clone());
-        return (
-            StatusCode::OK,
-            render_oauth_result_html("Slack 授权已取消", &desc, false),
-        )
-            .into_response();
+        let desc = params.get("error_description").cloned().unwrap_or_else(|| err.clone());
+        state.marketplace_oauth_broker.mark_error(&attempt.attempt_id, desc.clone());
+        return (StatusCode::OK, render_oauth_result_html("Slack 授权已取消", &desc, false)).into_response();
     }
     let code = params.get("code").map(String::as_str).unwrap_or("").trim();
     if code.is_empty() {
-        state
-            .marketplace_oauth_broker
-            .mark_error(&attempt.attempt_id, "Slack 回调缺少授权码 (code)。".into());
-        return (
-            StatusCode::BAD_REQUEST,
-            render_oauth_result_html("Slack 授权失败", "回调缺少 code 参数。", false),
-        )
+        state.marketplace_oauth_broker.mark_error(&attempt.attempt_id, "Slack 回调缺少授权码 (code)。".into());
+        return (StatusCode::BAD_REQUEST, render_oauth_result_html("Slack 授权失败", "回调缺少 code 参数。", false))
             .into_response();
     }
 
@@ -2605,95 +1992,48 @@ pub async fn marketplace_slack_oauth_callback(
     let slack_api_base =
         non_empty_env("SLACK_API_BASE").unwrap_or_else(|| "https://slack.com/api".to_string());
     let slack_api_base = slack_api_base.trim_end_matches('/');
-    let token_resp = match client
-        .post(format!("{slack_api_base}/oauth.v2.access"))
-        .form(&[
+    let token_resp = match client.post(format!("{slack_api_base}/oauth.v2.access")).form(&[
             ("client_id", attempt.client_id.as_str()),
             ("client_secret", attempt.client_secret.as_str()),
             ("code", code),
             ("redirect_uri", attempt.redirect_uri.as_str()),
-        ])
-        .send()
-        .await
+        ]).send().await
     {
         Ok(r) => match r.json::<Value>().await {
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("解析 Slack OAuth 响应失败: {e}");
-                state
-                    .marketplace_oauth_broker
-                    .mark_error(&attempt.attempt_id, msg.clone());
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    render_oauth_result_html("Slack 连接失败", &msg, false),
-                )
-                    .into_response();
+                state.marketplace_oauth_broker.mark_error(&attempt.attempt_id, msg.clone());
+                return (StatusCode::BAD_GATEWAY, render_oauth_result_html("Slack 连接失败", &msg, false)).into_response();
             }
         },
         Err(e) => {
             let msg = format!("请求 Slack OAuth Token 失败: {}", redact_secrets(&e.to_string()));
-            state
-                .marketplace_oauth_broker
-                .mark_error(&attempt.attempt_id, msg.clone());
-            return (
-                StatusCode::BAD_GATEWAY,
-                render_oauth_result_html("Slack 连接失败", &msg, false),
-            )
-                .into_response();
+            state.marketplace_oauth_broker.mark_error(&attempt.attempt_id, msg.clone());
+            return (StatusCode::BAD_GATEWAY, render_oauth_result_html("Slack 连接失败", &msg, false)).into_response();
         }
     };
 
     if !token_resp.get("ok").and_then(Value::as_bool).unwrap_or(false) {
         let err_code = token_resp
             .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("oauth_exchange_failed");
+            .and_then(Value::as_str).unwrap_or("oauth_exchange_failed");
         let msg = format!("Slack OAuth 交换被拒绝: {err_code}");
-        state
-            .marketplace_oauth_broker
-            .mark_error(&attempt.attempt_id, msg.clone());
-        return (
-            StatusCode::OK,
-            render_oauth_result_html("Slack 连接失败", &msg, false),
-        )
-            .into_response();
+        state.marketplace_oauth_broker.mark_error(&attempt.attempt_id, msg.clone());
+        return (StatusCode::OK, render_oauth_result_html("Slack 连接失败", &msg, false)).into_response();
     }
 
-    let access_token = token_resp
-        .get("access_token")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let access_token = token_resp.get("access_token").and_then(Value::as_str).unwrap_or("").trim().to_string();
     if access_token.is_empty() {
         let msg = "Slack OAuth 响应中缺少 access_token。".to_string();
-        state
-            .marketplace_oauth_broker
-            .mark_error(&attempt.attempt_id, msg.clone());
-        return (
-            StatusCode::OK,
-            render_oauth_result_html("Slack 连接失败", &msg, false),
-        )
-            .into_response();
+        state.marketplace_oauth_broker.mark_error(&attempt.attempt_id, msg.clone());
+        return (StatusCode::OK, render_oauth_result_html("Slack 连接失败", &msg, false)).into_response();
     }
 
-    let team_name = token_resp
-        .get("team")
-        .and_then(|t| t.get("name"))
-        .and_then(Value::as_str)
-        .unwrap_or("Slack Workspace")
-        .to_string();
-    let team_id = token_resp
-        .get("team")
-        .and_then(|t| t.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let bot_user_id = token_resp
-        .get("bot_user_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let team_name = token_resp.get("team").and_then(|t| t.get("name")).and_then(Value::as_str)
+        .unwrap_or("Slack Workspace").to_string();
+    let team_id = token_resp.get("team").and_then(|t| t.get("id")).and_then(Value::as_str).unwrap_or("").to_string();
+    let bot_user_id = token_resp.get("bot_user_id").and_then(Value::as_str).unwrap_or("").to_string();
 
     let mut meta = BTreeMap::new();
     meta.insert("connector_id".into(), "slack".into());
@@ -2701,12 +2041,8 @@ pub async fn marketplace_slack_oauth_callback(
     if slack_api_base != "https://slack.com/api" {
         meta.insert("api_base".into(), slack_api_base.to_string());
     }
-    if !team_id.is_empty() {
-        meta.insert("team_id".into(), team_id);
-    }
-    if !bot_user_id.is_empty() {
-        meta.insert("bot_user_id".into(), bot_user_id);
-    }
+    if !team_id.is_empty() { meta.insert("team_id".into(), team_id); }
+    if !bot_user_id.is_empty() { meta.insert("bot_user_id".into(), bot_user_id); }
 
     let (verified_account, tools_proto, out_meta, ep) = match verify_native_connector(
         &client,
@@ -2714,15 +2050,9 @@ pub async fn marketplace_slack_oauth_callback(
         &team_name,
         Some(&access_token),
         &meta,
-    )
-    .await
+    ).await
     {
-        Ok(v) => (
-            v.verified_account,
-            to_proto_tools(&v.tools),
-            v.metadata,
-            v.endpoint,
-        ),
+        Ok(v) => (v.verified_account, to_proto_tools(&v.tools), v.metadata, v.endpoint),
         Err(_) => (
             team_name.clone(),
             to_proto_tools(&native_connector_tools("slack")),
@@ -2761,46 +2091,24 @@ pub async fn marketplace_slack_oauth_callback(
         Ok(d) => d,
         Err(e) => {
             let msg = format!("保存 Slack 连接失败: {e}");
-            state
-                .marketplace_oauth_broker
-                .mark_error(&attempt.attempt_id, msg.clone());
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                render_oauth_result_html("保存失败", &msg, false),
-            )
-                .into_response();
+            state.marketplace_oauth_broker.mark_error(&attempt.attempt_id, msg.clone());
+            return (StatusCode::INTERNAL_SERVER_ERROR, render_oauth_result_html("保存失败", &msg, false)).into_response();
         }
     };
-    let install_count = state
-        .db
-        .increment_marketplace_app_installs(app_id)
-        .unwrap_or(0);
+    let install_count = state.db.increment_marketplace_app_installs(app_id).unwrap_or(0);
     sync_mcp_servers_db_row(&state.db, attempt.user_id.0, &dto, &server_id);
     register_live_connection_in_mcp_registry_with_db(
         &state.mcp_registry,
         Some(Arc::clone(&state.db)),
-        &HydratedMarketplaceConnection {
-            user_id: attempt.user_id.0,
-            dto: dto.clone(),
-            secret,
-        },
+        &HydratedMarketplaceConnection { user_id: attempt.user_id.0, dto: dto.clone(), secret, },
     );
-    state
-        .marketplace_oauth_broker
-        .mark_connected(&attempt.attempt_id, dto, install_count);
+    state.marketplace_oauth_broker.mark_connected(&attempt.attempt_id, dto, install_count);
 
-    if let Some(ref ret) = attempt.return_url {
-        return Redirect::temporary(ret).into_response();
-    }
+    if let Some(ref ret) = attempt.return_url { return Redirect::temporary(ret).into_response(); }
     (
         StatusCode::OK,
-        render_oauth_result_html(
-            "Slack 已成功连接",
-            &format!("工作区「{verified_account}」已绑定到 Fabushi。你可以关闭此页面并返回应用。"),
-            true,
-        ),
-    )
-        .into_response()
+        render_oauth_result_html("Slack 已成功连接", &format!("工作区「{verified_account}」已绑定到 Fabushi。你可以关闭此页面并返回应用。"), true),
+    ).into_response()
 }
 
 /// `GET /api/v1/marketplace/oauth/discord/callback` — completes the official Discord OAuth2 bot
@@ -2813,44 +2121,21 @@ pub async fn marketplace_discord_oauth_callback(
     let Some(attempt) = state.marketplace_oauth_broker.get(state_id) else {
         return (
             StatusCode::BAD_REQUEST,
-            render_oauth_result_html(
-                "Discord 授权已过期",
-                "未找到对应的授权会话，请返回 Fabushi 重新点击连接。",
-                false,
-            ),
-        )
-            .into_response();
+            render_oauth_result_html("Discord 授权已过期", "未找到对应的授权会话，请返回 Fabushi 重新点击连接。", false),
+        ).into_response();
     };
     if attempt.connector_id != "discord" {
-        return (
-            StatusCode::BAD_REQUEST,
-            render_oauth_result_html("授权状态无效", "回调会话类型不匹配。", false),
-        )
-            .into_response();
+        return (StatusCode::BAD_REQUEST, render_oauth_result_html("授权状态无效", "回调会话类型不匹配。", false)).into_response();
     }
     if let Some(err) = params.get("error").filter(|s| !s.trim().is_empty()) {
-        let desc = params
-            .get("error_description")
-            .cloned()
-            .unwrap_or_else(|| err.clone());
-        state
-            .marketplace_oauth_broker
-            .mark_error(&attempt.attempt_id, desc.clone());
-        return (
-            StatusCode::OK,
-            render_oauth_result_html("Discord 授权已取消", &desc, false),
-        )
-            .into_response();
+        let desc = params.get("error_description").cloned().unwrap_or_else(|| err.clone());
+        state.marketplace_oauth_broker.mark_error(&attempt.attempt_id, desc.clone());
+        return (StatusCode::OK, render_oauth_result_html("Discord 授权已取消", &desc, false)).into_response();
     }
     let code = params.get("code").map(String::as_str).unwrap_or("").trim();
     if code.is_empty() {
-        state
-            .marketplace_oauth_broker
-            .mark_error(&attempt.attempt_id, "Discord 回调缺少授权码 (code)。".into());
-        return (
-            StatusCode::BAD_REQUEST,
-            render_oauth_result_html("Discord 授权失败", "回调缺少 code 参数。", false),
-        )
+        state.marketplace_oauth_broker.mark_error(&attempt.attempt_id, "Discord 回调缺少授权码 (code)。".into());
+        return (StatusCode::BAD_REQUEST, render_oauth_result_html("Discord 授权失败", "回调缺少 code 参数。", false))
             .into_response();
     }
 
@@ -2859,29 +2144,20 @@ pub async fn marketplace_discord_oauth_callback(
         .unwrap_or_else(|| "https://discord.com/api/v10".to_string());
     let discord_api_base = discord_api_base.trim_end_matches('/');
 
-    let token_resp = match client
-        .post(format!("{discord_api_base}/oauth2/token"))
-        .form(&[
+    let token_resp = match client.post(format!("{discord_api_base}/oauth2/token")).form(&[
             ("client_id", attempt.client_id.as_str()),
             ("client_secret", attempt.client_secret.as_str()),
             ("grant_type", "authorization_code"),
             ("code", code),
             ("redirect_uri", attempt.redirect_uri.as_str()),
-        ])
-        .send()
-        .await
+        ]).send().await
     {
         Ok(r) if r.status().is_success() => match r.json::<Value>().await {
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("解析 Discord OAuth 响应失败: {e}");
-                state
-                    .marketplace_oauth_broker
-                    .mark_error(&attempt.attempt_id, msg.clone());
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    render_oauth_result_html("Discord 连接失败", &msg, false),
-                )
+                state.marketplace_oauth_broker.mark_error(&attempt.attempt_id, msg.clone());
+                return (StatusCode::BAD_GATEWAY, render_oauth_result_html("Discord 连接失败", &msg, false))
                     .into_response();
             }
         },
@@ -2889,47 +2165,22 @@ pub async fn marketplace_discord_oauth_callback(
             let status = r.status();
             let text = r.text().await.unwrap_or_default();
             let msg = format!("Discord OAuth 交换失败 (HTTP {status}): {}", redact_secrets(&text));
-            state
-                .marketplace_oauth_broker
-                .mark_error(&attempt.attempt_id, msg.clone());
-            return (
-                StatusCode::OK,
-                render_oauth_result_html("Discord 连接失败", &msg, false),
-            )
-                .into_response();
+            state.marketplace_oauth_broker.mark_error(&attempt.attempt_id, msg.clone());
+            return (StatusCode::OK, render_oauth_result_html("Discord 连接失败", &msg, false)).into_response();
         }
         Err(e) => {
             let msg = format!("请求 Discord OAuth Token 失败: {}", redact_secrets(&e.to_string()));
-            state
-                .marketplace_oauth_broker
-                .mark_error(&attempt.attempt_id, msg.clone());
-            return (
-                StatusCode::BAD_GATEWAY,
-                render_oauth_result_html("Discord 连接失败", &msg, false),
-            )
-                .into_response();
+            state.marketplace_oauth_broker.mark_error(&attempt.attempt_id, msg.clone());
+            return (StatusCode::BAD_GATEWAY, render_oauth_result_html("Discord 连接失败", &msg, false)).into_response();
         }
     };
 
-    let guild_name = token_resp
-        .get("guild")
-        .and_then(|g| g.get("name"))
-        .and_then(Value::as_str)
+    let guild_name = token_resp.get("guild").and_then(|g| g.get("name")).and_then(Value::as_str)
         .unwrap_or("Discord Server")
         .to_string();
-    let guild_id = token_resp
-        .get("guild")
-        .and_then(|g| g.get("id"))
-        .and_then(Value::as_str)
-        .or_else(|| params.get("guild_id").map(String::as_str))
-        .unwrap_or("")
-        .to_string();
-    let oauth_access = token_resp
-        .get("access_token")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let guild_id = token_resp.get("guild").and_then(|g| g.get("id")).and_then(Value::as_str)
+        .or_else(|| params.get("guild_id").map(String::as_str)).unwrap_or("").to_string();
+    let oauth_access = token_resp.get("access_token").and_then(Value::as_str).unwrap_or("").trim().to_string();
     let hosted_bot_token = non_empty_env("DISCORD_BOT_TOKEN");
     let effective_cred = hosted_bot_token.clone().unwrap_or(oauth_access);
 
@@ -2939,9 +2190,7 @@ pub async fn marketplace_discord_oauth_callback(
     if discord_api_base != "https://discord.com/api/v10" {
         meta.insert("api_base".into(), discord_api_base.to_string());
     }
-    if !guild_id.is_empty() {
-        meta.insert("guild_id".into(), guild_id);
-    }
+    if !guild_id.is_empty() { meta.insert("guild_id".into(), guild_id); }
     meta.insert("guild_name".into(), guild_name.clone());
 
     let (verified_account, tools_proto, out_meta, ep) = if let Some(ref bt) = hosted_bot_token {
@@ -2960,12 +2209,7 @@ pub async fn marketplace_discord_oauth_callback(
             ),
         }
     } else {
-        (
-            guild_name.clone(),
-            to_proto_tools(&native_connector_tools("discord")),
-            meta,
-            discord_api_base.to_string(),
-        )
+        (guild_name.clone(), to_proto_tools(&native_connector_tools("discord")), meta, discord_api_base.to_string(),)
     };
 
     let app_id = "connector:discord";
@@ -2998,37 +2242,20 @@ pub async fn marketplace_discord_oauth_callback(
         Ok(d) => d,
         Err(e) => {
             let msg = format!("保存 Discord 连接失败: {e}");
-            state
-                .marketplace_oauth_broker
-                .mark_error(&attempt.attempt_id, msg.clone());
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                render_oauth_result_html("保存失败", &msg, false),
-            )
-                .into_response();
+            state.marketplace_oauth_broker.mark_error(&attempt.attempt_id, msg.clone());
+            return (StatusCode::INTERNAL_SERVER_ERROR, render_oauth_result_html("保存失败", &msg, false)).into_response();
         }
     };
-    let install_count = state
-        .db
-        .increment_marketplace_app_installs(app_id)
-        .unwrap_or(0);
+    let install_count = state.db.increment_marketplace_app_installs(app_id).unwrap_or(0);
     sync_mcp_servers_db_row(&state.db, attempt.user_id.0, &dto, &server_id);
     register_live_connection_in_mcp_registry_with_db(
         &state.mcp_registry,
         Some(Arc::clone(&state.db)),
-        &HydratedMarketplaceConnection {
-            user_id: attempt.user_id.0,
-            dto: dto.clone(),
-            secret,
-        },
+        &HydratedMarketplaceConnection { user_id: attempt.user_id.0, dto: dto.clone(), secret, },
     );
-    state
-        .marketplace_oauth_broker
-        .mark_connected(&attempt.attempt_id, dto, install_count);
+    state.marketplace_oauth_broker.mark_connected(&attempt.attempt_id, dto, install_count);
 
-    if let Some(ref ret) = attempt.return_url {
-        return Redirect::temporary(ret).into_response();
-    }
+    if let Some(ref ret) = attempt.return_url { return Redirect::temporary(ret).into_response(); }
     (
         StatusCode::OK,
         render_oauth_result_html(
@@ -3036,8 +2263,7 @@ pub async fn marketplace_discord_oauth_callback(
             &format!("服务器「{verified_account}」已绑定到 Fabushi。你可以关闭此页面并返回应用。"),
             true,
         ),
-    )
-        .into_response()
+    ).into_response()
 }
 
 /// `GET /api/v1/marketplace/oauth/attempts/{attempt_id}` — polls status of a pending browser
@@ -3048,18 +2274,10 @@ pub async fn marketplace_oauth_attempt_status(
     Path(attempt_id): Path<String>,
 ) -> Response {
     let Some(attempt) = state.marketplace_oauth_broker.get(attempt_id.trim()) else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            "attempt_not_found",
-            "OAuth attempt not found or expired.",
-        );
+        return err_resp(StatusCode::NOT_FOUND, "attempt_not_found", "OAuth attempt not found or expired.");
     };
     if attempt.user_id != auth.user_id {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            "attempt_not_found",
-            "OAuth attempt not found.",
-        );
+        return err_resp(StatusCode::NOT_FOUND, "attempt_not_found", "OAuth attempt not found.");
     }
     let now_ms = Utc::now().timestamp_millis();
     let status = if attempt.status == "pending" && now_ms > attempt.expires_at_ms {
@@ -3067,11 +2285,7 @@ pub async fn marketplace_oauth_attempt_status(
     } else {
         attempt.status.clone()
     };
-    let local_access_token = if status == "connected" {
-        attempt.local_access_token
-    } else {
-        None
-    };
+    let local_access_token = if status == "connected" { attempt.local_access_token } else { None };
     (
         StatusCode::OK,
         Json(ConnectorOAuthAttemptStatusResponse {
@@ -3083,7 +2297,6 @@ pub async fn marketplace_oauth_attempt_status(
             error: attempt.error,
             local_access_token,
         }),
-    )
-        .into_response()
+    ).into_response()
 }
 

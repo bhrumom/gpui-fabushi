@@ -961,12 +961,7 @@ impl WatchRuntime {
                 reason: WakeupReason::ManualWake,
                 resume_goal: task.resume_goal.clone(),
                 summary: format!("Manually woken by user (status={})", task.status.as_str()),
-                payload: json!({
-                    "status": task.status.as_str(),
-                    "exit_code": task.exit_code,
-                    "browser_url": task.browser_url,
-                    "output_tail": tail_lines(&task.output_lines, 40),
-                }),
+                payload: json!({"status": task.status.as_str(), "exit_code": task.exit_code, "browser_url": task.browser_url, "output_tail": tail_lines(&task.output_lines, 40), }),
                 elapsed_ms,
                 suggested_next_action: None,
                 browser_session_id: task.browser_session_id.clone(),
@@ -1369,15 +1364,7 @@ async fn observe_terminal_target(
                     .send(TargetTrigger {
                         reason: WakeupReason::OutputMatched,
                         summary: format!("Process '{process_id}' stdout matched '{pat}'"),
-                        payload: json!({
-                            "process_id": process_id,
-                            "command": snap.command,
-                            "matched_pattern": pat,
-                            "running": snap.running,
-                            "exit_code": snap.exit_code,
-                            "stdout_tail": tail_chars(&snap.stdout, 3000),
-                            "stderr_tail": tail_chars(&snap.stderr, 1500),
-                        }),
+                        payload: json!({"process_id": process_id, "command": snap.command, "matched_pattern": pat, "running": snap.running, "exit_code": snap.exit_code, "stdout_tail": tail_chars(&snap.stdout, 3000), "stderr_tail": tail_chars(&snap.stderr, 1500), }),
                         exit_code: snap.exit_code,
                         suggested_next_action: None,
                     })
@@ -1391,15 +1378,7 @@ async fn observe_terminal_target(
                     .send(TargetTrigger {
                         reason: WakeupReason::OutputMatched,
                         summary: format!("Process '{process_id}' stderr matched '{pat}'"),
-                        payload: json!({
-                            "process_id": process_id,
-                            "command": snap.command,
-                            "matched_pattern": pat,
-                            "running": snap.running,
-                            "exit_code": snap.exit_code,
-                            "stdout_tail": tail_chars(&snap.stdout, 2000),
-                            "stderr_tail": tail_chars(&snap.stderr, 2000),
-                        }),
+                        payload: json!({"process_id": process_id, "command": snap.command, "matched_pattern": pat, "running": snap.running, "exit_code": snap.exit_code, "stdout_tail": tail_chars(&snap.stdout, 2000), "stderr_tail": tail_chars(&snap.stderr, 2000), }),
                         exit_code: snap.exit_code,
                         suggested_next_action: None,
                     })
@@ -1415,13 +1394,7 @@ async fn observe_terminal_target(
                         "Process '{}' exited with code {:?}",
                         process_id, snap.exit_code
                     ),
-                    payload: json!({
-                        "process_id": process_id,
-                        "command": snap.command,
-                        "exit_code": snap.exit_code,
-                        "stdout_tail": tail_chars(&snap.stdout, 3500),
-                        "stderr_tail": tail_chars(&snap.stderr, 2000),
-                    }),
+                    payload: json!({"process_id": process_id, "command": snap.command, "exit_code": snap.exit_code, "stdout_tail": tail_chars(&snap.stdout, 3500), "stderr_tail": tail_chars(&snap.stderr, 2000), }),
                     exit_code: snap.exit_code,
                     suggested_next_action: None,
                 })
@@ -1464,15 +1437,7 @@ async fn observe_terminal_target(
                                 let _ = fire_tx.send(TargetTrigger {
                                     reason: WakeupReason::OutputMatched,
                                     summary: format!("Process '{process_id}' stdout matched '{pat}'"),
-                                    payload: json!({
-                                        "process_id": process_id,
-                                        "command": command,
-                                        "matched_pattern": pat,
-                                        "running": snap.as_ref().map(|s| s.running).unwrap_or(true),
-                                        "exit_code": snap.as_ref().and_then(|s| s.exit_code),
-                                        "stdout_tail": snap.as_ref().map(|s| tail_chars(&s.stdout, 3000)).unwrap_or_else(|| chunk.clone()),
-                                        "stderr_tail": snap.as_ref().map(|s| tail_chars(&s.stderr, 1500)).unwrap_or_default(),
-                                    }),
+                                    payload: json!({"process_id": process_id, "command": command, "matched_pattern": pat, "running": snap.as_ref().map(|s| s.running).unwrap_or(true), "exit_code": snap.as_ref().and_then(|s| s.exit_code), "stdout_tail": snap.as_ref().map(|s| tail_chars(&s.stdout, 3000)).unwrap_or_else(|| chunk.clone()), "stderr_tail": snap.as_ref().map(|s| tail_chars(&s.stderr, 1500)).unwrap_or_default(), }),
                                     exit_code: snap.and_then(|s| s.exit_code),
                                     suggested_next_action: None,
                                 }).await;
@@ -1494,15 +1459,7 @@ async fn observe_terminal_target(
                                 let _ = fire_tx.send(TargetTrigger {
                                     reason: WakeupReason::OutputMatched,
                                     summary: format!("Process '{process_id}' stderr matched '{pat}'"),
-                                    payload: json!({
-                                        "process_id": process_id,
-                                        "command": command,
-                                        "matched_pattern": pat,
-                                        "running": snap.as_ref().map(|s| s.running).unwrap_or(true),
-                                        "exit_code": snap.as_ref().and_then(|s| s.exit_code),
-                                        "stdout_tail": snap.as_ref().map(|s| tail_chars(&s.stdout, 2000)).unwrap_or_default(),
-                                        "stderr_tail": snap.as_ref().map(|s| tail_chars(&s.stderr, 2000)).unwrap_or_else(|| chunk.clone()),
-                                    }),
+                                    payload: json!({"process_id": process_id, "command": command, "matched_pattern": pat, "running": snap.as_ref().map(|s| s.running).unwrap_or(true), "exit_code": snap.as_ref().and_then(|s| s.exit_code), "stdout_tail": snap.as_ref().map(|s| tail_chars(&s.stdout, 2000)).unwrap_or_default(), "stderr_tail": snap.as_ref().map(|s| tail_chars(&s.stderr, 2000)).unwrap_or_else(|| chunk.clone()), }),
                                     exit_code: snap.and_then(|s| s.exit_code),
                                     suggested_next_action: None,
                                 }).await;
@@ -1523,13 +1480,7 @@ async fn observe_terminal_target(
                             let _ = fire_tx.send(TargetTrigger {
                                 reason: WakeupReason::ProcessExited,
                                 summary: status_txt,
-                                payload: json!({
-                                    "process_id": process_id,
-                                    "command": command,
-                                    "exit_code": exit_code,
-                                    "stdout_tail": stdout_tail,
-                                    "stderr_tail": stderr_tail,
-                                }),
+                                payload: json!({"process_id": process_id, "command": command, "exit_code": exit_code, "stdout_tail": stdout_tail, "stderr_tail": stderr_tail, }),
                                 exit_code,
                                 suggested_next_action: if exit_code.unwrap_or(-1) != 0 {
                                     Some("Analyze the non-zero exit output and fix or report the failure".to_owned())
@@ -1552,13 +1503,7 @@ async fn observe_terminal_target(
                         let _ = fire_tx.send(TargetTrigger {
                             reason: WakeupReason::ProcessExited,
                             summary: format!("Process '{process_id}' finished (exit_code={exit_code:?})"),
-                            payload: json!({
-                                "process_id": process_id,
-                                "command": command,
-                                "exit_code": exit_code,
-                                "stdout_tail": snap.as_ref().map(|s| tail_chars(&s.stdout, 3500)).unwrap_or_default(),
-                                "stderr_tail": snap.as_ref().map(|s| tail_chars(&s.stderr, 2000)).unwrap_or_default(),
-                            }),
+                            payload: json!({"process_id": process_id, "command": command, "exit_code": exit_code, "stdout_tail": snap.as_ref().map(|s| tail_chars(&s.stdout, 3500)).unwrap_or_default(), "stderr_tail": snap.as_ref().map(|s| tail_chars(&s.stderr, 2000)).unwrap_or_default(), }),
                             exit_code,
                             suggested_next_action: None,
                         }).await;
@@ -1580,14 +1525,7 @@ async fn observe_terminal_target(
                                 "Process '{process_id}' produced no output for {}s",
                                 limit.as_secs()
                             ),
-                            payload: json!({
-                                "process_id": process_id,
-                                "command": command,
-                                "stalled_secs": limit.as_secs(),
-                                "running": snap.as_ref().map(|s| s.running).unwrap_or(true),
-                                "stdout_tail": snap.as_ref().map(|s| tail_chars(&s.stdout, 2000)).unwrap_or_default(),
-                                "stderr_tail": snap.as_ref().map(|s| tail_chars(&s.stderr, 1500)).unwrap_or_default(),
-                            }),
+                            payload: json!({"process_id": process_id, "command": command, "stalled_secs": limit.as_secs(), "running": snap.as_ref().map(|s| s.running).unwrap_or(true), "stdout_tail": snap.as_ref().map(|s| tail_chars(&s.stdout, 2000)).unwrap_or_default(), "stderr_tail": snap.as_ref().map(|s| tail_chars(&s.stderr, 1500)).unwrap_or_default(), }),
                             exit_code: None,
                             suggested_next_action: Some("Check if the process is waiting for stdin (`process_write`), hung (`process_kill`), or legitimately silent".to_owned()),
                         }).await;
@@ -1905,18 +1843,7 @@ async fn observe_browser_target(
                         .send(TargetTrigger {
                             reason,
                             summary,
-                            payload: json!({
-                                "session_id": session_id,
-                                "url": obs.url,
-                                "title": obs.title,
-                                "ready_state": obs.ready_state,
-                                "text_len": obs.text_len,
-                                "text_tail": obs.text_tail,
-                                "matched": matched_desc,
-                                "health_state": health.state.as_str(),
-                                "transient_events": captured_events,
-                                "inline_errors": obs.inline_errors,
-                            }),
+                            payload: json!({"session_id": session_id, "url": obs.url, "title": obs.title, "ready_state": obs.ready_state, "text_len": obs.text_len, "text_tail": obs.text_tail, "matched": matched_desc, "health_state": health.state.as_str(), "transient_events": captured_events, "inline_errors": obs.inline_errors, }),
                             exit_code: None,
                             suggested_next_action: None,
                         })
@@ -1946,17 +1873,7 @@ async fn observe_browser_target(
                         .send(TargetTrigger {
                             reason: WakeupReason::BrowserConditionMet,
                             summary,
-                            payload: json!({
-                                "session_id": session_id,
-                                "url": obs.url,
-                                "title": obs.title,
-                                "ready_state": obs.ready_state,
-                                "text_len": obs.text_len,
-                                "text_tail": obs.text_tail,
-                                "transient_events": captured_events,
-                                "inline_errors": obs.inline_errors,
-                                "health_state": health.state.as_str(),
-                            }),
+                            payload: json!({"session_id": session_id, "url": obs.url, "title": obs.title, "ready_state": obs.ready_state, "text_len": obs.text_len, "text_tail": obs.text_tail, "transient_events": captured_events, "inline_errors": obs.inline_errors, "health_state": health.state.as_str(), }),
                             exit_code: None,
                             suggested_next_action: Some(
                                 "Read the captured transient alert/toast message and handle it directly; do NOT blindly retry the same action or re-enter sleep_and_watch."
@@ -1988,15 +1905,7 @@ async fn observe_browser_target(
                         .send(TargetTrigger {
                             reason: WakeupReason::BrowserAnomaly,
                             summary,
-                            payload: json!({
-                                "session_id": session_id,
-                                "url": obs.url,
-                                "title": obs.title,
-                                "text_len": obs.text_len,
-                                "text_tail": obs.text_tail,
-                                "stalled_secs": stall_limit.as_secs(),
-                                "health": health,
-                            }),
+                            payload: json!({"session_id": session_id, "url": obs.url, "title": obs.title, "text_len": obs.text_len, "text_tail": obs.text_tail, "stalled_secs": stall_limit.as_secs(), "health": health, }),
                             exit_code: None,
                             suggested_next_action: Some(format!(
                                 "Inspect the frozen tab via browser_health(session_id='{session_id}', action='inspect') or recover with action='reload' / 'restart_engine'"
@@ -2163,11 +2072,7 @@ async fn observe_file_target(
                                         .send(TargetTrigger {
                                             reason: WakeupReason::FileChanged,
                                             summary,
-                                            payload: json!({
-                                                "path": path_str,
-                                                "needle": needle,
-                                                "tail": tail_chars(&content, 2000),
-                                            }),
+                                            payload: json!({"path": path_str, "needle": needle, "tail": tail_chars(&content, 2000), }),
                                             exit_code: None,
                                             suggested_next_action: None,
                                         })
@@ -2260,11 +2165,7 @@ async fn observe_http_target(
                         .send(TargetTrigger {
                             reason: WakeupReason::HttpReady,
                             summary,
-                            payload: json!({
-                                "url": url,
-                                "status": status,
-                                "body_preview": truncate_str(&body, 2000),
-                            }),
+                            payload: json!({"url": url, "status": status, "body_preview": truncate_str(&body, 2000), }),
                             exit_code: None,
                             suggested_next_action: None,
                         })

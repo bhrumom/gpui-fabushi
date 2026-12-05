@@ -6,13 +6,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::{
-    http::StatusCode,
-    response::{IntoResponse, Json, Response},
-};
+use axum::{ http::StatusCode, response::{IntoResponse, Json, Response}, };
 use chrono::Utc;
 use gpui_telegram_core::types::UserId;
-use magpie_gateway::oauth::{
+use fabushi_harness::gateway::oauth::{
     codex_device_poll_delay_ms, poll_codex_device_token_once, poll_device_token_once,
     resolve_xai_expiry_ms, start_codex_device_code, start_device_authorization,
     verify_copilot_entitlement, AttemptState, CredentialValue, DeviceAuthRequest,
@@ -31,9 +28,7 @@ use crate::server::AppState;
 
 use super::oauth_connect::StartOAuthResponse;
 use super::store::{derive_credential_key, insert_credential, InsertCredentialInput};
-use super::{
-    build_http_client, validate_safe_upstream_url, DriverEndpointOverride, OAuthAttemptExtra,
-};
+use super::{ build_http_client, validate_safe_upstream_url, DriverEndpointOverride, OAuthAttemptExtra, };
 
 pub(crate) struct StartDeviceFlowParams<'a> {
     pub user_id: UserId,
@@ -51,15 +46,9 @@ pub(crate) struct StartDeviceFlowParams<'a> {
     pub now_ms: i64,
 }
 
-pub(crate) enum DevicePollStep {
-    StillPending { extra_delay_ms: u64 },
-    Terminal,
-}
+pub(crate) enum DevicePollStep { StillPending { extra_delay_ms: u64 }, Terminal, }
 
-pub(crate) async fn start_device_flow_attempt(
-    state: &Arc<AppState>,
-    params: StartDeviceFlowParams<'_>,
-) -> Response {
+pub(crate) async fn start_device_flow_attempt(state: &Arc<AppState>, params: StartDeviceFlowParams<'_>) -> Response {
     let StartDeviceFlowParams {
         user_id,
         integration_id,
@@ -77,11 +66,8 @@ pub(crate) async fn start_device_flow_attempt(
     } = params;
 
     let is_codex_device = method_id.eq_ignore_ascii_case("chatgpt-headless");
-    let client_id = override_cfg
-        .and_then(|o| o.client_id.clone())
-        .or(req_client_id)
-        .or_else(|| driver.and_then(|d| d.default_client_id.clone()))
-        .unwrap_or_else(|| match integration_id {
+    let client_id = override_cfg.and_then(|o| o.client_id.clone()).or(req_client_id)
+        .or_else(|| driver.and_then(|d| d.default_client_id.clone())).unwrap_or_else(|| match integration_id {
             "fabushi" => FABUSHI_CLI_CLIENT_ID.to_string(),
             "opencode" | "opencode-go" => OPENCODE_CLI_CLIENT_ID.to_string(),
             "github-copilot" => GITHUB_COPILOT_CLIENT_ID.to_string(),
@@ -91,50 +77,33 @@ pub(crate) async fn start_device_flow_attempt(
     let mut copilot_api_base_url = override_cfg.and_then(|o| o.copilot_api_base_url.clone());
 
     let (device_code_url, token_url) = if integration_id == "github-copilot" {
-        let deploy = validated_fields
-            .get("deploymentType")
-            .and_then(Value::as_str)
-            .unwrap_or("github.com");
+        let deploy = validated_fields.get("deploymentType").and_then(Value::as_str).unwrap_or("github.com");
         if deploy == "enterprise" {
-            let ent_raw = validated_fields
-                .get("enterpriseUrl")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let ent_raw = validated_fields.get("enterpriseUrl").and_then(Value::as_str).unwrap_or_default();
             let parsed = match validate_safe_upstream_url(ent_raw, true) {
                 Ok(u) => u,
                 Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_enterprise_url", &msg),
             };
             let base = parsed.as_str().trim_end_matches('/').to_string();
-            if copilot_api_base_url.is_none() {
-                copilot_api_base_url = Some(format!("{base}/api/v3"));
-            }
+            if copilot_api_base_url.is_none() { copilot_api_base_url = Some(format!("{base}/api/v3")); }
             (
-                override_cfg
-                    .and_then(|o| o.device_code_url.clone())
+                override_cfg.and_then(|o| o.device_code_url.clone())
                     .unwrap_or_else(|| format!("{base}/login/device/code")),
-                override_cfg
-                    .and_then(|o| o.token_url.clone())
+                override_cfg.and_then(|o| o.token_url.clone())
                     .unwrap_or_else(|| format!("{base}/login/oauth/access_token")),
             )
         } else {
-            if copilot_api_base_url.is_none() {
-                copilot_api_base_url = Some(GITHUB_API_BASE_URL.to_string());
-            }
+            if copilot_api_base_url.is_none() { copilot_api_base_url = Some(GITHUB_API_BASE_URL.to_string()); }
             (
-                override_cfg
-                    .and_then(|o| o.device_code_url.clone())
+                override_cfg.and_then(|o| o.device_code_url.clone())
                     .unwrap_or_else(|| GITHUB_DEVICE_CODE_URL.to_string()),
-                override_cfg
-                    .and_then(|o| o.token_url.clone())
-                    .unwrap_or_else(|| GITHUB_ACCESS_TOKEN_URL.to_string()),
+                override_cfg.and_then(|o| o.token_url.clone()).unwrap_or_else(|| GITHUB_ACCESS_TOKEN_URL.to_string()),
             )
         }
     } else if matches!(integration_id, "fabushi" | "opencode" | "opencode-go") {
         let server_raw = validated_fields
             .get("server")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
         let base = if let Some(s) = server_raw {
             match validate_safe_upstream_url(s, true) {
                 Ok(u) => u.as_str().trim_end_matches('/').to_string(),
@@ -146,22 +115,15 @@ pub(crate) async fn start_device_flow_attempt(
             OPENCODE_CONSOLE_DEFAULT_URL.to_string()
         };
         (
-            override_cfg
-                .and_then(|o| o.device_code_url.clone())
+            override_cfg.and_then(|o| o.device_code_url.clone())
                 .unwrap_or_else(|| format!("{base}/auth/device/code")),
-            override_cfg
-                .and_then(|o| o.token_url.clone())
-                .unwrap_or_else(|| format!("{base}/auth/device/token")),
+            override_cfg.and_then(|o| o.token_url.clone()).unwrap_or_else(|| format!("{base}/auth/device/token")),
         )
     } else {
-        let dc = override_cfg
-            .and_then(|o| o.device_code_url.clone())
-            .or_else(|| driver.and_then(|d| d.default_device_code_url.clone()))
-            .unwrap_or_default();
-        let tu = override_cfg
-            .and_then(|o| o.token_url.clone())
-            .or_else(|| driver.and_then(|d| d.default_token_url.clone()))
-            .unwrap_or_default();
+        let dc = override_cfg.and_then(|o| o.device_code_url.clone())
+            .or_else(|| driver.and_then(|d| d.default_device_code_url.clone())).unwrap_or_default();
+        let tu = override_cfg.and_then(|o| o.token_url.clone())
+            .or_else(|| driver.and_then(|d| d.default_token_url.clone())).unwrap_or_default();
         (dc, tu)
     };
 
@@ -175,22 +137,9 @@ pub(crate) async fn start_device_flow_attempt(
             match start_codex_device_code(&http, Some(&device_code_url), &client_id).await {
                 Ok(resp) => {
                     let uri = resp.verification_uri.clone();
-                    (
-                        resp.device_auth_id,
-                        resp.user_code,
-                        uri.clone(),
-                        uri,
-                        resp.interval.max(1),
-                        None,
-                    )
+                    (resp.device_auth_id, resp.user_code, uri.clone(), uri, resp.interval.max(1), None)
                 }
-                Err(e) => {
-                    return err_resp(
-                        StatusCode::BAD_GATEWAY,
-                        "device_auth_failed",
-                        &e.to_string(),
-                    );
-                }
+                Err(e) => { return err_resp(StatusCode::BAD_GATEWAY, "device_auth_failed", &e.to_string(),); }
             }
         } else {
             let supports_org_scope = matches!(integration_id, "fabushi" | "opencode" | "opencode-go");
@@ -208,9 +157,7 @@ pub(crate) async fn start_device_flow_attempt(
             };
             match start_device_authorization(&http, &auth_req).await {
                 Ok(resp) => {
-                    let auth_url = resp
-                        .verification_uri_complete
-                        .clone()
+                    let auth_url = resp.verification_uri_complete.clone()
                         .unwrap_or_else(|| resp.verification_uri.clone());
                     let ttl = (resp.expires_in.clamp(30, 600) as i64).saturating_mul(1_000);
                     (
@@ -222,19 +169,11 @@ pub(crate) async fn start_device_flow_attempt(
                         Some(ttl),
                     )
                 }
-                Err(e) => {
-                    return err_resp(
-                        StatusCode::BAD_GATEWAY,
-                        "device_auth_failed",
-                        &e.to_string(),
-                    );
-                }
+                Err(e) => { return err_resp(StatusCode::BAD_GATEWAY, "device_auth_failed", &e.to_string(),); }
             }
         };
 
-    let instructions = format!(
-        "Visit {verification_uri} and enter code {user_code} to link {integration_name}."
-    );
+    let instructions = format!("Visit {verification_uri} and enter code {user_code} to link {integration_name}.");
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     let reg = OAuthAttemptRegistration {
         attempt_id: None,
@@ -252,9 +191,7 @@ pub(crate) async fn start_device_flow_attempt(
         metadata,
         ttl_ms,
     };
-    let attempt = state
-        .oauth_attempts
-        .register_oauth_attempt(reg, now_ms, Some(cancel_tx));
+    let attempt = state.oauth_attempts.register_oauth_attempt(reg, now_ms, Some(cancel_tx));
 
     let extra = OAuthAttemptExtra {
         user_id: user_id.0,
@@ -279,13 +216,9 @@ pub(crate) async fn start_device_flow_attempt(
         saved_credential_id: Arc::new(RwLock::new(None)),
         finalization_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
-    state
-        .integrations_runtime
-        .insert_oauth_extra(attempt.attempt_id.clone(), extra.clone());
+    state.integrations_runtime.insert_oauth_extra(attempt.attempt_id.clone(), extra.clone());
 
-    let poll_ms = override_cfg
-        .and_then(|o| o.device_poll_interval_ms)
-        .unwrap_or_else(|| {
+    let poll_ms = override_cfg.and_then(|o| o.device_poll_interval_ms).unwrap_or_else(|| {
             if is_codex_device {
                 codex_device_poll_delay_ms(poll_interval_secs)
             } else {
@@ -298,17 +231,11 @@ pub(crate) async fn start_device_flow_attempt(
         let mut delay_ms = poll_ms.max(25);
         loop {
             tokio::select! {
-                _ = &mut cancel_rx => {
-                    break;
-                }
+                _ = &mut cancel_rx => { break; }
                 _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
             }
-            let Some(cur) = state_bg.oauth_attempts.oauth_attempt_status(&aid_bg) else {
-                break;
-            };
-            if cur.status != AttemptState::Pending {
-                break;
-            }
+            let Some(cur) = state_bg.oauth_attempts.oauth_attempt_status(&aid_bg) else { break; };
+            if cur.status != AttemptState::Pending { break; }
             match poll_and_maybe_finalize_device(&state_bg, user_id, &aid_bg, &extra).await {
                 DevicePollStep::StillPending { extra_delay_ms } => {
                     delay_ms = delay_ms.saturating_add(extra_delay_ms);
@@ -338,8 +265,7 @@ pub(crate) async fn start_device_flow_attempt(
             dpop_thumbprint: None,
             time: attempt.time,
         }),
-    )
-        .into_response()
+    ).into_response()
 }
 
 pub(crate) async fn poll_and_maybe_finalize_device(
@@ -349,15 +275,9 @@ pub(crate) async fn poll_and_maybe_finalize_device(
     extra: &OAuthAttemptExtra,
 ) -> DevicePollStep {
     let _guard = extra.finalization_lock.lock().await;
-    if extra.saved_credential_id.read().is_some() {
-        return DevicePollStep::Terminal;
-    }
-    let Some(cur) = state.oauth_attempts.oauth_attempt_context(attempt_id) else {
-        return DevicePollStep::Terminal;
-    };
-    if cur.status.status != AttemptState::Pending {
-        return DevicePollStep::Terminal;
-    }
+    if extra.saved_credential_id.read().is_some() { return DevicePollStep::Terminal; }
+    let Some(cur) = state.oauth_attempts.oauth_attempt_context(attempt_id) else { return DevicePollStep::Terminal; };
+    if cur.status.status != AttemptState::Pending { return DevicePollStep::Terminal; }
 
     let now_ms = Utc::now().timestamp_millis();
     let Some(ref token_url) = extra.token_url else {
@@ -369,9 +289,7 @@ pub(crate) async fn poll_and_maybe_finalize_device(
         return DevicePollStep::Terminal;
     };
     let Some(ref device_code) = extra.device_code else {
-        let _ = state
-            .oauth_attempts
-            .fail_oauth_attempt(attempt_id, "Missing device_code", now_ms);
+        let _ = state.oauth_attempts.fail_oauth_attempt(attempt_id, "Missing device_code", now_ms);
         return DevicePollStep::Terminal;
     };
     let http = match build_http_client(Some(token_url)) {
@@ -431,16 +349,12 @@ pub(crate) async fn poll_and_maybe_finalize_device(
                         now_ms,
                     );
                 }
-                Err(msg) => {
-                    let _ = state.oauth_attempts.fail_oauth_attempt(attempt_id, msg, now_ms);
-                }
+                Err(msg) => { let _ = state.oauth_attempts.fail_oauth_attempt(attempt_id, msg, now_ms); }
             }
             DevicePollStep::Terminal
         }
         Err(e) => {
-            let _ = state
-                .oauth_attempts
-                .fail_oauth_attempt(attempt_id, e.to_string(), now_ms);
+            let _ = state.oauth_attempts.fail_oauth_attempt(attempt_id, e.to_string(), now_ms);
             DevicePollStep::Terminal
         }
     }
@@ -455,50 +369,31 @@ async fn persist_device_token(
     now_ms: i64,
 ) -> Result<String, String> {
     let mut metadata = ctx.metadata.clone();
-    if let Some(ref org_id) = tok.org_id {
-        metadata.insert("org_id".to_string(), json!(org_id));
-    }
-    if let Some(ref org_name) = tok.org_name {
-        metadata.insert("org_name".to_string(), json!(org_name));
-    }
+    if let Some(ref org_id) = tok.org_id { metadata.insert("org_id".to_string(), json!(org_id)); }
+    if let Some(ref org_name) = tok.org_name { metadata.insert("org_name".to_string(), json!(org_name)); }
 
     if extra.integration_id == "github-copilot" {
-        let api_base = extra
-            .copilot_api_base_url
-            .as_deref()
-            .unwrap_or(GITHUB_API_BASE_URL);
+        let api_base = extra.copilot_api_base_url.as_deref().unwrap_or(GITHUB_API_BASE_URL);
         let copilot_http = build_http_client(Some(api_base))?;
-        let entitlement = verify_copilot_entitlement(&copilot_http, api_base, &tok.access_token)
-            .await
+        let entitlement = verify_copilot_entitlement(&copilot_http, api_base, &tok.access_token).await
             .map_err(|e| e.to_string())?;
         if let Some(ref ep) = entitlement.api_endpoint {
             metadata.insert("copilot_api_endpoint".to_string(), json!(ep));
         }
-        if let Some(ref sku) = entitlement.sku {
-            metadata.insert("copilot_sku".to_string(), json!(sku));
-        }
+        if let Some(ref sku) = entitlement.sku { metadata.insert("copilot_sku".to_string(), json!(sku)); }
     }
 
     let expires_at_ms = if extra.integration_id == "xai" {
         resolve_xai_expiry_ms(tok.expires_in, &tok.access_token, now_ms)
     } else {
-        tok.expires_in
-            .filter(|&s| s > 0)
-            .map(|s| now_ms.saturating_add(s.saturating_mul(1_000)))
+        tok.expires_in.filter(|&s| s > 0).map(|s| now_ms.saturating_add(s.saturating_mul(1_000)))
     };
 
-    let scopes: Vec<String> = tok
-        .scope
-        .as_deref()
-        .map(|s| s.split_whitespace().map(ToOwned::to_owned).collect())
+    let scopes: Vec<String> = tok.scope.as_deref().map(|s| s.split_whitespace().map(ToOwned::to_owned).collect())
         .unwrap_or_default();
 
     let key = derive_credential_key(state).map_err(|e| e.to_string())?;
-    let label = extra
-        .label
-        .clone()
-        .or_else(|| tok.org_name.clone())
-        .filter(|s| !s.trim().is_empty())
+    let label = extra.label.clone().or_else(|| tok.org_name.clone()).filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("{} ({})", extra.integration_id, extra.method_id));
 
     let summary = insert_credential(
@@ -523,8 +418,7 @@ async fn persist_device_token(
             metadata,
             activate: extra.activate,
         },
-    )
-    .map_err(|e| e.to_string())?;
+    ).map_err(|e| e.to_string())?;
     super::sync_active_integration_to_magpie(state, user_id, &summary.integration_id);
     Ok(summary.credential_id)
 }

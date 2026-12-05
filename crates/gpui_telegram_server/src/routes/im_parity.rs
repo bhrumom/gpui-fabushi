@@ -28,9 +28,7 @@ use axum::{
 use chrono::Utc;
 use gpui_telegram_core::types::{ChatFlags, ChatId, MessageFlags, MsgId, PeerId, TopicId, UserId};
 use gpui_telegram_proto::message::{ForwardInfo, MessageContent, MessageEntity, MessageItem};
-use gpui_telegram_proto::sync::{
-    ChatActionEvent, GroupCallParticipantDto, PtsUpdate, UpdateEvent,
-};
+use gpui_telegram_proto::sync::{ ChatActionEvent, GroupCallParticipantDto, PtsUpdate, UpdateEvent, };
 use gpui_telegram_proto::ws::WsServerFrame;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -84,12 +82,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route(
             "/api/v1/chats/{chat_id}/scheduled",
             get(scheduled_list).put(scheduled_update_body).delete(scheduled_delete_query_or_body),
-        )
-        .route(
+        ).route(
             "/api/v1/chats/{chat_id}/scheduled/{msg_id}",
             put(scheduled_update_path).delete(scheduled_delete_path),
-        )
-        .route("/api/v1/chats/{chat_id}/scheduled/{msg_id}/send-now", post(scheduled_send_now))
+        ).route("/api/v1/chats/{chat_id}/scheduled/{msg_id}/send-now", post(scheduled_send_now))
         // Area 3: Join Requests
         .route("/api/v1/chats/{chat_id}/join-requests", get(join_requests_list))
         .route("/api/v1/chats/{chat_id}/join-requests/{user_id}/approve", post(join_requests_approve))
@@ -109,8 +105,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/v1/saved/tags", get(saved_tags_list).post(saved_tags_add).delete(saved_tags_delete))
         .route("/api/v1/saved/tags/{tag}", delete(saved_tags_delete_path))
         .route("/api/v1/chats/{chat_id}/mark-unread", post(chat_mark_unread))
-        .route("/api/v1/reports", post(reports_create))
-        .route("/api/v1/messages/translate", post(messages_translate))
+        .route("/api/v1/reports", post(reports_create)).route("/api/v1/messages/translate", post(messages_translate))
         // Area 8: Shared Media Pagination
         .route("/api/v1/chats/{chat_id}/shared_media", get(shared_media_list))
         // Area 9: Stories Reply, Secret Chats, Group Calls SFU
@@ -131,9 +126,7 @@ pub fn router() -> Router<Arc<AppState>> {
 
 fn format_scheduled_json(r: &ScheduledMessageRecord) -> Value {
     let content: Value = serde_json::from_str(&r.content_json).unwrap_or(Value::Null);
-    let text = serde_json::from_str::<MessageContent>(&r.content_json)
-        .ok()
-        .map(|c| extract_message_content_text(&c))
+    let text = serde_json::from_str::<MessageContent>(&r.content_json).ok().map(|c| extract_message_content_text(&c))
         .unwrap_or_default();
     json!({
         "scheduled_id": r.scheduled_id,
@@ -206,11 +199,8 @@ async fn scheduled_update_impl(
         if trimmed.is_empty() || trimmed.chars().count() > 4096 {
             return err_resp(StatusCode::BAD_REQUEST, "invalid_text", "text must be 1..=4096 chars");
         }
-        let entities: Vec<MessageEntity> = payload
-            .get("entities")
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
+        let entities: Vec<MessageEntity> = payload.get("entities").cloned()
+            .and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         if let Err(e) = gpui_telegram_proto::message::validate_message_entities(trimmed, &entities) {
             return err_resp(StatusCode::BAD_REQUEST, "invalid_entities", &e.to_string());
         }
@@ -288,15 +278,9 @@ async fn scheduled_update_body(
     body: Bytes,
 ) -> Response {
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
-    let Some(sched_id) = payload
-        .get("scheduled_id")
-        .or_else(|| payload.get("message_id"))
-        .or_else(|| payload.get("id"))
-        .and_then(|v| v.as_i64())
-        .filter(|&id| id > 0)
-    else {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_id", "Positive scheduled_id or message_id required");
-    };
+    let Some(sched_id) = payload.get("scheduled_id").or_else(|| payload.get("message_id"))
+        .or_else(|| payload.get("id")).and_then(|v| v.as_i64()).filter(|&id| id > 0)
+    else { return err_resp(StatusCode::BAD_REQUEST, "invalid_id", "Positive scheduled_id or message_id required"); };
     scheduled_update_impl(&state, &auth, chat_id, sched_id, payload).await
 }
 
@@ -342,11 +326,7 @@ async fn scheduled_delete_query_or_body(
     if !body.is_empty() {
         if let Ok(val) = serde_json::from_slice::<Value>(&body) {
             if let Some(arr) = val.get("ids").or_else(|| val.get("message_ids")).and_then(|v| v.as_array()) {
-                for item in arr {
-                    if let Some(id) = item.as_i64() {
-                        if !ids.contains(&id) { ids.push(id); }
-                    }
-                }
+                for item in arr { if let Some(id) = item.as_i64() { if !ids.contains(&id) { ids.push(id); } } }
             } else if let Some(id) = val.get("scheduled_id").or_else(|| val.get("message_id")).and_then(|v| v.as_i64()) {
                 if !ids.contains(&id) { ids.push(id); }
             }
@@ -359,9 +339,7 @@ async fn scheduled_delete_query_or_body(
     for sid in ids {
         if let Ok(Some(r)) = state.db.get_scheduled_message(ChatId(chat_id), sid) {
             if r.status == "pending" && (r.sender_id == auth.user_id.0 || is_admin) {
-                if state.db.delete_scheduled_message(ChatId(chat_id), sid).unwrap_or(false) {
-                    deleted.push(sid);
-                }
+                if state.db.delete_scheduled_message(ChatId(chat_id), sid).unwrap_or(false) { deleted.push(sid); }
             }
         }
     }
@@ -394,11 +372,7 @@ async fn scheduled_send_now(
         is_admin
     } else {
         chat.creator_id == sender_uid
-            || state
-                .db
-                .get_chat_member(ChatId(chat_id), sender_uid)
-                .ok()
-                .flatten()
+            || state.db.get_chat_member(ChatId(chat_id), sender_uid).ok().flatten()
                 .is_some_and(|m| crate::db::ServerDatabase::is_admin_member_role(&m.role))
     };
     if let Err(retry_after) = check_slowmode(&state.db, &chat, sender_uid, sender_is_admin, now_ms) {
@@ -410,8 +384,7 @@ async fn scheduled_send_now(
                 "retry_after": retry_after,
                 "retry_after_seconds": retry_after,
             })),
-        )
-            .into_response();
+        ).into_response();
         if let Ok(hv) = HeaderValue::from_str(&retry_after.to_string()) {
             resp.headers_mut().insert("Retry-After", hv);
         }
@@ -433,12 +406,8 @@ async fn scheduled_send_now(
 // --- Area 3: Join Requests Approval Queue ---
 
 fn can_manage_join_requests(chat: &crate::db::schema::ChatRecord, member: Option<&crate::db::schema::ChatMemberRecord>, user_id: UserId, is_admin: bool) -> bool {
-    if chat.creator_id == user_id {
-        return true;
-    }
-    if !is_admin {
-        return false;
-    }
+    if chat.creator_id == user_id { return true; }
+    if !is_admin { return false; }
     let rights = member.map(|m| m.admin_rights).unwrap_or(0);
     (rights & (ADMIN_RIGHTS_INVITE_USERS | ADMIN_RIGHTS_PROCESS_JOIN_REQUESTS)) != 0
 }
@@ -484,9 +453,7 @@ async fn join_requests_approve(
             if let Ok(pts_update) = state.pts_engine.append_update(
                 ChatId(chat_id),
                 UpdateEvent::ChatAction(ChatActionEvent::UserJoined { user_id: UserId(user_id) }),
-            ) {
-                broadcast_chat_pts(&state, ChatId(chat_id), pts_update);
-            }
+            ) { broadcast_chat_pts(&state, ChatId(chat_id), pts_update); }
             let ev = WsServerFrame::Update(UpdateEvent::JoinRequestUpdated {
                 chat_id: ChatId(chat_id),
                 user_id: UserId(user_id),
@@ -494,9 +461,7 @@ async fn join_requests_approve(
             });
             state.gateway_hub.broadcast_to_user(UserId(user_id), ev.clone());
             if let Ok(admins) = state.db.list_chat_admin_user_ids(ChatId(chat_id)) {
-                for adm in admins {
-                    state.gateway_hub.broadcast_to_user(adm, ev.clone());
-                }
+                for adm in admins { state.gateway_hub.broadcast_to_user(adm, ev.clone()); }
             }
             record_admin_log_event(
                 &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
@@ -530,9 +495,7 @@ async fn join_requests_decline(
             });
             state.gateway_hub.broadcast_to_user(UserId(user_id), ev.clone());
             if let Ok(admins) = state.db.list_chat_admin_user_ids(ChatId(chat_id)) {
-                for adm in admins {
-                    state.gateway_hub.broadcast_to_user(adm, ev.clone());
-                }
+                for adm in admins { state.gateway_hub.broadcast_to_user(adm, ev.clone()); }
             }
             record_admin_log_event(
                 &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
@@ -567,11 +530,8 @@ async fn chat_permissions_update(
         return err_resp(StatusCode::FORBIDDEN, "forbidden", "Admin rights required to update default permissions");
     }
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
-    let rights_val = payload
-        .get("default_banned_rights")
-        .or_else(|| payload.get("banned_rights"))
-        .or_else(|| payload.get("permissions"))
-        .unwrap_or(&payload);
+    let rights_val = payload.get("default_banned_rights").or_else(|| payload.get("banned_rights"))
+        .or_else(|| payload.get("permissions")).unwrap_or(&payload);
     let Some(mask) = parse_banned_rights(rights_val) else {
         return err_resp(StatusCode::BAD_REQUEST, "invalid_permissions", "Valid permissions bitmask or object required");
     };
@@ -610,28 +570,19 @@ async fn chat_member_restrict(
     let is_creator = chat.creator_id == auth.user_id;
     let can_ban = is_creator
         || (is_admin && (caller_member.as_ref().map(|m| m.admin_rights).unwrap_or(0) & ADMIN_RIGHTS_BAN_USERS) != 0);
-    if !can_ban {
-        return err_resp(StatusCode::FORBIDDEN, "forbidden", "Admin lacks ban_users permission");
-    }
+    if !can_ban { return err_resp(StatusCode::FORBIDDEN, "forbidden", "Admin lacks ban_users permission"); }
     let Some(mut target) = state.db.get_chat_member(ChatId(chat_id), UserId(user_id)).ok().flatten() else {
         return err_resp(StatusCode::NOT_FOUND, "not_found", "Target user is not a member of this chat");
     };
     if chat.creator_id == UserId(user_id)
         || (!is_creator && crate::db::ServerDatabase::is_admin_member_role(&target.role))
-    {
-        return err_resp(StatusCode::FORBIDDEN, "forbidden", "Cannot restrict chat owner or peer admin");
-    }
+    { return err_resp(StatusCode::FORBIDDEN, "forbidden", "Cannot restrict chat owner or peer admin"); }
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
-    let rights_val = payload
-        .get("banned_rights")
-        .or_else(|| payload.get("permissions"))
-        .unwrap_or(&payload);
+    let rights_val = payload.get("banned_rights").or_else(|| payload.get("permissions")).unwrap_or(&payload);
     let Some(mask) = parse_banned_rights(rights_val) else {
         return err_resp(StatusCode::BAD_REQUEST, "invalid_permissions", "Valid banned_rights bitmask or permissions object required");
     };
-    let until_date_ms = payload
-        .get("until_date_ms")
-        .and_then(|v| v.as_i64())
+    let until_date_ms = payload.get("until_date_ms").and_then(|v| v.as_i64())
         .or_else(|| payload.get("until_date").and_then(|v| v.as_i64()).map(|s| if s > 10_000_000_000 { s } else { s * 1000 }))
         .filter(|&u| u > 0);
     let before = json!({ "role": target.role, "banned_rights": target.banned_rights, "until_date_ms": target.until_date_ms });
@@ -649,9 +600,7 @@ async fn chat_member_restrict(
     target.updated_at_ms = Utc::now().timestamp_millis();
     match state.db.add_chat_member(&target) {
         Ok(()) => {
-            if new_role == "banned" {
-                state.gateway_hub.unsubscribe_chat(chat_id, UserId(user_id));
-            }
+            if new_role == "banned" { state.gateway_hub.unsubscribe_chat(chat_id, UserId(user_id)); }
             let action = if new_role == "banned" { "member_banned" } else { "member_restricted" };
             record_admin_log_event(
                 &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
@@ -689,19 +638,10 @@ async fn chat_transfer_ownership(
         return err_resp(StatusCode::FORBIDDEN, "forbidden", "Only chat owner can transfer ownership");
     }
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
-    let Some(new_owner_raw) = payload
-        .get("new_owner_id")
-        .or_else(|| payload.get("new_owner_user_id"))
-        .or_else(|| payload.get("user_id"))
-        .and_then(|v| v.as_u64())
-        .filter(|&id| id > 0)
-    else {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_target", "new_owner_id is required");
-    };
-    let password = payload
-        .get("password")
-        .or_else(|| payload.get("cloud_password"))
-        .and_then(|v| v.as_str())
+    let Some(new_owner_raw) = payload.get("new_owner_id").or_else(|| payload.get("new_owner_user_id"))
+        .or_else(|| payload.get("user_id")).and_then(|v| v.as_u64()).filter(|&id| id > 0)
+    else { return err_resp(StatusCode::BAD_REQUEST, "invalid_target", "new_owner_id is required"); };
+    let password = payload.get("password").or_else(|| payload.get("cloud_password")).and_then(|v| v.as_str())
         .unwrap_or("");
     let Some(hash) = state.db.get_two_factor_hash(auth.user_id).ok().flatten() else {
         return err_resp(StatusCode::FORBIDDEN, "two_factor_required", "Cloud 2FA password must be enabled to transfer ownership");
@@ -719,11 +659,7 @@ async fn chat_transfer_ownership(
     if target_user.is_bot {
         return err_resp(StatusCode::BAD_REQUEST, "invalid_target", "Cannot transfer ownership to a bot");
     }
-    let is_active_member = state
-        .db
-        .get_chat_member(ChatId(chat_id), new_owner)
-        .ok()
-        .flatten()
+    let is_active_member = state.db.get_chat_member(ChatId(chat_id), new_owner).ok().flatten()
         .is_some_and(|m| !crate::db::ServerDatabase::is_inactive_member_role(&m.role));
     if !is_active_member {
         return err_resp(StatusCode::BAD_REQUEST, "not_a_member", "New owner must be an active chat member");
@@ -756,14 +692,9 @@ async fn channel_post_comments(
     Path((chat_id, msg_id)): Path<(i64, i64)>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) {
-        return r;
-    }
+    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) { return r; }
     let limit = q.get("limit").and_then(|s| s.parse::<u32>().ok()).unwrap_or(50).clamp(1, 100);
-    let Some((disc_cid, disc_mid)) = state
-        .db
-        .get_channel_discussion_mirror(ChatId(chat_id), MsgId(msg_id))
-        .ok()
+    let Some((disc_cid, disc_mid)) = state.db.get_channel_discussion_mirror(ChatId(chat_id), MsgId(msg_id)).ok()
         .flatten()
     else {
         return (
@@ -771,14 +702,8 @@ async fn channel_post_comments(
             Json(json!({ "chat_id": chat_id, "message_id": msg_id, "discussion_chat_id": Value::Null, "discussion_message_id": Value::Null, "comments": [], "total": 0 })),
         ).into_response();
     };
-    let rows = state
-        .db
-        .list_discussion_comments(disc_cid, disc_mid, auth.user_id, limit)
-        .unwrap_or_default();
-    let comments: Vec<Value> = rows
-        .iter()
-        .map(|r| format_message_json(&state, r, auth.user_id))
-        .collect();
+    let rows = state.db.list_discussion_comments(disc_cid, disc_mid, auth.user_id, limit).unwrap_or_default();
+    let comments: Vec<Value> = rows.iter().map(|r| format_message_json(&state, r, auth.user_id)).collect();
     let total = comments.len();
     (
         StatusCode::OK,
@@ -831,9 +756,7 @@ async fn admin_log_list(
     }
     let actions_vec = q
         .get("filter")
-        .or_else(|| q.get("action"))
-        .map(|s| expand_admin_log_filter(s))
-        .filter(|v| !v.is_empty());
+        .or_else(|| q.get("action")).map(|s| expand_admin_log_filter(s)).filter(|v| !v.is_empty());
     let admin_id = q.get("admin_id").and_then(|s| s.parse::<u64>().ok()).map(UserId);
     let q_text = q.get("q").map(String::as_str);
     let before_id = q.get("before_id").and_then(|s| s.parse::<i64>().ok());
@@ -851,22 +774,13 @@ async fn admin_log_list(
 fn compute_boost_level(boost_count: u32) -> (u32, u32) {
     const THRESHOLDS: &[u32] = &[0, 1, 3, 6, 10, 15, 25, 40, 60, 85, 120];
     let mut level = 0u32;
-    for (idx, &req) in THRESHOLDS.iter().enumerate() {
-        if boost_count >= req {
-            level = idx as u32;
-        }
-    }
-    let next = THRESHOLDS
-        .get((level as usize) + 1)
-        .copied()
-        .unwrap_or(boost_count + 40);
+    for (idx, &req) in THRESHOLDS.iter().enumerate() { if boost_count >= req { level = idx as u32; } }
+    let next = THRESHOLDS.get((level as usize) + 1).copied().unwrap_or(boost_count + 40);
     (level, next)
 }
 
 async fn boosts_list(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(chat_id): Path<i64>) -> Response {
-    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) {
-        return r;
-    }
+    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) { return r; }
     let now_ms = Utc::now().timestamp_millis();
     match state.db.list_active_chat_boosts(ChatId(chat_id), now_ms) {
         Ok(boosts) => {
@@ -940,33 +854,16 @@ pub fn strip_content_caption(content: &mut MessageContent) {
     }
 }
 
-async fn messages_forward_batch(
-    auth: AuthBearer,
-    State(state): State<Arc<AppState>>,
-    body: Bytes,
-) -> Response {
+async fn messages_forward_batch(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
-    let Some(from_cid) = payload
-        .get("from_chat_id")
-        .or_else(|| payload.get("source_chat_id"))
-        .and_then(|v| v.as_i64())
+    let Some(from_cid) = payload.get("from_chat_id").or_else(|| payload.get("source_chat_id"))
+        .and_then(|v| v.as_i64()).filter(|&c| c > 0)
+    else { return err_resp(StatusCode::BAD_REQUEST, "invalid_from_chat_id", "Positive from_chat_id is required"); };
+    let Some(to_cid) = payload.get("to_chat_id").or_else(|| payload.get("chat_id")).and_then(|v| v.as_i64())
         .filter(|&c| c > 0)
-    else {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_from_chat_id", "Positive from_chat_id is required");
-    };
-    let Some(to_cid) = payload
-        .get("to_chat_id")
-        .or_else(|| payload.get("chat_id"))
-        .and_then(|v| v.as_i64())
-        .filter(|&c| c > 0)
-    else {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_to_chat_id", "Positive to_chat_id is required");
-    };
-    let mut msg_ids: Vec<i64> = payload
-        .get("message_ids")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|v| v.as_i64()).filter(|&id| id > 0).collect())
-        .unwrap_or_default();
+    else { return err_resp(StatusCode::BAD_REQUEST, "invalid_to_chat_id", "Positive to_chat_id is required"); };
+    let mut msg_ids: Vec<i64> = payload.get("message_ids").and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_i64()).filter(|&id| id > 0).collect()).unwrap_or_default();
     if msg_ids.is_empty() {
         if let Some(single) = payload.get("message_id").and_then(|v| v.as_i64()).filter(|&id| id > 0) {
             msg_ids.push(single);
@@ -1056,12 +953,8 @@ async fn messages_forward_batch(
         }
         let Ok(orig_item) = MessagePipeline::record_to_item(&orig) else { continue; };
         let mut content = orig_item.content;
-        if let MessageContent::Dice(ref mut d) = content {
-            d.value = roll_server_dice_value(&d.emoji);
-        }
-        if drop_captions {
-            strip_content_caption(&mut content);
-        }
+        if let MessageContent::Dice(ref mut d) = content { d.value = roll_server_dice_value(&d.emoji); }
+        if drop_captions { strip_content_caption(&mut content); }
         if let Err(msg) = check_content_restrictions(restrictions, &content) {
             return err_resp(StatusCode::FORBIDDEN, "restricted", msg);
         }
@@ -1134,10 +1027,7 @@ async fn messages_forward_batch(
         item.flags = MessageFlags { is_out: true, is_silent: silent, is_forwarded: !drop_author, ..Default::default() };
         match state.message_pipeline.process_incoming_message_strict(item) {
             Ok(pts_update) => {
-                let new_mid = match &pts_update.event {
-                    UpdateEvent::NewMessage(m) => m.id,
-                    _ => MsgId(0),
-                };
+                let new_mid = match &pts_update.event { UpdateEvent::NewMessage(m) => m.id, _ => MsgId(0), };
                 if pts_update.pts_count > 0 && !matches!(content, MessageContent::Encrypted(_)) {
                     let preview = extract_message_content_text(&content);
                     state.search_indexer.index_message_nonblocking(SearchDocument::new(
@@ -1158,9 +1048,7 @@ async fn messages_forward_batch(
             Err(e) => return map_telegram_err(e),
         }
     }
-    if forwarded.is_empty() {
-        return err_resp(StatusCode::NOT_FOUND, "not_found", "No forwardable messages found");
-    }
+    if forwarded.is_empty() { return err_resp(StatusCode::NOT_FOUND, "not_found", "No forwardable messages found"); }
     (
         StatusCode::OK,
         Json(json!({ "from_chat_id": from_cid, "to_chat_id": to_cid, "forwarded": forwarded, "messages": forwarded, "count": forwarded.len() })),
@@ -1173,14 +1061,10 @@ async fn todo_toggle(
     Path((chat_id, msg_id)): Path<(i64, i64)>,
     body: Bytes,
 ) -> Response {
-    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) {
-        return r;
-    }
+    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) { return r; }
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
     let item_id_owned = payload.get("item_id").or_else(|| payload.get("id")).and_then(|v| {
-        v.as_str()
-            .map(str::to_string)
-            .or_else(|| v.as_i64().map(|n| n.to_string()))
+        v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string()))
             .or_else(|| v.as_u64().map(|n| n.to_string()))
     });
     let item_id = item_id_owned.as_deref();
@@ -1204,9 +1088,7 @@ async fn todo_append(
     Path((chat_id, msg_id)): Path<(i64, i64)>,
     body: Bytes,
 ) -> Response {
-    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) {
-        return r;
-    }
+    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) { return r; }
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
     let mut new_items: Vec<(Option<String>, String)> = Vec::new();
     if let Some(arr) = payload.get("items").and_then(|v| v.as_array()) {
@@ -1215,9 +1097,7 @@ async fn todo_append(
                 new_items.push((None, s.to_string()));
             } else if let Some(obj) = item.as_object() {
                 let id = obj.get("id").and_then(|v| {
-                    v.as_str()
-                        .map(str::to_string)
-                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string()))
                         .or_else(|| v.as_u64().map(|n| n.to_string()))
                 });
                 let title = obj.get("title").or_else(|| obj.get("text")).and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1226,9 +1106,7 @@ async fn todo_append(
         }
     } else if let Some(title) = payload.get("title").or_else(|| payload.get("text")).and_then(|v| v.as_str()) {
         let id = payload.get("id").and_then(|v| {
-            v.as_str()
-                .map(str::to_string)
-                .or_else(|| v.as_i64().map(|n| n.to_string()))
+            v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string()))
                 .or_else(|| v.as_u64().map(|n| n.to_string()))
         });
         new_items.push((id, title.to_string()));
@@ -1257,9 +1135,7 @@ async fn poll_voters_list(
     let offset = q.get("offset").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
     match state.db.list_poll_voters(poll_id, option_id, limit, offset) {
         Ok((cid, is_anon, voters, total)) => {
-            if let Err(r) = check_active_membership(&state, cid, auth.user_id) {
-                return r;
-            }
+            if let Err(r) = check_active_membership(&state, cid, auth.user_id) { return r; }
             if is_anon {
                 return err_resp(StatusCode::FORBIDDEN, "poll_is_anonymous", "Cannot list voters of an anonymous poll");
             }
@@ -1283,11 +1159,7 @@ async fn saved_tags_list(
 
 async fn saved_tags_add(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
-    let tag = payload
-        .get("tag")
-        .or_else(|| payload.get("emoji"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
+    let tag = payload.get("tag").or_else(|| payload.get("emoji")).and_then(|v| v.as_str()).map(str::trim)
         .unwrap_or("");
     if tag.is_empty() || tag.chars().count() > 64 {
         return err_resp(StatusCode::BAD_REQUEST, "invalid_tag", "tag must be 1..=64 characters");
@@ -1297,9 +1169,7 @@ async fn saved_tags_add(auth: AuthBearer, State(state): State<Arc<AppState>>, bo
     };
     let chat_id = match payload.get("chat_id").and_then(|v| v.as_i64()).filter(|&id| id > 0) {
         Some(cid) => {
-            if let Err(r) = check_active_membership(&state, ChatId(cid), auth.user_id) {
-                return r;
-            }
+            if let Err(r) = check_active_membership(&state, ChatId(cid), auth.user_id) { return r; }
             ChatId(cid)
         }
         None => match state.db.get_or_create_saved_chat_id(auth.user_id) {
@@ -1324,28 +1194,14 @@ async fn saved_tags_delete(
     body: Bytes,
 ) -> Response {
     let body_val = if body.is_empty() { Value::Null } else { serde_json::from_slice(&body).unwrap_or(Value::Null) };
-    let tag = q
-        .get("tag")
-        .or_else(|| q.get("emoji"))
-        .map(String::as_str)
-        .or_else(|| body_val.get("tag").or_else(|| body_val.get("emoji")).and_then(|v| v.as_str()))
-        .map(str::trim)
+    let tag = q.get("tag").or_else(|| q.get("emoji")).map(String::as_str)
+        .or_else(|| body_val.get("tag").or_else(|| body_val.get("emoji")).and_then(|v| v.as_str())).map(str::trim)
         .unwrap_or("");
-    if tag.is_empty() {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_tag", "tag is required");
-    }
-    let chat_id = q
-        .get("chat_id")
-        .and_then(|s| s.parse::<i64>().ok())
-        .or_else(|| body_val.get("chat_id").and_then(|v| v.as_i64()))
-        .filter(|&c| c > 0)
-        .map(ChatId);
-    let msg_id = q
-        .get("message_id")
-        .and_then(|s| s.parse::<i64>().ok())
-        .or_else(|| body_val.get("message_id").and_then(|v| v.as_i64()))
-        .filter(|&m| m > 0)
-        .map(MsgId);
+    if tag.is_empty() { return err_resp(StatusCode::BAD_REQUEST, "invalid_tag", "tag is required"); }
+    let chat_id = q.get("chat_id").and_then(|s| s.parse::<i64>().ok())
+        .or_else(|| body_val.get("chat_id").and_then(|v| v.as_i64())).filter(|&c| c > 0).map(ChatId);
+    let msg_id = q.get("message_id").and_then(|s| s.parse::<i64>().ok())
+        .or_else(|| body_val.get("message_id").and_then(|v| v.as_i64())).filter(|&m| m > 0).map(MsgId);
     match state.db.delete_saved_tag(auth.user_id, chat_id, msg_id, tag) {
         Ok(removed) => (StatusCode::OK, Json(json!({ "deleted": removed > 0, "removed": removed, "tag": tag }))).into_response(),
         Err(e) => map_telegram_err(e),
@@ -1359,9 +1215,7 @@ async fn saved_tags_delete_path(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let clean = tag.trim();
-    if clean.is_empty() {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_tag", "tag is required");
-    }
+    if clean.is_empty() { return err_resp(StatusCode::BAD_REQUEST, "invalid_tag", "tag is required"); }
     let chat_id = q.get("chat_id").and_then(|s| s.parse::<i64>().ok()).filter(|&c| c > 0).map(ChatId);
     let msg_id = q.get("message_id").and_then(|s| s.parse::<i64>().ok()).filter(|&m| m > 0).map(MsgId);
     match state.db.delete_saved_tag(auth.user_id, chat_id, msg_id, clean) {
@@ -1376,9 +1230,7 @@ async fn chat_mark_unread(
     Path(chat_id): Path<i64>,
     body: Bytes,
 ) -> Response {
-    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) {
-        return r;
-    }
+    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) { return r; }
     let unread = if body.is_empty() {
         true
     } else {
@@ -1403,11 +1255,7 @@ async fn reports_create(auth: AuthBearer, State(state): State<Arc<AppState>>, bo
     if chat_id.is_none() && user_id.is_none() && message_id.is_none() {
         return err_resp(StatusCode::BAD_REQUEST, "missing_target", "At least one of chat_id, user_id, or message_id is required");
     }
-    let target_type = payload
-        .get("target_type")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let target_type = payload.get("target_type").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
         .unwrap_or(if message_id.is_some() { "message" } else if user_id.is_some() { "user" } else { "chat" });
     let comment = payload.get("comment").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
     match state.db.create_moderation_report(auth.user_id, target_type, chat_id, user_id, message_id, reason, comment) {
@@ -1421,23 +1269,13 @@ async fn reports_create(auth: AuthBearer, State(state): State<Arc<AppState>>, bo
 
 async fn messages_translate(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
-    let to_lang = payload
-        .get("to_lang")
-        .or_else(|| payload.get("target_lang"))
-        .or_else(|| payload.get("target_language"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("");
+    let to_lang = payload.get("to_lang").or_else(|| payload.get("target_lang"))
+        .or_else(|| payload.get("target_language")).and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
     if to_lang.len() < 2 || to_lang.len() > 16 || !to_lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return err_resp(StatusCode::BAD_REQUEST, "invalid_target_lang", "Valid target language code (2..=16 ASCII) is required");
     }
-    let from_lang = payload
-        .get("from_lang")
-        .or_else(|| payload.get("source_lang"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("auto");
+    let from_lang = payload.get("from_lang").or_else(|| payload.get("source_lang")).and_then(|v| v.as_str())
+        .map(str::trim).filter(|s| !s.is_empty()).unwrap_or("auto");
 
     let source_text = if let Some(txt) = payload.get("text").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
         txt.to_string()
@@ -1445,9 +1283,7 @@ async fn messages_translate(auth: AuthBearer, State(state): State<Arc<AppState>>
         payload.get("chat_id").and_then(|v| v.as_i64()).filter(|&c| c > 0),
         payload.get("message_id").and_then(|v| v.as_i64()).filter(|&m| m > 0),
     ) {
-        if let Err(r) = check_active_membership(&state, ChatId(cid), auth.user_id) {
-            return r;
-        }
+        if let Err(r) = check_active_membership(&state, ChatId(cid), auth.user_id) { return r; }
         let Some(rec) = state.db.get_message(ChatId(cid), MsgId(mid)).ok().flatten().filter(|r| r.deleted_at_ms.is_none()) else {
             return err_resp(StatusCode::NOT_FOUND, "not_found", "Message not found");
         };
@@ -1483,14 +1319,8 @@ async fn messages_translate(auth: AuthBearer, State(state): State<Arc<AppState>>
             return err_resp(StatusCode::BAD_GATEWAY, "translation_upstream_error", &format!("Translation provider HTTP {}", resp.status().as_u16()));
         }
         let val: Value = resp.json().await.unwrap_or(Value::Null);
-        let translated = val
-            .get("translatedText")
-            .or_else(|| val.get("translated_text"))
-            .or_else(|| val.get("text"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let translated = val.get("translatedText").or_else(|| val.get("translated_text")).or_else(|| val.get("text"))
+            .and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         if translated.is_empty() {
             return err_resp(StatusCode::BAD_GATEWAY, "translation_empty", "Translation provider returned empty text");
         }
@@ -1534,8 +1364,7 @@ async fn messages_translate(auth: AuthBearer, State(state): State<Arc<AppState>>
                 "from_lang": detected_from,
                 "provider": "builtin_self_hosted"
             })),
-        )
-            .into_response();
+        ).into_response();
     };
 
     let mut req_builder = client.post(&endpoint).json(&json!({
@@ -1546,9 +1375,7 @@ async fn messages_translate(auth: AuthBearer, State(state): State<Arc<AppState>>
             { "role": "user", "content": source_text }
         ]
     }));
-    if !api_key.is_empty() {
-        req_builder = req_builder.bearer_auth(&api_key);
-    }
+    if !api_key.is_empty() { req_builder = req_builder.bearer_auth(&api_key); }
     let resp = match req_builder.send().await {
         Ok(r) => r,
         Err(e) => return err_resp(StatusCode::BAD_GATEWAY, "translation_upstream_error", &e.to_string()),
@@ -1557,15 +1384,8 @@ async fn messages_translate(auth: AuthBearer, State(state): State<Arc<AppState>>
         return err_resp(StatusCode::BAD_GATEWAY, "translation_upstream_error", &format!("AI translation gateway HTTP {}", resp.status().as_u16()));
     }
     let val: Value = resp.json().await.unwrap_or(Value::Null);
-    let translated = val
-        .get("choices")
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let translated = val.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content")).and_then(|s| s.as_str()).unwrap_or("").trim().to_string();
     if translated.is_empty() {
         return err_resp(StatusCode::BAD_GATEWAY, "translation_empty", "Translation gateway returned empty response");
     }
@@ -1587,22 +1407,11 @@ async fn shared_media_list(
         Ok(c) => c,
         Err(r) => return r,
     };
-    let kind = q
-        .get("type")
-        .or_else(|| q.get("media_type"))
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "media".to_string());
-    let before_id = q
-        .get("before_id")
-        .or_else(|| q.get("offset_id"))
-        .and_then(|s| s.parse::<i64>().ok())
+    let kind = q.get("type").or_else(|| q.get("media_type")).map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty()).unwrap_or_else(|| "media".to_string());
+    let before_id = q.get("before_id").or_else(|| q.get("offset_id")).and_then(|s| s.parse::<i64>().ok())
         .filter(|&v| v > 0);
-    let limit = q
-        .get("limit")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(30)
-        .clamp(1, 100);
+    let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(30).clamp(1, 100);
 
     if kind == "members" {
         let members = state.db.get_chat_member_details(ChatId(chat_id)).unwrap_or_default();
@@ -1614,18 +1423,10 @@ async fn shared_media_list(
         ).into_response();
     }
     if kind == "common_groups" {
-        let peer_uid = state
-            .db
-            .get_chat_members(ChatId(chat_id))
-            .unwrap_or_default()
-            .into_iter()
+        let peer_uid = state.db.get_chat_members(ChatId(chat_id)).unwrap_or_default().into_iter()
             .find(|&u| u != auth.user_id);
         let items: Vec<Value> = match peer_uid {
-            Some(peer) => state
-                .db
-                .list_common_group_chats(auth.user_id, peer, limit)
-                .unwrap_or_default()
-                .into_iter()
+            Some(peer) => state.db.list_common_group_chats(auth.user_id, peer, limit).unwrap_or_default().into_iter()
                 .map(|c| json!({ "chat_id": c.chat_id.0, "title": c.title, "username": c.username, "chat_type": c.chat_type }))
                 .collect(),
             None => Vec::new(),
@@ -1637,21 +1438,11 @@ async fn shared_media_list(
         ).into_response();
     }
     if kind == "stories" {
-        let peer_uid = state
-            .db
-            .get_chat_members(ChatId(chat_id))
-            .unwrap_or_default()
-            .into_iter()
+        let peer_uid = state.db.get_chat_members(ChatId(chat_id)).unwrap_or_default().into_iter()
             .find(|&u| u != auth.user_id);
         let items: Vec<Value> = match peer_uid {
-            Some(peer) => state
-                .db
-                .list_active_stories(auth.user_id)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|s| s.user_id == peer.0)
-                .take(limit)
-                .map(|s| serde_json::to_value(s).unwrap_or(Value::Null))
+            Some(peer) => state.db.list_active_stories(auth.user_id).unwrap_or_default().into_iter()
+                .filter(|s| s.user_id == peer.0).take(limit).map(|s| serde_json::to_value(s).unwrap_or(Value::Null))
                 .collect(),
             None => Vec::new(),
         };
@@ -1663,11 +1454,7 @@ async fn shared_media_list(
     }
     if kind == "similar_channels" {
         let token = chat.title.split_whitespace().next().unwrap_or("");
-        let items: Vec<Value> = state
-            .db
-            .search_public_chats(token, limit)
-            .unwrap_or_default()
-            .into_iter()
+        let items: Vec<Value> = state.db.search_public_chats(token, limit).unwrap_or_default().into_iter()
             .filter(|c| c.chat_id != ChatId(chat_id) && c.chat_type == 3)
             .map(|c| json!({ "chat_id": c.chat_id.0, "title": c.title, "username": c.username, "about": c.about }))
             .collect();
@@ -1681,10 +1468,7 @@ async fn shared_media_list(
     match state.db.list_shared_media_page(ChatId(chat_id), auth.user_id, &kind, before_id, limit) {
         Ok((rows, has_more, total)) => {
             let next_before_id = rows.last().map(|r| r.message_id.0);
-            let items: Vec<Value> = rows
-                .iter()
-                .map(|r| format_message_json(&state, r, auth.user_id))
-                .collect();
+            let items: Vec<Value> = rows.iter().map(|r| format_message_json(&state, r, auth.user_id)).collect();
             (
                 StatusCode::OK,
                 Json(json!({
@@ -1714,10 +1498,7 @@ async fn stories_reply(
     if text.is_empty() || text.chars().count() > 4096 {
         return err_resp(StatusCode::BAD_REQUEST, "invalid_text", "Story reply text must be 1..=4096 chars");
     }
-    let entities: Vec<MessageEntity> = payload
-        .get("entities")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
+    let entities: Vec<MessageEntity> = payload.get("entities").cloned().and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
     if let Err(e) = gpui_telegram_proto::message::validate_message_entities(text, &entities) {
         return err_resp(StatusCode::BAD_REQUEST, "invalid_entities", &e.to_string());
@@ -1737,20 +1518,14 @@ async fn stories_reply(
             for c in chats {
                 if c.chat_type == 0 {
                     let members = state.db.get_chat_members(c.chat_id).unwrap_or_default();
-                    if members.len() == 2 && members.contains(&author_id) {
-                        found = Some(c.chat_id);
-                        break;
-                    }
+                    if members.len() == 2 && members.contains(&author_id) { found = Some(c.chat_id); break; }
                 }
             }
         }
         match found {
             Some(cid) => cid,
             None => {
-                let cid = match state.db.next_chat_id() {
-                    Ok(id) => id,
-                    Err(e) => return map_telegram_err(e),
-                };
+                let cid = match state.db.next_chat_id() { Ok(id) => id, Err(e) => return map_telegram_err(e), };
                 let now_ms = Utc::now().timestamp_millis();
                 let title = state.db.get_user(author_id).ok().flatten().map(|u| u.first_name).unwrap_or_else(|| format!("User {}", author_id.0));
                 let rec = crate::db::schema::ChatRecord {
@@ -1772,9 +1547,7 @@ async fn stories_reply(
                         joined_at_ms: now_ms, invited_by: Some(auth.user_id), updated_at_ms: now_ms,
                     },
                 ];
-                if let Err(e) = state.db.create_chat_with_members(&rec, &members) {
-                    return map_telegram_err(e);
-                }
+                if let Err(e) = state.db.create_chat_with_members(&rec, &members) { return map_telegram_err(e); }
                 state.gateway_hub.subscribe_chat(cid.0, auth.user_id);
                 state.gateway_hub.subscribe_chat(cid.0, author_id);
                 cid
@@ -1790,9 +1563,7 @@ async fn stories_reply(
         MessageContent::Text { text: text.to_string(), entities },
     );
     item.flags = MessageFlags { is_out: true, ..Default::default() };
-    let quote = story_caption
-        .filter(|s| !s.trim().is_empty())
-        .map(|cap| format!("Story {story_id}: {cap}"))
+    let quote = story_caption.filter(|s| !s.trim().is_empty()).map(|cap| format!("Story {story_id}: {cap}"))
         .unwrap_or_else(|| format!("Story {story_id}"));
     item.reply_to = Some(gpui_telegram_proto::message::ReplyHeader {
         reply_to_msg_id: MsgId(0),
@@ -1802,10 +1573,7 @@ async fn stories_reply(
 
     match state.message_pipeline.process_incoming_message_strict(item) {
         Ok(pts_update) => {
-            let mid = match &pts_update.event {
-                UpdateEvent::NewMessage(m) => m.id.0,
-                _ => 0,
-            };
+            let mid = match &pts_update.event { UpdateEvent::NewMessage(m) => m.id.0, _ => 0, };
             broadcast_chat_pts(&state, dm_chat_id, pts_update.clone());
             (
                 StatusCode::CREATED,
@@ -1827,25 +1595,15 @@ fn compute_dh_fingerprint(key_a: &str, key_b: &str) -> String {
 }
 
 fn extract_secret_pub_key(payload: &Value) -> Option<String> {
-    payload
-        .get("public_key_b64")
-        .or_else(|| payload.get("dh_public_key_b64"))
-        .or_else(|| payload.get("new_dh_public_key_b64"))
-        .or_else(|| payload.get("new_public_key_b64"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    payload.get("public_key_b64").or_else(|| payload.get("dh_public_key_b64"))
+        .or_else(|| payload.get("new_dh_public_key_b64")).or_else(|| payload.get("new_public_key_b64"))
+        .and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 async fn secret_chat_init(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
-    let Some(peer_raw) = payload
-        .get("peer_user_id")
-        .or_else(|| payload.get("recipient_user_id"))
-        .or_else(|| payload.get("user_id"))
-        .and_then(|v| v.as_u64())
-        .filter(|&id| id > 0)
+    let Some(peer_raw) = payload.get("peer_user_id").or_else(|| payload.get("recipient_user_id"))
+        .or_else(|| payload.get("user_id")).and_then(|v| v.as_u64()).filter(|&id| id > 0)
     else {
         return err_resp(StatusCode::BAD_REQUEST, "invalid_peer", "Positive peer_user_id is required");
     };
@@ -1902,13 +1660,8 @@ async fn secret_chat_accept(auth: AuthBearer, State(state): State<Arc<AppState>>
     if sc.state != "requested" {
         return err_resp(StatusCode::CONFLICT, "invalid_state", "Secret chat is not in requested state");
     }
-    let fingerprint = payload
-        .get("key_fingerprint")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| compute_dh_fingerprint(&sc.initiator_public_key_b64, &pub_key));
+    let fingerprint = payload.get("key_fingerprint").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+        .map(str::to_string).unwrap_or_else(|| compute_dh_fingerprint(&sc.initiator_public_key_b64, &pub_key));
     let device_id = payload.get("device_id").and_then(|v| v.as_str());
     match state.db.accept_secret_chat(ChatId(cid), device_id, &pub_key, &fingerprint) {
         Ok(updated) => {
@@ -1949,13 +1702,8 @@ async fn secret_chat_rekey(auth: AuthBearer, State(state): State<Arc<AppState>>,
     } else {
         &sc.initiator_public_key_b64
     };
-    let fingerprint = payload
-        .get("key_fingerprint")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| compute_dh_fingerprint(&pub_key, other_key));
+    let fingerprint = payload.get("key_fingerprint").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+        .map(str::to_string).unwrap_or_else(|| compute_dh_fingerprint(&pub_key, other_key));
     match state.db.rekey_secret_chat(ChatId(cid), auth.user_id, &pub_key, &fingerprint) {
         Ok(updated) => {
             let ev = WsServerFrame::Update(UpdateEvent::SecretChatUpdated {
@@ -2016,11 +1764,7 @@ async fn secret_chat_get(auth: AuthBearer, State(state): State<Arc<AppState>>, P
 // --- Area 9: Group Voice/Video Calls (SFU) Routes ---
 
 fn extract_group_call_chat_id(payload: &Value) -> Result<ChatId, Response> {
-    payload
-        .get("chat_id")
-        .and_then(|v| v.as_i64())
-        .filter(|&c| c > 0)
-        .map(ChatId)
+    payload.get("chat_id").and_then(|v| v.as_i64()).filter(|&c| c > 0).map(ChatId)
         .ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, "invalid_chat_id", "Positive chat_id is required"))
 }
 
@@ -2066,9 +1810,7 @@ async fn group_call_create(auth: AuthBearer, State(state): State<Arc<AppState>>,
                 video_enabled,
             },
         );
-        if !muted && !room.active_speakers.contains(&auth.user_id) {
-            room.active_speakers.push(auth.user_id);
-        }
+        if !muted && !room.active_speakers.contains(&auth.user_id) { room.active_speakers.push(auth.user_id); }
         let subs: Vec<u64> = state.signaling_hub.get_sfu_subscribers(chat_id).into_iter().map(|u| u.0).collect();
         (room.to_update_event(), room.to_json(subs))
     };
@@ -2079,9 +1821,7 @@ async fn group_call_create(auth: AuthBearer, State(state): State<Arc<AppState>>,
 async fn group_call_join(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
     let chat_id = match extract_group_call_chat_id(&payload) { Ok(c) => c, Err(r) => return r };
-    if let Err(r) = check_active_membership(&state, chat_id, auth.user_id) {
-        return r;
-    }
+    if let Err(r) = check_active_membership(&state, chat_id, auth.user_id) { return r; }
     let muted = payload.get("muted").and_then(|v| v.as_bool()).unwrap_or(false);
     let video_enabled = payload.get("video_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
 
@@ -2101,9 +1841,7 @@ async fn group_call_join(auth: AuthBearer, State(state): State<Arc<AppState>>, b
                 video_enabled,
             },
         );
-        if !muted && !room.active_speakers.contains(&auth.user_id) {
-            room.active_speakers.push(auth.user_id);
-        }
+        if !muted && !room.active_speakers.contains(&auth.user_id) { room.active_speakers.push(auth.user_id); }
         let subs: Vec<u64> = state.signaling_hub.get_sfu_subscribers(chat_id).into_iter().map(|u| u.0).collect();
         (room.to_update_event(), room.to_json(subs))
     };
@@ -2114,9 +1852,7 @@ async fn group_call_join(auth: AuthBearer, State(state): State<Arc<AppState>>, b
 async fn group_call_leave(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
     let chat_id = match extract_group_call_chat_id(&payload) { Ok(c) => c, Err(r) => return r };
-    if let Err(r) = check_active_membership(&state, chat_id, auth.user_id) {
-        return r;
-    }
+    if let Err(r) = check_active_membership(&state, chat_id, auth.user_id) { return r; }
     state.signaling_hub.leave_sfu_room(chat_id, auth.user_id);
     let (ev, resp_body) = {
         let mut rooms = state.group_calls.write();
@@ -2125,9 +1861,7 @@ async fn group_call_leave(auth: AuthBearer, State(state): State<Arc<AppState>>, 
         };
         room.participants.remove(&auth.user_id);
         room.active_speakers.retain(|&u| u != auth.user_id);
-        if room.screen_sharer == Some(auth.user_id) {
-            room.screen_sharer = None;
-        }
+        if room.screen_sharer == Some(auth.user_id) { room.screen_sharer = None; }
         let room_id = room.room_id.clone();
         let empty = room.participants.is_empty();
         let ev = room.to_update_event();
@@ -2137,9 +1871,7 @@ async fn group_call_leave(auth: AuthBearer, State(state): State<Arc<AppState>>, 
         } else {
             let subs: Vec<u64> = state.signaling_hub.get_sfu_subscribers(chat_id).into_iter().map(|u| u.0).collect();
             let mut body_val = room.to_json(subs);
-            if let Some(obj) = body_val.as_object_mut() {
-                obj.insert("left".into(), json!(true));
-            }
+            if let Some(obj) = body_val.as_object_mut() { obj.insert("left".into(), json!(true)); }
             (ev, body_val)
         }
     };
@@ -2154,12 +1886,8 @@ async fn group_call_mute(auth: AuthBearer, State(state): State<Arc<AppState>>, b
         Ok(c) => c,
         Err(r) => return r,
     };
-    let target_uid = payload
-        .get("target_user_id")
-        .or_else(|| payload.get("user_id"))
-        .and_then(|v| v.as_u64())
-        .map(UserId)
-        .unwrap_or(auth.user_id);
+    let target_uid = payload.get("target_user_id").or_else(|| payload.get("user_id")).and_then(|v| v.as_u64())
+        .map(UserId).unwrap_or(auth.user_id);
     if target_uid != auth.user_id {
         let can_manage = chat.creator_id == auth.user_id
             || (is_admin && (member.as_ref().map(|m| m.admin_rights).unwrap_or(0) & ADMIN_RIGHTS_MANAGE_CALL) != 0);
@@ -2192,13 +1920,8 @@ async fn group_call_mute(auth: AuthBearer, State(state): State<Arc<AppState>>, b
 async fn group_call_raise_hand(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
     let chat_id = match extract_group_call_chat_id(&payload) { Ok(c) => c, Err(r) => return r };
-    if let Err(r) = check_active_membership(&state, chat_id, auth.user_id) {
-        return r;
-    }
-    let raised = payload
-        .get("raised")
-        .or_else(|| payload.get("hand_raised"))
-        .and_then(|v| v.as_bool())
+    if let Err(r) = check_active_membership(&state, chat_id, auth.user_id) { return r; }
+    let raised = payload.get("raised").or_else(|| payload.get("hand_raised")).and_then(|v| v.as_bool())
         .unwrap_or(true);
     let result = {
         let mut rooms = state.group_calls.write();
@@ -2219,14 +1942,8 @@ async fn group_call_raise_hand(auth: AuthBearer, State(state): State<Arc<AppStat
 async fn group_call_screen_share(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
     let chat_id = match extract_group_call_chat_id(&payload) { Ok(c) => c, Err(r) => return r };
-    if let Err(r) = check_active_membership(&state, chat_id, auth.user_id) {
-        return r;
-    }
-    let enabled = payload
-        .get("enabled")
-        .or_else(|| payload.get("active"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    if let Err(r) = check_active_membership(&state, chat_id, auth.user_id) { return r; }
+    let enabled = payload.get("enabled").or_else(|| payload.get("active")).and_then(|v| v.as_bool()).unwrap_or(true);
     let result = {
         let mut rooms = state.group_calls.write();
         let Some(room) = rooms.get_mut(&chat_id) else {
@@ -2236,17 +1953,11 @@ async fn group_call_screen_share(auth: AuthBearer, State(state): State<Arc<AppSt
             return err_resp(StatusCode::NOT_FOUND, "participant_not_found", "Caller is not in this group call");
         }
         if enabled {
-            for p in room.participants.values_mut() {
-                p.screen_sharing = p.user_id == auth.user_id;
-            }
+            for p in room.participants.values_mut() { p.screen_sharing = p.user_id == auth.user_id; }
             room.screen_sharer = Some(auth.user_id);
         } else {
-            if let Some(p) = room.participants.get_mut(&auth.user_id) {
-                p.screen_sharing = false;
-            }
-            if room.screen_sharer == Some(auth.user_id) {
-                room.screen_sharer = None;
-            }
+            if let Some(p) = room.participants.get_mut(&auth.user_id) { p.screen_sharing = false; }
+            if room.screen_sharer == Some(auth.user_id) { room.screen_sharer = None; }
         }
         let subs: Vec<u64> = state.signaling_hub.get_sfu_subscribers(chat_id).into_iter().map(|u| u.0).collect();
         (room.to_update_event(), room.to_json(subs))
@@ -2256,9 +1967,7 @@ async fn group_call_screen_share(auth: AuthBearer, State(state): State<Arc<AppSt
 }
 
 async fn group_call_get(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(chat_id): Path<i64>) -> Response {
-    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) {
-        return r;
-    }
+    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) { return r; }
     let rooms = state.group_calls.read();
     let Some(room) = rooms.get(&ChatId(chat_id)) else {
         return err_resp(StatusCode::NOT_FOUND, "group_call_not_found", "No active group call in this chat");

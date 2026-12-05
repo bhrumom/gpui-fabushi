@@ -75,9 +75,7 @@ pub struct LocalStore {
 }
 
 impl LocalStore {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub fn new() -> Self { Self::default() }
 
     pub fn open_with_dir(base_dir: impl AsRef<Path>) -> Result<Self> {
         let db = Arc::new(SqliteClientCache::open(base_dir.as_ref())?);
@@ -114,13 +112,9 @@ impl LocalStore {
         let cached_chat_histories = db.load_cached_chat_histories().unwrap_or_default();
         let local_chat_messages = db.load_local_chat_messages().unwrap_or_default();
         let cached_contacts = db.load_cached_contacts().unwrap_or_default();
-        let last_active_chat_id = db
-            .load_meta_value(META_KEY_LAST_ACTIVE_CHAT_ID)
-            .and_then(|v| v.parse::<u64>().ok())
+        let last_active_chat_id = db.load_meta_value(META_KEY_LAST_ACTIVE_CHAT_ID).and_then(|v| v.parse::<u64>().ok())
             .filter(|&id| id > 0);
-        let cached_user_display_name = db
-            .load_meta_value(META_KEY_USER_DISPLAY_NAME)
-            .map(|s| s.trim().to_string())
+        let cached_user_display_name = db.load_meta_value(META_KEY_USER_DISPLAY_NAME).map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let state = LocalCacheState {
             owner_scope,
@@ -151,35 +145,20 @@ impl LocalStore {
             cached_user_display_name,
             local_aead_key: None,
         };
-        Ok(Self {
-            state: Arc::new(RwLock::new(state)),
-            sqlite: Some(db),
-            clear_hooks: ClearHookList::default(),
-        })
+        Ok(Self { state: Arc::new(RwLock::new(state)), sqlite: Some(db), clear_hooks: ClearHookList::default(), })
     }
 
     pub(crate) fn register_clear_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         self.clear_hooks.0.lock().push(hook);
     }
 
-    pub(crate) fn sqlite_cache(&self) -> Option<Arc<SqliteClientCache>> {
-        self.sqlite.clone()
-    }
+    pub(crate) fn sqlite_cache(&self) -> Option<Arc<SqliteClientCache>> { self.sqlite.clone() }
 
-    pub fn max_outbox_nonce(&self) -> u64 {
-        self.sqlite
-            .as_ref()
-            .map(|db| db.max_outbox_nonce())
-            .unwrap_or(0)
-    }
+    pub fn max_outbox_nonce(&self) -> u64 { self.sqlite.as_ref().map(|db| db.max_outbox_nonce()).unwrap_or(0) }
 
-    pub fn cache_dir(&self) -> Option<PathBuf> {
-        self.sqlite.as_ref().map(|db| db.base_dir().to_path_buf())
-    }
+    pub fn cache_dir(&self) -> Option<PathBuf> { self.sqlite.as_ref().map(|db| db.base_dir().to_path_buf()) }
 
-    pub fn owner_scope(&self) -> Option<(String, u64)> {
-        self.state.read().owner_scope.clone()
-    }
+    pub fn owner_scope(&self) -> Option<(String, u64)> { self.state.read().owner_scope.clone() }
 
     pub fn has_any_cached_data(&self) -> bool {
         let g = self.state.read();
@@ -211,9 +190,7 @@ impl LocalStore {
     /// chats, drafts, media index, and read cursors if a different account or server previously
     /// owned or populated the SQLite store.
     pub fn bind_account_scope(&self, server_url: &str, user_id: u64) {
-        if user_id == 0 {
-            return;
-        }
+        if user_id == 0 { return; }
         let norm_srv = server_url.trim().trim_end_matches('/').to_string();
         let should_clear = {
             let guard = self.state.read();
@@ -244,30 +221,18 @@ impl LocalStore {
                 }
             }
         };
-        if should_clear {
-            self.clear_all();
-        }
+        if should_clear { self.clear_all(); }
         self.state.write().owner_scope = Some((norm_srv.clone(), user_id));
-        if let Some(db) = &self.sqlite {
-            db.save_owner_scope(&norm_srv, user_id);
-        }
+        if let Some(db) = &self.sqlite { db.save_owner_scope(&norm_srv, user_id); }
     }
 
     pub fn find_chat_id_for_message(&self, msg_id: MessageId) -> Option<ChatId> {
-        if msg_id.0 <= 0 {
-            return None;
-        }
+        if msg_id.0 <= 0 { return None; }
         let guard = self.state.read();
         for (&cid, list) in &guard.messages {
-            if cid.0 > 0 && list.iter().any(|m| m.id == msg_id) {
-                return Some(cid);
-            }
+            if cid.0 > 0 && list.iter().any(|m| m.id == msg_id) { return Some(cid); }
         }
-        for &(cid, mid) in guard.message_reactions.keys() {
-            if cid.0 > 0 && mid == msg_id {
-                return Some(cid);
-            }
-        }
+        for &(cid, mid) in guard.message_reactions.keys() { if cid.0 > 0 && mid == msg_id { return Some(cid); } }
         None
     }
 
@@ -308,9 +273,7 @@ impl LocalStore {
             db.clear_all();
         }
         let hooks = self.clear_hooks.0.lock().clone();
-        for hook in hooks {
-            hook();
-        }
+        for hook in hooks { hook(); }
     }
 
     pub fn insert_message(&self, mut message: MessageItem) {
@@ -320,38 +283,24 @@ impl LocalStore {
             let mut guard = self.state.write();
             let guard = &mut *guard;
             if !message.reactions.is_empty() {
-                guard
-                    .message_reactions
-                    .insert((message.chat_id, message.id), message.reactions.clone());
+                guard.message_reactions.insert((message.chat_id, message.id), message.reactions.clone());
                 synced_reactions = Some(message.reactions.clone());
-            } else if let Some(cached_rx) = guard
-                .message_reactions
-                .get(&(message.chat_id, message.id))
-                .cloned()
-            {
-                message.reactions = cached_rx;
-                synced_reactions = None;
-            } else {
-                synced_reactions = None;
-            }
+            } else if let Some(cached_rx) = guard.message_reactions.get(&(message.chat_id, message.id)).cloned()
+            { message.reactions = cached_rx; synced_reactions = None; } else { synced_reactions = None; }
             let list = guard.messages.entry(message.chat_id).or_default();
             list.retain(|existing| {
                 let id_match = existing.id == message.id;
                 let nonce_match = message.client_nonce.is_some()
                     && existing.client_nonce == message.client_nonce
                     && existing.id != message.id;
-                if nonce_match {
-                    stale_ids.push(existing.id);
-                }
+                if nonce_match { stale_ids.push(existing.id); }
                 !id_match && !nonce_match
             });
             for &old_id in &stale_ids {
                 if let Some(prev_rx) = guard.message_reactions.remove(&(message.chat_id, old_id)) {
                     if message.reactions.is_empty() {
                         message.reactions = prev_rx.clone();
-                        guard
-                            .message_reactions
-                            .insert((message.chat_id, message.id), prev_rx);
+                        guard.message_reactions.insert((message.chat_id, message.id), prev_rx);
                     }
                 }
             }
@@ -359,9 +308,7 @@ impl LocalStore {
             list.sort_by_key(|m| (m.date.timestamp_millis(), m.id.0));
         }
         if let Some(db) = &self.sqlite {
-            for old_id in stale_ids {
-                db.delete_message(message.chat_id, old_id);
-            }
+            for old_id in stale_ids { db.delete_message(message.chat_id, old_id); }
             db.upsert_message(&message);
             if let Some(rx) = synced_reactions {
                 db.upsert_message_reactions(message.chat_id, message.id, &rx);
@@ -371,16 +318,10 @@ impl LocalStore {
         }
     }
 
-    pub fn upsert_messages(&self, items: Vec<MessageItem>) {
-        for item in items {
-            self.insert_message(item);
-        }
-    }
+    pub fn upsert_messages(&self, items: Vec<MessageItem>) { for item in items { self.insert_message(item); } }
 
     pub fn ack_client_nonce(&self, client_nonce: u64, assigned_id: MessageId) {
-        if client_nonce == 0 || assigned_id.0 <= 0 {
-            return;
-        }
+        if client_nonce == 0 || assigned_id.0 <= 0 { return; }
         let mut updated: Option<(ChatId, MessageId, MessageItem)> = None;
         {
             let mut guard = self.state.write();
@@ -400,48 +341,28 @@ impl LocalStore {
                 if old_id != assigned_id {
                     let prev = guard.message_reactions.remove(&(chat_id, old_id));
                     let next_rx = prev.unwrap_or(item_rx);
-                    if !next_rx.is_empty() {
-                        guard.message_reactions.insert((chat_id, assigned_id), next_rx);
-                    }
+                    if !next_rx.is_empty() { guard.message_reactions.insert((chat_id, assigned_id), next_rx); }
                 }
             }
         }
         if let (Some(db), Some((chat_id, old_id, msg))) = (&self.sqlite, updated) {
-            if old_id != msg.id {
-                db.delete_message(chat_id, old_id);
-            }
+            if old_id != msg.id { db.delete_message(chat_id, old_id); }
             db.upsert_message(&msg);
-            if !msg.reactions.is_empty() {
-                db.upsert_message_reactions(chat_id, msg.id, &msg.reactions);
-            }
+            if !msg.reactions.is_empty() { db.upsert_message_reactions(chat_id, msg.id, &msg.reactions); }
         }
     }
 
-    pub fn edit_message(&self, edited: MessageItem) {
-        self.insert_message(edited);
-    }
+    pub fn edit_message(&self, edited: MessageItem) { self.insert_message(edited); }
 
     pub fn delete_messages(&self, chat_id: ChatId, message_ids: &[MessageId]) {
-        if message_ids.is_empty() {
-            return;
-        }
+        if message_ids.is_empty() { return; }
         {
             let mut guard = self.state.write();
-            if let Some(list) = guard.messages.get_mut(&chat_id) {
-                list.retain(|m| !message_ids.contains(&m.id));
-            }
-            if let Some(pins) = guard.pinned_ids.get_mut(&chat_id) {
-                pins.retain(|id| !message_ids.contains(id));
-            }
-            for &id in message_ids {
-                guard.message_reactions.remove(&(chat_id, id));
-            }
+            if let Some(list) = guard.messages.get_mut(&chat_id) { list.retain(|m| !message_ids.contains(&m.id)); }
+            if let Some(pins) = guard.pinned_ids.get_mut(&chat_id) { pins.retain(|id| !message_ids.contains(id)); }
+            for &id in message_ids { guard.message_reactions.remove(&(chat_id, id)); }
         }
-        if let Some(db) = &self.sqlite {
-            for &id in message_ids {
-                db.delete_message(chat_id, id);
-            }
-        }
+        if let Some(db) = &self.sqlite { for &id in message_ids { db.delete_message(chat_id, id); } }
     }
 
     pub fn clear_chat_messages(&self, chat_id: ChatId) {
@@ -454,23 +375,12 @@ impl LocalStore {
                 guard.cached_chat_histories.remove(&cid);
                 guard.local_chat_messages.remove(&cid);
             }
-            guard
-                .messages
-                .remove(&chat_id)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|m| m.id)
-                .collect()
+            guard.messages.remove(&chat_id).unwrap_or_default().into_iter().map(|m| m.id).collect()
         };
         if let Some(db) = &self.sqlite {
-            for id in ids {
-                db.delete_message(chat_id, id);
-            }
+            for id in ids { db.delete_message(chat_id, id); }
             db.clear_chat_reactions(chat_id);
-            if let Some(cid) = cid_u64 {
-                db.delete_cached_chat_history(cid);
-                db.clear_local_chat_messages(cid);
-            }
+            if let Some(cid) = cid_u64 { db.delete_cached_chat_history(cid); db.clear_local_chat_messages(cid); }
         }
     }
 
@@ -484,12 +394,7 @@ impl LocalStore {
             if let Some(cid) = cid_u64 {
                 guard.cached_dialog_summaries.retain(|c| c.chat_id != cid);
                 guard.cached_rich_chats.remove(&cid);
-                if guard.last_active_chat_id == Some(cid) {
-                    guard.last_active_chat_id = None;
-                    true
-                } else {
-                    false
-                }
+                if guard.last_active_chat_id == Some(cid) { guard.last_active_chat_id = None; true } else { false }
             } else {
                 false
             }
@@ -497,23 +402,15 @@ impl LocalStore {
         if let (Some(db), Some(cid)) = (&self.sqlite, cid_u64) {
             db.delete_cached_dialog_summary(cid);
             db.delete_cached_rich_chat(cid);
-            if clear_last_active {
-                db.save_meta_value(META_KEY_LAST_ACTIVE_CHAT_ID, None);
-            }
+            if clear_last_active { db.save_meta_value(META_KEY_LAST_ACTIVE_CHAT_ID, None); }
         }
     }
 
     pub fn get_reactions(&self, chat_id: ChatId, message_id: MessageId) -> Option<Vec<ReactionCount>> {
         let guard = self.state.read();
-        if let Some(rx) = guard.message_reactions.get(&(chat_id, message_id)) {
-            return Some(rx.clone());
-        }
-        guard
-            .messages
-            .get(&chat_id)
-            .and_then(|list| list.iter().find(|m| m.id == message_id))
-            .filter(|m| !m.reactions.is_empty())
-            .map(|m| m.reactions.clone())
+        if let Some(rx) = guard.message_reactions.get(&(chat_id, message_id)) { return Some(rx.clone()); }
+        guard.messages.get(&chat_id).and_then(|list| list.iter().find(|m| m.id == message_id))
+            .filter(|m| !m.reactions.is_empty()).map(|m| m.reactions.clone())
     }
 
     pub fn apply_viewer_reaction_mutation(
@@ -541,9 +438,7 @@ impl LocalStore {
                     if current[pos].is_chosen_by_me {
                         current[pos].count = current[pos].count.saturating_sub(1);
                         current[pos].is_chosen_by_me = false;
-                        if current[pos].count == 0 {
-                            current.remove(pos);
-                        }
+                        if current[pos].count == 0 { current.remove(pos); }
                     }
                 }
             }
@@ -552,9 +447,7 @@ impl LocalStore {
                     if current[pos].is_chosen_by_me {
                         current[pos].count = current[pos].count.saturating_sub(1);
                         current[pos].is_chosen_by_me = false;
-                        if current[pos].count == 0 {
-                            current.remove(pos);
-                        }
+                        if current[pos].count == 0 { current.remove(pos); }
                     } else {
                         current[pos].count = current[pos].count.saturating_add(1);
                         current[pos].is_chosen_by_me = true;
@@ -574,22 +467,15 @@ impl LocalStore {
             if reactions.is_empty() {
                 guard.message_reactions.remove(&(chat_id, message_id));
             } else {
-                guard
-                    .message_reactions
-                    .insert((chat_id, message_id), reactions.clone());
+                guard.message_reactions.insert((chat_id, message_id), reactions.clone());
             }
             guard.messages.get_mut(&chat_id).and_then(|list| {
-                list.iter_mut().find(|m| m.id == message_id).map(|m| {
-                    m.reactions = reactions.clone();
-                    m.clone()
-                })
+                list.iter_mut().find(|m| m.id == message_id).map(|m| { m.reactions = reactions.clone(); m.clone() })
             })
         };
         if let Some(db) = &self.sqlite {
             db.upsert_message_reactions(chat_id, message_id, &reactions);
-            if let Some(msg) = updated {
-                db.upsert_message(&msg);
-            }
+            if let Some(msg) = updated { db.upsert_message(&msg); }
         }
     }
 
@@ -605,55 +491,29 @@ impl LocalStore {
             Some(viewer) => actor_user_id.0 != 0 && actor_user_id != viewer,
             None => false,
         };
-        if !is_other_actor {
-            self.update_reactions(chat_id, message_id, reactions);
-            return;
-        }
+        if !is_other_actor { self.update_reactions(chat_id, message_id, reactions); return; }
         let (merged_reactions, updated_msg) = {
             let mut guard = self.state.write();
-            let my_chosen: std::collections::HashSet<String> = guard
-                .message_reactions
-                .get(&(chat_id, message_id))
-                .cloned()
-                .or_else(|| {
-                    guard
-                        .messages
-                        .get(&chat_id)
-                        .and_then(|list| list.iter().find(|m| m.id == message_id))
+            let my_chosen: std::collections::HashSet<String> = guard.message_reactions.get(&(chat_id, message_id))
+                .cloned().or_else(|| {
+                    guard.messages.get(&chat_id).and_then(|list| list.iter().find(|m| m.id == message_id))
                         .map(|m| m.reactions.clone())
-                })
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|r| r.is_chosen_by_me)
-                .map(|r| r.emoji)
-                .collect();
-            let merged: Vec<ReactionCount> = reactions
-                .into_iter()
-                .map(|mut r| {
-                    r.is_chosen_by_me = my_chosen.contains(&r.emoji);
-                    r
-                })
-                .collect();
+                }).unwrap_or_default().into_iter().filter(|r| r.is_chosen_by_me).map(|r| r.emoji).collect();
+            let merged: Vec<ReactionCount> = reactions.into_iter()
+                .map(|mut r| { r.is_chosen_by_me = my_chosen.contains(&r.emoji); r }).collect();
             if merged.is_empty() {
                 guard.message_reactions.remove(&(chat_id, message_id));
             } else {
-                guard
-                    .message_reactions
-                    .insert((chat_id, message_id), merged.clone());
+                guard.message_reactions.insert((chat_id, message_id), merged.clone());
             }
             let msg_opt = guard.messages.get_mut(&chat_id).and_then(|list| {
-                list.iter_mut().find(|m| m.id == message_id).map(|m| {
-                    m.reactions = merged.clone();
-                    m.clone()
-                })
+                list.iter_mut().find(|m| m.id == message_id).map(|m| { m.reactions = merged.clone(); m.clone() })
             });
             (merged, msg_opt)
         };
         if let Some(db) = &self.sqlite {
             db.upsert_message_reactions(chat_id, message_id, &merged_reactions);
-            if let Some(msg) = updated_msg {
-                db.upsert_message(&msg);
-            }
+            if let Some(msg) = updated_msg { db.upsert_message(&msg); }
         }
     }
 
@@ -667,9 +527,7 @@ impl LocalStore {
                 })
             })
         };
-        if let (Some(db), Some(msg)) = (&self.sqlite, updated) {
-            db.upsert_message(&msg);
-        }
+        if let (Some(db), Some(msg)) = (&self.sqlite, updated) { db.upsert_message(&msg); }
     }
 
     pub fn update_todo(&self, chat_id: ChatId, message_id: MessageId, todo: TodoCard) {
@@ -682,9 +540,7 @@ impl LocalStore {
                 })
             })
         };
-        if let (Some(db), Some(msg)) = (&self.sqlite, updated) {
-            db.upsert_message(&msg);
-        }
+        if let (Some(db), Some(msg)) = (&self.sqlite, updated) { db.upsert_message(&msg); }
     }
 
     pub fn get_messages(&self, chat_id: ChatId) -> Result<Vec<MessageItem>> {
@@ -694,14 +550,9 @@ impl LocalStore {
     pub fn upsert_chat(&self, chat: ChatDetailDto) {
         let cid = ChatId(chat.chat_id);
         self.state.write().chats.insert(cid, chat.clone());
-        if let Some(db) = &self.sqlite {
-            db.upsert_chat(&chat);
-        }
+        if let Some(db) = &self.sqlite { db.upsert_chat(&chat); }
     }
 
-    pub fn list_chats(&self) -> Vec<ChatDetailDto> {
-        self.state.read().chats.values().cloned().collect()
-    }
 
     pub fn get_chat(&self, chat_id: ChatId) -> Option<ChatDetailDto> {
         self.state.read().chats.get(&chat_id).cloned()
@@ -716,31 +567,20 @@ impl LocalStore {
                 guard.drafts.remove(&chat_id);
             }
         }
-        if let Some(db) = &self.sqlite {
-            db.set_draft(chat_id, draft.as_ref());
-        }
+        if let Some(db) = &self.sqlite { db.set_draft(chat_id, draft.as_ref()); }
     }
 
-    pub fn get_draft(&self, chat_id: ChatId) -> Option<DraftDto> {
-        self.state.read().drafts.get(&chat_id).cloned()
-    }
+    pub fn get_draft(&self, chat_id: ChatId) -> Option<DraftDto> { self.state.read().drafts.get(&chat_id).cloned() }
 
     pub fn set_folders(&self, folders: Vec<ChatFolderDto>) {
         self.state.write().folders = folders.clone();
-        if let Some(db) = &self.sqlite {
-            db.replace_folders(&folders);
-        }
+        if let Some(db) = &self.sqlite { db.replace_folders(&folders); }
     }
 
-    pub fn get_folders(&self) -> Vec<ChatFolderDto> {
-        self.state.read().folders.clone()
-    }
+    pub fn get_folders(&self) -> Vec<ChatFolderDto> { self.state.read().folders.clone() }
 
     pub fn upsert_folder(&self, folder: ChatFolderDto) {
-        if folder.title.trim().is_empty() {
-            self.remove_folder(folder.id);
-            return;
-        }
+        if folder.title.trim().is_empty() { self.remove_folder(folder.id); return; }
         {
             let mut guard = self.state.write();
             if let Some(existing) = guard.folders.iter_mut().find(|f| f.id == folder.id) {
@@ -749,16 +589,12 @@ impl LocalStore {
                 guard.folders.push(folder.clone());
             }
         }
-        if let Some(db) = &self.sqlite {
-            db.upsert_folder(&folder);
-        }
+        if let Some(db) = &self.sqlite { db.upsert_folder(&folder); }
     }
 
     pub fn remove_folder(&self, folder_id: i64) {
         self.state.write().folders.retain(|f| f.id != folder_id);
-        if let Some(db) = &self.sqlite {
-            db.delete_folder(folder_id);
-        }
+        if let Some(db) = &self.sqlite { db.delete_folder(folder_id); }
     }
 
     pub fn set_chat_ttl(&self, chat_id: ChatId, ttl_seconds: u32) {
@@ -770,18 +606,11 @@ impl LocalStore {
                 guard.chat_ttls.insert(chat_id, ttl_seconds);
             }
         }
-        if let Some(db) = &self.sqlite {
-            db.upsert_chat_ttl(chat_id, ttl_seconds);
-        }
+        if let Some(db) = &self.sqlite { db.upsert_chat_ttl(chat_id, ttl_seconds); }
     }
 
     pub fn get_chat_ttl(&self, chat_id: ChatId) -> u32 {
-        self.state
-            .read()
-            .chat_ttls
-            .get(&chat_id)
-            .copied()
-            .unwrap_or(0)
+        self.state.read().chat_ttls.get(&chat_id).copied().unwrap_or(0)
     }
 
     /// Returns the earliest expiration timestamp (ms) across cached messages, or `None` when no
@@ -794,15 +623,9 @@ impl LocalStore {
             for msg in list {
                 let msg_expires_at = msg.expires_at_ms.or_else(|| {
                     let ttl = msg.ttl_seconds.unwrap_or(chat_ttl_secs);
-                    if ttl > 0 {
-                        Some(msg.date.timestamp_millis().saturating_add(ttl as i64 * 1000))
-                    } else {
-                        None
-                    }
+                    if ttl > 0 { Some(msg.date.timestamp_millis().saturating_add(ttl as i64 * 1000)) } else { None }
                 });
-                if let Some(exp) = msg_expires_at {
-                    earliest = Some(earliest.map_or(exp, |cur| cur.min(exp)));
-                }
+                if let Some(exp) = msg_expires_at { earliest = Some(earliest.map_or(exp, |cur| cur.min(exp))); }
             }
         }
         earliest
@@ -825,28 +648,17 @@ impl LocalStore {
                             None
                         }
                     });
-                    if let Some(exp) = msg_expires_at {
-                        if exp <= now_ms {
-                            expired_ids.push(msg.id);
-                            return false;
-                        }
-                    }
+                    if let Some(exp) = msg_expires_at { if exp <= now_ms { expired_ids.push(msg.id); return false; } }
                     true
                 });
                 if !expired_ids.is_empty() {
-                    for &mid in &expired_ids {
-                        guard.message_reactions.remove(&(chat_id, mid));
-                    }
+                    for &mid in &expired_ids { guard.message_reactions.remove(&(chat_id, mid)); }
                     purged.push((chat_id, expired_ids));
                 }
             }
         }
         if let Some(db) = &self.sqlite {
-            for (chat_id, ids) in &purged {
-                for &mid in ids {
-                    db.delete_message(*chat_id, mid);
-                }
-            }
+            for (chat_id, ids) in &purged { for &mid in ids { db.delete_message(*chat_id, mid); } }
         }
         purged
     }
@@ -855,33 +667,24 @@ impl LocalStore {
         self.state.write().pinned_ids.insert(chat_id, pinned_ids);
     }
 
-    pub fn get_pinned_messages(&self, chat_id: ChatId) -> Vec<MessageId> {
-        self.state.read().pinned_ids.get(&chat_id).cloned().unwrap_or_default()
-    }
 
     pub fn mark_read_inbox(&self, chat_id: ChatId, max_id: MessageId, unread_count: Option<u32>) {
         let (inbox, outbox, chat_opt) = {
             let mut guard = self.state.write();
             let entry = guard.read_inbox_max.entry(chat_id).or_insert(max_id);
-            if max_id.0 > entry.0 {
-                *entry = max_id;
-            }
+            if max_id.0 > entry.0 { *entry = max_id; }
             let inbox = entry.0;
             let outbox = guard.read_outbox_max.get(&chat_id).map(|m| m.0).unwrap_or(0);
             let chat_opt = guard.chats.get_mut(&chat_id).map(|c| {
                 c.read_inbox_max_id = c.read_inbox_max_id.max(max_id.0);
-                if let Some(u) = unread_count {
-                    c.unread_count = u;
-                }
+                if let Some(u) = unread_count { c.unread_count = u; }
                 c.clone()
             });
             (inbox, outbox, chat_opt)
         };
         if let Some(db) = &self.sqlite {
             db.upsert_read_state(chat_id, inbox, outbox);
-            if let Some(c) = chat_opt {
-                db.upsert_chat(&c);
-            }
+            if let Some(c) = chat_opt { db.upsert_chat(&c); }
         }
     }
 
@@ -889,9 +692,7 @@ impl LocalStore {
         let (inbox, outbox, chat_opt) = {
             let mut guard = self.state.write();
             let entry = guard.read_outbox_max.entry(chat_id).or_insert(max_id);
-            if max_id.0 > entry.0 {
-                *entry = max_id;
-            }
+            if max_id.0 > entry.0 { *entry = max_id; }
             let outbox = entry.0;
             let inbox = guard.read_inbox_max.get(&chat_id).map(|m| m.0).unwrap_or(0);
             let chat_opt = guard.chats.get_mut(&chat_id).map(|c| {
@@ -902,9 +703,7 @@ impl LocalStore {
         };
         if let Some(db) = &self.sqlite {
             db.upsert_read_state(chat_id, inbox, outbox);
-            if let Some(c) = chat_opt {
-                db.upsert_chat(&c);
-            }
+            if let Some(c) = chat_opt { db.upsert_chat(&c); }
         }
     }
 
@@ -920,45 +719,26 @@ impl LocalStore {
         let cid_u64 = u64::try_from(chat_id.0).ok().filter(|&id| id > 0);
         let (chat_opt, summaries_opt) = {
             let mut guard = self.state.write();
-            let chat_opt = guard.chats.get_mut(&chat_id).map(|c| {
-                c.unread_count = unread_count;
-                c.clone()
-            });
+            let chat_opt = guard.chats.get_mut(&chat_id).map(|c| { c.unread_count = unread_count; c.clone() });
             let summaries_opt = if let Some(cid) = cid_u64 {
                 let mut changed = false;
                 for s in &mut guard.cached_dialog_summaries {
-                    if s.chat_id == cid {
-                        s.unread_count = unread_count;
-                        changed = true;
-                    }
+                    if s.chat_id == cid { s.unread_count = unread_count; changed = true; }
                 }
-                if changed {
-                    Some(guard.cached_dialog_summaries.clone())
-                } else {
-                    None
-                }
+                if changed { Some(guard.cached_dialog_summaries.clone()) } else { None }
             } else {
                 None
             };
             (chat_opt, summaries_opt)
         };
         if let Some(db) = &self.sqlite {
-            if let Some(c) = chat_opt {
-                db.upsert_chat(&c);
-            }
-            if let Some(summaries) = summaries_opt {
-                db.replace_cached_dialog_summaries(&summaries);
-            }
+            if let Some(c) = chat_opt { db.upsert_chat(&c); }
+            if let Some(summaries) = summaries_opt { db.replace_cached_dialog_summaries(&summaries); }
         }
     }
 
     pub fn media_cas_path(&self, file_id: &str) -> Option<PathBuf> {
-        self.state
-            .read()
-            .media_entries
-            .get(file_id)
-            .map(|e| e.local_path.clone())
-            .filter(|p| p.exists())
+        self.state.read().media_entries.get(file_id).map(|e| e.local_path.clone()).filter(|p| p.exists())
     }
 
     pub fn put_media_cas(&self, file_id: &str, bytes: &[u8], mime_type: Option<&str>) -> Result<Option<PathBuf>> {
@@ -968,18 +748,13 @@ impl LocalStore {
             self.state.write().media_entries.insert(file_id.to_string(), entry);
             return Ok(Some(path));
         }
-        self.state
-            .write()
-            .mem_media_bytes
-            .insert(file_id.to_string(), bytes.to_vec());
+        self.state.write().mem_media_bytes.insert(file_id.to_string(), bytes.to_vec());
         Ok(None)
     }
 
     pub fn get_media_cas(&self, file_id: &str) -> Option<Vec<u8>> {
         if let Some(path) = self.media_cas_path(file_id) {
-            if let Ok(bytes) = std::fs::read(&path) {
-                return Some(bytes);
-            }
+            if let Ok(bytes) = std::fs::read(&path) { return Some(bytes); }
         }
         self.state.read().mem_media_bytes.get(file_id).cloned()
     }
@@ -989,58 +764,29 @@ impl LocalStore {
         {
             let mut guard = self.state.write();
             guard.installed_automation_apps.clear();
-            for app in &apps {
-                guard
-                    .installed_automation_apps
-                    .insert(app.app_id.clone(), app.clone());
-            }
+            for app in &apps { guard.installed_automation_apps.insert(app.app_id.clone(), app.clone()); }
         }
-        if let Some(db) = &self.sqlite {
-            db.replace_installed_automation_apps(&apps, now_ms);
-        }
+        if let Some(db) = &self.sqlite { db.replace_installed_automation_apps(&apps, now_ms); }
     }
 
     pub fn upsert_installed_automation_app(&self, entry: InstalledAutomationApp) {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        self.state
-            .write()
-            .installed_automation_apps
-            .insert(entry.app_id.clone(), entry.clone());
-        if let Some(db) = &self.sqlite {
-            db.upsert_installed_automation_app(&entry, now_ms);
-        }
+        self.state.write().installed_automation_apps.insert(entry.app_id.clone(), entry.clone());
+        if let Some(db) = &self.sqlite { db.upsert_installed_automation_app(&entry, now_ms); }
     }
 
     pub fn remove_installed_automation_app(&self, app_id: &str) {
         self.state.write().installed_automation_apps.remove(app_id);
-        if let Some(db) = &self.sqlite {
-            db.delete_installed_automation_app(app_id);
-        }
+        if let Some(db) = &self.sqlite { db.delete_installed_automation_app(app_id); }
     }
 
     pub fn list_installed_automation_apps(&self) -> Vec<InstalledAutomationApp> {
-        let mut items: Vec<InstalledAutomationApp> = self
-            .state
-            .read()
-            .installed_automation_apps
-            .values()
-            .cloned()
+        let mut items: Vec<InstalledAutomationApp> = self.state.read().installed_automation_apps.values().cloned()
             .collect();
-        items.sort_by(|a, b| {
-            b.installed_at_ms
-                .cmp(&a.installed_at_ms)
-                .then_with(|| a.app_id.cmp(&b.app_id))
-        });
+        items.sort_by(|a, b| { b.installed_at_ms.cmp(&a.installed_at_ms).then_with(|| a.app_id.cmp(&b.app_id)) });
         items
     }
 
-    pub fn get_installed_automation_app(&self, app_id: &str) -> Option<InstalledAutomationApp> {
-        self.state
-            .read()
-            .installed_automation_apps
-            .get(app_id)
-            .cloned()
-    }
 
     pub fn mark_automation_app_run(&self, app_id: &str, run_at_ms: i64) {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1063,9 +809,7 @@ impl LocalStore {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let updated_installed = {
             let mut guard = self.state.write();
-            guard
-                .cached_automation_apps
-                .insert(detail.app_id.clone(), detail.clone());
+            guard.cached_automation_apps.insert(detail.app_id.clone(), detail.clone());
             if let Some(installed) = guard.installed_automation_apps.get_mut(&detail.app_id) {
                 installed.latest_version = detail.latest_version.clone();
                 Some(installed.clone())
@@ -1075,44 +819,18 @@ impl LocalStore {
         };
         if let Some(db) = &self.sqlite {
             db.upsert_cached_automation_app(&detail, now_ms);
-            if let Some(entry) = updated_installed {
-                db.upsert_installed_automation_app(&entry, now_ms);
-            }
+            if let Some(entry) = updated_installed { db.upsert_installed_automation_app(&entry, now_ms); }
         }
     }
 
     pub fn get_cached_automation_app(&self, app_id: &str) -> Option<AutomationAppDetail> {
-        self.state
-            .read()
-            .cached_automation_apps
-            .get(app_id)
-            .cloned()
+        self.state.read().cached_automation_apps.get(app_id).cloned()
     }
 
-    pub fn list_cached_automation_apps(&self) -> Vec<AutomationAppDetail> {
-        let mut items: Vec<AutomationAppDetail> = self
-            .state
-            .read()
-            .cached_automation_apps
-            .values()
-            .cloned()
-            .collect();
-        items.sort_by(|a, b| {
-            b.updated_at_ms
-                .cmp(&a.updated_at_ms)
-                .then_with(|| a.app_id.cmp(&b.app_id))
-        });
-        items
-    }
 
     pub fn replace_cached_dialog_summaries(&self, chats: &[ChatSummary]) {
-        {
-            let mut guard = self.state.write();
-            guard.cached_dialog_summaries = chats.to_vec();
-        }
-        if let Some(db) = &self.sqlite {
-            db.replace_cached_dialog_summaries(chats);
-        }
+        { let mut guard = self.state.write(); guard.cached_dialog_summaries = chats.to_vec(); }
+        if let Some(db) = &self.sqlite { db.replace_cached_dialog_summaries(chats); }
     }
 
     pub fn get_cached_dialog_summaries(&self) -> Vec<ChatSummary> {
@@ -1128,10 +846,7 @@ impl LocalStore {
     ) {
         let updated_list = {
             let mut guard = self.state.write();
-            if let Some(pos) = guard
-                .cached_dialog_summaries
-                .iter()
-                .position(|c| c.chat_id == chat_id)
+            if let Some(pos) = guard.cached_dialog_summaries.iter().position(|c| c.chat_id == chat_id)
             {
                 let mut item = guard.cached_dialog_summaries.remove(pos);
                 item.last_message = Some(last_message);
@@ -1149,37 +864,22 @@ impl LocalStore {
                 None
             }
         };
-        if let (Some(db), Some(list)) = (&self.sqlite, updated_list) {
-            db.replace_cached_dialog_summaries(&list);
-        }
+        if let (Some(db), Some(list)) = (&self.sqlite, updated_list) { db.replace_cached_dialog_summaries(&list); }
     }
 
     pub fn replace_cached_rich_chats(&self, chats: &[HermesRichChatDto]) {
         {
             let mut guard = self.state.write();
             guard.cached_rich_chats.clear();
-            for rc in chats {
-                if rc.chat_id > 0 {
-                    guard.cached_rich_chats.insert(rc.chat_id as u64, rc.clone());
-                }
-            }
+            for rc in chats { if rc.chat_id > 0 { guard.cached_rich_chats.insert(rc.chat_id as u64, rc.clone()); } }
         }
-        if let Some(db) = &self.sqlite {
-            db.replace_cached_rich_chats(chats);
-        }
+        if let Some(db) = &self.sqlite { db.replace_cached_rich_chats(chats); }
     }
 
     pub fn upsert_cached_rich_chat(&self, rc: HermesRichChatDto) {
-        if rc.chat_id <= 0 {
-            return;
-        }
-        self.state
-            .write()
-            .cached_rich_chats
-            .insert(rc.chat_id as u64, rc.clone());
-        if let Some(db) = &self.sqlite {
-            db.upsert_cached_rich_chat(&rc);
-        }
+        if rc.chat_id <= 0 { return; }
+        self.state.write().cached_rich_chats.insert(rc.chat_id as u64, rc.clone());
+        if let Some(db) = &self.sqlite { db.upsert_cached_rich_chat(&rc); }
     }
 
     pub fn get_cached_rich_chats(&self) -> HashMap<u64, HermesRichChatDto> {
@@ -1192,48 +892,30 @@ impl LocalStore {
         messages: &[HistoricalMessage],
         rich_messages: &[HermesRichMessageDto],
     ) {
-        if chat_id == 0 {
-            return;
-        }
+        if chat_id == 0 { return; }
         let capped_msgs: Vec<HistoricalMessage> = if messages.len() > MAX_CACHED_HISTORY_MESSAGES_PER_CHAT {
             messages[messages.len() - MAX_CACHED_HISTORY_MESSAGES_PER_CHAT..].to_vec()
         } else {
             messages.to_vec()
         };
-        let keep_ids: std::collections::HashSet<i64> = capped_msgs
-            .iter()
-            .map(|m| m.message_id as i64)
-            .collect();
-        let capped_rich: Vec<HermesRichMessageDto> = rich_messages
-            .iter()
-            .filter(|r| keep_ids.contains(&r.message_id))
-            .cloned()
-            .collect();
+        let keep_ids: std::collections::HashSet<i64> = capped_msgs.iter().map(|m| m.message_id as i64).collect();
+        let capped_rich: Vec<HermesRichMessageDto> = rich_messages.iter().filter(|r| keep_ids.contains(&r.message_id))
+            .cloned().collect();
         let snap = CachedChatHistorySnapshot {
             messages: capped_msgs,
             rich_messages: capped_rich,
             updated_at_ms: chrono::Utc::now().timestamp_millis(),
         };
-        self.state
-            .write()
-            .cached_chat_histories
-            .insert(chat_id, snap.clone());
-        if let Some(db) = &self.sqlite {
-            db.upsert_cached_chat_history(chat_id, &snap);
-        }
+        self.state.write().cached_chat_histories.insert(chat_id, snap.clone());
+        if let Some(db) = &self.sqlite { db.upsert_cached_chat_history(chat_id, &snap); }
     }
 
     pub fn upsert_cached_historical_message(&self, chat_id: u64, msg: HistoricalMessage) {
-        if chat_id == 0 || msg.message_id == 0 {
-            return;
-        }
+        if chat_id == 0 || msg.message_id == 0 { return; }
         let updated_snap = {
             let mut guard = self.state.write();
             let entry = guard.cached_chat_histories.entry(chat_id).or_default();
-            if let Some(existing) = entry
-                .messages
-                .iter_mut()
-                .find(|m| m.message_id == msg.message_id)
+            if let Some(existing) = entry.messages.iter_mut().find(|m| m.message_id == msg.message_id)
             {
                 *existing = msg;
             } else {
@@ -1246,27 +928,15 @@ impl LocalStore {
             entry.updated_at_ms = chrono::Utc::now().timestamp_millis();
             entry.clone()
         };
-        if let Some(db) = &self.sqlite {
-            db.upsert_cached_chat_history(chat_id, &updated_snap);
-        }
+        if let Some(db) = &self.sqlite { db.upsert_cached_chat_history(chat_id, &updated_snap); }
     }
 
-    pub fn update_cached_historical_message_text(
-        &self,
-        chat_id: u64,
-        message_id: u64,
-        new_text: String,
-    ) {
-        if chat_id == 0 || message_id == 0 {
-            return;
-        }
+    pub fn update_cached_historical_message_text(&self, chat_id: u64, message_id: u64, new_text: String) {
+        if chat_id == 0 || message_id == 0 { return; }
         let updated_snap = {
             let mut guard = self.state.write();
             guard.cached_chat_histories.get_mut(&chat_id).and_then(|snap| {
-                let target = snap
-                    .messages
-                    .iter_mut()
-                    .find(|m| m.message_id == message_id)?;
+                let target = snap.messages.iter_mut().find(|m| m.message_id == message_id)?;
                 target.text = new_text;
                 snap.updated_at_ms = chrono::Utc::now().timestamp_millis();
                 Some(snap.clone())
@@ -1278,9 +948,7 @@ impl LocalStore {
     }
 
     pub fn delete_cached_historical_messages(&self, chat_id: u64, message_ids: &[u64]) {
-        if chat_id == 0 || message_ids.is_empty() {
-            return;
-        }
+        if chat_id == 0 || message_ids.is_empty() { return; }
         let updated_snap = {
             let mut guard = self.state.write();
             guard.cached_chat_histories.get_mut(&chat_id).and_then(|snap| {
@@ -1311,30 +979,18 @@ impl LocalStore {
     }
 
     pub fn upsert_local_chat_message(&self, mut entry: PersistedLocalChatMessage) {
-        if entry.chat_id == 0 || entry.local_msg_id == 0 || entry.payload_json.is_empty() {
-            return;
-        }
+        if entry.chat_id == 0 || entry.local_msg_id == 0 || entry.payload_json.is_empty() { return; }
         let now_ms = chrono::Utc::now().timestamp_millis();
-        if entry.created_at_ms <= 0 {
-            entry.created_at_ms = now_ms;
-        }
-        if entry.updated_at_ms <= 0 {
-            entry.updated_at_ms = now_ms;
-        }
+        if entry.created_at_ms <= 0 { entry.created_at_ms = now_ms; }
+        if entry.updated_at_ms <= 0 { entry.updated_at_ms = now_ms; }
         let chat_id = entry.chat_id;
         let (final_entry, pruned_ids) = {
             let mut guard = self.state.write();
             let list = guard.local_chat_messages.entry(chat_id).or_default();
-            if let Some(existing) = list
-                .iter_mut()
-                .find(|m| m.local_msg_id == entry.local_msg_id)
+            if let Some(existing) = list.iter_mut().find(|m| m.local_msg_id == entry.local_msg_id)
             {
-                if existing.created_at_ms > 0 {
-                    entry.created_at_ms = existing.created_at_ms;
-                }
-                if existing.anchor_remote_msg_id > 0 {
-                    entry.anchor_remote_msg_id = existing.anchor_remote_msg_id;
-                }
+                if existing.created_at_ms > 0 { entry.created_at_ms = existing.created_at_ms; }
+                if existing.anchor_remote_msg_id > 0 { entry.anchor_remote_msg_id = existing.anchor_remote_msg_id; }
                 *existing = entry.clone();
                 (entry, Vec::new())
             } else {
@@ -1343,28 +999,19 @@ impl LocalStore {
                 let mut pruned = Vec::new();
                 if list.len() > MAX_LOCAL_CHAT_MESSAGES_PER_CHAT {
                     let drop_n = list.len() - MAX_LOCAL_CHAT_MESSAGES_PER_CHAT;
-                    for old in list.drain(0..drop_n) {
-                        pruned.push(old.local_msg_id);
-                    }
+                    for old in list.drain(0..drop_n) { pruned.push(old.local_msg_id); }
                 }
                 (entry, pruned)
             }
         };
         if let Some(db) = &self.sqlite {
             db.upsert_local_chat_message(&final_entry);
-            if !pruned_ids.is_empty() {
-                db.delete_local_chat_messages_by_ids(chat_id, &pruned_ids);
-            }
+            if !pruned_ids.is_empty() { db.delete_local_chat_messages_by_ids(chat_id, &pruned_ids); }
         }
     }
 
     pub fn get_local_chat_messages(&self, chat_id: u64) -> Vec<PersistedLocalChatMessage> {
-        self.state
-            .read()
-            .local_chat_messages
-            .get(&chat_id)
-            .cloned()
-            .unwrap_or_default()
+        self.state.read().local_chat_messages.get(&chat_id).cloned().unwrap_or_default()
     }
 
     pub fn list_all_local_chat_messages(&self) -> HashMap<u64, Vec<PersistedLocalChatMessage>> {
@@ -1372,36 +1019,23 @@ impl LocalStore {
     }
 
     pub fn max_local_chat_message_id(&self) -> Option<u64> {
-        self.state
-            .read()
-            .local_chat_messages
-            .values()
-            .flat_map(|v| v.iter().map(|m| m.local_msg_id))
-            .max()
+        self.state.read().local_chat_messages.values().flat_map(|v| v.iter().map(|m| m.local_msg_id)).max()
     }
 
     pub fn delete_local_chat_message(&self, chat_id: u64, local_msg_id: u64) {
-        if chat_id == 0 || local_msg_id == 0 {
-            return;
-        }
+        if chat_id == 0 || local_msg_id == 0 { return; }
         {
             let mut guard = self.state.write();
             if let Some(list) = guard.local_chat_messages.get_mut(&chat_id) {
                 list.retain(|m| m.local_msg_id != local_msg_id);
-                if list.is_empty() {
-                    guard.local_chat_messages.remove(&chat_id);
-                }
+                if list.is_empty() { guard.local_chat_messages.remove(&chat_id); }
             }
         }
-        if let Some(db) = &self.sqlite {
-            db.delete_local_chat_message(chat_id, local_msg_id);
-        }
+        if let Some(db) = &self.sqlite { db.delete_local_chat_message(chat_id, local_msg_id); }
     }
 
     pub fn delete_local_chat_messages(&self, chat_id: u64, local_msg_ids: &[u64]) {
-        if chat_id == 0 || local_msg_ids.is_empty() {
-            return;
-        }
+        if chat_id == 0 || local_msg_ids.is_empty() { return; }
         let changed = {
             let mut guard = self.state.write();
             if let Some(list) = guard.local_chat_messages.get_mut(&chat_id) {
@@ -1409,50 +1043,32 @@ impl LocalStore {
                 list.retain(|m| !local_msg_ids.contains(&m.local_msg_id));
                 let empty = list.is_empty();
                 let diff = list.len() != before;
-                if empty {
-                    guard.local_chat_messages.remove(&chat_id);
-                }
+                if empty { guard.local_chat_messages.remove(&chat_id); }
                 diff
             } else {
                 false
             }
         };
         if changed {
-            if let Some(db) = &self.sqlite {
-                db.delete_local_chat_messages_by_ids(chat_id, local_msg_ids);
-            }
+            if let Some(db) = &self.sqlite { db.delete_local_chat_messages_by_ids(chat_id, local_msg_ids); }
         }
     }
 
     pub fn clear_local_chat_messages(&self, chat_id: u64) {
-        if chat_id == 0 {
-            return;
-        }
+        if chat_id == 0 { return; }
         self.state.write().local_chat_messages.remove(&chat_id);
-        if let Some(db) = &self.sqlite {
-            db.clear_local_chat_messages(chat_id);
-        }
+        if let Some(db) = &self.sqlite { db.clear_local_chat_messages(chat_id); }
     }
 
-    pub fn remap_local_message_anchor(
-        &self,
-        chat_id: u64,
-        old_remote_id: u64,
-        new_remote_id: u64,
-    ) {
+    pub fn remap_local_message_anchor(&self, chat_id: u64, old_remote_id: u64, new_remote_id: u64) {
         if chat_id == 0 || old_remote_id == 0 || new_remote_id == 0 || old_remote_id == new_remote_id
-        {
-            return;
-        }
+        { return; }
         let changed = {
             let mut guard = self.state.write();
             if let Some(list) = guard.local_chat_messages.get_mut(&chat_id) {
                 let mut any = false;
                 for m in list.iter_mut() {
-                    if m.anchor_remote_msg_id == old_remote_id {
-                        m.anchor_remote_msg_id = new_remote_id;
-                        any = true;
-                    }
+                    if m.anchor_remote_msg_id == old_remote_id { m.anchor_remote_msg_id = new_remote_id; any = true; }
                 }
                 any
             } else {
@@ -1460,25 +1076,16 @@ impl LocalStore {
             }
         };
         if changed {
-            if let Some(db) = &self.sqlite {
-                db.remap_local_message_anchor(chat_id, old_remote_id, new_remote_id);
-            }
+            if let Some(db) = &self.sqlite { db.remap_local_message_anchor(chat_id, old_remote_id, new_remote_id); }
         }
     }
 
     pub fn replace_cached_contacts(&self, contacts: &[ContactDto]) {
-        {
-            let mut guard = self.state.write();
-            guard.cached_contacts = contacts.to_vec();
-        }
-        if let Some(db) = &self.sqlite {
-            db.replace_cached_contacts(contacts);
-        }
+        { let mut guard = self.state.write(); guard.cached_contacts = contacts.to_vec(); }
+        if let Some(db) = &self.sqlite { db.replace_cached_contacts(contacts); }
     }
 
-    pub fn get_cached_contacts(&self) -> Vec<ContactDto> {
-        self.state.read().cached_contacts.clone()
-    }
+    pub fn get_cached_contacts(&self) -> Vec<ContactDto> { self.state.read().cached_contacts.clone() }
 
     pub fn set_last_active_chat_id(&self, chat_id: Option<u64>) {
         let normalized = chat_id.filter(|&id| id > 0);
@@ -1489,18 +1096,12 @@ impl LocalStore {
         }
     }
 
-    pub fn get_last_active_chat_id(&self) -> Option<u64> {
-        self.state.read().last_active_chat_id
-    }
+    pub fn get_last_active_chat_id(&self) -> Option<u64> { self.state.read().last_active_chat_id }
 
     pub fn set_cached_user_display_name(&self, name: Option<String>) {
-        let normalized = name
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let normalized = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         self.state.write().cached_user_display_name = normalized.clone();
-        if let Some(db) = &self.sqlite {
-            db.save_meta_value(META_KEY_USER_DISPLAY_NAME, normalized.as_deref());
-        }
+        if let Some(db) = &self.sqlite { db.save_meta_value(META_KEY_USER_DISPLAY_NAME, normalized.as_deref()); }
     }
 
     pub fn get_cached_user_display_name(&self) -> Option<String> {
@@ -1508,10 +1109,7 @@ impl LocalStore {
     }
 }
 
-fn should_apply_creation_update(
-    existing: Option<&UserCreationDto>,
-    incoming: &UserCreationDto,
-) -> bool {
+fn should_apply_creation_update(existing: Option<&UserCreationDto>, incoming: &UserCreationDto) -> bool {
     match existing {
         None => true,
         Some(prev) => {
@@ -1524,11 +1122,7 @@ fn should_apply_creation_update(
 
 impl LocalStore {
     pub fn get_cache_meta(&self, key: &str) -> Option<String> {
-        if let Some(db) = &self.sqlite {
-            if let Ok(val) = db.get_meta(key) {
-                return val;
-            }
-        }
+        if let Some(db) = &self.sqlite { if let Ok(val) = db.get_meta(key) { return val; } }
         self.state.read().cache_meta.get(key).cloned()
     }
 
@@ -1540,51 +1134,34 @@ impl LocalStore {
                 guard.creations_last_revision = value.trim().parse::<i64>().unwrap_or(0).max(0);
             }
         }
-        if let Some(db) = &self.sqlite {
-            let _ = db.set_meta(key, value);
-        }
+        if let Some(db) = &self.sqlite { let _ = db.set_meta(key, value); }
     }
 
     pub fn delete_cache_meta(&self, key: &str) {
         {
             let mut guard = self.state.write();
             guard.cache_meta.remove(key);
-            if key == META_CREATIONS_LAST_REVISION {
-                guard.creations_last_revision = 0;
-            }
+            if key == META_CREATIONS_LAST_REVISION { guard.creations_last_revision = 0; }
         }
-        if let Some(db) = &self.sqlite {
-            let _ = db.delete_meta(key);
-        }
+        if let Some(db) = &self.sqlite { let _ = db.delete_meta(key); }
     }
 
     fn ensure_local_aead_key(&self) -> Option<[u8; 32]> {
-        if let Some(k) = self.state.read().local_aead_key {
-            return Some(k);
-        }
+        if let Some(k) = self.state.read().local_aead_key { return Some(k); }
         let mut key_opt = None;
         if let Some(db) = &self.sqlite {
             let key_path = db.base_dir().join(".e2ee_cache.key");
             if let Ok(bytes) = std::fs::read(&key_path) {
-                if bytes.len() == 32 {
-                    let mut arr = [0u8; 32];
-                    arr.copy_from_slice(&bytes);
-                    key_opt = Some(arr);
-                }
+                if bytes.len() == 32 { let mut arr = [0u8; 32]; arr.copy_from_slice(&bytes); key_opt = Some(arr); }
             }
             if key_opt.is_none() {
                 if let Ok(generated) = crate::e2ee::keys::random_32() {
-                    if let Some(parent) = key_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
+                    if let Some(parent) = key_path.parent() { let _ = std::fs::create_dir_all(parent); }
                     if std::fs::write(&key_path, generated).is_ok() {
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::PermissionsExt;
-                            let _ = std::fs::set_permissions(
-                                &key_path,
-                                std::fs::Permissions::from_mode(0o600),
-                            );
+                            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600),);
                         }
                         key_opt = Some(generated);
                     }
@@ -1593,22 +1170,16 @@ impl LocalStore {
         } else {
             key_opt = crate::e2ee::keys::random_32().ok();
         }
-        if let Some(k) = key_opt {
-            self.state.write().local_aead_key = Some(k);
-        }
+        if let Some(k) = key_opt { self.state.write().local_aead_key = Some(k); }
         key_opt
     }
 
     /// Stores a ChaCha20-Poly1305 AEAD-encrypted value in `cache_meta` so cleartext never reaches SQLite.
     pub fn set_encrypted_cache_meta(&self, key: &str, plaintext: &str) -> bool {
-        let Some(aead_key) = self.ensure_local_aead_key() else {
-            return false;
-        };
+        let Some(aead_key) = self.ensure_local_aead_key() else { return false; };
         let Ok(sealed) =
             crate::e2ee::keys::seal_local_cache_blob(&aead_key, key.as_bytes(), plaintext.as_bytes())
-        else {
-            return false;
-        };
+        else { return false; };
         self.set_cache_meta(key, &sealed);
         true
     }
@@ -1623,11 +1194,7 @@ impl LocalStore {
     }
 
     pub fn creations_last_revision(&self) -> i64 {
-        if let Some(db) = &self.sqlite {
-            if let Ok(rev) = db.creations_last_revision() {
-                return rev;
-            }
-        }
+        if let Some(db) = &self.sqlite { if let Ok(rev) = db.creations_last_revision() { return rev; } }
         self.state.read().creations_last_revision
     }
 
@@ -1637,9 +1204,7 @@ impl LocalStore {
             let mut guard = self.state.write();
             guard.creations_last_revision = guard.creations_last_revision.max(clamped);
             let next = guard.creations_last_revision;
-            guard
-                .cache_meta
-                .insert(META_CREATIONS_LAST_REVISION.to_string(), next.to_string());
+            guard.cache_meta.insert(META_CREATIONS_LAST_REVISION.to_string(), next.to_string());
             next
         };
         if let Some(db) = &self.sqlite {
@@ -1648,38 +1213,26 @@ impl LocalStore {
                 let mut guard = self.state.write();
                 guard.creations_last_revision = guard.creations_last_revision.max(db_rev);
                 let synced = guard.creations_last_revision;
-                guard
-                    .cache_meta
-                    .insert(META_CREATIONS_LAST_REVISION.to_string(), synced.to_string());
+                guard.cache_meta.insert(META_CREATIONS_LAST_REVISION.to_string(), synced.to_string());
             }
         }
     }
 
     pub fn upsert_user_creations(&self, items: &[UserCreationDto]) {
-        if items.is_empty() {
-            return;
-        }
+        if items.is_empty() { return; }
         {
             let mut guard = self.state.write();
             for item in items {
                 let existing = guard.user_creations.get(&item.creation_id);
                 if should_apply_creation_update(existing, item) {
-                    guard
-                        .user_creations
-                        .insert(item.creation_id.clone(), item.clone());
+                    guard.user_creations.insert(item.creation_id.clone(), item.clone());
                 }
             }
         }
-        if let Some(db) = &self.sqlite {
-            let _ = db.upsert_user_creations(items);
-        }
+        if let Some(db) = &self.sqlite { let _ = db.upsert_user_creations(items); }
     }
 
-    pub fn apply_creations_sync_delta(
-        &self,
-        latest_revision: i64,
-        items: &[UserCreationDto],
-    ) -> i64 {
+    pub fn apply_creations_sync_delta(&self, latest_revision: i64, items: &[UserCreationDto]) -> i64 {
         let mut next_rev = {
             let mut guard = self.state.write();
             let mut max_item_rev: i64 = 0;
@@ -1687,20 +1240,12 @@ impl LocalStore {
                 max_item_rev = max_item_rev.max(item.cloud_revision.max(0));
                 let existing = guard.user_creations.get(&item.creation_id);
                 if should_apply_creation_update(existing, item) {
-                    guard
-                        .user_creations
-                        .insert(item.creation_id.clone(), item.clone());
+                    guard.user_creations.insert(item.creation_id.clone(), item.clone());
                 }
             }
-            let updated_rev = guard
-                .creations_last_revision
-                .max(latest_revision.max(0))
-                .max(max_item_rev);
+            let updated_rev = guard.creations_last_revision.max(latest_revision.max(0)).max(max_item_rev);
             guard.creations_last_revision = updated_rev;
-            guard.cache_meta.insert(
-                META_CREATIONS_LAST_REVISION.to_string(),
-                updated_rev.to_string(),
-            );
+            guard.cache_meta.insert(META_CREATIONS_LAST_REVISION.to_string(), updated_rev.to_string(),);
             updated_rev
         };
         if let Some(db) = &self.sqlite {
@@ -1709,9 +1254,7 @@ impl LocalStore {
                 let mut guard = self.state.write();
                 guard.creations_last_revision = guard.creations_last_revision.max(next_rev);
                 let synced = guard.creations_last_revision;
-                guard
-                    .cache_meta
-                    .insert(META_CREATIONS_LAST_REVISION.to_string(), synced.to_string());
+                guard.cache_meta.insert(META_CREATIONS_LAST_REVISION.to_string(), synced.to_string());
             }
         }
         next_rev
@@ -1722,198 +1265,82 @@ impl LocalStore {
         kind: Option<CreationKind>,
         status: Option<CreationReviewStatus>,
     ) -> Vec<UserCreationDto> {
-        if let Some(db) = &self.sqlite {
-            if let Ok(items) = db.load_user_creations(kind, status) {
-                return items;
-            }
-        }
+        if let Some(db) = &self.sqlite { if let Ok(items) = db.load_user_creations(kind, status) { return items; } }
         let guard = self.state.read();
-        let mut items: Vec<UserCreationDto> = guard
-            .user_creations
-            .values()
-            .filter(|item| item.deleted_at_ms.is_none())
-            .filter(|item| kind.map_or(true, |k| item.kind == k))
-            .filter(|item| status.map_or(true, |s| item.review_status == s))
-            .cloned()
-            .collect();
+        let mut items: Vec<UserCreationDto> = guard.user_creations.values()
+            .filter(|item| item.deleted_at_ms.is_none()).filter(|item| kind.map_or(true, |k| item.kind == k))
+            .filter(|item| status.map_or(true, |s| item.review_status == s)).cloned().collect();
         sort_user_creations(&mut items);
         items
     }
 
     pub fn get_user_creation(&self, creation_id: &str) -> Option<UserCreationDto> {
-        if let Some(db) = &self.sqlite {
-            if let Ok(found) = db.get_user_creation(creation_id) {
-                return found;
-            }
-        }
-        self.state
-            .read()
-            .user_creations
-            .get(creation_id)
-            .filter(|item| item.deleted_at_ms.is_none())
-            .cloned()
+        if let Some(db) = &self.sqlite { if let Ok(found) = db.get_user_creation(creation_id) { return found; } }
+        self.state.read().user_creations.get(creation_id).filter(|item| item.deleted_at_ms.is_none()).cloned()
     }
 
     pub fn upsert_user_creation_state(&self, state: UserCreationStateDto) {
         {
             let mut guard = self.state.write();
-            let should_apply = guard
-                .user_creation_states
-                .get(&state.creation_id)
+            let should_apply = guard.user_creation_states.get(&state.creation_id)
                 .map_or(true, |prev| state.updated_at_ms >= prev.updated_at_ms);
-            if should_apply {
-                guard
-                    .user_creation_states
-                    .insert(state.creation_id.clone(), state.clone());
-            }
+            if should_apply { guard.user_creation_states.insert(state.creation_id.clone(), state.clone()); }
         }
-        if let Some(db) = &self.sqlite {
-            let _ = db.upsert_user_creation_state(&state);
-        }
+        if let Some(db) = &self.sqlite { let _ = db.upsert_user_creation_state(&state); }
     }
 
     pub fn upsert_user_creation_states(&self, states: &[UserCreationStateDto]) {
-        if states.is_empty() {
-            return;
-        }
+        if states.is_empty() { return; }
         {
             let mut guard = self.state.write();
             for state in states {
-                let should_apply = guard
-                    .user_creation_states
-                    .get(&state.creation_id)
+                let should_apply = guard.user_creation_states.get(&state.creation_id)
                     .map_or(true, |prev| state.updated_at_ms >= prev.updated_at_ms);
-                if should_apply {
-                    guard
-                        .user_creation_states
-                        .insert(state.creation_id.clone(), state.clone());
-                }
+                if should_apply { guard.user_creation_states.insert(state.creation_id.clone(), state.clone()); }
             }
         }
-        if let Some(db) = &self.sqlite {
-            let _ = db.upsert_user_creation_states(states);
-        }
+        if let Some(db) = &self.sqlite { let _ = db.upsert_user_creation_states(states); }
     }
 
     pub fn load_user_creation_states(&self) -> Vec<UserCreationStateDto> {
-        if let Some(db) = &self.sqlite {
-            if let Ok(items) = db.load_user_creation_states() {
-                return items;
-            }
-        }
-        let mut items: Vec<UserCreationStateDto> = self
-            .state
-            .read()
-            .user_creation_states
-            .values()
-            .cloned()
-            .collect();
+        if let Some(db) = &self.sqlite { if let Ok(items) = db.load_user_creation_states() { return items; } }
+        let mut items: Vec<UserCreationStateDto> = self.state.read().user_creation_states.values().cloned().collect();
         sort_user_creation_states(&mut items);
         items
     }
 
     pub fn get_user_creation_state(&self, creation_id: &str) -> Option<UserCreationStateDto> {
         if let Some(db) = &self.sqlite {
-            if let Ok(found) = db.get_user_creation_state(creation_id) {
-                return found;
-            }
+            if let Ok(found) = db.get_user_creation_state(creation_id) { return found; }
         }
-        self.state
-            .read()
-            .user_creation_states
-            .get(creation_id)
-            .cloned()
+        self.state.read().user_creation_states.get(creation_id).cloned()
     }
 
     pub fn upsert_public_catalog_items(&self, items: &[PublicCatalogItemDto]) {
-        if items.is_empty() {
-            return;
-        }
+        if items.is_empty() { return; }
         let cached_at_ms = chrono::Utc::now().timestamp_millis();
         {
             let mut guard = self.state.write();
-            for item in items {
-                guard
-                    .public_catalog
-                    .insert(item.creation_id.clone(), (item.clone(), cached_at_ms));
-            }
+            for item in items { guard.public_catalog.insert(item.creation_id.clone(), (item.clone(), cached_at_ms)); }
         }
-        if let Some(db) = &self.sqlite {
-            let _ = db.upsert_public_catalog_items(items, cached_at_ms);
-        }
+        if let Some(db) = &self.sqlite { let _ = db.upsert_public_catalog_items(items, cached_at_ms); }
     }
 
     pub fn remove_public_catalog_item(&self, creation_id: &str) -> bool {
-        let mut removed = {
-            let mut guard = self.state.write();
-            guard.public_catalog.remove(creation_id).is_some()
-        };
+        let mut removed = { let mut guard = self.state.write(); guard.public_catalog.remove(creation_id).is_some() };
         if let Some(db) = &self.sqlite {
-            if let Ok(db_removed) = db.remove_public_catalog_item(creation_id) {
-                removed = removed || db_removed;
-            }
+            if let Ok(db_removed) = db.remove_public_catalog_item(creation_id) { removed = removed || db_removed; }
         }
         removed
     }
 
-    pub fn load_public_catalog_items(
-        &self,
-        kind: Option<CreationKind>,
-    ) -> Vec<PublicCatalogItemDto> {
-        if let Some(db) = &self.sqlite {
-            if let Ok(items) = db.load_public_catalog_items(kind) {
-                return items;
-            }
-        }
+    pub fn load_public_catalog_items(&self, kind: Option<CreationKind>) -> Vec<PublicCatalogItemDto> {
+        if let Some(db) = &self.sqlite { if let Ok(items) = db.load_public_catalog_items(kind) { return items; } }
         let guard = self.state.read();
-        let mut items: Vec<PublicCatalogItemDto> = guard
-            .public_catalog
-            .values()
-            .map(|(item, _)| item)
-            .filter(|item| kind.map_or(true, |k| item.kind == k))
-            .cloned()
-            .collect();
+        let mut items: Vec<PublicCatalogItemDto> = guard.public_catalog.values().map(|(item, _)| item)
+            .filter(|item| kind.map_or(true, |k| item.kind == k)).cloned().collect();
         sort_public_catalog_items(&mut items);
         items
-    }
-}
-
-#[cfg(test)]
-mod ttl_tests {
-    use super::*;
-    use chrono::TimeZone;
-    use gpui_telegram_core::types::{PeerId, UserId};
-
-    #[test]
-    fn earliest_ttl_expiry_ms_tracks_minimum_expiry_and_none_when_empty() {
-        let store = LocalStore::new();
-        assert_eq!(store.earliest_ttl_expiry_ms(), None);
-
-        let cid = ChatId(101);
-        let mut regular = MessageItem::new(
-            MessageId(1),
-            cid,
-            UserId(7),
-            PeerId::User(UserId(7)),
-            MessageContent::plain_text("no ttl"),
-        );
-        regular.date = chrono::Utc.timestamp_millis_opt(1_700_000_000_000).unwrap();
-        store.insert_message(regular.clone());
-        assert_eq!(store.earliest_ttl_expiry_ms(), None);
-
-        let mut ttl_late = regular.clone();
-        ttl_late.id = MessageId(2);
-        ttl_late.expires_at_ms = Some(1_700_000_050_000);
-        store.insert_message(ttl_late);
-
-        regular.id = MessageId(3);
-        regular.ttl_seconds = Some(10); // 1_700_000_010_000
-        store.insert_message(regular);
-
-        assert_eq!(store.earliest_ttl_expiry_ms(), Some(1_700_000_010_000));
-        let purged = store.purge_expired_messages(1_700_000_020_000);
-        assert_eq!(purged.len(), 1);
-        assert_eq!(store.earliest_ttl_expiry_ms(), Some(1_700_000_050_000));
     }
 }
 

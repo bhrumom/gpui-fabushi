@@ -4,9 +4,7 @@
 
 use crate::client::TelegramClient;
 use gpui_telegram_core::types::{ChatId, MessageId, PeerId, UserId};
-use gpui_telegram_proto::message::{
-    MessageContent as ProtoContent, MessageItem as ProtoMessageItem,
-};
+use gpui_telegram_proto::message::{ MessageContent as ProtoContent, MessageItem as ProtoMessageItem, };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -43,58 +41,6 @@ pub struct ProxyEndpointRecord {
 }
 
 impl ProxyEndpointRecord {
-    pub fn tg_deep_link(&self) -> String {
-        use crate::net::http_helpers::percent_encode_rfc3986;
-
-        let kind_lower = self.kind.trim().to_ascii_lowercase();
-        match kind_lower.as_str() {
-            "direct" | "none" => String::new(),
-            "mtproto" => {
-                let secret = if self.secret_or_user.trim().is_empty() {
-                    "ee000000000000000000000000000001"
-                } else {
-                    self.secret_or_user.trim()
-                };
-                format!(
-                    "tg://proxy?server={}&port={}&secret={}",
-                    percent_encode_rfc3986(self.host.trim()),
-                    self.port,
-                    percent_encode_rfc3986(secret),
-                )
-            }
-            "socks5" | "socks5h" => {
-                let mut link = format!(
-                    "tg://socks?server={}&port={}",
-                    percent_encode_rfc3986(self.host.trim()),
-                    self.port,
-                );
-                let effective_user = self
-                    .username
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| {
-                        let s = self.secret_or_user.trim();
-                        (!s.is_empty()).then_some(s)
-                    });
-                if let Some(user) = effective_user {
-                    link.push_str(&format!("&user={}", percent_encode_rfc3986(user)));
-                }
-                if let Some(pass) = self.password.as_deref().filter(|s| !s.is_empty()) {
-                    link.push_str(&format!("&pass={}", percent_encode_rfc3986(pass)));
-                }
-                link
-            }
-            _ => {
-                let host = self.host.trim();
-                let formatted_host = if host.contains(':') && !host.starts_with('[') {
-                    format!("[{host}]")
-                } else {
-                    host.to_string()
-                };
-                format!("http://{}:{}", formatted_host, self.port)
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -147,9 +93,7 @@ pub struct PersistedClientState {
 }
 
 impl Default for PersistedClientState {
-    fn default() -> Self {
-        Self::empty()
-    }
+    fn default() -> Self { Self::empty() }
 }
 
 impl PersistedClientState {
@@ -338,22 +282,9 @@ impl SessionPersistenceBridge {
     pub fn new(server_url: impl Into<String>) -> Self {
         let storage_path = Self::resolve_storage_path();
         let state = Self::load_from_disk(&storage_path).unwrap_or_else(PersistedClientState::empty);
-        Self {
-            client: TelegramClient::new_with_url(server_url.into()),
-            state,
-            storage_path,
-        }
+        Self { client: TelegramClient::new_with_url(server_url.into()), state, storage_path, }
     }
 
-    pub fn new_in_dir(server_url: impl Into<String>, dir: impl AsRef<Path>) -> Self {
-        let storage_path = Self::resolve_storage_path_in_dir(dir.as_ref());
-        let state = Self::load_from_disk(&storage_path).unwrap_or_else(PersistedClientState::empty);
-        Self {
-            client: TelegramClient::new_with_url(server_url.into()),
-            state,
-            storage_path,
-        }
-    }
 
     pub fn new_demo() -> Self {
         let storage_path = Self::resolve_storage_path();
@@ -364,28 +295,15 @@ impl SessionPersistenceBridge {
         }
     }
 
-    pub fn resolve_storage_path_in_dir(dir: &Path) -> PathBuf {
-        dir.join("session_state_v1.json")
-    }
 
     fn resolve_storage_path() -> PathBuf {
         if let Ok(custom) = std::env::var("GPUI_TELEGRAM_STATE_PATH") {
             let trimmed = custom.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
+            if !trimmed.is_empty() { return PathBuf::from(trimmed); }
         }
-        if let Some(home) = std::env::var("HOME")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("USERPROFILE")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            })
-        {
-            return PathBuf::from(home).join(".gpui_telegram_session_v1.json");
-        }
+        if let Some(home) = std::env::var("HOME").ok().filter(|s| !s.trim().is_empty())
+            .or_else(|| { std::env::var("USERPROFILE").ok().filter(|s| !s.trim().is_empty()) })
+        { return PathBuf::from(home).join(".gpui_telegram_session_v1.json"); }
         std::env::temp_dir().join("gpui_telegram_session_v1.json")
     }
 
@@ -394,18 +312,7 @@ impl SessionPersistenceBridge {
         serde_json::from_str(&raw).ok()
     }
 
-    pub fn load_state_from_dir(dir: &Path) -> PersistedClientState {
-        let storage_path = Self::resolve_storage_path_in_dir(dir);
-        Self::load_from_disk(&storage_path).unwrap_or_else(PersistedClientState::empty)
-    }
 
-    pub fn save_state_to_dir(dir: &Path, state: &PersistedClientState) {
-        let _ = fs::create_dir_all(dir);
-        let storage_path = Self::resolve_storage_path_in_dir(dir);
-        if let Ok(serialized) = serde_json::to_string_pretty(state) {
-            let _ = fs::write(&storage_path, serialized);
-        }
-    }
 
     pub fn load_state_from_disk() -> PersistedClientState {
         let storage_path = Self::resolve_storage_path();
@@ -414,15 +321,11 @@ impl SessionPersistenceBridge {
 
     pub fn save_state_to_disk(state: &PersistedClientState) {
         let storage_path = Self::resolve_storage_path();
-        if let Ok(serialized) = serde_json::to_string_pretty(state) {
-            let _ = fs::write(&storage_path, serialized);
-        }
+        if let Ok(serialized) = serde_json::to_string_pretty(state) { let _ = fs::write(&storage_path, serialized); }
     }
 
     pub fn save_to_disk(&self) {
-        if let Some(parent) = self.storage_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
+        if let Some(parent) = self.storage_path.parent() { let _ = fs::create_dir_all(parent); }
         if let Ok(serialized) = serde_json::to_string_pretty(&self.state) {
             let _ = fs::write(&self.storage_path, serialized);
         }
@@ -437,18 +340,13 @@ impl SessionPersistenceBridge {
             UserId(self.state.active_account_id as u64),
             PeerId::Chat(cid),
             ProtoContent::plain_text(text),
-        )
-        .with_client_nonce(self.state.pts_counter);
+        ).with_client_nonce(self.state.pts_counter);
         self.client.local_store.insert_message(item);
         self.save_to_disk();
     }
 
     pub fn active_account(&self) -> Option<AccountSessionRecord> {
-        self.state
-            .accounts
-            .iter()
-            .find(|a| a.account_id == self.state.active_account_id)
-            .cloned()
+        self.state.accounts.iter().find(|a| a.account_id == self.state.active_account_id).cloned()
             .or_else(|| self.state.accounts.first().cloned())
     }
 
@@ -458,37 +356,21 @@ impl SessionPersistenceBridge {
         format_json: bool,
         lines: &[(String, String, String)],
     ) -> String {
-        let safe_name: String = chat_title
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let safe_name: String = chat_title.chars()
+            .map(|c| { if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' } }).collect();
         let ext = if format_json { "json" } else { "html" };
         let out_path = std::env::temp_dir().join(format!("telegram_export_{}.{}", safe_name, ext));
 
         let payload = if format_json {
-            let entries: Vec<serde_json::Value> = lines
-                .iter()
-                .map(|(sender, ts, body)| {
-                    serde_json::json!({
-                        "from": sender,
-                        "date": ts,
-                        "text": body,
-                    })
-                })
+            let entries: Vec<serde_json::Value> = lines.iter()
+                .map(|(sender, ts, body)| { serde_json::json!({ "from": sender, "date": ts, "text": body, }) })
                 .collect();
             serde_json::to_string_pretty(&serde_json::json!({
                 "name": chat_title,
                 "type": "telegram_chat_export",
                 "messages_count": entries.len(),
                 "messages": entries,
-            }))
-            .unwrap_or_default()
+            })).unwrap_or_default()
         } else {
             let mut html = String::from(
                 "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Telegram Export</title>\
@@ -496,10 +378,7 @@ impl SessionPersistenceBridge {
                  .msg{background:#182533;padding:12px;border-radius:10px;margin-bottom:10px;}\
                  .meta{color:#5288c1;font-size:12px;font-weight:bold;}</style></head><body>",
             );
-            html.push_str(&format!(
-                "<h2>{} — Exported Archive</h2>",
-                Self::escape_html(chat_title)
-            ));
+            html.push_str(&format!("<h2>{} — Exported Archive</h2>", Self::escape_html(chat_title)));
             for (sender, ts, body) in lines {
                 html.push_str(&format!(
                     "<div class=\"msg\"><div class=\"meta\">{} • {}</div><div>{}</div></div>",
@@ -517,9 +396,7 @@ impl SessionPersistenceBridge {
     }
 
     fn escape_html(s: &str) -> String {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
+        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
             .replace('"', "&quot;")
     }
 }

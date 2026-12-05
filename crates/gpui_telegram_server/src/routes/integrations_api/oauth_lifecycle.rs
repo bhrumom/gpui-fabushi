@@ -3,13 +3,9 @@
 
 use std::sync::Arc;
 
-use axum::{
-    extract::{Path, State},
-    http::StatusCode,
-    response::{IntoResponse, Json, Response},
-};
+use axum::{ extract::{Path, State}, http::StatusCode, response::{IntoResponse, Json, Response}, };
 use chrono::Utc;
-use magpie_gateway::{AttemptError, AttemptState, PasteValidationError, PastedRedirectOutcome};
+use fabushi_harness::gateway::{AttemptError, AttemptState, PasteValidationError, PastedRedirectOutcome};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -41,7 +37,7 @@ pub struct CompleteOAuthRequest {
 }
 
 fn format_attempt_status_json(
-    status: &magpie_gateway::AttemptStatus,
+    status: &fabushi_harness::gateway::AttemptStatus,
     extra: Option<&OAuthAttemptExtra>,
 ) -> Value {
     let mut obj = json!({
@@ -57,15 +53,9 @@ fn format_attempt_status_json(
     if let Some(ex) = extra
         && let Some(map) = obj.as_object_mut()
     {
-        if let Some(ref uc) = ex.user_code {
-            map.insert("user_code".to_string(), json!(uc));
-        }
-        if let Some(ref uri) = ex.verification_uri {
-            map.insert("verification_uri".to_string(), json!(uri));
-        }
-        if let Some(ref thumb) = ex.dpop_thumbprint {
-            map.insert("dpop_thumbprint".to_string(), json!(thumb));
-        }
+        if let Some(ref uc) = ex.user_code { map.insert("user_code".to_string(), json!(uc)); }
+        if let Some(ref uri) = ex.verification_uri { map.insert("verification_uri".to_string(), json!(uri)); }
+        if let Some(ref thumb) = ex.dpop_thumbprint { map.insert("dpop_thumbprint".to_string(), json!(thumb)); }
     }
     obj
 }
@@ -80,18 +70,10 @@ pub async fn get_oauth_attempt(
     state.integrations_runtime.prune_evicted(&state.oauth_attempts);
 
     let Some(ctx) = state.oauth_attempts.oauth_attempt_context(&attempt_id) else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            "attempt_not_found",
-            "OAuth attempt not found",
-        );
+        return err_resp(StatusCode::NOT_FOUND, "attempt_not_found", "OAuth attempt not found");
     };
     if ctx.user_id != Some(auth.user_id.0) || !integration_id_matches(&ctx.integration_id, &id) {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            "attempt_not_found",
-            "OAuth attempt not found",
-        );
+        return err_resp(StatusCode::NOT_FOUND, "attempt_not_found", "OAuth attempt not found");
     }
 
     let extra = state.integrations_runtime.get_oauth_extra(&attempt_id);
@@ -100,9 +82,7 @@ pub async fn get_oauth_attempt(
     if ctx.status.status == AttemptState::Pending
         && let Some(ref ex) = extra
         && ex.is_device_flow
-    {
-        let _ = poll_and_maybe_finalize_device(&state, auth.user_id, &attempt_id, ex).await;
-    }
+    { let _ = poll_and_maybe_finalize_device(&state, auth.user_id, &attempt_id, ex).await; }
 
     // Idempotent finalization when browser loopback callback completed with a code/token.
     let refreshed_ctx = state.oauth_attempts.oauth_attempt_context(&attempt_id);
@@ -111,31 +91,12 @@ pub async fn get_oauth_attempt(
         && cur.status.credential_id.is_none()
         && let Some(ref outcome) = cur.completed_outcome
         && let Some(ref ex) = extra
-    {
-        let _ = finalize_oauth_outcome(
-            &state,
-            auth.user_id,
-            cur,
-            ex,
-            outcome,
-            None,
-            None,
-        )
-        .await;
-    }
+    { let _ = finalize_oauth_outcome(&state, auth.user_id, cur, ex, outcome, None, None,).await; }
 
     let Some(final_status) = state.oauth_attempts.oauth_attempt_status(&attempt_id) else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            "attempt_not_found",
-            "OAuth attempt not found",
-        );
+        return err_resp(StatusCode::NOT_FOUND, "attempt_not_found", "OAuth attempt not found");
     };
-    (
-        StatusCode::OK,
-        Json(format_attempt_status_json(&final_status, extra.as_ref())),
-    )
-        .into_response()
+    (StatusCode::OK, Json(format_attempt_status_json(&final_status, extra.as_ref())),).into_response()
 }
 
 pub async fn cancel_oauth_attempt(
@@ -147,27 +108,15 @@ pub async fn cancel_oauth_attempt(
     state.oauth_attempts.scrub_at(now_ms);
 
     let Some(ctx) = state.oauth_attempts.oauth_attempt_context(&attempt_id) else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            "attempt_not_found",
-            "OAuth attempt not found",
-        );
+        return err_resp(StatusCode::NOT_FOUND, "attempt_not_found", "OAuth attempt not found");
     };
     if ctx.user_id != Some(auth.user_id.0) || !integration_id_matches(&ctx.integration_id, &id) {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            "attempt_not_found",
-            "OAuth attempt not found",
-        );
+        return err_resp(StatusCode::NOT_FOUND, "attempt_not_found", "OAuth attempt not found");
     }
 
     let extra = state.integrations_runtime.get_oauth_extra(&attempt_id);
     match state.oauth_attempts.cancel_oauth_attempt(&attempt_id, now_ms) {
-        Ok(status) => (
-            StatusCode::OK,
-            Json(format_attempt_status_json(&status, extra.as_ref())),
-        )
-            .into_response(),
+        Ok(status) => (StatusCode::OK, Json(format_attempt_status_json(&status, extra.as_ref())),).into_response(),
         Err(AttemptError::NotFound(_)) => err_resp(
             StatusCode::NOT_FOUND,
             "attempt_not_found",
@@ -188,31 +137,17 @@ pub async fn complete_oauth_attempt(
     state.integrations_runtime.prune_evicted(&state.oauth_attempts);
 
     let Some(ctx) = state.oauth_attempts.oauth_attempt_context(&attempt_id) else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            "attempt_not_found",
-            "OAuth attempt not found",
-        );
+        return err_resp(StatusCode::NOT_FOUND, "attempt_not_found", "OAuth attempt not found");
     };
     if ctx.user_id != Some(auth.user_id.0) || !integration_id_matches(&ctx.integration_id, &id) {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            "attempt_not_found",
-            "OAuth attempt not found",
-        );
+        return err_resp(StatusCode::NOT_FOUND, "attempt_not_found", "OAuth attempt not found");
     }
 
-    let raw_input = req
-        .redirect_url
-        .as_deref()
-        .or(req.code.as_deref())
-        .or(req.input.as_deref())
-        .unwrap_or_default();
+    let raw_input = req.redirect_url.as_deref().or(req.code.as_deref()).or(req.input.as_deref()).unwrap_or_default();
 
     // Critical OpenCode contract: invalid URL or wrong `state` returns 400 WITHOUT
     // aborting the pending attempt or tearing down its loopback listener!
-    let completed = match state
-        .oauth_attempts
+    let completed = match state.oauth_attempts
         .complete_oauth_attempt_with_paste_or_code(&attempt_id, raw_input, now_ms)
     {
         Ok(res) => res,
@@ -231,11 +166,7 @@ pub async fn complete_oauth_attempt(
             );
         }
         Err(AttemptError::InvalidPaste(e)) => {
-            return err_resp(
-                StatusCode::BAD_REQUEST,
-                "invalid_paste_url",
-                &format!("{e}; attempt remains pending"),
-            );
+            return err_resp(StatusCode::BAD_REQUEST, "invalid_paste_url", &format!("{e}; attempt remains pending"),);
         }
         Err(AttemptError::EmptyCode) => {
             return err_resp(
@@ -259,11 +190,7 @@ pub async fn complete_oauth_attempt(
             );
         }
         Err(AttemptError::NotFound(_)) => {
-            return err_resp(
-                StatusCode::NOT_FOUND,
-                "attempt_not_found",
-                "OAuth attempt not found",
-            );
+            return err_resp(StatusCode::NOT_FOUND, "attempt_not_found", "OAuth attempt not found");
         }
         Err(e) => {
             return err_resp(StatusCode::BAD_REQUEST, "oauth_complete_error", &e.to_string());
@@ -271,15 +198,9 @@ pub async fn complete_oauth_attempt(
     };
 
     let extra = state.integrations_runtime.get_oauth_extra(&attempt_id);
-    if let PastedRedirectOutcome::ProviderError {
-        ref error,
-        ref description,
-    } = completed.outcome
+    if let PastedRedirectOutcome::ProviderError { ref error, ref description, } = completed.outcome
     {
-        let msg = match description {
-            Some(d) => format!("{error}: {d}"),
-            None => error.clone(),
-        };
+        let msg = match description { Some(d) => format!("{error}: {d}"), None => error.clone(), };
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -289,8 +210,7 @@ pub async fn complete_oauth_attempt(
                 "attemptID": completed.status.attempt_id,
                 "status": completed.status.status,
             })),
-        )
-            .into_response();
+        ).into_response();
     }
 
     let Some(ref ex) = extra else {
@@ -300,31 +220,15 @@ pub async fn complete_oauth_attempt(
             "Missing OAuth attempt exchange context",
         );
     };
-    let latest_ctx = state
-        .oauth_attempts
-        .oauth_attempt_context(&attempt_id)
-        .unwrap_or(ctx);
+    let latest_ctx = state.oauth_attempts.oauth_attempt_context(&attempt_id).unwrap_or(ctx);
 
-    match finalize_oauth_outcome(
-        &state,
-        auth.user_id,
-        &latest_ctx,
-        ex,
-        &completed.outcome,
-        req.label,
-        req.activate,
-    )
+    match finalize_oauth_outcome(&state, auth.user_id, &latest_ctx, ex, &completed.outcome, req.label, req.activate)
     .await
     {
         Ok(cred_summary) => {
-            let status = state
-                .oauth_attempts
-                .oauth_attempt_status(&attempt_id)
-                .unwrap_or(completed.status);
+            let status = state.oauth_attempts.oauth_attempt_status(&attempt_id).unwrap_or(completed.status);
             let mut body = format_attempt_status_json(&status, Some(ex));
-            if let Some(map) = body.as_object_mut() {
-                map.insert("credential".to_string(), json!(cred_summary));
-            }
+            if let Some(map) = body.as_object_mut() { map.insert("credential".to_string(), json!(cred_summary)); }
             (StatusCode::OK, Json(body)).into_response()
         }
         Err(err_response) => err_response,

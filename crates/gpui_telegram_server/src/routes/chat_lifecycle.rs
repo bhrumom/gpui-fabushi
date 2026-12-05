@@ -14,11 +14,7 @@ fn chat_kind_str(chat_type: u8, is_bot: bool) -> &'static str {
 }
 
 fn exposed_chat_username(chat: &ChatRecord) -> Option<String> {
-    if is_welcome_bot_chat(chat.chat_id) {
-        Some("fabushi_ai_bot".to_string())
-    } else {
-        chat.username.clone()
-    }
+    if is_welcome_bot_chat(chat.chat_id) { Some("fabushi_ai_bot".to_string()) } else { chat.username.clone() }
 }
 
 fn format_peer_display_name(user: &UserRecord) -> String {
@@ -29,53 +25,33 @@ fn format_peer_display_name(user: &UserRecord) -> String {
 }
 
 fn contains_cjk(s: &str) -> bool {
-    s.chars().any(|c| {
-        matches!(
-            c as u32,
-            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
-        )
-    })
+    s.chars().any(|c| { matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3040..=0x30FF | 0xAC00..=0xD7AF) })
 }
 
 fn truncate_title_chars(raw: &str, max_chars: usize) -> String {
     let trimmed = raw.trim();
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_string();
-    }
-    if max_chars <= 1 {
-        return trimmed.chars().take(max_chars).collect();
-    }
+    if trimmed.chars().count() <= max_chars { return trimmed.to_string(); }
+    if max_chars <= 1 { return trimmed.chars().take(max_chars).collect(); }
     let prefix: String = trimmed.chars().take(max_chars - 1).collect();
-    let cleaned = prefix
-        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '、' | '&' | '·'));
+    let cleaned = prefix.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '、' | '&' | '·'));
     format!("{cleaned}…")
 }
 
-fn auto_generate_group_title_from_members(
-    state: &AppState,
-    creator_id: UserId,
-    member_ids: &[UserId],
-) -> String {
+fn auto_generate_group_title_from_members(state: &AppState, creator_id: UserId, member_ids: &[UserId]) -> String {
     const MAX_AUTO_TITLE_CHARS: usize = 72;
     let resolve_name = |uid: UserId| -> String {
         if let Ok(Some(u)) = state.db.get_user(uid) {
             let display = format_peer_display_name(&u);
-            if !display.is_empty() {
-                return display;
-            }
+            if !display.is_empty() { return display; }
             if let Some(un) = u.username.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 return un.to_string();
             }
         }
         if let Some(inst) = state.fabushi_bots.get_by_user_id(uid.0 as i64) {
             let name = inst.profile().name;
-            if !name.trim().is_empty() {
-                return name.trim().to_string();
-            }
+            if !name.trim().is_empty() { return name.trim().to_string(); }
             let un = inst.settings().username;
-            if !un.trim().is_empty() {
-                return un.trim().to_string();
-            }
+            if !un.trim().is_empty() { return un.trim().to_string(); }
         }
         format!("User {}", uid.0)
     };
@@ -88,16 +64,10 @@ fn auto_generate_group_title_from_members(
         }
     }
 
-    for &uid in member_ids {
-        push_unique(&mut names, resolve_name(uid));
-    }
-    if names.len() == 1 {
-        push_unique(&mut names, resolve_name(creator_id));
-    }
+    for &uid in member_ids { push_unique(&mut names, resolve_name(uid)); }
+    if names.len() == 1 { push_unique(&mut names, resolve_name(creator_id)); }
 
-    if names.is_empty() {
-        return "Group Chat".to_string();
-    }
+    if names.is_empty() { return "Group Chat".to_string(); }
 
     let use_cjk = names.iter().any(|n| contains_cjk(n));
     let sep = if use_cjk { "、" } else { ", " };
@@ -112,37 +82,20 @@ fn resolve_direct_peer_and_bot(
     members: &[UserId],
 ) -> (Option<UserRecord>, bool) {
     let is_direct_or_bot = matches!(chat.chat_type, 0 | 4) || is_welcome_bot_chat(chat.chat_id);
-    if !is_direct_or_bot {
-        return (None, false);
-    }
+    if !is_direct_or_bot { return (None, false); }
     let mut candidates = Vec::new();
     for &member_uid in members {
-        if member_uid != viewer_id {
-            if let Ok(Some(u)) = state.db.get_user(member_uid) {
-                candidates.push(u);
-            }
-        }
+        if member_uid != viewer_id { if let Ok(Some(u)) = state.db.get_user(member_uid) { candidates.push(u); } }
     }
     if candidates.is_empty() && is_welcome_bot_chat(chat.chat_id) {
-        if let Ok(Some(u)) = state.db.get_user(UserId(777_000)) {
-            candidates.push(u);
-        }
+        if let Ok(Some(u)) = state.db.get_user(UserId(777_000)) { candidates.push(u); }
     }
-    let peer = candidates
-        .iter()
-        .find(|u| u.is_bot)
-        .cloned()
-        .or_else(|| candidates.into_iter().next());
+    let peer = candidates.iter().find(|u| u.is_bot).cloned().or_else(|| candidates.into_iter().next());
 
     let peer_is_bot = peer.as_ref().is_some_and(|u| u.is_bot);
-    let peer_username_bot = peer
-        .as_ref()
-        .and_then(|u| u.username.as_deref())
+    let peer_username_bot = peer.as_ref().and_then(|u| u.username.as_deref())
         .is_some_and(|un| un.to_ascii_lowercase().ends_with("bot"));
-    let chat_username_bot = chat
-        .username
-        .as_deref()
-        .is_some_and(|un| un.to_ascii_lowercase().ends_with("bot"));
+    let chat_username_bot = chat.username.as_deref().is_some_and(|un| un.to_ascii_lowercase().ends_with("bot"));
     let is_bot = is_welcome_bot_chat(chat.chat_id)
         || chat.chat_type == 4
         || peer_is_bot
@@ -156,44 +109,24 @@ fn resolve_bot_cloud_avatar(
     peer: Option<&UserRecord>,
     is_bot: bool,
 ) -> (Option<String>, Option<String>, Option<String>) {
-    if !is_bot {
-        return (None, None, None);
-    }
-    let Some(u) = peer else {
-        return (None, None, None);
-    };
+    if !is_bot { return (None, None, None); }
+    let Some(u) = peer else { return (None, None, None); };
     let buid = u.user_id.0 as i64;
     if let Some(inst) = state.fabushi_bots.get_by_user_id(buid) {
         let prof = inst.profile();
         let aid = inst.agent_id.clone();
-        let shape = gpui_telegram_proto::miniapp_contracts::normalize_fabushi_avatar_shape(
-            &prof.avatar_shape,
-            &aid,
-        );
-        let color = gpui_telegram_proto::miniapp_contracts::normalize_fabushi_avatar_color(
-            &prof.avatar_color,
-            &aid,
-        );
+        let shape = gpui_telegram_proto::miniapp_contracts::normalize_fabushi_avatar_shape(&prof.avatar_shape, &aid);
+        let color = gpui_telegram_proto::miniapp_contracts::normalize_fabushi_avatar_color(&prof.avatar_color, &aid);
         return (Some(aid), Some(shape), Some(color));
     }
     if let Ok(Some(bot)) = state.db.get_bot_by_user_id(buid) {
         let aid = if bot.agent_id.trim().is_empty() {
-            gpui_telegram_proto::miniapp_contracts::derive_safe_agent_id(
-                None,
-                &bot.username,
-                bot.bot_user_id,
-            )
+            gpui_telegram_proto::miniapp_contracts::derive_safe_agent_id(None, &bot.username, bot.bot_user_id)
         } else {
             bot.agent_id.clone()
         };
-        let shape = gpui_telegram_proto::miniapp_contracts::normalize_fabushi_avatar_shape(
-            &bot.avatar_shape,
-            &aid,
-        );
-        let color = gpui_telegram_proto::miniapp_contracts::normalize_fabushi_avatar_color(
-            &bot.avatar_color,
-            &aid,
-        );
+        let shape = gpui_telegram_proto::miniapp_contracts::normalize_fabushi_avatar_shape(&bot.avatar_shape, &aid);
+        let color = gpui_telegram_proto::miniapp_contracts::normalize_fabushi_avatar_color(&bot.avatar_color, &aid);
         return (Some(aid), Some(shape), Some(color));
     }
     let aid = gpui_telegram_proto::miniapp_contracts::derive_safe_agent_id(
@@ -207,18 +140,12 @@ fn resolve_bot_cloud_avatar(
 }
 
 fn resolve_group_lead_user_id(state: &AppState, chat: &ChatRecord, members: &[UserId]) -> Option<u64> {
-    if !matches!(chat.chat_type, 1 | 2 | 3) {
-        return None;
-    }
+    if !matches!(chat.chat_type, 1 | 2 | 3) { return None; }
     for &uid in members {
         if let Ok(Some(m)) = state.db.get_chat_member(chat.chat_id, uid) {
             if !crate::db::ServerDatabase::is_inactive_member_role(&m.role)
-                && m.admin_title
-                    .as_deref()
-                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("lead"))
-            {
-                return Some(uid.0);
-            }
+                && m.admin_title.as_deref().is_some_and(|t| t.trim().eq_ignore_ascii_case("lead"))
+            { return Some(uid.0); }
         }
     }
     None
@@ -237,37 +164,19 @@ struct ChatListBatch {
     latest_msg_by_chat: std::collections::HashMap<i64, String>,
 }
 
-fn load_chat_list_batch(
-    db: &crate::db::ServerDatabase,
-    viewer_id: UserId,
-    chats: &[ChatRecord],
-) -> ChatListBatch {
+fn load_chat_list_batch(db: &crate::db::ServerDatabase, viewer_id: UserId, chats: &[ChatRecord]) -> ChatListBatch {
     use rusqlite::params_from_iter;
     use std::collections::{HashMap, HashSet};
 
     let mut batch = ChatListBatch::default();
-    if chats.is_empty() {
-        return batch;
-    }
+    if chats.is_empty() { return batch; }
 
     let chat_ids: Vec<i64> = chats.iter().map(|c| c.chat_id.0).collect();
-    let placeholders = (1..=chat_ids.len())
-        .map(|i| format!("?{i}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let shifted_placeholders = (2..=chat_ids.len() + 1)
-        .map(|i| format!("?{i}"))
-        .collect::<Vec<_>>()
-        .join(",");
+    let placeholders = (1..=chat_ids.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+    let shifted_placeholders = (2..=chat_ids.len() + 1).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
 
-    let chat_type_by_id: HashMap<i64, u8> = chats
-        .iter()
-        .map(|c| (c.chat_id.0, c.chat_type))
-        .collect();
-    let creator_by_id: HashMap<i64, UserId> = chats
-        .iter()
-        .map(|c| (c.chat_id.0, c.creator_id))
-        .collect();
+    let chat_type_by_id: HashMap<i64, u8> = chats.iter().map(|c| (c.chat_id.0, c.chat_type)).collect();
+    let creator_by_id: HashMap<i64, UserId> = chats.iter().map(|c| (c.chat_id.0, c.creator_id)).collect();
 
     let _ = db.pool().with_reader(|conn| {
         // 1. Batched active members + group lead resolution (replaces N + N*M queries with ONE query!)
@@ -287,26 +196,18 @@ fn load_chat_list_batch(
                         let role: String = r.get(2).unwrap_or_default();
                         let admin_title: Option<String> = r.get(3).ok().flatten();
                         let list = batch.members_by_chat.entry(cid).or_default();
-                        if !list.contains(&uid) {
-                            list.push(uid);
-                        }
+                        if !list.contains(&uid) { list.push(uid); }
                         if matches!(chat_type_by_id.get(&cid).copied(), Some(1 | 2 | 3))
                             && !batch.lead_by_chat.contains_key(&cid)
                             && !crate::db::ServerDatabase::is_inactive_member_role(&role)
-                            && admin_title
-                                .as_deref()
-                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("lead"))
-                        {
-                            batch.lead_by_chat.insert(cid, uid.0);
-                        }
+                            && admin_title.as_deref().is_some_and(|t| t.trim().eq_ignore_ascii_case("lead"))
+                        { batch.lead_by_chat.insert(cid, uid.0); }
                     }
                 }
             }
             for (&cid, &creator) in &creator_by_id {
                 let list = batch.members_by_chat.entry(cid).or_default();
-                if !list.contains(&creator) {
-                    list.push(creator);
-                }
+                if !list.contains(&creator) { list.push(creator); }
             }
         }
 
@@ -317,25 +218,16 @@ fn load_chat_list_batch(
             for c in chats {
                 let is_direct_or_bot =
                     matches!(c.chat_type, 0 | 4) || is_welcome_bot_chat(c.chat_id);
-                if !is_direct_or_bot {
-                    continue;
-                }
+                if !is_direct_or_bot { continue; }
                 if let Some(members) = batch.members_by_chat.get(&c.chat_id.0) {
                     for &uid in members {
-                        if uid != viewer_id && seen_uids.insert(uid.0) {
-                            peer_uids.push(uid.0 as i64);
-                        }
+                        if uid != viewer_id && seen_uids.insert(uid.0) { peer_uids.push(uid.0 as i64); }
                     }
                 }
-                if is_welcome_bot_chat(c.chat_id) && seen_uids.insert(777_000) {
-                    peer_uids.push(777_000);
-                }
+                if is_welcome_bot_chat(c.chat_id) && seen_uids.insert(777_000) { peer_uids.push(777_000); }
             }
             if !peer_uids.is_empty() {
-                let u_ph = (1..=peer_uids.len())
-                    .map(|i| format!("?{i}"))
-                    .collect::<Vec<_>>()
-                    .join(",");
+                let u_ph = (1..=peer_uids.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
                 let sql = format!(
                     "SELECT user_id, username, phone, first_name, last_name, bio,
                             password_hash, is_bot, is_verified, is_support, is_scam, is_fake,
@@ -480,9 +372,7 @@ fn load_chat_list_batch(
             ) {
                 if let Ok(mut rows) = stmt.query(rusqlite::params![viewer_id.0 as i64]) {
                     while let Ok(Some(r)) = rows.next() {
-                        if let Ok(bid) = r.get::<_, i64>(0) {
-                            batch.blocked_user_ids.insert(bid as u64);
-                        }
+                        if let Ok(bid) = r.get::<_, i64>(0) { batch.blocked_user_ids.insert(bid as u64); }
                     }
                 }
             }
@@ -490,16 +380,10 @@ fn load_chat_list_batch(
 
         // 7. Batched latest visible message per chat (window function replaces N per-chat queries!)
         {
-            let chats_with_msgs: Vec<i64> = chats
-                .iter()
-                .filter(|c| c.last_message_id.0 > 0)
-                .map(|c| c.chat_id.0)
+            let chats_with_msgs: Vec<i64> = chats.iter().filter(|c| c.last_message_id.0 > 0).map(|c| c.chat_id.0)
                 .collect();
             if !chats_with_msgs.is_empty() {
-                let msg_ph = (2..=chats_with_msgs.len() + 1)
-                    .map(|i| format!("?{i}"))
-                    .collect::<Vec<_>>()
-                    .join(",");
+                let msg_ph = (2..=chats_with_msgs.len() + 1).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
                 let sql = format!(
                     "SELECT chat_id, content_json FROM (
                          SELECT m.chat_id, m.content_json,
@@ -526,9 +410,7 @@ fn load_chat_list_batch(
                             >(&content_json)
                             {
                                 let txt = extract_message_content_text(&content);
-                                if !txt.is_empty() {
-                                    batch.latest_msg_by_chat.insert(cid, txt);
-                                }
+                                if !txt.is_empty() { batch.latest_msg_by_chat.insert(cid, txt); }
                             }
                         }
                     }
@@ -550,38 +432,20 @@ pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState
     };
     let batch = load_chat_list_batch(&state.db, auth.user_id, &chats);
     let summaries: Vec<Value> = chats.into_iter().map(|c| {
-        let members = batch
-            .members_by_chat
-            .get(&c.chat_id.0)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let members = batch.members_by_chat.get(&c.chat_id.0).map(Vec::as_slice).unwrap_or(&[]);
         let is_direct_or_bot = matches!(c.chat_type, 0 | 4) || is_welcome_bot_chat(c.chat_id);
         let (peer, is_bot_chat) = if is_direct_or_bot {
-            let mut candidates: Vec<&UserRecord> = members
-                .iter()
-                .filter(|&&uid| uid != auth.user_id)
-                .filter_map(|uid| batch.users_by_id.get(&uid.0))
-                .collect();
+            let mut candidates: Vec<&UserRecord> = members.iter().filter(|&&uid| uid != auth.user_id)
+                .filter_map(|uid| batch.users_by_id.get(&uid.0)).collect();
             if candidates.is_empty() && is_welcome_bot_chat(c.chat_id) {
-                if let Some(u) = batch.users_by_id.get(&777_000) {
-                    candidates.push(u);
-                }
+                if let Some(u) = batch.users_by_id.get(&777_000) { candidates.push(u); }
             }
-            let peer = candidates
-                .iter()
-                .copied()
-                .find(|u| u.is_bot)
-                .or_else(|| candidates.into_iter().next())
+            let peer = candidates.iter().copied().find(|u| u.is_bot).or_else(|| candidates.into_iter().next())
                 .cloned();
             let peer_is_bot = peer.as_ref().is_some_and(|u| u.is_bot);
-            let peer_username_bot = peer
-                .as_ref()
-                .and_then(|u| u.username.as_deref())
+            let peer_username_bot = peer.as_ref().and_then(|u| u.username.as_deref())
                 .is_some_and(|un| un.to_ascii_lowercase().ends_with("bot"));
-            let chat_username_bot = c
-                .username
-                .as_deref()
-                .is_some_and(|un| un.to_ascii_lowercase().ends_with("bot"));
+            let chat_username_bot = c.username.as_deref().is_some_and(|un| un.to_ascii_lowercase().ends_with("bot"));
             let is_bot = is_welcome_bot_chat(c.chat_id)
                 || c.chat_type == 4
                 || peer_is_bot
@@ -594,11 +458,8 @@ pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState
         let (peer_agent_id, peer_avatar_shape, peer_avatar_color) =
             resolve_bot_cloud_avatar(&state, peer.as_ref(), is_bot_chat);
         let lead_user_id = batch.lead_by_chat.get(&c.chat_id.0).copied();
-        let (is_archived, is_pinned, is_muted, mute_until_ms, marked_unread) = batch
-            .settings_by_chat
-            .get(&c.chat_id.0)
-            .cloned()
-            .unwrap_or((false, false, false, None, false));
+        let (is_archived, is_pinned, is_muted, mute_until_ms, marked_unread) = batch.settings_by_chat
+            .get(&c.chat_id.0).cloned().unwrap_or((false, false, false, None, false));
         let rs = batch.read_states_by_chat.get(&c.chat_id.0).copied();
         let draft = batch.drafts_by_chat.get(&c.chat_id.0);
         let latest_msg = batch.latest_msg_by_chat.get(&c.chat_id.0).cloned();
@@ -613,11 +474,7 @@ pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState
                     auth.user_id,
                     crate::routes::privacy::PrivacyCategory::Phone,
                 )
-            {
-                u.phone.clone()
-            } else {
-                None
-            }
+            { u.phone.clone() } else { None }
         });
         let peer_bio = peer.as_ref().and_then(|u| {
             if u.is_bot
@@ -627,19 +484,10 @@ pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState
                     auth.user_id,
                     crate::routes::privacy::PrivacyCategory::Bio,
                 )
-            {
-                u.bio.clone()
-            } else {
-                None
-            }
+            { u.bio.clone() } else { None }
         });
-        let is_blocked = peer
-            .as_ref()
-            .is_some_and(|u| batch.blocked_user_ids.contains(&u.user_id.0));
-        let (ttl_seconds, default_banned_rights) = batch
-            .chat_extras_by_chat
-            .get(&c.chat_id.0)
-            .copied()
+        let is_blocked = peer.as_ref().is_some_and(|u| batch.blocked_user_ids.contains(&u.user_id.0));
+        let (ttl_seconds, default_banned_rights) = batch.chat_extras_by_chat.get(&c.chat_id.0).copied()
             .unwrap_or((0, 0));
         let rs_unread = rs.map(|(_, _, u)| u).unwrap_or(0);
         let effective_unread = if marked_unread { rs_unread.max(1) } else { rs_unread };
@@ -696,35 +544,22 @@ pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState
 
 pub async fn chats_create_strict(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
-    let client_nonce = payload
-        .get("client_nonce")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let client_nonce = payload.get("client_nonce").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
     // Serialize idempotent nonce lookups/insertions synchronously (no `.await` inside handler)
     // so concurrent retries with the same `(creator_user_id, client_nonce)` never race to spawn
     // duplicate groups, while non-nonce requests execute without contention.
-    let _nonce_gate = client_nonce
-        .as_ref()
-        .map(|_| state.chat_create_nonce_gate.lock());
+    let _nonce_gate = client_nonce.as_ref().map(|_| state.chat_create_nonce_gate.lock());
 
     if let Some(ref nonce) = client_nonce {
         if let Some(existing_cid) = state.chat_create_nonces.read().get(auth.user_id, nonce) {
             if let Ok(Some(existing_chat)) = state.db.get_chat(existing_cid) {
                 let is_member = existing_chat.creator_id == auth.user_id
-                    || state
-                        .db
-                        .get_chat_member(existing_cid, auth.user_id)
-                        .ok()
-                        .flatten()
+                    || state.db.get_chat_member(existing_cid, auth.user_id).ok().flatten()
                         .is_some_and(|m| !crate::db::ServerDatabase::is_inactive_member_role(&m.role));
                 if is_member {
-                    return (
-                        StatusCode::CREATED,
-                        Json(chat_detail_json(&state, auth.user_id, &existing_chat)),
-                    )
+                    return (StatusCode::CREATED, Json(chat_detail_json(&state, auth.user_id, &existing_chat)))
                         .into_response();
                 }
             }
@@ -732,10 +567,7 @@ pub async fn chats_create_strict(auth: AuthBearer, State(state): State<Arc<AppSt
         }
     }
 
-    let peer_user_id = payload
-        .get("peer_user_id")
-        .or_else(|| payload.get("user_id"))
-        .and_then(|v| v.as_u64())
+    let peer_user_id = payload.get("peer_user_id").or_else(|| payload.get("user_id")).and_then(|v| v.as_u64())
         .map(UserId);
     let mut chat_type: u8 = match payload.get("chat_type").or_else(|| payload.get("kind")) {
         None | Some(Value::Null) => if let Some(p) = peer_user_id { if p == auth.user_id { 5 } else { 0 } } else { 1 },
@@ -767,9 +599,7 @@ pub async fn chats_create_strict(auth: AuthBearer, State(state): State<Arc<AppSt
                 if id.0 == gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID as u64 {
                     crate::server::ensure_default_ai_bot(&state.db);
                 }
-                if id == auth.user_id {
-                    continue;
-                }
+                if id == auth.user_id { continue; }
                 let resolved_uid = if matches!(state.db.get_user(id), Ok(Some(_))) {
                     Some(id)
                 } else if let Ok(Some(dm_chat)) = state.db.get_chat(ChatId(id.0 as i64)) {
@@ -778,8 +608,7 @@ pub async fn chats_create_strict(auth: AuthBearer, State(state): State<Arc<AppSt
                     if matches!(dm_chat.chat_type, 0 | 4) {
                         let dm_members = state.db.get_chat_members(dm_chat.chat_id).unwrap_or_default();
                         if dm_members.contains(&auth.user_id) {
-                            dm_members
-                                .into_iter()
+                            dm_members.into_iter()
                                 .find(|&u| u != auth.user_id && matches!(state.db.get_user(u), Ok(Some(_))))
                         } else {
                             None
@@ -791,9 +620,7 @@ pub async fn chats_create_strict(auth: AuthBearer, State(state): State<Arc<AppSt
                     None
                 };
                 if let Some(valid_uid) = resolved_uid {
-                    if valid_uid != auth.user_id && !member_ids.contains(&valid_uid) {
-                        member_ids.push(valid_uid);
-                    }
+                    if valid_uid != auth.user_id && !member_ids.contains(&valid_uid) { member_ids.push(valid_uid); }
                 }
             }
         }
@@ -802,19 +629,13 @@ pub async fn chats_create_strict(auth: AuthBearer, State(state): State<Arc<AppSt
         for v in arr {
             if let Some(un) = v.as_str().map(|s| s.trim().trim_start_matches('@')).filter(|s| !s.is_empty()) {
                 if let Ok(Some(u)) = state.db.get_user_by_username(un) {
-                    if u.user_id != auth.user_id && !member_ids.contains(&u.user_id) {
-                        member_ids.push(u.user_id);
-                    }
+                    if u.user_id != auth.user_id && !member_ids.contains(&u.user_id) { member_ids.push(u.user_id); }
                 } else if let Some(inst) = state.fabushi_bots.get_by_agent_id_or_username(un) {
                     let buid = UserId(inst.bot_user_id as u64);
-                    if buid != auth.user_id && !member_ids.contains(&buid) {
-                        member_ids.push(buid);
-                    }
+                    if buid != auth.user_id && !member_ids.contains(&buid) { member_ids.push(buid); }
                 } else if let Ok(Some(bot_rec)) = state.db.get_bot_by_username(un) {
                     let buid = UserId(bot_rec.bot_user_id as u64);
-                    if buid != auth.user_id && !member_ids.contains(&buid) {
-                        member_ids.push(buid);
-                    }
+                    if buid != auth.user_id && !member_ids.contains(&buid) { member_ids.push(buid); }
                 }
             }
         }
@@ -886,10 +707,7 @@ pub async fn chats_create_strict(auth: AuthBearer, State(state): State<Arc<AppSt
                     };
                     if matches {
                         if let Some(nonce) = client_nonce {
-                            state
-                                .chat_create_nonces
-                                .write()
-                                .insert(auth.user_id, nonce, ch.chat_id);
+                            state.chat_create_nonces.write().insert(auth.user_id, nonce, ch.chat_id);
                         }
                         return (StatusCode::CREATED, Json(chat_detail_json(&state, auth.user_id, &ch))).into_response();
                     }
@@ -909,22 +727,11 @@ pub async fn chats_create_strict(auth: AuthBearer, State(state): State<Arc<AppSt
         pts: 0, last_message_id: MsgId(0), last_message_date_ms: 0, unread_count: 0, account_generation: 1,
         created_at_ms: now_ms, updated_at_ms: now_ms,
     };
-    let requested_lead_uid = payload
-        .get("lead_user_id")
-        .and_then(|v| v.as_u64())
-        .filter(|&id| id > 0)
-        .map(UserId);
+    let requested_lead_uid = payload.get("lead_user_id").and_then(|v| v.as_u64()).filter(|&id| id > 0).map(UserId);
     let effective_lead_uid = if matches!(chat_type, 1 | 2 | 3) {
-        requested_lead_uid
-            .filter(|uid| member_ids.contains(uid))
-            .or_else(|| {
+        requested_lead_uid.filter(|uid| member_ids.contains(uid)).or_else(|| {
                 member_ids.iter().copied().find(|&uid| {
-                    state
-                        .db
-                        .get_user(uid)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|u| u.is_bot)
+                    state.db.get_user(uid).ok().flatten().is_some_and(|u| u.is_bot)
                         || state.fabushi_bots.get_by_user_id(uid.0 as i64).is_some()
                 })
             })
@@ -952,9 +759,7 @@ pub async fn chats_create_strict(auth: AuthBearer, State(state): State<Arc<AppSt
             updated_at_ms: now_ms,
         });
     }
-    if let Err(e) = state.db.create_chat_with_members(&rec, &members_to_insert) {
-        return map_telegram_err(e);
-    }
+    if let Err(e) = state.db.create_chat_with_members(&rec, &members_to_insert) { return map_telegram_err(e); }
     if is_forum {
         let general_topic = crate::db::schema::ForumTopicRecord {
             chat_id,
@@ -992,12 +797,7 @@ pub async fn chats_create_strict(auth: AuthBearer, State(state): State<Arc<AppSt
             new_role,
         );
     }
-    if let Some(nonce) = client_nonce {
-        state
-            .chat_create_nonces
-            .write()
-            .insert(auth.user_id, nonce, chat_id);
-    }
+    if let Some(nonce) = client_nonce { state.chat_create_nonces.write().insert(auth.user_id, nonce, chat_id); }
     (StatusCode::CREATED, Json(chat_detail_json(&state, auth.user_id, &rec))).into_response()
 }
 
@@ -1008,9 +808,7 @@ pub(crate) fn chat_detail_json(state: &AppState, user_id: UserId, chat: &ChatRec
     let (peer_agent_id, peer_avatar_shape, peer_avatar_color) =
         resolve_bot_cloud_avatar(state, peer.as_ref(), is_bot);
     let lead_user_id = resolve_group_lead_user_id(state, chat, &members);
-    let (is_archived, is_pinned, is_muted, mute_until_ms) = state
-        .db
-        .get_user_chat_setting(user_id, chat.chat_id)
+    let (is_archived, is_pinned, is_muted, mute_until_ms) = state.db.get_user_chat_setting(user_id, chat.chat_id)
         .unwrap_or((false, false, false, None));
     let rs = state.db.get_read_state(chat.chat_id, user_id, TopicId(0)).ok().flatten();
     let draft = state.db.get_draft(user_id, chat.chat_id, 0).ok().flatten();
@@ -1025,11 +823,7 @@ pub(crate) fn chat_detail_json(state: &AppState, user_id: UserId, chat: &ChatRec
                 user_id,
                 crate::routes::privacy::PrivacyCategory::Phone,
             )
-        {
-            u.phone.clone()
-        } else {
-            None
-        }
+        { u.phone.clone() } else { None }
     });
     let peer_bio = peer.as_ref().and_then(|u| {
         if u.is_bot
@@ -1039,16 +833,9 @@ pub(crate) fn chat_detail_json(state: &AppState, user_id: UserId, chat: &ChatRec
                 user_id,
                 crate::routes::privacy::PrivacyCategory::Bio,
             )
-        {
-            u.bio.clone()
-        } else {
-            None
-        }
+        { u.bio.clone() } else { None }
     });
-    let is_blocked = peer
-        .as_ref()
-        .and_then(|u| state.db.is_user_blocked(user_id, u.user_id).ok())
-        .unwrap_or(false);
+    let is_blocked = peer.as_ref().and_then(|u| state.db.is_user_blocked(user_id, u.user_id).ok()).unwrap_or(false);
     let ttl_seconds = state.db.get_chat_ttl(chat.chat_id).unwrap_or(0);
     let marked_unread = state.db.get_chat_marked_unread(user_id, chat.chat_id).unwrap_or(false);
     let rs_unread = rs.as_ref().map(|r| r.unread_count).unwrap_or(0);

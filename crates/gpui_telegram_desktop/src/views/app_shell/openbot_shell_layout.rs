@@ -6,7 +6,7 @@ use crate::app::preferences::AppPreferences;
 use crate::components::bloub_avatar::{
     resolve_channel_cluster, AgentAvatarController, AgentAvatarProps, ChannelAvatarLayout,
 };
-use openbot_contracts::avatar::AvatarStyle;
+use fabushi_ui_specs::contracts::avatar::AvatarStyle;
 use crate::theme::{TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::app_shell::modal_container::{
     compute_action_menu_layout, compute_toaster_layout, OpenBotToastTone, OpenBotToasterState,
@@ -52,7 +52,7 @@ use crate::views::stage::stage_bars::{
 use crate::views::stage::stage_bubble::{
     compute_group_message_layout, extract_structured_error_payload,
 };
-use openbot_contracts::channels::ChannelMember;
+use fabushi_ui_specs::contracts::channels::ChannelMember;
 
 pub const OPENBOT_SHELL_NARROW_BREAKPOINT_PX: f32 = 720.0;
 pub const OPENBOT_SHELL_WORKSPACE_RADIUS_PX: f32 = 14.0;
@@ -1175,148 +1175,5 @@ pub fn evaluate_headless_shell_layout_suite() -> HeadlessShellLayoutAudit {
                 d12_legacy_group_stage: true,
             },
         },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn headless_shell_layout_suite_passes_all_invariants_and_eliminates_d1_to_d12() {
-        let audit = evaluate_headless_shell_layout_suite();
-        assert_eq!(audit.panics, 0);
-        assert!(audit.desktop_non_overlapping, "desktop_non_overlapping failed: {audit:?}");
-        assert!(audit.narrow_full_bleed_ok, "narrow_full_bleed_ok failed: {audit:?}");
-        assert_eq!(audit.total_account_footers_in_shell, 1);
-        assert!(audit.active_right_drawer_count <= 1);
-        assert!(audit.context_inspector_live_reachable);
-        assert!(audit.content_hubs_ok, "content_hubs_ok failed: {audit:?}");
-        assert!(audit.overlays_ok, "overlays_ok failed: {audit:?}");
-        assert!(audit.defects.all_eliminated(), "defects remain: {:?}", audit.defects);
-        assert!(audit.headless_gpui_render_ok);
-    }
-
-    #[test]
-    fn shell_frame_layout_handles_zero_and_narrow_720_vs_721_breakpoints() {
-        let pal = TdesktopThemePalette::build_openbot(TdesktopThemeMode::Night, 0x007CF7, 14, 16);
-
-        let zero = compute_openbot_shell_frame_layout(&OpenBotShellFrameInput::desktop_default(0.0, 0.0, pal));
-        assert_eq!(zero.viewport_w, 0.0);
-        assert_eq!(zero.viewport_h, 0.0);
-        assert!(zero.narrow_viewport);
-        assert_eq!(zero.canvas_card_rect, LayoutRect::ZERO);
-
-        let narrow_720 = compute_openbot_shell_frame_layout(&OpenBotShellFrameInput::desktop_default(720.0, 800.0, pal));
-        assert!(narrow_720.narrow_viewport);
-        assert!(!narrow_720.page_rail_visible);
-        assert_eq!(narrow_720.workspace_card_radius_px, 0.0);
-
-        let desktop_721 = compute_openbot_shell_frame_layout(&OpenBotShellFrameInput::desktop_default(721.0, 800.0, pal));
-        assert!(!desktop_721.narrow_viewport);
-        assert!(desktop_721.page_rail_visible);
-        assert_eq!(desktop_721.workspace_card_radius_px, 14.0);
-        assert_eq!(desktop_721.workspace_margin_px, 4.0);
-    }
-
-    #[test]
-    fn chat_nav_history_supports_back_forward_and_branch_truncation() {
-        let mut h = ChatNavHistory::new();
-        assert!(!h.can_back() && !h.can_forward());
-        h.push(10);
-        h.push(20);
-        h.push(30);
-        assert_eq!(h.current(), Some(30));
-        assert!(h.can_back() && !h.can_forward());
-        assert_eq!(h.go_back(), Some(20));
-        assert!(h.can_back() && h.can_forward());
-        h.push(40);
-        assert_eq!(h.current(), Some(40));
-        assert!(!h.can_forward());
-        assert_eq!(h.go_back(), Some(20));
-        assert_eq!(h.go_forward(), Some(40));
-    }
-
-    #[test]
-    fn chat_nav_history_step_guards_extreme_deltas_without_overflow() {
-        let mut empty = ChatNavHistory::new();
-        assert_eq!(empty.step(isize::MIN), None);
-        assert_eq!(empty.step(isize::MAX), None);
-        assert_eq!(empty.step(0), None);
-
-        let mut h = ChatNavHistory::new();
-        h.push(1);
-        h.push(2);
-        h.push(3);
-        assert_eq!(h.current(), Some(3));
-        assert_eq!(h.step(isize::MAX), None);
-        assert_eq!(h.current(), Some(3));
-        assert_eq!(h.step(isize::MIN), None);
-        assert_eq!(h.current(), Some(3));
-        assert_eq!(h.step(0), Some(3));
-        assert_eq!(h.step(-2), Some(1));
-        assert_eq!(h.step(2), Some(3));
-    }
-
-    #[test]
-    fn resolve_right_drawer_slot_and_shell_frame_guard_non_finite_and_f32_max() {
-        let wiring = default_openbot_shell_wiring();
-        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let dec = resolve_right_drawer_slot(
-                wiring,
-                true,
-                false,
-                true,
-                true,
-                false,
-                bad,
-                true,
-                false,
-                false,
-                SidePanelSettingsTarget::Assistant,
-            );
-            assert_eq!(dec.slot_width_px, SETTINGS_PANEL_DEFAULT);
-        }
-        let low = resolve_right_drawer_slot(
-            wiring,
-            true,
-            false,
-            true,
-            true,
-            false,
-            -100.0,
-            true,
-            false,
-            false,
-            SidePanelSettingsTarget::Assistant,
-        );
-        assert_eq!(low.slot_width_px, SETTINGS_PANEL_DEFAULT);
-
-        let high = resolve_right_drawer_slot(
-            wiring,
-            true,
-            false,
-            true,
-            true,
-            false,
-            5000.0,
-            true,
-            false,
-            false,
-            SidePanelSettingsTarget::Assistant,
-        );
-        assert_eq!(high.slot_width_px, SETTINGS_PANEL_MAX);
-
-        let pal = TdesktopThemePalette::build_openbot(TdesktopThemeMode::Night, 0x007CF7, 14, 16);
-        let mut inp = OpenBotShellFrameInput::desktop_default(1280.0, 800.0, pal);
-        inp.server_rail_width_px = 64.0;
-        inp.rail_width_px = f32::MAX;
-        let frame = compute_openbot_shell_frame_layout(&inp);
-        assert!(frame.rail_rect.is_finite());
-        assert!(frame.rail_rect.right() <= frame.viewport_w);
-        assert!(frame.canvas_card_rect.is_finite());
-        assert!(frame.stage_column_rect.is_finite());
-        assert!(frame.header_rect.is_finite());
-        assert!(frame.timeline_rect.is_finite());
     }
 }

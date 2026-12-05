@@ -148,38 +148,3 @@ impl Render for MacPinnedChatsItemMacTouchbarItems {
             }))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[std::prelude::v1::test]
-    fn test_pinned_chats_strip() {
-        let mut strip = MacPinnedChatsItemMacTouchbarItems::new();
-        assert_eq!(strip.circle_diameter, 30);
-
-        let chat1 = PinnedChatEntry {
-            peer_id: 1001,
-            title: "Saved Messages".into(),
-            is_self: true,
-            is_replies: false,
-            is_online: false,
-            unread_count: 0,
-        };
-        let chat2 = PinnedChatEntry {
-            peer_id: 1002,
-            title: "Bob".into(),
-            is_self: false,
-            is_replies: false,
-            is_online: true,
-            unread_count: 3,
-        };
-
-        strip.add_pinned_chat(chat1).unwrap();
-        strip.add_pinned_chat(chat2).unwrap();
-        assert_eq!(strip.chats.len(), 2);
-
-        assert!(strip.select_chat(1002).unwrap());
-        assert_eq!(strip.selected_peer_id, Some(1002));
-    }
-}

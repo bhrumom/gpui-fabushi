@@ -93,13 +93,7 @@ pub struct Argon2KdfParamsDto {
 }
 
 impl Default for Argon2KdfParamsDto {
-    fn default() -> Self {
-        Self {
-            m_cost_kib: 65_536,
-            t_cost: 3,
-            p_cost: 1,
-        }
-    }
+    fn default() -> Self { Self { m_cost_kib: 65_536, t_cost: 3, p_cost: 1, } }
 }
 
 /// Query payload for `GET /api/v1/auth/kdf-params?username=<str>`.

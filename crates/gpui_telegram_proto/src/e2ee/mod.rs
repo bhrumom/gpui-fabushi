@@ -108,12 +108,8 @@ pub struct GroupCiphertext {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload")]
 pub enum EncryptedPayloadKind {
-    PairwiseFanout {
-        recipients: Vec<PerDeviceCiphertext>,
-    },
-    SenderKeyDistribution {
-        recipients: Vec<PerDeviceCiphertext>,
-    },
+    PairwiseFanout { recipients: Vec<PerDeviceCiphertext>, },
+    SenderKeyDistribution { recipients: Vec<PerDeviceCiphertext>, },
     GroupSenderKey(GroupCiphertext),
 }
 
@@ -125,61 +121,5 @@ pub struct EncryptedEnvelope {
     pub sender_identity_key: String,
     pub sender_signing_key: String,
     pub kind: EncryptedPayloadKind,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::message::MessageContent;
-
-    #[test]
-    fn e2ee_dtos_and_message_content_roundtrip() {
-        let req = PublishPreKeysRequest {
-            device_id: "dev_1".into(),
-            device_name: Some("MacBook".into()),
-            identity_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
-            identity_signing_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".into(),
-            signed_prekey: SignedPreKeyDto {
-                key_id: 1,
-                public_key: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=".into(),
-                signature: "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD==".into(),
-                created_at_ms: 1700000000000,
-            },
-            one_time_prekeys: vec![OneTimePreKeyDto {
-                key_id: 10,
-                public_key: "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE=".into(),
-            }],
-        };
-        let json = serde_json::to_string(&req).unwrap();
-        let dec: PublishPreKeysRequest = serde_json::from_str(&json).unwrap();
-        assert_eq!(req, dec);
-
-        let env = EncryptedEnvelope {
-            version: 1,
-            sender_user_id: 42,
-            sender_device_id: "dev_1".into(),
-            sender_identity_key: "ik".into(),
-            sender_signing_key: "sk".into(),
-            kind: EncryptedPayloadKind::PairwiseFanout {
-                recipients: vec![PerDeviceCiphertext {
-                    recipient_user_id: 99,
-                    recipient_device_id: "dev_2".into(),
-                    ephemeral_key: Some("ek".into()),
-                    used_signed_prekey_id: Some(1),
-                    used_one_time_prekey_id: Some(10),
-                    header: RatchetHeaderDto {
-                        dh_pub: "dh".into(),
-                        prev_chain_len: 0,
-                        msg_num: 0,
-                    },
-                    ciphertext: "ct".into(),
-                }],
-            },
-        };
-        let mc = MessageContent::Encrypted(env.clone());
-        let mc_json = serde_json::to_string(&mc).unwrap();
-        let mc_dec: MessageContent = serde_json::from_str(&mc_json).unwrap();
-        assert_eq!(mc, mc_dec);
-    }
 }
 

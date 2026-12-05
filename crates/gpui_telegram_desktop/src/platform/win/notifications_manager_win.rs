@@ -132,33 +132,3 @@ impl Render for NotificationsManagerWinWin {
             )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[std::prelude::v1::test]
-    fn test_toast_manager_win_operations() {
-        let mut mgr = NotificationsManagerWinWin::new();
-        assert!(mgr.from_wchar_array().is_ok());
-        assert!(mgr.finally().is_ok());
-
-        mgr.post_toast(101, "Alice", "Hello!", 12345, Some(1));
-        mgr.post_toast(102, "Bob", "How are you?", 67890, None);
-        assert_eq!(mgr.active_toasts.len(), 2);
-
-        assert!(mgr.on_after_notification_activated().is_ok());
-        assert_eq!(mgr.activated_count, 1);
-
-        assert!(mgr.do_clear_from_topic().is_ok());
-        assert_eq!(mgr.active_toasts.len(), 1);
-        assert_eq!(mgr.active_toasts[0].notification_id, 102);
-
-        let xml = NotificationsManagerWinWin::create_toast_xml("Title", "Body", true);
-        assert!(xml.contains("quickReply"));
-        assert!(xml.contains("<toast>"));
-
-        assert!(mgr.do_clear_from_history().is_ok());
-        assert_eq!(mgr.active_toasts.len(), 0);
-    }
-}

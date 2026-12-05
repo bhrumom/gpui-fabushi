@@ -268,10 +268,7 @@ mod tests {
             brand: "Fabushi".to_string(),
             engine: "fabushi-harness".to_string(),
             canonical_api_prefix: FABUSHI_CANONICAL_API_PREFIX.to_string(),
-            deprecated_prefixes: FABUSHI_DEPRECATED_API_PREFIXES
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
+            deprecated_prefixes: FABUSHI_DEPRECATED_API_PREFIXES.iter().map(|s| (*s).to_string()).collect(),
             state_db_ok: true,
             state_db_schema_version: 2,
             state_db_journal_mode: "wal".to_string(),

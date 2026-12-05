@@ -4,15 +4,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::{
-    body::Bytes,
-    extract::{Path, State},
-    http::StatusCode,
-    response::{IntoResponse, Json, Response},
-};
+use axum::{ body::Bytes, extract::{Path, State}, http::StatusCode, response::{IntoResponse, Json, Response}, };
 use chrono::Utc;
 use gpui_telegram_core::types::UserId;
-use magpie_gateway::oauth::{
+use fabushi_harness::gateway::oauth::{
     build_anthropic_oauth_authorize_url, build_chatgpt_authorize_url,
     build_digitalocean_authorize_url, build_gitlab_authorize_url,
     build_google_ai_plan_authorize_url, build_openrouter_authorize_url, build_poe_authorize_url,
@@ -32,9 +27,7 @@ use crate::server::{AppState, AuthBearer};
 
 use super::connect::{select_connect_method, strip_secret_fields_for_metadata};
 use super::oauth_device::{start_device_flow_attempt, StartDeviceFlowParams};
-pub use super::oauth_lifecycle::{
-    cancel_oauth_attempt, complete_oauth_attempt, get_oauth_attempt,
-};
+pub use super::oauth_lifecycle::{ cancel_oauth_attempt, complete_oauth_attempt, get_oauth_attempt, };
 use super::store::{derive_credential_key, get_credential_decrypted, list_credentials};
 use super::{resolve_integration, validate_safe_upstream_url, OAuthAttemptExtra};
 
@@ -82,12 +75,8 @@ pub struct StartOAuthResponse {
 }
 
 fn rewrite_url_base_preserving_query(built_url: &str, base_override: &str) -> String {
-    let Ok(orig) = Url::parse(built_url) else {
-        return built_url.to_string();
-    };
-    let Ok(mut target) = Url::parse(base_override) else {
-        return built_url.to_string();
-    };
+    let Ok(orig) = Url::parse(built_url) else { return built_url.to_string(); };
+    let Ok(mut target) = Url::parse(base_override) else { return built_url.to_string(); };
     target.set_query(orig.query());
     target.to_string()
 }
@@ -99,13 +88,9 @@ fn build_codex_browser_authorize_url(
     state: &str,
 ) -> Result<String, String> {
     let mut url = Url::parse(CHATGPT_AUTHORIZE_URL).map_err(|e| e.to_string())?;
-    url.query_pairs_mut()
-        .append_pair("client_id", client_id)
-        .append_pair("redirect_uri", redirect_uri)
-        .append_pair("response_type", "code")
-        .append_pair("scope", "openid profile email offline_access")
-        .append_pair("state", state)
-        .append_pair("code_challenge", &pkce.challenge)
+    url.query_pairs_mut().append_pair("client_id", client_id).append_pair("redirect_uri", redirect_uri)
+        .append_pair("response_type", "code").append_pair("scope", "openid profile email offline_access")
+        .append_pair("state", state).append_pair("code_challenge", &pkce.challenge)
         .append_pair("code_challenge_method", pkce.method);
     Ok(url.to_string())
 }
@@ -125,13 +110,7 @@ pub async fn start_oauth(
     } else {
         let raw_val: Value = match serde_json::from_slice(&body) {
             Ok(v) => v,
-            Err(e) => {
-                return err_resp(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_json",
-                    &format!("Malformed JSON: {e}"),
-                );
-            }
+            Err(e) => { return err_resp(StatusCode::BAD_REQUEST, "invalid_json", &format!("Malformed JSON: {e}"),); }
         };
         // Anti-SSRF: never accept arbitrary upstream OAuth URLs from untrusted client payloads.
         for forbidden in [
@@ -167,36 +146,21 @@ pub async fn start_oauth(
     };
 
     let Some(resolved) = resolve_integration(&state, &id) else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            "integration_not_found",
-            &format!("Unknown integration '{id}'"),
-        );
+        return err_resp(StatusCode::NOT_FOUND, "integration_not_found", &format!("Unknown integration '{id}'"),);
     };
     let method = match select_connect_method(
         &resolved.info.methods,
         ConnectMethodKind::OAuth,
         req.method_id.as_deref(),
-    ) {
-        Ok(m) => m,
-        Err(resp) => return resp,
-    };
+    ) { Ok(m) => m, Err(resp) => return resp, };
 
     let validated_fields = match validate_form_answers(&method.fields, &req.fields) {
         Ok(v) => v,
-        Err(e) => {
-            return err_resp(
-                StatusCode::BAD_REQUEST,
-                "invalid_form_fields",
-                &e.to_string(),
-            );
-        }
+        Err(e) => { return err_resp(StatusCode::BAD_REQUEST, "invalid_form_fields", &e.to_string(),); }
     };
 
     let mut metadata = req.metadata;
-    for (k, v) in strip_secret_fields_for_metadata(method, &validated_fields) {
-        metadata.insert(k, v);
-    }
+    for (k, v) in strip_secret_fields_for_metadata(method, &validated_fields) { metadata.insert(k, v); }
 
     let integration_id = resolved.info.id.clone();
     let driver = driver_for_integration(&integration_id);
@@ -204,13 +168,7 @@ pub async fn start_oauth(
 
     let state_param = match generate_oauth_state() {
         Ok(s) => s,
-        Err(e) => {
-            return err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "oauth_entropy_failed",
-                &e.to_string(),
-            );
-        }
+        Err(e) => { return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "oauth_entropy_failed", &e.to_string(),); }
     };
 
     let is_device = method.id.eq_ignore_ascii_case("device")
@@ -233,8 +191,7 @@ pub async fn start_oauth(
                 state_param,
                 now_ms,
             },
-        )
-        .await;
+        ).await;
     }
 
     start_browser_pkce_attempt(
@@ -255,31 +212,27 @@ pub async fn start_oauth(
             state_param,
             now_ms,
         },
-    )
-    .await
+    ).await
 }
 
 struct StartBrowserFlowParams<'a> {
     user_id: UserId,
     integration_id: &'a str,
     integration_name: &'a str,
-    method: &'a magpie_gateway::ConnectMethod,
+    method: &'a fabushi_harness::gateway::ConnectMethod,
     label: Option<String>,
     activate: Option<bool>,
     req_client_id: Option<String>,
     start_loopback: Option<bool>,
     validated_fields: &'a BTreeMap<String, Value>,
     metadata: BTreeMap<String, Value>,
-    driver: Option<&'a magpie_gateway::ProviderDriverDescriptor>,
+    driver: Option<&'a fabushi_harness::gateway::ProviderDriverDescriptor>,
     override_cfg: Option<&'a super::DriverEndpointOverride>,
     state_param: String,
     now_ms: i64,
 }
 
-async fn start_browser_pkce_attempt(
-    state: &Arc<AppState>,
-    params: StartBrowserFlowParams<'_>,
-) -> Response {
+async fn start_browser_pkce_attempt(state: &Arc<AppState>, params: StartBrowserFlowParams<'_>) -> Response {
     let StartBrowserFlowParams {
         user_id,
         integration_id,
@@ -298,13 +251,7 @@ async fn start_browser_pkce_attempt(
     } = params;
     let pkce = match PkceChallenge::generate() {
         Ok(p) => p,
-        Err(e) => {
-            return err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "pkce_generation_failed",
-                &e.to_string(),
-            );
-        }
+        Err(e) => { return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "pkce_generation_failed", &e.to_string(),); }
     };
 
     let mode = method.mode.unwrap_or(OAuthMode::Auto);
@@ -328,26 +275,16 @@ async fn start_browser_pkce_attempt(
                 retry_delay_ms: 50,
                 enable_fragment_bootstrap: integration_id == "digitalocean",
             },
-        )
-        .await
+        ).await
         {
             Ok(h) => Some(h),
-            Err(e) => {
-                return err_resp(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "loopback_bind_failed",
-                    &e.to_string(),
-                );
-            }
+            Err(e) => { return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "loopback_bind_failed", &e.to_string(),); }
         }
     } else {
         None
     };
 
-    let redirect_uri = loopback_handle
-        .as_ref()
-        .map(|h| h.redirect_uri.clone())
-        .unwrap_or_else(|| {
+    let redirect_uri = loopback_handle.as_ref().map(|h| h.redirect_uri.clone()).unwrap_or_else(|| {
             if integration_id == "anthropic" {
                 "https://console.anthropic.com/oauth/code/callback".to_string()
             } else {
@@ -355,9 +292,7 @@ async fn start_browser_pkce_attempt(
             }
         });
 
-    let client_id = override_cfg
-        .and_then(|o| o.client_id.clone())
-        .or(req_client_id)
+    let client_id = override_cfg.and_then(|o| o.client_id.clone()).or(req_client_id)
         .or_else(|| driver.and_then(|d| d.default_client_id.clone()))
         .unwrap_or_else(|| format!("fabushi-{integration_id}-client"));
 
@@ -366,26 +301,14 @@ async fn start_browser_pkce_attempt(
         || method.id.eq_ignore_ascii_case("chatgpt-token-sharing");
     let chatgpt_plan = if is_chatgpt_token_sharing {
         let active_hint = derive_credential_key(state).ok().and_then(|k| {
-            list_credentials(&state.db, &k, user_id, Some(integration_id))
-                .ok()?
-                .into_iter()
-                .find(|c| c.active)
+            list_credentials(&state.db, &k, user_id, Some(integration_id)).ok()?.into_iter().find(|c| c.active)
                 .and_then(|c| get_credential_decrypted(&state.db, &k, user_id, &c.credential_id).ok()?)
         });
         let (active_cid, active_email) = match active_hint.as_ref().map(|d| &d.value) {
-            Some(CredentialValue::OAuth {
-                client_id: cid,
-                email,
-                ..
-            }) => (cid.as_deref(), email.as_deref()),
+            Some(CredentialValue::OAuth { client_id: cid, email,.. }) => (cid.as_deref(), email.as_deref()),
             _ => (None, None),
         };
-        Some(
-            state
-                .integrations_runtime
-                .chatgpt_expired_clients
-                .resolve_signin_plan(active_cid, active_email),
-        )
+        Some(state.integrations_runtime.chatgpt_expired_clients.resolve_signin_plan(active_cid, active_email))
     } else {
         None
     };
@@ -394,32 +317,16 @@ async fn start_browser_pkce_attempt(
     let (dpop_key_pkcs8_b64, dpop_thumbprint) = if integration_id == "google-ai-plan" {
         let kp = match DpopKeyPair::generate() {
             Ok(k) => k,
-            Err(e) => {
-                return err_resp(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "dpop_key_failed",
-                    &e.to_string(),
-                );
-            }
+            Err(e) => { return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "dpop_key_failed", &e.to_string(),); }
         };
         let pkcs8 = match kp.to_pkcs8_b64() {
             Ok(p) => p.to_string(),
-            Err(e) => {
-                return err_resp(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "dpop_encode_failed",
-                    &e.to_string(),
-                );
-            }
+            Err(e) => { return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "dpop_encode_failed", &e.to_string(),); }
         };
         let thumb = match kp.jwk_thumbprint() {
             Ok(t) => t,
             Err(e) => {
-                return err_resp(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "dpop_thumbprint_failed",
-                    &e.to_string(),
-                );
+                return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "dpop_thumbprint_failed", &e.to_string(),);
             }
         };
         (Some(pkcs8), Some(thumb))
@@ -427,40 +334,27 @@ async fn start_browser_pkce_attempt(
         (None, None)
     };
 
-    let mut token_url = override_cfg
-        .and_then(|o| o.token_url.clone())
+    let mut token_url = override_cfg.and_then(|o| o.token_url.clone())
         .or_else(|| driver.and_then(|d| d.default_token_url.clone()));
 
     let built_authorize_res: Result<String, String> = match integration_id {
         "chatgpt" => {
-            let plan = chatgpt_plan
-                .as_ref()
-                .unwrap_or(&ChatGptSignInPlan::NewDynamicAccount);
+            let plan = chatgpt_plan.as_ref().unwrap_or(&ChatGptSignInPlan::NewDynamicAccount);
             let host_uuid = uuid::Uuid::new_v4().to_string();
             build_chatgpt_authorize_url(&redirect_uri, &pkce, &state_param, &host_uuid, plan)
                 .map_err(|e| e.to_string())
         }
         "openai" if is_chatgpt_token_sharing => {
-            let plan = chatgpt_plan
-                .as_ref()
-                .unwrap_or(&ChatGptSignInPlan::NewDynamicAccount);
+            let plan = chatgpt_plan.as_ref().unwrap_or(&ChatGptSignInPlan::NewDynamicAccount);
             let host_uuid = uuid::Uuid::new_v4().to_string();
             build_chatgpt_authorize_url(&redirect_uri, &pkce, &state_param, &host_uuid, plan)
                 .map_err(|e| e.to_string())
         }
         "openai" => build_codex_browser_authorize_url(&client_id, &redirect_uri, &pkce, &state_param),
         "google-ai-plan" => {
-            let reconsent = state
-                .integrations_runtime
-                .google_reconsent_store
+            let reconsent = state.integrations_runtime.google_reconsent_store
                 .is_reconsent_required(&format!("u:{}", user_id.0));
-            build_google_ai_plan_authorize_url(
-                &client_id,
-                &redirect_uri,
-                &pkce,
-                &state_param,
-                reconsent,
-            )
+            build_google_ai_plan_authorize_url(&client_id, &redirect_uri, &pkce, &state_param, reconsent)
             .map_err(|e| e.to_string())
         }
         "anthropic" => {
@@ -468,9 +362,7 @@ async fn start_browser_pkce_attempt(
                 .map_err(|e| e.to_string())
         }
         "gitlab" => {
-            let inst_raw = validated_fields
-                .get("instanceUrl")
-                .and_then(Value::as_str)
+            let inst_raw = validated_fields.get("instanceUrl").and_then(Value::as_str)
                 .unwrap_or(GITLAB_DEFAULT_INSTANCE_URL);
             match validate_safe_upstream_url(inst_raw, true) {
                 Ok(u) => {
@@ -487,10 +379,7 @@ async fn start_browser_pkce_attempt(
         "poe" => build_poe_authorize_url(&client_id, &redirect_uri, &pkce, &state_param),
         "digitalocean" => build_digitalocean_authorize_url(&client_id, &redirect_uri, &state_param),
         "snowflake-cortex" => {
-            let acct = validated_fields
-                .get("account")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let acct = validated_fields.get("account").and_then(Value::as_str).unwrap_or_default();
             let role = validated_fields.get("role").and_then(Value::as_str);
             if override_cfg.and_then(|o| o.token_url.as_ref()).is_none() {
                 let clean_acct = acct.trim().trim_end_matches(".snowflakecomputing.com");
@@ -500,9 +389,7 @@ async fn start_browser_pkce_attempt(
             }
             build_snowflake_authorize_url(acct, &client_id, &redirect_uri, &pkce, &state_param, role)
         }
-        _ => Err(format!(
-            "No browser OAuth flow implemented for '{integration_id}'"
-        )),
+        _ => Err(format!("No browser OAuth flow implemented for '{integration_id}'")),
     };
 
     let raw_authorize_url = match built_authorize_res {
@@ -542,20 +429,12 @@ async fn start_browser_pkce_attempt(
     };
 
     let attempt = match loopback_handle {
-        Some(server) => state
-            .oauth_attempts
-            .register_loopback_oauth_attempt(reg, server, now_ms),
-        None => state
-            .oauth_attempts
-            .register_oauth_attempt(reg, now_ms, None),
+        Some(server) => state.oauth_attempts.register_loopback_oauth_attempt(reg, server, now_ms),
+        None => state.oauth_attempts.register_oauth_attempt(reg, now_ms, None),
     };
 
     let jwks_url = override_cfg.and_then(|o| o.jwks_url.clone()).or_else(|| {
-        if is_chatgpt_token_sharing {
-            Some(CHATGPT_JWKS_URL.to_string())
-        } else {
-            None
-        }
+        if is_chatgpt_token_sharing { Some(CHATGPT_JWKS_URL.to_string()) } else { None }
     });
 
     state.integrations_runtime.insert_oauth_extra(
@@ -605,6 +484,5 @@ async fn start_browser_pkce_attempt(
             dpop_thumbprint,
             time: attempt.time,
         }),
-    )
-        .into_response()
+    ).into_response()
 }

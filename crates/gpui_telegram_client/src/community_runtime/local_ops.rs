@@ -41,43 +41,22 @@ impl LocalCommunityRuntime {
     ) -> Result<CommunityIdentitiesResponse> {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
-        let all_actors = self
-            .store
-            .sync_telegram_identities(human, owned_bots, now_ms)?;
+        let all_actors = self.store.sync_telegram_identities(human, owned_bots, now_ms)?;
         self.mark_guest_dirty_if_unbound();
         let human_id = human_actor_id(human.user_id);
-        let human_actor = all_actors
-            .iter()
-            .find(|a| a.actor_id == human_id)
-            .cloned()
-            .or_else(|| {
-                all_actors
-                    .iter()
-                    .find(|a| a.actor_kind == ActorKind::Human)
-                    .cloned()
-            });
-        let bot_actors: Vec<CommunityActorDto> = all_actors
-            .iter()
-            .filter(|a| a.actor_kind.is_bot_like())
-            .cloned()
+        let human_actor = all_actors.iter().find(|a| a.actor_id == human_id).cloned()
+            .or_else(|| { all_actors.iter().find(|a| a.actor_kind == ActorKind::Human).cloned() });
+        let bot_actors: Vec<CommunityActorDto> = all_actors.iter().filter(|a| a.actor_kind.is_bot_like()).cloned()
             .collect();
 
         let current_active = self.active_actor_id();
-        let active_actor_id = current_active
-            .filter(|id| all_actors.iter().any(|a| a.actor_id == *id))
+        let active_actor_id = current_active.filter(|id| all_actors.iter().any(|a| a.actor_id == *id))
             .or_else(|| human_actor.as_ref().map(|a| a.actor_id.clone()))
             .or_else(|| all_actors.first().map(|a| a.actor_id.clone()))
             .unwrap_or_else(|| LOCAL_GUEST_ACTOR_ID.to_string());
 
-        if self.active_actor_id().is_none() {
-            self.set_active_actor_id(Some(active_actor_id.clone()));
-        }
-        Ok(CommunityIdentitiesResponse {
-            active_actor_id,
-            human_actor,
-            bot_actors,
-            all_actors,
-        })
+        if self.active_actor_id().is_none() { self.set_active_actor_id(Some(active_actor_id.clone())); }
+        Ok(CommunityIdentitiesResponse { active_actor_id, human_actor, bot_actors, all_actors, })
     }
 
     pub fn get_identities(&self, act_as: Option<&str>) -> Result<CommunityIdentitiesResponse> {
@@ -88,40 +67,22 @@ impl LocalCommunityRuntime {
         } else {
             let mut list = self.store.list_identities_for_user(LOCAL_GUEST_USER_ID)?;
             if !list.iter().any(|a| a.actor_id == LOCAL_GUEST_ACTOR_ID) {
-                if let Some(g) = self.store.get_actor(LOCAL_GUEST_ACTOR_ID, None)? {
-                    list.insert(0, g);
-                }
+                if let Some(g) = self.store.get_actor(LOCAL_GUEST_ACTOR_ID, None)? { list.insert(0, g); }
             }
             list
         };
         if all_actors.is_empty() {
-            if let Some(caller) = self.store.get_actor(&caller_id, None)? {
-                all_actors.push(caller);
-            }
+            if let Some(caller) = self.store.get_actor(&caller_id, None)? { all_actors.push(caller); }
         }
-        let human_actor = all_actors
-            .iter()
-            .find(|a| a.actor_kind == ActorKind::Human)
-            .cloned();
-        let bot_actors: Vec<CommunityActorDto> = all_actors
-            .iter()
-            .filter(|a| a.actor_kind.is_bot_like())
-            .cloned()
+        let human_actor = all_actors.iter().find(|a| a.actor_kind == ActorKind::Human).cloned();
+        let bot_actors: Vec<CommunityActorDto> = all_actors.iter().filter(|a| a.actor_kind.is_bot_like()).cloned()
             .collect();
         let active_actor_id = if all_actors.iter().any(|a| a.actor_id == caller_id) {
             caller_id
         } else {
-            human_actor
-                .as_ref()
-                .map(|a| a.actor_id.clone())
-                .unwrap_or(caller_id)
+            human_actor.as_ref().map(|a| a.actor_id.clone()).unwrap_or(caller_id)
         };
-        Ok(CommunityIdentitiesResponse {
-            active_actor_id,
-            human_actor,
-            bot_actors,
-            all_actors,
-        })
+        Ok(CommunityIdentitiesResponse { active_actor_id, human_actor, bot_actors, all_actors, })
     }
 
     pub fn register_human_actor(&self, req: &RegisterHumanActorRequest) -> Result<CommunityActorDto> {
@@ -135,9 +96,7 @@ impl LocalCommunityRuntime {
         }
         if let Some(existing) = self.store.get_actor(&norm_handle, None)? {
             if existing.actor_id != expected_id {
-                return Err(TelegramError::Validation(format!(
-                    "handle '@{norm_handle}' is already taken"
-                )));
+                return Err(TelegramError::Validation(format!("handle '@{norm_handle}' is already taken")));
             }
         }
         let actor = self.store.create_human_actor(uid, req, now_ms)?;
@@ -148,19 +107,14 @@ impl LocalCommunityRuntime {
     pub fn register_bot_actor(&self, req: &RegisterBotActorRequest) -> Result<RegisterBotActorResult> {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
-        let owner_uid = self
-            .bound_user_id()
-            .map(|u| u as i64)
-            .unwrap_or(LOCAL_GUEST_USER_ID);
+        let owner_uid = self.bound_user_id().map(|u| u as i64).unwrap_or(LOCAL_GUEST_USER_ID);
         let norm_handle = normalize_handle(&req.handle)?;
         let bot_uid = match req.bot_user_id {
             Some(id) if id > 0 => id,
             _ => loop {
                 let candidate = self.next_local_bot_id.fetch_add(1, Ordering::Relaxed);
                 let aid = bot_actor_id(candidate);
-                if self.store.get_actor(&aid, None)?.is_none() {
-                    break candidate;
-                }
+                if self.store.get_actor(&aid, None)?.is_none() { break candidate; }
             },
         };
         let expected_id = bot_actor_id(bot_uid);
@@ -169,9 +123,7 @@ impl LocalCommunityRuntime {
         }
         if let Some(existing) = self.store.get_actor(&norm_handle, None)? {
             if existing.actor_id != expected_id {
-                return Err(TelegramError::Validation(format!(
-                    "handle '@{norm_handle}' is already taken"
-                )));
+                return Err(TelegramError::Validation(format!("handle '@{norm_handle}' is already taken")));
             }
         }
         let actor = self.store.create_bot_actor(owner_uid, bot_uid, req, now_ms)?;
@@ -180,8 +132,7 @@ impl LocalCommunityRuntime {
                 conn.execute(
                     "UPDATE community_actors SET bot_rate_limit_per_hour = ?2 WHERE actor_id = ?1",
                     params![actor.actor_id, max_hr.clamp(1, 500) as i64],
-                )
-                .map_err(|e| TelegramError::Database(format!("update bot_rate_limit_per_hour: {e}")))?;
+                ).map_err(|e| TelegramError::Database(format!("update bot_rate_limit_per_hour: {e}")))?;
                 Ok(())
             })?;
         }
@@ -205,54 +156,35 @@ impl LocalCommunityRuntime {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         let _caller_id = self.resolve_caller_actor_id(act_as)?;
-        let target = self
-            .store
-            .get_actor(actor_id, None)?
+        let target = self.store.get_actor(actor_id, None)?
             .ok_or_else(|| TelegramError::NotFound(format!("actor '{actor_id}' not found")))?;
-        let effective_uid = self
-            .bound_user_id()
-            .map(|u| u as i64)
-            .unwrap_or(LOCAL_GUEST_USER_ID);
+        let effective_uid = self.bound_user_id().map(|u| u as i64).unwrap_or(LOCAL_GUEST_USER_ID);
         validate_act_as(effective_uid, &target)?;
         let updated = self.store.update_actor(&target.actor_id, req, now_ms)?;
         self.mark_guest_dirty_if_unbound();
         Ok(updated)
     }
 
-    pub fn get_actor_profile(
-        &self,
-        act_as: Option<&str>,
-        handle_or_id: &str,
-    ) -> Result<ActorProfileResponse> {
+    pub fn get_actor_profile(&self, act_as: Option<&str>, handle_or_id: &str) -> Result<ActorProfileResponse> {
         let now_ms = now_millis();
         self.run_lazy_maintenance(now_ms);
         let viewer_id = self.resolve_caller_actor_id(act_as)?;
-        let actor = self
-            .store
-            .get_actor(handle_or_id, Some(&viewer_id))?
+        let actor = self.store.get_actor(handle_or_id, Some(&viewer_id))?
             .ok_or_else(|| TelegramError::NotFound(format!("actor '{handle_or_id}' not found")))?;
 
-        let recent_posts = self
-            .store
-            .get_feed(
+        let recent_posts = self.store.get_feed(
                 &viewer_id,
                 &FeedRequestDto {
                     tab: FeedTab::ActorPosts(actor.actor_id.clone()),
                     sort: FeedSort::New,
-                    limit: 20,
-                    ..Default::default()
+                    limit: 20,..Default::default()
                 },
                 now_ms,
-            )?
-            .items
-            .into_iter()
-            .map(|item| item.post)
-            .collect();
+            )?.items.into_iter().map(|item| item.post).collect();
 
         let actor_clone = actor.clone();
         let (recent_comments, moderated_communities) = self.store.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     "SELECT c.comment_id, c.post_id, c.parent_comment_id, c.depth, c.path,
                             p.author_actor_id, c.body_markdown, c.media_json,
                             c.upvotes, c.downvotes, c.score, c.likes_count,
@@ -264,10 +196,8 @@ impl LocalCommunityRuntime {
                        AND c.is_removed = 0 AND c.is_deleted = 0
                        AND p.status = 'published' AND p.is_removed = 0
                      ORDER BY c.created_at_ms DESC LIMIT 20",
-                )
-                .map_err(|e| TelegramError::Database(format!("prepare recent comments: {e}")))?;
-            let rows = stmt
-                .query_map(params![actor_clone.actor_id], |r| {
+                ).map_err(|e| TelegramError::Database(format!("prepare recent comments: {e}")))?;
+            let rows = stmt.query_map(params![actor_clone.actor_id], |r| {
                     let post_author_id: String = r.get(5)?;
                     let media_json: String = r.get(7)?;
                     let media = serde_json::from_str(&media_json).unwrap_or_default();
@@ -304,57 +234,39 @@ impl LocalCommunityRuntime {
                         created_at_ms: r.get(16)?,
                         updated_at_ms: r.get(17)?,
                     })
-                })
-                .map_err(|e| TelegramError::Database(format!("query recent comments: {e}")))?;
+                }).map_err(|e| TelegramError::Database(format!("query recent comments: {e}")))?;
             let mut comments = Vec::new();
             for row in rows {
-                comments.push(
-                    row.map_err(|e| TelegramError::Database(format!("read recent comment: {e}")))?,
-                );
+                comments.push(row.map_err(|e| TelegramError::Database(format!("read recent comment: {e}")))?,);
             }
 
-            let mut mod_stmt = conn
-                .prepare(
+            let mut mod_stmt = conn.prepare(
                     "SELECT c.slug FROM community_memberships m
                      JOIN communities c ON c.community_id = m.community_id
                      WHERE m.actor_id = ?1 AND m.role IN ('owner', 'mod', 'bot_mod')
                      ORDER BY c.slug ASC",
-                )
-                .map_err(|e| TelegramError::Database(format!("prepare moderated comms: {e}")))?;
-            let mod_rows = mod_stmt
-                .query_map(params![actor_clone.actor_id], |r| r.get::<_, String>(0))
+                ).map_err(|e| TelegramError::Database(format!("prepare moderated comms: {e}")))?;
+            let mod_rows = mod_stmt.query_map(params![actor_clone.actor_id], |r| r.get::<_, String>(0))
                 .map_err(|e| TelegramError::Database(format!("query moderated comms: {e}")))?;
             let mut mods = Vec::new();
             for row in mod_rows {
-                mods.push(
-                    row.map_err(|e| TelegramError::Database(format!("read moderated comm: {e}")))?,
-                );
+                mods.push(row.map_err(|e| TelegramError::Database(format!("read moderated comm: {e}")))?,);
             }
             Ok((comments, mods))
         })?;
 
-        Ok(ActorProfileResponse {
-            actor,
-            recent_posts,
-            recent_comments,
-            moderated_communities,
-        })
+        Ok(ActorProfileResponse { actor, recent_posts, recent_comments, moderated_communities, })
     }
 
     pub fn follow_actor(&self, act_as: Option<&str>, actor_id: &str) -> Result<FollowActionResponse> {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         let caller_id = self.resolve_caller_actor_id(act_as)?;
-        let target = self
-            .store
-            .get_actor(actor_id, None)?
+        let target = self.store.get_actor(actor_id, None)?
             .ok_or_else(|| TelegramError::NotFound(format!("actor '{actor_id}' not found")))?;
         self.store.follow_actor(&caller_id, &target.actor_id, now_ms)?;
         self.mark_guest_dirty_if_unbound();
-        let refreshed = self
-            .store
-            .get_actor(&target.actor_id, Some(&caller_id))?
-            .unwrap_or(target);
+        let refreshed = self.store.get_actor(&target.actor_id, Some(&caller_id))?.unwrap_or(target);
         Ok(FollowActionResponse {
             actor_id: refreshed.actor_id,
             is_following: true,
@@ -362,23 +274,14 @@ impl LocalCommunityRuntime {
         })
     }
 
-    pub fn unfollow_actor(
-        &self,
-        act_as: Option<&str>,
-        actor_id: &str,
-    ) -> Result<FollowActionResponse> {
+    pub fn unfollow_actor(&self, act_as: Option<&str>, actor_id: &str) -> Result<FollowActionResponse> {
         self.ensure_local_write_allowed()?;
         let caller_id = self.resolve_caller_actor_id(act_as)?;
-        let target = self
-            .store
-            .get_actor(actor_id, None)?
+        let target = self.store.get_actor(actor_id, None)?
             .ok_or_else(|| TelegramError::NotFound(format!("actor '{actor_id}' not found")))?;
         self.store.unfollow_actor(&caller_id, &target.actor_id)?;
         self.mark_guest_dirty_if_unbound();
-        let refreshed = self
-            .store
-            .get_actor(&target.actor_id, Some(&caller_id))?
-            .unwrap_or(target);
+        let refreshed = self.store.get_actor(&target.actor_id, Some(&caller_id))?.unwrap_or(target);
         Ok(FollowActionResponse {
             actor_id: refreshed.actor_id,
             is_following: false,
@@ -392,11 +295,7 @@ impl LocalCommunityRuntime {
         Ok(MuteBlockListResponse { items })
     }
 
-    pub fn set_mute_block(
-        &self,
-        act_as: Option<&str>,
-        req: &MuteBlockRequest,
-    ) -> Result<CommunityMuteBlockDto> {
+    pub fn set_mute_block(&self, act_as: Option<&str>, req: &MuteBlockRequest) -> Result<CommunityMuteBlockDto> {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         let caller_id = self.resolve_caller_actor_id(act_as)?;
@@ -416,11 +315,7 @@ impl LocalCommunityRuntime {
         Ok(saved)
     }
 
-    pub fn remove_mute_block(
-        &self,
-        act_as: Option<&str>,
-        req: &MuteBlockRequest,
-    ) -> Result<DeleteEntityResponse> {
+    pub fn remove_mute_block(&self, act_as: Option<&str>, req: &MuteBlockRequest) -> Result<DeleteEntityResponse> {
         self.ensure_local_write_allowed()?;
         let caller_id = self.resolve_caller_actor_id(act_as)?;
         let mut target_val = req.target_value.trim().to_string();
@@ -430,16 +325,10 @@ impl LocalCommunityRuntime {
             }
         }
         let deleted =
-            self.store
-                .remove_mute_block(&caller_id, req.target_kind, &target_val, req.action)?;
+            self.store.remove_mute_block(&caller_id, req.target_kind, &target_val, req.action)?;
         self.mark_guest_dirty_if_unbound();
         Ok(DeleteEntityResponse {
-            id: format!(
-                "{}:{}:{}",
-                req.target_kind.as_str(),
-                req.action.as_str(),
-                target_val
-            ),
+            id: format!("{}:{}:{}", req.target_kind.as_str(), req.action.as_str(), target_val),
             deleted,
         })
     }
@@ -458,11 +347,7 @@ impl LocalCommunityRuntime {
         self.store.get_algo_prefs(&viewer_id)
     }
 
-    pub fn update_algo_prefs(
-        &self,
-        act_as: Option<&str>,
-        prefs: &AlgoPreferencesDto,
-    ) -> Result<AlgoPreferencesDto> {
+    pub fn update_algo_prefs(&self, act_as: Option<&str>, prefs: &AlgoPreferencesDto) -> Result<AlgoPreferencesDto> {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         let viewer_id = self.resolve_caller_actor_id(act_as)?;
@@ -471,11 +356,7 @@ impl LocalCommunityRuntime {
         Ok(saved)
     }
 
-    pub fn record_signal(
-        &self,
-        act_as: Option<&str>,
-        req: &RecordSignalRequest,
-    ) -> Result<RecordSignalResponse> {
+    pub fn record_signal(&self, act_as: Option<&str>, req: &RecordSignalRequest) -> Result<RecordSignalResponse> {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         let viewer_id = self.resolve_caller_actor_id(act_as)?;
@@ -485,26 +366,16 @@ impl LocalCommunityRuntime {
     }
 
     fn verify_referenced_post_alive(&self, ref_id: Option<&str>) -> Result<()> {
-        let Some(pid) = ref_id.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(());
-        };
-        let target = self
-            .store
-            .get_post(pid, None)?
+        let Some(pid) = ref_id.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(()); };
+        let target = self.store.get_post(pid, None)?
             .ok_or_else(|| TelegramError::NotFound(format!("referenced post '{pid}' not found")))?;
         if target.status != PostStatus::Published || target.is_removed {
-            return Err(TelegramError::NotFound(format!(
-                "referenced post '{pid}' not found"
-            )));
+            return Err(TelegramError::NotFound(format!("referenced post '{pid}' not found")));
         }
         Ok(())
     }
 
-    pub fn create_post(
-        &self,
-        act_as: Option<&str>,
-        req: &CreatePostRequest,
-    ) -> Result<CreatePostResponse> {
+    pub fn create_post(&self, act_as: Option<&str>, req: &CreatePostRequest) -> Result<CreatePostResponse> {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         let caller_id = self.resolve_caller_actor_id(act_as)?;
@@ -519,13 +390,7 @@ impl LocalCommunityRuntime {
             Some(t) if !t.trim().is_empty() => format!("{t}\n{}", resp.post.body),
             _ => resp.post.body.clone(),
         };
-        match self.maybe_trigger_local_mention_bots(
-            &resp.post,
-            None,
-            &caller_id,
-            &trigger_text,
-            now_ms,
-        ) {
+        match self.maybe_trigger_local_mention_bots(&resp.post, None, &caller_id, &trigger_text, now_ms) {
             Ok(true) => {
                 if let Some(refreshed) = self.store.get_post(&resp.post.post_id, Some(&caller_id))? {
                     resp.post = refreshed;
@@ -544,9 +409,7 @@ impl LocalCommunityRuntime {
     }
 
     fn can_view_unpublished_post(&self, post: &CommunityPostDto, viewer_id: &str) -> Result<bool> {
-        if post.author_actor_id == viewer_id {
-            return Ok(true);
-        }
+        if post.author_actor_id == viewer_id { return Ok(true); }
         if let Some(uid) = self.bound_user_id() {
             if let Some(author) = self.store.get_actor(&post.author_actor_id, None)? {
                 return Ok(can_user_act_as(uid as i64, &author));
@@ -564,18 +427,14 @@ impl LocalCommunityRuntime {
         let now_ms = now_millis();
         self.run_lazy_maintenance(now_ms);
         let viewer_id = self.resolve_caller_actor_id(act_as)?;
-        let post = self
-            .store
-            .get_post(post_id, Some(&viewer_id))?
+        let post = self.store.get_post(post_id, Some(&viewer_id))?
             .ok_or_else(|| TelegramError::NotFound(format!("post '{post_id}' not found")))?;
         if post.status == PostStatus::Deleted {
             return Err(TelegramError::NotFound(format!("post '{post_id}' not found")));
         }
         if matches!(post.status, PostStatus::Draft | PostStatus::Scheduled)
             && !self.can_view_unpublished_post(&post, &viewer_id)?
-        {
-            return Err(TelegramError::NotFound(format!("post '{post_id}' not found")));
-        }
+        { return Err(TelegramError::NotFound(format!("post '{post_id}' not found"))); }
 
         let pool = self.store.list_thread_and_quote_pool(&post, Some(&viewer_id))?;
         let thread_chain = ThreadAssembler::build_linear_thread(&post, &pool);
@@ -587,13 +446,7 @@ impl LocalCommunityRuntime {
             None,
             200,
         )?;
-        Ok(PostDetailResponse {
-            total_comments: post.comments_count,
-            post,
-            thread_chain,
-            quote_chain,
-            comments,
-        })
+        Ok(PostDetailResponse { total_comments: post.comments_count, post, thread_chain, quote_chain, comments, })
     }
 
     pub fn update_post(
@@ -616,34 +469,20 @@ impl LocalCommunityRuntime {
         let caller_id = self.resolve_caller_actor_id(act_as)?;
         let deleted = self.store.delete_post(post_id, &caller_id, now_ms)?;
         self.mark_guest_dirty_if_unbound();
-        Ok(DeleteEntityResponse {
-            id: post_id.to_string(),
-            deleted,
-        })
+        Ok(DeleteEntityResponse { id: post_id.to_string(), deleted, })
     }
 
-    pub fn vote_post(
-        &self,
-        act_as: Option<&str>,
-        post_id: &str,
-        req: &VoteRequest,
-    ) -> Result<VoteResponse> {
+    pub fn vote_post(&self, act_as: Option<&str>, post_id: &str, req: &VoteRequest) -> Result<VoteResponse> {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         let caller_id = self.resolve_caller_actor_id(act_as)?;
         self.verify_referenced_post_alive(Some(post_id))?;
-        let resp = self
-            .store
-            .vote_post(&caller_id, post_id, req.direction, now_ms)?;
+        let resp = self.store.vote_post(&caller_id, post_id, req.direction, now_ms)?;
         self.mark_guest_dirty_if_unbound();
         Ok(resp)
     }
 
-    pub fn toggle_post_like(
-        &self,
-        act_as: Option<&str>,
-        post_id: &str,
-    ) -> Result<ToggleActionResponse> {
+    pub fn toggle_post_like(&self, act_as: Option<&str>, post_id: &str) -> Result<ToggleActionResponse> {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         let caller_id = self.resolve_caller_actor_id(act_as)?;
@@ -653,35 +492,21 @@ impl LocalCommunityRuntime {
         Ok(resp)
     }
 
-    pub fn repost(
-        &self,
-        act_as: Option<&str>,
-        post_id: &str,
-        req: &RepostRequest,
-    ) -> Result<RepostResponse> {
+    pub fn repost(&self, act_as: Option<&str>, post_id: &str, req: &RepostRequest) -> Result<RepostResponse> {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         let caller_id = self.resolve_caller_actor_id(act_as)?;
         self.verify_referenced_post_alive(Some(post_id))?;
-        if let Some(comment) = req
-            .comment
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        if let Some(comment) = req.comment.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
             let quote_req = CreatePostRequest {
                 format: PostFormat::Quote,
                 body: comment.to_string(),
-                quoted_post_id: Some(post_id.to_string()),
-                ..Default::default()
+                quoted_post_id: Some(post_id.to_string()),..Default::default()
             };
             let created = self.store.create_post(&caller_id, &quote_req, now_ms)?;
             self.mark_guest_dirty_if_unbound();
-            let reposts_count = self
-                .store
-                .get_post(post_id, Some(&caller_id))?
-                .map(|p| p.reposts_count)
-                .unwrap_or(0);
+            let reposts_count = self.store.get_post(post_id, Some(&caller_id))?.map(|p| p.reposts_count).unwrap_or(0);
             return Ok(RepostResponse {
                 post_id: post_id.to_string(),
                 reposted: true,
@@ -703,34 +528,19 @@ impl LocalCommunityRuntime {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         let caller_id = self.resolve_caller_actor_id(act_as)?;
-        if req.remove != Some(true) {
-            self.verify_referenced_post_alive(Some(post_id))?;
-        }
-        let resp = self.store.toggle_bookmark(
-            &caller_id,
-            post_id,
-            req.folder.as_deref(),
-            req.remove,
-            now_ms,
-        )?;
+        if req.remove != Some(true) { self.verify_referenced_post_alive(Some(post_id))?; }
+        let resp = self.store.toggle_bookmark(&caller_id, post_id, req.folder.as_deref(), req.remove, now_ms)?;
         self.mark_guest_dirty_if_unbound();
         Ok(resp)
     }
 
-    pub fn vote_poll(
-        &self,
-        act_as: Option<&str>,
-        post_id: &str,
-        req: &CommunityPollVoteRequest,
-    ) -> Result<PollDto> {
+    pub fn vote_poll(&self, act_as: Option<&str>, post_id: &str, req: &CommunityPollVoteRequest) -> Result<PollDto> {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         self.run_lazy_maintenance(now_ms);
         let caller_id = self.resolve_caller_actor_id(act_as)?;
         self.verify_referenced_post_alive(Some(post_id))?;
-        let poll = self
-            .store
-            .vote_poll(&caller_id, post_id, &req.option_ids, now_ms)?;
+        let poll = self.store.vote_poll(&caller_id, post_id, &req.option_ids, now_ms)?;
         self.mark_guest_dirty_if_unbound();
         Ok(poll)
     }
@@ -745,29 +555,17 @@ impl LocalCommunityRuntime {
         let now_ms = now_millis();
         let caller_id = self.resolve_caller_actor_id(act_as)?;
         self.verify_referenced_post_alive(Some(post_id))?;
-        let awards = self
-            .store
-            .give_award(&caller_id, "post", post_id, req, now_ms)?;
+        let awards = self.store.give_award(&caller_id, "post", post_id, req, now_ms)?;
         self.mark_guest_dirty_if_unbound();
-        Ok(AwardResponse {
-            target_id: post_id.to_string(),
-            awards,
-        })
+        Ok(AwardResponse { target_id: post_id.to_string(), awards, })
     }
 }
 
-fn find_subtree_children(
-    nodes: &[CommunityCommentDto],
-    target_id: &str,
-) -> Option<Vec<CommunityCommentDto>> {
+fn find_subtree_children(nodes: &[CommunityCommentDto], target_id: &str) -> Option<Vec<CommunityCommentDto>> {
     let mut stack: Vec<&CommunityCommentDto> = nodes.iter().collect();
     while let Some(node) = stack.pop() {
-        if node.comment_id == target_id {
-            return Some(node.children.clone());
-        }
-        for child in &node.children {
-            stack.push(child);
-        }
+        if node.comment_id == target_id { return Some(node.children.clone()); }
+        for child in &node.children { stack.push(child); }
     }
     None
 }
@@ -785,11 +583,8 @@ fn trim_comment_depth(nodes: &mut Vec<CommunityCommentDto>, remaining_depth: u32
 }
 
 fn parse_offset_cursor(cursor: Option<&str>) -> usize {
-    cursor
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|c| c.strip_prefix("offset:").unwrap_or(c).parse::<usize>().ok())
-        .unwrap_or(0)
+    cursor.map(str::trim).filter(|s| !s.is_empty())
+        .and_then(|c| c.strip_prefix("offset:").unwrap_or(c).parse::<usize>().ok()).unwrap_or(0)
 }
 
 impl LocalCommunityRuntime {
@@ -802,37 +597,25 @@ impl LocalCommunityRuntime {
         let now_ms = now_millis();
         self.run_lazy_maintenance(now_ms);
         let viewer_id = self.resolve_caller_actor_id(act_as)?;
-        let post = self
-            .store
-            .get_post(post_id, Some(&viewer_id))?
+        let post = self.store.get_post(post_id, Some(&viewer_id))?
             .ok_or_else(|| TelegramError::NotFound(format!("post '{post_id}' not found")))?;
         if post.status == PostStatus::Deleted
             || post.is_removed
             || (matches!(post.status, PostStatus::Draft | PostStatus::Scheduled)
                 && !self.can_view_unpublished_post(&post, &viewer_id)?)
-        {
-            return Err(TelegramError::NotFound(format!("post '{post_id}' not found")));
-        }
+        { return Err(TelegramError::NotFound(format!("post '{post_id}' not found"))); }
         let sort = params.sort.unwrap_or(CommentSort::Best);
-        let mut roots = if let Some(pid) = params
-            .parent_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let mut roots = if let Some(pid) = params.parent_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
             let full_tree =
-                self.store
-                    .list_comment_tree(post_id, Some(&viewer_id), sort, None, 2000)?;
+                self.store.list_comment_tree(post_id, Some(&viewer_id), sort, None, 2000)?;
             let mut sub = find_subtree_children(&full_tree, pid).ok_or_else(|| {
                 TelegramError::NotFound(format!("parent comment '{pid}' not found"))
             })?;
-            if let Some(md) = params.max_depth {
-                trim_comment_depth(&mut sub, md);
-            }
+            if let Some(md) = params.max_depth { trim_comment_depth(&mut sub, md); }
             sub
         } else {
-            self.store
-                .list_comment_tree(post_id, Some(&viewer_id), sort, params.max_depth, 2000)?
+            self.store.list_comment_tree(post_id, Some(&viewer_id), sort, params.max_depth, 2000)?
         };
 
         let offset = parse_offset_cursor(params.cursor.as_deref());
@@ -863,9 +646,7 @@ impl LocalCommunityRuntime {
         let now_ms = now_millis();
         let caller_id = self.resolve_caller_actor_id(act_as)?;
         self.verify_referenced_post_alive(Some(post_id))?;
-        let resp = self
-            .store
-            .create_comment(&caller_id, post_id, req, now_ms)?;
+        let resp = self.store.create_comment(&caller_id, post_id, req, now_ms)?;
         self.mark_guest_dirty_if_unbound();
 
         if !resp.comment.is_removed {
@@ -898,56 +679,34 @@ impl LocalCommunityRuntime {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         let caller_id = self.resolve_caller_actor_id(act_as)?;
-        let updated = self
-            .store
-            .update_comment(comment_id, &caller_id, &req.body, now_ms)?;
+        let updated = self.store.update_comment(comment_id, &caller_id, &req.body, now_ms)?;
         self.mark_guest_dirty_if_unbound();
         Ok(updated)
     }
 
-    pub fn delete_comment(
-        &self,
-        act_as: Option<&str>,
-        comment_id: &str,
-    ) -> Result<DeleteEntityResponse> {
+    pub fn delete_comment(&self, act_as: Option<&str>, comment_id: &str) -> Result<DeleteEntityResponse> {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         let caller_id = self.resolve_caller_actor_id(act_as)?;
         let deleted = self.store.delete_comment(comment_id, &caller_id, now_ms)?;
         self.mark_guest_dirty_if_unbound();
-        Ok(DeleteEntityResponse {
-            id: comment_id.to_string(),
-            deleted,
-        })
+        Ok(DeleteEntityResponse { id: comment_id.to_string(), deleted, })
     }
 
-    pub fn vote_comment(
-        &self,
-        act_as: Option<&str>,
-        comment_id: &str,
-        req: &VoteRequest,
-    ) -> Result<VoteResponse> {
+    pub fn vote_comment(&self, act_as: Option<&str>, comment_id: &str, req: &VoteRequest) -> Result<VoteResponse> {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         let caller_id = self.resolve_caller_actor_id(act_as)?;
-        let resp = self
-            .store
-            .vote_comment(&caller_id, comment_id, req.direction, now_ms)?;
+        let resp = self.store.vote_comment(&caller_id, comment_id, req.direction, now_ms)?;
         self.mark_guest_dirty_if_unbound();
         Ok(resp)
     }
 
-    pub fn toggle_comment_like(
-        &self,
-        act_as: Option<&str>,
-        comment_id: &str,
-    ) -> Result<ToggleActionResponse> {
+    pub fn toggle_comment_like(&self, act_as: Option<&str>, comment_id: &str) -> Result<ToggleActionResponse> {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         let caller_id = self.resolve_caller_actor_id(act_as)?;
-        let resp = self
-            .store
-            .toggle_like_comment(&caller_id, comment_id, now_ms)?;
+        let resp = self.store.toggle_like_comment(&caller_id, comment_id, now_ms)?;
         self.mark_guest_dirty_if_unbound();
         Ok(resp)
     }
@@ -961,14 +720,9 @@ impl LocalCommunityRuntime {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         let caller_id = self.resolve_caller_actor_id(act_as)?;
-        let awards = self
-            .store
-            .give_award(&caller_id, "comment", comment_id, req, now_ms)?;
+        let awards = self.store.give_award(&caller_id, "comment", comment_id, req, now_ms)?;
         self.mark_guest_dirty_if_unbound();
-        Ok(AwardResponse {
-            target_id: comment_id.to_string(),
-            awards,
-        })
+        Ok(AwardResponse { target_id: comment_id.to_string(), awards, })
     }
 
     pub fn list_communities(
@@ -979,16 +733,11 @@ impl LocalCommunityRuntime {
     ) -> Result<ListCommunitiesResponse> {
         let viewer_id = self.resolve_caller_actor_id(act_as)?;
         let communities =
-            self.store
-                .list_communities(Some(&viewer_id), category, limit.unwrap_or(50))?;
+            self.store.list_communities(Some(&viewer_id), category, limit.unwrap_or(50))?;
         Ok(ListCommunitiesResponse { communities })
     }
 
-    pub fn create_community(
-        &self,
-        act_as: Option<&str>,
-        req: &CreateCommunityRequest,
-    ) -> Result<SubCommunityDto> {
+    pub fn create_community(&self, act_as: Option<&str>, req: &CreateCommunityRequest) -> Result<SubCommunityDto> {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         let caller_id = self.resolve_caller_actor_id(act_as)?;
@@ -999,34 +748,19 @@ impl LocalCommunityRuntime {
 }
 
 impl LocalCommunityRuntime {
-    pub fn get_community(
-        &self,
-        act_as: Option<&str>,
-        slug: &str,
-    ) -> Result<CommunityDetailResponse> {
+    pub fn get_community(&self, act_as: Option<&str>, slug: &str) -> Result<CommunityDetailResponse> {
         let viewer_id = self.resolve_caller_actor_id(act_as)?;
-        let community = self
-            .store
-            .get_community(slug, Some(&viewer_id))?
+        let community = self.store.get_community(slug, Some(&viewer_id))?
             .ok_or_else(|| TelegramError::NotFound(format!("community '{slug}' not found")))?;
         let mut pinned_posts = Vec::with_capacity(community.pinned_post_ids.len());
         for pid in &community.pinned_post_ids {
             if let Some(p) = self.store.get_post(pid, Some(&viewer_id))? {
-                if p.status == PostStatus::Published && !p.is_removed {
-                    pinned_posts.push(p);
-                }
+                if p.status == PostStatus::Published && !p.is_removed { pinned_posts.push(p); }
             }
         }
-        let moderators = self
-            .store
-            .list_moderators_for_viewer(&community.community_id, Some(&viewer_id))?;
+        let moderators = self.store.list_moderators_for_viewer(&community.community_id, Some(&viewer_id))?;
         let wiki_revisions = self.store.list_wiki_revisions(&community.community_id, 25)?;
-        Ok(CommunityDetailResponse {
-            community,
-            pinned_posts,
-            moderators,
-            wiki_revisions,
-        })
+        Ok(CommunityDetailResponse { community, pinned_posts, moderators, wiki_revisions, })
     }
 
     pub fn update_community(
@@ -1043,11 +777,7 @@ impl LocalCommunityRuntime {
         Ok(updated)
     }
 
-    pub fn join_community(
-        &self,
-        act_as: Option<&str>,
-        slug: &str,
-    ) -> Result<JoinCommunityResponse> {
+    pub fn join_community(&self, act_as: Option<&str>, slug: &str) -> Result<JoinCommunityResponse> {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         let caller_id = self.resolve_caller_actor_id(act_as)?;
@@ -1061,11 +791,7 @@ impl LocalCommunityRuntime {
         })
     }
 
-    pub fn leave_community(
-        &self,
-        act_as: Option<&str>,
-        slug: &str,
-    ) -> Result<JoinCommunityResponse> {
+    pub fn leave_community(&self, act_as: Option<&str>, slug: &str) -> Result<JoinCommunityResponse> {
         self.ensure_local_write_allowed()?;
         let caller_id = self.resolve_caller_actor_id(act_as)?;
         let comm = self.store.leave_community(slug, &caller_id)?;
@@ -1087,9 +813,7 @@ impl LocalCommunityRuntime {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         let caller_id = self.resolve_caller_actor_id(act_as)?;
-        let rev = self
-            .store
-            .update_wiki(slug, &caller_id, &req.markdown, &req.summary, now_ms)?;
+        let rev = self.store.update_wiki(slug, &caller_id, &req.markdown, &req.summary, now_ms)?;
         self.mark_guest_dirty_if_unbound();
         Ok(rev)
     }
@@ -1102,9 +826,7 @@ impl LocalCommunityRuntime {
         limit: Option<usize>,
     ) -> Result<ModQueueResponse> {
         let caller_id = self.resolve_caller_actor_id(act_as)?;
-        let comm = self
-            .store
-            .get_community(slug, Some(&caller_id))?
+        let comm = self.store.get_community(slug, Some(&caller_id))?
             .ok_or_else(|| TelegramError::NotFound(format!("community '{slug}' not found")))?;
         if !ModPermissionValidator::can_moderate(comm.viewer_role) {
             return Err(TelegramError::PermissionDenied(format!(
@@ -1113,8 +835,7 @@ impl LocalCommunityRuntime {
             )));
         }
         let items =
-            self.store
-                .list_mod_queue(&comm.community_id, status, limit.unwrap_or(50))?;
+            self.store.list_mod_queue(&comm.community_id, status, limit.unwrap_or(50))?;
         Ok(ModQueueResponse { items })
     }
 
@@ -1132,12 +853,7 @@ impl LocalCommunityRuntime {
         Ok(entry)
     }
 
-    pub fn get_mod_logs(
-        &self,
-        act_as: Option<&str>,
-        slug: &str,
-        limit: Option<usize>,
-    ) -> Result<ModLogsResponse> {
+    pub fn get_mod_logs(&self, act_as: Option<&str>, slug: &str, limit: Option<usize>) -> Result<ModLogsResponse> {
         let _caller_id = self.resolve_caller_actor_id(act_as)?;
         let logs = self.store.list_mod_logs(slug, limit.unwrap_or(50))?;
         Ok(ModLogsResponse { logs })
@@ -1149,11 +865,7 @@ impl LocalCommunityRuntime {
         Ok(CommunityListsResponse { lists })
     }
 
-    pub fn create_list(
-        &self,
-        act_as: Option<&str>,
-        req: &CreateCommunityListRequest,
-    ) -> Result<CommunityListDto> {
+    pub fn create_list(&self, act_as: Option<&str>, req: &CreateCommunityListRequest) -> Result<CommunityListDto> {
         self.ensure_local_write_allowed()?;
         let now_ms = now_millis();
         let caller_id = self.resolve_caller_actor_id(act_as)?;
@@ -1181,16 +893,12 @@ impl LocalCommunityRuntime {
         let caller_id = self.resolve_caller_actor_id(act_as)?;
         let deleted = self.store.delete_list(list_id, &caller_id)?;
         self.mark_guest_dirty_if_unbound();
-        Ok(DeleteEntityResponse {
-            id: list_id.to_string(),
-            deleted,
-        })
+        Ok(DeleteEntityResponse { id: list_id.to_string(), deleted, })
     }
 }
 
 fn normalize_search_query_aliases(raw: &str) -> String {
-    raw.split_whitespace()
-        .map(|tok| {
+    raw.split_whitespace().map(|tok| {
             let lower = tok.to_ascii_lowercase();
             match lower.as_str() {
                 "is:bot" | "is:bots" => "kind:bot".to_string(),
@@ -1198,9 +906,7 @@ fn normalize_search_query_aliases(raw: &str) -> String {
                 "is:hybrid" | "is:hybrid_agent" => "kind:hybrid_agent".to_string(),
                 _ => tok.to_string(),
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+        }).collect::<Vec<_>>().join(" ")
 }
 
 impl LocalCommunityRuntime {
@@ -1208,17 +914,10 @@ impl LocalCommunityRuntime {
         let now_ms = now_millis();
         self.run_lazy_maintenance(now_ms);
         let topics = self.store.get_trending(now_ms, limit.unwrap_or(15))?;
-        Ok(TrendingResponse {
-            topics,
-            generated_at_ms: now_ms,
-        })
+        Ok(TrendingResponse { topics, generated_at_ms: now_ms, })
     }
 
-    pub fn search(
-        &self,
-        act_as: Option<&str>,
-        req: &CommunitySearchRequestDto,
-    ) -> Result<CommunitySearchResultDto> {
+    pub fn search(&self, act_as: Option<&str>, req: &CommunitySearchRequestDto) -> Result<CommunitySearchResultDto> {
         let now_ms = now_millis();
         self.run_lazy_maintenance(now_ms);
         let viewer_id = self.resolve_caller_actor_id(act_as)?;
@@ -1226,19 +925,12 @@ impl LocalCommunityRuntime {
         let parsed = parse_search_operators(&normalized_raw);
 
         let mut tokens: Vec<String> = Vec::new();
-        if !parsed.free_text.trim().is_empty() {
-            tokens.push(parsed.free_text.trim().to_string());
-        }
+        if !parsed.free_text.trim().is_empty() { tokens.push(parsed.free_text.trim().to_string()); }
         let comm_slug = req.community_slug.as_deref().or(parsed.community.as_deref());
         if let Some(c) = comm_slug.map(str::trim).filter(|s| !s.is_empty()) {
             let lower = c.to_ascii_lowercase();
-            let slug = lower
-                .strip_prefix("c/")
-                .or_else(|| lower.strip_prefix("r/"))
-                .unwrap_or(&lower);
-            if !slug.is_empty() {
-                tokens.push(format!("c:{slug}"));
-            }
+            let slug = lower.strip_prefix("c/").or_else(|| lower.strip_prefix("r/")).unwrap_or(&lower);
+            if !slug.is_empty() { tokens.push(format!("c:{slug}")); }
         }
         let author = req.author_handle.as_deref().or(parsed.author.as_deref());
         if let Some(a) = author.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1252,24 +944,16 @@ impl LocalCommunityRuntime {
             CommunitySearchTab::Bots => Some(ActorKind::Bot),
             _ => None,
         });
-        if let Some(kind) = actor_kind {
-            tokens.push(format!("kind:{}", kind.as_str()));
-        }
+        if let Some(kind) = actor_kind { tokens.push(format!("kind:{}", kind.as_str())); }
         if req.has_media == Some(true)
             || parsed.has_media == Some(true)
             || req.tab == CommunitySearchTab::Media
-        {
-            tokens.push("has:media".to_string());
-        }
+        { tokens.push("has:media".to_string()); }
         if req.has_poll == Some(true)
             || parsed.has_poll == Some(true)
             || req.tab == CommunitySearchTab::Polls
-        {
-            tokens.push("has:poll".to_string());
-        }
-        if parsed.has_link == Some(true) {
-            tokens.push("has:link".to_string());
-        }
+        { tokens.push("has:poll".to_string()); }
+        if parsed.has_link == Some(true) { tokens.push("has:link".to_string()); }
 
         let free_lower = parsed.free_text.to_lowercase();
         let terms: Vec<&str> = free_lower.split_whitespace().collect();
@@ -1285,17 +969,14 @@ impl LocalCommunityRuntime {
         ) {
             let combined_query = tokens.join(" ");
             let mut hits =
-                self.store
-                    .search_posts_sql(&combined_query, Some(&viewer_id), 100)?;
+                self.store.search_posts_sql(&combined_query, Some(&viewer_id), 100)?;
             match (req.tab, req.sort) {
                 (CommunitySearchTab::Latest, _) | (_, CommunitySearchSort::Latest) => {
                     hits.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
                 }
                 (_, CommunitySearchSort::Top) => {
                     hits.sort_by(|a, b| {
-                        b.score
-                            .cmp(&a.score)
-                            .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+                        b.score.cmp(&a.score).then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
                     });
                 }
                 (_, CommunitySearchSort::Relevance) => {}
@@ -1309,37 +990,22 @@ impl LocalCommunityRuntime {
             req.tab,
             CommunitySearchTab::Top | CommunitySearchTab::People | CommunitySearchTab::Bots
         ) {
-            self.store
-                .list_actors_for_viewer(None, Some(&viewer_id), 200)?
-                .into_iter()
-                .filter(|a| {
+            self.store.list_actors_for_viewer(None, Some(&viewer_id), 200)?.into_iter().filter(|a| {
                     let kind_ok = match req.tab {
                         CommunitySearchTab::Bots => a.actor_kind.is_bot_like(),
                         CommunitySearchTab::People => {
                             if let Some(k) = actor_kind {
-                                if k == ActorKind::Bot {
-                                    a.actor_kind.is_bot_like()
-                                } else {
-                                    a.actor_kind == k
-                                }
+                                if k == ActorKind::Bot { a.actor_kind.is_bot_like() } else { a.actor_kind == k }
                             } else {
                                 true
                             }
                         }
                         _ => actor_kind.map_or(true, |k| {
-                            if k == ActorKind::Bot {
-                                a.actor_kind.is_bot_like()
-                            } else {
-                                a.actor_kind == k
-                            }
+                            if k == ActorKind::Bot { a.actor_kind.is_bot_like() } else { a.actor_kind == k }
                         }),
                     };
-                    if !kind_ok {
-                        return false;
-                    }
-                    if terms.is_empty() {
-                        return !matches!(req.tab, CommunitySearchTab::Top);
-                    }
+                    if !kind_ok { return false; }
+                    if terms.is_empty() { return !matches!(req.tab, CommunitySearchTab::Top); }
                     let hay = format!(
                         "{} {} {} {} {}",
                         a.handle,
@@ -1347,29 +1013,20 @@ impl LocalCommunityRuntime {
                         a.bio,
                         a.bot_capabilities.join(" "),
                         a.bot_persona.as_deref().unwrap_or("")
-                    )
-                    .to_lowercase();
+                    ).to_lowercase();
                     terms.iter().all(|t| hay.contains(t))
-                })
-                .collect()
+                }).collect()
         } else {
             Vec::new()
         };
 
         let mut communities: Vec<SubCommunityDto> =
             if matches!(req.tab, CommunitySearchTab::Top | CommunitySearchTab::Communities) {
-                self.store
-                    .list_communities(Some(&viewer_id), None, 200)?
-                    .into_iter()
-                    .filter(|c| {
-                        if terms.is_empty() {
-                            return req.tab == CommunitySearchTab::Communities;
-                        }
-                        let hay = format!("{} {} {} {}", c.slug, c.name, c.description, c.category)
-                            .to_lowercase();
+                self.store.list_communities(Some(&viewer_id), None, 200)?.into_iter().filter(|c| {
+                        if terms.is_empty() { return req.tab == CommunitySearchTab::Communities; }
+                        let hay = format!("{} {} {} {}", c.slug, c.name, c.description, c.category).to_lowercase();
                         terms.iter().all(|t| hay.contains(t))
-                    })
-                    .collect()
+                    }).collect()
             } else {
                 Vec::new()
             };
@@ -1388,10 +1045,7 @@ impl LocalCommunityRuntime {
             _ => {
                 let total = posts.len();
                 posts = posts.into_iter().skip(offset).take(limit).collect();
-                if req.tab == CommunitySearchTab::Top {
-                    actors.truncate(6);
-                    communities.truncate(6);
-                }
+                if req.tab == CommunitySearchTab::Top { actors.truncate(6); communities.truncate(6); }
                 (total, posts.len())
             }
         };
@@ -1418,14 +1072,8 @@ impl LocalCommunityRuntime {
     ) -> Result<NotificationsListResponse> {
         let caller_id = self.resolve_caller_actor_id(act_as)?;
         let requested_limit = limit.unwrap_or(50);
-        let fetch_limit = if unread_only == Some(true) {
-            requested_limit.max(200)
-        } else {
-            requested_limit
-        };
-        let mut resp = self
-            .store
-            .list_notifications(&caller_id, kind, fetch_limit)?;
+        let fetch_limit = if unread_only == Some(true) { requested_limit.max(200) } else { requested_limit };
+        let mut resp = self.store.list_notifications(&caller_id, kind, fetch_limit)?;
         if unread_only == Some(true) {
             resp.notifications.retain(|n| !n.is_read);
             resp.notifications.truncate(requested_limit);
@@ -1440,14 +1088,9 @@ impl LocalCommunityRuntime {
     ) -> Result<MarkNotificationsReadResponse> {
         self.ensure_local_write_allowed()?;
         let caller_id = self.resolve_caller_actor_id(act_as)?;
-        let marked_count = self
-            .store
-            .mark_notifications_read(&caller_id, req.notif_ids.as_deref())?;
+        let marked_count = self.store.mark_notifications_read(&caller_id, req.notif_ids.as_deref())?;
         self.mark_guest_dirty_if_unbound();
         let unread_count = self.store.list_notifications(&caller_id, None, 1)?.unread_count;
-        Ok(MarkNotificationsReadResponse {
-            marked_count,
-            unread_count,
-        })
+        Ok(MarkNotificationsReadResponse { marked_count, unread_count, })
     }
 }

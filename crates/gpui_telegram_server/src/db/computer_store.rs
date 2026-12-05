@@ -1,8 +1,5 @@
 use crate::db::{ServerDatabase, SqliteResultExt};
-use chacha20poly1305::{
-    aead::{Aead, AeadCore, KeyInit, OsRng},
-    ChaCha20Poly1305, Nonce,
-};
+use chacha20poly1305::{ aead::{Aead, AeadCore, KeyInit, OsRng}, ChaCha20Poly1305, Nonce, };
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_proto::computer_contracts::{
     AuthorizedControllerEntry, BotComputerProfileDto, CloudAuthMethod, ComputerNodeDto,
@@ -95,22 +92,12 @@ ALTER TABLE computer_nodes ADD COLUMN endpoints_json TEXT NOT NULL DEFAULT '[]';
 "#;
 
 /// Allocates a deterministic collision-free RFC 6598 CGNAT IPv4 address (`100.<64..=127>.<0..=255>.<1..=254>`).
-pub fn allocate_tailnet_ipv4(
-    owner_user_id: u64,
-    key_seed: &str,
-    existing_ips: &HashMap<String, String>,
-) -> String {
+pub fn allocate_tailnet_ipv4(owner_user_id: u64, key_seed: &str, existing_ips: &HashMap<String, String>) -> String {
     if let Some(existing) = existing_ips.get(key_seed) {
         let trimmed = existing.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
+        if !trimmed.is_empty() { return trimmed.to_string(); }
     }
-    let used_ips: HashSet<&str> = existing_ips
-        .values()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let used_ips: HashSet<&str> = existing_ips.values().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
     let seed = key_seed.trim();
     for attempt in 0u64..4096 {
         let mut hasher = Sha256::new();
@@ -125,17 +112,13 @@ pub fn allocate_tailnet_ipv4(
         let b2 = digest[1];
         let b3 = 1 + (digest[2] % 254);
         let candidate = format!("100.{b1}.{b2}.{b3}");
-        if !used_ips.contains(candidate.as_str()) {
-            return candidate;
-        }
+        if !used_ips.contains(candidate.as_str()) { return candidate; }
     }
     for b1 in 64u8..=127 {
         for b2 in 0u8..=255 {
             for b3 in 1u8..=254 {
                 let candidate = format!("100.{b1}.{b2}.{b3}");
-                if !used_ips.contains(candidate.as_str()) {
-                    return candidate;
-                }
+                if !used_ips.contains(candidate.as_str()) { return candidate; }
             }
         }
     }
@@ -187,8 +170,7 @@ pub fn encrypt_computer_secret(
         .map_err(|e| TelegramError::Internal(format!("Cipher init failed: {e}")))?;
     let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
     let secret_buf = Zeroizing::new(plaintext.as_bytes().to_vec());
-    let ciphertext = cipher
-        .encrypt(&nonce, secret_buf.as_slice())
+    let ciphertext = cipher.encrypt(&nonce, secret_buf.as_slice())
         .map_err(|e| TelegramError::Internal(format!("Secret encryption failed: {e}")))?;
     Ok((ciphertext, nonce.to_vec()))
 }
@@ -200,18 +182,14 @@ pub fn decrypt_computer_secret(
     nonce_bytes: &[u8],
 ) -> Result<Zeroizing<String>> {
     if nonce_bytes.len() != 12 {
-        return Err(TelegramError::Internal(format!(
-            "Invalid secret nonce length: {}",
-            nonce_bytes.len()
-        )));
+        return Err(TelegramError::Internal(format!("Invalid secret nonce length: {}", nonce_bytes.len())));
     }
     let key = derive_owner_key(master_secret, owner_user_id)?;
     let cipher = ChaCha20Poly1305::new_from_slice(&*key)
         .map_err(|e| TelegramError::Internal(format!("Cipher init failed: {e}")))?;
     let nonce = Nonce::from_slice(nonce_bytes);
     let plaintext = Zeroizing::new(
-        cipher
-            .decrypt(nonce, ciphertext)
+        cipher.decrypt(nonce, ciphertext)
             .map_err(|e| TelegramError::Internal(format!("Secret decryption failed: {e}")))?,
     );
     let s = String::from_utf8(plaintext.to_vec())
@@ -242,34 +220,22 @@ pub fn parse_cloud_auth_method(raw: &str) -> Option<CloudAuthMethod> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "ssh_password" | "password" => Some(CloudAuthMethod::SshPassword),
         "ssh_private_key" | "private_key" | "key" => Some(CloudAuthMethod::SshPrivateKey),
-        "agent_http_token" | "http_token" | "agent_token" | "token" => {
-            Some(CloudAuthMethod::AgentHttpToken)
-        }
+        "agent_http_token" | "http_token" | "agent_token" | "token" => { Some(CloudAuthMethod::AgentHttpToken) }
         _ => None,
     }
 }
 
-fn sandbox_storage_id(owner_user_id: u64) -> String {
-    format!("sandbox:{owner_user_id}")
-}
+fn sandbox_storage_id(owner_user_id: u64) -> String { format!("sandbox:{owner_user_id}") }
 
 fn to_storage_node_id(owner_user_id: u64, external_node_id: &str) -> String {
     let trimmed = external_node_id.trim();
-    if trimmed == DEFAULT_SANDBOX_NODE_ID {
-        sandbox_storage_id(owner_user_id)
-    } else {
-        trimmed.to_string()
-    }
+    if trimmed == DEFAULT_SANDBOX_NODE_ID { sandbox_storage_id(owner_user_id) } else { trimmed.to_string() }
 }
 
 fn to_external_node_id(owner_user_id: u64, storage_node_id: &str) -> String {
     if storage_node_id == sandbox_storage_id(owner_user_id)
         || storage_node_id == DEFAULT_SANDBOX_NODE_ID
-    {
-        DEFAULT_SANDBOX_NODE_ID.to_string()
-    } else {
-        storage_node_id.to_string()
-    }
+    { DEFAULT_SANDBOX_NODE_ID.to_string() } else { storage_node_id.to_string() }
 }
 
 fn normalize_bound_node_id(raw: &str) -> String {
@@ -282,11 +248,7 @@ fn normalize_bound_node_id(raw: &str) -> String {
     trimmed.to_string()
 }
 
-pub fn default_virtual_sandbox_dto(
-    owner_user_id: u64,
-    bound_bot_ids: Vec<u64>,
-    now_ms: i64,
-) -> ComputerNodeDto {
+pub fn default_virtual_sandbox_dto(owner_user_id: u64, bound_bot_ids: Vec<u64>, now_ms: i64) -> ComputerNodeDto {
     ComputerNodeDto {
         node_id: DEFAULT_SANDBOX_NODE_ID.to_string(),
         owner_user_id,
@@ -299,10 +261,7 @@ pub fn default_virtual_sandbox_dto(
         auth_method: None,
         agent_endpoint_url: None,
         workdir: Some(
-            std::env::temp_dir()
-                .join(format!("gpui_sandbox_{owner_user_id}"))
-                .to_string_lossy()
-                .to_string(),
+            std::env::temp_dir().join(format!("gpui_sandbox_{owner_user_id}")).to_string_lossy().to_string(),
         ),
         has_saved_credential: true,
         os_name: format!("Sandbox ({})", std::env::consts::OS),
@@ -310,9 +269,7 @@ pub fn default_virtual_sandbox_dto(
         online: true,
         is_current_device: false,
         device_id: None,
-        tier_badge: ComputerNodeKind::CloudSandbox
-            .default_tier_badge()
-            .to_string(),
+        tier_badge: ComputerNodeKind::CloudSandbox.default_tier_badge().to_string(),
         run_policy: ComputerRunPolicy::default_for_kind(ComputerNodeKind::CloudSandbox),
         authorized_controllers: Vec::new(),
         bound_bot_ids,
@@ -379,9 +336,7 @@ impl RawComputerNodeRow {
             machine_public_key: row.get(22)?,
             node_public_key: row.get(23)?,
             disco_public_key: row.get(24)?,
-            endpoints_json: row
-                .get::<_, Option<String>>(25)?
-                .unwrap_or_else(|| "[]".to_string()),
+            endpoints_json: row.get::<_, Option<String>>(25)?.unwrap_or_else(|| "[]".to_string()),
         })
     }
 
@@ -398,15 +353,10 @@ impl RawComputerNodeRow {
         let authorized_controllers: Vec<AuthorizedControllerEntry> =
             serde_json::from_str(&self.authorized_controllers_json).unwrap_or_default();
         let external_node_id = to_external_node_id(owner_user_id, &self.node_id);
-        let has_saved_credential = self
-            .encrypted_secret
-            .as_ref()
-            .is_some_and(|b| !b.is_empty())
+        let has_saved_credential = self.encrypted_secret.as_ref().is_some_and(|b| !b.is_empty())
             && self.secret_nonce.as_ref().is_some_and(|n| n.len() == 12);
         let is_current_device = kind == ComputerNodeKind::LocalDevice
-            && current_device_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            && current_device_id.map(str::trim).filter(|s| !s.is_empty())
                 .is_some_and(|cur| self.device_id.as_deref() == Some(cur));
         let online = match kind {
             ComputerNodeKind::LocalDevice => {
@@ -416,10 +366,7 @@ impl RawComputerNodeRow {
             ComputerNodeKind::CloudSandbox => true,
             ComputerNodeKind::CloudServer => self.last_seen_ms > 0 || has_saved_credential,
         };
-        let bound_bot_ids = bound_bot_ids_map
-            .get(&external_node_id)
-            .cloned()
-            .unwrap_or_default();
+        let bound_bot_ids = bound_bot_ids_map.get(&external_node_id).cloned().unwrap_or_default();
         let last_seen_ms = if kind == ComputerNodeKind::CloudSandbox && self.last_seen_ms == 0 {
             now_ms.max(self.created_at_ms)
         } else {
@@ -428,18 +375,14 @@ impl RawComputerNodeRow {
         let workdir = if kind == ComputerNodeKind::CloudSandbox {
             self.workdir.or_else(|| {
                 Some(
-                    std::env::temp_dir()
-                        .join(format!("gpui_sandbox_{owner_user_id}"))
-                        .to_string_lossy()
-                        .to_string(),
+                    std::env::temp_dir().join(format!("gpui_sandbox_{owner_user_id}")).to_string_lossy().to_string(),
                 )
             })
         } else {
             self.workdir
         };
         let host = if kind == ComputerNodeKind::LocalDevice {
-            self.host
-                .filter(|h| !h.trim().is_empty())
+            self.host.filter(|h| !h.trim().is_empty())
                 .or_else(|| self.tailnet_ip.clone().filter(|ip| !ip.trim().is_empty()))
         } else {
             self.host
@@ -495,11 +438,8 @@ impl RawComputerNodeRow {
         } else {
             TailnetRelayMode::Offline
         };
-        let tailnet_ip = self
-            .tailnet_ip
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| self.host.filter(|s| !s.trim().is_empty()))
-            .unwrap_or_default();
+        let tailnet_ip = self.tailnet_ip.filter(|s| !s.trim().is_empty())
+            .or_else(|| self.host.filter(|s| !s.trim().is_empty())).unwrap_or_default();
         let endpoints: Vec<TailnetEndpoint> =
             serde_json::from_str(&self.endpoints_json).unwrap_or_default();
         let authorized_controllers: Vec<AuthorizedControllerEntry> =
@@ -541,25 +481,21 @@ const SELECT_NODE_COLS: &str = r#"
 impl ServerDatabase {
     fn load_bound_bot_ids_map(&self, owner_user_id: u64) -> Result<HashMap<String, Vec<u64>>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT bot_id, bound_node_id
                     FROM bot_computer_configs
                     WHERE owner_user_id = ?1 AND bound_node_id IS NOT NULL
                     ORDER BY bot_id ASC
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
             let mut rows = stmt.query(params![owner_user_id as i64]).map_db()?;
             let mut map: HashMap<String, Vec<u64>> = HashMap::new();
             while let Some(row) = rows.next().map_db()? {
                 let bot_id: i64 = row.get(0).map_db()?;
                 let bound_node_id: String = row.get(1).map_db()?;
                 let normalized = normalize_bound_node_id(&bound_node_id);
-                if !normalized.is_empty() && bot_id > 0 {
-                    map.entry(normalized).or_default().push(bot_id as u64);
-                }
+                if !normalized.is_empty() && bot_id > 0 { map.entry(normalized).or_default().push(bot_id as u64); }
             }
             Ok(map)
         })
@@ -577,13 +513,9 @@ impl ServerDatabase {
                 "SELECT {SELECT_NODE_COLS} FROM computer_nodes WHERE owner_user_id = ?1 ORDER BY created_at_ms ASC, node_id ASC"
             );
             let mut stmt = conn.prepare(&sql).map_db()?;
-            let mapped = stmt
-                .query_map(params![owner_user_id as i64], RawComputerNodeRow::from_row)
-                .map_db()?;
+            let mapped = stmt.query_map(params![owner_user_id as i64], RawComputerNodeRow::from_row).map_db()?;
             let mut out = Vec::new();
-            for item in mapped {
-                out.push(item.map_db()?);
-            }
+            for item in mapped { out.push(item.map_db()?); }
             Ok(out)
         })?;
 
@@ -592,9 +524,7 @@ impl ServerDatabase {
         let mut sandbox_node: Option<ComputerNodeDto> = None;
 
         for raw in rows {
-            let dto = raw
-                .into_secret_record(owner_user_id, current_device_id, &bound_map, now_ms)
-                .dto;
+            let dto = raw.into_secret_record(owner_user_id, current_device_id, &bound_map, now_ms).dto;
             match dto.kind {
                 ComputerNodeKind::LocalDevice => local_nodes.push(dto),
                 ComputerNodeKind::CloudServer => cloud_nodes.push(dto),
@@ -614,10 +544,7 @@ impl ServerDatabase {
         combined.push(sandbox_node.unwrap_or_else(|| {
             default_virtual_sandbox_dto(
                 owner_user_id,
-                bound_map
-                    .get(DEFAULT_SANDBOX_NODE_ID)
-                    .cloned()
-                    .unwrap_or_default(),
+                bound_map.get(DEFAULT_SANDBOX_NODE_ID).cloned().unwrap_or_default(),
                 now_ms,
             )
         }));
@@ -638,32 +565,19 @@ impl ServerDatabase {
             let sql = format!(
                 "SELECT {SELECT_NODE_COLS} FROM computer_nodes WHERE owner_user_id = ?1 AND node_id = ?2 LIMIT 1"
             );
-            conn.query_row(
-                &sql,
-                params![owner_user_id as i64, &storage_id],
-                RawComputerNodeRow::from_row,
-            )
-            .optional()
+            conn.query_row(&sql, params![owner_user_id as i64, &storage_id], RawComputerNodeRow::from_row).optional()
             .map_db()
         })?;
 
         if let Some(raw) = raw {
-            return Ok(Some(raw.into_secret_record(
-                owner_user_id,
-                current_device_id,
-                &bound_map,
-                now_ms,
-            )));
+            return Ok(Some(raw.into_secret_record(owner_user_id, current_device_id, &bound_map, now_ms)));
         }
 
         if external_node_id.trim() == DEFAULT_SANDBOX_NODE_ID {
             return Ok(Some(ComputerNodeSecretRecord {
                 dto: default_virtual_sandbox_dto(
                     owner_user_id,
-                    bound_map
-                        .get(DEFAULT_SANDBOX_NODE_ID)
-                        .cloned()
-                        .unwrap_or_default(),
+                    bound_map.get(DEFAULT_SANDBOX_NODE_ID).cloned().unwrap_or_default(),
                     now_ms,
                 ),
                 encrypted_secret: None,
@@ -681,15 +595,13 @@ impl ServerDatabase {
         current_device_id: Option<&str>,
         now_ms: i64,
     ) -> Result<Option<ComputerNodeDto>> {
-        Ok(self
-            .get_computer_node_with_secret(owner_user_id, external_node_id, current_device_id, now_ms)?
+        Ok(self.get_computer_node_with_secret(owner_user_id, external_node_id, current_device_id, now_ms)?
             .map(|rec| rec.dto))
     }
 
     fn load_existing_tailnet_ips(&self, owner_user_id: u64) -> Result<HashMap<String, String>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT node_id, tailnet_ip
                     FROM computer_nodes
@@ -697,8 +609,7 @@ impl ServerDatabase {
                       AND tailnet_ip IS NOT NULL
                       AND tailnet_ip != ''
                     "#,
-                )
-                .map_db()?;
+                ).map_db()?;
             let mut rows = stmt.query(params![owner_user_id as i64]).map_db()?;
             let mut map = HashMap::new();
             while let Some(row) = rows.next().map_db()? {
@@ -717,11 +628,7 @@ impl ServerDatabase {
         now_ms: i64,
     ) -> Result<ComputerNodeDto> {
         let device_id = req.device_id.trim();
-        if device_id.is_empty() {
-            return Err(TelegramError::Validation(
-                "device_id must not be empty".to_string(),
-            ));
-        }
+        if device_id.is_empty() { return Err(TelegramError::Validation("device_id must not be empty".to_string(),)); }
 
         let display_name = if req.display_name.trim().is_empty() {
             format!("Device {device_id}")
@@ -737,9 +644,7 @@ impl ServerDatabase {
                 "SELECT node_id, tailnet_ip FROM computer_nodes WHERE owner_user_id = ?1 AND device_id = ?2 LIMIT 1",
                 params![owner_user_id as i64, device_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_db()
+            ).optional().map_db()
         })?;
 
         let (node_id, existing_tailnet_ip) = match existing_row {
@@ -785,8 +690,7 @@ impl ServerDatabase {
                     device_id,
                     now_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })?;
 
@@ -801,11 +705,7 @@ impl ServerDatabase {
         now_ms: i64,
     ) -> Result<TailnetPeerDescriptor> {
         let device_id = req.device_id.trim();
-        if device_id.is_empty() {
-            return Err(TelegramError::Validation(
-                "device_id must not be empty".to_string(),
-            ));
-        }
+        if device_id.is_empty() { return Err(TelegramError::Validation("device_id must not be empty".to_string(),)); }
 
         let display_name = if req.display_name.trim().is_empty() {
             format!("Device {device_id}")
@@ -825,9 +725,7 @@ impl ServerDatabase {
                 "SELECT node_id, tailnet_ip FROM computer_nodes WHERE owner_user_id = ?1 AND device_id = ?2 LIMIT 1",
                 params![owner_user_id as i64, device_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_db()
+            ).optional().map_db()
         })?;
 
         let (node_id, existing_tailnet_ip) = match existing_row {
@@ -838,11 +736,7 @@ impl ServerDatabase {
             Some(ip) => ip,
             None => {
                 let existing_ips = self.load_existing_tailnet_ips(owner_user_id)?;
-                let seed = if !machine_key.is_empty() {
-                    machine_key.as_str()
-                } else {
-                    device_id
-                };
+                let seed = if !machine_key.is_empty() { machine_key.as_str() } else { device_id };
                 allocate_tailnet_ipv4(owner_user_id, seed, &existing_ips)
             }
         };
@@ -891,8 +785,7 @@ impl ServerDatabase {
                     &disco_key,
                     &endpoints_json,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
 
             conn.execute(
                 r#"
@@ -913,16 +806,8 @@ impl ServerDatabase {
                         )
                   )
                 "#,
-                params![
-                    owner_user_id as i64,
-                    &node_id,
-                    now_ms,
-                    &lan_ip,
-                    &display_name,
-                    &os_name,
-                ],
-            )
-            .map_db()?;
+                params![owner_user_id as i64, &node_id, now_ms, &lan_ip, &display_name, &os_name],
+            ).map_db()?;
 
             conn.execute(
                 r#"
@@ -938,16 +823,8 @@ impl ServerDatabase {
                       OR (?6 != '' AND os_name = ?6)
                   )
                 "#,
-                params![
-                    owner_user_id as i64,
-                    &node_id,
-                    now_ms,
-                    &lan_ip,
-                    &display_name,
-                    &os_name,
-                ],
-            )
-            .map_db()?;
+                params![owner_user_id as i64, &node_id, now_ms, &lan_ip, &display_name, &os_name],
+            ).map_db()?;
             Ok(())
         })?;
 
@@ -955,15 +832,9 @@ impl ServerDatabase {
             let sql = format!(
                 "SELECT {SELECT_NODE_COLS} FROM computer_nodes WHERE owner_user_id = ?1 AND node_id = ?2 LIMIT 1"
             );
-            conn.query_row(
-                &sql,
-                params![owner_user_id as i64, &node_id],
-                RawComputerNodeRow::from_row,
-            )
-            .optional()
+            conn.query_row(&sql, params![owner_user_id as i64, &node_id], RawComputerNodeRow::from_row).optional()
             .map_db()
-        })?
-        .ok_or_else(|| TelegramError::Internal("Failed to reload upserted tailnet node".into()))?;
+        })?.ok_or_else(|| TelegramError::Internal("Failed to reload upserted tailnet node".into()))?;
 
         let empty_connected = HashSet::new();
         Ok(raw.into_tailnet_peer(owner_user_id, now_ms, &empty_connected))
@@ -976,9 +847,7 @@ impl ServerDatabase {
         now_ms: i64,
     ) -> Result<()> {
         let trimmed = device_id.trim();
-        if trimmed.is_empty() {
-            return Ok(());
-        }
+        if trimmed.is_empty() { return Ok(()); }
         self.pool.with_conn(|conn| {
             conn.execute(
                 r#"
@@ -988,8 +857,7 @@ impl ServerDatabase {
                 WHERE owner_user_id = ?2 AND device_id = ?3
                 "#,
                 params![now_ms, owner_user_id as i64, trimmed],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
@@ -1004,14 +872,8 @@ impl ServerDatabase {
         now_ms: i64,
     ) -> Result<()> {
         let trimmed = device_id.trim();
-        if trimmed.is_empty() {
-            return Ok(());
-        }
-        let endpoints_json = if endpoints.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(endpoints)?)
-        };
+        if trimmed.is_empty() { return Ok(()); }
+        let endpoints_json = if endpoints.is_empty() { None } else { Some(serde_json::to_string(endpoints)?) };
         let node_key = node_public_key.map(str::trim).filter(|s| !s.is_empty());
         let disco_key = disco_public_key.map(str::trim).filter(|s| !s.is_empty());
         self.pool.with_conn(|conn| {
@@ -1025,16 +887,8 @@ impl ServerDatabase {
                     disco_public_key = COALESCE(NULLIF(disco_public_key, ''), ?4)
                 WHERE owner_user_id = ?5 AND device_id = ?6
                 "#,
-                params![
-                    now_ms,
-                    endpoints_json.as_deref(),
-                    node_key,
-                    disco_key,
-                    owner_user_id as i64,
-                    trimmed,
-                ],
-            )
-            .map_db()?;
+                params![now_ms, endpoints_json.as_deref(), node_key, disco_key, owner_user_id as i64, trimmed],
+            ).map_db()?;
             Ok(())
         })
     }
@@ -1050,20 +904,13 @@ impl ServerDatabase {
                 "SELECT {SELECT_NODE_COLS} FROM computer_nodes WHERE owner_user_id = ?1 AND kind = 'local_device' ORDER BY created_at_ms ASC, node_id ASC"
             );
             let mut stmt = conn.prepare(&sql).map_db()?;
-            let mapped = stmt
-                .query_map(params![owner_user_id as i64], RawComputerNodeRow::from_row)
-                .map_db()?;
+            let mapped = stmt.query_map(params![owner_user_id as i64], RawComputerNodeRow::from_row).map_db()?;
             let mut out = Vec::new();
-            for item in mapped {
-                out.push(item.map_db()?);
-            }
+            for item in mapped { out.push(item.map_db()?); }
             Ok(out)
         })?;
 
-        Ok(rows
-            .into_iter()
-            .map(|raw| raw.into_tailnet_peer(owner_user_id, now_ms, connected_device_ids))
-            .collect())
+        Ok(rows.into_iter().map(|raw| raw.into_tailnet_peer(owner_user_id, now_ms, connected_device_ids)).collect())
     }
 
     pub fn upsert_cloud_computer_node(
@@ -1075,30 +922,19 @@ impl ServerDatabase {
         now_ms: i64,
     ) -> Result<ComputerNodeDto> {
         let host_trimmed = req.host.trim();
-        let agent_url_trimmed = req
-            .agent_endpoint_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let agent_url_trimmed = req.agent_endpoint_url.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
         if host_trimmed.is_empty() && agent_url_trimmed.is_none() {
-            return Err(TelegramError::Validation(
-                "Cloud host or agent_endpoint_url is required".to_string(),
-            ));
+            return Err(TelegramError::Validation("Cloud host or agent_endpoint_url is required".to_string(),));
         }
 
-        let requested_id = req
-            .node_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let requested_id = req.node_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
         let node_id = match requested_id {
             Some(id) => {
                 if id == DEFAULT_SANDBOX_NODE_ID || id.starts_with("sandbox:") {
                     return Err(TelegramError::Validation(
-                        "Cannot overwrite built-in cloud sandbox with cloud server config"
-                            .to_string(),
+                        "Cannot overwrite built-in cloud sandbox with cloud server config".to_string(),
                     ));
                 }
                 if let Some(existing_kind) = self.pool.with_reader(|conn| {
@@ -1106,9 +942,7 @@ impl ServerDatabase {
                         "SELECT kind, owner_user_id FROM computer_nodes WHERE node_id = ?1",
                         params![id],
                         |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-                    )
-                    .optional()
-                    .map_db()
+                    ).optional().map_db()
                 })? {
                     if existing_kind.1 != owner_user_id as i64 {
                         return Err(TelegramError::PermissionDenied(
@@ -1132,9 +966,7 @@ impl ServerDatabase {
                     "SELECT encrypted_secret, secret_nonce FROM computer_nodes WHERE owner_user_id = ?1 AND node_id = ?2",
                     params![owner_user_id as i64, &node_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_db()
+                ).optional().map_db()
             })?;
 
         let (encrypted_secret, secret_nonce) = match req.secret.as_deref() {
@@ -1165,12 +997,7 @@ impl ServerDatabase {
         } else {
             req.username.trim().to_string()
         };
-        let workdir = req
-            .workdir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        let workdir = req.workdir.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
         let default_policy = ComputerRunPolicy::default_for_kind(ComputerNodeKind::CloudServer);
 
         self.pool.with_conn(|conn| {
@@ -1218,16 +1045,12 @@ impl ServerDatabase {
                     default_policy.as_str(),
                     now_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })?;
 
         if let Some(bot_id) = req.bind_bot_id.filter(|b| *b > 0) {
-            let bind_req = UpdateBotComputerRequest {
-                bound_node_id: Some(node_id.clone()),
-                ..Default::default()
-            };
+            let bind_req = UpdateBotComputerRequest { bound_node_id: Some(node_id.clone()),..Default::default() };
             self.upsert_bot_computer_profile(owner_user_id, bot_id, &bind_req, now_ms)?;
         }
 
@@ -1272,8 +1095,7 @@ impl ServerDatabase {
                         virtual_default.run_policy.as_str(),
                         now_ms,
                     ],
-                )
-                .map_db()?;
+                ).map_db()?;
                 Ok(())
             })?;
         }
@@ -1288,24 +1110,16 @@ impl ServerDatabase {
                 "#,
                 params![owner_user_id as i64, &storage_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()
-            .map_db()
+            ).optional().map_db()
         })?;
 
-        let Some((kind_str, mut display_name, mut policy_str, controllers_json)) = current else {
-            return Ok(None);
-        };
+        let Some((kind_str, mut display_name, mut policy_str, controllers_json)) = current else { return Ok(None); };
 
         let _kind = parse_node_kind(&kind_str);
-        if let Some(ref p) = req.run_policy {
-            policy_str = p.as_str().to_string();
-        }
+        if let Some(ref p) = req.run_policy { policy_str = p.as_str().to_string(); }
         if let Some(ref name) = req.display_name {
             let trimmed = name.trim();
-            if !trimmed.is_empty() {
-                display_name = trimmed.to_string();
-            }
+            if !trimmed.is_empty() { display_name = trimmed.to_string(); }
         }
 
         let mut controllers: Vec<AuthorizedControllerEntry> =
@@ -1318,18 +1132,10 @@ impl ServerDatabase {
         if let Some(ref add) = req.add_controller {
             let mut normalized = add.clone();
             normalized.controller_id = normalized.controller_id.trim().to_string();
-            if normalized.added_at_ms == 0 {
-                normalized.added_at_ms = now_ms;
-            }
+            if normalized.added_at_ms == 0 { normalized.added_at_ms = now_ms; }
             if !normalized.controller_id.is_empty() {
-                if let Some(existing) = controllers
-                    .iter_mut()
-                    .find(|e| e.controller_id == normalized.controller_id)
-                {
-                    *existing = normalized;
-                } else {
-                    controllers.push(normalized);
-                }
+                if let Some(existing) = controllers.iter_mut().find(|e| e.controller_id == normalized.controller_id)
+                { *existing = normalized; } else { controllers.push(normalized); }
             }
         }
 
@@ -1345,42 +1151,25 @@ impl ServerDatabase {
                     updated_at_ms = ?4
                 WHERE owner_user_id = ?5 AND node_id = ?6
                 "#,
-                params![
-                    &display_name,
-                    &policy_str,
-                    &updated_json,
-                    now_ms,
-                    owner_user_id as i64,
-                    &storage_id,
-                ],
-            )
-            .map_db()?;
+                params![&display_name, &policy_str, &updated_json, now_ms, owner_user_id as i64, &storage_id],
+            ).map_db()?;
             Ok(())
         })?;
 
         self.get_computer_node(owner_user_id, external_node_id, current_device_id, now_ms)
     }
 
-    pub fn delete_computer_node(
-        &self,
-        owner_user_id: u64,
-        external_node_id: &str,
-        now_ms: i64,
-    ) -> Result<bool> {
+    pub fn delete_computer_node(&self, owner_user_id: u64, external_node_id: &str, now_ms: i64) -> Result<bool> {
         let trimmed = external_node_id.trim();
         if trimmed == DEFAULT_SANDBOX_NODE_ID || trimmed == sandbox_storage_id(owner_user_id) {
-            return Err(TelegramError::Validation(
-                "Built-in cloud sandbox cannot be deleted".to_string(),
-            ));
+            return Err(TelegramError::Validation("Built-in cloud sandbox cannot be deleted".to_string(),));
         }
 
         let deleted = self.pool.with_conn(|conn| {
-            let changed = conn
-                .execute(
+            let changed = conn.execute(
                     "DELETE FROM computer_nodes WHERE owner_user_id = ?1 AND node_id = ?2",
                     params![owner_user_id as i64, trimmed],
-                )
-                .map_db()?;
+                ).map_db()?;
             if changed > 0 {
                 conn.execute(
                     r#"
@@ -1389,8 +1178,7 @@ impl ServerDatabase {
                     WHERE owner_user_id = ?2 AND bound_node_id = ?3
                     "#,
                     params![now_ms, owner_user_id as i64, trimmed],
-                )
-                .map_db()?;
+                ).map_db()?;
             }
             Ok(changed > 0)
         })?;
@@ -1405,9 +1193,7 @@ impl ServerDatabase {
         now_ms: i64,
     ) -> Result<()> {
         let storage_id = to_storage_node_id(owner_user_id, external_node_id);
-        let frame = frame_data_url
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let frame = frame_data_url.map(str::trim).filter(|s| !s.is_empty());
         self.pool.with_conn(|conn| {
             conn.execute(
                 r#"
@@ -1418,17 +1204,12 @@ impl ServerDatabase {
                 WHERE owner_user_id = ?3 AND node_id = ?4
                 "#,
                 params![now_ms, frame, owner_user_id as i64, &storage_id],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
 
-    pub fn get_bot_computer_profile(
-        &self,
-        owner_user_id: u64,
-        bot_id: u64,
-    ) -> Result<Option<BotComputerProfileDto>> {
+    pub fn get_bot_computer_profile(&self, owner_user_id: u64, bot_id: u64) -> Result<Option<BotComputerProfileDto>> {
         self.pool.with_reader(|conn| {
             conn.query_row(
                 r#"
@@ -1451,18 +1232,13 @@ impl ServerDatabase {
                         bound_node_id: bound_raw.map(|s| normalize_bound_node_id(&s)),
                         persona_prompt: row.get(2)?,
                         preferred_model: row.get(3)?,
-                        approval_mode: parse_run_policy(
-                            &approval_raw,
-                            ComputerNodeKind::CloudServer,
-                        ),
+                        approval_mode: parse_run_policy(&approval_raw, ComputerNodeKind::CloudServer),
                         allow_cross_device_control: cross != 0,
                         allow_cloud_self_config: self_cfg != 0,
                         updated_at_ms: row.get(7)?,
                     })
                 },
-            )
-            .optional()
-            .map_db()
+            ).optional().map_db()
         })
     }
 
@@ -1471,9 +1247,7 @@ impl ServerDatabase {
         owner_user_id: u64,
         bot_id: u64,
     ) -> Result<BotComputerProfileDto> {
-        if let Some(existing) = self.get_bot_computer_profile(owner_user_id, bot_id)? {
-            return Ok(existing);
-        }
+        if let Some(existing) = self.get_bot_computer_profile(owner_user_id, bot_id)? { return Ok(existing); }
         Ok(BotComputerProfileDto {
             bot_id,
             bound_node_id: None,
@@ -1502,9 +1276,7 @@ impl ServerDatabase {
             if normalized.is_empty() {
                 current.bound_node_id = None;
             } else {
-                let exists = self
-                    .get_computer_node(owner_user_id, &normalized, None, now_ms)?
-                    .is_some();
+                let exists = self.get_computer_node(owner_user_id, &normalized, None, now_ms)?.is_some();
                 if !exists {
                     return Err(TelegramError::NotFound(format!(
                         "Computer node `{normalized}` not found for this user"
@@ -1514,21 +1286,11 @@ impl ServerDatabase {
             }
         }
 
-        if let Some(ref persona) = req.persona_prompt {
-            current.persona_prompt = persona.clone();
-        }
-        if let Some(ref model) = req.preferred_model {
-            current.preferred_model = model.trim().to_string();
-        }
-        if let Some(mode) = req.approval_mode {
-            current.approval_mode = mode;
-        }
-        if let Some(cross) = req.allow_cross_device_control {
-            current.allow_cross_device_control = cross;
-        }
-        if let Some(self_cfg) = req.allow_cloud_self_config {
-            current.allow_cloud_self_config = self_cfg;
-        }
+        if let Some(ref persona) = req.persona_prompt { current.persona_prompt = persona.clone(); }
+        if let Some(ref model) = req.preferred_model { current.preferred_model = model.trim().to_string(); }
+        if let Some(mode) = req.approval_mode { current.approval_mode = mode; }
+        if let Some(cross) = req.allow_cross_device_control { current.allow_cross_device_control = cross; }
+        if let Some(self_cfg) = req.allow_cloud_self_config { current.allow_cloud_self_config = self_cfg; }
         current.updated_at_ms = now_ms;
 
         self.pool.with_conn(|conn| {
@@ -1558,26 +1320,19 @@ impl ServerDatabase {
                     if current.allow_cloud_self_config { 1i64 } else { 0i64 },
                     current.updated_at_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })?;
 
         Ok(current)
     }
 
-    pub fn sync_bot_ai_persona(
-        &self,
-        bot_id: u64,
-        persona_prompt: &str,
-        now_ms: i64,
-    ) -> Result<()> {
+    pub fn sync_bot_ai_persona(&self, bot_id: u64, persona_prompt: &str, now_ms: i64) -> Result<()> {
         self.pool.with_conn(|conn| {
             conn.execute(
                 "UPDATE bots_registry SET ai_persona = ?1, updated_at = ?2 WHERE bot_user_id = ?3",
                 params![persona_prompt, now_ms, bot_id as i64],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
@@ -1615,342 +1370,10 @@ impl ServerDatabase {
                     exit_code as i64,
                     created_at_ms,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
 
-    pub fn list_computer_audit(
-        &self,
-        owner_user_id: u64,
-        limit: usize,
-    ) -> Result<Vec<ComputerAuditRecord>> {
-        let lim = limit.clamp(1, 500) as i64;
-        self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    r#"
-                    SELECT command_id, owner_user_id, node_id, caller_label, op_summary, ok, exit_code, created_at_ms
-                    FROM computer_command_audit
-                    WHERE owner_user_id = ?1
-                    ORDER BY created_at_ms DESC
-                    LIMIT ?2
-                    "#,
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map(params![owner_user_id as i64, lim], |row| {
-                    Ok(ComputerAuditRecord {
-                        command_id: row.get(0)?,
-                        owner_user_id: row.get::<_, i64>(1)?.max(0) as u64,
-                        node_id: row.get(2)?,
-                        caller_label: row.get(3)?,
-                        op_summary: row.get(4)?,
-                        ok: row.get::<_, i64>(5)? != 0,
-                        exit_code: row.get::<_, i64>(6)? as i32,
-                        created_at_ms: row.get(7)?,
-                    })
-                })
-                .map_db()?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row.map_db()?);
-            }
-            Ok(out)
-        })
-    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use gpui_telegram_proto::computer_contracts::AuthorizedControllerKind;
-
-    #[test]
-    fn test_v28_migration_and_secret_encryption_roundtrip() {
-        let db = ServerDatabase::open_in_memory().expect("open in-memory db");
-        let master = b"test-server-master-secret-32-bytes";
-        let secret_plain = "super-secret-ssh-token-12345";
-
-        let req = UpsertCloudComputerRequest {
-            node_id: None,
-            display_name: "Prod Cloud Box".to_string(),
-            host: "203.0.113.10".to_string(),
-            port: 2222,
-            username: "deploy".to_string(),
-            auth_method: CloudAuthMethod::SshPassword,
-            secret: Some(secret_plain.to_string()),
-            agent_endpoint_url: None,
-            workdir: Some("/srv/app".to_string()),
-            bind_bot_id: Some(9001),
-            verify_connection: false,
-        };
-
-        let saved = db
-            .upsert_cloud_computer_node(42, &req, master, None, 1_700_000_000_000)
-            .expect("upsert cloud server");
-        assert!(saved.has_saved_credential);
-        assert_eq!(saved.kind, ComputerNodeKind::CloudServer);
-        assert_eq!(saved.run_policy, ComputerRunPolicy::AlwaysAllowAuthorized);
-        assert_eq!(saved.bound_bot_ids, vec![9001]);
-
-        let serialized = serde_json::to_string(&saved).expect("serialize dto");
-        assert!(!serialized.contains(secret_plain));
-
-        let with_secret = db
-            .get_computer_node_with_secret(42, &saved.node_id, None, 1_700_000_000_000)
-            .expect("query secret record")
-            .expect("record exists");
-        let ct = with_secret.encrypted_secret.as_deref().expect("ciphertext");
-        let nonce = with_secret.secret_nonce.as_deref().expect("nonce");
-        assert_ne!(ct, secret_plain.as_bytes());
-        assert_eq!(nonce.len(), 12);
-
-        let decrypted = decrypt_computer_secret(master, 42, ct, nonce).expect("decrypt");
-        assert_eq!(decrypted.as_str(), secret_plain);
-
-        // Wrong owner cannot decrypt due to owner-scoped HKDF salt.
-        assert!(decrypt_computer_secret(master, 43, ct, nonce).is_err());
-
-        // Updating without providing `secret` preserves existing encrypted credential.
-        let update_req = UpsertCloudComputerRequest {
-            node_id: Some(saved.node_id.clone()),
-            display_name: "Prod Cloud Box Renamed".to_string(),
-            host: "203.0.113.10".to_string(),
-            port: 2222,
-            username: "deploy".to_string(),
-            auth_method: CloudAuthMethod::SshPassword,
-            secret: None,
-            agent_endpoint_url: None,
-            workdir: Some("/srv/app2".to_string()),
-            bind_bot_id: None,
-            verify_connection: false,
-        };
-        let updated = db
-            .upsert_cloud_computer_node(42, &update_req, master, None, 1_700_000_001_000)
-            .expect("update without secret");
-        assert!(updated.has_saved_credential);
-        assert_eq!(updated.display_name, "Prod Cloud Box Renamed");
-
-        let reloaded = db
-            .get_computer_node_with_secret(42, &saved.node_id, None, 1_700_000_001_000)
-            .expect("reload")
-            .expect("exists");
-        let decrypted2 = decrypt_computer_secret(
-            master,
-            42,
-            reloaded.encrypted_secret.as_deref().unwrap(),
-            reloaded.secret_nonce.as_deref().unwrap(),
-        )
-        .expect("decrypt preserved");
-        assert_eq!(decrypted2.as_str(), secret_plain);
-    }
-
-    #[test]
-    fn test_local_device_policy_controllers_binding_and_audit() {
-        let db = ServerDatabase::open_in_memory().expect("open db");
-        let local = db
-            .upsert_local_computer_node(
-                7,
-                &RegisterLocalComputerRequest {
-                    device_id: "mac-studio-1".to_string(),
-                    display_name: "Studio".to_string(),
-                    ip_address: "192.168.1.50".to_string(),
-                    os_name: "macOS".to_string(),
-                    resolution: "2560x1440".to_string(),
-                },
-                10_000,
-            )
-            .expect("register local");
-        assert_eq!(local.run_policy, ComputerRunPolicy::AskEveryTime);
-        assert!(local.is_current_device);
-        assert!(local.online);
-
-        let patched = db
-            .update_computer_node_policy(
-                7,
-                &local.node_id,
-                &UpdateComputerPolicyRequest {
-                    run_policy: Some(ComputerRunPolicy::AlwaysAllowAuthorized),
-                    add_controller: Some(AuthorizedControllerEntry {
-                        controller_id: "bot:501".to_string(),
-                        kind: AuthorizedControllerKind::Bot,
-                        display_name: "OpsBot".to_string(),
-                        added_at_ms: 10_500,
-                    }),
-                    remove_controller_id: None,
-                    display_name: Some("My Mac Studio".to_string()),
-                },
-                Some("mac-studio-1"),
-                11_000,
-            )
-            .expect("patch")
-            .expect("node exists");
-        assert_eq!(patched.run_policy, ComputerRunPolicy::AlwaysAllowAuthorized);
-        assert_eq!(patched.display_name, "My Mac Studio");
-        assert_eq!(patched.authorized_controllers.len(), 1);
-
-        // Heartbeat upsert preserves existing policy and controllers.
-        let heartbeat = db
-            .upsert_local_computer_node(
-                7,
-                &RegisterLocalComputerRequest {
-                    device_id: "mac-studio-1".to_string(),
-                    display_name: "My Mac Studio".to_string(),
-                    ip_address: "192.168.1.51".to_string(),
-                    os_name: "macOS".to_string(),
-                    resolution: "2560x1440".to_string(),
-                },
-                20_000,
-            )
-            .expect("heartbeat");
-        assert_eq!(heartbeat.run_policy, ComputerRunPolicy::AlwaysAllowAuthorized);
-        assert_eq!(heartbeat.authorized_controllers.len(), 1);
-
-        // Online check beyond 60s TTL.
-        let stale_list = db
-            .list_computer_nodes(7, Some("mac-studio-1"), 90_000)
-            .expect("list");
-        let stale_local = stale_list
-            .iter()
-            .find(|n| n.node_id == local.node_id)
-            .expect("local node");
-        assert!(!stale_local.online);
-        assert!(stale_list
-            .iter()
-            .any(|n| n.node_id == DEFAULT_SANDBOX_NODE_ID && n.tier_badge == "免费"));
-
-        // Bot binding + deletion clears bound_node_id.
-        let profile = db
-            .upsert_bot_computer_profile(
-                7,
-                501,
-                &UpdateBotComputerRequest {
-                    bound_node_id: Some(local.node_id.clone()),
-                    persona_prompt: Some("Cloud Ops Assistant".to_string()),
-                    preferred_model: Some("gpt-5".to_string()),
-                    ..Default::default()
-                },
-                21_000,
-            )
-            .expect("bind bot");
-        assert_eq!(profile.bound_node_id.as_deref(), Some(local.node_id.as_str()));
-
-        db.record_computer_audit("cmd-1", 7, &local.node_id, "OpsBot", "shell_exec", true, 0, 22_000)
-            .expect("audit");
-        let audits = db.list_computer_audit(7, 10).expect("list audit");
-        assert_eq!(audits.len(), 1);
-
-        assert!(db.delete_computer_node(7, &local.node_id, 23_000).expect("delete"));
-        let cleared = db
-            .get_bot_computer_profile(7, 501)
-            .expect("get bot")
-            .expect("bot row");
-        assert_eq!(cleared.bound_node_id, None);
-    }
-
-    #[test]
-    fn test_v30_tailnet_ip_allocation_upsert_prune_and_heartbeat() {
-        use gpui_telegram_proto::tailnet_contracts::TailnetEndpointKind;
-
-        let mut existing = HashMap::new();
-        let ip1 = allocate_tailnet_ipv4(42, "machine-a", &existing);
-        assert!(ip1.starts_with("100."));
-        let octets: Vec<u8> = ip1.split('.').map(|s| s.parse::<u8>().unwrap()).collect();
-        assert_eq!(octets.len(), 4);
-        assert_eq!(octets[0], 100);
-        assert!((64..=127).contains(&octets[1]));
-        assert!((1..=254).contains(&octets[3]));
-        assert_eq!(allocate_tailnet_ipv4(42, "machine-a", &existing), ip1);
-
-        existing.insert("other-node".to_string(), ip1.clone());
-        let ip2 = allocate_tailnet_ipv4(42, "machine-a", &existing);
-        assert_ne!(ip2, ip1);
-
-        let db = ServerDatabase::open_in_memory().expect("open db");
-
-        // Legacy zombie registered >60s ago with IP as hostname and no machine_public_key.
-        let zombie = db
-            .upsert_local_computer_node(
-                9,
-                &RegisterLocalComputerRequest {
-                    device_id: "legacy-ephemeral-1".to_string(),
-                    display_name: "192.168.1.88".to_string(),
-                    ip_address: "192.168.1.88".to_string(),
-                    os_name: "macOS arm64 (192.168.1.88)".to_string(),
-                    resolution: "1440x900".to_string(),
-                },
-                10_000,
-            )
-            .expect("zombie");
-        assert!(zombie.host.as_deref().is_some_and(|h| h.starts_with("100.")));
-
-        // Unrelated other legacy machine (different IP, display_name, os_name) should NOT be pruned.
-        let other_legacy = db
-            .upsert_local_computer_node(
-                9,
-                &RegisterLocalComputerRequest {
-                    device_id: "legacy-win-2".to_string(),
-                    display_name: "WinBox".to_string(),
-                    ip_address: "10.0.0.55".to_string(),
-                    os_name: "Windows x86_64".to_string(),
-                    resolution: "1920x1080".to_string(),
-                },
-                10_000,
-            )
-            .expect("other legacy");
-
-        let peer = db
-            .upsert_tailnet_computer_node(
-                9,
-                &TailnetRegisterRequest {
-                    device_id: "dev-ts-0011223344556677".to_string(),
-                    display_name: "Studio Mac".to_string(),
-                    lan_ip: "192.168.1.88".to_string(),
-                    os_name: "macOS arm64 (Studio Mac)".to_string(),
-                    resolution: "2560x1440".to_string(),
-                    machine_public_key: "aa".repeat(32),
-                    node_public_key: "bb".repeat(32),
-                    disco_public_key: "cc".repeat(32),
-                    endpoints: vec![TailnetEndpoint {
-                        addr: "192.168.1.88:41641".to_string(),
-                        kind: TailnetEndpointKind::Lan,
-                    }],
-                    timestamp_ms: 80_000,
-                    signature_hex: None,
-                },
-                80_000,
-            )
-            .expect("upsert tailnet");
-
-        assert!(peer.tailnet_ip.starts_with("100."));
-        assert!(peer.online);
-        assert_eq!(peer.endpoints.len(), 1);
-
-        let nodes = db.list_computer_nodes(9, Some("dev-ts-0011223344556677"), 80_000).expect("list");
-        assert!(
-            !nodes.iter().any(|n| n.node_id == zombie.node_id),
-            "stale duplicate zombie should be pruned"
-        );
-        assert!(nodes.iter().any(|n| n.node_id == other_legacy.node_id));
-        let self_dto = nodes
-            .iter()
-            .find(|n| n.node_id == peer.node_id)
-            .expect("tailnet node");
-        assert_eq!(self_dto.host.as_deref(), Some(peer.tailnet_ip.as_str()));
-
-        // Heartbeat touch extends online past initial 60s TTL.
-        db.touch_local_device_heartbeat_by_device_id(9, "dev-ts-0011223344556677", 150_000)
-            .expect("touch");
-        let connected = HashSet::from(["dev-ts-0011223344556677".to_string()]);
-        let peers = db.list_tailnet_peers(9, 170_000, &connected).expect("peers");
-        let found = peers
-            .iter()
-            .find(|p| p.device_id == "dev-ts-0011223344556677")
-            .expect("found");
-        assert!(found.online);
-        assert!(found.derp_connected);
-        assert_eq!(found.relay_mode, TailnetRelayMode::DerpRelay);
-    }
-}

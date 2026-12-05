@@ -124,35 +124,3 @@ impl LayoutSelection {
         self.current = TextSelection::EMPTY;
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_sub_group_selection_lifecycle() {
-        let mut sel = TextSelection::EMPTY;
-        assert!(!LayoutSelection::is_sub_group_selection(sel));
-
-        // Add item 2
-        sel = LayoutSelection::add_group_item_selection(sel, 2);
-        assert!(LayoutSelection::is_sub_group_selection(sel));
-        assert!(LayoutSelection::is_group_item_selection(sel, 2));
-        assert!(!LayoutSelection::is_group_item_selection(sel, 0));
-        assert_eq!(LayoutSelection::first_group_item_index(sel), Some(2));
-
-        // Add item 0
-        sel = LayoutSelection::add_group_item_selection(sel, 0);
-        assert!(LayoutSelection::is_group_item_selection(sel, 0));
-        assert!(LayoutSelection::is_group_item_selection(sel, 2));
-        assert_eq!(LayoutSelection::first_group_item_index(sel), Some(0));
-
-        // Remove item 2
-        sel = LayoutSelection::remove_group_item_selection(sel, 2);
-        assert!(!LayoutSelection::is_group_item_selection(sel, 2));
-        assert!(LayoutSelection::is_group_item_selection(sel, 0));
-
-        // Full selection is not a sub-group selection
-        assert!(!LayoutSelection::is_sub_group_selection(FULL_SELECTION));
-    }
-}

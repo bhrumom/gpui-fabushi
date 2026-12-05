@@ -4,7 +4,7 @@
 use std::f64::consts::{PI, TAU};
 use std::sync::LazyLock;
 
-use openbot_contracts::{BloubShape, EngineShapeId};
+use crate::contracts::{BloubShape, EngineShapeId};
 
 /// Canonical radial unit scale (`scale = 100.0`).
 pub const RAYON: f64 = 100.0;

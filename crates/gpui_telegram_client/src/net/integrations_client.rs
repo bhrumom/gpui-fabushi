@@ -30,9 +30,7 @@ fn build_no_redirect_client(
     timeout: Duration,
     proxy: Option<&ClientProxyConfig>,
 ) -> Result<reqwest::Client, ApiWireError> {
-    let mut builder = reqwest::Client::builder()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none());
+    let mut builder = reqwest::Client::builder().timeout(timeout).redirect(reqwest::redirect::Policy::none());
     match proxy {
         Some(cfg) if !cfg.is_direct() => match cfg.to_reqwest_proxy() {
             Ok(Some(p)) => builder = builder.proxy(p),
@@ -93,9 +91,7 @@ impl PriorityApiTransport {
     fn resolve_client(&self, proxy: Option<ClientProxyConfig>) -> Result<reqwest::Client, ApiWireError> {
         if let Some((cached_proxy, client)) = self.cached_client.read().as_ref()
             && *cached_proxy == proxy
-        {
-            return Ok(client.clone());
-        }
+        { return Ok(client.clone()); }
         let built = build_no_redirect_client(self.timeout, proxy.as_ref())?;
         *self.cached_client.write() = Some((proxy, built.clone()));
         Ok(built)
@@ -116,32 +112,24 @@ impl PriorityApiTransport {
         let dispatcher = self.dispatcher.clone();
         let (lane, method) = (spec.lane, spec.method);
 
-        let outcome = http
-            .run_on_tokio(async move {
+        let outcome = http.run_on_tokio(async move {
                 let _permit = dispatcher.acquire(lane).await;
                 let mut req = client.request(method, &url).header("X-Device-Id", device_id).header(ACCEPT, accept);
                 if let Some(ref t) = bearer { req = req.bearer_auth(t); }
                 if let Some(ref org) = org_id { req = req.header(HEADER_OPENCODE_ORG_ID, org); }
                 if let Some(ref val) = json_body { req = req.json(val); }
-                let resp = match req.send().await {
-                    Ok(r) => r,
-                    Err(e) => return Ok(Err(map_reqwest_error(e))),
-                };
+                let resp = match req.send().await { Ok(r) => r, Err(e) => return Ok(Err(map_reqwest_error(e))), };
                 let status = resp.status().as_u16();
                 let content_type = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(ToOwned::to_owned);
                 let location = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()).map(ToOwned::to_owned);
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 let retry_after_ms = resp.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|r| parse_retry_after_ms(r, now_ms));
-                let body = match resp.text().await {
-                    Ok(t) => t,
-                    Err(e) => return Ok(Err(map_reqwest_error(e))),
-                };
+                let body = match resp.text().await { Ok(t) => t, Err(e) => return Ok(Err(map_reqwest_error(e))), };
                 if let Some(err) = classify_and_build_error(status, content_type.as_deref(), &body, location.as_deref(), retry_after_ms) {
                     return Ok(Err(err));
                 }
                 Ok(Ok((status, body)))
-            })
-            .await;
+            }).await;
 
         match outcome {
             Ok(inner) => inner,
@@ -326,12 +314,8 @@ pub struct ConnectKeyRequest {
 
 impl fmt::Debug for ConnectKeyRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ConnectKeyRequest")
-            .field("key", &"[REDACTED]")
-            .field("method_id", &self.method_id)
-            .field("label", &self.label)
-            .field("activate", &self.activate)
-            .finish()
+        f.debug_struct("ConnectKeyRequest").field("key", &"[REDACTED]").field("method_id", &self.method_id)
+            .field("label", &self.label).field("activate", &self.activate).finish()
     }
 }
 
@@ -444,21 +428,13 @@ impl fmt::Debug for CredentialValueDto {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::OAuth { expires_at_ms, client_id, email, account_id, dpop_key_pkcs8_b64, .. } => f
-                .debug_struct("CredentialValueDto::OAuth")
-                .field("access_token", &"[REDACTED]")
-                .field("refresh_token", &"[REDACTED]")
-                .field("expires_at_ms", expires_at_ms)
-                .field("client_id", client_id)
-                .field("email", email)
-                .field("account_id", account_id)
-                .field("has_dpop_key", &dpop_key_pkcs8_b64.is_some())
-                .finish(),
+                .debug_struct("CredentialValueDto::OAuth").field("access_token", &"[REDACTED]")
+                .field("refresh_token", &"[REDACTED]").field("expires_at_ms", expires_at_ms)
+                .field("client_id", client_id).field("email", email).field("account_id", account_id)
+                .field("has_dpop_key", &dpop_key_pkcs8_b64.is_some()).finish(),
             Self::Key { .. } => f.debug_struct("CredentialValueDto::Key").field("api_key", &"[REDACTED]").finish(),
-            Self::External { method_id, settings } => f
-                .debug_struct("CredentialValueDto::External")
-                .field("method_id", method_id)
-                .field("settings", settings)
-                .finish(),
+            Self::External { method_id, settings } => f.debug_struct("CredentialValueDto::External")
+                .field("method_id", method_id).field("settings", settings).finish(),
         }
     }
 }
@@ -568,10 +544,8 @@ pub struct IntegrationsClient {
 
 impl fmt::Debug for IntegrationsClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IntegrationsClient")
-            .field("base_url", &self.http.base_url)
-            .field("has_token", &self.token.is_some())
-            .field("use_v2_aliases", &self.use_v2_aliases)
+        f.debug_struct("IntegrationsClient").field("base_url", &self.http.base_url)
+            .field("has_token", &self.token.is_some()).field("use_v2_aliases", &self.use_v2_aliases)
             .field("dispatcher", self.transport.dispatcher())
             .finish()
     }
@@ -597,7 +571,6 @@ impl IntegrationsClient {
     }
 
     pub fn with_token(mut self, token: impl Into<String>) -> Self { self.token = Some(token.into()); self }
-    pub fn with_v2_aliases(mut self, use_v2_aliases: bool) -> Self { self.use_v2_aliases = use_v2_aliases; self }
     pub fn with_dispatcher(mut self, dispatcher: PriorityLaneDispatcher) -> Self { self.transport = self.transport.with_dispatcher(dispatcher); self }
     pub fn with_max_concurrent_requests(self, max_concurrent: usize) -> Self { self.with_dispatcher(PriorityLaneDispatcher::new(max_concurrent)) }
     pub fn with_timeout(mut self, timeout: Duration) -> Self { self.transport = self.transport.with_timeout(timeout); self }

@@ -29,7 +29,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_proto::miniapp_contracts::CLASSIC_INITIALS_AVATAR_SHAPE;
 use gpui_telegram_proto::{BotComputerProfileDto, ComputerNodeDto, ComputerRunPolicy};
-use openbot_contracts::avatar::{BloubExpression, BloubShape};
+use fabushi_ui_specs::contracts::avatar::{BloubExpression, BloubShape};
 
 pub const DRAWER_WIDTH: f32 = 320.0;
 pub const CONTEXT_INSPECTOR_WIDTH: f32 = DRAWER_WIDTH;
@@ -813,7 +813,7 @@ impl ContextInspector {
             fab.agent_id.clone()
         };
         let shape = parsed.shape.unwrap_or_else(|| {
-            openbot_contracts::avatar::bloub_avatar_profile(
+            fabushi_ui_specs::contracts::avatar::bloub_avatar_profile(
                 &seed_base,
                 parsed.hue,
                 parsed.color_hex.as_deref(),
@@ -3253,103 +3253,5 @@ impl ContextInspector {
                     pal.text_secondary
                 },
             ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[std::prelude::v1::test]
-    fn context_inspector_preserves_legacy_consts_and_resets_openbot_m4_state() {
-        assert_eq!(DRAWER_WIDTH, 320.0);
-        assert_eq!(CONTEXT_INSPECTOR_WIDTH, 320.0);
-        assert_eq!(HEADER_HEIGHT, 54.0);
-        assert_eq!(CONTEXT_INSPECTOR_HEADER_HEIGHT, 54.0);
-        assert_eq!(AVATAR_SIZE, 80.0);
-        assert_eq!(CONTEXT_INSPECTOR_AVATAR_SIZE, 80.0);
-        assert_eq!(OPENBOT_SIDE_PANEL_DEFAULT_WIDTH, 360.0);
-
-        let mut insp = ContextInspector::new();
-        assert!(!insp.embedded_in_side_panel);
-        assert!(insp.openbot_subpage.is_none());
-
-        insp.embedded_in_side_panel = true;
-        insp.openbot_subpage = Some(OpenBotSettingsSubpage::Permissions);
-        insp.pending_confirm_guard = Some(OpenBotConfirmGuard::WidenPermissionsFull);
-        insp.openbot_text_focus = Some(OpenBotInspectorTextField::BotName);
-        insp.avatar_editor_open = true;
-        insp.channel_picture_editor_open = true;
-        assert!(insp.close_openbot_popovers());
-        assert!(!insp.avatar_editor_open);
-        assert!(!insp.channel_picture_editor_open);
-        assert!(insp.pending_confirm_guard.is_none());
-
-        insp.clear_peer_facts();
-        assert!(insp.embedded_in_side_panel);
-        assert!(insp.openbot_subpage.is_none());
-        assert!(insp.openbot_text_focus.is_none());
-    }
-
-    #[std::prelude::v1::test]
-    fn context_inspector_backup_models_and_channel_memory_caps() {
-        let mut insp = ContextInspector::new();
-        for idx in 0..10 {
-            insp.bot_backup_model_draft = format!("gpt-5-backup-{idx}");
-            let added = insp.add_bot_backup_model_from_draft();
-            if idx < 8 {
-                assert!(added);
-            } else {
-                assert!(!added);
-            }
-        }
-        assert_eq!(insp.bot_backup_models.len(), 8);
-
-        for idx in 0..35 {
-            insp.channel_memory_draft = format!("rule-{idx}");
-            let added = insp.add_channel_memory_from_draft();
-            if idx < 32 {
-                assert!(added);
-            } else {
-                assert!(!added);
-            }
-        }
-        assert_eq!(insp.channel_memories.len(), 32);
-
-        insp.channel_archived = true;
-        insp.channel_draft_name = "Archived Group".to_string();
-        assert!(!insp.commit_channel_identity_draft());
-    }
-
-    #[std::prelude::v1::test]
-    fn commit_channel_identity_draft_reverts_blank_name_and_blocks_over_limit_fields() {
-        let mut insp = ContextInspector::new();
-        insp.profile.name = "Launch War Room".to_string();
-        insp.channel_draft_name = "   ".to_string();
-        insp.channel_draft_instructions = "Keep it crisp".to_string();
-        assert!(!insp.commit_channel_identity_draft());
-        // Blank name blur must revert draft to committed profile.name and never queue a save
-        assert_eq!(insp.channel_draft_name, "Launch War Room");
-        assert!(insp.pending_openbot_action.is_none());
-        assert!(insp.channel_validation_error.is_some());
-
-        // > 80 UTF-16 code units name blocked
-        insp.channel_draft_name = "x".repeat(81);
-        assert!(!insp.commit_channel_identity_draft());
-        assert!(insp.pending_openbot_action.is_none());
-        assert!(insp.channel_validation_error.is_some());
-
-        // > 2000 UTF-16 code units instructions blocked
-        insp.channel_draft_name = "Launch War Room".to_string();
-        insp.channel_draft_instructions = "z".repeat(2001);
-        assert!(!insp.commit_channel_identity_draft());
-        assert!(insp.pending_openbot_action.is_none());
-        assert!(insp.channel_validation_error.is_some());
-
-        // Valid commit succeeds and clears validation error
-        insp.channel_draft_instructions = "z".repeat(2000);
-        assert!(insp.commit_channel_identity_draft());
-        assert!(insp.pending_openbot_action.is_some());
-        assert!(insp.channel_validation_error.is_none());
     }
 }

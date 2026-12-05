@@ -47,12 +47,12 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
-use openbot_contracts::avatar::{
+use crate::contracts::avatar::{
     AvatarHue, AvatarMood, AvatarStyle, BloubExpression, BloubParametricState, BloubShape,
     PlushState, avatar_mood_presentation, avatar_style_for_seed, bloub_avatar_profile,
     is_avatar_color, nearest_avatar_hue, plush_mood_presentation, working_cycle_for_seed,
 };
-use openbot_contracts::channels::ChannelMember;
+use crate::contracts::channels::ChannelMember;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

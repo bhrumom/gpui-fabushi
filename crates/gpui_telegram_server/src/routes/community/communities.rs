@@ -38,9 +38,7 @@ pub async fn list_communities(
     match state.db.pool().with_reader(|conn| {
         ops::list_communities_conn(conn, Some(&auth.actor_id), query.category.as_deref(), limit)
     }) {
-        Ok(communities) => {
-            (StatusCode::OK, Json(ListCommunitiesResponse { communities })).into_response()
-        }
+        Ok(communities) => { (StatusCode::OK, Json(ListCommunitiesResponse { communities })).into_response() }
         Err(e) => map_community_err(e),
     }
 }
@@ -50,19 +48,12 @@ pub async fn create_community(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateCommunityRequest>,
 ) -> Response {
-    let media_refs: Vec<&str> = [req.banner_media_id.as_deref(), req.icon_media_id.as_deref()]
-        .into_iter()
-        .flatten()
+    let media_refs: Vec<&str> = [req.banner_media_id.as_deref(), req.icon_media_id.as_deref()].into_iter().flatten()
         .collect();
-    if let Err(resp) = validate_community_media_access_for_auth(&state, &auth, &media_refs) {
-        return resp;
-    }
+    if let Err(resp) = validate_community_media_access_for_auth(&state, &auth, &media_refs) { return resp; }
 
     let now_ms = Utc::now().timestamp_millis();
-    match state
-        .db
-        .pool()
-        .with_transaction(|tx| ops::create_community_tx(tx, &auth.actor_id, &req, now_ms))
+    match state.db.pool().with_transaction(|tx| ops::create_community_tx(tx, &auth.actor_id, &req, now_ms))
     {
         Ok(created) => {
             broadcast_community_event(
@@ -101,43 +92,28 @@ pub async fn get_community(
         community.pinned_post_ids = pinned_posts.iter().map(|p| p.post_id.clone()).collect();
 
         let mod_ids: Vec<String> = {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     "SELECT actor_id FROM community_memberships
                      WHERE community_id = ?1 AND role IN ('owner', 'mod', 'bot_mod')
                      ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'mod' THEN 1 ELSE 2 END, joined_at_ms ASC",
-                )
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![community.community_id], |r| r.get::<_, String>(0))
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
+            let rows = stmt.query_map(params![community.community_id], |r| r.get::<_, String>(0))
                 .map_err(|e| TelegramError::Database(e.to_string()))?;
             let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| TelegramError::Database(e.to_string()))?);
-            }
+            for r in rows { out.push(r.map_err(|e| TelegramError::Database(e.to_string()))?); }
             out
         };
         let mut moderators = Vec::with_capacity(mod_ids.len());
         for mid in mod_ids {
-            if let Some(actor) = ops::get_actor_conn(conn, &mid, Some(&auth.actor_id))? {
-                moderators.push(actor);
-            }
+            if let Some(actor) = ops::get_actor_conn(conn, &mid, Some(&auth.actor_id))? { moderators.push(actor); }
         }
 
         let wiki_revisions = ops::list_wiki_revisions_conn(conn, &community.community_id, 20)?;
 
-        Ok(CommunityDetailResponse {
-            community,
-            pinned_posts,
-            moderators,
-            wiki_revisions,
-        })
+        Ok(CommunityDetailResponse { community, pinned_posts, moderators, wiki_revisions, })
     });
 
-    match res {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        Err(e) => map_community_err(e),
-    }
+    match res { Ok(resp) => (StatusCode::OK, Json(resp)).into_response(), Err(e) => map_community_err(e), }
 }
 
 pub async fn update_community(
@@ -146,23 +122,13 @@ pub async fn update_community(
     Path(slug): Path<String>,
     Json(req): Json<UpdateCommunityRequest>,
 ) -> Response {
-    let media_refs: Vec<&str> = [req.banner_media_id.as_deref(), req.icon_media_id.as_deref()]
-        .into_iter()
-        .flatten()
+    let media_refs: Vec<&str> = [req.banner_media_id.as_deref(), req.icon_media_id.as_deref()].into_iter().flatten()
         .collect();
-    if let Err(resp) = validate_community_media_access_for_auth(&state, &auth, &media_refs) {
-        return resp;
-    }
+    if let Err(resp) = validate_community_media_access_for_auth(&state, &auth, &media_refs) { return resp; }
 
     let now_ms = Utc::now().timestamp_millis();
-    match state
-        .db
-        .pool()
-        .with_transaction(|tx| ops::update_community_tx(tx, &slug, &auth.actor_id, &req, now_ms))
-    {
-        Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
-        Err(e) => map_community_err(e),
-    }
+    match state.db.pool().with_transaction(|tx| ops::update_community_tx(tx, &slug, &auth.actor_id, &req, now_ms))
+    { Ok(updated) => (StatusCode::OK, Json(updated)).into_response(), Err(e) => map_community_err(e), }
 }
 
 pub async fn join_community(
@@ -171,10 +137,7 @@ pub async fn join_community(
     Path(slug): Path<String>,
 ) -> Response {
     let now_ms = Utc::now().timestamp_millis();
-    match state
-        .db
-        .pool()
-        .with_transaction(|tx| ops::join_community_tx(tx, &slug, &auth.actor_id, now_ms))
+    match state.db.pool().with_transaction(|tx| ops::join_community_tx(tx, &slug, &auth.actor_id, now_ms))
     {
         Ok(comm) => (
             StatusCode::OK,
@@ -184,8 +147,7 @@ pub async fn join_community(
                 member_count: comm.member_count,
                 viewer_role: comm.viewer_role,
             }),
-        )
-            .into_response(),
+        ).into_response(),
         Err(e) => map_community_err(e),
     }
 }
@@ -195,10 +157,7 @@ pub async fn leave_community(
     State(state): State<Arc<AppState>>,
     Path(slug): Path<String>,
 ) -> Response {
-    match state
-        .db
-        .pool()
-        .with_transaction(|tx| ops::leave_community_tx(tx, &slug, &auth.actor_id))
+    match state.db.pool().with_transaction(|tx| ops::leave_community_tx(tx, &slug, &auth.actor_id))
     {
         Ok(comm) => (
             StatusCode::OK,
@@ -208,8 +167,7 @@ pub async fn leave_community(
                 member_count: comm.member_count,
                 viewer_role: comm.viewer_role,
             }),
-        )
-            .into_response(),
+        ).into_response(),
         Err(e) => map_community_err(e),
     }
 }
@@ -252,11 +210,7 @@ pub async fn get_mod_queue(
     Path(slug): Path<String>,
     Query(query): Query<ModQueueQuery>,
 ) -> Response {
-    let status = query
-        .status
-        .as_deref()
-        .map(str::trim)
-        .and_then(ModQueueStatus::parse);
+    let status = query.status.as_deref().map(str::trim).and_then(ModQueueStatus::parse);
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let res = state.db.pool().with_reader(|conn| {
         let comm = ops::get_community_conn(conn, &slug, Some(&auth.actor_id))?
@@ -285,9 +239,7 @@ pub async fn apply_mod_action(
     req.target_kind = target_kind.clone();
     let now_ms = Utc::now().timestamp_millis();
     let res = state.db.pool().with_transaction(|tx| {
-        if target_kind == "post" {
-            ensure_post_mod_target_allowed_conn(tx, &req.target_id)?;
-        }
+        if target_kind == "post" { ensure_post_mod_target_allowed_conn(tx, &req.target_id)?; }
         ops::apply_mod_action_tx(tx, &slug, &auth.actor_id, &req, now_ms)
     });
 
@@ -297,13 +249,9 @@ pub async fn apply_mod_action(
                 match req.action {
                     ModActionKind::Remove => delete_post_in_search(&state, &req.target_id),
                     ModActionKind::Approve | ModActionKind::SetPostFlair => {
-                        if let Ok(Some(post)) = state
-                            .db
-                            .pool()
+                        if let Ok(Some(post)) = state.db.pool()
                             .with_reader(|conn| ops::get_post_conn(conn, &req.target_id, None))
-                        {
-                            sync_post_in_search(&state, &post);
-                        }
+                        { sync_post_in_search(&state, &post); }
                     }
                     _ => {}
                 }
@@ -315,8 +263,7 @@ pub async fn apply_mod_action(
                 &target_kind,
                 &req.target_id,
                 req.reason.as_deref(),
-            )
-            .await;
+            ).await;
             broadcast_community_event(
                 &state,
                 "mod_action",
@@ -349,12 +296,6 @@ pub async fn get_mod_logs(
     Query(query): Query<ModLogsQuery>,
 ) -> Response {
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    match state
-        .db
-        .pool()
-        .with_reader(|conn| ops::list_mod_logs_conn(conn, &slug, limit))
-    {
-        Ok(logs) => (StatusCode::OK, Json(ModLogsResponse { logs })).into_response(),
-        Err(e) => map_community_err(e),
-    }
+    match state.db.pool().with_reader(|conn| ops::list_mod_logs_conn(conn, &slug, limit))
+    { Ok(logs) => (StatusCode::OK, Json(ModLogsResponse { logs })).into_response(), Err(e) => map_community_err(e), }
 }

@@ -9,9 +9,7 @@ use sha2::{Digest, Sha256};
 
 pub const AUTOMATION_APP_SCHEMA_VERSION_V1: u32 = 1;
 
-fn default_true() -> bool {
-    true
-}
+fn default_true() -> bool { true }
 
 /// Wire-compatible summary mirror of `bot_browser::script_app::ScriptParameter`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -43,13 +41,7 @@ pub struct PublishAutomationAppRequest {
 }
 
 impl Default for PublishAutomationAppRequest {
-    fn default() -> Self {
-        Self {
-            manifest: serde_json::Value::Null,
-            is_published: true,
-            changelog: None,
-        }
-    }
+    fn default() -> Self { Self { manifest: serde_json::Value::Null, is_published: true, changelog: None, } }
 }
 
 /// Catalog summary item returned in `GET /api/v1/automation-apps`.
@@ -252,13 +244,3 @@ pub struct RecordAutomationRunResponse {
     pub last_run_at_ms: i64,
 }
 
-/// Computes lowercase hex SHA-256 of canonical manifest JSON bytes.
-pub fn compute_automation_manifest_sha256(manifest_json: &str) -> String {
-    let digest = Sha256::digest(manifest_json.as_bytes());
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
-}

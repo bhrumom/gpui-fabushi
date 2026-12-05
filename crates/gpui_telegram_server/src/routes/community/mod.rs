@@ -24,9 +24,7 @@ use chrono::Utc;
 use gpui_telegram_community::CommunitySearchIndexer;
 use gpui_telegram_core::error::TelegramError;
 use gpui_telegram_core::types::UserId;
-use gpui_telegram_proto::community_contracts::{
-    CommunityActorDto, CommunityPostDto, CreatePostRequest, PostStatus,
-};
+use gpui_telegram_proto::community_contracts::{ CommunityActorDto, CommunityPostDto, CreatePostRequest, PostStatus, };
 use gpui_telegram_proto::sync::UpdateEvent;
 use gpui_telegram_proto::ws::WsServerFrame;
 use serde_json::Value;
@@ -53,134 +51,64 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         // Identities & Actors
         .route("/api/v1/community/identities", get(actors::get_identities))
-        .route(
-            "/api/v1/community/identities/human",
-            post(actors::register_human_identity),
-        )
-        .route(
-            "/api/v1/community/identities/bot",
-            post(actors::register_bot_identity),
-        )
-        .route(
+        .route("/api/v1/community/identities/human", post(actors::register_human_identity),)
+        .route("/api/v1/community/identities/bot", post(actors::register_bot_identity),).route(
             "/api/v1/community/actors/{handle_or_id}",
             get(actors::get_actor_profile).patch(actors::patch_actor_profile),
-        )
-        .route(
+        ).route(
             "/api/v1/community/actors/{actor_id}/follow",
             post(actors::follow_actor).delete(actors::unfollow_actor),
-        )
-        .route(
+        ).route(
             "/api/v1/community/mutes-blocks",
-            get(actors::list_mutes_blocks)
-                .post(actors::set_mute_block)
-                .delete(actors::delete_mute_block),
+            get(actors::list_mutes_blocks).post(actors::set_mute_block).delete(actors::delete_mute_block),
         )
         // Feed, Algorithm Preferences & Signals
         .route("/api/v1/community/feed", get(feed::get_feed))
-        .route(
-            "/api/v1/community/algo-prefs",
-            get(feed::get_algo_prefs).put(feed::put_algo_prefs),
-        )
+        .route("/api/v1/community/algo-prefs", get(feed::get_algo_prefs).put(feed::put_algo_prefs),)
         .route("/api/v1/community/signals", post(feed::record_signal))
         // Posts & Interactions
-        .route("/api/v1/community/posts", post(posts::create_post))
-        .route(
+        .route("/api/v1/community/posts", post(posts::create_post)).route(
             "/api/v1/community/posts/{post_id}",
-            get(posts::get_post)
-                .patch(posts::update_post)
-                .delete(posts::delete_post),
-        )
-        .route("/api/v1/community/posts/{post_id}/vote", post(posts::vote_post))
+            get(posts::get_post).patch(posts::update_post).delete(posts::delete_post),
+        ).route("/api/v1/community/posts/{post_id}/vote", post(posts::vote_post))
         .route("/api/v1/community/posts/{post_id}/like", post(posts::like_post))
-        .route(
-            "/api/v1/community/posts/{post_id}/repost",
-            post(posts::repost_post),
-        )
-        .route(
-            "/api/v1/community/posts/{post_id}/bookmark",
-            post(posts::bookmark_post),
-        )
-        .route(
-            "/api/v1/community/posts/{post_id}/poll-vote",
-            post(posts::poll_vote_post),
-        )
-        .route(
-            "/api/v1/community/posts/{post_id}/award",
-            post(posts::award_post),
-        )
-        .route(
-            "/api/v1/community/posts/{post_id}/summon-bot",
-            post(posts::summon_bot_on_post),
-        )
+        .route("/api/v1/community/posts/{post_id}/repost", post(posts::repost_post),)
+        .route("/api/v1/community/posts/{post_id}/bookmark", post(posts::bookmark_post),)
+        .route("/api/v1/community/posts/{post_id}/poll-vote", post(posts::poll_vote_post),)
+        .route("/api/v1/community/posts/{post_id}/award", post(posts::award_post),)
+        .route("/api/v1/community/posts/{post_id}/summon-bot", post(posts::summon_bot_on_post),)
         // Comments
         .route(
             "/api/v1/community/posts/{post_id}/comments",
             get(comments::list_comments).post(comments::create_comment),
-        )
-        .route(
+        ).route(
             "/api/v1/community/comments/{comment_id}",
             patch(comments::update_comment).delete(comments::delete_comment),
-        )
-        .route(
-            "/api/v1/community/comments/{comment_id}/vote",
-            post(comments::vote_comment),
-        )
-        .route(
-            "/api/v1/community/comments/{comment_id}/like",
-            post(comments::like_comment),
-        )
-        .route(
-            "/api/v1/community/comments/{comment_id}/award",
-            post(comments::award_comment),
-        )
+        ).route("/api/v1/community/comments/{comment_id}/vote", post(comments::vote_comment),)
+        .route("/api/v1/community/comments/{comment_id}/like", post(comments::like_comment),)
+        .route("/api/v1/community/comments/{comment_id}/award", post(comments::award_comment),)
         // Communities, Wiki & Moderation
         .route(
             "/api/v1/community/communities",
             get(communities::list_communities).post(communities::create_community),
-        )
-        .route(
+        ).route(
             "/api/v1/community/communities/{slug}",
             get(communities::get_community).patch(communities::update_community),
-        )
-        .route(
+        ).route(
             "/api/v1/community/communities/{slug}/join",
             post(communities::join_community).delete(communities::leave_community),
-        )
-        .route(
-            "/api/v1/community/communities/{slug}/wiki",
-            put(communities::update_community_wiki),
-        )
-        .route(
-            "/api/v1/community/communities/{slug}/mod-queue",
-            get(communities::get_mod_queue),
-        )
-        .route(
-            "/api/v1/community/communities/{slug}/mod-actions",
-            post(communities::apply_mod_action),
-        )
-        .route(
-            "/api/v1/community/communities/{slug}/mod-logs",
-            get(communities::get_mod_logs),
-        )
+        ).route("/api/v1/community/communities/{slug}/wiki", put(communities::update_community_wiki),)
+        .route("/api/v1/community/communities/{slug}/mod-queue", get(communities::get_mod_queue),)
+        .route("/api/v1/community/communities/{slug}/mod-actions", post(communities::apply_mod_action),)
+        .route("/api/v1/community/communities/{slug}/mod-logs", get(communities::get_mod_logs),)
         // Lists, Trending, Search & Notifications
-        .route(
-            "/api/v1/community/lists",
-            get(lists_search::list_lists).post(lists_search::create_list),
-        )
-        .route(
+        .route("/api/v1/community/lists", get(lists_search::list_lists).post(lists_search::create_list),).route(
             "/api/v1/community/lists/{list_id}",
             patch(lists_search::update_list).delete(lists_search::delete_list),
-        )
-        .route("/api/v1/community/trending", get(lists_search::get_trending))
+        ).route("/api/v1/community/trending", get(lists_search::get_trending))
         .route("/api/v1/community/search", get(lists_search::search_community))
-        .route(
-            "/api/v1/community/notifications",
-            get(lists_search::list_notifications),
-        )
-        .route(
-            "/api/v1/community/notifications/read",
-            post(lists_search::mark_notifications_read),
-        )
+        .route("/api/v1/community/notifications", get(lists_search::list_notifications),)
+        .route("/api/v1/community/notifications/read", post(lists_search::mark_notifications_read),)
 }
 
 /// Maps `TelegramError` to community HTTP status codes while preserving the canonical JSON envelope.
@@ -192,9 +120,7 @@ pub fn map_community_err(err: TelegramError) -> Response {
                 || lower.contains("already taken")
                 || lower.contains("unique constraint failed")
                 || lower.contains("nonce conflict")
-            {
-                return err_resp(StatusCode::CONFLICT, "conflict", m);
-            }
+            { return err_resp(StatusCode::CONFLICT, "conflict", m); }
             if lower.contains("poll is closed") || lower.contains("cannot edit a deleted") {
                 return err_resp(StatusCode::GONE, "gone", m);
             }
@@ -271,11 +197,7 @@ pub fn delete_post_in_search(state: &AppState, post_id: &str) {
 /// Collects all `media_id`s referenced by a post and all of its X thread parts.
 pub fn collect_post_media_ids(req: &CreatePostRequest) -> Vec<&str> {
     let mut ids: Vec<&str> = req.media.iter().map(|m| m.media_id.as_str()).collect();
-    for part in &req.thread_parts {
-        for m in &part.media {
-            ids.push(m.media_id.as_str());
-        }
-    }
+    for part in &req.thread_parts { for m in &part.media { ids.push(m.media_id.as_str()); } }
     ids
 }
 
@@ -287,27 +209,17 @@ pub fn authorized_media_user_ids_for_actor(
     session_user_id: Option<UserId>,
 ) -> Vec<UserId> {
     let mut ids = Vec::with_capacity(3);
-    let mut push = |uid: UserId| {
-        if uid.0 > 0 && !ids.contains(&uid) {
-            ids.push(uid);
-        }
-    };
-    if let Some(u) = session_user_id {
-        push(u);
-    }
+    let mut push = |uid: UserId| { if uid.0 > 0 && !ids.contains(&uid) { ids.push(uid); } };
+    if let Some(u) = session_user_id { push(u); }
     if let Some(linked) = actor.linked_user_id.filter(|&id| id > 0) {
         push(UserId(linked as u64));
         if actor.actor_kind.is_bot_like() || actor.actor_id.starts_with("b:") {
             if let Ok(Some(bot)) = db.get_bot_by_user_id(linked) {
-                if bot.owner_user_id > 0 {
-                    push(UserId(bot.owner_user_id as u64));
-                }
+                if bot.owner_user_id > 0 { push(UserId(bot.owner_user_id as u64)); }
             }
         }
     }
-    if let Some(owner) = actor.owner_user_id.filter(|&id| id > 0) {
-        push(UserId(owner as u64));
-    }
+    if let Some(owner) = actor.owner_user_id.filter(|&id| id > 0) { push(UserId(owner as u64)); }
     ids
 }
 
@@ -320,39 +232,18 @@ pub fn authorized_media_user_ids_for_auth(db: &ServerDatabase, auth: &ActorAuth)
     let mut ids = authorized_media_user_ids_for_actor(db, &auth.actor, session_uid);
     if let Some(ref bot) = auth.bot_record {
         for raw in [bot.bot_user_id, bot.owner_user_id] {
-            if raw > 0 {
-                let uid = UserId(raw as u64);
-                if !ids.contains(&uid) {
-                    ids.push(uid);
-                }
-            }
+            if raw > 0 { let uid = UserId(raw as u64); if !ids.contains(&uid) { ids.push(uid); } }
         }
     }
     ids
 }
 
 /// Computes authorized uploader `UserId`s for a Bot API caller (`[bot_user_id, owner_user_id]`).
-pub fn authorized_media_user_ids_for_bot(
-    bot: &BotRegistryRecord,
-    bot_actor: &CommunityActorDto,
-) -> Vec<UserId> {
+pub fn authorized_media_user_ids_for_bot(bot: &BotRegistryRecord, bot_actor: &CommunityActorDto) -> Vec<UserId> {
     let mut ids = Vec::with_capacity(2);
-    for raw in [
-        Some(bot.bot_user_id),
-        Some(bot.owner_user_id),
-        bot_actor.linked_user_id,
-        bot_actor.owner_user_id,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if raw > 0 {
-            let uid = UserId(raw as u64);
-            if !ids.contains(&uid) {
-                ids.push(uid);
-            }
-        }
-    }
+    for raw in [Some(bot.bot_user_id), Some(bot.owner_user_id), bot_actor.linked_user_id, bot_actor.owner_user_id]
+    .into_iter().flatten()
+    { if raw > 0 { let uid = UserId(raw as u64); if !ids.contains(&uid) { ids.push(uid); } } }
     ids
 }
 
@@ -368,12 +259,8 @@ pub fn validate_community_media_access_db(
 ) -> Result<(), TelegramError> {
     for raw_id in media_ids {
         let mid = raw_id.trim();
-        if mid.is_empty() {
-            continue;
-        }
-        let Some((_, uploader, chat_opt)) = db.get_media_file(mid)? else {
-            continue;
-        };
+        if mid.is_empty() { continue; }
+        let Some((_, uploader, chat_opt)) = db.get_media_file(mid)? else { continue; };
         if chat_opt.is_some() {
             return Err(TelegramError::PermissionDenied(
                 "Private chat media cannot be attached to public community content".into(),

@@ -624,13 +624,7 @@ async fn tool_delegate_task(args: Value, ctx: &HermesToolContext) -> HermesToolR
             max_depth,
             synthesized
         ),
-        Some(json!({
-            "count": all_outcomes.len(),
-            "depth": ctx.caller_depth + 1,
-            "max_depth": max_depth,
-            "max_concurrent": max_concurrent,
-            "outcomes": all_outcomes,
-        })),
+        Some(json!({"count": all_outcomes.len(), "depth": ctx.caller_depth + 1, "max_depth": max_depth, "max_concurrent": max_concurrent, "outcomes": all_outcomes, })),
     );
     if !all_ok {
         res.success = false;
@@ -780,11 +774,7 @@ async fn tool_cronjob_manage(args: Value, ctx: &HermesToolContext) -> HermesTool
             };
             if action == "preview" {
                 let summary = job.routine.preview_next_7_days(Utc::now());
-                let summary_json = serde_json::json!({
-                    "scheduled_fires_next_7_days": summary.scheduled_fires_next_7_days,
-                    "fires_on_weekend": summary.fires_on_weekend,
-                    "fires_overnight": summary.fires_overnight,
-                });
+                let summary_json = serde_json::json!({"scheduled_fires_next_7_days": summary.scheduled_fires_next_7_days, "fires_on_weekend": summary.fires_on_weekend, "fires_overnight": summary.fires_overnight, });
                 return HermesToolResult::ok(
                     "cronjob_manage",
                     serde_json::to_string_pretty(&summary_json).unwrap_or_default(),
@@ -1258,13 +1248,7 @@ async fn tool_clarify(args: Value, ctx: &HermesToolContext) -> HermesToolResult 
 
     let action = HermesUiAction {
         action_type: "clarify_prompt".into(),
-        payload: json!({
-            "prompt_id": prompt_id,
-            "question": question,
-            "options": options,
-            "allow_free_text": allow_free_text,
-            "multi_select": multi_select,
-        }),
+        payload: json!({"prompt_id": prompt_id, "question": question, "options": options, "allow_free_text": allow_free_text, "multi_select": multi_select, }),
     };
     ctx.emit_ui(&action);
     if let Some(bridge) = &ctx.state_bridge {
@@ -1282,13 +1266,7 @@ async fn tool_clarify(args: Value, ctx: &HermesToolContext) -> HermesToolResult 
     HermesToolResult::ok(
         "clarify",
         formatted,
-        Some(json!({
-            "prompt_id": prompt_id,
-            "question": question,
-            "options": options,
-            "allow_free_text": allow_free_text,
-            "multi_select": multi_select,
-        })),
+        Some(json!({"prompt_id": prompt_id, "question": question, "options": options, "allow_free_text": allow_free_text, "multi_select": multi_select, })),
     )
     .with_ui_action(action)
     .with_inline_buttons(buttons)
@@ -1307,10 +1285,7 @@ async fn tool_desktop_ui_inspect(ctx: &HermesToolContext) -> HermesToolResult {
     let Ok(store) = ctx.agentic_store.lock() else {
         return HermesToolResult::err("desktop_ui_inspect", "LocalAgenticStore lock poisoned");
     };
-    let payload = json!({
-        "desktop_state": store.desktop_state,
-        "recent_ui_actions": store.ui_action_log.iter().rev().take(10).collect::<Vec<_>>(),
-    });
+    let payload = json!({"desktop_state": store.desktop_state, "recent_ui_actions": store.ui_action_log.iter().rev().take(10).collect::<Vec<_>>(), });
     HermesToolResult::ok(
         "desktop_ui_inspect",
         serde_json::to_string_pretty(&payload).unwrap_or_default(),
@@ -1546,11 +1521,7 @@ async fn tool_computer_use(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     HermesToolResult::ok(
                         "computer_use",
                         msg,
-                        Some(json!({
-                            "generation": generation,
-                            "lease_id": lease.lease_id,
-                            "protocol_action": proto,
-                        })),
+                        Some(json!({"generation": generation, "lease_id": lease.lease_id, "protocol_action": proto, })),
                     )
                 }
                 Err(e) => HermesToolResult::err("computer_use", e.to_string()),
@@ -1583,11 +1554,7 @@ fn require_computer_provider_and_user(
 async fn tool_computer_list(ctx: &HermesToolContext) -> HermesToolResult {
     let Some(provider) = ctx.computer_provider.as_ref().map(Arc::clone) else {
         let lease = tool_computer_use(json!({ "action": "lease_status" }), ctx).await;
-        let payload = json!({
-            "fallback": "lease_status",
-            "computers": [],
-            "lease": lease.structured,
-        });
+        let payload = json!({"fallback": "lease_status", "computers": [], "lease": lease.structured, });
         return HermesToolResult::ok(
             "computer_list",
             format!("ComputerCloudProvider unavailable; fallback lease status: {}", lease.output),
@@ -1605,10 +1572,7 @@ async fn tool_computer_list(ctx: &HermesToolContext) -> HermesToolResult {
 
     match provider.list_computers(user_id, bot_id).await {
         Ok(nodes) => {
-            let payload = json!({
-                "count": nodes.len(),
-                "computers": nodes,
-            });
+            let payload = json!({"count": nodes.len(), "computers": nodes, });
             HermesToolResult::ok("computer_list", payload.to_string(), Some(payload))
         }
         Err(err) => HermesToolResult::err("computer_list", redact_cloud_secrets(&err.to_string())),
@@ -1635,11 +1599,7 @@ async fn tool_computer_bind(args: Value, ctx: &HermesToolContext) -> HermesToolR
 
     match provider.bind_bot_computer(user_id, bot_id, node_id).await {
         Ok(node) => {
-            let payload = json!({
-                "bound": true,
-                "bot_id": bot_id,
-                "node": node,
-            });
+            let payload = json!({"bound": true, "bot_id": bot_id, "node": node, });
             HermesToolResult::ok("computer_bind", payload.to_string(), Some(payload))
         }
         Err(err) => HermesToolResult::err("computer_bind", redact_cloud_secrets(&err.to_string())),
@@ -1785,16 +1745,7 @@ async fn tool_computer_configure_cloud(args: Value, ctx: &HermesToolContext) -> 
 
     match provider.configure_cloud_server(user_id, bot_id, cfg).await {
         Ok(node) => {
-            let payload = json!({
-                "node": node,
-                "node_id": node.node_id,
-                "display_name": node.display_name,
-                "host": node.host,
-                "online": node.online,
-                "bound_to_this_bot": node.bound_to_this_bot,
-                "run_policy": node.run_policy,
-                "secret_redacted": true,
-            });
+            let payload = json!({"node": node, "node_id": node.node_id, "display_name": node.display_name, "host": node.host, "online": node.online, "bound_to_this_bot": node.bound_to_this_bot, "run_policy": node.run_policy, "secret_redacted": true, });
             HermesToolResult::ok("computer_configure_cloud", payload.to_string(), Some(payload))
         }
         Err(err) => HermesToolResult::err(
@@ -2003,11 +1954,7 @@ fn exec_output_to_tool_result(tool_name: &str, out: AgentComputerExecOutput) -> 
         executed_by: out.executed_by,
     };
     let payload = serde_json::to_value(&safe_out).unwrap_or_else(|_| {
-        json!({
-            "node_id": safe_out.node_id,
-            "ok": safe_out.ok,
-            "exit_code": safe_out.exit_code,
-        })
+        json!({"node_id": safe_out.node_id, "ok": safe_out.ok, "exit_code": safe_out.exit_code, })
     });
 
     if safe_out.ok {
@@ -2067,13 +2014,7 @@ fn tool_voice_session(args: Value, ctx: &HermesToolContext) -> HermesToolResult 
             talk.generation,
             talk.buffered_chunks_count()
         ),
-        Some(json!({
-            "session_id": talk.session_id,
-            "state": talk.state,
-            "generation": talk.generation,
-            "signal_seq": talk.signal_seq,
-            "buffered_chunks": talk.buffered_chunks_count(),
-        })),
+        Some(json!({"session_id": talk.session_id, "state": talk.state, "generation": talk.generation, "signal_seq": talk.signal_seq, "buffered_chunks": talk.buffered_chunks_count(), })),
     )
 }
 
@@ -2374,17 +2315,7 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
             &reason,
         );
         let card_emitted = card_id.is_some();
-        let payload = json!({
-            "card_emitted": card_emitted,
-            "card_id": card_id,
-            "app_id": app_id,
-            "connector_id": connector_id,
-            "connector_name": connector_name,
-            "account_label": account_label,
-            "issue_kind": issue_kind.as_str(),
-            "error_code": error_code,
-            "reason": reason,
-        });
+        let payload = json!({"card_emitted": card_emitted, "card_id": card_id, "app_id": app_id, "connector_id": connector_id, "connector_name": connector_name, "account_label": account_label, "issue_kind": issue_kind.as_str(), "error_code": error_code, "reason": reason, });
         let msg = if card_emitted {
             format!(
                 "Popped up an interactive reconnect card for '{connector_name}' ({app_id}) in chat so the user can jump directly to the connector page or refresh authorization."
@@ -2438,12 +2369,7 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
                 HermesToolResult::ok(
                     "manage_connections",
                     serde_json::to_string(&list).unwrap_or_default(),
-                    Some(json!({
-                        "count": list.len(),
-                        "unhealthy_count": issues.len(),
-                        "issues": issues,
-                        "connections": list,
-                    })),
+                    Some(json!({"count": list.len(), "unhealthy_count": issues.len(), "issues": issues, "connections": list, })),
                 )
             }
             "diagnose" => {
@@ -2498,13 +2424,7 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
                 }
 
                 let healthy_count = matched.len().saturating_sub(issues.len());
-                let payload = json!({
-                    "total": matched.len(),
-                    "healthy_count": healthy_count,
-                    "unhealthy_count": issues.len(),
-                    "issues": issues,
-                    "connections": matched,
-                });
+                let payload = json!({"total": matched.len(), "healthy_count": healthy_count, "unhealthy_count": issues.len(), "issues": issues, "connections": matched, });
                 HermesToolResult::ok(
                     "manage_connections",
                     serde_json::to_string(&payload).unwrap_or_default(),
@@ -2701,12 +2621,7 @@ fn tool_reasoning(name: &str, args: Value) -> HermesToolResult {
         } else {
             format!("Reasoning concluded: {conclusion}")
         },
-        Some(json!({
-            "thought": thought,
-            "steps": steps,
-            "conclusion": conclusion,
-            "confidence": args.get("confidence").cloned().unwrap_or(Value::Null),
-        })),
+        Some(json!({"thought": thought, "steps": steps, "conclusion": conclusion, "confidence": args.get("confidence").cloned().unwrap_or(Value::Null), })),
     )
 }
 
@@ -2716,11 +2631,7 @@ fn tool_mcp_list_tools(ctx: &HermesToolContext) -> HermesToolResult {
     };
     let tools = reg.list_tools();
     let integrations = reg.list_integrations();
-    let payload = json!({
-        "count": tools.len(),
-        "integrations": integrations,
-        "tools": tools,
-    });
+    let payload = json!({"count": tools.len(), "integrations": integrations, "tools": tools, });
     HermesToolResult::ok(
         "mcp_list_tools",
         serde_json::to_string(&payload).unwrap_or_default(),
@@ -2852,13 +2763,7 @@ async fn tool_mcp_call(args: Value, ctx: &HermesToolContext) -> HermesToolResult
                             "MCP tool '{tool_name}' requires user approval in ToolPermissionDock (request_id={req_id}, proposed_rule='{proposed_allow_rule}')"
                         ),
                     );
-                    res.structured = Some(json!({
-                        "approval_required": true,
-                        "request_id": req_id,
-                        "tool_name": tool_name,
-                        "risk_level": format!("{assessed:?}"),
-                        "proposed_allow_rule": proposed_allow_rule,
-                    }));
+                    res.structured = Some(json!({"approval_required": true, "request_id": req_id, "tool_name": tool_name, "risk_level": format!("{assessed:?}"), "proposed_allow_rule": proposed_allow_rule, }));
                     return res;
                 }
             }
@@ -2877,11 +2782,7 @@ async fn tool_mcp_call(args: Value, ctx: &HermesToolContext) -> HermesToolResult
             relay
                 .request(
                     "mcp.callTool",
-                    json!({
-                        "name": tname,
-                        "arguments": call_args,
-                        "serverId": sid,
-                    }),
+                    json!({"name": tname, "arguments": call_args, "serverId": sid, }),
                 )
                 .map_err(|err| format!("MCP relay error calling '{tname}': {err:?}"))
         })
@@ -2970,22 +2871,7 @@ async fn tool_mcp_call(args: Value, ctx: &HermesToolContext) -> HermesToolResult
                     ));
                 }
                 let mut res = HermesToolResult::err("mcp_call", err_text);
-                res.structured = Some(json!({
-                    "connector_issue": {
-                        "app_id": app_id,
-                        "connector_id": connector_id,
-                        "connector_name": connector_name,
-                        "account_label": account_label,
-                        "issue_kind": issue.issue_kind.as_str(),
-                        "health_state": issue.health_state,
-                        "error_code": issue.error_code,
-                        "requires_reauth": issue.requires_reauth,
-                        "reason": e,
-                        "recovery_hint": issue.recovery_hint,
-                        "card_emitted": card_emitted,
-                        "card_id": card_id,
-                    }
-                }));
+                res.structured = Some(json!({"connector_issue": {"app_id": app_id, "connector_id": connector_id, "connector_name": connector_name, "account_label": account_label, "issue_kind": issue.issue_kind.as_str(), "health_state": issue.health_state, "error_code": issue.error_code, "requires_reauth": issue.requires_reauth, "reason": e, "recovery_hint": issue.recovery_hint, "card_emitted": card_emitted, "card_id": card_id, }}));
                 return res;
             }
             HermesToolResult::err("mcp_call", e)
@@ -3036,12 +2922,7 @@ async fn tool_group_workspace_list(args: Value, ctx: &HermesToolContext) -> Herm
     match bridge.list_keys(chat_id).await {
         Ok(entries) => {
             let keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
-            let payload = json!({
-                "chat_id": chat_id,
-                "count": entries.len(),
-                "keys": keys,
-                "entries": entries,
-            });
+            let payload = json!({"chat_id": chat_id, "count": entries.len(), "keys": keys, "entries": entries, });
             HermesToolResult::ok(
                 "group_workspace_list",
                 serde_json::to_string_pretty(&payload).unwrap_or_default(),
@@ -3074,11 +2955,7 @@ async fn tool_group_workspace_read(args: Value, ctx: &HermesToolContext) -> Herm
 
     match bridge.read_key(chat_id, key).await {
         Ok(Some(entry)) => {
-            let payload = json!({
-                "chat_id": chat_id,
-                "found": true,
-                "entry": entry,
-            });
+            let payload = json!({"chat_id": chat_id, "found": true, "entry": entry, });
             HermesToolResult::ok(
                 "group_workspace_read",
                 serde_json::to_string_pretty(&payload).unwrap_or_default(),
@@ -3086,12 +2963,7 @@ async fn tool_group_workspace_read(args: Value, ctx: &HermesToolContext) -> Herm
             )
         }
         Ok(None) => {
-            let payload = json!({
-                "chat_id": chat_id,
-                "key": key,
-                "found": false,
-                "entry": Value::Null,
-            });
+            let payload = json!({"chat_id": chat_id, "key": key, "found": false, "entry": Value::Null, });
             HermesToolResult::ok(
                 "group_workspace_read",
                 format!("Workspace key '{key}' not found in chat {chat_id}"),
@@ -3136,11 +3008,7 @@ async fn tool_group_workspace_write(args: Value, ctx: &HermesToolContext) -> Her
         .await
     {
         Ok((revision, entry)) => {
-            let payload = json!({
-                "chat_id": chat_id,
-                "revision": revision,
-                "entry": entry,
-            });
+            let payload = json!({"chat_id": chat_id, "revision": revision, "entry": entry, });
             HermesToolResult::ok(
                 "group_workspace_write",
                 format!("Wrote workspace key '{key}' (revision={revision})"),
@@ -3223,12 +3091,7 @@ async fn tool_memory(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
             HermesToolResult::ok(
                 "memory",
                 if rendered.is_empty() { "(empty)".into() } else { rendered.clone() },
-                Some(json!({
-                    "target": target,
-                    "chars": rendered.chars().count(),
-                    "limit": limit,
-                    "entries": entries,
-                })),
+                Some(json!({"target": target, "chars": rendered.chars().count(), "limit": limit, "entries": entries, })),
             )
         }
         "add" => {

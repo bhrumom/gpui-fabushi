@@ -201,12 +201,7 @@ async fn search_tavily(
     let client = build_pinned_no_redirect_client_for_url(url).await?;
     let resp = client
         .post(url)
-        .json(&json!({
-            "api_key": api_key,
-            "query": query,
-            "max_results": limit,
-            "search_depth": "basic"
-        }))
+        .json(&json!({"api_key": api_key, "query": query, "max_results": limit, "search_depth": "basic"}))
         .send()
         .await
         .map_err(|e| format!("Tavily request failed: {e}"))?;
@@ -527,102 +522,41 @@ pub(crate) async fn resolve_and_validate_public_http_url(
     Ok((parsed, host, resolved))
 }
 
+fn shared_safe_no_redirect_http_client() -> Result<reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(20))
+                .pool_idle_timeout(std::time::Duration::from_secs(30))
+                .tcp_keepalive(std::time::Duration::from_secs(15))
+                .user_agent("Fabushi/1.0")
+                .dns_resolver(std::sync::Arc::new(fabushi_harness::SafePublicDnsResolver))
+                .build()
+                .map_err(|e| format!("Failed building hardened HTTP client: {e}"))
+        })
+        .clone()
+}
+
 async fn build_pinned_no_redirect_client_for_url(raw_url: &str) -> Result<reqwest::Client, String> {
-    let (_parsed, host, addrs) = resolve_and_validate_public_http_url(raw_url).await?;
-    build_pinned_no_redirect_client(&host, &addrs)
-}
-
-fn build_pinned_no_redirect_client(
-    host: &str,
-    addrs: &[std::net::SocketAddr],
-) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(20))
-        .user_agent("gpui_telegram_hermes/1.0");
-    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
-    if !addrs.is_empty() && unbracketed.parse::<std::net::IpAddr>().is_err() {
-        builder = builder.resolve_to_addrs(unbracketed, addrs);
-    }
-    builder
-        .build()
-        .map_err(|e| format!("Failed building hardened HTTP client: {e}"))
-}
-
-async fn safe_http_get_with_validator<F, Fut>(
-    initial_url: &str,
-    max_redirects: usize,
-    max_body_bytes: usize,
-    mut validate_hop: F,
-) -> Result<(String, reqwest::StatusCode, Vec<u8>), String>
-where
-    F: FnMut(usize, String) -> Fut,
-    Fut: std::future::Future<
-        Output = Result<(reqwest::Url, String, Vec<std::net::SocketAddr>), String>,
-    >,
-{
-    let mut current_url = initial_url.trim().to_string();
-    for hop in 0..=max_redirects {
-        let (parsed_url, host, addrs) = validate_hop(hop, current_url.clone()).await?;
-        let client = build_pinned_no_redirect_client(&host, &addrs)?;
-        let mut resp = client
-            .get(parsed_url.clone())
-            .send()
-            .await
-            .map_err(|e| format!("HTTP fetch failed: {e}"))?;
-        let status = resp.status();
-        if status.is_redirection() {
-            if hop >= max_redirects {
-                return Err(format!(
-                    "Blocked HTTP fetch: exceeded maximum redirect limit ({max_redirects})"
-                ));
-            }
-            let location = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .ok_or_else(|| {
-                    format!("HTTP redirect ({status}) missing Location header")
-                })?
-                .to_str()
-                .map_err(|_| "HTTP redirect contained non-ASCII Location header".to_string())?;
-            let next_url = parsed_url
-                .join(location.trim())
-                .map_err(|e| format!("Invalid redirect Location '{location}': {e}"))?;
-            current_url = next_url.to_string();
-            continue;
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| format!("Failed reading body: {e}"))?
-        {
-            let remaining = max_body_bytes.saturating_sub(body.len());
-            if remaining == 0 {
-                break;
-            }
-            let take = chunk.len().min(remaining);
-            body.extend_from_slice(&chunk[..take]);
-            if body.len() >= max_body_bytes {
-                break;
-            }
-        }
-        return Ok((parsed_url.to_string(), status, body));
-    }
-    Err(format!(
-        "Blocked HTTP fetch: exceeded maximum redirect limit ({max_redirects})"
-    ))
+    let _ = resolve_and_validate_public_http_url(raw_url).await?;
+    shared_safe_no_redirect_http_client()
 }
 
 async fn safe_http_get_follow_public_redirects(
     initial_url: &str,
-    max_redirects: usize,
-    max_body_bytes: usize,
+    _max_redirects: usize,
+    _max_body_bytes: usize,
 ) -> Result<(String, reqwest::StatusCode, Vec<u8>), String> {
-    safe_http_get_with_validator(initial_url, max_redirects, max_body_bytes, |_hop, url| async move {
-        resolve_and_validate_public_http_url(&url).await
-    })
-    .await
+    let client = fabushi_harness::SafeHttpClient::default_pooled()
+        .map_err(|e| format!("Failed building SafeHttpClient: {e}"))?;
+    let resp = client
+        .get(initial_url)
+        .await
+        .map_err(|e| format!("Blocked/failed HTTP fetch: {e}"))?;
+    Ok((resp.final_url.to_string(), resp.status, resp.body))
 }
 
 async fn validate_browser_navigation_url(
@@ -778,12 +712,7 @@ async fn tool_web_extract(args: Value, _ctx: &HermesToolContext) -> HermesToolRe
     HermesToolResult::ok(
         "web_extract",
         output,
-        Some(json!({
-            "url": final_url,
-            "title": extracted.title,
-            "link_count": extracted.links.len(),
-            "injection_flagged": scan.flagged,
-        })),
+        Some(json!({"url": final_url, "title": extracted.title, "link_count": extracted.links.len(), "injection_flagged": scan.flagged, })),
     )
 }
 
@@ -3190,11 +3119,7 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 if submit {
                     let _ = backend.press_key("Enter").await;
                 }
-                Ok(json!({
-                    "ok": true,
-                    "chars_typed": text.chars().count(),
-                    "submitted": submit
-                }))
+                Ok(json!({"ok": true, "chars_typed": text.chars().count(), "submitted": submit}))
             }
         };
         let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -3531,12 +3456,7 @@ async fn tool_browser_screenshot(args: Value, ctx: &HermesToolContext) -> Hermes
     }
     summary.push(')');
 
-    let mut structured = json!({
-        "format": "png",
-        "byte_len": png_bytes.len(),
-        "output_path": out_path,
-        "coordinate_space": "css_pixels",
-    });
+    let mut structured = json!({"format": "png", "byte_len": png_bytes.len(), "output_path": out_path, "coordinate_space": "css_pixels", });
     if let Some((iw, ih)) = img_dims {
         structured["image_width"] = json!(iw);
         structured["image_height"] = json!(ih);
@@ -3905,13 +3825,7 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                                     max_text_chars: 1800,
                                     typed_text: None,
                                 },
-                                json!({
-                                    "ok": true,
-                                    "operation": "wait_for_condition",
-                                    "matched": true,
-                                    "duration_ms": elapsed_ms,
-                                    "url": obs.url,
-                                }),
+                                json!({"ok": true, "operation": "wait_for_condition", "matched": true, "duration_ms": elapsed_ms, "url": obs.url, }),
                             )
                             .await;
                             sess.emit_step_completed(
@@ -4665,13 +4579,7 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
         let step_ms = step_start.elapsed().as_millis() as u64;
         match step_res {
             Ok(detail) => {
-                step_logs.push(json!({
-                    "step": idx + 1,
-                    "action": step_desc,
-                    "ok": true,
-                    "detail": detail,
-                    "duration_ms": step_ms,
-                }));
+                step_logs.push(json!({"step": idx + 1, "action": step_desc, "ok": true, "detail": detail, "duration_ms": step_ms, }));
             }
             Err(err_msg) => {
                 step_logs.push(json!({
@@ -4840,17 +4748,7 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
         .await;
     }
 
-    let structured = json!({
-        "ok": stopped_reason.is_none() || completed > 0,
-        "completed": completed,
-        "total": actions.len(),
-        "duration_ms": total_ms,
-        "stopped_reason": stopped_reason,
-        "steps": step_logs,
-        "transient_events": all_events,
-        "url": final_url,
-        "title": final_title,
-    });
+    let structured = json!({"ok": stopped_reason.is_none() || completed > 0, "completed": completed, "total": actions.len(), "duration_ms": total_ms, "stopped_reason": stopped_reason, "steps": step_logs, "transient_events": all_events, "url": final_url, "title": final_title, });
     let res = HermesToolResult::ok("browser_batch", out.trim_end().to_string(), Some(structured));
     if let Some(ref gate_info) = gate_opt {
         attach_resumed_context(res, gate_info)
@@ -5205,11 +5103,7 @@ async fn tool_browser_request_takeover(args: Value, ctx: &HermesToolContext) -> 
 
     let ui_action = HermesUiAction {
         action_type: "browser_takeover_requested".to_string(),
-        payload: json!({
-            "session_id": sid,
-            "reason": reason,
-            "wait_for_finish": wait_for_finish,
-        }),
+        payload: json!({"session_id": sid, "reason": reason, "wait_for_finish": wait_for_finish, }),
     };
     ctx.emit_ui(&ui_action);
 
@@ -5529,12 +5423,7 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
                     return HermesToolResult::err("browser_upload_file", err);
                 }
             }
-            let structured = json!({
-                "ok": outcome.ok,
-                "operation": "upload_files",
-                "files": clean_names,
-                "duration_ms": elapsed_ms,
-            });
+            let structured = json!({"ok": outcome.ok, "operation": "upload_files", "files": clean_names, "duration_ms": elapsed_ms, });
             attach_resumed_context(
                 HermesToolResult::ok("browser_upload_file", summary, Some(structured)),
                 &gate_info,
@@ -5617,12 +5506,7 @@ async fn tool_read_reference_file(args: Value, ctx: &HermesToolContext) -> Herme
             HermesToolResult::ok(
                 "read_reference_file",
                 text,
-                Some(json!({
-                    "filename": clean_name,
-                    "bytes_read": slice.len(),
-                    "total_bytes": bytes.len(),
-                    "truncated": truncated,
-                })),
+                Some(json!({"filename": clean_name, "bytes_read": slice.len(), "total_bytes": bytes.len(), "truncated": truncated, })),
             )
         }
         Err(e) => HermesToolResult::err(
@@ -5793,12 +5677,7 @@ async fn tool_browser_health(args: Value, ctx: &HermesToolContext) -> HermesTool
     };
 
     let report = sess.health_report().await;
-    let payload = json!({
-        "session_id": target_sid,
-        "action": action,
-        "action_result": action_msg,
-        "health": report,
-    });
+    let payload = json!({"session_id": target_sid, "action": action, "action_result": action_msg, "health": report, });
     let mut output = if let Some(ref msg) = action_msg {
         format!(
             "[browser_health:{action}] {msg}\nstate={} healthy={} url={} frames={}",
@@ -5894,24 +5773,14 @@ async fn tool_distill_browser_script_app(args: Value, ctx: &HermesToolContext) -
                 };
                 let app_val = serde_json::to_value(&app).unwrap_or(Value::Null);
                 let save_res = bridge
-                    .skill_op(&json!({
-                        "action": "save_distilled_browser_script",
-                        "app": app_val,
-                    }))
+                    .skill_op(&json!({"action": "save_distilled_browser_script", "app": app_val, }))
                     .await;
                 let final_save_res = match save_res {
                     Ok(v) => Ok(v),
                     Err(err) if err.contains("Unknown skill action") => {
                         let req = super::skills::SkillsManager::build_distilled_browser_script_skill_request(&app);
                         bridge
-                            .skill_op(&json!({
-                                "action": "create",
-                                "name": req.name,
-                                "description": req.description,
-                                "body": req.body,
-                                "toolsets": req.toolsets,
-                                "tags": req.tags,
-                            }))
+                            .skill_op(&json!({"action": "create", "name": req.name, "description": req.description, "body": req.body, "toolsets": req.toolsets, "tags": req.tags, }))
                             .await
                     }
                     Err(err) => Err(err),
@@ -5929,13 +5798,7 @@ async fn tool_distill_browser_script_app(args: Value, ctx: &HermesToolContext) -
             let payload = serde_json::to_value(&app).unwrap_or(Value::Null);
             let ui_action = HermesUiAction {
                 action_type: "browser_script_distilled".to_string(),
-                payload: json!({
-                    "app_id": app.app_id,
-                    "slug": app.slug,
-                    "name": app.name,
-                    "step_count": app.steps.len(),
-                    "app": payload,
-                }),
+                payload: json!({"app_id": app.app_id, "slug": app.slug, "name": app.name, "step_count": app.steps.len(), "app": payload, }),
             };
             ctx.emit_ui(&ui_action);
             HermesToolResult::ok(
@@ -6347,12 +6210,7 @@ async fn tool_vault_fill(args: Value, ctx: &HermesToolContext) -> HermesToolResu
                         if meta.reuse_policy == ReusePolicy::ConfirmEveryTime {
                             let confirm_ui = HermesUiAction {
                                 action_type: "vault_reuse_confirm_card".to_string(),
-                                payload: json!({
-                                    "session_id": sess.session_id(),
-                                    "credential_id": meta.credential_id,
-                                    "origin": meta.origin,
-                                    "account_hint": meta.account_hint,
-                                }),
+                                payload: json!({"session_id": sess.session_id(), "credential_id": meta.credential_id, "origin": meta.origin, "account_hint": meta.account_hint, }),
                             };
                             ctx.emit_ui(&confirm_ui);
                             sess.request_takeover_and_wait(
@@ -7182,12 +7040,7 @@ async fn execute_openai_tts_request(
     let resp = http_client
         .post(endpoint_url)
         .bearer_auth(api_key)
-        .json(&json!({
-            "model": "gpt-4o-mini-tts",
-            "voice": voice,
-            "input": text,
-            "response_format": "wav"
-        }))
+        .json(&json!({"model": "gpt-4o-mini-tts", "voice": voice, "input": text, "response_format": "wav"}))
         .send()
         .await
         .map_err(|e| format!("TTS request failed: {e}"))?;
@@ -7324,12 +7177,7 @@ async fn execute_openai_image_gen_request(
     let resp = http_client
         .post(endpoint_url)
         .bearer_auth(api_key)
-        .json(&json!({
-            "model": "gpt-image-1",
-            "prompt": prompt,
-            "size": size,
-            "response_format": "b64_json"
-        }))
+        .json(&json!({"model": "gpt-image-1", "prompt": prompt, "size": size, "response_format": "b64_json"}))
         .send()
         .await
         .map_err(|e| format!("Image generation request failed: {e}"))?;
@@ -7733,15 +7581,7 @@ async fn tool_vision_analyze(args: Value, ctx: &HermesToolContext) -> HermesTool
         let data_url = format!("data:{mime};base64,{}", base64_encode(&bytes));
         (
             data_url,
-            json!({
-                "source": "binary",
-                "width": width,
-                "height": height,
-                "format": format,
-                "has_alpha": has_alpha,
-                "byte_len": bytes.len(),
-                "mime_type": mime,
-            }),
+            json!({"source": "binary", "width": width, "height": height, "format": format, "has_alpha": has_alpha, "byte_len": bytes.len(), "mime_type": mime, }),
         )
     };
 
@@ -8080,65 +7920,16 @@ fn maybe_write_asset(
     Some(resolved.display().to_string())
 }
 
-// ----------------------------------------------------------------------------
-// Pure-Rust Base64 Codec (zero external dependencies)
-// ----------------------------------------------------------------------------
-
 pub fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
-    }
-    out
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(input)
 }
 
 pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if clean.len() % 4 != 0 {
-        return Err("Invalid base64 length".into());
-    }
-    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
-    for chunk in clean.chunks(4) {
-        let mut vals = [0u8; 4];
-        let mut pad = 0usize;
-        for (idx, &ch) in chunk.iter().enumerate() {
-            if ch == b'=' {
-                pad += 1;
-                vals[idx] = 0;
-            } else {
-                vals[idx] = match ch {
-                    b'A'..=b'Z' => ch - b'A',
-                    b'a'..=b'z' => ch - b'a' + 26,
-                    b'0'..=b'9' => ch - b'0' + 52,
-                    b'+' => 62,
-                    b'/' => 63,
-                    _ => return Err(format!("Invalid base64 byte '{}'", ch as char)),
-                };
-            }
-        }
-        let n = ((vals[0] as u32) << 18)
-            | ((vals[1] as u32) << 12)
-            | ((vals[2] as u32) << 6)
-            | (vals[3] as u32);
-        out.push(((n >> 16) & 0xFF) as u8);
-        if pad < 2 {
-            out.push(((n >> 8) & 0xFF) as u8);
-        }
-        if pad < 1 {
-            out.push((n & 0xFF) as u8);
-        }
-    }
-    Ok(out)
+    use base64::Engine as _;
+    let clean: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(clean.as_bytes())
+        .map_err(|e| format!("Invalid base64: {e}"))
 }
 

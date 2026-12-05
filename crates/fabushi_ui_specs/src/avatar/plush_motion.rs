@@ -2,7 +2,7 @@
 
 use std::f64::consts::{PI, TAU};
 
-use openbot_contracts::avatar::{
+use crate::contracts::avatar::{
     BloubExpression, BloubParametricState, EngineShapeId, PlushState, PlushTransition,
 };
 use serde::{Deserialize, Serialize};

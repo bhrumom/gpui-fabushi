@@ -39,16 +39,9 @@ pub struct PersistentSessionStore {
 }
 
 impl PersistentSessionStore {
-    pub fn new(pool: SqlitePool) -> Self {
-        Self {
-            pool,
-            event_bus: Arc::new(RwLock::new(None)),
-        }
-    }
+    pub fn new(pool: SqlitePool) -> Self { Self { pool, event_bus: Arc::new(RwLock::new(None)), } }
 
-    pub fn set_event_bus(&self, bus: Arc<dyn CrossNodeEventBus>) {
-        *self.event_bus.write() = Some(bus);
-    }
+    pub fn set_event_bus(&self, bus: Arc<dyn CrossNodeEventBus>) { *self.event_bus.write() = Some(bus); }
 
     pub fn hash_token(secret: &str) -> String {
         let mut hasher = Sha256::new();
@@ -57,9 +50,7 @@ impl PersistentSessionStore {
     }
 
     fn compute_expires_at_ms(now_ms: i64, ttl_seconds: u64) -> i64 {
-        let ttl_ms = i64::try_from(ttl_seconds)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(1000);
+        let ttl_ms = i64::try_from(ttl_seconds).unwrap_or(i64::MAX).saturating_mul(1000);
         now_ms.saturating_add(ttl_ms)
     }
 
@@ -73,11 +64,7 @@ impl PersistentSessionStore {
         ttl_seconds: u64,
     ) -> Result<(SessionRecord, String)> {
         let session_id = format!("sess_{}", uuid::Uuid::new_v4().simple());
-        let raw_secret = format!(
-            "{}_{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
+        let raw_secret = format!("{}_{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         let raw_token = format!("{session_id}.{raw_secret}");
         let token_hash = Self::hash_token(&raw_secret);
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -115,10 +102,7 @@ impl PersistentSessionStore {
             Some((sid, secret)) if !sid.is_empty() && !secret.is_empty() && !secret.contains('.') => {
                 (sid.to_string(), Self::hash_token(secret))
             }
-            _ => (
-                format!("sess_{}", uuid::Uuid::new_v4().simple()),
-                Self::hash_token(token),
-            ),
+            _ => (format!("sess_{}", uuid::Uuid::new_v4().simple()), Self::hash_token(token),),
         };
         let now_ms = chrono::Utc::now().timestamp_millis();
         let expires_at_ms = Self::compute_expires_at_ms(now_ms, ttl_seconds);
@@ -167,8 +151,7 @@ impl PersistentSessionStore {
                     record.expires_at_ms,
                     record.revoked_at_ms,
                 ],
-            )
-            .map_err(|e| TelegramError::Database(format!("Failed to insert session: {e}")))?;
+            ).map_err(|e| TelegramError::Database(format!("Failed to insert session: {e}")))?;
             Ok(())
         })
     }
@@ -187,8 +170,7 @@ impl PersistentSessionStore {
         let now_ms = chrono::Utc::now().timestamp_millis();
 
         let row_opt = self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT
                         s.session_id, s.user_id, s.device_id, s.client_type, s.app_version,
@@ -200,15 +182,11 @@ impl PersistentSessionStore {
                     WHERE s.session_id = ?1
                     LIMIT 1
                     "#,
-                )
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
 
-            let mut rows = stmt
-                .query(rusqlite::params![session_id])
+            let mut rows = stmt.query(rusqlite::params![session_id])
                 .map_err(|e| TelegramError::Database(e.to_string()))?;
-            if let Some(row) = rows
-                .next()
-                .map_err(|e| TelegramError::Database(e.to_string()))?
+            if let Some(row) = rows.next().map_err(|e| TelegramError::Database(e.to_string()))?
             {
                 let session_id: String = row.get(0).map_err(|e| TelegramError::Database(e.to_string()))?;
                 let user_id: i64 = row.get(1).map_err(|e| TelegramError::Database(e.to_string()))?;
@@ -262,9 +240,7 @@ impl PersistentSessionStore {
             || record.revoked_at_ms.is_some()
             || now_ms >= record.expires_at_ms
             || fenced
-        {
-            return Ok(TokenVerifyOutcome::Rejected);
-        }
+        { return Ok(TokenVerifyOutcome::Rejected); }
 
         // Debounced asynchronous last_active_ms update (never blocks the hot read path on writer lock)
         if now_ms.saturating_sub(record.last_active_ms) >= LAST_ACTIVE_DEBOUNCE_MS {
@@ -303,15 +279,12 @@ impl PersistentSessionStore {
                 "SELECT user_id FROM sessions WHERE session_id = ?1",
                 rusqlite::params![session_id],
                 |row| row.get::<_, i64>(0),
-            ) {
-                affected_user_id = Some(uid as u64);
-            }
+            ) { affected_user_id = Some(uid as u64); }
 
             conn.execute(
                 "UPDATE sessions SET revoked_at_ms = ?1 WHERE session_id = ?2 AND revoked_at_ms IS NULL",
                 rusqlite::params![now_ms, session_id],
-            )
-            .map_err(|e| TelegramError::Database(format!("Failed to revoke session: {e}")))
+            ).map_err(|e| TelegramError::Database(format!("Failed to revoke session: {e}")))
         })?;
 
         if rows_affected > 0 {
@@ -324,19 +297,13 @@ impl PersistentSessionStore {
         }
     }
 
-    pub fn revoke_user_session(
-        &self,
-        user_id: u64,
-        session_id: &str,
-        reason: &str,
-    ) -> Result<bool> {
+    pub fn revoke_user_session(&self, user_id: u64, session_id: &str, reason: &str) -> Result<bool> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let rows_affected = self.pool.with_writer(|conn| {
             conn.execute(
                 "UPDATE sessions SET revoked_at_ms = ?1 WHERE session_id = ?2 AND user_id = ?3 AND revoked_at_ms IS NULL",
                 rusqlite::params![now_ms, session_id, user_id as i64],
-            )
-            .map_err(|e| TelegramError::Database(format!("Failed to revoke user session: {e}")))
+            ).map_err(|e| TelegramError::Database(format!("Failed to revoke user session: {e}")))
         })?;
 
         if rows_affected > 0 {
@@ -347,24 +314,17 @@ impl PersistentSessionStore {
         }
     }
 
-    pub async fn revoke_user_session_async(
-        &self,
-        user_id: u64,
-        session_id: &str,
-        reason: &str,
-    ) -> Result<bool> {
+    pub async fn revoke_user_session_async(&self, user_id: u64, session_id: &str, reason: &str) -> Result<bool> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let rows_affected = self.pool.with_writer(|conn| {
             conn.execute(
                 "UPDATE sessions SET revoked_at_ms = ?1 WHERE session_id = ?2 AND user_id = ?3 AND revoked_at_ms IS NULL",
                 rusqlite::params![now_ms, session_id, user_id as i64],
-            )
-            .map_err(|e| TelegramError::Database(format!("Failed to revoke user session: {e}")))
+            ).map_err(|e| TelegramError::Database(format!("Failed to revoke user session: {e}")))
         })?;
 
         if rows_affected > 0 {
-            self.emit_session_revoked_async(user_id, session_id, reason)
-                .await;
+            self.emit_session_revoked_async(user_id, session_id, reason).await;
             Ok(true)
         } else {
             Ok(false)
@@ -379,34 +339,25 @@ impl PersistentSessionStore {
     ) -> Result<Vec<String>> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let revoked_ids = self.pool.with_transaction(|tx| {
-            let mut stmt = tx
-                .prepare(
+            let mut stmt = tx.prepare(
                     "SELECT session_id FROM sessions WHERE user_id = ?1 AND session_id != ?2 AND revoked_at_ms IS NULL",
-                )
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
             let rows = stmt
-                .query_map(rusqlite::params![user_id as i64, keep_session_id], |r| {
-                    r.get::<_, String>(0)
-                })
+                .query_map(rusqlite::params![user_id as i64, keep_session_id], |r| { r.get::<_, String>(0) })
                 .map_err(|e| TelegramError::Database(e.to_string()))?;
             let mut ids = Vec::new();
-            for row in rows {
-                ids.push(row.map_err(|e| TelegramError::Database(e.to_string()))?);
-            }
+            for row in rows { ids.push(row.map_err(|e| TelegramError::Database(e.to_string()))?); }
             drop(stmt);
 
             tx.execute(
                 "UPDATE sessions SET revoked_at_ms = ?1 WHERE user_id = ?2 AND session_id != ?3 AND revoked_at_ms IS NULL",
                 rusqlite::params![now_ms, user_id as i64, keep_session_id],
-            )
-            .map_err(|e| TelegramError::Database(format!("Failed to revoke other sessions: {e}")))?;
+            ).map_err(|e| TelegramError::Database(format!("Failed to revoke other sessions: {e}")))?;
 
             Ok(ids)
         })?;
 
-        for sid in &revoked_ids {
-            self.emit_session_revoked_async(user_id, sid, reason).await;
-        }
+        for sid in &revoked_ids { self.emit_session_revoked_async(user_id, sid, reason).await; }
         Ok(revoked_ids)
     }
 
@@ -423,9 +374,7 @@ impl PersistentSessionStore {
                         reason: reason.to_string(),
                     },
                 );
-                rt.spawn(async move {
-                    let _ = bus.publish(&channel, &event).await;
-                });
+                rt.spawn(async move { let _ = bus.publish(&channel, &event).await; });
             }
         }
     }
@@ -450,8 +399,7 @@ impl PersistentSessionStore {
     pub fn list_active_sessions_for_user(&self, user_id: u64) -> Result<Vec<SessionRecord>> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT
                         session_id, user_id, device_id, client_type, app_version,
@@ -461,11 +409,9 @@ impl PersistentSessionStore {
                     WHERE user_id = ?1 AND revoked_at_ms IS NULL AND expires_at_ms > ?2
                     ORDER BY last_active_ms DESC
                     "#,
-                )
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                ).map_err(|e| TelegramError::Database(e.to_string()))?;
 
-            let rows = stmt
-                .query_map(rusqlite::params![user_id as i64, now_ms], |row| {
+            let rows = stmt.query_map(rusqlite::params![user_id as i64, now_ms], |row| {
                     Ok(SessionRecord {
                         session_id: row.get(0)?,
                         user_id: row.get::<_, i64>(1)? as u64,
@@ -480,13 +426,10 @@ impl PersistentSessionStore {
                         expires_at_ms: row.get(10)?,
                         revoked_at_ms: row.get(11)?,
                     })
-                })
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+                }).map_err(|e| TelegramError::Database(e.to_string()))?;
 
             let mut list = Vec::new();
-            for r in rows {
-                list.push(r.map_err(|e| TelegramError::Database(e.to_string()))?);
-            }
+            for r in rows { list.push(r.map_err(|e| TelegramError::Database(e.to_string()))?); }
             Ok(list)
         })
     }

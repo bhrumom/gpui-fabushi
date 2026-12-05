@@ -95,26 +95,17 @@ pub enum AssistVerifyOutcome {
     NotFound,
     AssistDisabled,
     CodeExpired,
-    InvalidCode {
-        remaining_attempts: u32,
-        locked_until_ms: Option<i64>,
-    },
-    RateLimited {
-        locked_until_ms: i64,
-    },
+    InvalidCode { remaining_attempts: u32, locked_until_ms: Option<i64>, },
+    RateLimited { locked_until_ms: i64, },
 }
 
-pub fn normalize_assist_id(raw: &str) -> String {
-    raw.chars().filter(|c| c.is_ascii_digit()).collect()
-}
+pub fn normalize_assist_id(raw: &str) -> String { raw.chars().filter(|c| c.is_ascii_digit()).collect() }
 
 /// Validates a custom remote assist code: 8..=16 ASCII alphanumeric with at least one letter and one digit.
 pub fn is_valid_custom_assist_code(code: &str) -> bool {
     let trimmed = code.trim();
     let len = trimmed.len();
-    if !(8..=16).contains(&len) {
-        return false;
-    }
+    if !(8..=16).contains(&len) { return false; }
     let mut has_letter = false;
     let mut has_digit = false;
     for b in trimmed.bytes() {
@@ -152,14 +143,9 @@ pub fn generate_temp_assist_code() -> String {
     let mut chars = Vec::with_capacity(8);
     chars.push(LETTERS[(raw[0] as usize) % LETTERS.len()]);
     chars.push(DIGITS[(raw[1] as usize) % DIGITS.len()]);
-    for &b in &raw[2..8] {
-        chars.push(ALL[(b as usize) % ALL.len()]);
-    }
+    for &b in &raw[2..8] { chars.push(ALL[(b as usize) % ALL.len()]); }
     // Deterministically mix positions using remaining random bytes so letter/digit aren't always first.
-    for i in (1..chars.len()).rev() {
-        let j = (raw[8 + (i % 2)] as usize + i * 7) % (i + 1);
-        chars.swap(i, j);
-    }
+    for i in (1..chars.len()).rev() { let j = (raw[8 + (i % 2)] as usize + i * 7) % (i + 1); chars.swap(i, j); }
     String::from_utf8(chars).unwrap_or_else(|_| "Fabu2026".to_string())
 }
 
@@ -214,8 +200,7 @@ impl ServerDatabase {
         let dev = device_id.trim();
         let dev = if dev.is_empty() { "default" } else { dev };
         self.pool.with_transaction(|tx| {
-            let existing: Option<RemoteAssistDeviceRecord> = tx
-                .query_row(
+            let existing: Option<RemoteAssistDeviceRecord> = tx.query_row(
                     r#"
                     SELECT user_id, device_id, assist_id, allow_assist, code_mode, code_hash,
                            temp_code, failed_attempts, locked_until_ms, expires_at_ms,
@@ -226,9 +211,7 @@ impl ServerDatabase {
                     "#,
                     params![user_id as i64, dev],
                     map_assist_row,
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
 
             if let Some(mut rec) = existing {
                 let needs_temp_refresh = rec.code_mode == "temporary"
@@ -249,8 +232,7 @@ impl ServerDatabase {
                         WHERE user_id = ?5 AND device_id = ?6
                         "#,
                         params![&fresh_hash, &fresh, exp, now_ms, user_id as i64, dev],
-                    )
-                    .map_db()?;
+                    ).map_db()?;
                     rec.code_hash = fresh_hash;
                     rec.temp_code = Some(fresh);
                     rec.expires_at_ms = Some(exp);
@@ -262,22 +244,15 @@ impl ServerDatabase {
             let mut chosen_id = String::new();
             for _ in 0..32 {
                 let cand = generate_9_digit_assist_id();
-                let exists: bool = tx
-                    .query_row(
+                let exists: bool = tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM remote_assist_devices WHERE assist_id = ?1)",
                         params![&cand],
                         |r| r.get(0),
-                    )
-                    .map_db()?;
-                if !exists {
-                    chosen_id = cand;
-                    break;
-                }
+                    ).map_db()?;
+                if !exists { chosen_id = cand; break; }
             }
             if chosen_id.is_empty() {
-                return Err(TelegramError::Internal(
-                    "Failed to allocate unique 9-digit assist_id".to_string(),
-                ));
+                return Err(TelegramError::Internal("Failed to allocate unique 9-digit assist_id".to_string(),));
             }
 
             let fresh = generate_temp_assist_code();
@@ -291,17 +266,8 @@ impl ServerDatabase {
                     created_at_ms, updated_at_ms
                 ) VALUES (?1, ?2, ?3, 1, 'temporary', ?4, ?5, 0, NULL, ?6, ?7, ?7)
                 "#,
-                params![
-                    user_id as i64,
-                    dev,
-                    &chosen_id,
-                    &fresh_hash,
-                    &fresh,
-                    exp,
-                    now_ms,
-                ],
-            )
-            .map_db()?;
+                params![user_id as i64, dev, &chosen_id, &fresh_hash, &fresh, exp, now_ms],
+            ).map_db()?;
 
             Ok(RemoteAssistDeviceRecord {
                 user_id,
@@ -344,8 +310,7 @@ impl ServerDatabase {
                 WHERE user_id = ?5 AND device_id = ?6
                 "#,
                 params![&fresh_hash, &fresh, exp, now_ms, user_id as i64, &rec.device_id],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })?;
         rec.code_mode = "temporary".to_string();
@@ -388,8 +353,7 @@ impl ServerDatabase {
                 WHERE user_id = ?3 AND device_id = ?4
                 "#,
                 params![&code_hash, now_ms, user_id as i64, &rec.device_id],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })?;
         rec.code_mode = "custom".to_string();
@@ -413,14 +377,8 @@ impl ServerDatabase {
         self.pool.with_conn(|conn| {
             conn.execute(
                 "UPDATE remote_assist_devices SET allow_assist = ?1, updated_at_ms = ?2 WHERE user_id = ?3 AND device_id = ?4",
-                params![
-                    if allow_assist { 1i64 } else { 0i64 },
-                    now_ms,
-                    user_id as i64,
-                    &rec.device_id,
-                ],
-            )
-            .map_db()?;
+                params![if allow_assist { 1i64 } else { 0i64 }, now_ms, user_id as i64, &rec.device_id],
+            ).map_db()?;
             Ok(())
         })?;
         rec.allow_assist = allow_assist;
@@ -435,15 +393,12 @@ impl ServerDatabase {
         now_ms: i64,
     ) -> Result<AssistVerifyOutcome> {
         let assist_id = normalize_assist_id(raw_assist_id);
-        if assist_id.len() != 9 {
-            return Ok(AssistVerifyOutcome::NotFound);
-        }
+        if assist_id.len() != 9 { return Ok(AssistVerifyOutcome::NotFound); }
         let code_trimmed = raw_code.trim();
         let candidate_hash = sha256_hex(code_trimmed);
 
         self.pool.with_transaction(|tx| {
-            let rec: Option<RemoteAssistDeviceRecord> = tx
-                .query_row(
+            let rec: Option<RemoteAssistDeviceRecord> = tx.query_row(
                     r#"
                     SELECT user_id, device_id, assist_id, allow_assist, code_mode, code_hash,
                            temp_code, failed_attempts, locked_until_ms, expires_at_ms,
@@ -454,24 +409,14 @@ impl ServerDatabase {
                     "#,
                     params![&assist_id],
                     map_assist_row,
-                )
-                .optional()
-                .map_db()?;
+                ).optional().map_db()?;
 
-            let Some(mut rec) = rec else {
-                return Ok(AssistVerifyOutcome::NotFound);
-            };
+            let Some(mut rec) = rec else { return Ok(AssistVerifyOutcome::NotFound); };
 
-            if !rec.allow_assist {
-                return Ok(AssistVerifyOutcome::AssistDisabled);
-            }
+            if !rec.allow_assist { return Ok(AssistVerifyOutcome::AssistDisabled); }
 
             if let Some(until) = rec.locked_until_ms {
-                if now_ms < until {
-                    return Ok(AssistVerifyOutcome::RateLimited {
-                        locked_until_ms: until,
-                    });
-                }
+                if now_ms < until { return Ok(AssistVerifyOutcome::RateLimited { locked_until_ms: until, }); }
                 // Lockout window elapsed; reset counter.
                 rec.failed_attempts = 0;
                 rec.locked_until_ms = None;
@@ -497,8 +442,7 @@ impl ServerDatabase {
                     WHERE user_id = ?4 AND device_id = ?5
                     "#,
                     params![next_fails, next_lock, now_ms, rec.user_id as i64, &rec.device_id],
-                )
-                .map_db()?;
+                ).map_db()?;
                 let remaining = (ASSIST_MAX_FAILED_ATTEMPTS - next_fails).max(0) as u32;
                 return Ok(AssistVerifyOutcome::InvalidCode {
                     remaining_attempts: remaining,
@@ -515,8 +459,7 @@ impl ServerDatabase {
                 WHERE user_id = ?2 AND device_id = ?3
                 "#,
                 params![now_ms, rec.user_id as i64, &rec.device_id],
-            )
-            .map_db()?;
+            ).map_db()?;
             rec.failed_attempts = 0;
             rec.locked_until_ms = None;
             Ok(AssistVerifyOutcome::Authorized(rec))
@@ -564,8 +507,7 @@ impl ServerDatabase {
                     sess.ended_at_ms,
                     sess.end_reason,
                 ],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
@@ -580,8 +522,7 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE remote_sessions SET last_activity_ms = ?1, active_tool = ?2 WHERE session_id = ?3 AND ended_at_ms IS NULL",
                 params![now_ms, active_tool, session_id],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(())
         })
     }
@@ -594,52 +535,38 @@ impl ServerDatabase {
         now_ms: i64,
     ) -> Result<bool> {
         self.pool.with_conn(|conn| {
-            let changed = conn
-                .execute(
+            let changed = conn.execute(
                     r#"
                     UPDATE remote_sessions
                     SET ended_at_ms = ?1, end_reason = ?2
                     WHERE session_id = ?3 AND owner_user_id = ?4 AND ended_at_ms IS NULL
                     "#,
                     params![now_ms, reason, session_id.trim(), owner_user_id as i64],
-                )
-                .map_db()?;
+                ).map_db()?;
             Ok(changed > 0)
         })
     }
 
-    pub fn end_all_remote_sessions(
-        &self,
-        owner_user_id: u64,
-        reason: &str,
-        now_ms: i64,
-    ) -> Result<Vec<String>> {
+    pub fn end_all_remote_sessions(&self, owner_user_id: u64, reason: &str, now_ms: i64) -> Result<Vec<String>> {
         self.pool.with_transaction(|tx| {
             let mut stmt = tx
-                .prepare(
-                    "SELECT session_id FROM remote_sessions WHERE owner_user_id = ?1 AND ended_at_ms IS NULL",
-                )
+                .prepare("SELECT session_id FROM remote_sessions WHERE owner_user_id = ?1 AND ended_at_ms IS NULL",)
                 .map_db()?;
-            let ids: Vec<String> = stmt
-                .query_map(params![owner_user_id as i64], |r| r.get(0))
-                .map_db()?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_db()?;
+            let ids: Vec<String> = stmt.query_map(params![owner_user_id as i64], |r| r.get(0)).map_db()?
+                .collect::<std::result::Result<Vec<_>, _>>().map_db()?;
             drop(stmt);
 
             tx.execute(
                 "UPDATE remote_sessions SET ended_at_ms = ?1, end_reason = ?2 WHERE owner_user_id = ?3 AND ended_at_ms IS NULL",
                 params![now_ms, reason, owner_user_id as i64],
-            )
-            .map_db()?;
+            ).map_db()?;
             Ok(ids)
         })
     }
 
     pub fn list_active_remote_sessions(&self, owner_user_id: u64) -> Result<Vec<RemoteSessionRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = conn.prepare(
                     r#"
                     SELECT session_id, owner_user_id, controller_user_id, controller_kind,
                            controller_name, controller_platform, controller_id, target_node_id,
@@ -650,11 +577,8 @@ impl ServerDatabase {
                     WHERE owner_user_id = ?1 AND ended_at_ms IS NULL
                     ORDER BY started_at_ms DESC
                     "#,
-                )
-                .map_db()?;
-            let rows = stmt
-                .query_map(params![owner_user_id as i64], map_remote_session_row)
-                .map_db()?;
+                ).map_db()?;
+            let rows = stmt.query_map(params![owner_user_id as i64], map_remote_session_row).map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
     }
@@ -665,13 +589,10 @@ impl ServerDatabase {
         session_id: &str,
     ) -> Result<Option<RemoteSessionRecord>> {
         let trimmed = raw_token.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
+        if trimmed.is_empty() { return Ok(None); }
         let candidate_hash = sha256_hex(trimmed);
         self.pool.with_reader(|conn| {
-            let row = conn
-                .query_row(
+            let row = conn.query_row(
                     r#"
                     SELECT session_id, owner_user_id, controller_user_id, controller_kind,
                            controller_name, controller_platform, controller_id, target_node_id,
@@ -684,18 +605,10 @@ impl ServerDatabase {
                     "#,
                     params![session_id.trim()],
                     map_remote_session_row,
-                )
-                .optional()
-                .map_db()?;
-            let Some(rec) = row else {
-                return Ok(None);
-            };
-            let Some(ref stored_hash) = rec.temp_relay_token_hash else {
-                return Ok(None);
-            };
-            if !ct_str_eq(&candidate_hash, stored_hash) {
-                return Ok(None);
-            }
+                ).optional().map_db()?;
+            let Some(rec) = row else { return Ok(None); };
+            let Some(ref stored_hash) = rec.temp_relay_token_hash else { return Ok(None); };
+            if !ct_str_eq(&candidate_hash, stored_hash) { return Ok(None); }
             Ok(Some(rec))
         })
     }

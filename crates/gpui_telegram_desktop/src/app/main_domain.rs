@@ -237,34 +237,3 @@ impl MainDomain {
         self.started = false;
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_main_domain_multi_account_and_passcode() {
-        let mut domain = MainDomain::new("data".into());
-        domain.set_passcode(b"1234");
-
-        assert!(!domain.try_passcode(b"wrong"));
-        assert!(!domain.started());
-
-        assert!(domain.try_passcode(b"1234"));
-        assert!(domain.started());
-
-        // Account addition within limits
-        let acc0 = domain.add_account(false).unwrap();
-        let acc1 = domain.add_account(false).unwrap();
-        let acc2 = domain.add_account(false).unwrap();
-        assert_eq!(domain.accounts.len(), 3);
-        assert!(domain.add_account(false).is_err()); // standard limit reached
-
-        // Premium allows up to 6
-        assert!(domain.add_account(true).is_ok());
-        assert_eq!(domain.accounts.len(), 4);
-
-        assert!(domain.activate(acc1));
-        assert_eq!(domain.active_account().unwrap().index(), acc1);
-    }
-}

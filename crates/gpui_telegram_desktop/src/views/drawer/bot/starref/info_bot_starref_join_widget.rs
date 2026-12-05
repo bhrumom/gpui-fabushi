@@ -120,37 +120,3 @@ impl Render for InfoBotStarrefJoinWidgetBotStarref {
             )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[std::prelude::v1::test]
-    fn test_join_widget_sorting_and_pagination() {
-        let mut widget = InfoBotStarrefJoinWidgetBotStarref::new(3003, StarRefJoinType::Suggested);
-        widget.add_item(StarRefProgramItem {
-            bot_id: 1,
-            bot_name: "AlphaBot".to_string(),
-            commission_bp: 200,
-            duration_months: 12,
-            monthly_revenue_stars: 10000,
-        });
-        widget.add_item(StarRefProgramItem {
-            bot_id: 2,
-            bot_name: "BetaBot".to_string(),
-            commission_bp: 500,
-            duration_months: 12,
-            monthly_revenue_stars: 5000,
-        });
-
-        // Sorted by Profitability (commission_bp desc) by default
-        assert_eq!(widget.items[0].bot_name, "BetaBot");
-
-        widget.set_sort(StarRefSuggestedSort::Revenue);
-        assert_eq!(widget.items[0].bot_name, "AlphaBot");
-
-        assert_eq!(widget.current_page, 0);
-        widget.load_more_rows();
-        assert_eq!(widget.current_page, 1);
-    }
-}

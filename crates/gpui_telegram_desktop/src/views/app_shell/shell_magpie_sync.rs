@@ -9,7 +9,7 @@ use gpui_telegram_agent::hermes::providers::classify_provider_auth_error_code;
 use gpui_telegram_client::net::hermes_client::{
     MagpieGroupsRequest, MagpieProbeRequest, MagpieSaveProviderRequest, MagpieStateDto,
 };
-use magpie_gateway::SubscriptionKind;
+use fabushi_harness::gateway::SubscriptionKind;
 
 use crate::i18n::tr_str;
 use crate::views::app_shell::local_subscription_bridge::{
@@ -576,7 +576,7 @@ impl AppShell {
                 .iter()
                 .find(|i| {
                     i.account.id == target_pid
-                        || (i.account.kind == magpie_gateway::SubscriptionKind::GoogleVertex
+                        || (i.account.kind == fabushi_harness::gateway::SubscriptionKind::GoogleVertex
                             && target_pid == "magpie_provider:google-vertex")
                 })
                 .map(|i| i.account.id.clone())
@@ -1282,7 +1282,7 @@ impl AppShell {
                     {
                         return None;
                     }
-                    let is_local_server = magpie_gateway::is_loopback_server_url(&base_tok);
+                    let is_local_server = fabushi_harness::gateway::is_loopback_server_url(&base_tok);
                     let server_scan_count = if is_local_server {
                         client_task
                             .hermes_magpie_scan_subscriptions_with_token(&tok_task, expected_epoch)
@@ -3275,9 +3275,9 @@ impl AppShell {
             let Ok((probes, vis, prefs)) = client
                 .runtime()
                 .spawn_blocking(move || {
-                    let probes = openbot_runtime::probe_all_provider_runtimes(&data_dir);
-                    let vis = openbot_runtime::ProviderModelVisibilityStore::load(&data_dir);
-                    let prefs = openbot_runtime::LocalProviderPrefsStore::load(&data_dir);
+                    let probes = fabushi_harness::runtime_downloads::probe_all_provider_runtimes(&data_dir);
+                    let vis = fabushi_harness::runtime_downloads::ProviderModelVisibilityStore::load(&data_dir);
+                    let prefs = fabushi_harness::runtime_downloads::LocalProviderPrefsStore::load(&data_dir);
                     (probes, vis, prefs)
                 })
                 .await
@@ -3300,11 +3300,11 @@ impl AppShell {
                             state.installed_version.as_deref(),
                             prev.available_version.as_deref(),
                         ) {
-                            if openbot_runtime::is_older_version(inst, prev_avail)
+                            if fabushi_harness::runtime_downloads::is_older_version(inst, prev_avail)
                                 && state
                                     .available_version
                                     .as_deref()
-                                    .is_none_or(|a| openbot_runtime::is_older_version(a, prev_avail))
+                                    .is_none_or(|a| fabushi_harness::runtime_downloads::is_older_version(a, prev_avail))
                             {
                                 state.available_version = Some(prev_avail.to_string());
                                 state.has_update = true;
@@ -3334,7 +3334,7 @@ impl AppShell {
             let live_updates = client_live
                 .runtime()
                 .spawn(async move {
-                    openbot_runtime::fetch_live_runtime_updates(&probes_for_live).await
+                    fabushi_harness::runtime_downloads::fetch_live_runtime_updates(&probes_for_live).await
                 })
                 .await
                 .unwrap_or_default();
@@ -3355,7 +3355,7 @@ impl AppShell {
                         let is_newer = entry
                             .installed_version
                             .as_deref()
-                            .is_some_and(|inst| openbot_runtime::is_older_version(inst, &latest_ver));
+                            .is_some_and(|inst| fabushi_harness::runtime_downloads::is_older_version(inst, &latest_ver));
                         if is_newer
                             && (entry.available_version.as_deref() != Some(latest_ver.as_str())
                                 || !entry.has_update)
@@ -3442,8 +3442,8 @@ impl AppShell {
             .runtime_probes
             .get(&pid)
             .cloned()
-            .unwrap_or_else(|| openbot_runtime::probe_provider_runtime(&self.openbot_data_dir(), &pid));
-        initial.phase = openbot_runtime::RuntimeInstallPhase::Downloading;
+            .unwrap_or_else(|| fabushi_harness::runtime_downloads::probe_provider_runtime(&self.openbot_data_dir(), &pid));
+        initial.phase = fabushi_harness::runtime_downloads::RuntimeInstallPhase::Downloading;
         initial.progress_percent = 0;
         initial.error = None;
         self.magpie_local
@@ -3462,10 +3462,10 @@ impl AppShell {
         let client = self.client.clone();
         let pid_task = pid.clone();
         let (prog_tx, mut prog_rx) =
-            tokio::sync::mpsc::unbounded_channel::<openbot_runtime::RuntimeDownloadProgress>();
+            tokio::sync::mpsc::unbounded_channel::<fabushi_harness::runtime_downloads::RuntimeDownloadProgress>();
 
         let dl_handle = client.runtime().spawn(async move {
-            openbot_runtime::download_and_install_provider_runtime(
+            fabushi_harness::runtime_downloads::download_and_install_provider_runtime(
                 &data_dir,
                 &pid_task,
                 cancel_rx,
@@ -3537,9 +3537,9 @@ impl AppShell {
                         let is_cancel = err.to_ascii_lowercase().contains("cancelled");
                         if let Some(entry) = shell.magpie_local.runtime_probes.get_mut(&pid) {
                             entry.phase = if is_cancel {
-                                openbot_runtime::RuntimeInstallPhase::NotInstalled
+                                fabushi_harness::runtime_downloads::RuntimeInstallPhase::NotInstalled
                             } else {
-                                openbot_runtime::RuntimeInstallPhase::Failed
+                                fabushi_harness::runtime_downloads::RuntimeInstallPhase::Failed
                             };
                             entry.progress_percent = 0;
                             entry.error = (!is_cancel).then_some(err.clone());
@@ -3579,8 +3579,8 @@ impl AppShell {
                 .runtime()
                 .spawn_blocking(move || {
                     let removed =
-                        openbot_runtime::remove_downloaded_provider_runtime(&data_dir, &pid_task)?;
-                    let probed = openbot_runtime::probe_provider_runtime(&data_dir, &pid_task);
+                        fabushi_harness::runtime_downloads::remove_downloaded_provider_runtime(&data_dir, &pid_task)?;
+                    let probed = fabushi_harness::runtime_downloads::probe_provider_runtime(&data_dir, &pid_task);
                     Ok::<_, String>((removed, probed))
                 })
                 .await
@@ -3641,7 +3641,7 @@ impl AppShell {
                 .runtime()
                 .spawn(async move {
                     let base = base_url.trim().trim_end_matches('/');
-                    let http = magpie_gateway::build_proxy_aware_http_client(
+                    let http = fabushi_harness::gateway::build_proxy_aware_http_client(
                         Some(Duration::from_secs(10)),
                         Some(Duration::from_secs(15)),
                     );

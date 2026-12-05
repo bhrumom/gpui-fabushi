@@ -27,15 +27,11 @@ impl BillingPlanId {
         }
     }
 
-    pub const fn is_go_plan(self) -> bool {
-        matches!(self, Self::Go | Self::GoPlus | Self::GoTeam)
-    }
+    pub const fn is_go_plan(self) -> bool { matches!(self, Self::Go | Self::GoPlus | Self::GoTeam) }
 }
 
 impl fmt::Display for BillingPlanId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
 }
 
 impl FromStr for BillingPlanId {
@@ -84,9 +80,7 @@ impl BillingSource {
 }
 
 impl fmt::Display for BillingSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
 }
 
 impl FromStr for BillingSource {
@@ -343,15 +337,11 @@ impl ApiKeyResourceScope {
         }
     }
 
-    pub const fn is_read_only_allowed(self) -> bool {
-        matches!(self, Self::ModelsRead | Self::UsageRead)
-    }
+    pub const fn is_read_only_allowed(self) -> bool { matches!(self, Self::ModelsRead | Self::UsageRead) }
 }
 
 impl fmt::Display for ApiKeyResourceScope {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
 }
 
 impl FromStr for ApiKeyResourceScope {
@@ -423,9 +413,7 @@ impl BillingPaymentRail {
 }
 
 impl fmt::Display for BillingPaymentRail {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
 }
 
 impl FromStr for BillingPaymentRail {

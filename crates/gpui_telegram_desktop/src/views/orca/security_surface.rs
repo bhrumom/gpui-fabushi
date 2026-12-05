@@ -444,7 +444,11 @@ impl SecuritySurfaceModal {
                         true,
                     ))
                     .child(Self::render_kv_row(
-                        tr_str(lang, "orca.yaml 信任哈希 (SHA-256)", "orca.yaml Setup Trust Hash (SHA-256)"),
+                        tr_str(
+                            lang,
+                            "Fabushi 工作区配置信任哈希 (SHA-256)",
+                            "Fabushi Workspace Setup Trust Hash (SHA-256)",
+                        ),
                         trust_hash,
                         true,
                     ));
@@ -475,7 +479,11 @@ impl Render for SecuritySurfaceModal {
                 tr_str(lang, "验证端到端加密对端身份", "Verify E2EE Team Share Peer")
             }
             SecurityModalKind::OrcaYamlTrustApproval { .. } => {
-                tr_str(lang, "信任 orca.yaml 初始化脚本", "Trust orca.yaml Setup Script")
+                tr_str(
+                    lang,
+                    "信任 Fabushi 工作区初始化脚本",
+                    "Trust Fabushi Workspace Setup Script",
+                )
             }
         };
         let surface_id = self.state.security_surface().surface_id.clone();

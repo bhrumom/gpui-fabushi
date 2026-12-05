@@ -1325,12 +1325,12 @@ impl OrcaIdeSurfaceState {
         let action = if approve {
             ResolveGateAction::Approve {
                 actor: "desktop-user".to_string(),
-                note: Some("Approved from Orca Orchestration Board".to_string()),
+                note: Some("Approved from Fabushi Orchestration Board".to_string()),
             }
         } else {
             ResolveGateAction::Reject {
                 actor: "desktop-user".to_string(),
-                reason: Some("Rejected from Orca Orchestration Board".to_string()),
+                reason: Some("Rejected from Fabushi Orchestration Board".to_string()),
             }
         };
         let updated = runtime

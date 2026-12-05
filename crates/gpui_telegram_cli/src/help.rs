@@ -31,15 +31,19 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
     let _ = writeln!(out, "GLOBAL OPTIONS:");
     let _ = writeln!(
         out,
-        "  -s, --server, --server-url <URL>  Server base URL [env: FABUSHI_SERVER_URL, GPUI_TELEGRAM_SERVER_URL] (default: {DEFAULT_SERVER_URL})"
+        "  -s, --server, --server-url <URL>  Server base URL [env: FABUSHI_SERVER_URL; legacy: GPUI_TELEGRAM_SERVER_URL, OPENBOT_SERVER_URL, ORCA_SERVER_URL] (default: {DEFAULT_SERVER_URL})"
     );
     let _ = writeln!(
         out,
-        "  -t, --token <TOKEN>               Bearer auth token [env: FABUSHI_TOKEN, GPUI_TELEGRAM_TOKEN, GPUI_TG_TOKEN]"
+        "  -t, --token <TOKEN>               Bearer auth token [env: FABUSHI_TOKEN; legacy: GPUI_TELEGRAM_TOKEN, GPUI_TG_TOKEN, OPENBOT_TOKEN, ORCA_TOKEN]"
     );
     let _ = writeln!(
         out,
-        "      --socket <PATH>               Local IPC socket/pipe override [env: FABUSHI_IPC_SOCKET]"
+        "      --socket <PATH>               Local IPC socket/pipe override [env: FABUSHI_IPC_SOCKET; legacy: GPUI_TELEGRAM_IPC_SOCKET, ORCA_IPC_SOCKET]"
+    );
+    let _ = writeln!(
+        out,
+        "                                    Config home: ~/.fabushi [env: FABUSHI_HOME, FABUSHI_DATA_DIR; legacy: OPENBOT_DATA_DIR, ORCA_DATA_DIR]"
     );
     let _ = writeln!(
         out,
@@ -104,15 +108,27 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
     let _ = writeln!(out, "  clipboard get|set <ID|--m> ...");
     let _ = writeln!(out, "  file ls|read|write|push|pull <ID|--m> ...");
     let _ = writeln!(out);
-    let _ = writeln!(out, "IM, BOTS, MINIAPPS, TASKS & OFFICIAL MCP:");
+    let _ = writeln!(out, "FABUSHI AGENTS, WORKSPACES, WORKFLOWS & AUTOMATION:");
+    let _ = writeln!(out, "  agent create|list|get|update|delete|duplicate|generate-profile|export|import|bind-computer|...");
+    let _ = writeln!(out, "  workspace [list|create|open|status|...|worktree <op>|ide <op>]");
+    let _ = writeln!(out, "  worktree list|create|open|close|status|...    Git worktree & isolation management");
+    let _ = writeln!(out, "  orchestration run-create|...                  Multi-agent orchestration pipelines");
+    let _ = writeln!(out, "  workflow save|run                             Save and execute Fabushi workflows");
+    let _ = writeln!(out, "  webhook list|create|...                       Signed webhook triggers (alias: webhooks)");
+    let _ = writeln!(out, "  automation list|create|...                    Scheduled & event automations (alias: automations)");
+    let _ = writeln!(out, "  mcp status|grants|revoke <family_id>|config [--client antigravity|claude|cursor|vscode]|serve-stdio");
+    let _ = writeln!(out, "  serve [--data-dir DIR --bind ADDR] | [ide serve args]  Start Fabushi local/API servers");
+    let _ = writeln!(out, "  avatar-eval | theme-eval | ui-probe           Headless Fabushi avatar, theme & UI specs");
+    let _ = writeln!(out, "  (Legacy compat aliases: openbot ..., runtime ..., bot ..., --format hermes)");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "IM, MINIAPPS & TASKS:");
     let _ = writeln!(out, "  chat list|info|create");
     let _ = writeln!(out, "  msg send|history|search|delete|react");
     let _ = writeln!(out, "  search <query> [--chat-id ID] [--limit N]");
     let _ = writeln!(out, "  call status [call_id]");
-    let _ = writeln!(out, "  bot list|bind-computer <bot_id> <ID|--m>");
+    let _ = writeln!(out, "  bot list|bind-computer <bot_id> <ID|--m>      Legacy alias for 'fabushi agent'");
     let _ = writeln!(out, "  miniapp list|webmcp-call <bot> <short> <tool> [--args JSON]");
     let _ = writeln!(out, "  task list|create|approve");
-    let _ = writeln!(out, "  mcp status|grants|revoke <family_id>|config [--client antigravity|claude|cursor|vscode]|serve-stdio");
     let _ = writeln!(out);
     let _ = writeln!(out, "ACTION BUS META SUBCOMMANDS:");
     let _ = writeln!(
@@ -121,7 +137,7 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
     );
     let _ = writeln!(
         out,
-        "  export-schema [--format cli|openapi|mcp|fabushi] Export Quad-Export Action Bus schema (alias: hermes)"
+        "  export-schema [--format cli|openapi|mcp|fabushi] Export Action Bus schema (default: cli; tool schema primary: fabushi, alias: hermes)"
     );
     let _ = writeln!(
         out,
@@ -277,7 +293,19 @@ pub fn format_topic_help(schema: &CliSchemaExport, topic: Option<&str>) -> Optio
         "msg" => Some(format!("Usage: {p} msg <send|history|search|delete|react> ...\nSend, read, search, delete, or react to IM messages.\n")),
         "search" => Some(format!("Usage: {p} search <query> [--chat-id ID] [--limit N]\nSearch messages across chats.\n")),
         "call" => Some(format!("Usage: {p} call status [call_id]\nInspect active voice/video call state.\n")),
-        "bot" => Some(format!("Usage: {p} bot <list|bind-computer <bot_id> <ID|--m>>\nList AI bots and bind them to computer nodes.\n")),
+        "bot" => Some(format!("Usage: {p} bot <list|bind-computer <bot_id> <ID|--m>|...>\nLegacy alias for '{p} agent'. Manage Fabushi agents and bind them to computer nodes.\n")),
+        "agent" => Some(format!("Usage: {p} agent <create|list|get|update|delete|duplicate|generate-profile|export|import|bind-computer|...>\nUnified Fabushi Agent lifecycle, binding, and Bot OS management (compat aliases: '{p} bot', '{p} openbot agent', '{p} runtime agent').\n")),
+        "workspace" | "workspaces" => Some(format!("Usage: {p} workspace <list|create|open|status|...|worktree <op>|ide <op>>\nUnified Fabushi workspace, git worktree, and Agent IDE operations (compat aliases: '{p} worktree', '{p} ide').\n")),
+        "worktree" | "worktrees" => Some(format!("Usage: {p} worktree <list|create|open|close|status|remove|...>\nManage isolated Fabushi git worktrees.\n")),
+        "orchestration" => Some(format!("Usage: {p} orchestration <run-create|...>\nManage Fabushi multi-agent orchestration runs and handoffs.\n")),
+        "workflow" => Some(format!("Usage: {p} workflow <save|run> [flags] [--data-dir <dir>] [--json]\nSave and execute Fabushi workflows (compat alias: '{p} openbot platform workflow-save|workflow-run').\n")),
+        "webhook" | "webhooks" => Some(format!("Usage: {p} webhook <list|create|...>\nManage signed Fabushi webhook triggers (zero-leak output).\n")),
+        "automation" | "automations" => Some(format!("Usage: {p} automation <list|create|...>\nManage Fabushi scheduled and event-driven automations.\n")),
+        "ide" => Some(format!("Usage: {p} ide <diff-annotate|usage|profile-state|plugin-list|artifact-list|...>\nManage Fabushi Agent IDE tools and workspace surfaces.\n")),
+        "serve" => Some(format!("Usage: {p} serve [--data-dir <dir>] [--bind 127.0.0.1:<port>] [--team-token <tok>] [--automation-port <port>]\nStart Fabushi local /v1/* Team API HTTP/SSE & automation servers (or remote IDE bridge server).\n")),
+        "avatar-eval" => Some(format!("Usage: {p} avatar-eval [flags] [--data-dir <dir>] [--json]\nEvaluate Fabushi Bloub/Plush avatar profiles, geometry, motion, clusters & images.\n")),
+        "theme-eval" => Some(format!("Usage: {p} theme-eval [flags] [--data-dir <dir>] [--json]\nEvaluate Fabushi dark/light/custom palettes, OKLab chat colors & backdrops.\n")),
+        "ui-probe" => Some(format!("Usage: {p} ui-probe --scenario <name_or_json> [--data-dir <dir>] [--json]\nRun any of the 15 headless Fabushi UI & dual-surface probes.\n")),
         "miniapp" => Some(format!("Usage: {p} miniapp <list|webmcp-call <bot_username> <short_name> <tool> [--args JSON]>\nList mini-apps and invoke WebMCP tools.\n")),
         "task" => Some(format!("Usage: {p} task <list|create <title>|approve <task_id>>\nList, create, and approve automation tasks.\n")),
         "mcp" => Some(format!("Usage: {p} mcp <status|grants|revoke <family_id>|config [--client antigravity|claude|cursor|vscode] [--url URL]|serve-stdio>\nInspect official OAuth 2.1 MCP server, grants, and generate client configs.\n")),
@@ -285,7 +313,7 @@ pub fn format_topic_help(schema: &CliSchemaExport, topic: Option<&str>) -> Optio
             "Usage: {p} list [--category <cat>] [--remote] [--local] [--output json|text]\nList available Platform Actions.\n"
         )),
         "export-schema" => Some(format!(
-            "Usage: {p} export-schema [--format cli|openapi|mcp|hermes]\nExport Action Bus schema in the requested format.\n"
+            "Usage: {p} export-schema [--format cli|openapi|mcp|fabushi]\nExport Fabushi Action Bus schema (default: cli; tool-schema primary: fabushi, legacy alias: hermes).\n"
         )),
         "schema" => Some(format!(
             "Usage: {p} schema <action> [--remote] [--local]\nPrint input and output JSON schemas for an action.\n"

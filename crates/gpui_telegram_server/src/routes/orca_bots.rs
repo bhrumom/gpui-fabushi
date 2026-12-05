@@ -5,6 +5,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::{
     body::Bytes,
@@ -16,6 +17,13 @@ use axum::{
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
+use fabushi_harness::FabushiMemoryService;
+use gpui_telegram_agent::hermes::providers::{
+    ApiMode, ProviderChatMessage, ProviderRequest, ProviderRouter, SystemPromptTier,
+};
+use gpui_telegram_proto::fabushi_harness_contracts::{
+    FabushiErrorDetail, FabushiProviderUnavailableDto,
+};
 use gpui_telegram_proto::orca_contracts::{
     OrcaCreateBotRequest, OrcaDeleteBotResponse, OrcaFromTemplateRequest, OrcaMemoryForgetRequest,
     OrcaMemoryUndoRequest, OrcaMemoryWriteRequest, OrcaTidyUpRequest, OrcaTidyUpUndoRequest,
@@ -681,6 +689,58 @@ struct ServerTidyUpDraftProvider {
     draft: Option<(TidyUpDraft, bool)>,
     raw_reply: Option<String>,
     simulate_error: Option<TidyUpErrorCode>,
+    providers: ProviderRouter,
+    harness_memory: Arc<FabushiMemoryService>,
+}
+
+fn has_real_llm_provider(providers: &ProviderRouter) -> bool {
+    let (active_id, _, api_mode) = providers.active_info();
+    providers.has_configured_provider()
+        && api_mode != ApiMode::LocalHermes
+        && active_id != "local_hermes"
+}
+
+fn build_tidy_up_provider_request(
+    input: &TidyUpPromptInput,
+    harness_memory: &FabushiMemoryService,
+    active_model: String,
+) -> ProviderRequest {
+    let system_instructions = concat!(
+        "You are Fabushi's tool-less overnight memory consolidator.\n",
+        "Consolidate the bot's MEMORY.md using ONLY the provided MEMORY.md, topic files, archive, and owner-authored chats.\n",
+        "STRICT RULES:\n",
+        "1. Preserve every protected owner Rule, Prefers, and Decided line verbatim.\n",
+        "2. Output ONLY fenced blocks using exact markers:\n",
+        "   BEGIN MEMORY.md\n   ...\n   END MEMORY.md\n",
+        "   Optionally include BEGIN REPLACED / END REPLACED, BEGIN MERGED / END MERGED, and BEGIN memory/<topic>.md / END memory/<topic>.md blocks.\n",
+        "3. Every entry inside MEMORY.md must be a markdown bullet line starting with '- '.\n",
+        "4. Do not invent facts not present in the provided context."
+    );
+    let frozen_sha = harness_memory
+        .capture_frozen_snapshot()
+        .map(|s| s.combined_sha256)
+        .unwrap_or_default();
+    let user_prompt = format!(
+        "Bot: {} ({})\nDate: {}\nHarnessL1SnapshotSha256: {}\n\n=== CURRENT MEMORY.md ===\n{}\n\n=== TOPIC FILES ===\n{}\n\n=== ARCHIVE ===\n{}\n\n=== OWNER CHATS ({} reviewed) ===\n{}\n",
+        input.bot_name,
+        input.bot_id,
+        input.today,
+        frozen_sha,
+        input.memory_md,
+        input.topics_context,
+        input.archive_context,
+        input.chats_reviewed,
+        input.owner_chats_context,
+    );
+    let mut req = ProviderRequest::new(active_model, vec![ProviderChatMessage::user(user_prompt)]);
+    req.system_tiers = vec![SystemPromptTier::stable(
+        "fabushi_tidy_up_protocol",
+        system_instructions,
+    )];
+    req.tools = Vec::new();
+    req.stream = false;
+    req.max_tokens = Some(4096);
+    req
 }
 
 impl TidyUpDraftProvider for ServerTidyUpDraftProvider {
@@ -717,22 +777,45 @@ impl TidyUpDraftProvider for ServerTidyUpDraftProvider {
                     elapsed_ms: 1,
                 });
             }
-            // Deterministic tool-less default pass: preserves all live lines verbatim
-            // (passing all 16 validators and protected owner-rule invariants).
-            let index = if input.memory_md.trim().is_empty() {
-                format!("- {} | Memory initialized\n", input.today)
-            } else {
-                input.memory_md
-            };
-            Ok(TidyUpProviderOutput {
-                response: TidyUpDraftResponse::Draft(TidyUpDraft {
-                    index,
-                    topics: std::collections::BTreeMap::new(),
-                    replaced: Vec::new(),
-                    merged: Vec::new(),
-                }),
-                elapsed_ms: 1,
-            })
+
+            if !has_real_llm_provider(&self.providers) {
+                return Err(TidyUpError::new(
+                    TidyUpErrorCode::InvalidFormat,
+                    "tidy_up_provider_unavailable: No real LLM provider is configured for overnight tidy-up",
+                ));
+            }
+
+            let (_, active_model, _) = self.providers.active_info();
+            let req = build_tidy_up_provider_request(&input, &self.harness_memory, active_model);
+            let started = Instant::now();
+            let completion = tokio::time::timeout(
+                Duration::from_secs(45),
+                self.providers.complete(req, None),
+            )
+            .await;
+            let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+            match completion {
+                Err(_) => Err(TidyUpError::new(
+                    TidyUpErrorCode::TimedOut,
+                    "Overnight tidy-up provider request timed out after 45s",
+                )),
+                Ok(Err(err)) => Err(TidyUpError::new(
+                    TidyUpErrorCode::InvalidFormat,
+                    format!("tidy_up_provider_error: {err}"),
+                )),
+                Ok(Ok(resp)) => {
+                    if resp.content.trim().is_empty() {
+                        return Err(TidyUpError::new(
+                            TidyUpErrorCode::EmptyDraft,
+                            "Configured LLM provider returned an empty tidy-up reply",
+                        ));
+                    }
+                    Ok(TidyUpProviderOutput {
+                        response: TidyUpDraftResponse::RawReply(resp.content),
+                        elapsed_ms,
+                    })
+                }
+            }
         })
     }
 }
@@ -832,19 +915,65 @@ pub async fn tidy_up_run(
         None
     };
 
-    let has_explicit_draft = parsed_draft.is_some() || req.raw_reply.is_some() || req.simulate_error.is_some();
+    let has_explicit_draft =
+        parsed_draft.is_some() || req.raw_reply.is_some() || req.simulate_error.is_some();
+    let user_providers = state
+        .fabushi_core()
+        .providers_for_user(&auth.user_id.0.to_string());
+    let today = req.today.unwrap_or_else(utc_today_iso_date);
+    let utc_offset_seconds = req.utc_offset_seconds.unwrap_or(0);
+    let effective_force = req.force || has_explicit_draft;
+
+    if !has_explicit_draft && !has_real_llm_provider(&user_providers) && bot.agent.supports_tidy_up()
+    {
+        let should_run = if effective_force {
+            true
+        } else {
+            match svc.is_tidy_up_due(
+                &bot.id,
+                bot.agent,
+                now_ms,
+                utc_offset_seconds,
+                req.allow_sleep_catchup,
+            ) {
+                Ok(due) => due,
+                Err(err) => return map_bots_err(err),
+            }
+        };
+        if should_run {
+            let memory_service_ready = state
+                .harness
+                .memory_service()
+                .capture_frozen_snapshot()
+                .is_ok();
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(FabushiProviderUnavailableDto {
+                    error: FabushiErrorDetail {
+                        code: "tidy_up_provider_unavailable".to_string(),
+                        message: "Overnight tidy-up requires a configured real LLM provider or an explicit draft; refusing silent no-op copy of MEMORY.md.".to_string(),
+                    },
+                    outcome: "unavailable".to_string(),
+                    provider_configured: false,
+                    memory_service_ready,
+                }),
+            )
+                .into_response();
+        }
+    }
+
     let provider = ServerTidyUpDraftProvider {
         draft: parsed_draft,
         raw_reply: req.raw_reply,
         simulate_error: req.simulate_error.as_deref().map(parse_tidy_up_error_code),
+        providers: user_providers,
+        harness_memory: Arc::clone(state.harness.memory_service()),
     };
-    let today = req.today.unwrap_or_else(utc_today_iso_date);
-    let effective_force = req.force || has_explicit_draft;
     let run_req = TidyUpRunRequest {
         chats,
         now_ms,
         today,
-        utc_offset_seconds: req.utc_offset_seconds.unwrap_or(0),
+        utc_offset_seconds,
         allow_sleep_catchup: req.allow_sleep_catchup,
         force: effective_force,
     };

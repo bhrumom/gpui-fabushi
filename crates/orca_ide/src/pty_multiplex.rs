@@ -1352,15 +1352,20 @@ impl PtyMultiplexController {
             }
         }
 
-        if let Some(removed) = guard.sessions.remove(&req.tab_id)
-            && let Some(child_arc) = removed.child_proc
+        let removed = guard.sessions.remove(&req.tab_id);
+        let tombstone = guard.layout.close_tab(&req.tab_id, req.now_ms)?;
+        sync_tombstones_to_db(&guard)?;
+        let child_to_reap = removed.and_then(|s| s.child_proc);
+        // Release the global `parking_lot::Mutex` BEFORE synchronously killing & waiting on
+        // the child process so unrelated PTY tabs are never blocked on `child.wait()`.
+        drop(guard);
+
+        if let Some(child_arc) = child_to_reap
             && let Ok(mut child) = child_arc.lock()
         {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let tombstone = guard.layout.close_tab(&req.tab_id, req.now_ms)?;
-        sync_tombstones_to_db(&guard)?;
         Ok(tombstone)
     }
 
@@ -1676,5 +1681,87 @@ mod tests {
         let expired_now = tombstone_expires_at_ms(t0 + 30) + 1;
         assert_eq!(reopened.prune_expired_tombstones(expired_now).expect("prune"), 1);
         assert!(reopened.create_session("tab-term-1", "pane-1", "Shell", expired_now).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_session_releases_global_mutex_before_child_wait() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let ctrl = Arc::new(
+            PtyMultiplexController::open(
+                tmp.path(),
+                "ws-lock",
+                "local",
+                "pane-1",
+                MultiplexConfig::default(),
+            )
+            .expect("open ctrl"),
+        );
+        let t0 = 1_700_000_000_000i64;
+        ctrl.create_session("tab-kill", "pane-1", "KillMe", t0)
+            .expect("create tab-kill");
+        ctrl.create_session("tab-other", "pane-1", "StayResponsive", t0)
+            .expect("create tab-other");
+        ctrl.ingest_pty_output("tab-other", b"still-alive")
+            .expect("ingest");
+
+        PtyMultiplexController::spawn_shell_for_session(&ctrl, "tab-kill").expect("spawn shell");
+
+        // Grab the child mutex BEFORE calling `kill_session` so `kill_session` blocks right
+        // before `child.kill()` / `child.wait()`. If `kill_session` still held `ctrl.inner`,
+        // calling `ctrl.snapshot_screen("tab-other")` below would deadlock!
+        let child_arc = {
+            let guard = ctrl.inner.lock();
+            guard
+                .sessions
+                .get("tab-kill")
+                .and_then(|s| s.child_proc.clone())
+                .expect("child_proc attached")
+        };
+        let held_child_guard = child_arc.lock().expect("lock child");
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let ctrl_bg = Arc::clone(&ctrl);
+        let kill_thread = std::thread::spawn(move || {
+            let _ = entered_tx.send(());
+            ctrl_bg.kill_session(&KillSessionRequest {
+                tab_id: "tab-kill".into(),
+                expected_incarnation_id: None,
+                require_no_agent_owner: false,
+                require_unattached: false,
+                now_ms: t0 + 100,
+            })
+        });
+
+        entered_rx.recv().expect("thread started");
+        // Wait until `kill_session` has removed `tab-kill` and persisted its tombstone,
+        // proving it released `ctrl.inner` even while blocked on `child_arc`.
+        let mut saw_tombstone_while_child_blocked = false;
+        for _ in 0..50 {
+            if ctrl.is_tab_tombstoned("tab-kill", t0 + 200) {
+                saw_tombstone_while_child_blocked = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_tombstone_while_child_blocked,
+            "ctrl.inner must be unlocked while waiting to reap child process"
+        );
+        assert_eq!(
+            ctrl.snapshot_screen("tab-other").expect("other tab responsive"),
+            "still-alive"
+        );
+
+        // Release child mutex so `kill_session` completes kill + wait cleanly.
+        drop(held_child_guard);
+        let tomb = kill_thread
+            .join()
+            .expect("join kill thread")
+            .expect("kill_session ok");
+        assert_eq!(tomb.tab_id, "tab-kill");
     }
 }

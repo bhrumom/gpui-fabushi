@@ -141,12 +141,38 @@ fn encode_punycode_label(label: &str) -> Option<String> {
     Some(out)
 }
 
+/// Folds fullwidth ASCII host characters (`０-９`, `Ａ-Ｚ`, `ａ-ｚ`, `－`) and IDNA label
+/// separators (`。`, `．`, `｡`) to their canonical lowercase ASCII equivalents.
+pub(crate) fn fold_fullwidth_host_char(c: char) -> Option<char> {
+    match c {
+        '\u{FF10}'..='\u{FF19}' => char::from_u32('0' as u32 + (c as u32 - 0xFF10)),
+        '\u{FF21}'..='\u{FF3A}' => char::from_u32('a' as u32 + (c as u32 - 0xFF21)),
+        '\u{FF41}'..='\u{FF5A}' => char::from_u32('a' as u32 + (c as u32 - 0xFF41)),
+        '\u{FF0D}' => Some('-'),
+        '\u{3002}' | '\u{FF0E}' | '\u{FF61}' => Some('.'),
+        _ => None,
+    }
+}
+
 fn to_ascii_host(raw_host: &str) -> (String, bool) {
-    if raw_host.starts_with('[') && raw_host.ends_with(']') {
+    if let Some(inner) = raw_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if !inner.contains('%')
+            && let Ok(v6) = inner.parse::<std::net::Ipv6Addr>()
+        {
+            return (format!("[{v6}]"), false);
+        }
         return (raw_host.to_ascii_lowercase(), false);
     }
-    let normalized = raw_host.replace(['\u{3002}', '\u{ff0e}', '\u{ff61}'], ".");
-    let mut has_idn = normalized != raw_host;
+    let mut normalized = String::with_capacity(raw_host.len());
+    let mut has_idn = false;
+    for c in raw_host.chars() {
+        if let Some(folded) = fold_fullwidth_host_char(c) {
+            normalized.push(folded);
+            has_idn = true;
+        } else {
+            normalized.push(c);
+        }
+    }
     let mut labels = Vec::new();
     for label in normalized.split('.') {
         if label.is_ascii() {

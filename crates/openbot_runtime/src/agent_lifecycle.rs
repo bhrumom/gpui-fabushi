@@ -886,6 +886,20 @@ impl AgentLifecycleService {
         archive_path: impl AsRef<Path>,
         selected_keys: Option<&[String]>,
     ) -> RuntimeResult<ImportAgentsResult> {
+        self.import_archive_with_options(archive_path, selected_keys, false)
+    }
+
+    /// Imports agents from a `.openbot` archive.
+    ///
+    /// When `user_initiated` is `false`, imported `access` and `computer_use` fields are
+    /// forcibly downgraded to safe defaults (`AgentAccess::Workspace` and `false`) to prevent
+    /// untrusted archives from escalating privileges without explicit human confirmation.
+    pub fn import_archive_with_options(
+        &self,
+        archive_path: impl AsRef<Path>,
+        selected_keys: Option<&[String]>,
+        user_initiated: bool,
+    ) -> RuntimeResult<ImportAgentsResult> {
         let raw_bytes = fs::read(archive_path.as_ref())?;
         let entries = read_archive_entries(&raw_bytes)?;
         let manifest_bytes = entries.get(ARCHIVE_MANIFEST_NAME).ok_or_else(|| {
@@ -950,6 +964,23 @@ impl AgentLifecycleService {
         let mut imported_files = 0usize;
 
         for spec in chosen {
+            let (effective_access, effective_computer_use) = if user_initiated {
+                (spec.access, spec.computer_use)
+            } else {
+                if spec.access == Some(AgentAccess::Full) {
+                    warnings.push(format!(
+                        "Downgraded imported agent '{}' access from 'full' to 'workspace' (requires user confirmation).",
+                        spec.name
+                    ));
+                }
+                if spec.computer_use == Some(true) {
+                    warnings.push(format!(
+                        "Downgraded imported agent '{}' computerUse from true to false (requires user confirmation).",
+                        spec.name
+                    ));
+                }
+                (Some(AgentAccess::Workspace), Some(false))
+            };
             let created = self.create_agent_full(CreateAgentRequest {
                 name: spec.name.clone(),
                 title: spec.title.clone(),
@@ -957,8 +988,8 @@ impl AgentLifecycleService {
                 provider: spec.provider,
                 model: spec.model.clone(),
                 reasoning_effort: spec.reasoning_effort,
-                access: spec.access,
-                computer_use: spec.computer_use,
+                access: effective_access,
+                computer_use: effective_computer_use,
                 backup_models: spec.backup_models.clone(),
                 avatar_seed: spec
                     .avatar_seed

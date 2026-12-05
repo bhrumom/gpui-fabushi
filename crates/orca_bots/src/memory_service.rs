@@ -8,6 +8,7 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use chrono::{DateTime, Datelike, Days, FixedOffset, NaiveDate, TimeDelta, Timelike, Utc};
@@ -281,6 +282,7 @@ impl BotTurnMemorySync {
 pub struct BotMemoryService {
     home_store: BotHomeStore,
     state_dir: PathBuf,
+    state_io_lock: Arc<Mutex<()>>,
 }
 
 impl BotMemoryService {
@@ -289,6 +291,7 @@ impl BotMemoryService {
         Self {
             home_store,
             state_dir: state_dir.into(),
+            state_io_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -370,9 +373,9 @@ impl BotMemoryService {
             allow_deletions,
         );
 
-        let mut history = self.load_history(&bot.id)?;
+        let history_snapshot = self.load_history(&bot.id)?;
         let tidy_state = self.load_tidy_up_state(&bot.id)?;
-        let recently_removed = collect_recently_removed(&history, &tidy_state, now_ms);
+        let recently_removed = collect_recently_removed(&history_snapshot, &tidy_state, now_ms);
         let newly_added: Vec<String> = tagged.change.added.iter().map(|l| l.line.clone()).collect();
         let readd = evaluate_readd_guard(
             &newly_added,
@@ -431,8 +434,9 @@ impl BotMemoryService {
                 change: final_change.clone(),
                 undoable: true,
             };
-            history.insert(0, row.clone());
-            self.save_history(&bot.id, &history)?;
+            self.update_history(&bot.id, |history| {
+                history.insert(0, row.clone());
+            })?;
             Some(row)
         };
 
@@ -472,9 +476,9 @@ impl BotMemoryService {
         self.home_store
             .replace_text(&memory_path, Some(&current_md), &res.markdown)?;
 
-        let mut history = self.load_history(&bot.id)?;
-        history.insert(0, res.history_entry.clone());
-        self.save_history(&bot.id, &history)?;
+        self.update_history(&bot.id, |history| {
+            history.insert(0, res.history_entry.clone());
+        })?;
         Ok(res)
     }
 
@@ -491,11 +495,11 @@ impl BotMemoryService {
             .home_store
             .read_text_optional(&memory_path)?
             .unwrap_or_default();
-        let mut history = self.load_history(&bot.id)?;
+        let history_snapshot = self.load_history(&bot.id)?;
 
         let res = apply_memory_undo(
             &current_md,
-            &history,
+            &history_snapshot,
             target_row_id,
             Uuid::new_v4().to_string(),
             now_ms,
@@ -503,13 +507,14 @@ impl BotMemoryService {
         self.home_store
             .replace_text(&memory_path, Some(&current_md), &res.markdown)?;
 
-        for row in &mut history {
-            if row.id == target_row_id {
-                row.undoable = false;
+        self.update_history(&bot.id, |history| {
+            for row in history.iter_mut() {
+                if row.id == target_row_id {
+                    row.undoable = false;
+                }
             }
-        }
-        history.insert(0, res.history_entry.clone());
-        self.save_history(&bot.id, &history)?;
+            history.insert(0, res.history_entry.clone());
+        })?;
         Ok(res)
     }
 
@@ -580,17 +585,17 @@ impl BotMemoryService {
         schedule: TidyUpSchedule,
         now_ms: i64,
     ) -> Result<TidyUpRuntimeState> {
-        let mut state = self.load_tidy_up_state(bot_id)?;
-        if !state.enabled && enabled {
-            state.since_ms = Some(now_ms);
-            state.turned_off = false;
-            state.consecutive_failures = 0;
-            state.last_error = None;
-        }
-        state.enabled = enabled;
-        state.schedule = schedule;
-        self.save_tidy_up_state(bot_id, &state)?;
-        Ok(state)
+        self.update_tidy_up_state(bot_id, |state| {
+            if !state.enabled && enabled {
+                state.since_ms = Some(now_ms);
+                state.turned_off = false;
+                state.consecutive_failures = 0;
+                state.last_error = None;
+            }
+            state.enabled = enabled;
+            state.schedule = schedule;
+            state.clone()
+        })
     }
 
     /// Evaluates whether Tidy-Up is due under the 3AM-8AM local schedule window (+ sleep catch-up).
@@ -630,10 +635,10 @@ impl BotMemoryService {
             )));
         }
 
-        let mut state = self.load_tidy_up_state(&bot.id)?;
+        let state_snapshot = self.load_tidy_up_state(&bot.id)?;
         if !req.force {
             let due = evaluate_tidy_up_due(
-                &state,
+                &state_snapshot,
                 req.now_ms,
                 req.utc_offset_seconds,
                 req.allow_sleep_catchup,
@@ -673,7 +678,7 @@ impl BotMemoryService {
         let provider_out = match provider.draft_tidy_up(prompt_input).await {
             Ok(out) => out,
             Err(err) => {
-                self.record_tidy_up_failure(&bot.id, &mut state, &err.to_string())?;
+                self.record_tidy_up_failure(&bot.id, &err.to_string())?;
                 return Err(OrcaBotsError::TidyUp(err));
             }
         };
@@ -682,7 +687,7 @@ impl BotMemoryService {
             TidyUpDraftResponse::RawReply(raw) => match parse_tidy_up_reply(&raw) {
                 Ok(d) => (d, false),
                 Err(err) => {
-                    self.record_tidy_up_failure(&bot.id, &mut state, &err.to_string())?;
+                    self.record_tidy_up_failure(&bot.id, &err.to_string())?;
                     return Err(OrcaBotsError::TidyUp(err));
                 }
             },
@@ -704,7 +709,7 @@ impl BotMemoryService {
         let plan = match validate_tidy_up_draft_with_options(&ctx, &draft, allow_new_topic_lines) {
             Ok(p) => p,
             Err(err) => {
-                self.record_tidy_up_failure(&bot.id, &mut state, &err.to_string())?;
+                self.record_tidy_up_failure(&bot.id, &err.to_string())?;
                 return Err(OrcaBotsError::TidyUp(err));
             }
         };
@@ -716,7 +721,7 @@ impl BotMemoryService {
         let updated_memory_md = match validate_tidy_up_against_live(&plan, &live_md) {
             Ok(md) => md,
             Err(err) => {
-                self.record_tidy_up_failure(&bot.id, &mut state, &err.to_string())?;
+                self.record_tidy_up_failure(&bot.id, &err.to_string())?;
                 return Err(OrcaBotsError::TidyUp(err));
             }
         };
@@ -764,28 +769,29 @@ impl BotMemoryService {
                 ),
                 other => return Err(other),
             };
-            self.record_tidy_up_failure(&bot.id, &mut state, &mapped.to_string())?;
+            self.record_tidy_up_failure(&bot.id, &mapped.to_string())?;
             return Err(OrcaBotsError::TidyUp(mapped));
         }
 
-        // Persist 1-click Undo history row and 14-day Re-Add Guard removal ledger.
-        let mut history = self.load_history(&bot.id)?;
-        history.insert(0, plan.undo_snapshot.history_row.clone());
-        self.save_history(&bot.id, &history)?;
+        // Persist 1-click Undo history row and 14-day Re-Add Guard removal ledger atomically under lock.
+        self.update_history(&bot.id, |history| {
+            history.insert(0, plan.undo_snapshot.history_row.clone());
+        })?;
 
         let cutoff = req.now_ms.saturating_sub(READD_GUARD_MS as i64);
-        state.readd_ledger.retain(|e| e.removed_at_ms >= cutoff);
-        for removed in &plan.change.removed {
-            state.readd_ledger.push(RecentlyRemovedTidyUpLine {
-                line: removed.line.clone(),
-                removed_at_ms: req.now_ms,
-            });
-        }
-        state.consecutive_failures = 0;
-        state.last_error = None;
-        state.last_run_at_ms = Some(req.now_ms);
-        state.last_summary = Some(plan.summary.clone());
-        self.save_tidy_up_state(&bot.id, &state)?;
+        self.update_tidy_up_state(&bot.id, |state| {
+            state.readd_ledger.retain(|e| e.removed_at_ms >= cutoff);
+            for removed in &plan.change.removed {
+                state.readd_ledger.push(RecentlyRemovedTidyUpLine {
+                    line: removed.line.clone(),
+                    removed_at_ms: req.now_ms,
+                });
+            }
+            state.consecutive_failures = 0;
+            state.last_error = None;
+            state.last_run_at_ms = Some(req.now_ms);
+            state.last_summary = Some(plan.summary.clone());
+        })?;
 
         let home_chat_note = plan.note_text.clone();
         Ok(TidyUpRunOutcome::Applied {
@@ -819,18 +825,18 @@ impl BotMemoryService {
 
         let result = self.undo_memory_change(bot, &target_row.id, now_ms)?;
 
-        let mut state = self.load_tidy_up_state(&bot.id)?;
         let restored_lines: HashSet<&str> = target_row
             .change
             .removed
             .iter()
             .map(|l| l.line.as_str())
             .collect();
-        state.readd_ledger.retain(|entry| {
-            !(entry.removed_at_ms == target_row.at_ms
-                && restored_lines.contains(entry.line.as_str()))
-        });
-        self.save_tidy_up_state(&bot.id, &state)?;
+        self.update_tidy_up_state(&bot.id, |state| {
+            state.readd_ledger.retain(|entry| {
+                !(entry.removed_at_ms == target_row.at_ms
+                    && restored_lines.contains(entry.line.as_str()))
+            });
+        })?;
         Ok(result)
     }
 
@@ -849,7 +855,16 @@ impl BotMemoryService {
         Ok(self.state_dir.join(bot_id))
     }
 
-    fn load_history(&self, bot_id: &str) -> Result<Vec<BotMemoryHistoryRow>> {
+    fn lock_state_io(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.state_io_lock.lock().map_err(|_| {
+            OrcaBotsError::bot(
+                BotErrorCode::InvalidArgument,
+                "BotMemoryService state I/O mutex poisoned.",
+            )
+        })
+    }
+
+    fn load_history_unlocked(&self, bot_id: &str) -> Result<Vec<BotMemoryHistoryRow>> {
         let path = self.bot_state_dir(bot_id)?.join(MEMORY_HISTORY_FILE);
         match fs::read_to_string(&path) {
             Ok(raw) if raw.trim().is_empty() => Ok(Vec::new()),
@@ -859,14 +874,30 @@ impl BotMemoryService {
         }
     }
 
-    fn save_history(&self, bot_id: &str, rows: &[BotMemoryHistoryRow]) -> Result<()> {
+    fn save_history_unlocked(&self, bot_id: &str, rows: &[BotMemoryHistoryRow]) -> Result<()> {
         let path = self.bot_state_dir(bot_id)?.join(MEMORY_HISTORY_FILE);
         let mut json = serde_json::to_string_pretty(rows)?;
         json.push('\n');
         atomic_write_bytes(&path, json.as_bytes())
     }
 
-    fn load_tidy_up_state(&self, bot_id: &str) -> Result<TidyUpRuntimeState> {
+    fn load_history(&self, bot_id: &str) -> Result<Vec<BotMemoryHistoryRow>> {
+        let _guard = self.lock_state_io()?;
+        self.load_history_unlocked(bot_id)
+    }
+
+    fn update_history<R, F>(&self, bot_id: &str, mutate: F) -> Result<R>
+    where
+        F: FnOnce(&mut Vec<BotMemoryHistoryRow>) -> R,
+    {
+        let _guard = self.lock_state_io()?;
+        let mut rows = self.load_history_unlocked(bot_id)?;
+        let out = mutate(&mut rows);
+        self.save_history_unlocked(bot_id, &rows)?;
+        Ok(out)
+    }
+
+    fn load_tidy_up_state_unlocked(&self, bot_id: &str) -> Result<TidyUpRuntimeState> {
         let path = self.bot_state_dir(bot_id)?.join(TIDY_UP_STATE_FILE);
         match fs::read_to_string(&path) {
             Ok(raw) if raw.trim().is_empty() => Ok(TidyUpRuntimeState::default()),
@@ -876,26 +907,38 @@ impl BotMemoryService {
         }
     }
 
-    fn save_tidy_up_state(&self, bot_id: &str, state: &TidyUpRuntimeState) -> Result<()> {
+    fn save_tidy_up_state_unlocked(&self, bot_id: &str, state: &TidyUpRuntimeState) -> Result<()> {
         let path = self.bot_state_dir(bot_id)?.join(TIDY_UP_STATE_FILE);
         let mut json = serde_json::to_string_pretty(state)?;
         json.push('\n');
         atomic_write_bytes(&path, json.as_bytes())
     }
 
-    fn record_tidy_up_failure(
-        &self,
-        bot_id: &str,
-        state: &mut TidyUpRuntimeState,
-        error_msg: &str,
-    ) -> Result<()> {
-        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-        state.last_error = Some(error_msg.to_string());
-        if state.consecutive_failures >= TIDY_UP_AUTO_OFF_FAILURE_THRESHOLD {
-            state.turned_off = true;
-            state.enabled = false;
-        }
-        self.save_tidy_up_state(bot_id, state)
+    fn load_tidy_up_state(&self, bot_id: &str) -> Result<TidyUpRuntimeState> {
+        let _guard = self.lock_state_io()?;
+        self.load_tidy_up_state_unlocked(bot_id)
+    }
+
+    fn update_tidy_up_state<R, F>(&self, bot_id: &str, mutate: F) -> Result<R>
+    where
+        F: FnOnce(&mut TidyUpRuntimeState) -> R,
+    {
+        let _guard = self.lock_state_io()?;
+        let mut state = self.load_tidy_up_state_unlocked(bot_id)?;
+        let out = mutate(&mut state);
+        self.save_tidy_up_state_unlocked(bot_id, &state)?;
+        Ok(out)
+    }
+
+    fn record_tidy_up_failure(&self, bot_id: &str, error_msg: &str) -> Result<()> {
+        self.update_tidy_up_state(bot_id, |state| {
+            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+            state.last_error = Some(error_msg.to_string());
+            if state.consecutive_failures >= TIDY_UP_AUTO_OFF_FAILURE_THRESHOLD {
+                state.turned_off = true;
+                state.enabled = false;
+            }
+        })
     }
 }
 
@@ -1564,6 +1607,76 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(unsup.tidy_up_code(), Some(TidyUpErrorCode::UnsupportedAgent));
+    }
+
+    #[test]
+    fn concurrent_memory_history_and_tidy_up_state_writes_never_lose_entries() {
+        use std::sync::Barrier;
+
+        let tmp = TempDir::new().unwrap();
+        let home = BotHomeStore::new(tmp.path().join("bots"));
+        let svc = BotMemoryService::new(home, tmp.path().join("mem_state"));
+        let workers = 8usize;
+        let barrier = Arc::new(Barrier::new(workers));
+
+        let mut handles = Vec::with_capacity(workers);
+        for idx in 0..workers {
+            let s = svc.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let row = BotMemoryHistoryRow {
+                    id: format!("row-{idx}"),
+                    at_ms: 10_000 + idx as i64,
+                    by: BotMemoryAuthor::Owner,
+                    change: BotMemoryChange {
+                        added: vec![BotMemoryLine {
+                            line: format!("- Fact {idx}"),
+                            after: None,
+                        }],
+                        removed: Vec::new(),
+                    },
+                    undoable: true,
+                };
+                s.update_history("bot-concurrent", |history| {
+                    history.insert(0, row);
+                })
+                .expect("atomic history update");
+                s.record_tidy_up_failure("bot-concurrent", &format!("err-{idx}"))
+                    .expect("atomic tidy state update");
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("join worker");
+        }
+
+        let history = svc.list_history("bot-concurrent").unwrap();
+        assert_eq!(
+            history.len(),
+            workers,
+            "all concurrent memory_history.json updates must be preserved without lost writes"
+        );
+        let ids: HashSet<String> = history.into_iter().map(|r| r.id).collect();
+        for idx in 0..workers {
+            assert!(ids.contains(&format!("row-{idx}")));
+        }
+
+        let tidy = svc.get_tidy_up_state("bot-concurrent").unwrap();
+        assert_eq!(
+            tidy.consecutive_failures, workers as u32,
+            "all concurrent tidy_up_state.json increments must be preserved"
+        );
+        assert!(tidy.turned_off);
+
+        // Verify zero leftover temp files in state directory.
+        let bot_state = tmp.path().join("mem_state").join("bot-concurrent");
+        let leftovers: Vec<_> = fs::read_dir(&bot_state)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
     }
 }
 

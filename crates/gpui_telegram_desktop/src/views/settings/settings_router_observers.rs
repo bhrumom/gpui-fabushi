@@ -1114,6 +1114,7 @@ impl SettingsRouter {
              sb: Entity<SettingsBrowserSections>,
              cx: &mut Context<SettingsRouter>| {
                 let ev = sb.update(cx, |s, _| s.take_event());
+                router.sync_active_input_key(cx);
                 if let Some(ev) = ev {
                     if let SettingsBrowserEvent::UpdatePrefs(ref prefs) = ev {
                         router.preferences.browser = prefs.clone();

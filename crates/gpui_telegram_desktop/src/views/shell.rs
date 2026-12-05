@@ -43,9 +43,9 @@ use crate::views::app_shell::{
     local_subscription_bridge::ShellMagpieLocalState,
     propagate_theme_and_locale, resolve_active_target_chat_id,
     shell_theme::tdesktop_mode_for_window_appearance,
-    window_connecting_widget::ConnectionStatus as BannerConnectionStatus, ModalContainer,
-    ShellBotBrowserState, ShellBotFusionState, ShellContentHubState, ShellPanelState,
-    ShellThemeTargets,
+    window_connecting_widget::ConnectionStatus as BannerConnectionStatus, FabushiLocalHarness,
+    ModalContainer, ShellBotBrowserState, ShellBotFusionState, ShellContentHubState,
+    ShellPanelState, ShellThemeTargets,
 };
 use crate::views::apple_sidebar::{
     AppleSidebarEvent, PINNABLE_SECTIONS, RailHelpAction, load_page_rail_pins,
@@ -166,6 +166,9 @@ pub struct AppShell {
     pub browser_workspace: Option<Entity<BrowserWorkspace>>,
     pub openbot_workspace: Option<Entity<OpenBotWorkspaceShell>>,
     pub community_workspace: Option<Entity<CommunityWorkspace>>,
+    /// Unified single local Fabushi Agent Harness anchor coordinating brand paths (`~/.fabushi/`),
+    /// durable WAL state (`FabushiStateDb`), approval ledger, and per-account runtime roots.
+    pub fabushi_harness: Option<Arc<FabushiLocalHarness>>,
     pub orca_runtime: Option<Arc<OrcaDesktopRuntime>>,
     pub orca_bots_workspace: Option<Entity<OrcaBotsWorkspace>>,
     pub orca_ide_workspace: Option<Entity<OrcaIdeWorkspace>>,
@@ -368,6 +371,14 @@ impl AppShell {
                 crate::app::updater::CURRENT_APP_VERSION,
             );
 
+        let init_fabushi_harness = if persist_account_stores {
+            FabushiLocalHarness::open_for_shell(&app_root_dir, &init_prefs_dir, None)
+                .ok()
+                .map(Arc::new)
+        } else {
+            None
+        };
+
         let mut shell_instance = Self {
             nav_rail,
             apple_sidebar,
@@ -384,6 +395,7 @@ impl AppShell {
             browser_workspace: None,
             openbot_workspace: None,
             community_workspace: None,
+            fabushi_harness: init_fabushi_harness,
             orca_runtime: None,
             orca_bots_workspace: None,
             orca_ide_workspace: None,
@@ -610,6 +622,43 @@ impl AppShell {
 
     pub fn storage_layout(&self) -> AccountStorageLayout {
         AccountStorageLayout::new(&self.app_root_dir)
+    }
+
+    /// Lazily initializes (or re-binds on account switch) the single desktop [`FabushiLocalHarness`].
+    ///
+    /// Always anchors persistent state to the active account's `preferences_dir` when
+    /// `persist_account_stores` is enabled, and safely falls back to a process-isolated ephemeral
+    /// state DB in non-persistent/headless test environments without touching user home directories.
+    pub fn ensure_fabushi_harness(&mut self) -> Arc<FabushiLocalHarness> {
+        let scope_slug = self.active_account_scope_slug();
+        if let Some(ref existing) = self.fabushi_harness {
+            if existing.matches_scope(&self.preferences_dir, scope_slug.as_deref()) {
+                return Arc::clone(existing);
+            }
+        }
+        let opened = if self.persist_account_stores {
+            FabushiLocalHarness::open_for_shell(
+                &self.app_root_dir,
+                &self.preferences_dir,
+                scope_slug.clone(),
+            )
+            .or_else(|_| {
+                FabushiLocalHarness::open_ephemeral(
+                    &self.app_root_dir,
+                    &self.preferences_dir,
+                    scope_slug.clone(),
+                )
+            })
+        } else {
+            FabushiLocalHarness::open_ephemeral(
+                &self.app_root_dir,
+                &self.preferences_dir,
+                scope_slug.clone(),
+            )
+        };
+        let harness = Arc::new(opened.expect("open FabushiLocalHarness ephemeral fallback"));
+        self.fabushi_harness = Some(Arc::clone(&harness));
+        harness
     }
 
     pub(crate) fn whats_new_storage_dir(&self) -> PathBuf {
@@ -1413,6 +1462,11 @@ impl AppShell {
         self.community_workspace = None;
         self.community_pending_share = None;
         self.community_ime_preedit_input_gen = None;
+        if let Some(prev_harness) = self.fabushi_harness.take() {
+            if let Some(slug) = prev_harness.account_scope_slug() {
+                prev_harness.revoke_session_approvals(slug);
+            }
+        }
         self.orca_runtime = None;
         self.orca_bots_workspace = None;
         self.orca_ide_workspace = None;
@@ -1639,6 +1693,7 @@ impl AppShell {
             }
         }
         self.coding_host.registered_for_auth_gen = None;
+        let _ = self.ensure_fabushi_harness();
         self.ensure_coding_host_runtime(cx);
         self.announce_coding_host_to_server(cx);
         self.bootstrap_local_bot_browser_and_vault_with_auth(vault_bootstrap, cx);
@@ -1986,9 +2041,13 @@ impl AppShell {
         }
     }
 
-    /// Returns the OpenBot workspace data directory scoped under the desktop preferences directory.
+    /// Returns the coordinated local agent workspace directory scoped under `FabushiLocalHarness`.
     pub fn openbot_data_dir(&self) -> PathBuf {
-        self.preferences_dir.join("openbot")
+        self.fabushi_harness
+            .as_ref()
+            .filter(|h| h.storage_root() == self.preferences_dir.as_path())
+            .map(|h| h.agent_workspace_dir())
+            .unwrap_or_else(|| FabushiLocalHarness::resolve_agent_workspace_dir(&self.preferences_dir))
     }
 
     /// Lazily constructs and hydrates the mounted [`OpenBotWorkspaceShell`] GPUI entity,
@@ -3007,11 +3066,19 @@ impl AppShell {
             })
             .unwrap_or((30, None));
         let data_dir = self.openbot_data_dir();
+        let harness_for_usage = self.fabushi_harness.clone();
         let pref_dir = self.preferences_dir.clone();
-        let fabushi_dir = self
-            .session_sync
-            .user_id
-            .map(|uid| crate::views::app_shell::shell_bot_browser::user_local_fabushi_dir(&pref_dir, uid));
+        let fabushi_dir = self.session_sync.user_id.map(|uid| {
+            harness_for_usage
+                .as_ref()
+                .filter(|h| h.storage_root() == pref_dir.as_path())
+                .map(|h| h.local_fabushi_dir(uid))
+                .unwrap_or_else(|| {
+                    crate::views::app_shell::shell_bot_browser::user_local_fabushi_dir(
+                        &pref_dir, uid,
+                    )
+                })
+        });
         let local_fabushi_opt = self.bot_browser.local_fabushi.clone();
 
         // Build known assistant directory (`(id, display_name, provider_hint)`) & name map

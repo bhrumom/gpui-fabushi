@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use fabushi_harness::brand::BrandEnvResolver;
+use fabushi_harness::browser_policy::loopback_host;
+use fabushi_harness::security::policy::{SafeHttpConfig, SafeHttpPolicy};
 use openbot_contracts::agents::{
     AGENT_BACKUP_MODEL_LIMIT, AgentModelChoice, AgentSummary, AgentUsageLimitReturn,
     DEFAULT_PROVIDER_ACCOUNT_ID, UpdateAgentInput, same_agent_model_choice,
 };
-use openbot_contracts::avatar::{AVATAR_HUES, is_avatar_seed, stable_index};
 use openbot_contracts::conversation::{ConversationMessage, ConversationMessageAuthor};
 use openbot_contracts::limits::{INPUT_LIMITS, is_bounded_string, utf16_len};
 use openbot_contracts::providers::{
@@ -46,6 +48,9 @@ const HANDOFF_RECENT_BUDGET: usize = 22_000;
 const HANDOFF_OLDER_BUDGET: usize = 3_500;
 const HANDOFF_STEPS_BUDGET: usize = 8_000;
 const MODEL_LIST_BODY_LIMIT: usize = 1024 * 1024;
+const COMPLETION_BODY_LIMIT: usize = 4 * 1024 * 1024;
+const SSE_LINE_BYTES_LIMIT: usize = 256 * 1024;
+const ERROR_BODY_BYTES_LIMIT: usize = 16 * 1024;
 const SCAN_TIMEOUT_MS: u64 = 1_500;
 const COMPLETION_TIMEOUT_MS: u64 = 30_000;
 
@@ -589,12 +594,50 @@ struct StoredCustomAgentsFile {
     agents: Vec<StoredCustomAgentRecord>,
 }
 
+/// Input passed to a pluggable [`ProviderBackend`] for executing a real or test-injected turn.
+#[derive(Debug, Clone)]
+pub struct ProviderCompletionInput {
+    pub agent: AgentSummary,
+    pub provider: AgentProviderId,
+    pub model: String,
+    pub thread_id: String,
+    pub prompt: String,
+    pub handoff_prompt: Option<String>,
+}
+
+/// Pluggable provider execution backend (e.g., custom runtime bridge or explicit test double).
+///
+/// When no backend is attached, [`ProviderRuntimeManager`] requires a real configured provider
+/// API key or custom HTTP endpoint and refuses to fabricate placeholder answers.
+pub trait ProviderBackend: Send + Sync {
+    fn complete_turn(&self, input: &ProviderCompletionInput) -> RuntimeResult<String>;
+
+    fn generate_ephemeral_text(
+        &self,
+        provider: AgentProviderId,
+        model: &str,
+        _prompt: &str,
+    ) -> RuntimeResult<String> {
+        Err(OpenBotRuntimeError::ProviderUnavailable {
+            provider: provider.as_str().to_string(),
+            message: format!(
+                "Attached provider backend does not implement ephemeral text generation for '{}/{}'.",
+                provider.as_str(),
+                model
+            ),
+        })
+    }
+}
+
 /// Thread-safe provider runtime registry, local/ACP discovery engine, custom endpoint store,
 /// and automatic `<= 8` backup-model failover coordinator.
 pub struct ProviderRuntimeManager {
     database: OpenBotDatabase,
     data_dir: PathBuf,
     http_client: reqwest::Client,
+    http_policy: SafeHttpPolicy,
+    trusted_loopback_origins: RwLock<HashSet<String>>,
+    provider_backend: RwLock<Option<Arc<dyn ProviderBackend>>>,
     custom_providers: RwLock<Vec<CustomProviderEndpoint>>,
     custom_agents: RwLock<Vec<StoredCustomAgentRecord>>,
     agent_store: RwLock<Option<AgentStore>>,
@@ -628,10 +671,19 @@ impl ProviderRuntimeManager {
             .build()
             .map_err(|e| OpenBotRuntimeError::Http(format!("Failed to initialize HTTP client: {e}")))?;
 
+        let http_policy = SafeHttpPolicy::new(SafeHttpConfig {
+            timeout: Duration::from_millis(COMPLETION_TIMEOUT_MS),
+            max_response_bytes: COMPLETION_BODY_LIMIT,
+            ..SafeHttpConfig::default()
+        });
+
         Ok(Arc::new(Self {
             database,
             data_dir,
             http_client,
+            http_policy,
+            trusted_loopback_origins: RwLock::new(HashSet::new()),
+            provider_backend: RwLock::new(None),
             custom_providers: RwLock::new(custom_providers),
             custom_agents: RwLock::new(custom_agents),
             agent_store: RwLock::new(None),
@@ -642,6 +694,27 @@ impl ProviderRuntimeManager {
         &self.data_dir
     }
 
+    /// Attaches an explicit [`ProviderBackend`] (e.g. a real CLI/harness bridge or deterministic test double).
+    pub fn set_provider_backend(&self, backend: Option<Arc<dyn ProviderBackend>>) {
+        *self
+            .provider_backend
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = backend;
+    }
+
+    /// Explicitly trusts a specific local loopback origin (`http://127.0.0.1:<port>`,
+    /// `http://[::1]:<port>`, or `http://localhost:<port>`) for local model servers (e.g. Ollama /
+    /// LM Studio) or local integration test servers while keeping all non-public/RFC1918/IMDS
+    /// endpoints strictly blocked by [`SafeHttpPolicy`].
+    pub fn allow_trusted_loopback_origin(&self, origin: impl AsRef<str>) -> RuntimeResult<()> {
+        let canonical = canonicalize_trusted_loopback_origin(origin.as_ref())?;
+        self.trusted_loopback_origins
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(canonical);
+        Ok(())
+    }
+
     /// Attaches the shared `AgentStore` so failover & `release_usage_limit` stay coherent
     /// with `AgentLifecycleService`'s in-memory roster cache as well as SQLite.
     pub fn attach_agent_store(&self, store: AgentStore) {
@@ -650,9 +723,9 @@ impl ProviderRuntimeManager {
 
     pub fn probe_provider_cli(&self, provider: AgentProviderId) -> ProviderCliProbe {
         let info = provider_harness_info(provider);
-        let env_override_key = format!("OPENBOT_{}_PATH", provider.as_str().to_ascii_uppercase());
-        let resolved = env::var(&env_override_key)
-            .ok()
+        let env_suffix = format!("{}_PATH", provider.as_str().to_ascii_uppercase());
+        let resolved = BrandEnvResolver::resolve(&env_suffix)
+            .map(|v| v.value)
             .filter(|v| !v.trim().is_empty())
             .and_then(|v| resolve_command_in_paths(&v, &[self.data_dir.join("provider-runtimes").join("bin")]))
             .or_else(|| {
@@ -663,11 +736,7 @@ impl ProviderRuntimeManager {
             })
             .map(|p| p.to_string_lossy().into_owned());
 
-        let api_key_configured = info.api_key_env_vars.iter().any(|var| {
-            env::var(var)
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty())
-        });
+        let api_key_configured = resolve_provider_api_key(provider, &info).is_some();
 
         ProviderCliProbe {
             provider,
@@ -1122,22 +1191,34 @@ impl ProviderRuntimeManager {
             return self.perform_failover_outcome(req, &turn_id, FailoverCause::RateLimit);
         }
 
-        let answer_text = synthesize_turn_answer(
+        let primary_res = self.execute_single_provider_sync(
             &req.agent,
             req.agent.provider,
             &primary_model,
+            &req.thread_id,
             &req.prompt,
             req.handoff_prompt.as_deref(),
         );
-        Ok(TurnExecutionOutcome {
-            turn_id,
-            active_provider: req.agent.provider,
-            active_model: primary_model,
-            answer_text,
-            usage_limit_return: req.agent.usage_limit_return.clone(),
-            handoff_prompt: req.handoff_prompt.clone(),
-            model_switch_item_type: None,
-        })
+
+        match primary_res {
+            Ok(answer_text) if !answer_text.trim().is_empty() => Ok(TurnExecutionOutcome {
+                turn_id,
+                active_provider: req.agent.provider,
+                active_model: primary_model,
+                answer_text,
+                usage_limit_return: req.agent.usage_limit_return.clone(),
+                handoff_prompt: req.handoff_prompt.clone(),
+                model_switch_item_type: None,
+            }),
+            Ok(_) => self.perform_failover_outcome(req, &turn_id, FailoverCause::EmptyAnswer),
+            Err(err) => {
+                let cause = classify_runtime_error(&err);
+                if self.select_backup_failover(&req.agent, cause).is_some() {
+                    return self.perform_failover_outcome(req, &turn_id, cause);
+                }
+                Err(err)
+            }
+        }
     }
 
     pub async fn execute_turn_async(
@@ -1146,135 +1227,67 @@ impl ProviderRuntimeManager {
     ) -> RuntimeResult<TurnExecutionOutcome> {
         let turn_id = format!("turn-{}", Uuid::new_v4());
         if req.simulate_primary_rate_limit {
-            return self.perform_failover_outcome(&req, &turn_id, FailoverCause::RateLimit);
+            return self
+                .perform_failover_outcome_async(&req, &turn_id, FailoverCause::RateLimit)
+                .await;
         }
 
-        if env::var("OPENBOT_LIVE_PROVIDERS").as_deref() == Ok("1") {
-            let primary_model = resolve_model_name(req.agent.provider, &req.agent.model);
-            if let Some(http_req) = self.build_live_request(
+        let primary_model = resolve_model_name(req.agent.provider, &req.agent.model);
+        let primary_res = self
+            .execute_single_provider_async(
+                &req.agent,
                 req.agent.provider,
                 &primary_model,
-                Some(&req.agent.description),
+                &req.thread_id,
                 &req.prompt,
                 req.handoff_prompt.as_deref(),
-            ) {
-                match self.execute_http_completion(&http_req).await {
-                    Ok(answer_text) if !answer_text.trim().is_empty() => {
-                        return Ok(TurnExecutionOutcome {
-                            turn_id,
-                            active_provider: req.agent.provider,
-                            active_model: primary_model,
-                            answer_text,
-                            usage_limit_return: req.agent.usage_limit_return.clone(),
-                            handoff_prompt: req.handoff_prompt.clone(),
-                            model_switch_item_type: None,
-                        });
-                    }
-                    Ok(_) => {
-                        return self.perform_failover_outcome(
-                            &req,
-                            &turn_id,
-                            FailoverCause::EmptyAnswer,
-                        );
-                    }
-                    Err(err) => {
-                        let cause = classify_runtime_error(&err);
-                        if self.select_backup_failover(&req.agent, cause).is_some() {
-                            return self.perform_failover_outcome(&req, &turn_id, cause);
-                        }
-                        return Err(err);
-                    }
+            )
+            .await;
+
+        match primary_res {
+            Ok(answer_text) if !answer_text.trim().is_empty() => Ok(TurnExecutionOutcome {
+                turn_id,
+                active_provider: req.agent.provider,
+                active_model: primary_model,
+                answer_text,
+                usage_limit_return: req.agent.usage_limit_return.clone(),
+                handoff_prompt: req.handoff_prompt.clone(),
+                model_switch_item_type: None,
+            }),
+            Ok(_) => {
+                self.perform_failover_outcome_async(&req, &turn_id, FailoverCause::EmptyAnswer)
+                    .await
+            }
+            Err(err) => {
+                let cause = classify_runtime_error(&err);
+                if self.select_backup_failover(&req.agent, cause).is_some() {
+                    return self
+                        .perform_failover_outcome_async(&req, &turn_id, cause)
+                        .await;
                 }
+                Err(err)
             }
         }
-
-        self.execute_turn_with_failover(&req)
     }
 
     pub async fn execute_http_completion(&self, req: &HttpCompletionRequest) -> RuntimeResult<String> {
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers.insert(
-            ACCEPT,
-            HeaderValue::from_static(if req.stream {
-                "text/event-stream"
-            } else {
-                "application/json"
-            }),
-        );
-        if let Some(key) = &req.api_key
-            && !key.is_empty()
-        {
-            match req.dialect {
-                WireDialect::AnthropicMessages => {
-                    if let Ok(val) = HeaderValue::from_str(key) {
-                        headers.insert(HeaderName::from_static("x-api-key"), val);
-                    }
-                    headers.insert(
-                        HeaderName::from_static("anthropic-version"),
-                        HeaderValue::from_static("2023-06-01"),
-                    );
-                }
-                WireDialect::OpenAiChatCompletions => {
-                    if let Ok(val) = HeaderValue::from_str(&format!("Bearer {key}")) {
-                        headers.insert(AUTHORIZATION, val);
-                    }
-                }
-            }
-        }
-        for (name, value) in &req.extra_headers {
-            if let (Ok(hn), Ok(hv)) = (
-                HeaderName::from_bytes(name.as_bytes()),
-                HeaderValue::from_str(value),
-            ) {
-                headers.insert(hn, hv);
-            }
-        }
+        self.execute_http_completion_streaming(req, |_| {}).await
+    }
 
-        let body_bytes = serde_json::to_vec(&req.body)?;
-        let response = self
-            .http_client
-            .post(&req.endpoint_url)
-            .headers(headers)
-            .body(body_bytes)
-            .send()
-            .await
-            .map_err(|e| {
-                OpenBotRuntimeError::Http(format!(
-                    "HTTP transport failed: {}",
-                    magpie_gateway::format_reqwest_error_chain(&e)
-                ))
-            })?;
-
-        let status = response.status();
-        let raw = response
-            .bytes()
-            .await
-            .map_err(|e| {
-                OpenBotRuntimeError::Http(format!(
-                    "Failed reading response body: {}",
-                    magpie_gateway::format_reqwest_error_chain(&e)
-                ))
-            })?;
-
-        if !status.is_success() {
-            let detail = String::from_utf8_lossy(&raw).chars().take(400).collect::<String>();
-            return Err(error_from_http_status(&req.model, status.as_u16(), &detail));
-        }
-
-        let text_body = String::from_utf8_lossy(&raw);
-        if req.stream {
-            let mut combined = String::new();
-            for line in text_body.lines() {
-                if let Some(delta) = parse_sse_text_delta(req.dialect, line) {
-                    combined.push_str(&delta);
-                }
-            }
-            if !combined.is_empty() {
-                return Ok(combined);
-            }
-        }
-        parse_completion_json(req.dialect, &raw)
+    /// Executes an HTTP/SSE completion request validated by [`SafeHttpPolicy`] (blocking private,
+    /// loopback, IMDS, non-canonical IP, DNS-rebinding, and 3xx redirect SSRF unless an exact
+    /// loopback origin was explicitly trusted), reading response chunks incrementally and invoking
+    /// `on_delta` on each parsed SSE text delta as it arrives.
+    pub async fn execute_http_completion_streaming<F>(
+        &self,
+        req: &HttpCompletionRequest,
+        on_delta: F,
+    ) -> RuntimeResult<String>
+    where
+        F: FnMut(&str),
+    {
+        let client = self.validated_http_client_for_url(&req.endpoint_url).await?;
+        execute_http_completion_with_client(&client, req, on_delta).await
     }
 
     pub fn generate_ephemeral_text(
@@ -1301,53 +1314,206 @@ impl ProviderRuntimeManager {
                 "Invalid model identifier '{model}'."
             )));
         }
-        if trimmed.contains("Return a JSON object with exactly: name (1-80 characters)") {
-            return Ok(synthesize_profile_draft_json(trimmed));
-        }
         let resolved_model = resolve_model_name(provider, model);
-        let response = format!(
-            "[{} / {}] {}",
-            provider.descriptor().display_name,
-            resolved_model,
-            summarize_ephemeral_prompt(trimmed)
-        );
-        Ok(truncate_utf16_head(&response, HANDOFF_MAX_CHARS))
+
+        if let Some(backend) = self
+            .provider_backend
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            let text = backend.generate_ephemeral_text(provider, &resolved_model, trimmed)?;
+            return Ok(truncate_utf16_head(&text, HANDOFF_MAX_CHARS));
+        }
+
+        if let Some(http_req) =
+            self.build_live_request(provider, &resolved_model, None, trimmed, None)
+        {
+            let text = self.run_http_completion_sync(&http_req)?;
+            return Ok(truncate_utf16_head(&text, HANDOFF_MAX_CHARS));
+        }
+
+        Err(OpenBotRuntimeError::ProviderUnavailable {
+            provider: provider.as_str().to_string(),
+            message: format!(
+                "Provider '{}' (model '{}') is not configured for ephemeral generation; configure a valid API key, custom provider endpoint, or ProviderBackend.",
+                provider.as_str(),
+                resolved_model
+            ),
+        })
     }
 }
 
 impl ProviderRuntimeManager {
-    fn perform_failover_outcome(
-        &self,
-        req: &StartTurnRequest,
-        turn_id: &str,
-        cause: FailoverCause,
-    ) -> RuntimeResult<TurnExecutionOutcome> {
-        let Some((backup, usage_limit_return)) = self.select_backup_failover(&req.agent, cause)
-        else {
-            return Err(match cause {
-                FailoverCause::UsageLimit | FailoverCause::RateLimit => {
-                    OpenBotRuntimeError::RateLimited {
-                        provider: req.agent.provider.as_str().to_string(),
-                        retry_after_ms: Some(60_000),
-                        message: format!(
-                            "Provider {} hit {} and no automatic backup model is available.",
-                            req.agent.provider.as_str(),
-                            cause.as_str()
-                        ),
-                    }
-                }
-                _ => OpenBotRuntimeError::ProviderUnavailable {
-                    provider: req.agent.provider.as_str().to_string(),
-                    message: format!(
-                        "Provider {} failed ({}) and no automatic backup model is available.",
-                        req.agent.provider.as_str(),
-                        cause.as_str()
-                    ),
-                },
-            });
-        };
+    async fn validated_http_client_for_url(&self, raw_url: &str) -> RuntimeResult<reqwest::Client> {
+        if let Ok(origin) = canonicalize_trusted_loopback_origin(raw_url) {
+            let is_trusted = self
+                .trusted_loopback_origins
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&origin);
+            if is_trusted {
+                return Ok(self.http_client.clone());
+            }
+        }
 
-        let handoff = match &req.handoff_prompt {
+        let endpoint = self
+            .http_policy
+            .validate_url_and_resolved_ips(raw_url)
+            .await
+            .map_err(|err| {
+                OpenBotRuntimeError::Forbidden(format!(
+                    "Provider HTTP endpoint blocked by SafeHttpPolicy: {err}"
+                ))
+            })?;
+        self.http_policy
+            .build_pinned_no_redirect_client(&endpoint)
+            .map_err(|err| {
+                OpenBotRuntimeError::Http(format!(
+                    "Failed to construct pinned HTTP client: {err}"
+                ))
+            })
+    }
+
+    fn execute_single_provider_sync(
+        &self,
+        agent: &AgentSummary,
+        provider: AgentProviderId,
+        model: &str,
+        thread_id: &str,
+        prompt: &str,
+        handoff_prompt: Option<&str>,
+    ) -> RuntimeResult<String> {
+        if let Some(backend) = self
+            .provider_backend
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return backend.complete_turn(&ProviderCompletionInput {
+                agent: agent.clone(),
+                provider,
+                model: model.to_string(),
+                thread_id: thread_id.to_string(),
+                prompt: prompt.to_string(),
+                handoff_prompt: handoff_prompt.map(str::to_string),
+            });
+        }
+
+        if let Some(http_req) = self.build_live_request(
+            provider,
+            model,
+            Some(&agent.description),
+            prompt,
+            handoff_prompt,
+        ) {
+            return self.run_http_completion_sync(&http_req);
+        }
+
+        Err(OpenBotRuntimeError::ProviderUnavailable {
+            provider: provider.as_str().to_string(),
+            message: format!(
+                "Provider '{}' (model '{}') is unavailable: configure a valid API key, custom provider endpoint, or attach a ProviderBackend.",
+                provider.as_str(),
+                model
+            ),
+        })
+    }
+
+    async fn execute_single_provider_async(
+        &self,
+        agent: &AgentSummary,
+        provider: AgentProviderId,
+        model: &str,
+        thread_id: &str,
+        prompt: &str,
+        handoff_prompt: Option<&str>,
+    ) -> RuntimeResult<String> {
+        if let Some(backend) = self
+            .provider_backend
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return backend.complete_turn(&ProviderCompletionInput {
+                agent: agent.clone(),
+                provider,
+                model: model.to_string(),
+                thread_id: thread_id.to_string(),
+                prompt: prompt.to_string(),
+                handoff_prompt: handoff_prompt.map(str::to_string),
+            });
+        }
+
+        if let Some(http_req) = self.build_live_request(
+            provider,
+            model,
+            Some(&agent.description),
+            prompt,
+            handoff_prompt,
+        ) {
+            return self.execute_http_completion(&http_req).await;
+        }
+
+        Err(OpenBotRuntimeError::ProviderUnavailable {
+            provider: provider.as_str().to_string(),
+            message: format!(
+                "Provider '{}' (model '{}') is unavailable: configure a valid API key, custom provider endpoint, or attach a ProviderBackend.",
+                provider.as_str(),
+                model
+            ),
+        })
+    }
+
+    fn run_http_completion_sync(&self, req: &HttpCompletionRequest) -> RuntimeResult<String> {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| handle.block_on(self.execute_http_completion(req)))
+            }
+            Ok(_) => {
+                let req_owned = req.clone();
+                let http_client = self.http_client.clone();
+                let http_policy = self.http_policy.clone();
+                let trusted = self
+                    .trusted_loopback_origins
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| {
+                            OpenBotRuntimeError::Http(format!("Failed to build HTTP runtime: {e}"))
+                        })?;
+                    rt.block_on(execute_standalone_http_completion(
+                        &http_client,
+                        &http_policy,
+                        &trusted,
+                        &req_owned,
+                    ))
+                })
+                .join()
+                .map_err(|_| {
+                    OpenBotRuntimeError::Execution(
+                        "HTTP completion worker thread panicked".to_string(),
+                    )
+                })?
+            }
+            Err(_) => {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| {
+                        OpenBotRuntimeError::Http(format!("Failed to build HTTP runtime: {e}"))
+                    })?;
+                rt.block_on(self.execute_http_completion(req))
+            }
+        }
+    }
+
+    fn build_failover_handoff(&self, req: &StartTurnRequest) -> String {
+        match &req.handoff_prompt {
             Some(existing) if existing.starts_with(HANDOFF_START) => {
                 truncate_utf16_head(existing, HANDOFF_MAX_CHARS)
             }
@@ -1361,17 +1527,65 @@ impl ProviderRuntimeManager {
                     .unwrap_or_default();
                 build_handoff_packet(&messages, None, &req.prompt)
             }
+        }
+    }
+
+    fn perform_failover_outcome(
+        &self,
+        req: &StartTurnRequest,
+        turn_id: &str,
+        cause: FailoverCause,
+    ) -> RuntimeResult<TurnExecutionOutcome> {
+        let Some((backup, usage_limit_return)) = self.select_backup_failover(&req.agent, cause)
+        else {
+            return Err(failover_exhausted_error(req.agent.provider, cause));
         };
 
-        self.persist_agent_failover(&req.agent.id, &backup, &usage_limit_return)?;
-
-        let answer_text = synthesize_turn_answer(
+        let handoff = self.build_failover_handoff(req);
+        let answer_text = self.execute_single_provider_sync(
             &req.agent,
             backup.provider,
             &backup.model,
+            &req.thread_id,
             &req.prompt,
             Some(&handoff),
-        );
+        )?;
+        self.persist_agent_failover(&req.agent.id, &backup, &usage_limit_return)?;
+
+        Ok(TurnExecutionOutcome {
+            turn_id: turn_id.to_string(),
+            active_provider: backup.provider,
+            active_model: backup.model,
+            answer_text,
+            usage_limit_return: Some(usage_limit_return),
+            handoff_prompt: Some(handoff),
+            model_switch_item_type: Some(cause.model_switch_item_type()),
+        })
+    }
+
+    async fn perform_failover_outcome_async(
+        &self,
+        req: &StartTurnRequest,
+        turn_id: &str,
+        cause: FailoverCause,
+    ) -> RuntimeResult<TurnExecutionOutcome> {
+        let Some((backup, usage_limit_return)) = self.select_backup_failover(&req.agent, cause)
+        else {
+            return Err(failover_exhausted_error(req.agent.provider, cause));
+        };
+
+        let handoff = self.build_failover_handoff(req);
+        let answer_text = self
+            .execute_single_provider_async(
+                &req.agent,
+                backup.provider,
+                &backup.model,
+                &req.thread_id,
+                &req.prompt,
+                Some(&handoff),
+            )
+            .await?;
+        self.persist_agent_failover(&req.agent.id, &backup, &usage_limit_return)?;
 
         Ok(TurnExecutionOutcome {
             turn_id: turn_id.to_string(),
@@ -1466,16 +1680,13 @@ impl ProviderRuntimeManager {
                 extra_headers,
                 system_prompt,
                 &combined_prompt,
-                false,
+                true,
             ));
         }
 
         let info = provider_harness_info(provider);
         let base_url = info.default_base_url?;
-        let api_key = info
-            .api_key_env_vars
-            .iter()
-            .find_map(|k| env::var(k).ok().filter(|v| !v.trim().is_empty()))?;
+        let api_key = resolve_provider_api_key(provider, &info)?;
         Some(build_http_completion_request(
             provider,
             base_url,
@@ -1484,9 +1695,275 @@ impl ProviderRuntimeManager {
             Vec::new(),
             system_prompt,
             &combined_prompt,
-            false,
+            true,
         ))
     }
+}
+
+fn resolve_provider_api_key(
+    provider: AgentProviderId,
+    info: &ProviderHarnessInfo,
+) -> Option<String> {
+    let provider_suffix = format!("{}_API_KEY", provider.as_str().to_ascii_uppercase());
+    if let Some(resolved) = BrandEnvResolver::resolve(&provider_suffix) {
+        return Some(resolved.value);
+    }
+    for var in info.api_key_env_vars {
+        if let Some(resolved) = BrandEnvResolver::resolve(var) {
+            return Some(resolved.value);
+        }
+        if let Ok(val) = env::var(var)
+            && !val.trim().is_empty()
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn canonicalize_trusted_loopback_origin(raw: &str) -> RuntimeResult<String> {
+    let parsed = Url::parse(raw.trim()).map_err(|err| {
+        OpenBotRuntimeError::Validation(format!("Invalid loopback origin '{raw}': {err}"))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(OpenBotRuntimeError::Validation(format!(
+            "Loopback origin must use http:// or https://, got '{}'",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(OpenBotRuntimeError::Validation(
+            "Loopback origin must not contain credentials".to_string(),
+        ));
+    }
+    let host = parsed.host_str().ok_or_else(|| {
+        OpenBotRuntimeError::Validation("Loopback origin missing host".to_string())
+    })?;
+    if !loopback_host(host) {
+        return Err(OpenBotRuntimeError::Validation(format!(
+            "Host '{host}' is not a loopback address"
+        )));
+    }
+    let port = parsed.port_or_known_default().ok_or_else(|| {
+        OpenBotRuntimeError::Validation("Loopback origin missing port".to_string())
+    })?;
+    Ok(format!("{}://{}:{}", parsed.scheme(), host.to_ascii_lowercase(), port))
+}
+
+fn failover_exhausted_error(
+    provider: AgentProviderId,
+    cause: FailoverCause,
+) -> OpenBotRuntimeError {
+    match cause {
+        FailoverCause::UsageLimit | FailoverCause::RateLimit => OpenBotRuntimeError::RateLimited {
+            provider: provider.as_str().to_string(),
+            retry_after_ms: Some(60_000),
+            message: format!(
+                "Provider {} hit {} and no automatic backup model is available.",
+                provider.as_str(),
+                cause.as_str()
+            ),
+        },
+        _ => OpenBotRuntimeError::ProviderUnavailable {
+            provider: provider.as_str().to_string(),
+            message: format!(
+                "Provider {} failed ({}) and no automatic backup model is available.",
+                provider.as_str(),
+                cause.as_str()
+            ),
+        },
+    }
+}
+
+async fn execute_standalone_http_completion(
+    http_client: &reqwest::Client,
+    http_policy: &SafeHttpPolicy,
+    trusted_loopback_origins: &HashSet<String>,
+    req: &HttpCompletionRequest,
+) -> RuntimeResult<String> {
+    let client = if let Ok(origin) = canonicalize_trusted_loopback_origin(&req.endpoint_url)
+        && trusted_loopback_origins.contains(&origin)
+    {
+        http_client.clone()
+    } else {
+        let endpoint = http_policy
+            .validate_url_and_resolved_ips(&req.endpoint_url)
+            .await
+            .map_err(|err| {
+                OpenBotRuntimeError::Forbidden(format!(
+                    "Provider HTTP endpoint blocked by SafeHttpPolicy: {err}"
+                ))
+            })?;
+        http_policy
+            .build_pinned_no_redirect_client(&endpoint)
+            .map_err(|err| {
+                OpenBotRuntimeError::Http(format!(
+                    "Failed to construct pinned HTTP client: {err}"
+                ))
+            })?
+    };
+
+    execute_http_completion_with_client(&client, req, |_| {}).await
+}
+
+async fn execute_http_completion_with_client<F>(
+    client: &reqwest::Client,
+    req: &HttpCompletionRequest,
+    mut on_delta: F,
+) -> RuntimeResult<String>
+where
+    F: FnMut(&str),
+{
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(
+        ACCEPT,
+        HeaderValue::from_static(if req.stream {
+            "text/event-stream"
+        } else {
+            "application/json"
+        }),
+    );
+    if let Some(key) = &req.api_key
+        && !key.is_empty()
+    {
+        match req.dialect {
+            WireDialect::AnthropicMessages => {
+                if let Ok(val) = HeaderValue::from_str(key) {
+                    headers.insert(HeaderName::from_static("x-api-key"), val);
+                }
+                headers.insert(
+                    HeaderName::from_static("anthropic-version"),
+                    HeaderValue::from_static("2023-06-01"),
+                );
+            }
+            WireDialect::OpenAiChatCompletions => {
+                if let Ok(val) = HeaderValue::from_str(&format!("Bearer {key}")) {
+                    headers.insert(AUTHORIZATION, val);
+                }
+            }
+        }
+    }
+    for (name, value) in &req.extra_headers {
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            headers.insert(hn, hv);
+        }
+    }
+
+    let body_bytes = serde_json::to_vec(&req.body)?;
+    let mut response = client
+        .post(&req.endpoint_url)
+        .headers(headers)
+        .body(body_bytes)
+        .send()
+        .await
+        .map_err(|e| {
+            OpenBotRuntimeError::Http(format!(
+                "HTTP transport failed: {}",
+                magpie_gateway::format_reqwest_error_chain(&e)
+            ))
+        })?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let mut err_buf = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
+            OpenBotRuntimeError::Http(format!(
+                "Failed reading error response body: {}",
+                magpie_gateway::format_reqwest_error_chain(&e)
+            ))
+        })? {
+            let remaining = ERROR_BODY_BYTES_LIMIT.saturating_sub(err_buf.len());
+            if remaining == 0 {
+                break;
+            }
+            let take = chunk.len().min(remaining);
+            err_buf.extend_from_slice(&chunk[..take]);
+            if err_buf.len() >= ERROR_BODY_BYTES_LIMIT {
+                break;
+            }
+        }
+        let detail = String::from_utf8_lossy(&err_buf)
+            .chars()
+            .take(400)
+            .collect::<String>();
+        return Err(error_from_http_status(&req.model, status.as_u16(), &detail));
+    }
+
+    let is_event_stream = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+    let parse_sse = req.stream || is_event_stream;
+
+    let mut total_bytes = 0usize;
+    let mut sse_line_buf = Vec::<u8>::new();
+    let mut raw_fallback = Vec::<u8>::new();
+    let mut combined = String::new();
+    let mut saw_sse_delta = false;
+
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        OpenBotRuntimeError::Http(format!(
+            "Failed reading streaming response chunk: {}",
+            magpie_gateway::format_reqwest_error_chain(&e)
+        ))
+    })? {
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        if total_bytes > COMPLETION_BODY_LIMIT {
+            return Err(OpenBotRuntimeError::LimitExceeded(format!(
+                "Provider response exceeded maximum size of {COMPLETION_BODY_LIMIT} bytes."
+            )));
+        }
+        if parse_sse {
+            if !saw_sse_delta {
+                raw_fallback.extend_from_slice(&chunk);
+            }
+            sse_line_buf.extend_from_slice(&chunk);
+            while let Some(newline_pos) = sse_line_buf.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = sse_line_buf.drain(..=newline_pos).collect();
+                if line_bytes.len() > SSE_LINE_BYTES_LIMIT && is_event_stream {
+                    return Err(OpenBotRuntimeError::LimitExceeded(format!(
+                        "Provider SSE line exceeded {SSE_LINE_BYTES_LIMIT} bytes."
+                    )));
+                }
+                let line = String::from_utf8_lossy(&line_bytes);
+                if let Some(delta) = parse_sse_text_delta(req.dialect, &line) {
+                    if !saw_sse_delta {
+                        saw_sse_delta = true;
+                        raw_fallback.clear();
+                    }
+                    combined.push_str(&delta);
+                    on_delta(&delta);
+                }
+            }
+            if is_event_stream && sse_line_buf.len() > SSE_LINE_BYTES_LIMIT {
+                return Err(OpenBotRuntimeError::LimitExceeded(format!(
+                    "Provider SSE line exceeded {SSE_LINE_BYTES_LIMIT} bytes without newline."
+                )));
+            }
+        } else {
+            raw_fallback.extend_from_slice(&chunk);
+        }
+    }
+
+    if parse_sse && !sse_line_buf.is_empty() {
+        let tail = String::from_utf8_lossy(&sse_line_buf);
+        if let Some(delta) = parse_sse_text_delta(req.dialect, &tail) {
+            saw_sse_delta = true;
+            combined.push_str(&delta);
+            on_delta(&delta);
+        }
+    }
+
+    if saw_sse_delta || !combined.is_empty() {
+        return Ok(combined);
+    }
+
+    parse_completion_json(req.dialect, &raw_fallback)
 }
 
 fn resolve_model_name(provider: AgentProviderId, configured: &str) -> String {
@@ -1499,111 +1976,6 @@ fn resolve_model_name(provider: AgentProviderId, configured: &str) -> String {
         return desc_default.to_string();
     }
     provider_harness_info(provider).default_model.to_string()
-}
-
-fn synthesize_turn_answer(
-    agent: &AgentSummary,
-    provider: AgentProviderId,
-    model: &str,
-    prompt: &str,
-    handoff_prompt: Option<&str>,
-) -> String {
-    let clean_prompt = redact_secrets(prompt.trim());
-    let excerpt = truncate_utf16_head(&clean_prompt, 240);
-    let mode_tag = if handoff_prompt.is_some() {
-        "continued via backup handoff"
-    } else {
-        "completed"
-    };
-    format!(
-        "{} ({}/{} — {}): Processed request \"{}\".",
-        agent.name,
-        provider.as_str(),
-        model,
-        mode_tag,
-        excerpt
-    )
-}
-
-fn summarize_ephemeral_prompt(prompt: &str) -> String {
-    let clean = redact_secrets(prompt);
-    let compact: String = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_utf16_head(&compact, 600)
-}
-
-fn synthesize_profile_draft_json(prompt: &str) -> String {
-    let request_text = prompt
-        .lines()
-        .rev()
-        .find_map(|line| {
-            let val: serde_json::Value = serde_json::from_str(line).ok()?;
-            val.get("request").and_then(|r| r.as_str()).map(str::to_string)
-        })
-        .unwrap_or_else(|| prompt.to_string());
-
-    let words: Vec<&str> = request_text
-        .split(|c: char| !c.is_alphanumeric() && c != '-')
-        .filter(|w| !w.is_empty())
-        .collect();
-    let base_name = if words.is_empty() {
-        "OpenBot Assistant".to_string()
-    } else {
-        words
-            .iter()
-            .take(3)
-            .map(|w| {
-                let mut chs = w.chars();
-                match chs.next() {
-                    Some(first) => format!("{}{}", first.to_uppercase(), chs.as_str().to_lowercase()),
-                    None => String::new(),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let name = truncate_utf16_head(base_name.trim(), INPUT_LIMITS.agent_name);
-    let title = truncate_utf16_head(request_text.trim(), INPUT_LIMITS.agent_title);
-    let description = truncate_utf16_head(
-        &format!(
-            "Dedicated specialist focused on: {}. Provide thorough, accurate, and actionable results.",
-            request_text.trim()
-        ),
-        INPUT_LIMITS.agent_description,
-    );
-
-    let mut seed: String = request_text
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == ':' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    while seed.contains("--") {
-        seed = seed.replace("--", "-");
-    }
-    seed = seed.trim_matches('-').to_string();
-    if seed.len() > 64 {
-        seed.truncate(64);
-        seed = seed.trim_matches('-').to_string();
-    }
-    if !is_avatar_seed(&seed) {
-        seed = format!("profile-{}", stable_index(&request_text, 1_000_000));
-    }
-    let hue = AVATAR_HUES[stable_index(&seed, AVATAR_HUES.len())];
-
-    serde_json::json!({
-        "name": name,
-        "title": title,
-        "description": description,
-        "avatarSeed": seed,
-        "avatarHue": hue.degrees(),
-        "sectionId": serde_json::Value::Null
-    })
-    .to_string()
 }
 
 fn parse_completion_json(dialect: WireDialect, raw: &[u8]) -> RuntimeResult<String> {

@@ -98,6 +98,20 @@ pub enum BotBrowserError {
     #[error("secret leak detected in script manifest: {0}")]
     SecretLeakDetected(String),
 
+    #[error("origin denied ({code}): {reason}")]
+    OriginDenied { code: String, reason: String },
+
+    #[error("origin approval required for {origin}")]
+    OriginApprovalRequired {
+        origin: String,
+        host: String,
+        is_loopback: bool,
+        display_warning: Option<String>,
+    },
+
+    #[error("sandbox error: {0}")]
+    Sandbox(String),
+
     #[error("browser automation cancelled by user: {0}")]
     ControlCancelled(String),
 
@@ -109,6 +123,239 @@ impl From<std::io::Error> for BotBrowserError {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err.to_string())
     }
+}
+
+impl From<browser_policy::SandboxPathError> for BotBrowserError {
+    fn from(err: browser_policy::SandboxPathError) -> Self {
+        Self::Sandbox(err.to_string())
+    }
+}
+
+/// Structured reason for pausing autonomous browser execution and handing control to the human user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TakeoverReason {
+    /// First-time navigation to a domain not yet on the allowlist.
+    DomainApproval {
+        origin: String,
+        host: String,
+        is_loopback: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_warning: Option<String>,
+    },
+    /// Login / 2FA / OAuth / Passkey authentication page (mandatory human takeover).
+    Login {
+        origin: String,
+        signal: String,
+        vault_available: bool,
+    },
+    /// Payment / checkout / billing / card-entry page (`PAYMENT_REQUIRED`, mandatory takeover).
+    Payment {
+        origin: String,
+        signal: String,
+    },
+    /// CAPTCHA / anti-bot verification challenge (never bypassed; mandatory human takeover).
+    Captcha {
+        origin: String,
+        signal: String,
+    },
+    /// Other high-sensitivity or irreversible action requiring explicit user action.
+    SensitiveAction {
+        origin: String,
+        description: String,
+    },
+}
+
+impl TakeoverReason {
+    /// Builds a structured [`TakeoverReason`] from a [`browser_policy::ProtectedPageMatch`].
+    pub fn from_protected_page(
+        origin: impl Into<String>,
+        matched: &browser_policy::ProtectedPageMatch,
+        vault_available: bool,
+    ) -> Self {
+        let origin = origin.into();
+        let signal = matched.signal.clone();
+        match matched.kind {
+            browser_policy::ProtectedPageKind::PaymentRequired => Self::Payment { origin, signal },
+            browser_policy::ProtectedPageKind::AuthRequired => Self::Login {
+                origin,
+                signal,
+                vault_available,
+            },
+            browser_policy::ProtectedPageKind::CaptchaChallenge => {
+                Self::Captcha { origin, signal }
+            }
+        }
+    }
+
+    /// Stable machine-readable takeover code (e.g. `"PAYMENT_REQUIRED"` for payment pages).
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::DomainApproval { .. } => "DOMAIN_APPROVAL_REQUIRED",
+            Self::Login { .. } => "AUTH_REQUIRED",
+            Self::Payment { .. } => "PAYMENT_REQUIRED",
+            Self::Captcha { .. } => "CAPTCHA_CHALLENGE",
+            Self::SensitiveAction { .. } => "SENSITIVE_ACTION_REQUIRED",
+        }
+    }
+
+    /// Returns the associated page origin for this takeover reason.
+    pub fn origin(&self) -> &str {
+        match self {
+            Self::DomainApproval { origin, .. }
+            | Self::Login { origin, .. }
+            | Self::Payment { origin, .. }
+            | Self::Captcha { origin, .. }
+            | Self::SensitiveAction { origin, .. } => origin.as_str(),
+        }
+    }
+}
+
+/// Host-collected DOM & frame signals evaluated by [`browser_policy::classify_protected_page`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageProtectionSignals {
+    pub url: String,
+    pub origin: String,
+    pub title: String,
+    pub visible_text_excerpt: String,
+    pub has_password_input: bool,
+    pub has_otp_input: bool,
+    pub has_card_input: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub iframe_origins: Vec<String>,
+}
+
+impl PageProtectionSignals {
+    /// Derives protection signals from an already-captured [`BrowserSnapshot`].
+    pub fn from_snapshot(snapshot: &BrowserSnapshot) -> Self {
+        let mut has_password_input = false;
+        let mut has_otp_input = false;
+        let mut has_card_input = false;
+        let mut iframe_origins: Vec<String> = Vec::new();
+
+        for node in &snapshot.interactive_elements {
+            if let Some(frame_origin) = node
+                .frame_origin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != snapshot.origin)
+            {
+                if !iframe_origins.iter().any(|existing| existing == frame_origin) {
+                    iframe_origins.push(frame_origin.to_string());
+                }
+            }
+
+            let is_input_like = matches!(
+                node.tag.to_ascii_lowercase().as_str(),
+                "input" | "textarea"
+            );
+            if node
+                .input_type
+                .as_deref()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("password"))
+            {
+                has_password_input = true;
+            }
+
+            let hay = [
+                node.name.as_deref(),
+                node.id.as_deref(),
+                node.aria_label.as_deref(),
+                node.placeholder.as_deref(),
+                node.test_id.as_deref(),
+                Some(node.selector.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+
+            if is_input_like {
+                if hay.contains("password") || hay.contains("passwd") || hay.contains("passcode") {
+                    has_password_input = true;
+                }
+                if hay.contains("one-time-code")
+                    || hay.contains("totp")
+                    || hay.contains("2fa")
+                    || hay.contains("mfa")
+                    || contains_ascii_word(&hay, "otp")
+                {
+                    has_otp_input = true;
+                }
+                if hay.contains("cc-number")
+                    || hay.contains("cc-csc")
+                    || hay.contains("cc-exp")
+                    || hay.contains("cardnumber")
+                    || hay.contains("card-number")
+                    || hay.contains("card_number")
+                    || hay.contains("credit-card")
+                    || hay.contains("credit_card")
+                    || hay.contains("creditcard")
+                    || contains_ascii_word(&hay, "cvv")
+                    || contains_ascii_word(&hay, "cvc")
+                {
+                    has_card_input = true;
+                }
+            }
+        }
+
+        let origin = if !snapshot.origin.trim().is_empty() {
+            snapshot.origin.clone()
+        } else {
+            NormalizedOrigin::parse(&snapshot.url)
+                .map(|o| o.as_str().to_string())
+                .unwrap_or_default()
+        };
+
+        Self {
+            url: snapshot.url.clone(),
+            origin,
+            title: snapshot.title.clone(),
+            visible_text_excerpt: snapshot.text_excerpt.clone(),
+            has_password_input,
+            has_otp_input,
+            has_card_input,
+            iframe_origins,
+        }
+    }
+
+    /// Evaluates these signals with [`browser_policy::classify_protected_page`].
+    pub fn classify(&self) -> Option<browser_policy::ProtectedPageMatch> {
+        let input = browser_policy::PageSignalInput {
+            url: &self.url,
+            title: &self.title,
+            visible_text_excerpt: &self.visible_text_excerpt,
+            has_password_input: self.has_password_input,
+            has_otp_input: self.has_otp_input,
+            has_card_input: self.has_card_input,
+            iframe_origins: &self.iframe_origins,
+        };
+        browser_policy::classify_protected_page(&input)
+    }
+
+    /// Evaluates these signals and maps any protected-page match into a structured [`TakeoverReason`].
+    pub fn detect_takeover_reason(&self, vault_available: bool) -> Option<TakeoverReason> {
+        let matched = self.classify()?;
+        let origin = if !self.origin.trim().is_empty() {
+            self.origin.clone()
+        } else {
+            NormalizedOrigin::parse(&self.url)
+                .map(|o| o.as_str().to_string())
+                .unwrap_or_else(|_| self.url.clone())
+        };
+        Some(TakeoverReason::from_protected_page(
+            origin,
+            &matched,
+            vault_available,
+        ))
+    }
+}
+
+fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == needle)
 }
 
 /// Canonical `scheme://host[:port]` origin (only `http` or `https`, no userinfo,
@@ -395,6 +642,39 @@ pub struct BrowserSnapshot {
     pub active_dialog: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub observer_seq: u64,
+}
+
+impl BrowserSnapshot {
+    /// Extracts protected-page signals (password/OTP/card inputs and cross-origin iframe origins).
+    pub fn extract_protection_signals(&self) -> PageProtectionSignals {
+        PageProtectionSignals::from_snapshot(self)
+    }
+
+    /// Classifies whether this snapshot represents a protected payment, CAPTCHA, or auth page.
+    pub fn classify_protected_page(&self) -> Option<browser_policy::ProtectedPageMatch> {
+        self.extract_protection_signals().classify()
+    }
+
+    /// Maps any detected protected-page signal on this snapshot into a structured [`TakeoverReason`].
+    pub fn detect_takeover_reason(&self, vault_available: bool) -> Option<TakeoverReason> {
+        self.extract_protection_signals()
+            .detect_takeover_reason(vault_available)
+    }
+
+    /// Formats this snapshot as an LLM-safe untrusted payload wrapped in a fresh random-nonce
+    /// `<untrusted_browser_data ...>...</untrusted_browser_data>` fence with sensitive URL query
+    /// parameters redacted.
+    pub fn render_untrusted_fenced_payload(&self) -> String {
+        let mut sanitized = self.clone();
+        sanitized.url = crate::host_facts::redact_sensitive_url(&self.url);
+        let body = serde_json::to_string_pretty(&sanitized).unwrap_or_else(|_| {
+            format!(
+                "url={}\ntitle={}\ntext={}",
+                sanitized.url, sanitized.title, sanitized.text_excerpt
+            )
+        });
+        crate::host_facts::wrap_untrusted_browser_payload("browser_snapshot", &body)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

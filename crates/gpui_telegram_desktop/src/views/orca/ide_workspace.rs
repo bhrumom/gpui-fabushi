@@ -671,7 +671,7 @@ impl Render for OrcaIdeWorkspace {
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(pal.text_primary))
-                            .child(tr_str(lang, "Orca 智能体 IDE", "Orca Agent IDE")),
+                            .child(tr_str(lang, "Fabushi 工作台", "Fabushi Workspace")),
                     )
                     .child(
                         div()

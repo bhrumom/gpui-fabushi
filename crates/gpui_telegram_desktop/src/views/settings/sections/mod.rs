@@ -34,7 +34,8 @@ pub use settings_ai_providers::{
 };
 pub use settings_blocked_peers::SettingsBlockedPeersSections;
 pub use settings_browser::{
-    BrowserSettingsSnapshot, SettingsBrowserEvent, SettingsBrowserSections,
+    BrowserSettingsSnapshot, SettingsBrowserEvent, SettingsBrowserInputField,
+    SettingsBrowserSections,
 };
 pub use settings_business::SettingsBusinessSections;
 pub use settings_calls::SettingsCallsSections;

@@ -4,8 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use sha2::{Digest, Sha256};
@@ -19,9 +19,9 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::{OrcaIdeRuntimeError, Result, canonical_json_sha256, now_epoch_ms};
+use crate::{OrcaIdeRuntimeError, Result, canonical_json_sha256, now_epoch_ms, sha256_hex};
 
 /// Authoritative SQLite `PRAGMA user_version` for `ProfileStateAuthority`.
 pub const PROFILE_STATE_SCHEMA_VERSION: u32 = 3;
@@ -1170,6 +1170,474 @@ impl KeyringMasterKeyProvider for InMemoryKeyringProvider {
     }
 }
 
+/// Default OS keyring service ID for Fabushi harness secrets (`SEC-07`).
+pub const DEFAULT_KEYRING_SERVICE_ID: &str = "com.fabushi.harness-secrets";
+
+/// Default OS keyring account prefix for `orca_ide` master keys.
+pub const DEFAULT_KEYRING_ACCOUNT_PREFIX: &str = "orca-ide-master-key-v1";
+
+fn parse_persisted_master_key_bytes(raw: &[u8], source_label: &str) -> Result<[u8; 32]> {
+    if raw.len() == 32 {
+        let mut key = [0u8; 32];
+        key.copy_from_slice(raw);
+        return Ok(key);
+    }
+    if let Ok(as_str) = std::str::from_utf8(raw) {
+        let decoded = Zeroizing::new(hex::decode(as_str.trim()).map_err(|e| {
+            OrcaIdeRuntimeError::invalid_argument(format!(
+                "corrupt master key encoding in {source_label}: {e}"
+            ))
+        })?);
+        if decoded.len() == 32 {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&decoded);
+            return Ok(key);
+        }
+    }
+    Err(OrcaIdeRuntimeError::invalid_argument(format!(
+        "unexpected master key length ({} bytes) in {source_label}",
+        raw.len()
+    )))
+}
+
+fn generate_master_key_bytes() -> Result<Zeroizing<[u8; 32]>> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(&mut *key)
+        .map_err(|e| OrcaIdeRuntimeError::Vault(VaultError::Entropy(e.to_string())))?;
+    Ok(key)
+}
+
+fn read_file_master_key(path: &Path) -> Result<[u8; 32]> {
+    let mut file = OpenOptions::new().read(true).open(path)?;
+    let mut raw = Zeroizing::new(Vec::new());
+    file.read_to_end(&mut raw)?;
+    parse_persisted_master_key_bytes(&raw, &path.display().to_string())
+}
+
+fn load_or_create_file_master_key(path: &Path) -> Result<[u8; 32]> {
+    if path.exists() {
+        return read_file_master_key(path);
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let key = generate_master_key_bytes()?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("master.key");
+    let tmp_path = parent.join(format!(".{base_name}.{}.tmp", Uuid::new_v4()));
+
+    let write_res: Result<bool> = (|| {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(&*key)?;
+        file.sync_all()?;
+        drop(file);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+        }
+
+        // Prefer atomic non-overwriting link so concurrent cold starts never clobber
+        // an already-persisted master key file.
+        match fs::hard_link(&tmp_path, path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp_path);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+                }
+                Ok(true)
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&tmp_path);
+                Ok(false)
+            }
+            Err(_) => {
+                fs::rename(&tmp_path, path)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+                }
+                Ok(true)
+            }
+        }
+    })();
+
+    match write_res {
+        Ok(true) => Ok(*key),
+        Ok(false) => read_file_master_key(path),
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(err)
+        }
+    }
+}
+
+/// File-backed `KeyringMasterKeyProvider` persisting a 32-byte master key with strict
+/// `0o600` permissions on Unix and automatic memory zeroization on drop.
+pub struct FileKeyringMasterKeyProvider {
+    path: PathBuf,
+    lock: Mutex<()>,
+    cached: RwLock<Option<[u8; 32]>>,
+}
+
+impl Drop for FileKeyringMasterKeyProvider {
+    fn drop(&mut self) {
+        if let Some(mut key) = self.cached.write().take() {
+            key.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for FileKeyringMasterKeyProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileKeyringMasterKeyProvider")
+            .field("path", &self.path)
+            .field("cached", &self.cached.read().is_some())
+            .finish()
+    }
+}
+
+impl FileKeyringMasterKeyProvider {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            lock: Mutex::new(()),
+            cached: RwLock::new(None),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Loads the existing 32-byte master key from disk or atomically creates one with `0o600`
+    /// permissions on Unix.
+    pub fn load_or_create_master_key(&self) -> Result<[u8; 32]> {
+        if let Some(key) = *self.cached.read() {
+            return Ok(key);
+        }
+        let _guard = self.lock.lock();
+        if let Some(key) = *self.cached.read() {
+            return Ok(key);
+        }
+        let key = load_or_create_file_master_key(&self.path)?;
+        *self.cached.write() = Some(key);
+        Ok(key)
+    }
+}
+
+impl KeyringMasterKeyProvider for FileKeyringMasterKeyProvider {
+    fn master_key_state(&self) -> KeyringState {
+        match self.load_or_create_master_key() {
+            Ok(key) => KeyringState::Available(key),
+            Err(err) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %err,
+                    "FileKeyringMasterKeyProvider unavailable; keeping secrets locked"
+                );
+                KeyringState::UnavailableLocked
+            }
+        }
+    }
+}
+
+enum OsKeyringBackendError {
+    NotFound,
+    Unavailable(String),
+}
+
+trait OsKeyringBackend: Send + Sync {
+    fn get_password(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> std::result::Result<String, OsKeyringBackendError>;
+    fn set_password(
+        &self,
+        service: &str,
+        account: &str,
+        password: &str,
+    ) -> std::result::Result<(), OsKeyringBackendError>;
+}
+
+struct NativeOsKeyringBackend;
+
+impl OsKeyringBackend for NativeOsKeyringBackend {
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    fn get_password(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> std::result::Result<String, OsKeyringBackendError> {
+        let entry = keyring::Entry::new(service, account)
+            .map_err(|e| OsKeyringBackendError::Unavailable(e.to_string()))?;
+        match entry.get_password() {
+            Ok(secret) => Ok(secret),
+            Err(keyring::Error::NoEntry) => Err(OsKeyringBackendError::NotFound),
+            Err(err) => Err(OsKeyringBackendError::Unavailable(err.to_string())),
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    fn get_password(
+        &self,
+        _service: &str,
+        _account: &str,
+    ) -> std::result::Result<String, OsKeyringBackendError> {
+        Err(OsKeyringBackendError::Unavailable(
+            "native OS keyring is unsupported on this target".to_string(),
+        ))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    fn set_password(
+        &self,
+        service: &str,
+        account: &str,
+        password: &str,
+    ) -> std::result::Result<(), OsKeyringBackendError> {
+        let entry = keyring::Entry::new(service, account)
+            .map_err(|e| OsKeyringBackendError::Unavailable(e.to_string()))?;
+        entry
+            .set_password(password)
+            .map_err(|e| OsKeyringBackendError::Unavailable(e.to_string()))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    fn set_password(
+        &self,
+        _service: &str,
+        _account: &str,
+        _password: &str,
+    ) -> std::result::Result<(), OsKeyringBackendError> {
+        Err(OsKeyringBackendError::Unavailable(
+            "native OS keyring is unsupported on this target".to_string(),
+        ))
+    }
+}
+
+/// Production OS Keychain / Credential Manager / Secret Service master key provider (`SEC-07`).
+///
+/// Persists a 32-byte master key under `com.fabushi.harness-secrets` by default. When the OS
+/// keyring is unavailable, it NEVER silently degrades to a random ephemeral in-memory key:
+/// it either uses an explicitly configured `0o600` file fallback or returns an explicit error
+/// (`KeyringState::UnavailableLocked` via [`KeyringMasterKeyProvider`]).
+pub struct OsKeyringMasterKeyProvider {
+    service: String,
+    account: String,
+    fallback_key_file: Option<PathBuf>,
+    backend: Arc<dyn OsKeyringBackend>,
+    lock: Mutex<()>,
+    cached: RwLock<Option<[u8; 32]>>,
+}
+
+impl Drop for OsKeyringMasterKeyProvider {
+    fn drop(&mut self) {
+        if let Some(mut key) = self.cached.write().take() {
+            key.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for OsKeyringMasterKeyProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OsKeyringMasterKeyProvider")
+            .field("service", &self.service)
+            .field("account", &self.account)
+            .field("has_explicit_file_fallback", &self.fallback_key_file.is_some())
+            .field("cached", &self.cached.read().is_some())
+            .finish()
+    }
+}
+
+impl OsKeyringMasterKeyProvider {
+    /// Creates an OS keyring provider targeting `service` and `account` with NO file fallback.
+    pub fn new(service: impl Into<String>, account: impl Into<String>) -> Self {
+        Self {
+            service: service.into(),
+            account: account.into(),
+            fallback_key_file: None,
+            backend: Arc::new(NativeOsKeyringBackend),
+            lock: Mutex::new(()),
+            cached: RwLock::new(None),
+        }
+    }
+
+    /// Creates a production OS keyring provider scoped deterministically to `data_dir`
+    /// under [`DEFAULT_KEYRING_SERVICE_ID`] (`com.fabushi.harness-secrets`).
+    pub fn for_data_dir(data_dir: &Path) -> Self {
+        let canonical = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        let digest = sha256_hex(canonical.to_string_lossy().as_bytes());
+        let scope = &digest[..16];
+        Self::new(
+            DEFAULT_KEYRING_SERVICE_ID,
+            format!("{DEFAULT_KEYRING_ACCOUNT_PREFIX}:{scope}"),
+        )
+    }
+
+    /// Explicitly opts into a `0o600` file-backed fallback when the OS keyring is unavailable
+    /// (for headless servers/containers). Never enables ephemeral in-memory random keys.
+    pub fn with_explicit_file_fallback(mut self, key_file_path: impl Into<PathBuf>) -> Self {
+        self.fallback_key_file = Some(key_file_path.into());
+        self
+    }
+
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    #[cfg(test)]
+    fn with_backend(
+        service: impl Into<String>,
+        account: impl Into<String>,
+        backend: Arc<dyn OsKeyringBackend>,
+    ) -> Self {
+        Self {
+            service: service.into(),
+            account: account.into(),
+            fallback_key_file: None,
+            backend,
+            lock: Mutex::new(()),
+            cached: RwLock::new(None),
+        }
+    }
+
+    /// Loads or creates the persistent 32-byte master key from the OS keyring, falling back
+    /// to the explicitly configured `0o600` key file ONLY if configured.
+    pub fn load_or_create_master_key(&self) -> Result<[u8; 32]> {
+        if let Some(key) = *self.cached.read() {
+            return Ok(key);
+        }
+        let _guard = self.lock.lock();
+        if let Some(key) = *self.cached.read() {
+            return Ok(key);
+        }
+
+        let os_attempt: std::result::Result<[u8; 32], OsKeyringBackendError> =
+            match self.backend.get_password(&self.service, &self.account) {
+                Ok(encoded) => {
+                    let encoded = Zeroizing::new(encoded);
+                    let parsed = parse_persisted_master_key_bytes(
+                        encoded.as_bytes(),
+                        &format!("os keyring {}/{}", self.service, self.account),
+                    )?;
+                    Ok(parsed)
+                }
+                Err(OsKeyringBackendError::NotFound) => {
+                    // Check read-only legacy brand keyring services before generating a fresh key,
+                    // seamlessly migrating existing secrets to the primary Fabushi service.
+                    let policy = fabushi_harness::brand::KeyringServicePolicy::harness_default();
+                    let mut migrated_key: Option<[u8; 32]> = None;
+                    for (candidate_service, _is_legacy) in policy.read_candidates() {
+                        if candidate_service == self.service {
+                            continue;
+                        }
+                        if let Ok(encoded) = self.backend.get_password(candidate_service, &self.account)
+                        {
+                            let encoded = Zeroizing::new(encoded);
+                            if let Ok(parsed) = parse_persisted_master_key_bytes(
+                                encoded.as_bytes(),
+                                &format!("os keyring {candidate_service}/{}", self.account),
+                            ) {
+                                migrated_key = Some(parsed);
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some(existing_key) = migrated_key {
+                        let encoded = Zeroizing::new(hex::encode(existing_key));
+                        let _ = self
+                            .backend
+                            .set_password(&self.service, &self.account, &encoded);
+                        Ok(existing_key)
+                    } else {
+                        let key = generate_master_key_bytes()?;
+                        let encoded = Zeroizing::new(hex::encode(&*key));
+                        self.backend
+                            .set_password(&self.service, &self.account, &encoded)
+                            .map(|()| *key)
+                    }
+                }
+                Err(OsKeyringBackendError::Unavailable(reason)) => {
+                    Err(OsKeyringBackendError::Unavailable(reason))
+                }
+            };
+
+        let key = match os_attempt {
+            Ok(key) => key,
+            Err(OsKeyringBackendError::Unavailable(reason)) => {
+                if let Some(ref fallback_path) = self.fallback_key_file {
+                    tracing::warn!(
+                        service = %self.service,
+                        account = %self.account,
+                        fallback_path = %fallback_path.display(),
+                        reason = %reason,
+                        "OS keyring unavailable; using explicitly configured 0600 file key fallback"
+                    );
+                    load_or_create_file_master_key(fallback_path)?
+                } else {
+                    return Err(OrcaIdeRuntimeError::permission_denied(format!(
+                        "OS keyring ({}/{}) unavailable ({reason}) and no explicit 0600 file fallback configured",
+                        self.service, self.account
+                    )));
+                }
+            }
+            Err(OsKeyringBackendError::NotFound) => {
+                return Err(OrcaIdeRuntimeError::permission_denied(format!(
+                    "OS keyring ({}/{}) entry missing after write",
+                    self.service, self.account
+                )));
+            }
+        };
+
+        *self.cached.write() = Some(key);
+        Ok(key)
+    }
+}
+
+impl KeyringMasterKeyProvider for OsKeyringMasterKeyProvider {
+    fn master_key_state(&self) -> KeyringState {
+        match self.load_or_create_master_key() {
+            Ok(key) => KeyringState::Available(key),
+            Err(err) => {
+                tracing::warn!(
+                    service = %self.service,
+                    account = %self.account,
+                    error = %err,
+                    "OsKeyringMasterKeyProvider unavailable; refusing ephemeral in-memory fallback"
+                );
+                KeyringState::UnavailableLocked
+            }
+        }
+    }
+}
+
 /// Persisted ciphertext-only secret store envelope on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedSecretEnvelope {
@@ -1698,5 +2166,175 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(opened.expose_bytes(), b"super-secret-edit-token-99");
+    }
+
+    struct MockOsKeyringBackend {
+        entries: Mutex<BTreeMap<(String, String), String>>,
+        fail_with: Option<String>,
+    }
+
+    impl OsKeyringBackend for MockOsKeyringBackend {
+        fn get_password(
+            &self,
+            service: &str,
+            account: &str,
+        ) -> std::result::Result<String, OsKeyringBackendError> {
+            if let Some(ref reason) = self.fail_with {
+                return Err(OsKeyringBackendError::Unavailable(reason.clone()));
+            }
+            self.entries
+                .lock()
+                .get(&(service.to_string(), account.to_string()))
+                .cloned()
+                .ok_or(OsKeyringBackendError::NotFound)
+        }
+
+        fn set_password(
+            &self,
+            service: &str,
+            account: &str,
+            password: &str,
+        ) -> std::result::Result<(), OsKeyringBackendError> {
+            if let Some(ref reason) = self.fail_with {
+                return Err(OsKeyringBackendError::Unavailable(reason.clone()));
+            }
+            self.entries
+                .lock()
+                .insert((service.to_string(), account.to_string()), password.to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn os_keyring_and_file_keyring_persist_master_key_across_restarts_without_memory_fallback() {
+        assert_send_sync::<OsKeyringMasterKeyProvider>();
+        assert_send_sync::<FileKeyringMasterKeyProvider>();
+
+        let dir = TempDir::new().unwrap();
+        let secret_path = dir.path().join("protected_secrets.json");
+
+        // 1. OS keyring backend persists across provider & store restarts.
+        let shared_backend = Arc::new(MockOsKeyringBackend {
+            entries: Mutex::new(BTreeMap::new()),
+            fail_with: None,
+        });
+        let provider_1 = Arc::new(OsKeyringMasterKeyProvider::with_backend(
+            DEFAULT_KEYRING_SERVICE_ID,
+            "orca-ide-master-key-v1:restart-test",
+            shared_backend.clone(),
+        ));
+        assert_eq!(provider_1.service(), "com.fabushi.harness-secrets");
+        let store_1 = ProtectedSecretPersistence::open(&secret_path, provider_1).unwrap();
+        store_1
+            .store_secret(
+                "slot:api",
+                "slot:api",
+                &ProtectedSecret::from_string("persisted-across-restart".to_string()),
+                1_000,
+            )
+            .unwrap();
+        drop(store_1);
+
+        // Reopen with a brand-new OsKeyringMasterKeyProvider instance sharing the same backend.
+        let provider_2 = Arc::new(OsKeyringMasterKeyProvider::with_backend(
+            DEFAULT_KEYRING_SERVICE_ID,
+            "orca-ide-master-key-v1:restart-test",
+            shared_backend.clone(),
+        ));
+        let store_2 = ProtectedSecretPersistence::open(&secret_path, provider_2).unwrap();
+        let decrypted = store_2
+            .read_secret("slot:api", "slot:api")
+            .unwrap()
+            .expect("secret must survive restart");
+        assert_eq!(decrypted.expose_bytes(), b"persisted-across-restart");
+
+        // 2. When OS keyring is unavailable and NO explicit file fallback is configured,
+        //    must error / report UnavailableLocked instead of silently generating a random key.
+        let broken_backend = Arc::new(MockOsKeyringBackend {
+            entries: Mutex::new(BTreeMap::new()),
+            fail_with: Some("dbus secret-service offline".to_string()),
+        });
+        let strict_provider = Arc::new(OsKeyringMasterKeyProvider::with_backend(
+            DEFAULT_KEYRING_SERVICE_ID,
+            "orca-ide-master-key-v1:broken",
+            broken_backend.clone(),
+        ));
+        let err = strict_provider.load_or_create_master_key().unwrap_err();
+        assert_eq!(err.code_str(), "permission_denied");
+        assert!(matches!(
+            strict_provider.master_key_state(),
+            KeyringState::UnavailableLocked
+        ));
+
+        let locked_store = ProtectedSecretPersistence::open(
+            dir.path().join("locked_secrets.json"),
+            strict_provider,
+        )
+        .unwrap();
+        assert!(locked_store.is_degraded());
+        assert!(
+            locked_store
+                .store_secret(
+                    "slot:blocked",
+                    "slot:blocked",
+                    &ProtectedSecret::from_string("never-ephemeral".to_string()),
+                    2_000,
+                )
+                .is_err()
+        );
+
+        // 3. Explicit 0600 file fallback succeeds when OS keyring is unavailable and persists across restarts.
+        let fallback_key_path = dir.path().join("explicit_master.key");
+        let fallback_provider_1 = Arc::new(
+            OsKeyringMasterKeyProvider::with_backend(
+                DEFAULT_KEYRING_SERVICE_ID,
+                "orca-ide-master-key-v1:fallback",
+                broken_backend.clone(),
+            )
+            .with_explicit_file_fallback(&fallback_key_path),
+        );
+        let fallback_secret_path = dir.path().join("fallback_secrets.json");
+        let fb_store_1 =
+            ProtectedSecretPersistence::open(&fallback_secret_path, fallback_provider_1).unwrap();
+        fb_store_1
+            .store_secret(
+                "slot:fb",
+                "slot:fb",
+                &ProtectedSecret::from_string("fallback-survives-restart".to_string()),
+                3_000,
+            )
+            .unwrap();
+        drop(fb_store_1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&fallback_key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "fallback master key file must be 0600");
+        }
+
+        let fallback_provider_2 = Arc::new(
+            OsKeyringMasterKeyProvider::with_backend(
+                DEFAULT_KEYRING_SERVICE_ID,
+                "orca-ide-master-key-v1:fallback",
+                broken_backend,
+            )
+            .with_explicit_file_fallback(&fallback_key_path),
+        );
+        let fb_store_2 =
+            ProtectedSecretPersistence::open(&fallback_secret_path, fallback_provider_2).unwrap();
+        let fb_opened = fb_store_2
+            .read_secret("slot:fb", "slot:fb")
+            .unwrap()
+            .expect("fallback secret must survive restart");
+        assert_eq!(fb_opened.expose_bytes(), b"fallback-survives-restart");
+
+        // 4. Direct FileKeyringMasterKeyProvider persists across restarts with 0600 permissions.
+        let direct_key_path = dir.path().join("direct_master.key");
+        let fk1 = FileKeyringMasterKeyProvider::new(&direct_key_path);
+        let k1 = fk1.load_or_create_master_key().unwrap();
+        let fk2 = FileKeyringMasterKeyProvider::new(&direct_key_path);
+        let k2 = fk2.load_or_create_master_key().unwrap();
+        assert_eq!(k1, k2);
     }
 }

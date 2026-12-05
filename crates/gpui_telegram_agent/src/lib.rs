@@ -19,7 +19,16 @@ pub mod fabushi {
     };
     pub use crate::hermes::browser_session::{
         forward_events_to_mpsc, BrowserAutomationEvent, BrowserAutomationSession,
-        BrowserSessionConfig, BrowserSessionRegistry, StepGateInfo, TakeoverOutcome,
+        BrowserSessionConfig, BrowserSessionRegistry, OriginAllowAlwaysCallback,
+        OriginApprovalDecision, OriginApprovalGate, PendingOriginApproval, StepGateInfo,
+        TakeoverOutcome,
+    };
+    pub use crate::hermes::browser_subagent::{
+        BrowserSubagentCallContext, BrowserSubagentManager, BrowserSubagentRequest,
+        BrowserSubagentResponse, BrowserSubagentRuntimeBinding, BrowserSubagentStatus,
+        BrowserSubagentTransport, LocalBrowserSubagentTransport,
+        DEFAULT_BROWSER_SUBAGENT_IDLE_TTL_SECS, DEFAULT_BROWSER_SUBAGENT_MAX_ITERATIONS,
+        MAX_BROWSER_SUBAGENT_MAX_ITERATIONS,
     };
     pub use crate::hermes::commands::{CommandDistilledScriptResult, CommandUiEffect};
     pub use crate::hermes::{
@@ -68,7 +77,15 @@ pub use computer::{
 };
 pub use hermes::browser_session::{
     forward_events_to_mpsc, BrowserAutomationEvent, BrowserAutomationSession, BrowserSessionConfig,
-    BrowserSessionRegistry, StepGateInfo, TakeoverOutcome,
+    BrowserSessionRegistry, OriginAllowAlwaysCallback, OriginApprovalDecision, OriginApprovalGate,
+    PendingOriginApproval, StepGateInfo, TakeoverOutcome,
+};
+pub use hermes::browser_subagent::{
+    BrowserSubagentCallContext, BrowserSubagentManager, BrowserSubagentRequest,
+    BrowserSubagentResponse, BrowserSubagentRuntimeBinding, BrowserSubagentStatus,
+    BrowserSubagentTransport, LocalBrowserSubagentTransport,
+    DEFAULT_BROWSER_SUBAGENT_IDLE_TTL_SECS, DEFAULT_BROWSER_SUBAGENT_MAX_ITERATIONS,
+    MAX_BROWSER_SUBAGENT_MAX_ITERATIONS,
 };
 pub use hermes::commands::{
     CommandDescriptor, CommandDistilledScriptResult, CommandExecutionOutcome, CommandUiEffect,
@@ -100,8 +117,8 @@ pub use hermes::tools_agentic::{
     LocalCronJob, LocalSkillEntry,
 };
 pub use hermes::toolsets::{
-    AgenticStateBackend, HermesToolContext, HermesToolExecutor, PlatformImBridge,
-    PlatformImCaller, ToolsetId, ToolsetPreset,
+    AgenticStateBackend, HermesToolContext, HermesToolExecutor, LockedToolPolicy, PlatformImBridge,
+    PlatformImCaller, ToolsetId, ToolsetPreset, BROWSER_SUBAGENT_ALLOWED_TOOLS,
 };
 pub use hermes::trajectory::{SecretRedactor, TrajectoryExporter, TrajectoryFormat};
 pub use hermes::{

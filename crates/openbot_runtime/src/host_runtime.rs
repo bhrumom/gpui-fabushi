@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use fabushi_harness::brand::{BrandConfigPaths, BrandEnvResolver, ResolvedEnvVar, ResolvedPath};
 use openbot_storage::{OpenBotDatabase, SharedAgentDataDb};
 use parking_lot::RwLock;
 
@@ -32,6 +33,52 @@ use crate::skill_mcp_service::{McpGateway, SkillService};
 use crate::tool_catalog::ToolCatalog;
 use crate::tool_router::{ExternalToolDelegate, OpenBotToolRouter};
 use crate::vault_service::VaultService;
+
+/// Resolves a runtime environment variable via [`BrandEnvResolver`], prioritizing
+/// `FABUSHI_<SUFFIX>` with read-only fallback to `OPENBOT_*`, `HERMES_*`, `GPUI_TELEGRAM_*`, `ORCA_*`.
+pub fn resolve_runtime_env(suffix: &str) -> Option<ResolvedEnvVar> {
+    BrandEnvResolver::resolve(suffix)
+}
+
+/// Resolves the canonical runtime data directory using a custom env lookup closure.
+///
+/// Priority:
+/// 1. `FABUSHI_DATA_DIR` (with read-only fallback `OPENBOT_DATA_DIR`, etc.)
+/// 2. `FABUSHI_USER_DATA` (with read-only fallback `OPENBOT_USER_DATA`, etc.)
+/// 3. `~/.fabushi` via [`BrandConfigPaths::detect_with_env`] (`FABUSHI_CONFIG_DIR` / `FABUSHI_HOME` / `HOME`)
+/// 4. `./.fabushi` fallback when no home directory is present.
+pub fn resolve_default_runtime_data_dir_with_env<F>(lookup: F) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(var) = BrandEnvResolver::resolve_with_lookup("DATA_DIR", &lookup) {
+        return PathBuf::from(var.value.trim());
+    }
+    if let Some(var) = BrandEnvResolver::resolve_with_lookup("USER_DATA", &lookup) {
+        return PathBuf::from(var.value.trim());
+    }
+    if let Some(paths) = BrandConfigPaths::detect_with_env(&lookup) {
+        return paths.primary_config_dir().to_path_buf();
+    }
+    PathBuf::from(".fabushi")
+}
+
+/// Resolves the canonical writable runtime data directory (`~/.fabushi/` or `FABUSHI_DATA_DIR`).
+pub fn resolve_default_runtime_data_dir() -> PathBuf {
+    resolve_default_runtime_data_dir_with_env(|k| std::env::var(k).ok())
+}
+
+/// Locates an existing runtime file (e.g. `openbot.db` or config JSON) starting from `~/.fabushi/`
+/// and falling back read-only to legacy directories (`~/.openbot`, `~/.hermes`, `~/.config/gpui_telegram`).
+pub fn resolve_existing_runtime_path_with_env<F>(
+    relative_path: impl AsRef<Path>,
+    lookup: F,
+) -> Option<ResolvedPath>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    BrandConfigPaths::detect_with_env(lookup)?.resolve_existing(relative_path)
+}
 
 /// Top-level facade owning the complete OpenBot core & platform runtime for a single `<data_dir>`.
 pub struct OpenBotHostRuntime {
@@ -57,6 +104,12 @@ pub struct OpenBotHostRuntime {
 }
 
 impl OpenBotHostRuntime {
+    /// Opens or creates the host runtime under the canonical Fabushi data directory
+    /// (`FABUSHI_DATA_DIR` / `~/.fabushi/`, with read-only legacy awareness via `fabushi_harness::brand`).
+    pub fn open_default() -> RuntimeResult<Arc<Self>> {
+        Self::open(resolve_default_runtime_data_dir())
+    }
+
     /// Opens or creates `<data_dir>/openbot.db` and `<data_dir>/Shared/Data/agent-data.db`,
     /// wires every M3 core runtime service and M4 platform subsystem, registers
     /// [`PlatformToolDelegate`] on [`OpenBotToolRouter`], and executes boot crash recovery.
@@ -105,6 +158,7 @@ impl OpenBotHostRuntime {
         );
 
         let platform = PlatformServices::open(database.clone(), &data_dir)?;
+        platform.workflows.attach_providers(Arc::clone(&providers));
         let platform_delegate = PlatformToolDelegate::new(database.clone(), Arc::clone(&platform));
         tool_router.set_external_delegate(Some(platform_delegate));
 

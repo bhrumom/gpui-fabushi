@@ -2,6 +2,10 @@ use crate::computer::{ComputerCloudProvider, ComputerLeaseBroker};
 use crate::mcp::{McpRegistry, ToolPermissionDock, ToolRiskLevel};
 use crate::multi_agent::GroupWorkspaceBridge;
 use crate::talk::TalkCoordinator;
+use fabushi_harness::tools::catalog::{
+    FabushiToolCatalog, ToolDefinition, ToolExposureTier, ToolSource, META_TOOL_CALL,
+    META_TOOL_DESCRIBE, META_TOOL_SEARCH,
+};
 use mahayana_host_runtime::agents::agent_messaging::{
     SAND_CREATE_AGENT_TOOL_NAME, SAND_SEND_TO_AGENT_TOOL_NAME, SAND_UPDATE_AGENT_TOOL_NAME,
 };
@@ -347,6 +351,180 @@ pub struct CustomToolset {
     pub excluded_tools: Vec<String>,
 }
 
+fn default_forbid_toolset_mutation() -> bool {
+    true
+}
+
+/// Exact minimal allowlist of controlled tools exposed to the isolated browser subagent.
+pub const BROWSER_SUBAGENT_ALLOWED_TOOLS: &[&str] = &[
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_click",
+    "browser_type",
+    "browser_press_key",
+    "browser_scroll",
+    "browser_select",
+    "browser_wait",
+    "browser_screenshot",
+    "browser_upload_file",
+    "browser_request_takeover",
+    "browser_back",
+    "browser_reload",
+    "read_reference_file",
+];
+
+/// Tool names permanently prohibited from dynamic mutation or privilege escalation inside subagents.
+pub const SUBAGENT_MUTATION_DENIED_TOOLS: &[&str] = &[
+    "toolset_enable",
+    "toolset_disable",
+    "toolset_preset",
+];
+
+/// Immutable upper-bound tool policy attached to a `ToolsetRegistry`.
+/// Once set, runtime toolset mutation (`toolset_enable`, `toolset_disable`, preset switching,
+/// custom toolsets) cannot escape this boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockedToolPolicy {
+    pub allowed_toolsets: BTreeSet<ToolsetId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_tools: Option<HashSet<String>>,
+    #[serde(default)]
+    pub denied_tools: HashSet<String>,
+    #[serde(default = "default_forbid_toolset_mutation")]
+    pub forbid_toolset_mutation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_delegation_depth: Option<usize>,
+}
+
+impl LockedToolPolicy {
+    /// Strict minimal-privilege policy for the isolated browser subagent.
+    pub fn for_browser_subagent() -> Self {
+        let mut allowed_toolsets = BTreeSet::new();
+        allowed_toolsets.insert(ToolsetId::Browser);
+
+        let allowed_tools: HashSet<String> = BROWSER_SUBAGENT_ALLOWED_TOOLS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        let denied_tools: HashSet<String> = [
+            "toolset_enable",
+            "toolset_disable",
+            "toolset_preset",
+            "toolset_list",
+            "delegate_task",
+            "browser_subagent",
+            "browser_subagent_close",
+            "terminal",
+            "execute_code",
+            "browser_evaluate",
+            "eval_js",
+            "read_file",
+            "write_file",
+            "patch",
+            "search_files",
+            "list_files",
+            "computer_exec",
+            "computer_file",
+            "computer_screen",
+            "computer_use",
+            "mcp_call",
+            "mcp_list_tools",
+            "sleep_and_watch",
+            "vault_fill",
+            "vault_request_card",
+            "human_assist_qr",
+            "human_assist_click",
+        ]
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+
+        Self {
+            allowed_toolsets,
+            allowed_tools: Some(allowed_tools),
+            denied_tools,
+            forbid_toolset_mutation: true,
+            max_delegation_depth: Some(0),
+        }
+    }
+
+    /// Hardened policy for generic delegated subagents (forbids self-privilege-escalation).
+    pub fn for_generic_subagent(toolsets: impl IntoIterator<Item = ToolsetId>) -> Self {
+        let allowed_toolsets: BTreeSet<ToolsetId> = toolsets.into_iter().collect();
+        let denied_tools: HashSet<String> = SUBAGENT_MUTATION_DENIED_TOOLS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        Self {
+            allowed_toolsets,
+            allowed_tools: None,
+            denied_tools,
+            forbid_toolset_mutation: true,
+            max_delegation_depth: None,
+        }
+    }
+
+    /// Monotonically narrows this locked policy for a nested child subagent.
+    /// The child can NEVER widen `allowed_toolsets`, `allowed_tools`, or `max_delegation_depth`,
+    /// nor lift any `denied_tools` or `forbid_toolset_mutation`.
+    pub fn narrow_for_child(
+        &self,
+        requested_toolsets: Option<&[ToolsetId]>,
+        requested_max_depth: Option<usize>,
+    ) -> Self {
+        let allowed_toolsets: BTreeSet<ToolsetId> = match requested_toolsets {
+            Some(req) if !req.is_empty() => req
+                .iter()
+                .copied()
+                .filter(|ts| self.allowed_toolsets.contains(ts))
+                .collect(),
+            _ => self.allowed_toolsets.clone(),
+        };
+        let mut denied_tools = self.denied_tools.clone();
+        for name in SUBAGENT_MUTATION_DENIED_TOOLS {
+            denied_tools.insert((*name).to_string());
+        }
+        let max_delegation_depth = match (self.max_delegation_depth, requested_max_depth) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        Self {
+            allowed_toolsets,
+            allowed_tools: self.allowed_tools.clone(),
+            denied_tools,
+            forbid_toolset_mutation: true,
+            max_delegation_depth,
+        }
+    }
+
+    pub fn is_mutation_tool_name(name: &str) -> bool {
+        SUBAGENT_MUTATION_DENIED_TOOLS.contains(&name)
+    }
+
+    pub fn is_tool_permitted(&self, tool_name: &str, toolset: Option<ToolsetId>) -> bool {
+        if self.forbid_toolset_mutation && Self::is_mutation_tool_name(tool_name) {
+            return false;
+        }
+        if self.denied_tools.contains(tool_name) {
+            return false;
+        }
+        if let Some(ts) = toolset {
+            if !self.allowed_toolsets.contains(&ts) {
+                return false;
+            }
+        }
+        if let Some(ref allow) = self.allowed_tools {
+            if !allow.contains(tool_name) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Manages active toolsets, presets, custom toolset compositions, and per-tool enablement.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolsetRegistry {
@@ -356,6 +534,8 @@ pub struct ToolsetRegistry {
     pub active_custom_toolset: Option<String>,
     pub disabled_tools: HashSet<String>,
     pub extra_enabled_tools: HashSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_policy: Option<LockedToolPolicy>,
 }
 
 impl Default for ToolsetRegistry {
@@ -374,6 +554,7 @@ impl ToolsetRegistry {
             active_custom_toolset: None,
             disabled_tools: HashSet::new(),
             extra_enabled_tools: HashSet::new(),
+            locked_policy: None,
         }
     }
 
@@ -387,47 +568,165 @@ impl ToolsetRegistry {
             active_custom_toolset: None,
             disabled_tools: HashSet::new(),
             extra_enabled_tools: HashSet::new(),
+            locked_policy: None,
         }
     }
 
+    /// Creates a registry permanently bounded by `policy`.
+    /// Deliberately does NOT auto-insert `ToolsetId::Core` or any mutation capability.
+    pub fn new_locked(policy: LockedToolPolicy) -> Self {
+        let enabled_toolsets = policy.allowed_toolsets.clone();
+        let disabled_tools = policy.denied_tools.clone();
+        Self {
+            active_preset: None,
+            enabled_toolsets,
+            custom_toolsets: HashMap::new(),
+            active_custom_toolset: None,
+            disabled_tools,
+            extra_enabled_tools: HashSet::new(),
+            locked_policy: Some(policy),
+        }
+    }
+
+    pub fn locked_policy(&self) -> Option<&LockedToolPolicy> {
+        self.locked_policy.as_ref()
+    }
+
+    /// Returns the effective upper-bound set of enabled toolsets for this registry.
+    pub fn effective_allowed_toolsets(&self) -> BTreeSet<ToolsetId> {
+        if let Some(ref policy) = self.locked_policy {
+            self.enabled_toolsets
+                .intersection(&policy.allowed_toolsets)
+                .copied()
+                .collect()
+        } else {
+            self.enabled_toolsets.clone()
+        }
+    }
+
+    /// Monotonically derives a locked child policy bounded by this parent registry.
+    /// Child toolsets are always intersected with the parent's effective allowed toolsets.
+    pub fn derive_child_locked_policy(
+        &self,
+        requested_toolsets: Option<&[ToolsetId]>,
+        max_depth: Option<usize>,
+    ) -> LockedToolPolicy {
+        let effective_parent = self.effective_allowed_toolsets();
+        let mut child_policy = if let Some(ref parent_locked) = self.locked_policy {
+            let mut narrowed = parent_locked.narrow_for_child(requested_toolsets, max_depth);
+            narrowed
+                .allowed_toolsets
+                .retain(|ts| effective_parent.contains(ts));
+            narrowed
+        } else {
+            let allowed: BTreeSet<ToolsetId> = match requested_toolsets {
+                Some(req) if !req.is_empty() => req
+                    .iter()
+                    .copied()
+                    .filter(|ts| effective_parent.contains(ts))
+                    .collect(),
+                _ => effective_parent,
+            };
+            let mut pol = LockedToolPolicy::for_generic_subagent(allowed);
+            pol.max_delegation_depth = max_depth;
+            pol
+        };
+        for disabled in &self.disabled_tools {
+            child_policy.denied_tools.insert(disabled.clone());
+        }
+        child_policy
+    }
+
+    pub fn is_mutation_locked(&self) -> bool {
+        self.locked_policy
+            .as_ref()
+            .is_some_and(|p| p.forbid_toolset_mutation)
+    }
+
     pub fn apply_preset(&mut self, preset: ToolsetPreset) {
+        let _ = self.try_apply_preset(preset);
+    }
+
+    pub fn try_apply_preset(&mut self, preset: ToolsetPreset) -> Result<(), String> {
+        if self.is_mutation_locked() {
+            return Err("Toolset mutation is locked by immutable subagent policy".into());
+        }
+        let requested: BTreeSet<ToolsetId> = preset.toolsets().into_iter().collect();
+        if let Some(ref policy) = self.locked_policy {
+            if !requested.is_subset(&policy.allowed_toolsets) {
+                return Err(format!(
+                    "Preset '{}' exceeds locked subagent toolset policy",
+                    preset.as_str()
+                ));
+            }
+        }
         self.active_preset = Some(preset);
         self.active_custom_toolset = None;
-        self.enabled_toolsets = preset.toolsets().into_iter().collect();
+        self.enabled_toolsets = requested;
         self.disabled_tools.clear();
         self.extra_enabled_tools.clear();
+        Ok(())
     }
 
     pub fn register_custom_toolset(&mut self, custom: CustomToolset) {
+        if self.is_mutation_locked() {
+            return;
+        }
         self.custom_toolsets.insert(custom.name.clone(), custom);
     }
 
     pub fn apply_custom_toolset(&mut self, name: &str) -> Result<(), String> {
+        if self.is_mutation_locked() {
+            return Err("Toolset mutation is locked by immutable subagent policy".into());
+        }
         let custom = self
             .custom_toolsets
             .get(name)
             .cloned()
             .ok_or_else(|| format!("Custom toolset '{name}' not found"))?;
+        let mut next_toolsets: BTreeSet<ToolsetId> = custom.toolsets.into_iter().collect();
+        next_toolsets.insert(ToolsetId::Core);
+        if let Some(ref policy) = self.locked_policy {
+            if !next_toolsets.is_subset(&policy.allowed_toolsets) {
+                return Err(format!(
+                    "Custom toolset '{}' exceeds locked subagent toolset policy",
+                    custom.name
+                ));
+            }
+        }
         self.active_preset = None;
         self.active_custom_toolset = Some(custom.name);
-        self.enabled_toolsets = custom.toolsets.into_iter().collect();
-        self.enabled_toolsets.insert(ToolsetId::Core);
+        self.enabled_toolsets = next_toolsets;
         self.extra_enabled_tools = custom.included_tools.into_iter().collect();
         self.disabled_tools = custom.excluded_tools.into_iter().collect();
         Ok(())
     }
 
     pub fn enable(&mut self, toolset: ToolsetId) -> bool {
+        if self.is_mutation_locked() {
+            return false;
+        }
+        if let Some(ref policy) = self.locked_policy {
+            if !policy.allowed_toolsets.contains(&toolset) {
+                return false;
+            }
+        }
         self.enabled_toolsets.insert(toolset)
     }
 
     pub fn disable(&mut self, toolset: ToolsetId) -> bool {
+        if self.is_mutation_locked() {
+            return false;
+        }
         self.enabled_toolsets.remove(&toolset)
     }
 
     pub fn enable_by_name(&mut self, name: &str) -> Result<Vec<ToolsetId>, String> {
+        if self.is_mutation_locked() {
+            return Err("Toolset mutation is locked by immutable subagent policy".into());
+        }
         if let Some(preset) = ToolsetPreset::from_str(name) {
-            self.apply_preset(preset);
+            self.try_apply_preset(preset)?;
             return Ok(self.enabled_toolsets.iter().copied().collect());
         }
         if self.custom_toolsets.contains_key(name) {
@@ -436,11 +735,22 @@ impl ToolsetRegistry {
         }
         let id = ToolsetId::from_str(name)
             .ok_or_else(|| format!("Unknown toolset or preset '{name}'"))?;
+        if let Some(ref policy) = self.locked_policy {
+            if !policy.allowed_toolsets.contains(&id) {
+                return Err(format!(
+                    "Toolset '{}' is blocked by immutable subagent policy",
+                    id.as_str()
+                ));
+            }
+        }
         self.enable(id);
         Ok(vec![id])
     }
 
     pub fn disable_by_name(&mut self, name: &str) -> Result<ToolsetId, String> {
+        if self.is_mutation_locked() {
+            return Err("Toolset mutation is locked by immutable subagent policy".into());
+        }
         let id = ToolsetId::from_str(name)
             .ok_or_else(|| format!("Unknown toolset '{name}'"))?;
         if id == ToolsetId::Core {
@@ -451,14 +761,33 @@ impl ToolsetRegistry {
     }
 
     pub fn is_toolset_enabled(&self, id: ToolsetId) -> bool {
+        if let Some(ref policy) = self.locked_policy {
+            if !policy.allowed_toolsets.contains(&id) {
+                return false;
+            }
+        }
         self.enabled_toolsets.contains(&id)
     }
 
     pub fn is_tool_enabled(&self, spec: &HermesToolSpec) -> bool {
+        if let Some(ref policy) = self.locked_policy {
+            if !policy.is_tool_permitted(&spec.name, Some(spec.toolset)) {
+                return false;
+            }
+        }
         if self.disabled_tools.contains(&spec.name) {
             return false;
         }
         if self.extra_enabled_tools.contains(&spec.name) {
+            return true;
+        }
+        if self.locked_policy.is_none()
+            && matches!(
+                spec.name.as_str(),
+                "browser_subagent" | "browser_subagent_close"
+            )
+            && self.enabled_toolsets.contains(&ToolsetId::Web)
+        {
             return true;
         }
         self.enabled_toolsets.contains(&spec.toolset)
@@ -500,6 +829,10 @@ impl ToolsetRegistry {
     }
 }
 
+fn default_parallel_safe() -> bool {
+    false
+}
+
 /// Complete specification of a Hermes tool, capable of emitting OpenAI & Anthropic JSON schemas.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HermesToolSpec {
@@ -510,6 +843,12 @@ pub struct HermesToolSpec {
     pub risk_level: ToolRiskLevel,
     pub requires_approval: bool,
     pub read_only: bool,
+    /// Whether this tool can safely run concurrently with other read-only tools in a `JoinSet`.
+    /// Stateful shared-session tools (e.g. `browser_snapshot`, `browser_screenshot`,
+    /// `browser_wait_for`, `browser_extract_text`) keep `read_only = true` while setting
+    /// `parallel_safe = false` to prevent concurrent contention on a single browser tab.
+    #[serde(default = "default_parallel_safe")]
+    pub parallel_safe: bool,
 }
 
 impl HermesToolSpec {
@@ -530,7 +869,13 @@ impl HermesToolSpec {
             risk_level,
             requires_approval,
             read_only,
+            parallel_safe: read_only,
         }
+    }
+
+    pub fn with_parallel_safe(mut self, parallel_safe: bool) -> Self {
+        self.parallel_safe = parallel_safe;
+        self
     }
 
     /// Generates an OpenAI `/v1/chat/completions` function calling schema object.
@@ -615,6 +960,12 @@ pub struct HermesToolResult {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspend_turn: Option<TurnSuspendSpec>,
+    /// Authoritative host-collected facts rendered out-of-band (never produced by untrusted tool/subagent prose).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_host_facts: Option<String>,
+    /// Marks `output` as untrusted external content that `run_agent_loop` MUST wrap in a dynamic anti-escape fence.
+    #[serde(default)]
+    pub output_is_untrusted: bool,
 }
 
 impl HermesToolResult {
@@ -635,6 +986,8 @@ impl HermesToolResult {
             duration_ms: 0,
             error: None,
             suspend_turn: None,
+            trusted_host_facts: None,
+            output_is_untrusted: false,
         }
     }
 
@@ -652,6 +1005,8 @@ impl HermesToolResult {
             duration_ms: 0,
             error: Some(msg),
             suspend_turn: None,
+            trusted_host_facts: None,
+            output_is_untrusted: false,
         }
     }
 
@@ -684,6 +1039,16 @@ impl HermesToolResult {
         self.suspend_turn = Some(spec);
         self
     }
+
+    pub fn with_trusted_host_facts(mut self, facts: impl Into<String>) -> Self {
+        self.trusted_host_facts = Some(facts.into());
+        self
+    }
+
+    pub fn with_untrusted_output(mut self, untrusted: bool) -> Self {
+        self.output_is_untrusted = untrusted;
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -696,6 +1061,8 @@ pub struct SubagentDelegationRequest {
     pub model: Option<String>,
     pub depth: usize,
     pub max_depth: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -903,6 +1270,9 @@ pub struct HermesToolContext {
     pub todos: Arc<Mutex<TodoStore>>,
     pub agentic_store: Arc<Mutex<LocalAgenticStore>>,
     pub cancellation: Arc<AtomicBool>,
+    /// Ancestor turn cancellation flags linked one-way into this context (parent cancel -> child sees cancelled;
+    /// child cancel never mutates any parent flag).
+    pub parent_cancellations: Vec<Arc<AtomicBool>>,
     pub approval_callback: Option<ApprovalCallback>,
     pub ui_action_emitter: Option<UiActionCallback>,
     pub state_bridge: Option<Arc<dyn HermesStateBridge>>,
@@ -917,6 +1287,17 @@ pub struct HermesToolContext {
     pub browser_ai_guards: Option<super::browser_session::TurnBrowserGuardMap>,
     pub terminal_backend: TerminalBackendConfig,
     pub watch_runtime: Option<Arc<WatchRuntime>>,
+    pub browser_subagent_manager: Option<Arc<super::browser_subagent::BrowserSubagentManager>>,
+    pub browser_sandbox: Option<Arc<bot_browser::SessionSandbox>>,
+    pub browser_host_facts: Option<Arc<bot_browser::HostFactsCollector>>,
+    pub browser_subagent_session_id: Option<String>,
+    pub browser_subagent_tab_session_id: Option<String>,
+    pub browser_session_allowed_origins: Option<Arc<RwLock<HashSet<String>>>>,
+    pub browser_parent_event_tx: Option<tokio::sync::mpsc::Sender<super::HermesEvent>>,
+    pub active_model: Option<String>,
+    pub current_tool_call_id: Option<String>,
+    /// Tool names dynamically hydrated on demand via `tool_describe` / `tool_call` during this turn.
+    pub hydrated_tools: Arc<RwLock<HashSet<String>>>,
 }
 
 impl HermesToolContext {
@@ -949,6 +1330,7 @@ impl HermesToolContext {
             todos: Arc::new(Mutex::new(TodoStore::new())),
             agentic_store: Arc::new(Mutex::new(LocalAgenticStore::new())),
             cancellation: Arc::new(AtomicBool::new(false)),
+            parent_cancellations: Vec::new(),
             approval_callback: None,
             ui_action_emitter: None,
             state_bridge: None,
@@ -957,12 +1339,23 @@ impl HermesToolContext {
             group_workspace_bridge: None,
             permission_dock: None,
             http_client,
-            browser_cdp_url: std::env::var("HERMES_BROWSER_CDP_URL").ok(),
+            browser_cdp_url: fabushi_harness::brand::BrandEnvResolver::resolve("BROWSER_CDP_URL")
+                .map(|v| v.value),
             bot_browser: None,
             browser_sessions: None,
             browser_ai_guards: None,
             terminal_backend: TerminalBackendConfig::default(),
             watch_runtime: None,
+            browser_subagent_manager: None,
+            browser_sandbox: None,
+            browser_host_facts: None,
+            browser_subagent_session_id: None,
+            browser_subagent_tab_session_id: None,
+            browser_session_allowed_origins: None,
+            browser_parent_event_tx: None,
+            active_model: None,
+            current_tool_call_id: None,
+            hydrated_tools: Arc::new(RwLock::new(HashSet::new())),
         }
     }
 
@@ -1083,9 +1476,14 @@ impl HermesToolContext {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancellation.load(Ordering::SeqCst)
+            || self
+                .parent_cancellations
+                .iter()
+                .any(|flag| flag.load(Ordering::SeqCst))
     }
 
-    /// Creates an isolated child context for subagent delegation.
+    /// Creates an isolated child context for subagent delegation with monotonically narrowed
+    /// toolset policy, one-way linked parent cancellation, and an isolated non-Yolo `SecurityEngine`.
     pub fn child_for_subagent(
         &self,
         child_session_id: impl Into<String>,
@@ -1094,10 +1492,35 @@ impl HermesToolContext {
         let mut child = self.clone();
         child.session_id = child_session_id.into();
         child.caller_depth = self.caller_depth.saturating_add(1);
-        child.cancellation = Arc::new(AtomicBool::new(false));
+        child.max_depth = self.max_depth;
+        child.cancellation = Arc::new(AtomicBool::new(self.is_cancelled()));
+        child.parent_cancellations = self.parent_cancellations.clone();
+        child.parent_cancellations.push(Arc::clone(&self.cancellation));
         child.browser_ai_guards = None;
-        if let Some(ts) = allowed_toolsets {
-            child.toolsets = Arc::new(RwLock::new(ToolsetRegistry::from_toolsets(ts.iter().copied())));
+        child.browser_subagent_manager = None;
+        child.browser_sandbox = None;
+        child.browser_host_facts = None;
+        child.browser_subagent_session_id = None;
+        child.browser_subagent_tab_session_id = None;
+        child.browser_session_allowed_origins = None;
+        child.current_tool_call_id = None;
+        child.hydrated_tools = Arc::new(RwLock::new(HashSet::new()));
+        // Isolate security engine so parent Yolo/session grants never leak to delegated subagents.
+        let child_security = self
+            .security
+            .read()
+            .map(|sec| sec.for_delegated_subagent())
+            .unwrap_or_else(|_| {
+                SecurityEngine::new(&self.workspace_root).with_mode(super::security::ApprovalMode::Strict)
+            });
+        child.security = Arc::new(RwLock::new(child_security));
+        // Monotonically narrow toolsets against parent's effective allowed set.
+        if let Ok(reg) = self.toolsets.read() {
+            let policy = reg.derive_child_locked_policy(allowed_toolsets, Some(self.max_depth));
+            child.toolsets = Arc::new(RwLock::new(ToolsetRegistry::new_locked(policy)));
+        } else {
+            let policy = LockedToolPolicy::for_generic_subagent(std::iter::empty());
+            child.toolsets = Arc::new(RwLock::new(ToolsetRegistry::new_locked(policy)));
         }
         child
     }
@@ -1155,6 +1578,54 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                 "required": ["name"]
             }),
             ToolRiskLevel::Low,
+            false,
+        ),
+        HermesToolSpec::new(
+            fabushi_harness::tools::catalog::META_TOOL_SEARCH,
+            ToolsetId::Core,
+            "Search available built-in and external MCP tools by keyword or intent using Okapi BM25 ranking without loading all schemas into context.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Keywords or natural-language task intent" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 25, "description": "Maximum matching tools to return (default 8)" }
+                },
+                "required": ["query"]
+            }),
+            ToolRiskLevel::ReadOnly,
+            true,
+        ),
+        HermesToolSpec::new(
+            fabushi_harness::tools::catalog::META_TOOL_DESCRIBE,
+            ToolsetId::Core,
+            "Fetch full JSON parameter schema(s) for one or more deferred built-in or MCP tools and hydrate them into the active turn's tool list for subsequent iterations.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Exact tool name to describe and hydrate" },
+                    "names": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of exact tool names to describe and hydrate in one call"
+                    }
+                }
+            }),
+            ToolRiskLevel::ReadOnly,
+            true,
+        ),
+        HermesToolSpec::new(
+            fabushi_harness::tools::catalog::META_TOOL_CALL,
+            ToolsetId::Core,
+            "Invoke any permitted built-in or external MCP tool by exact name and JSON arguments object (enforcing the same toolset, policy, TIR, and approval gates).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Exact target tool name" },
+                    "arguments": { "type": "object", "description": "JSON arguments object for the target tool" }
+                },
+                "required": ["name"]
+            }),
+            ToolRiskLevel::Medium,
             false,
         ),
         HermesToolSpec::new(
@@ -1569,7 +2040,8 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             }),
             ToolRiskLevel::ReadOnly,
             true,
-        ),
+        )
+        .with_parallel_safe(false),
         HermesToolSpec::new(
             "browser_click",
             ToolsetId::Browser,
@@ -1753,7 +2225,8 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             }),
             ToolRiskLevel::ReadOnly,
             true,
-        ),
+        )
+        .with_parallel_safe(false),
         HermesToolSpec::new(
             "browser_press_key",
             ToolsetId::Browser,
@@ -1817,7 +2290,8 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             }),
             ToolRiskLevel::ReadOnly,
             true,
-        ),
+        )
+        .with_parallel_safe(false),
         HermesToolSpec::new(
             "browser_extract_text",
             ToolsetId::Browser,
@@ -1840,7 +2314,8 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             }),
             ToolRiskLevel::ReadOnly,
             true,
-        ),
+        )
+        .with_parallel_safe(false),
         HermesToolSpec::new(
             "browser_request_takeover",
             ToolsetId::Browser,
@@ -1891,6 +2366,164 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             }),
             ToolRiskLevel::Low,
             false,
+        ),
+        HermesToolSpec::new(
+            "browser_subagent",
+            ToolsetId::Browser,
+            "Delegate a stateful, sandboxed web browsing task to the isolated browser subagent. Reuses the bound tab and login state when `subagent_session_id` is passed. Subagent prose is untrusted and verified against host-authoritative `[BROWSER_HOST_FACTS]`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string", "description": "Concrete browsing task and verification goal for the browser subagent" },
+                    "subagent_session_id": { "type": "string", "description": "Optional existing bsub_<uuid> session ID to resume the same browser tab and subagent history" },
+                    "start_url": { "type": "string", "description": "Optional initial http/https URL (still enforced by host origin policy)" },
+                    "staged_uploads": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional host-authorized upload filenames or source file paths to project into the session uploads/ sandbox"
+                    },
+                    "reference_files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional host-authorized read-only reference filenames or source paths to project into references/"
+                    },
+                    "max_iterations": { "type": "integer", "minimum": 1, "maximum": 60 },
+                    "close_after_turn": { "type": "boolean", "description": "If true, close the subagent session and clean up its sandbox immediately after this turn (default false)" }
+                },
+                "required": ["task"]
+            }),
+            ToolRiskLevel::Medium,
+            false,
+        ),
+        HermesToolSpec::new(
+            "browser_subagent_close",
+            ToolsetId::Browser,
+            "Explicitly close a stateful browser subagent session (`subagent_session_id`), cleaning up its isolated temporary sandbox and releasing its bound browser session.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subagent_session_id": { "type": "string", "description": "Existing bsub_<uuid> session ID to close" }
+                },
+                "required": ["subagent_session_id"]
+            }),
+            ToolRiskLevel::Low,
+            false,
+        ),
+        HermesToolSpec::new(
+            "browser_back",
+            ToolsetId::Browser,
+            "Navigate back one entry in the active browser tab history and return refreshed post-navigation state.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "include_snapshot": { "type": "boolean" }
+                }
+            }),
+            ToolRiskLevel::Low,
+            false,
+        ),
+        HermesToolSpec::new(
+            "browser_reload",
+            ToolsetId::Browser,
+            "Reload the active browser tab and return refreshed post-navigation state.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "include_snapshot": { "type": "boolean" }
+                }
+            }),
+            ToolRiskLevel::Low,
+            false,
+        ),
+        HermesToolSpec::new(
+            "browser_select",
+            ToolsetId::Browser,
+            "Select an option from a native `<select>` or custom dropdown by `ref_id` / semantic locator and `option`/`label`/`value`/`index`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "ref_id": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "test_id": { "type": "string" },
+                    "aria_label": { "type": "string" },
+                    "role": { "type": "string" },
+                    "text_anchor": { "type": "string" },
+                    "name_attr": { "type": "string" },
+                    "option": { "type": "string" },
+                    "label": { "type": "string" },
+                    "value": { "type": "string" },
+                    "index": { "type": "integer", "minimum": 0 },
+                    "include_snapshot": { "type": "boolean" }
+                }
+            }),
+            ToolRiskLevel::Medium,
+            false,
+        ),
+        HermesToolSpec::new(
+            "browser_wait",
+            ToolsetId::Browser,
+            "Wait briefly (up to 30s) for a DOM locator or UI condition (`selector_gone`, `text_contains`, `text_absent`, `url_contains`, `url_changed_from`).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "ref_id": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "selector_gone": { "type": "string" },
+                    "text_contains": { "type": "string" },
+                    "text_absent": { "type": "string" },
+                    "url_contains": { "type": "string" },
+                    "url_changed_from": { "type": "string" },
+                    "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 30000 },
+                    "abort_on_toast_error": { "type": "boolean" },
+                    "include_snapshot": { "type": "boolean" }
+                }
+            }),
+            ToolRiskLevel::ReadOnly,
+            true,
+        )
+        .with_parallel_safe(false),
+        HermesToolSpec::new(
+            "browser_upload_file",
+            ToolsetId::Browser,
+            "Upload one or more host-staged files from the session `uploads/` sandbox to a `<input type=\"file\">` element. ONLY accepts single-segment filenames (no path separators or `..`).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "ref_id": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "test_id": { "type": "string" },
+                    "aria_label": { "type": "string" },
+                    "name_attr": { "type": "string" },
+                    "filename": { "type": "string", "description": "Single-segment filename inside session uploads/" },
+                    "files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "List of single-segment filenames inside session uploads/"
+                    }
+                }
+            }),
+            ToolRiskLevel::Medium,
+            false,
+        ),
+        HermesToolSpec::new(
+            "read_reference_file",
+            ToolsetId::Browser,
+            "Read a read-only reference file from the browser subagent session `references/` sandbox by single-segment filename. Strictly prohibited from reading `uploads/` or any external host path.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "filename": { "type": "string", "description": "Single-segment filename inside references/" },
+                    "path": { "type": "string", "description": "Alias for filename (must remain strictly inside references/)" },
+                    "max_bytes": { "type": "integer", "minimum": 1, "maximum": 262144 }
+                }
+            }),
+            ToolRiskLevel::ReadOnly,
+            true,
         ),
         HermesToolSpec::new(
             "vault_list",
@@ -2003,12 +2636,12 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "text_to_speech",
             ToolsetId::AudioTts,
-            "Synthesize spoken audio via OpenAI/Edge/ElevenLabs or deterministic local PCM/RIFF WAVE synthesizer.",
+            "Synthesize spoken audio via a configured remote TTS provider (OpenAI / ElevenLabs / custom TTS endpoint). Fails honestly if no real provider is configured.",
             json!({
                 "type": "object",
                 "properties": {
                     "text": { "type": "string" },
-                    "provider": { "type": "string", "enum": ["local", "openai", "edge", "elevenlabs", "auto"] },
+                    "provider": { "type": "string", "enum": ["auto", "openai", "elevenlabs", "edge"] },
                     "voice": { "type": "string" },
                     "sample_rate": { "type": "integer" },
                     "output_path": { "type": "string" }
@@ -2021,13 +2654,13 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "speech_to_text",
             ToolsetId::AudioStt,
-            "Transcribe WAV/audio files via Whisper/OpenAI/local adapter returning transcript, confidence, and duration.",
+            "Transcribe audio files via a configured remote Whisper/OpenAI STT provider. Fails honestly if no real provider is configured.",
             json!({
                 "type": "object",
                 "properties": {
                     "audio_path": { "type": "string" },
                     "audio_base64": { "type": "string" },
-                    "provider": { "type": "string", "enum": ["local", "openai", "whisper"] },
+                    "provider": { "type": "string", "enum": ["auto", "openai", "whisper"] },
                     "language": { "type": "string" }
                 }
             }),
@@ -2051,7 +2684,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "vision_analyze",
             ToolsetId::Vision,
-            "Analyze local or remote images by probing image metadata and building multimodal inspection payloads.",
+            "Analyze local or remote images by dispatching the image payload to a configured multimodal vision model. Fails honestly if no real vision model is configured.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2059,7 +2692,8 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                     "image_path": { "type": "string" },
                     "image_base64": { "type": "string" },
                     "image_url": { "type": "string" },
-                    "detail": { "type": "string", "enum": ["low", "high", "auto"] }
+                    "detail": { "type": "string", "enum": ["low", "high", "auto"] },
+                    "model": { "type": "string" }
                 },
                 "required": ["prompt"]
             }),
@@ -2069,14 +2703,14 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "image_generate",
             ToolsetId::ImageGen,
-            "Generate an image asset via provider API or deterministic local SVG/PNG generator.",
+            "Generate an image asset via a configured remote image generation provider API. Fails honestly if no real provider is configured.",
             json!({
                 "type": "object",
                 "properties": {
                     "prompt": { "type": "string" },
                     "size": { "type": "string" },
-                    "provider": { "type": "string", "enum": ["local", "openai", "auto"] },
-                    "format": { "type": "string", "enum": ["svg", "png"] },
+                    "provider": { "type": "string", "enum": ["auto", "openai"] },
+                    "format": { "type": "string", "enum": ["png", "webp", "jpeg"] },
                     "output_path": { "type": "string" }
                 },
                 "required": ["prompt"]
@@ -2087,7 +2721,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "video_generate",
             ToolsetId::VideoGen,
-            "Generate a video asset via provider API or offline storyboard manifest fallback.",
+            "Generate a video asset via a configured remote video generation provider API. Fails honestly if no real provider is configured.",
             json!({
                 "type": "object",
                 "properties": {
@@ -3390,7 +4024,9 @@ impl HermesToolExecutor {
     }
 
     pub async fn execute_call(call: &HermesToolCall, ctx: &HermesToolContext) -> HermesToolResult {
-        Self::execute(&call.name, call.arguments.clone(), ctx)
+        let mut scoped_ctx = ctx.clone();
+        scoped_ctx.current_tool_call_id = Some(call.id.clone());
+        Self::execute(&call.name, call.arguments.clone(), &scoped_ctx)
             .await
             .with_call_id(call.id.clone())
     }
@@ -3407,13 +4043,42 @@ impl HermesToolExecutor {
                 .with_duration(start.elapsed().as_millis() as u64);
         }
 
+        // First-line immutable subagent policy guard (blocks mutation/escalation calls even for
+        // alias or uncatalogued tool names such as `toolset_preset` or MCP tools).
+        if let Ok(reg) = ctx.toolsets.read() {
+            if let Some(policy) = reg.locked_policy() {
+                if policy.forbid_toolset_mutation && LockedToolPolicy::is_mutation_tool_name(spec_name)
+                {
+                    return HermesToolResult::err(
+                        spec_name,
+                        "Toolset mutation is locked by immutable subagent policy",
+                    )
+                    .with_duration(start.elapsed().as_millis() as u64);
+                }
+                let known_toolset = find_tool_spec(spec_name).map(|s| s.toolset);
+                if !policy.is_tool_permitted(spec_name, known_toolset) {
+                    return HermesToolResult::err(
+                        spec_name,
+                        format!("Tool '{spec_name}' is blocked by immutable subagent policy"),
+                    )
+                    .with_duration(start.elapsed().as_millis() as u64);
+                }
+            }
+        }
+
         let Some(spec) = find_tool_spec(spec_name) else {
-            // Fall back to MCP registry if registered directly by tool name
-            let mcp_exists = ctx
-                .mcp_registry
+            // Fall back to MCP registry if registered directly by tool name AND MCP toolset is enabled.
+            let mcp_enabled = ctx
+                .toolsets
                 .read()
-                .ok()
-                .is_some_and(|reg| reg.get(spec_name).is_some());
+                .map(|r| r.is_toolset_enabled(ToolsetId::Mcp))
+                .unwrap_or(false);
+            let mcp_exists = mcp_enabled
+                && ctx
+                    .mcp_registry
+                    .read()
+                    .ok()
+                    .is_some_and(|reg| reg.get(spec_name).is_some());
             if mcp_exists {
                 let mut res = execute_agentic_tool(
                     "mcp_call",
@@ -3559,8 +4224,22 @@ async fn execute_core_toolset_tool(
             let Ok(mut reg) = ctx.toolsets.write() else {
                 return HermesToolResult::err(name, "ToolsetRegistry lock poisoned");
             };
+            if reg.is_mutation_locked() {
+                return HermesToolResult::err(
+                    name,
+                    "Toolset mutation is locked by immutable subagent policy",
+                );
+            }
             match reg.enable_by_name(target) {
                 Ok(enabled) => {
+                    let enabled_set: HashSet<ToolsetId> = enabled.iter().copied().collect();
+                    if let Ok(mut hydrated) = ctx.hydrated_tools.write() {
+                        for spec in reg.active_specs() {
+                            if enabled_set.contains(&spec.toolset) {
+                                hydrated.insert(spec.name);
+                            }
+                        }
+                    }
                     let names: Vec<&str> = enabled.iter().map(|t| t.as_str()).collect();
                     let payload = json!({ "enabled": names, "active_tool_count": reg.active_specs().len() });
                     HermesToolResult::ok(name, format!("Enabled toolset(s): {}", names.join(", ")), Some(payload))
@@ -3575,14 +4254,28 @@ async fn execute_core_toolset_tool(
             let Ok(mut reg) = ctx.toolsets.write() else {
                 return HermesToolResult::err(name, "ToolsetRegistry lock poisoned");
             };
+            if reg.is_mutation_locked() {
+                return HermesToolResult::err(
+                    name,
+                    "Toolset mutation is locked by immutable subagent policy",
+                );
+            }
             match reg.disable_by_name(target) {
                 Ok(id) => {
+                    if let Ok(mut hydrated) = ctx.hydrated_tools.write() {
+                        let active_names: HashSet<String> =
+                            reg.active_specs().into_iter().map(|s| s.name).collect();
+                        hydrated.retain(|tool_name| active_names.contains(tool_name));
+                    }
                     let payload = json!({ "disabled": id.as_str(), "active_tool_count": reg.active_specs().len() });
                     HermesToolResult::ok(name, format!("Disabled toolset '{}'", id.as_str()), Some(payload))
                 }
                 Err(e) => HermesToolResult::err(name, e),
             }
         }
+        "tool_search" => execute_meta_tool_search(args, ctx),
+        "tool_describe" => execute_meta_tool_describe(args, ctx),
+        "tool_call" => execute_meta_tool_call(args, ctx).await,
         "sleep_and_watch" => execute_sleep_and_watch_tool(args, ctx).await,
         "watch_list" => {
             let Some(ref rt) = ctx.watch_runtime else {
@@ -3627,6 +4320,377 @@ async fn execute_core_toolset_tool(
         }
         _ => HermesToolResult::err(name, format!("Unsupported core tool '{name}'")),
     }
+}
+
+/// Core high-frequency tools exposed with full JSON schema upfront in Tier 1
+/// alongside the 3 progressive-discovery meta-tools (`tool_search`, `tool_describe`, `tool_call`).
+pub const PROGRESSIVE_DIRECT_CORE_TOOLS: &[&str] = &[
+    "read_file",
+    "write_file",
+    "patch",
+    "search_files",
+    "list_dir",
+    "terminal",
+    "todo_write",
+    "memory",
+    "skill_list",
+    "skill_view",
+    "clarify",
+    "think",
+    "web_search",
+    "web_extract",
+];
+
+const PROGRESSIVE_BROWSER_SCENE_TOOLS: &[&str] = &[
+    "browser_subagent",
+    "browser_subagent_close",
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_click",
+    "browser_type",
+];
+
+const PROGRESSIVE_PLATFORM_IM_SCENE_TOOLS: &[&str] = &["send_message", "get_chat_history"];
+
+const PROGRESSIVE_COMPUTER_USE_SCENE_TOOLS: &[&str] = &[
+    "computer_list",
+    "computer_status",
+    "computer_configure_cloud",
+    "computer_bind",
+    "computer_lease_acquire",
+    "computer_exec",
+    "computer_file",
+    "computer_screen",
+];
+
+fn compact_tool_summary(description: &str) -> String {
+    let trimmed = description.trim();
+    if trimmed.is_empty() {
+        return "Tool action".to_string();
+    }
+    let first_line = trimmed.lines().next().unwrap_or(trimmed).trim();
+    let sentence = first_line
+        .split_once(". ")
+        .map(|(head, _)| head)
+        .unwrap_or(first_line);
+    const MAX_SUMMARY_CHARS: usize = 120;
+    if sentence.chars().count() <= MAX_SUMMARY_CHARS {
+        sentence.to_string()
+    } else {
+        let mut out: String = sentence.chars().take(MAX_SUMMARY_CHARS - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Classifies a built-in Hermes tool into Tier 1 (`DirectCore` / `DirectScene`) or Tier 2 (`Deferred`).
+pub fn classify_tool_exposure_tier(spec: &HermesToolSpec) -> ToolExposureTier {
+    if PROGRESSIVE_DIRECT_CORE_TOOLS.contains(&spec.name.as_str()) {
+        return ToolExposureTier::DirectCore;
+    }
+    if PROGRESSIVE_BROWSER_SCENE_TOOLS.contains(&spec.name.as_str()) {
+        return ToolExposureTier::DirectScene {
+            scene: "browser".to_string(),
+        };
+    }
+    if PROGRESSIVE_PLATFORM_IM_SCENE_TOOLS.contains(&spec.name.as_str()) {
+        return ToolExposureTier::DirectScene {
+            scene: "platform_im".to_string(),
+        };
+    }
+    if PROGRESSIVE_COMPUTER_USE_SCENE_TOOLS.contains(&spec.name.as_str()) {
+        return ToolExposureTier::DirectScene {
+            scene: "computer_use".to_string(),
+        };
+    }
+    ToolExposureTier::Deferred
+}
+
+/// Determines which progressive tool scenes should be promoted to Tier 1 for the current turn.
+pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&'static str> {
+    let mut scenes = Vec::new();
+    let lower = prompt.to_ascii_lowercase();
+    let has_active_browser = ctx
+        .browser_sessions
+        .as_ref()
+        .is_some_and(|reg| reg.active_session_id().is_some())
+        || ctx.bot_browser.is_some();
+    let mentions_browser = lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("browser")
+        || lower.contains("webpage")
+        || lower.contains("website")
+        || lower.contains("screenshot")
+        || prompt.contains("浏览器")
+        || prompt.contains("网页")
+        || prompt.contains("打开网站")
+        || prompt.contains("截图");
+    if has_active_browser || mentions_browser {
+        scenes.push("browser");
+    }
+    if ctx.platform_im_bridge.is_some() && ctx.chat_id.is_some() {
+        scenes.push("platform_im");
+    }
+    if ctx.computer_provider.is_some() {
+        let mentions_computer = lower.contains("computer")
+            || lower.contains("cloud")
+            || lower.contains("server")
+            || lower.contains("ssh")
+            || lower.contains("node")
+            || prompt.contains("电脑")
+            || prompt.contains("服务器")
+            || prompt.contains("云主机")
+            || prompt.contains("远程")
+            || prompt.contains("截屏");
+        if mentions_computer {
+            scenes.push("computer_use");
+        }
+    }
+    scenes
+}
+
+/// Marks `tool_name` as hydrated for the current turn so subsequent loop iterations inject its full JSON schema.
+pub fn hydrate_tool(ctx: &HermesToolContext, tool_name: &str) {
+    let trimmed = tool_name.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = ctx.hydrated_tools.write() {
+        guard.insert(trimmed.to_string());
+    }
+}
+
+/// Returns a snapshot of tools hydrated during the current turn via `tool_describe` or `tool_call`.
+pub fn snapshot_hydrated_tools(ctx: &HermesToolContext) -> HashSet<String> {
+    ctx.hydrated_tools
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// Builds a two-tier [`FabushiToolCatalog`] scoped strictly to the currently permitted `specs`.
+///
+/// External MCP tools are registered via [`FabushiToolCatalog::register_mcp_tool`] so they default
+/// to [`ToolExposureTier::Deferred`] and never bloat the upfront system prompt.
+pub fn build_progressive_tool_catalog(
+    specs: &[HermesToolSpec],
+    ctx: &HermesToolContext,
+) -> FabushiToolCatalog {
+    let mut catalog = FabushiToolCatalog::new();
+    let mcp_server_ids: HashMap<String, String> = ctx
+        .mcp_registry
+        .read()
+        .ok()
+        .map(|reg| {
+            reg.list_tools()
+                .into_iter()
+                .map(|t| {
+                    let sid = t
+                        .server_id
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "external".to_string());
+                    (t.name, sid)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for spec in specs {
+        if matches!(
+            spec.name.as_str(),
+            META_TOOL_SEARCH | META_TOOL_DESCRIBE | META_TOOL_CALL
+        ) {
+            continue;
+        }
+        let short_summary = compact_tool_summary(&spec.description);
+        let tags = vec![
+            spec.toolset.as_str().to_string(),
+            if spec.read_only {
+                "read_only".to_string()
+            } else {
+                "mutating".to_string()
+            },
+        ];
+        if spec.toolset == ToolsetId::Mcp && find_tool_spec(&spec.name).is_none() {
+            let server_id = mcp_server_ids
+                .get(&spec.name)
+                .cloned()
+                .unwrap_or_else(|| "external".to_string());
+            let _ = catalog.register_mcp_tool(
+                server_id,
+                spec.name.clone(),
+                short_summary,
+                spec.description.clone(),
+                spec.parameters_schema.clone(),
+                tags,
+                spec.parallel_safe,
+            );
+        } else {
+            let _ = catalog.register(ToolDefinition {
+                name: spec.name.clone(),
+                short_summary,
+                description: spec.description.clone(),
+                parameters_schema: spec.parameters_schema.clone(),
+                tags,
+                tier: classify_tool_exposure_tier(spec),
+                source: ToolSource::Builtin,
+                concurrency_safe: spec.parallel_safe,
+            });
+        }
+    }
+    catalog
+}
+
+fn execute_meta_tool_search(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let Some(query) = extract_non_empty_str(&args, &["query", "q"]) else {
+        return HermesToolResult::err(META_TOOL_SEARCH, "Missing required 'query' parameter");
+    };
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(8)
+        .clamp(1, 25) as usize;
+    let permitted_specs = HermesToolExecutor::list_specs(ctx);
+    let catalog = build_progressive_tool_catalog(&permitted_specs, ctx);
+    let hits = catalog.search(query, limit);
+    let summary_lines: Vec<String> = hits
+        .iter()
+        .map(|h| {
+            let src = match &h.source {
+                ToolSource::Builtin => "builtin".to_string(),
+                ToolSource::Mcp { server_id } => format!("mcp:{server_id}"),
+            };
+            format!("- {} [{}] (score={:.2}): {}", h.name, src, h.score, h.short_summary)
+        })
+        .collect();
+    let output = if summary_lines.is_empty() {
+        format!("No permitted tools matched query '{query}'.")
+    } else {
+        format!(
+            "Found {} matching tool(s) for '{query}':\n{}\nCall `tool_describe` to hydrate full JSON schema(s) or `tool_call` to invoke directly.",
+            hits.len(),
+            summary_lines.join("\n")
+        )
+    };
+    HermesToolResult::ok(
+        META_TOOL_SEARCH,
+        output,
+        Some(json!({
+            "query": query,
+            "count": hits.len(),
+            "hits": hits,
+        })),
+    )
+}
+
+fn execute_meta_tool_describe(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let mut requested_names: Vec<String> = Vec::new();
+    if let Some(single) = extract_non_empty_str(&args, &["name", "tool_name"]) {
+        requested_names.push(single.to_string());
+    }
+    if let Some(arr) = args.get("names").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if !requested_names.iter().any(|existing| existing == s) {
+                    requested_names.push(s.to_string());
+                }
+            }
+        }
+    }
+    if requested_names.is_empty() {
+        return HermesToolResult::err(
+            META_TOOL_DESCRIBE,
+            "Missing required 'name' or 'names' parameter",
+        );
+    }
+
+    let permitted_specs = HermesToolExecutor::list_specs(ctx);
+    let catalog = build_progressive_tool_catalog(&permitted_specs, ctx);
+    let mut details = Vec::new();
+    let mut hydrated = Vec::new();
+    let mut missing = Vec::new();
+    for target in &requested_names {
+        if let Some(detail) = catalog.describe(target) {
+            hydrate_tool(ctx, &detail.name);
+            hydrated.push(detail.name.clone());
+            details.push(detail);
+        } else {
+            missing.push(target.clone());
+        }
+    }
+
+    if details.is_empty() {
+        return HermesToolResult::err(
+            META_TOOL_DESCRIBE,
+            format!(
+                "No permitted tool(s) found for: {}",
+                missing.join(", ")
+            ),
+        );
+    }
+
+    let structured = if details.len() == 1 && missing.is_empty() {
+        let d = &details[0];
+        json!({
+            "name": d.name,
+            "short_summary": d.short_summary,
+            "description": d.description,
+            "parameters_schema": d.parameters_schema,
+            "tags": d.tags,
+            "source": d.source,
+            "concurrency_safe": d.concurrency_safe,
+            "hydrated": true,
+            "hydrated_tools": hydrated,
+            "tools": details,
+        })
+    } else {
+        json!({
+            "hydrated": true,
+            "hydrated_tools": hydrated,
+            "missing": missing,
+            "tools": details,
+        })
+    };
+    let output = serde_json::to_string_pretty(&structured).unwrap_or_default();
+    HermesToolResult::ok(META_TOOL_DESCRIBE, output, Some(structured))
+}
+
+async fn execute_meta_tool_call(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let Some(target_name) = extract_non_empty_str(&args, &["name", "tool_name"]) else {
+        return HermesToolResult::err(META_TOOL_CALL, "Missing required 'name' parameter");
+    };
+    if matches!(
+        target_name,
+        META_TOOL_SEARCH | META_TOOL_DESCRIBE | META_TOOL_CALL
+    ) {
+        return HermesToolResult::err(
+            META_TOOL_CALL,
+            format!("Meta-tool '{target_name}' cannot be invoked recursively via '{META_TOOL_CALL}'"),
+        );
+    }
+    let target_args = args
+        .get("arguments")
+        .or_else(|| args.get("args"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if !target_args.is_object() {
+        return HermesToolResult::err(
+            META_TOOL_CALL,
+            format!("'arguments' for '{target_name}' must be a JSON object"),
+        );
+    }
+
+    // Hydrate permitted target tools so subsequent iterations have direct schema visibility.
+    let is_permitted_in_catalog = HermesToolExecutor::list_specs(ctx)
+        .iter()
+        .any(|s| s.name == target_name);
+    if is_permitted_in_catalog {
+        hydrate_tool(ctx, target_name);
+    }
+
+    let mut delegated = Box::pin(HermesToolExecutor::execute(target_name, target_args, ctx)).await;
+    delegated.tool_name = META_TOOL_CALL.to_string();
+    delegated
 }
 
 fn parse_watch_target_obj(obj: &Value, ctx: &HermesToolContext) -> Result<WatchTarget, String> {
@@ -4663,6 +5727,8 @@ async fn execute_platform_im_tool(
                     duration_ms: 0,
                     error: Some(err_msg),
                     suspend_turn: None,
+                    trusted_host_facts: None,
+                    output_is_untrusted: false,
                 }
             } else {
                 HermesToolResult::ok(spec_name, compact, Some(val))
@@ -5236,6 +6302,170 @@ mod tests {
             called.lock().unwrap().is_empty(),
             "Bridge must never be invoked for schema-invalid u64::MAX/bounds calls, got: {:?}",
             called.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn test_browser_readonly_tools_are_marked_not_parallel_safe() {
+        let specs = all_builtin_tool_specs();
+        for name in [
+            "browser_snapshot",
+            "browser_screenshot",
+            "browser_wait_for",
+            "browser_wait",
+            "browser_extract_text",
+        ] {
+            let spec = specs
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("missing builtin tool spec '{name}'"));
+            assert!(
+                spec.read_only,
+                "{name} should retain read_only=true semantics"
+            );
+            assert!(
+                !spec.parallel_safe,
+                "{name} must be parallel_safe=false to prevent concurrent browser session contention"
+            );
+            assert!(
+                !crate::hermes::continuation::is_parallel_safe_tool(name, &specs),
+                "is_parallel_safe_tool('{name}') must return false"
+            );
+        }
+
+        // Stateless file read remains parallel-safe
+        let read_spec = specs.iter().find(|s| s.name == "read_file").unwrap();
+        assert!(read_spec.read_only && read_spec.parallel_safe);
+        assert!(crate::hermes::continuation::is_parallel_safe_tool("read_file", &specs));
+    }
+
+    #[tokio::test]
+    async fn test_progressive_tool_catalog_tier1_budget_bm25_and_meta_tools() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let ctx = HermesToolContext::new(dir.path());
+
+        // Register an external MCP tool and verify it defaults to Deferred (not bloating Tier 1).
+        {
+            let mut mcp = ctx.mcp_registry.write().unwrap();
+            mcp.register_with_handler(
+                crate::mcp::McpToolDefinition::new(
+                    "stripe_list_invoices",
+                    "List recent Stripe billing invoices for a customer account",
+                    r#"{"type":"object","properties":{"customer_id":{"type":"string"}},"required":["customer_id"]}"#,
+                    ToolRiskLevel::ReadOnly,
+                )
+                .with_server_id("stripe_mcp"),
+                Arc::new(|args| Ok(json!({ "invoices": [], "args": args }))),
+            );
+        }
+
+        let specs = HermesToolExecutor::list_specs(&ctx);
+        assert!(
+            specs.len() > 80,
+            "expected full built-in + MCP surface > 80 tools, got {}",
+            specs.len()
+        );
+
+        let catalog = build_progressive_tool_catalog(&specs, &ctx);
+        let payload = catalog.build_prompt_payload(&[], &snapshot_hydrated_tools(&ctx));
+        assert!(
+            payload.injected_schema_count <= 20,
+            "Tier-1 core + 3 meta-tools should stay compact (<=20), got {}",
+            payload.injected_schema_count
+        );
+        assert!(payload.deferred_count > 60);
+        let direct_names: HashSet<&str> = payload
+            .direct_schemas
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert!(direct_names.contains(META_TOOL_SEARCH));
+        assert!(direct_names.contains(META_TOOL_DESCRIBE));
+        assert!(direct_names.contains(META_TOOL_CALL));
+        assert!(direct_names.contains("read_file"));
+        assert!(!direct_names.contains("kanban_create_card"));
+        assert!(!direct_names.contains("stripe_list_invoices"));
+
+        let deferred_prompt = payload.render_deferred_directory_prompt();
+        assert!(deferred_prompt.contains("kanban_create_card"));
+        assert!(deferred_prompt.contains("stripe_list_invoices [mcp:stripe_mcp]"));
+
+        // 1. tool_search discovers deferred built-in & MCP tools via BM25
+        let search_mcp = HermesToolExecutor::execute(
+            META_TOOL_SEARCH,
+            json!({ "query": "stripe billing invoices", "limit": 5 }),
+            &ctx,
+        )
+        .await;
+        assert!(search_mcp.success, "{}", search_mcp.output);
+        let hits = search_mcp.structured.unwrap()["hits"]
+            .as_array()
+            .cloned()
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h["name"] == "stripe_list_invoices"),
+            "BM25 tool_search should find external MCP tool: {:?}",
+            hits
+        );
+
+        // 2. tool_describe returns full JSON schema AND hydrates the tool into Tier 1
+        let desc_res = HermesToolExecutor::execute(
+            META_TOOL_DESCRIBE,
+            json!({ "name": "stripe_list_invoices" }),
+            &ctx,
+        )
+        .await;
+        assert!(desc_res.success, "{}", desc_res.output);
+        let desc_st = desc_res.structured.unwrap();
+        assert_eq!(desc_st["name"], "stripe_list_invoices");
+        assert_eq!(desc_st["hydrated"], true);
+        assert!(desc_st["parameters_schema"]["properties"]["customer_id"].is_object());
+
+        let hydrated_payload = catalog.build_prompt_payload(&[], &snapshot_hydrated_tools(&ctx));
+        assert!(
+            hydrated_payload
+                .direct_schemas
+                .iter()
+                .any(|d| d.name == "stripe_list_invoices"),
+            "hydrated tool must be promoted into direct_schemas on subsequent iterations"
+        );
+
+        // 3. tool_call dispatches through full executor and forbids recursive meta-tool calls
+        let call_mcp = HermesToolExecutor::execute(
+            META_TOOL_CALL,
+            json!({
+                "name": "stripe_list_invoices",
+                "arguments": { "customer_id": "cus_123" }
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(call_mcp.success, "{}", call_mcp.output);
+        assert!(call_mcp.output.contains("cus_123"));
+
+        let recursive = HermesToolExecutor::execute(
+            META_TOOL_CALL,
+            json!({ "name": "tool_call", "arguments": { "name": "read_file" } }),
+            &ctx,
+        )
+        .await;
+        assert!(!recursive.success);
+        assert!(recursive.output.contains("recursively"));
+
+        // 4. LockedToolPolicy blocks meta-tool bypasses for restricted subagents
+        let mut locked_ctx = HermesToolContext::new(dir.path());
+        locked_ctx.toolsets = Arc::new(RwLock::new(ToolsetRegistry::new_locked(
+            LockedToolPolicy::for_generic_subagent([ToolsetId::Web]),
+        )));
+        let blocked_call = HermesToolExecutor::execute(
+            META_TOOL_CALL,
+            json!({ "name": "terminal", "arguments": { "command": "echo hi" } }),
+            &locked_ctx,
+        )
+        .await;
+        assert!(
+            !blocked_call.success,
+            "LockedToolPolicy must block tool_call escape to forbidden toolsets"
         );
     }
 }

@@ -22,9 +22,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if std::env::var("GPUI_OFFLINE_TEST").is_err()
-        && std::env::var("HERMES_ENABLE_PUBLIC_CLOUD_FALLBACK").is_err()
+        && !gpui_telegram_server::harness_service::public_cloud_fallback_env_configured()
     {
         unsafe {
+            std::env::set_var("FABUSHI_ENABLE_PUBLIC_CLOUD_FALLBACK", "1");
             std::env::set_var("HERMES_ENABLE_PUBLIC_CLOUD_FALLBACK", "1");
         }
     }
@@ -49,9 +50,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(err.into());
         }
     };
-    if let Err(err) = state.orca_ide.sync_startup().await {
+    if let Err(err) = state.harness.sync_startup().await {
         tracing::warn!(
-            "Orca startup recovery encountered a non-fatal error: {}",
+            "Fabushi harness startup recovery encountered a non-fatal error: {}",
             err
         );
     }
@@ -82,9 +83,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
         state_for_shutdown.shutdown();
-        if let Err(err) = state_for_shutdown.orca_ide.shutdown().await {
+        if let Err(err) = state_for_shutdown.harness.shutdown().await {
             tracing::warn!(
-                "Orca graceful shutdown encountered a non-fatal error: {}",
+                "Fabushi harness graceful shutdown encountered a non-fatal error: {}",
                 err
             );
         }

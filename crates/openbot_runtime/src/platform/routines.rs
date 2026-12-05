@@ -28,7 +28,7 @@ use openbot_storage::{
     RoutineResultStore, RoutineRunStart, StorageError, WebhookReceiveResult,
     normalize_routine_schedule, routine_flow_depths, validate_webhook_trigger,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use uuid::Uuid;
@@ -265,6 +265,41 @@ impl RoutineHoldFile {
     }
 }
 
+/// Input passed to a pluggable [`RoutineExecutor`] when running a routine without a pre-computed report.
+#[derive(Debug, Clone)]
+pub struct RoutineExecutionInput {
+    pub run_id: String,
+    pub routine_id: String,
+    pub owner_id: String,
+    pub is_channel: bool,
+    pub routine_name: String,
+    pub instruction: String,
+    pub delivery_id: String,
+    pub scheduled_for: String,
+}
+
+/// Real execution outcome produced by a [`RoutineExecutor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoutineExecutionOutcome {
+    Completed {
+        output: String,
+        quiet_no_update: bool,
+    },
+    Pending,
+}
+
+/// Pluggable routine execution backend.
+///
+/// Without an attached executor (or an explicit `report_text` from a completed run),
+/// [`RoutineEngine::run_routine`] enqueues the work and honestly leaves the run `pending` /
+/// `Running` instead of fabricating `"Routine '...' completed."` and marking it `Succeeded`.
+pub trait RoutineExecutor: Send + Sync {
+    fn execute_routine(
+        &self,
+        input: &RoutineExecutionInput,
+    ) -> RuntimeResult<RoutineExecutionOutcome>;
+}
+
 pub struct RoutineEngine {
     database: OpenBotDatabase,
     agent_routines: AgentRoutineStore,
@@ -275,6 +310,7 @@ pub struct RoutineEngine {
     roster: AgentRoster,
     timer: RoutineTimer,
     mailbox_cache: Mutex<Option<MailboxStore>>,
+    executor: RwLock<Option<Arc<dyn RoutineExecutor>>>,
 }
 
 impl RoutineEngine {
@@ -288,8 +324,14 @@ impl RoutineEngine {
             roster: database.agent_roster(),
             timer: RoutineTimer::new(),
             mailbox_cache: Mutex::new(None),
+            executor: RwLock::new(None),
             database,
         })
+    }
+
+    /// Attaches an explicit [`RoutineExecutor`] for synchronous routine execution.
+    pub fn set_executor(&self, executor: Option<Arc<dyn RoutineExecutor>>) {
+        *self.executor.write() = executor;
     }
 
     pub fn timer(&self) -> &RoutineTimer {
@@ -672,12 +714,6 @@ impl RoutineEngine {
 
         let can_suppress_quiet =
             req.source != Some(RoutineRunSource::Test) && quiet_routine_run(req.kind, req.source);
-        let quiet_requested = req.quiet_no_update
-            || req
-                .report_text
-                .as_deref()
-                .is_some_and(is_no_update_answer);
-        let quiet_suppressed = can_suppress_quiet && quiet_requested;
 
         if !req.is_channel {
             self.wake_waits_for_run(
@@ -699,75 +735,146 @@ impl RoutineEngine {
                     })
                     .map_err(map_storage_error)?;
             }
+        }
 
-            let output_text = req
-                .report_text
-                .clone()
-                .unwrap_or_else(|| format!("Routine '{}' completed.", record.name));
-            self.advance_routine_flow(
-                &record,
-                &run_row.id,
-                &scheduled_for,
-                &effective_instruction,
-                if quiet_suppressed {
-                    None
-                } else {
-                    Some(output_text.as_str())
-                },
-                now_ms,
-            )?;
+        // Resolve real execution outcome: never fabricate `"Routine '...' completed."` or
+        // mark a run `Succeeded` before actual execution has finished.
+        let execution_result: Option<(String, bool)> = if let Some(report) = req
+            .report_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some((
+                report.to_string(),
+                req.quiet_no_update || is_no_update_answer(report),
+            ))
+        } else if let Some(exec) = self.executor.read().clone() {
+            let exec_input = RoutineExecutionInput {
+                run_id: run_row.id.clone(),
+                routine_id: record.id.clone(),
+                owner_id: req.owner_id.clone(),
+                is_channel: req.is_channel,
+                routine_name: record.name.clone(),
+                instruction: effective_instruction.clone(),
+                delivery_id: delivery_id.clone(),
+                scheduled_for: scheduled_for.clone(),
+            };
+            match exec.execute_routine(&exec_input) {
+                Ok(RoutineExecutionOutcome::Completed {
+                    output,
+                    quiet_no_update,
+                }) => Some((
+                    output.clone(),
+                    req.quiet_no_update || quiet_no_update || is_no_update_answer(&output),
+                )),
+                Ok(RoutineExecutionOutcome::Pending) => None,
+                Err(err) => {
+                    let msg = err.to_string();
+                    if req.is_channel {
+                        let _ = self.channel_routines.update_run_status(
+                            &run_row.id,
+                            ChannelRoutineRunStatus::Failed,
+                            Some(&msg),
+                        );
+                    } else {
+                        let _ = self.agent_routines.update_run_status(
+                            &run_row.id,
+                            RoutineRunStatus::Failed,
+                            Some(&msg),
+                        );
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
 
-            self.agent_routines
-                .update_run_status(&run_row.id, RoutineRunStatus::Succeeded, None)
-                .map_err(map_storage_error)?;
-
-            if let Some(destination) = self
-                .results
-                .destination(&record.id)
-                .map_err(map_storage_error)?
-            {
-                let ended_at = ms_to_iso(now_ms);
-                let pending = RoutineResultPendingRun {
-                    run_id: run_row.id.clone(),
-                    routine_id: record.id.clone(),
-                    agent_id: req.owner_id.clone(),
-                    routine_name: record.name.clone(),
-                    delivery_id: Some(delivery_id.clone()),
-                    ended_at: ended_at.clone(),
-                    destination,
-                };
-                self.results
-                    .create_delivery(
-                        &pending,
+        let (status, notified, quiet_item_type) = match execution_result {
+            Some((output_text, quiet_requested)) => {
+                let quiet_suppressed = can_suppress_quiet && quiet_requested;
+                if !req.is_channel {
+                    self.advance_routine_flow(
+                        &record,
+                        &run_row.id,
+                        &scheduled_for,
+                        &effective_instruction,
                         if quiet_suppressed {
                             None
                         } else {
                             Some(output_text.as_str())
                         },
-                        Some(&ended_at),
+                        now_ms,
+                    )?;
+
+                    self.agent_routines
+                        .update_run_status(&run_row.id, RoutineRunStatus::Succeeded, None)
+                        .map_err(map_storage_error)?;
+
+                    if let Some(destination) = self
+                        .results
+                        .destination(&record.id)
+                        .map_err(map_storage_error)?
+                    {
+                        let ended_at = ms_to_iso(now_ms);
+                        let pending = RoutineResultPendingRun {
+                            run_id: run_row.id.clone(),
+                            routine_id: record.id.clone(),
+                            agent_id: req.owner_id.clone(),
+                            routine_name: record.name.clone(),
+                            delivery_id: Some(delivery_id.clone()),
+                            ended_at: ended_at.clone(),
+                            destination,
+                        };
+                        self.results
+                            .create_delivery(
+                                &pending,
+                                if quiet_suppressed {
+                                    None
+                                } else {
+                                    Some(output_text.as_str())
+                                },
+                                Some(&ended_at),
+                            )
+                            .map_err(map_storage_error)?;
+                    }
+                } else {
+                    self.channel_routines
+                        .update_run_status(&run_row.id, ChannelRoutineRunStatus::Succeeded, None)
+                        .map_err(map_storage_error)?;
+                }
+
+                if quiet_suppressed {
+                    (
+                        "quiet_suppressed".to_string(),
+                        false,
+                        Some(ROUTINE_QUIET_ANSWER_ITEM_TYPE.to_string()),
                     )
-                    .map_err(map_storage_error)?;
+                } else {
+                    ("completed".to_string(), true, None)
+                }
             }
-        } else {
-            self.channel_routines
-                .update_run_status(&run_row.id, ChannelRoutineRunStatus::Succeeded, None)
-                .map_err(map_storage_error)?;
-        }
+            None => {
+                // Work has been enqueued/dispatched; keep the run honestly in `Running`
+                // until a real worker settles it.
+                if req.is_channel {
+                    self.channel_routines
+                        .update_run_status(&run_row.id, ChannelRoutineRunStatus::Running, None)
+                        .map_err(map_storage_error)?;
+                } else {
+                    self.agent_routines
+                        .update_run_status(&run_row.id, RoutineRunStatus::Running, None)
+                        .map_err(map_storage_error)?;
+                }
+                ("pending".to_string(), false, None)
+            }
+        };
 
         let open_waits_count = if req.is_channel {
             0
         } else {
             self.waits.count(&req.owner_id).map_err(map_storage_error)?
-        };
-
-        let (status, notified, quiet_item_type) = if quiet_suppressed {
-            (
-                "quiet_suppressed".to_string(),
-                false,
-                Some(ROUTINE_QUIET_ANSWER_ITEM_TYPE.to_string()),
-            )
-        } else {
-            ("completed".to_string(), true, None)
         };
 
         Ok(RoutineRunOutcome {
@@ -778,6 +885,119 @@ impl RoutineEngine {
             notified,
             quiet_item_type,
             routine_active,
+            open_waits_count,
+        })
+    }
+
+    /// Settles a pending routine run once real agent/channel execution completes or fails.
+    pub fn settle_routine_run(
+        &self,
+        owner_id: &str,
+        routine_id: &str,
+        run_id: &str,
+        is_channel: bool,
+        result: Result<String, String>,
+        quiet_no_update: bool,
+    ) -> RuntimeResult<RoutineRunOutcome> {
+        let record = if is_channel {
+            self.channel_routines.get_record(owner_id, routine_id)
+        } else {
+            self.agent_routines.get_record(owner_id, routine_id)
+        }
+        .map_err(map_storage_error)?
+        .ok_or_else(|| {
+            OpenBotRuntimeError::NotFound(format!(
+                "routine {routine_id} not found for owner {owner_id}"
+            ))
+        })?;
+        let now_ms = Utc::now().timestamp_millis();
+        let now_iso = ms_to_iso(now_ms);
+        let (status, notified, quiet_item_type) = match result {
+            Ok(output_text) => {
+                let quiet_suppressed = quiet_no_update || is_no_update_answer(&output_text);
+                if is_channel {
+                    self.channel_routines
+                        .update_run_status(run_id, ChannelRoutineRunStatus::Succeeded, None)
+                        .map_err(map_storage_error)?;
+                } else {
+                    self.advance_routine_flow(
+                        &record,
+                        run_id,
+                        &now_iso,
+                        &record.instruction,
+                        if quiet_suppressed {
+                            None
+                        } else {
+                            Some(output_text.as_str())
+                        },
+                        now_ms,
+                    )?;
+                    self.agent_routines
+                        .update_run_status(run_id, RoutineRunStatus::Succeeded, None)
+                        .map_err(map_storage_error)?;
+                    if let Some(destination) = self
+                        .results
+                        .destination(&record.id)
+                        .map_err(map_storage_error)?
+                    {
+                        let pending = RoutineResultPendingRun {
+                            run_id: run_id.to_string(),
+                            routine_id: record.id.clone(),
+                            agent_id: owner_id.to_string(),
+                            routine_name: record.name.clone(),
+                            delivery_id: None,
+                            ended_at: now_iso.clone(),
+                            destination,
+                        };
+                        self.results
+                            .create_delivery(
+                                &pending,
+                                if quiet_suppressed {
+                                    None
+                                } else {
+                                    Some(output_text.as_str())
+                                },
+                                Some(&now_iso),
+                            )
+                            .map_err(map_storage_error)?;
+                    }
+                }
+                if quiet_suppressed {
+                    (
+                        "quiet_suppressed".to_string(),
+                        false,
+                        Some(ROUTINE_QUIET_ANSWER_ITEM_TYPE.to_string()),
+                    )
+                } else {
+                    ("completed".to_string(), true, None)
+                }
+            }
+            Err(err_msg) => {
+                if is_channel {
+                    self.channel_routines
+                        .update_run_status(run_id, ChannelRoutineRunStatus::Failed, Some(&err_msg))
+                        .map_err(map_storage_error)?;
+                } else {
+                    self.agent_routines
+                        .update_run_status(run_id, RoutineRunStatus::Failed, Some(&err_msg))
+                        .map_err(map_storage_error)?;
+                }
+                ("failed".to_string(), false, None)
+            }
+        };
+        let open_waits_count = if is_channel {
+            0
+        } else {
+            self.waits.count(owner_id).map_err(map_storage_error)?
+        };
+        Ok(RoutineRunOutcome {
+            run_id: run_id.to_string(),
+            routine_id: record.id,
+            delivery_id: String::new(),
+            status,
+            notified,
+            quiet_item_type,
+            routine_active: record.active,
             open_waits_count,
         })
     }

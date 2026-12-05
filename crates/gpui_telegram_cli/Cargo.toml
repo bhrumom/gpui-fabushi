@@ -24,7 +24,7 @@ fabushi_remote_engine = { workspace = true }
 openbot_contracts = { workspace = true }
 openbot_storage = { workspace = true }
 openbot_runtime = { workspace = true }
-gpui_telegram_desktop = { workspace = true }
+fabushi_ui_specs = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

@@ -142,8 +142,8 @@ impl Render for AgentPopoutKanban {
                                     .text_color(rgb(pal.text_primary))
                                     .child(tr_str(
                                         lang,
-                                        "独立 Agent 看板窗口",
-                                        "Orca Pop-out Agent Kanban",
+                                        "独立 Fabushi 智能体看板",
+                                        "Fabushi Pop-out Agent Kanban",
                                     )),
                             ),
                     )
@@ -193,7 +193,7 @@ pub fn open_popout_kanban_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some(SharedString::from("Orca Agent Kanban")),
+                title: Some(SharedString::from("Fabushi Agent Kanban")),
                 ..Default::default()
             }),
             focus: true,

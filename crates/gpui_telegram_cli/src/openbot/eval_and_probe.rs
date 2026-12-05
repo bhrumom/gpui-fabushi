@@ -4,16 +4,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use gpui_telegram_desktop::components::bloub_avatar::{
+use fabushi_ui_specs::avatar::{
     AvatarEvalError, AvatarEvalRequest, evaluate_avatar_spec, parse_pointer_kind,
     parse_pointer_pair,
 };
-use gpui_telegram_desktop::theme::openbot_palette::{
-    ThemeEvalRequest, ThemePaletteError, evaluate_theme_spec,
-};
-use gpui_telegram_desktop::views::openbot::ui_probe::{
-    LiveFusionSnapshot, UiProbeError, evaluate_ui_probe,
-};
+use fabushi_ui_specs::theme::{ThemeEvalRequest, ThemePaletteError, evaluate_theme_spec};
+use fabushi_ui_specs::ui_probe::{LiveFusionSnapshot, UiProbeError, evaluate_ui_probe};
 use openbot_contracts::channels::SIGNED_OUT_CHANNEL_MEMBER_ID;
 use openbot_storage::OpenBotDatabase;
 use serde_json::Value;

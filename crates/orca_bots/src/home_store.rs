@@ -46,13 +46,14 @@ pub struct BotHomeStore {
 const FOLDER_OVERRIDES_FILE: &str = ".folder_overrides.json";
 
 impl BotHomeStore {
-    /// Resolves the default bots root directory (`~/.fabushi/bots`).
+    /// Resolves the default bots root directory (`~/.fabushi/bots` via `fabushi_harness::brand::BrandConfigPaths`).
     pub fn default_root() -> PathBuf {
-        let base = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("fabushi-home"));
-        base.join(DEFAULT_BOTS_SUBPATH[0])
+        if let Some(paths) = fabushi_harness::brand::BrandConfigPaths::detect() {
+            return paths.primary_file_for_write(DEFAULT_BOTS_SUBPATH[1]);
+        }
+        std::env::temp_dir()
+            .join("fabushi-home")
+            .join(DEFAULT_BOTS_SUBPATH[0])
             .join(DEFAULT_BOTS_SUBPATH[1])
     }
 

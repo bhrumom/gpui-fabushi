@@ -31,12 +31,14 @@ impl AppShell {
         }
     }
 
-    /// Lazily initializes and caches the shared `OrcaDesktopRuntime` on `self.client.runtime()`.
+    /// Lazily initializes and caches the compatibility `OrcaDesktopRuntime` coordinated through
+    /// the unified [`crate::views::app_shell::FabushiLocalHarness`] anchor (thin compatibility shim).
     pub fn try_ensure_orca_runtime(&mut self) -> Result<Arc<OrcaDesktopRuntime>, String> {
         if let Some(ref rt) = self.orca_runtime {
             return Ok(Arc::clone(rt));
         }
-        let orca_dir = self.preferences_dir.join("orca");
+        let harness = self.ensure_fabushi_harness();
+        let orca_dir = harness.orca_workspace_dir();
         let scope_tag = self
             .active_account_scope_slug()
             .unwrap_or_else(|| "unauthenticated".to_string());
@@ -52,17 +54,17 @@ impl AppShell {
                 Ok(rt) => rt,
                 Err(primary_err) => {
                     eprintln!(
-                        "[shell_orca] WARN: primary OrcaDesktopRuntime open failed ({primary_err}); trying isolated fallback"
+                        "[shell_orca] WARN: primary Fabushi workspace runtime open failed ({primary_err}); trying isolated fallback"
                     );
                     let fallback = std::env::temp_dir().join(format!(
-                        "fabushi-orca-runtime-{}-{}",
+                        "fabushi-workspace-runtime-{}-{}",
                         scope_tag,
                         std::process::id()
                     ));
                     OrcaDesktopRuntime::open_isolated(&fallback, tokio_handle).map_err(
                         |fallback_err| {
                             let msg = format!(
-                                "Orca runtime unavailable (primary: {primary_err}; fallback: {fallback_err})"
+                                "Fabushi workspace runtime unavailable (primary: {primary_err}; fallback: {fallback_err})"
                             );
                             eprintln!("[shell_orca] ERROR: {msg}");
                             msg
@@ -70,6 +72,7 @@ impl AppShell {
                     )?
                 }
             };
+        harness.record_runtime_component("workspace_facade", runtime.data_dir());
         let arc_rt = Arc::new(runtime);
         self.orca_runtime = Some(Arc::clone(&arc_rt));
         Ok(arc_rt)
@@ -78,8 +81,8 @@ impl AppShell {
     fn show_orca_runtime_error_toast(&mut self, err: &str, cx: &mut Context<Self>) {
         let pfx = crate::i18n::tr_str(
             self.active_lang_id(),
-            "无法启动 Orca 工作区",
-            "Failed to open Orca workspace",
+            "无法启动 Fabushi 工作区",
+            "Failed to open Fabushi workspace",
         );
         self.show_non_chat_toast(format!("{pfx}: {err}"), 3800, cx);
     }

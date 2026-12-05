@@ -13,13 +13,16 @@ use bot_browser::script_app::{
 use bot_browser::observer::FABUSHI_OBSERVER_BOOT_JS;
 use bot_browser::types::{
     BotBrowserError, BrowserBackendKind, BrowserSnapshot, BrowserTransientEvent, NormalizedOrigin,
-    SemanticLocator,
+    SemanticLocator, TakeoverReason,
 };
+use browser_policy::{normalize_origin_rule, OriginPolicyConfig};
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex, Notify, OwnedMutexGuard};
+use uuid::Uuid;
 
 use super::trajectory::SecretRedactor;
+use super::HermesEvent;
 
 pub const DEFAULT_MAX_STEPS_PER_RUN: usize = 80;
 pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -74,6 +77,19 @@ pub enum BrowserAutomationEvent {
         session_id: String,
         reason: String,
         paused_at_step: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        takeover_reason: Option<TakeoverReason>,
+    },
+    DomainApprovalRequested {
+        approval_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_session_id: Option<String>,
+        session_id: String,
+        origin: String,
+        host: String,
+        is_loopback: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_warning: Option<String>,
     },
     ControlModeChanged {
         session_id: String,
@@ -97,6 +113,314 @@ pub enum BrowserAutomationEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         takeover_reason: Option<String>,
     },
+}
+
+/// User decision returned for a suspended first-visit domain approval request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum OriginApprovalDecision {
+    AllowOnce,
+    AllowAlways,
+    Deny {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+}
+
+/// Metadata describing an in-flight domain approval prompt waiting on `OriginApprovalGate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingOriginApproval {
+    pub approval_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_session_id: Option<String>,
+    pub browser_session_id: String,
+    pub origin: String,
+    pub host: String,
+    pub is_loopback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_warning: Option<String>,
+}
+
+/// Host persistence callback invoked when the user chooses `OriginApprovalDecision::AllowAlways`.
+/// Receives the normalized allowlist rule (typically the canonical origin or host).
+pub type OriginAllowAlwaysCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+struct PendingOriginEntry {
+    meta: PendingOriginApproval,
+    notify: Arc<Notify>,
+    decision: SyncMutex<Option<OriginApprovalDecision>>,
+}
+
+struct OriginApprovalPinGuard {
+    orchestrator: Option<Arc<BotBrowserOrchestrator>>,
+    browser_session_id: String,
+}
+
+impl Drop for OriginApprovalPinGuard {
+    fn drop(&mut self) {
+        if let Some(ref orch) = self.orchestrator {
+            orch.unpin_session(&self.browser_session_id);
+        }
+    }
+}
+
+struct PendingOriginCleanupGuard<'a> {
+    gate: &'a OriginApprovalGate,
+    approval_id: String,
+}
+
+impl Drop for PendingOriginCleanupGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.pending.lock().remove(&self.approval_id);
+    }
+}
+
+/// Unified `tokio::sync::Notify`-based suspend/resume gate for first-visit browser domain approval.
+pub struct OriginApprovalGate {
+    pending: SyncMutex<HashMap<String, Arc<PendingOriginEntry>>>,
+    allow_always_callbacks: SyncRwLock<Vec<OriginAllowAlwaysCallback>>,
+}
+
+impl Default for OriginApprovalGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OriginApprovalGate {
+    pub fn new() -> Self {
+        Self {
+            pending: SyncMutex::new(HashMap::new()),
+            allow_always_callbacks: SyncRwLock::new(Vec::new()),
+        }
+    }
+
+    pub fn register_allow_always_callback(&self, cb: OriginAllowAlwaysCallback) {
+        self.allow_always_callbacks.write().push(cb);
+    }
+
+    pub fn list_pending(&self) -> Vec<PendingOriginApproval> {
+        let mut out: Vec<PendingOriginApproval> = self
+            .pending
+            .lock()
+            .values()
+            .map(|entry| entry.meta.clone())
+            .collect();
+        out.sort_by(|a, b| a.approval_id.cmp(&b.approval_id));
+        out
+    }
+
+    pub fn get_pending(&self, approval_id: &str) -> Option<PendingOriginApproval> {
+        self.pending
+            .lock()
+            .get(approval_id)
+            .map(|entry| entry.meta.clone())
+    }
+
+    pub fn has_pending_for_browser_session(&self, browser_session_id: &str) -> bool {
+        self.pending
+            .lock()
+            .values()
+            .any(|e| e.meta.browser_session_id == browser_session_id)
+    }
+
+    pub fn has_pending_for_subagent_session(&self, subagent_session_id: &str) -> bool {
+        self.pending
+            .lock()
+            .values()
+            .any(|e| e.meta.subagent_session_id.as_deref() == Some(subagent_session_id))
+    }
+
+    /// Suspends the caller on `tokio::sync::Notify` until `resolve()` or cancellation fires,
+    /// pinning the underlying browser session to protect it from idle reaping while waiting.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_and_wait(
+        &self,
+        session: &BrowserAutomationSession,
+        subagent_session_id: Option<String>,
+        origin: String,
+        host: String,
+        is_loopback: bool,
+        display_warning: Option<String>,
+        orchestrator: Option<Arc<BotBrowserOrchestrator>>,
+        parent_event_tx: Option<&mpsc::Sender<HermesEvent>>,
+        cancellation: Option<&Arc<AtomicBool>>,
+    ) -> Result<(String, OriginApprovalDecision), BotBrowserError> {
+        if cancellation.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(BotBrowserError::ControlCancelled(
+                "Origin approval cancelled before prompt".into(),
+            ));
+        }
+
+        let approval_id = format!("orig_{}", Uuid::new_v4().simple());
+        let browser_session_id = session.session_id().to_string();
+        let meta = PendingOriginApproval {
+            approval_id: approval_id.clone(),
+            subagent_session_id: subagent_session_id.clone(),
+            browser_session_id: browser_session_id.clone(),
+            origin: origin.clone(),
+            host: host.clone(),
+            is_loopback,
+            display_warning: display_warning.clone(),
+        };
+        let entry = Arc::new(PendingOriginEntry {
+            meta: meta.clone(),
+            notify: Arc::new(Notify::new()),
+            decision: SyncMutex::new(None),
+        });
+
+        self.pending
+            .lock()
+            .insert(approval_id.clone(), Arc::clone(&entry));
+        let _cleanup = PendingOriginCleanupGuard {
+            gate: self,
+            approval_id: approval_id.clone(),
+        };
+
+        if let Some(ref orch) = orchestrator {
+            orch.pin_session(&browser_session_id);
+        }
+        let _pin_guard = OriginApprovalPinGuard {
+            orchestrator,
+            browser_session_id: browser_session_id.clone(),
+        };
+
+        // Emit events to both BrowserAutomationEvent bus and parent HermesEvent stream.
+        session.emit_event(BrowserAutomationEvent::DomainApprovalRequested {
+            approval_id: approval_id.clone(),
+            subagent_session_id: subagent_session_id.clone(),
+            session_id: browser_session_id.clone(),
+            origin: origin.clone(),
+            host: host.clone(),
+            is_loopback,
+            display_warning: display_warning.clone(),
+        });
+        if let Some(tx) = parent_event_tx {
+            let _ = tx
+                .send(HermesEvent::BrowserDomainApprovalRequired {
+                    approval_id: approval_id.clone(),
+                    subagent_session_id,
+                    browser_session_id,
+                    origin,
+                    host,
+                    is_loopback,
+                    display_warning,
+                })
+                .await;
+        }
+
+        loop {
+            // Register the Notify waiter BEFORE inspecting `entry.decision` so a concurrent
+            // `resolve()` calling `notify_waiters()` can never be lost between check and await.
+            let notified = entry.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(dec) = entry.decision.lock().clone() {
+                return Ok((approval_id, dec));
+            }
+            if cancellation.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return Err(BotBrowserError::ControlCancelled(format!(
+                    "Origin approval '{approval_id}' cancelled"
+                )));
+            }
+            if let Some(cancel) = cancellation {
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                        if cancel.load(Ordering::SeqCst) {
+                            return Err(BotBrowserError::ControlCancelled(format!(
+                                "Origin approval '{approval_id}' cancelled"
+                            )));
+                        }
+                    }
+                }
+            } else {
+                notified.await;
+            }
+        }
+    }
+
+    /// Resolves a pending origin approval and immediately wakes the waiting coroutine.
+    pub fn resolve(
+        &self,
+        approval_id: &str,
+        decision: OriginApprovalDecision,
+    ) -> Result<PendingOriginApproval, String> {
+        self.resolve_with_allow_always_hook(approval_id, decision, |_| {})
+    }
+
+    /// Atomically resolves a pending origin approval; if and only if this call wins the decision
+    /// slot with [`OriginApprovalDecision::AllowAlways`], runs `on_allow_always` and registered
+    /// callbacks BEFORE waking waiters so permanent allowlist updates are both atomic and visible
+    /// immediately upon wakeup.
+    pub fn resolve_with_allow_always_hook<F>(
+        &self,
+        approval_id: &str,
+        decision: OriginApprovalDecision,
+        on_allow_always: F,
+    ) -> Result<PendingOriginApproval, String>
+    where
+        F: FnOnce(&str),
+    {
+        let entry = self
+            .pending
+            .lock()
+            .get(approval_id)
+            .cloned()
+            .ok_or_else(|| format!("Pending origin approval '{approval_id}' not found"))?;
+        let meta = entry.meta.clone();
+        let is_allow_always = matches!(decision, OriginApprovalDecision::AllowAlways);
+        {
+            let mut dec_guard = entry.decision.lock();
+            if dec_guard.is_some() {
+                return Err(format!("Origin approval '{approval_id}' already resolved"));
+            }
+            *dec_guard = Some(decision);
+        }
+        if is_allow_always {
+            let rule = canonical_allow_always_rule(&meta);
+            on_allow_always(&rule);
+            let callbacks: Vec<OriginAllowAlwaysCallback> =
+                self.allow_always_callbacks.read().clone();
+            for cb in callbacks {
+                cb(&rule);
+            }
+        }
+        entry.notify.notify_waiters();
+        Ok(meta)
+    }
+
+    pub fn cancel_for_session(&self, browser_session_id: &str) {
+        let entries: Vec<Arc<PendingOriginEntry>> = self
+            .pending
+            .lock()
+            .values()
+            .filter(|e| e.meta.browser_session_id == browser_session_id)
+            .cloned()
+            .collect();
+        for entry in entries {
+            {
+                let mut dec = entry.decision.lock();
+                if dec.is_none() {
+                    *dec = Some(OriginApprovalDecision::Deny {
+                        note: Some("Session closed before origin approval completed".into()),
+                    });
+                }
+            }
+            entry.notify.notify_waiters();
+        }
+    }
+}
+
+fn canonical_allow_always_rule(meta: &PendingOriginApproval) -> String {
+    if meta.is_loopback {
+        normalize_origin_rule(&meta.origin).unwrap_or_else(|_| meta.origin.clone())
+    } else {
+        normalize_origin_rule(&meta.host)
+            .or_else(|_| normalize_origin_rule(&meta.origin))
+            .unwrap_or_else(|_| meta.host.clone())
+    }
 }
 
 /// Forwards events from a `broadcast::Receiver<BrowserAutomationEvent>` into a `tokio::sync::mpsc::Sender`.
@@ -759,6 +1083,19 @@ impl BrowserAutomationSession {
         wait_for_finish: bool,
         record_checkpoint: bool,
     ) -> Result<TakeoverOutcome, BotBrowserError> {
+        self.request_structured_takeover_and_wait(reason, None, wait_for_finish, record_checkpoint)
+            .await
+    }
+
+    /// Structured variant of [`Self::request_takeover_and_wait`] carrying a typed
+    /// [`TakeoverReason`] (e.g. `Payment` / `Login` / `Captcha` / `SensitiveAction`).
+    pub async fn request_structured_takeover_and_wait(
+        &self,
+        reason: &str,
+        takeover_reason: Option<TakeoverReason>,
+        wait_for_finish: bool,
+        record_checkpoint: bool,
+    ) -> Result<TakeoverOutcome, BotBrowserError> {
         if self.control_gate.is_cancelled() {
             return Err(BotBrowserError::ControlCancelled(format!(
                 "cancelled before takeover at step {}",
@@ -768,7 +1105,10 @@ impl BrowserAutomationSession {
 
         let paused_at_step = self.steps_used.load(Ordering::SeqCst);
         let clean_reason = if reason.trim().is_empty() {
-            "User assistance requested".to_string()
+            takeover_reason
+                .as_ref()
+                .map(|tr| format!("Human takeover required ({}): {}", tr.code(), tr.origin()))
+                .unwrap_or_else(|| "User assistance requested".to_string())
         } else {
             reason.trim().to_string()
         };
@@ -781,6 +1121,7 @@ impl BrowserAutomationSession {
             session_id: self.session_id.clone(),
             reason: clean_reason.clone(),
             paused_at_step,
+            takeover_reason,
         });
 
         if record_checkpoint {
@@ -1617,6 +1958,9 @@ pub struct BrowserSessionRegistry {
     orchestrator: Arc<SyncRwLock<Option<Arc<BotBrowserOrchestrator>>>>,
     active_session_id: SyncRwLock<Option<String>>,
     default_config: SyncRwLock<BrowserSessionConfig>,
+    origin_policy: SyncRwLock<OriginPolicyConfig>,
+    origin_policy_explicitly_set: AtomicBool,
+    origin_approval_gate: Arc<OriginApprovalGate>,
     event_tx: broadcast::Sender<BrowserAutomationEvent>,
 }
 
@@ -1639,8 +1983,68 @@ impl BrowserSessionRegistry {
             orchestrator: Arc::new(SyncRwLock::new(None)),
             active_session_id: SyncRwLock::new(None),
             default_config: SyncRwLock::new(config),
+            origin_policy: SyncRwLock::new(OriginPolicyConfig::default()),
+            origin_policy_explicitly_set: AtomicBool::new(false),
+            origin_approval_gate: Arc::new(OriginApprovalGate::new()),
             event_tx,
         }
+    }
+
+    pub fn origin_policy(&self) -> OriginPolicyConfig {
+        self.origin_policy.read().clone()
+    }
+
+    pub fn is_origin_policy_explicit(&self) -> bool {
+        self.origin_policy_explicitly_set.load(Ordering::SeqCst)
+    }
+
+    pub fn set_origin_policy(&self, policy: OriginPolicyConfig) {
+        *self.origin_policy.write() = policy.clone();
+        self.origin_policy_explicitly_set
+            .store(true, Ordering::SeqCst);
+        if let Some(orch) = self.orchestrator() {
+            orch.set_origin_policy(Some(policy));
+        }
+    }
+
+    pub fn allow_origin_permanently(&self, raw_rule: &str) {
+        let rule = normalize_origin_rule(raw_rule).unwrap_or_else(|_| raw_rule.trim().to_string());
+        if rule.is_empty() {
+            return;
+        }
+        let updated = {
+            let mut guard = self.origin_policy.write();
+            if !guard.allowlist.iter().any(|r| r.eq_ignore_ascii_case(&rule)) {
+                guard.allowlist.push(rule);
+            }
+            guard.clone()
+        };
+        if let Some(orch) = self.orchestrator() {
+            orch.set_origin_policy(Some(updated));
+        }
+    }
+
+    pub fn origin_approval_gate(&self) -> Arc<OriginApprovalGate> {
+        Arc::clone(&self.origin_approval_gate)
+    }
+
+    pub fn register_origin_allow_always_callback(&self, cb: OriginAllowAlwaysCallback) {
+        self.origin_approval_gate.register_allow_always_callback(cb);
+    }
+
+    pub fn list_pending_origin_approvals(&self) -> Vec<PendingOriginApproval> {
+        self.origin_approval_gate.list_pending()
+    }
+
+    pub fn resolve_origin_approval(
+        &self,
+        approval_id: &str,
+        decision: OriginApprovalDecision,
+    ) -> Result<PendingOriginApproval, String> {
+        self.origin_approval_gate
+            .resolve_with_allow_always_hook(approval_id, decision, |rule| {
+                self.allow_origin_permanently(rule);
+            })
     }
 
     pub fn default_config(&self) -> BrowserSessionConfig {
@@ -1652,6 +2056,11 @@ impl BrowserSessionRegistry {
     }
 
     pub fn set_orchestrator(&self, orchestrator: Arc<BotBrowserOrchestrator>) {
+        if self.origin_policy_explicitly_set.load(Ordering::SeqCst) {
+            orchestrator.set_origin_policy(Some(self.origin_policy()));
+        } else if let Some(orch_policy) = orchestrator.origin_policy() {
+            *self.origin_policy.write() = orch_policy;
+        }
         *self.orchestrator.write() = Some(orchestrator);
         let existing: Vec<Arc<BrowserAutomationSession>> =
             self.sessions.read().values().cloned().collect();
@@ -1733,6 +2142,7 @@ impl BrowserSessionRegistry {
     }
 
     pub fn unregister_backend(&self, session_id: &str) -> Option<Arc<BrowserAutomationSession>> {
+        self.origin_approval_gate.cancel_for_session(session_id);
         let removed = self.sessions.write().remove(session_id);
         let mut active = self.active_session_id.write();
         if active.as_deref() == Some(session_id) {

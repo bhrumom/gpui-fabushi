@@ -1,14 +1,8 @@
 //! OpenBot Bloub & Plush Bot Avatar Engine, Clusters, Editor, Image Normalizer, and `CrewPile` (`OB-F03`, `OB-F04`).
 //!
-//! Unifies:
-//! - `silhouettes`: 64-ray radial sampling, 14 `EngineShapeId`s, 64-segment closed Catmull-Rom cubic Bezier paths
-//! - `eyefit`: 3D spherical eye projection (`depth <= 0.02` horizon cull, `depth / 0.12` fade), 16 `EXPRESSIONS`, `decalage`
-//! - `bot_engine`: `Mulberry32`, 15 `BloubParametricState`s, `departFige` mid-morph continuity, pointer gaze, SVG/GPUI canvas
-//! - `plush_felt`: 73 `.webp` assets, sRGB-linear `tint_ramp`, 9-slice `plus-lighter` eye pads, 4-band `lid_mask`, 5 transitions
-//! - `mascots_and_logo`: `ServerPlushLogo`, `PlushMascot`, `PlushLoader`, `GlobalSearchPlushState`, `MarketplaceNoMatchPlushState`, `AppLogoState`
-//! - `clusters_and_editor`: `AgentAvatarController`, `SidebarFeltBadge`, `ChannelAvatarCluster`, `284px` `AgentAvatarEditorState`
-//! - `image_normalizer`: `<= 10 MiB` -> square `<= 512 KiB` static & animated RIFF `WEBP` (`VP8X + ANIM + ANMF`)
-//! - `crew_pile`: `240Hz` 4-iteration soft-body `CrewPile` (`CrewPilePhysics`) & GPUI `render_crew_pile_stage`
+//! Headless pure-Rust specification evaluation (`evaluate_avatar_spec` and M2 probes) delegates
+//! directly to `fabushi_ui_specs::avatar` so CLI and desktop share one single source of truth
+//! without coupling CLI to GPUI.
 
 pub mod bot_engine;
 pub mod clusters_and_editor;
@@ -69,13 +63,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 
-use openbot_contracts::avatar::{
-    AvatarHue, AvatarMood, AvatarStyle, BloubExpression, BloubParametricState, BloubShape,
-    EngineShapeId, PlushState, avatar_mood_presentation, avatar_style_for_seed,
-    bloub_avatar_profile, is_avatar_color, nearest_avatar_hue, plush_mood_presentation,
-    working_cycle_for_seed,
-};
-use openbot_contracts::channels::ChannelMember;
+use fabushi_ui_specs::avatar as specs_avatar;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +141,58 @@ impl std::error::Error for AvatarEvalError {}
 impl From<AvatarNormalizeError> for AvatarEvalError {
     fn from(value: AvatarNormalizeError) -> Self {
         Self::ImageNormalize(value)
+    }
+}
+
+fn map_norm_err(err: specs_avatar::AvatarNormalizeError) -> AvatarNormalizeError {
+    match err {
+        specs_avatar::AvatarNormalizeError::UnsupportedType { mime_hint, i18n } => {
+            AvatarNormalizeError::UnsupportedType { mime_hint, i18n }
+        }
+        specs_avatar::AvatarNormalizeError::SourceTooLarge {
+            byte_length,
+            limit,
+            i18n,
+        } => AvatarNormalizeError::SourceTooLarge {
+            byte_length,
+            limit,
+            i18n,
+        },
+        specs_avatar::AvatarNormalizeError::DecodeFailed { detail, i18n } => {
+            AvatarNormalizeError::DecodeFailed { detail, i18n }
+        }
+        specs_avatar::AvatarNormalizeError::EncodeFailed { detail, i18n } => {
+            AvatarNormalizeError::EncodeFailed { detail, i18n }
+        }
+        specs_avatar::AvatarNormalizeError::OutputTooLarge { limit, i18n } => {
+            AvatarNormalizeError::OutputTooLarge { limit, i18n }
+        }
+        specs_avatar::AvatarNormalizeError::Io { detail, i18n } => {
+            AvatarNormalizeError::Io { detail, i18n }
+        }
+    }
+}
+
+fn map_eval_err(err: specs_avatar::AvatarEvalError) -> AvatarEvalError {
+    match err {
+        specs_avatar::AvatarEvalError::InvalidHue(h) => AvatarEvalError::InvalidHue(h),
+        specs_avatar::AvatarEvalError::InvalidColor(c) => AvatarEvalError::InvalidColor(c),
+        specs_avatar::AvatarEvalError::InvalidStyle(s) => AvatarEvalError::InvalidStyle(s),
+        specs_avatar::AvatarEvalError::UnsupportedShape(sh) => {
+            AvatarEvalError::UnsupportedShape(sh)
+        }
+        specs_avatar::AvatarEvalError::InvalidMood(m) => AvatarEvalError::InvalidMood(m),
+        specs_avatar::AvatarEvalError::InvalidState(st) => AvatarEvalError::InvalidState(st),
+        specs_avatar::AvatarEvalError::InvalidExpression(ex) => {
+            AvatarEvalError::InvalidExpression(ex)
+        }
+        specs_avatar::AvatarEvalError::InvalidPointer(p) => AvatarEvalError::InvalidPointer(p),
+        specs_avatar::AvatarEvalError::InvalidPointerType(pt) => {
+            AvatarEvalError::InvalidPointerType(pt)
+        }
+        specs_avatar::AvatarEvalError::ImageNormalize(ne) => {
+            AvatarEvalError::ImageNormalize(map_norm_err(ne))
+        }
     }
 }
 
@@ -257,399 +297,107 @@ pub struct AvatarEvalReport {
 }
 
 pub fn parse_pointer_pair(raw: &str) -> Result<(f64, f64), AvatarEvalError> {
-    let Some((lx, ly)) = raw.trim().split_once(',') else {
-        return Err(AvatarEvalError::InvalidPointer(raw.to_string()));
-    };
-    let nx: f64 = lx
-        .trim()
-        .parse()
-        .map_err(|_| AvatarEvalError::InvalidPointer(raw.to_string()))?;
-    let ny: f64 = ly
-        .trim()
-        .parse()
-        .map_err(|_| AvatarEvalError::InvalidPointer(raw.to_string()))?;
-    if !nx.is_finite() || !ny.is_finite() {
-        return Err(AvatarEvalError::InvalidPointer(raw.to_string()));
-    }
-    Ok((nx, ny))
+    specs_avatar::parse_pointer_pair(raw).map_err(map_eval_err)
 }
 
 pub fn parse_pointer_kind(raw: &str) -> Result<PointerKind, AvatarEvalError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "mouse" => Ok(PointerKind::Mouse),
-        "pen" => Ok(PointerKind::Pen),
-        "touch" => Ok(PointerKind::Touch),
-        _ => Err(AvatarEvalError::InvalidPointerType(raw.to_string())),
+    match specs_avatar::parse_pointer_kind(raw).map_err(map_eval_err)? {
+        specs_avatar::PointerKind::Mouse => Ok(PointerKind::Mouse),
+        specs_avatar::PointerKind::Pen => Ok(PointerKind::Pen),
+        specs_avatar::PointerKind::Touch => Ok(PointerKind::Touch),
     }
 }
 
-fn parse_parametric_state(raw: &str) -> Option<BloubParametricState> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "idle" => Some(BloubParametricState::Idle),
-        "thinking" => Some(BloubParametricState::Thinking),
-        "wink" => Some(BloubParametricState::Wink),
-        "wide" => Some(BloubParametricState::Wide),
-        "alert" => Some(BloubParametricState::Alert),
-        "notify" => Some(BloubParametricState::Notify),
-        "exclaim" => Some(BloubParametricState::Exclaim),
-        "sleep" => Some(BloubParametricState::Sleep),
-        "egg" => Some(BloubParametricState::Egg),
-        "hexagon" => Some(BloubParametricState::Hexagon),
-        "play" => Some(BloubParametricState::Play),
-        "orbit" => Some(BloubParametricState::Orbit),
-        "swirl" => Some(BloubParametricState::Swirl),
-        "burst" => Some(BloubParametricState::Burst),
-        "comet" => Some(BloubParametricState::Comet),
-        _ => None,
-    }
-}
-
-const fn parametric_state_str(st: BloubParametricState) -> &'static str {
-    match st {
-        BloubParametricState::Idle => "idle",
-        BloubParametricState::Thinking => "thinking",
-        BloubParametricState::Wink => "wink",
-        BloubParametricState::Wide => "wide",
-        BloubParametricState::Alert => "alert",
-        BloubParametricState::Notify => "notify",
-        BloubParametricState::Exclaim => "exclaim",
-        BloubParametricState::Sleep => "sleep",
-        BloubParametricState::Egg => "egg",
-        BloubParametricState::Hexagon => "hexagon",
-        BloubParametricState::Play => "play",
-        BloubParametricState::Orbit => "orbit",
-        BloubParametricState::Swirl => "swirl",
-        BloubParametricState::Burst => "burst",
-        BloubParametricState::Comet => "comet",
-    }
-}
-
-fn parse_plush_state(raw: &str) -> Option<PlushState> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "idle" => Some(PlushState::Idle),
-        "wink" => Some(PlushState::Wink),
-        "wide" => Some(PlushState::Wide),
-        "thinking" => Some(PlushState::Thinking),
-        "notify" => Some(PlushState::Notify),
-        "asleep" | "sleep" => Some(PlushState::Asleep),
-        "failed" => Some(PlushState::Failed),
-        _ => None,
-    }
-}
-
-const fn plush_state_str(st: PlushState) -> &'static str {
-    match st {
-        PlushState::Idle => "idle",
-        PlushState::Wink => "wink",
-        PlushState::Wide => "wide",
-        PlushState::Thinking => "thinking",
-        PlushState::Notify => "notify",
-        PlushState::Asleep => "asleep",
-        PlushState::Failed => "failed",
-    }
-}
-
-/// Evaluates a complete OpenBot Bloub/Plush avatar specification (`TEST_INFRA.md:L1839-L1867`).
+/// Evaluates a complete OpenBot Bloub/Plush avatar specification by delegating to `fabushi_ui_specs`.
 pub fn evaluate_avatar_spec(req: &AvatarEvalRequest) -> Result<AvatarEvalReport, AvatarEvalError> {
-    let resolved_hue = match req.hue {
-        Some(deg) => Some(AvatarHue::from_degrees(deg).ok_or(AvatarEvalError::InvalidHue(deg))?),
-        None => None,
-    };
-
-    let explicit_color = match req.color.as_deref() {
-        Some(raw) => {
-            let clean = raw.trim().to_ascii_lowercase();
-            if !is_avatar_color(&clean) {
-                return Err(AvatarEvalError::InvalidColor(raw.to_string()));
-            }
-            Some(clean)
-        }
-        None => None,
-    };
-
-    let resolved_style = match req.style.as_deref() {
-        Some(raw) => AvatarStyle::parse(raw.trim().to_ascii_lowercase().as_str())
-            .ok_or_else(|| AvatarEvalError::InvalidStyle(raw.to_string()))?,
-        None => avatar_style_for_seed(&req.seed),
-    };
-
-    let base_profile =
-        bloub_avatar_profile(&req.seed, resolved_hue, explicit_color.as_deref());
-
-    let effective_shape = match req.shape.as_deref() {
-        Some(raw) => BloubShape::parse(raw.trim().to_ascii_lowercase().as_str())
-            .ok_or_else(|| AvatarEvalError::UnsupportedShape(raw.to_string()))?,
-        None => base_profile.shape,
-    };
-
-    let resolved_mood = match req.mood.as_deref() {
-        Some(raw) => AvatarMood::parse(raw.trim().to_ascii_lowercase().as_str())
-            .ok_or_else(|| AvatarEvalError::InvalidMood(raw.to_string()))?,
-        None => AvatarMood::Idle,
-    };
-
-    let explicit_expr = match req.expression.as_deref() {
-        Some(raw) => Some(
-            BloubExpression::parse(raw.trim().to_ascii_lowercase().as_str())
-                .ok_or_else(|| AvatarEvalError::InvalidExpression(raw.to_string()))?,
-        ),
-        None => None,
-    };
-
-    let t_sec = req.t.unwrap_or(0.0);
-    if !t_sec.is_finite() {
-        return Err(AvatarEvalError::InvalidPointer(format!("t={t_sec}")));
-    }
-
-    let pointer_kind = match req.pointer_type.as_deref() {
-        Some(raw) => parse_pointer_kind(raw)?,
-        None => PointerKind::Mouse,
-    };
-    if let Some((nx, ny)) = req.pointer {
-        if !nx.is_finite() || !ny.is_finite() {
-            return Err(AvatarEvalError::InvalidPointer(format!("{nx},{ny}")));
-        }
-    }
-
-    let effective_expr = if let Some(ex) = explicit_expr {
-        ex
-    } else if req.working_faces && matches!(resolved_mood, AvatarMood::Working | AvatarMood::Connecting) {
-        let tick = ((t_sec.max(0.0) * 1000.0) / (WORKING_FACE_NOMINAL_MS as f64)).floor() as usize;
-        working_cycle_for_seed(&req.seed, tick)
-    } else {
-        match resolved_style {
-            AvatarStyle::Plush => plush_mood_presentation(resolved_mood)
-                .expression
-                .unwrap_or(base_profile.expression),
-            AvatarStyle::Flat => avatar_mood_presentation(resolved_mood)
-                .expression
-                .unwrap_or(base_profile.expression),
-        }
-    };
-
-    let effective_color = base_profile.color.to_ascii_lowercase();
-    let nearest_hue = nearest_avatar_hue(&effective_color).map(AvatarHue::degrees);
-
-    let (state_str, body_path, breath_sy, eyes_report, ornaments_report) = match resolved_style {
-        AvatarStyle::Flat => {
-            let param_state = match req.state.as_deref() {
-                Some(raw) => parse_parametric_state(raw)
-                    .ok_or_else(|| AvatarEvalError::InvalidState(raw.to_string()))?,
-                None => avatar_mood_presentation(resolved_mood).state.to_parametric(),
-            };
-            let mut engine = BloubBotEngine::new(
-                bloub_to_engine_shape(effective_shape),
-                effective_expr,
-                param_state,
-            );
-            if let Some((nx, ny)) = req.pointer {
-                if pointer_kind == PointerKind::Touch {
-                    engine.set_pointer(PointerKind::Touch, nx, ny, true, t_sec.max(0.0));
-                } else {
-                    let end_t = t_sec.max(0.0);
-                    let steps = ((end_t / 0.02).ceil() as usize).clamp(1, 256);
-                    for i in 0..=steps {
-                        let step_t = if end_t == 0.0 {
-                            0.0
-                        } else {
-                            end_t * (i as f64) / (steps as f64)
-                        };
-                        engine.set_pointer(pointer_kind, nx, ny, true, step_t);
-                    }
-                }
-            }
-            let sample = engine.sample(t_sec, req.reduced_motion);
-            let left_tr = sample.eyes[0];
-            let right_tr = sample.eyes[1];
-            let eyes = AvatarEyesEvalReport {
-                rest_open: left_tr.open,
-                open_squash: left_tr.open_squash,
-                zero_clipping: sample.zero_clipping,
-                wander_active: sample.wander_active,
-                gaze: sample.gaze,
-                left: AvatarEyeSideReport {
-                    w: left_tr.w / RAYON,
-                    h: left_tr.h / RAYON,
-                    alpha: left_tr.alpha,
-                    culled: left_tr.culled,
-                    cutout_op: "DstOut".to_string(),
-                    pad_blend: PAD_BLEND_MODE.to_string(),
-                },
-                right: AvatarEyeSideReport {
-                    w: right_tr.w / RAYON,
-                    h: right_tr.h / RAYON,
-                    alpha: right_tr.alpha,
-                    culled: right_tr.culled,
-                    cutout_op: "DstOut".to_string(),
-                    pad_blend: PAD_BLEND_MODE.to_string(),
-                },
-            };
-            let ornaments = AvatarOrnamentsEvalReport {
-                busy_dots: if param_state == BloubParametricState::Thinking {
-                    sample.dots.len() + usize::from(sample.body_alpha > 0.001)
-                } else {
-                    0
-                },
-                notify_color: sample.notif.map(|_| NOTIF_BLUE.to_string()),
-                orbit_arcs: sample.arcs.len(),
-                sleep_zs: if param_state == BloubParametricState::Sleep {
-                    sample.dots.len()
-                } else {
-                    0
-                },
-                shake_deg: 0.0,
-            };
-            (
-                parametric_state_str(param_state).to_string(),
-                sample.body_path,
-                sample.breath_sy,
-                eyes,
-                ornaments,
-            )
-        }
-        AvatarStyle::Plush => {
-            let plush_state = match req.state.as_deref() {
-                Some(raw) => parse_plush_state(raw)
-                    .ok_or_else(|| AvatarEvalError::InvalidState(raw.to_string()))?,
-                None => plush_mood_presentation(resolved_mood).state,
-            };
-            let mut renderer = if plush_state == PlushState::Failed && !req.reduced_motion {
-                let mut r = PlushFeltRenderer::new(
-                    bloub_shape_to_engine(effective_shape),
-                    &effective_color,
-                    effective_expr,
-                    PlushState::Idle,
-                );
-                r.set_state(PlushState::Failed, 0.0);
-                r
-            } else {
-                PlushFeltRenderer::new(
-                    bloub_shape_to_engine(effective_shape),
-                    &effective_color,
-                    effective_expr,
-                    plush_state,
-                )
-            };
-            let pointer_override = req.pointer.filter(|_| pointer_kind != PointerKind::Touch);
-            renderer.set_pointer_gaze(pointer_override);
-            let sample = renderer.sample_plush_frame(t_sec, req.reduced_motion);
-            let left_tr = sample.eyes[0].transform;
-            let right_tr = sample.eyes[1].transform;
-            let eyes = AvatarEyesEvalReport {
-                rest_open: left_tr.open,
-                open_squash: left_tr.open_squash,
-                zero_clipping: sample.zero_clipping,
-                wander_active: !req.reduced_motion && pointer_override.is_none(),
-                gaze: sample.gaze,
-                left: AvatarEyeSideReport {
-                    w: left_tr.w / RAYON,
-                    h: left_tr.h / RAYON,
-                    alpha: left_tr.alpha,
-                    culled: left_tr.culled,
-                    cutout_op: "DstOut".to_string(),
-                    pad_blend: sample.pad_blend.to_string(),
-                },
-                right: AvatarEyeSideReport {
-                    w: right_tr.w / RAYON,
-                    h: right_tr.h / RAYON,
-                    alpha: right_tr.alpha,
-                    culled: right_tr.culled,
-                    cutout_op: "DstOut".to_string(),
-                    pad_blend: sample.pad_blend.to_string(),
-                },
-            };
-            let ornaments = AvatarOrnamentsEvalReport {
-                busy_dots: sample.busy_dots.len(),
-                notify_color: sample.notify_color.map(str::to_string),
-                orbit_arcs: 0,
-                sleep_zs: sample.sleep_zs.len(),
-                shake_deg: sample.shake_deg,
-            };
-            (
-                plush_state_str(plush_state).to_string(),
-                sample.body_path,
-                sample.breath_sy,
-                eyes,
-                ornaments,
-            )
-        }
-    };
-
-    let full_ramp = tint_ramp(&effective_color);
-    let mut ramp_out = BTreeMap::new();
-    for sample_idx in [0usize, 64, 128, 140, 200, 255] {
-        ramp_out.insert(sample_idx.to_string(), full_ramp[sample_idx]);
-    }
-
-    let member_count = req.cluster_count.unwrap_or(0);
-    let members: Vec<ChannelMember> = (0..member_count)
-        .map(|idx| ChannelMember {
-            agent_id: format!("agent-{idx}"),
-        })
-        .collect();
-    let cluster_eval =
-        resolve_channel_cluster(&members, ChannelAvatarLayout::Cluster, None, None, false);
-    let cluster = AvatarClusterEvalReport {
-        member_count,
-        shown_faces: cluster_eval.shown_faces,
-        hidden_count: cluster_eval.hidden_count,
-        plus_pill: cluster_eval.plus_pill,
-        fallback_glyph: cluster_eval.fallback_glyph.map(str::to_string),
-    };
-
-    let normalized_image = match req.normalize_image.as_deref() {
-        Some(src_path) => {
-            let norm = AvatarImageNormalizer::normalize_file(src_path, None)?;
-            let out_path_str = if let Some(ref dst) = req.normalize_output_path {
-                if let Some(parent) = dst.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                std::fs::write(dst, &norm.bytes).map_err(|e| AvatarNormalizeError::Io {
-                    detail: e.to_string(),
-                    i18n: "app.avatar.processFailed",
-                })?;
-                dst.display().to_string()
-            } else {
-                src_path.with_extension("webp").display().to_string()
-            };
-            Some(AvatarNormalizedImageEvalReport {
-                mime: norm.mime,
-                width: norm.width,
-                height: norm.height,
-                byte_length: norm.byte_length,
-                magic: norm.magic,
-                animated: norm.animated,
-                frame_count: norm.frame_count,
-                output_path: out_path_str,
-            })
-        }
-        None => None,
-    };
-
-    let cubic_segments = body_path.bytes().filter(|&b| b == b'C').count();
-
-    Ok(AvatarEvalReport {
+    let specs_req = specs_avatar::AvatarEvalRequest {
         seed: req.seed.clone(),
+        hue: req.hue,
+        color: req.color.clone(),
+        style: req.style.clone(),
+        shape: req.shape.clone(),
+        mood: req.mood.clone(),
+        state: req.state.clone(),
+        expression: req.expression.clone(),
+        t: req.t,
+        pointer: req.pointer,
+        pointer_type: req.pointer_type.clone(),
+        reduced_motion: req.reduced_motion,
+        working_faces: req.working_faces,
+        cluster_count: req.cluster_count,
+        normalize_image: req.normalize_image.clone(),
+        normalize_output_path: req.normalize_output_path.clone(),
+    };
+    let rep = specs_avatar::evaluate_avatar_spec(&specs_req).map_err(map_eval_err)?;
+    Ok(AvatarEvalReport {
+        seed: rep.seed,
         profile: AvatarEvalProfileReport {
-            style: resolved_style.as_str().to_string(),
-            shape: effective_shape.as_str().to_string(),
-            expression: effective_expr.as_str().to_string(),
-            color: effective_color,
+            style: rep.profile.style,
+            shape: rep.profile.shape,
+            expression: rep.profile.expression,
+            color: rep.profile.color,
         },
-        nearest_hue,
-        mood: resolved_mood.as_str().to_string(),
-        state: state_str,
-        view_box: VIEW_BOX_STR.to_string(),
-        paper: DEFAULT_PAPER.to_string(),
-        rays_count: 64,
-        cubic_segments,
-        body_path,
-        breath_sy,
-        eyes: eyes_report,
-        ornaments: ornaments_report,
-        tint_ramp: ramp_out,
-        cluster,
-        normalized_image,
+        nearest_hue: rep.nearest_hue,
+        mood: rep.mood,
+        state: rep.state,
+        view_box: rep.view_box,
+        paper: rep.paper,
+        rays_count: rep.rays_count,
+        cubic_segments: rep.cubic_segments,
+        body_path: rep.body_path,
+        breath_sy: rep.breath_sy,
+        eyes: AvatarEyesEvalReport {
+            rest_open: rep.eyes.rest_open,
+            open_squash: rep.eyes.open_squash,
+            zero_clipping: rep.eyes.zero_clipping,
+            wander_active: rep.eyes.wander_active,
+            gaze: GazeAngles {
+                yaw: rep.eyes.gaze.yaw,
+                pitch: rep.eyes.gaze.pitch,
+                roll: rep.eyes.gaze.roll,
+            },
+            left: AvatarEyeSideReport {
+                w: rep.eyes.left.w,
+                h: rep.eyes.left.h,
+                alpha: rep.eyes.left.alpha,
+                culled: rep.eyes.left.culled,
+                cutout_op: rep.eyes.left.cutout_op,
+                pad_blend: rep.eyes.left.pad_blend,
+            },
+            right: AvatarEyeSideReport {
+                w: rep.eyes.right.w,
+                h: rep.eyes.right.h,
+                alpha: rep.eyes.right.alpha,
+                culled: rep.eyes.right.culled,
+                cutout_op: rep.eyes.right.cutout_op,
+                pad_blend: rep.eyes.right.pad_blend,
+            },
+        },
+        ornaments: AvatarOrnamentsEvalReport {
+            busy_dots: rep.ornaments.busy_dots,
+            notify_color: rep.ornaments.notify_color,
+            orbit_arcs: rep.ornaments.orbit_arcs,
+            sleep_zs: rep.ornaments.sleep_zs,
+            shake_deg: rep.ornaments.shake_deg,
+        },
+        tint_ramp: rep.tint_ramp,
+        cluster: AvatarClusterEvalReport {
+            member_count: rep.cluster.member_count,
+            shown_faces: rep.cluster.shown_faces,
+            hidden_count: rep.cluster.hidden_count,
+            plus_pill: rep.cluster.plus_pill,
+            fallback_glyph: rep.cluster.fallback_glyph,
+        },
+        normalized_image: rep.normalized_image.map(|img| AvatarNormalizedImageEvalReport {
+            mime: img.mime,
+            width: img.width,
+            height: img.height,
+            byte_length: img.byte_length,
+            magic: img.magic,
+            animated: img.animated,
+            frame_count: img.frame_count,
+            output_path: img.output_path,
+        }),
     })
 }
 
@@ -664,28 +412,35 @@ pub struct CrewPilePhysicsProbeReport {
     pub settled: bool,
 }
 
-/// Runs the `crew-pile-physics` M2 probe (`TEST_INFRA.md:L2005`).
+fn to_specs_room(room: Option<CrewRoom>) -> Option<specs_avatar::CrewRoom> {
+    room.map(|r| specs_avatar::CrewRoom {
+        width: r.width,
+        height: r.height,
+    })
+}
+
+fn from_specs_phase(phase: specs_avatar::CrewPilePhase) -> CrewPilePhase {
+    match phase {
+        specs_avatar::CrewPilePhase::Intro => CrewPilePhase::Intro,
+        specs_avatar::CrewPilePhase::Live => CrewPilePhase::Live,
+        specs_avatar::CrewPilePhase::Exit => CrewPilePhase::Exit,
+    }
+}
+
+/// Runs the `crew-pile-physics` M2 probe via `fabushi_ui_specs::avatar`.
 pub fn probe_crew_pile_physics(
     room: Option<CrewRoom>,
     seed: Option<u32>,
 ) -> CrewPilePhysicsProbeReport {
-    let mut pile = CrewPile::new(seed.unwrap_or(0xC0FF_EE42), false, room.unwrap_or(DEFAULT_ROOM));
-    pile.step(0.6);
-    let mut seen_chars: Vec<String> = CHARACTERS.iter().map(|c| c.slug.to_string()).collect();
-    for member in &pile.crew {
-        let s = member.slug.to_string();
-        if !seen_chars.contains(&s) {
-            seen_chars.push(s);
-        }
-    }
+    let rep = specs_avatar::probe_crew_pile_physics(to_specs_room(room), seed);
     CrewPilePhysicsProbeReport {
-        step_hz: (1.0 / STEP).round() as u32,
-        solver_iterations: ITERATIONS,
-        body_count: pile.bodies.len(),
-        characters: seen_chars,
-        breathe_period_sec: BREATHE_PERIOD,
-        phase: pile.phase(),
-        settled: pile.settled(),
+        step_hz: rep.step_hz,
+        solver_iterations: rep.solver_iterations,
+        body_count: rep.body_count,
+        characters: rep.characters,
+        breathe_period_sec: rep.breathe_period_sec,
+        phase: from_specs_phase(rep.phase),
+        settled: rep.settled,
     }
 }
 
@@ -698,32 +453,21 @@ pub struct CrewPileReducedMotionProbeReport {
     pub body_count: usize,
 }
 
-/// Runs the `crew-pile-reduced-motion-and-broken-url` M2 probe (`TEST_INFRA.md:L2005`).
+/// Runs the `crew-pile-reduced-motion-and-broken-url` M2 probe via `fabushi_ui_specs::avatar`.
 pub fn probe_crew_pile_reduced_motion_and_broken_url(
     room: Option<CrewRoom>,
     seed: Option<u32>,
 ) -> CrewPileReducedMotionProbeReport {
+    let rep = specs_avatar::probe_crew_pile_reduced_motion_and_broken_url(to_specs_room(room), seed);
     let pile = CrewPile::new(seed.unwrap_or(0xC0FF_EE42), true, room.unwrap_or(DEFAULT_ROOM));
-    let summary = pile.reduced_motion_summary();
-
-    let broken_url = "file:///nonexistent/openbot_corrupt_avatar.webp";
-    let mut props = AgentAvatarProps::new("agent-1");
-    props.avatar_url = Some(broken_url.to_string());
-    props.reduced_motion = true;
-    let mut controller = AgentAvatarController::new("agent-1");
-    controller.sync_url(props.avatar_url.as_deref());
-    controller.mark_image_failed(broken_url);
-    let resolved = controller.resolve(&props);
-
-    let failed_set = HashSet::from([broken_url.to_string()]);
+    let failed_set = HashSet::from(["file:///nonexistent/openbot_corrupt_avatar.webp".to_string()]);
     let _stage = render_crew_pile_stage(&pile, 0.0, Some(&failed_set));
-
     CrewPileReducedMotionProbeReport {
-        max_squash: summary.max_squash,
-        max_tilt: summary.max_tilt,
-        all_faces_idle: summary.all_faces_idle,
-        failed_url_fallback: !resolved.uses_custom_image,
-        body_count: pile.bodies.len(),
+        max_squash: rep.max_squash,
+        max_tilt: rep.max_tilt,
+        all_faces_idle: rep.all_faces_idle,
+        failed_url_fallback: rep.failed_url_fallback,
+        body_count: rep.body_count,
     }
 }
 
@@ -735,95 +479,14 @@ pub struct AvatarHorizonCullProbeReport {
     pub alpha_at_0_06: f64,
 }
 
-/// Runs the `avatar-horizon-cull` M2 probe (`TEST_INFRA.md:L2005`).
+/// Runs the `avatar-horizon-cull` M2 probe via `fabushi_ui_specs::avatar`.
 pub fn probe_avatar_horizon_cull() -> AvatarHorizonCullProbeReport {
-    let split = 16.0;
-    let find_yaw_for_depth = |target_depth: f64| -> f64 {
-        let mut lo = 0.0_f64;
-        let mut hi = 110.0_f64;
-        for _ in 0..48 {
-            let mid = (lo + hi) * 0.5;
-            let basis = project_eyes_3d(
-                GazeAngles {
-                    yaw: mid,
-                    pitch: 0.0,
-                    roll: 0.0,
-                },
-                RAYON,
-                split,
-            );
-            let min_d = basis[0].depth.min(basis[1].depth);
-            if min_d > target_depth {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        (lo + hi) * 0.5
-    };
-
-    let sil = Silhouette {
-        radii: engine_shape_radii(EngineShapeId::Cercle),
-        rot: 0.0,
-        cx: 0.0,
-        cy: 0.0,
-        sx: 1.0,
-        sy: 1.0,
-    };
-    let face = expression_def(BloubExpression::Neutre);
-    let yaw_002 = find_yaw_for_depth(0.019_999);
-    let eyes_002 = compose_eye_transforms(
-        &sil,
-        GazeAngles {
-            yaw: yaw_002,
-            pitch: 0.0,
-            roll: 0.0,
-        },
-        split,
-        &face.eyes,
-        1.0,
-        1.0,
-        0.0,
-        0.0,
-        DecalageOffset::default(),
-        RAYON,
-        1.0,
-    );
-    let far_002 = if eyes_002[0].depth <= eyes_002[1].depth {
-        eyes_002[0]
-    } else {
-        eyes_002[1]
-    };
-
-    let yaw_006 = find_yaw_for_depth(0.06);
-    let eyes_006 = compose_eye_transforms(
-        &sil,
-        GazeAngles {
-            yaw: yaw_006,
-            pitch: 0.0,
-            roll: 0.0,
-        },
-        split,
-        &face.eyes,
-        1.0,
-        1.0,
-        0.0,
-        0.0,
-        DecalageOffset::default(),
-        RAYON,
-        1.0,
-    );
-    let far_006 = if eyes_006[0].depth <= eyes_006[1].depth {
-        eyes_006[0]
-    } else {
-        eyes_006[1]
-    };
-
+    let rep = specs_avatar::probe_avatar_horizon_cull();
     AvatarHorizonCullProbeReport {
-        culled_at_0_02: far_002.culled,
-        alpha_at_0_02: far_002.alpha,
-        culled_at_0_06: far_006.culled,
-        alpha_at_0_06: far_006.alpha,
+        culled_at_0_02: rep.culled_at_0_02,
+        alpha_at_0_02: rep.alpha_at_0_02,
+        culled_at_0_06: rep.culled_at_0_06,
+        alpha_at_0_06: rep.alpha_at_0_06,
     }
 }
 
@@ -834,49 +497,13 @@ pub struct AvatarMidMorphProbeReport {
     pub switch_at_sec: f64,
 }
 
-/// Runs the `avatar-mid-morph` M2 probe (`idle -> wide -> wink` at `t = 0.15s`, `TEST_INFRA.md:L2005`).
+/// Runs the `avatar-mid-morph` M2 probe via `fabushi_ui_specs::avatar`.
 pub fn probe_avatar_mid_morph() -> AvatarMidMorphProbeReport {
-    let switch_t = 0.15;
-    let rest_engine = BloubBotEngine::new(
-        EngineShapeId::Pentagone,
-        BloubExpression::Neutre,
-        BloubParametricState::Idle,
-    );
-    let rest_sample = rest_engine.sample(switch_t, false);
-
-    let mut engine = BloubBotEngine::new(
-        EngineShapeId::Pentagone,
-        BloubExpression::Neutre,
-        BloubParametricState::Idle,
-    );
-    engine.set_state(BloubParametricState::Wide, 0.0, 0.0);
-    let before_switch = engine.sample(switch_t, false);
-
-    engine.set_state(BloubParametricState::Wink, switch_t, 0.0);
-    let at_switch = engine.sample(switch_t, false);
-    let shortly_after = engine.sample(switch_t + 0.004, false);
-
-    let mut max_jump = 0.0_f64;
-    for idx in 0..64 {
-        let r_diff_0 = (at_switch.silhouette.radii[idx] - before_switch.silhouette.radii[idx]).abs();
-        let r_diff_1 =
-            (shortly_after.silhouette.radii[idx] - at_switch.silhouette.radii[idx]).abs();
-        max_jump = max_jump.max(r_diff_0).max(r_diff_1);
-    }
-    for side in 0..2 {
-        let ew_jump = ((shortly_after.eyes[side].w - before_switch.eyes[side].w) / RAYON).abs();
-        let eh_jump = ((shortly_after.eyes[side].h - before_switch.eyes[side].h) / RAYON).abs();
-        max_jump = max_jump.max(ew_jump).max(eh_jump);
-    }
-
-    let dist_from_rest = ((at_switch.eyes[0].h - rest_sample.eyes[0].h) / RAYON).abs()
-        + ((at_switch.eyes[1].h - rest_sample.eyes[1].h) / RAYON).abs();
-    let snapped_to_rest = dist_from_rest < 0.02;
-
+    let rep = specs_avatar::probe_avatar_mid_morph();
     AvatarMidMorphProbeReport {
-        snapped_to_rest,
-        max_pose_jump: max_jump,
-        switch_at_sec: switch_t,
+        snapped_to_rest: rep.snapped_to_rest,
+        max_pose_jump: rep.max_pose_jump,
+        switch_at_sec: rep.switch_at_sec,
     }
 }
 

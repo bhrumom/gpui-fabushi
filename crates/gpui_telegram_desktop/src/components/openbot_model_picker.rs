@@ -143,12 +143,7 @@ pub fn friendly_provider_name(kind_or_id: &str, raw_label: &str) -> String {
         "ollama" => return "Ollama".to_string(),
         _ => {}
     }
-    let cleaned = raw_label
-        .trim()
-        .strip_prefix("Magpie ")
-        .unwrap_or(raw_label.trim())
-        .trim_end_matches(" (Magpie)")
-        .trim();
+    let cleaned = crate::views::app_shell::strip_legacy_gateway_brand(raw_label);
     if let Some((head, _)) = cleaned.split_once(" (") {
         let h = head.trim();
         if !h.is_empty() {
@@ -159,7 +154,7 @@ pub fn friendly_provider_name(kind_or_id: &str, raw_label: &str) -> String {
         }
     }
     if !cleaned.is_empty() {
-        cleaned.to_string()
+        cleaned
     } else {
         kind_or_id.to_string()
     }

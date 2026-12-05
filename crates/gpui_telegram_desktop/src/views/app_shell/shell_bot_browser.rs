@@ -186,6 +186,19 @@ pub struct ShellBotBrowserState {
     pub startup_probed_connectors: std::collections::HashSet<String>,
     /// Generation guard for the `WatchRuntime` broadcast event subscription loop.
     pub watch_listener_generation: u64,
+    /// Active browser session IDs driven by the Fabushi browser subagent (used to converge
+    /// legacy ClickCaptcha/QrLogin cards into unified right-side live browser takeover).
+    pub active_browser_subagent_sessions: std::collections::HashSet<String>,
+    /// Live collapsible subagent activity cards keyed by `subagent_session_id`.
+    pub subagent_activity_cards:
+        HashMap<String, crate::views::stage::cards::BrowserSubagentActivityCard>,
+    /// Pending first-visit domain approval cards keyed by `approval_id` for idempotent dedup.
+    pub pending_domain_approvals:
+        HashMap<String, crate::views::stage::cards::BrowserDomainApprovalCard>,
+    /// Structured takeover reasons keyed by `browser_session_id`.
+    pub active_takeover_reasons: HashMap<String, bot_browser::TakeoverReason>,
+    /// Generation guard for the `OriginAllowAlwaysCallback` persistence channel listener.
+    pub allow_always_listener_generation: u64,
 }
 
 impl Default for ShellBotBrowserState {
@@ -244,6 +257,11 @@ impl ShellBotBrowserState {
             shared_marketplace_call_ctx: Arc::new(std::sync::RwLock::new(None)),
             startup_probed_connectors: std::collections::HashSet::new(),
             watch_listener_generation: 0,
+            active_browser_subagent_sessions: std::collections::HashSet::new(),
+            subagent_activity_cards: HashMap::new(),
+            pending_domain_approvals: HashMap::new(),
+            active_takeover_reasons: HashMap::new(),
+            allow_always_listener_generation: 0,
         }
     }
 
@@ -305,6 +323,12 @@ impl ShellBotBrowserState {
         self.tasks_popover_open = false;
         self.selected_background_task_id = None;
         self.watch_listener_generation = self.watch_listener_generation.wrapping_add(1);
+        self.active_browser_subagent_sessions.clear();
+        self.subagent_activity_cards.clear();
+        self.pending_domain_approvals.clear();
+        self.active_takeover_reasons.clear();
+        self.allow_always_listener_generation =
+            self.allow_always_listener_generation.wrapping_add(1);
     }
 
     /// Returns the deterministic local message ID for `card_id` in `chat_id`, allocating one if new.
@@ -490,6 +514,37 @@ pub fn user_bot_browser_dir(preferences_dir: &Path, user_id: u64) -> PathBuf {
 
 pub fn user_local_fabushi_dir(preferences_dir: &Path, user_id: u64) -> PathBuf {
     preferences_dir.join("local_fabushi").join(user_id.to_string())
+}
+
+/// Validates, normalizes, and persists an `AllowAlways` browser domain rule into `preferences.json`
+/// under `preferences_dir` under the serialized in-process preferences I/O lock.
+///
+/// Fail-closed: if `preferences.json` already exists but cannot be read or contains invalid JSON,
+/// returns `Err` without overwriting existing user preferences/passcode/lists. Skips disk write
+/// when the normalized rule is already present in `agent_allowed_origins` and absent from
+/// `agent_blocked_origins`.
+pub fn persist_allow_always_origin_to_preferences_dir(
+    preferences_dir: &Path,
+    rule: &str,
+) -> Result<String, String> {
+    let normalized = browser_policy::normalize_origin_rule(rule)?;
+    crate::app::preferences::AppPreferences::update_file_in_dir(preferences_dir, |prefs| {
+        let already_present = prefs
+            .browser
+            .agent_allowed_origins
+            .iter()
+            .any(|r| r == &normalized)
+            && !prefs
+                .browser
+                .agent_blocked_origins
+                .iter()
+                .any(|r| r == &normalized);
+        if already_present {
+            return Ok((normalized.clone(), false));
+        }
+        let added = prefs.browser.add_allowed_origin(&normalized)?;
+        Ok((added, true))
+    })
 }
 
 pub fn is_safe_profile_item_key(key: &str) -> bool {
@@ -1446,6 +1501,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.bot_browser.orchestrator = Some(Arc::clone(&orchestrator));
+        orchestrator.set_origin_policy(Some(self.preferences.browser.to_origin_policy_config()));
         self.bot_browser
             .browser_registry
             .set_orchestrator(Arc::clone(&orchestrator));
@@ -1497,6 +1553,7 @@ impl AppShell {
             }
         }
         *self.bot_browser.shared_local_fabushi.write() = Some(Arc::clone(&host));
+        self.sync_browser_subagent_preferences_to_host(&host);
         self.bot_browser.local_fabushi = Some(host);
         self.sync_local_fabushi_provider_preferences();
     }
@@ -1509,6 +1566,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.attach_local_fabushi_host(Arc::clone(&host));
+        self.register_browser_origin_allow_always_persistence_hook(&host, cx);
         self.spawn_watch_runtime_listener(host, cx);
         self.sync_local_fabushi_to_browser_workspace(cx);
         self.sync_marketplace_connections_to_local_fabushi(cx);
@@ -1519,6 +1577,98 @@ impl AppShell {
         if needs_server_sync {
             self.refresh_marketplace_from_server(cx);
         }
+    }
+
+    /// Synchronizes `BrowserPreferences` (subagent-only mode, domain allow/block/loopback policy,
+    /// and dedicated subagent model) into `host` and the attached `BotBrowserOrchestrator`.
+    pub fn sync_browser_subagent_preferences_to_host(&self, host: &FabushiBotHost) {
+        let policy = self.preferences.browser.to_origin_policy_config();
+        host.set_browser_subagent_only_mode(true);
+        host.set_browser_origin_policy(policy.clone());
+        host.set_browser_subagent_model(self.preferences.browser.browser_subagent_model.clone());
+        if let Some(ref orch) = self.bot_browser.orchestrator {
+            orch.set_origin_policy(Some(policy));
+        }
+    }
+
+    /// Synchronizes `BrowserPreferences` into the currently attached `local_fabushi` host (if any).
+    pub fn sync_browser_subagent_preferences_to_active_host(&self) {
+        if let Some(ref host) = self.bot_browser.local_fabushi {
+            self.sync_browser_subagent_preferences_to_host(host);
+        } else if let Some(ref orch) = self.bot_browser.orchestrator {
+            orch.set_origin_policy(Some(self.preferences.browser.to_origin_policy_config()));
+        }
+    }
+
+    /// Persists a permanently approved domain rule into `AppPreferences`, hot-syncs the policy
+    /// back into `local_fabushi` / `orchestrator`, and refreshes `Settings > Browser`.
+    /// Idempotently skips duplicate disk writes when the normalized rule is already persisted.
+    pub fn persist_allowed_browser_origin_rule(
+        &mut self,
+        rule: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let normalized = browser_policy::normalize_origin_rule(rule)?;
+        let already_synced = self
+            .preferences
+            .browser
+            .agent_allowed_origins
+            .iter()
+            .any(|r| r == &normalized)
+            && !self
+                .preferences
+                .browser
+                .agent_blocked_origins
+                .iter()
+                .any(|r| r == &normalized);
+        if !already_synced {
+            let rule_to_add = normalized.clone();
+            self.update_preferences(cx, |p| {
+                let _ = p.browser.add_allowed_origin(&rule_to_add);
+            });
+        }
+        self.sync_browser_subagent_preferences_to_active_host();
+        self.sync_browser_settings_view(cx);
+        Ok(normalized)
+    }
+
+    /// Registers `local_fabushi.register_origin_allow_always_callback` so clicking
+    /// "永久加入白名单" (`AllowAlways`) from any surface routes to the single main-thread
+    /// `AppShell` preferences writer (avoiding cross-thread read-modify-write lost updates and
+    /// duplicate disk writes). Only falls back to locked direct file persistence if the UI shell
+    /// receiver has already been dropped.
+    pub fn register_browser_origin_allow_always_persistence_hook(
+        &mut self,
+        host: &Arc<FabushiBotHost>,
+        cx: &mut Context<Self>,
+    ) {
+        self.bot_browser.allow_always_listener_generation =
+            self.bot_browser.allow_always_listener_generation.wrapping_add(1);
+        let expected_gen = self.bot_browser.allow_always_listener_generation;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let prefs_dir = self.preferences_dir.clone();
+        host.register_origin_allow_always_callback(Arc::new(move |rule: &str| {
+            if tx.send(rule.to_string()).is_err() {
+                let _ = persist_allow_always_origin_to_preferences_dir(&prefs_dir, rule);
+            }
+        }));
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            while let Some(rule) = rx.recv().await {
+                let keep_going = weak
+                    .update(app, |shell, cx| {
+                        if shell.bot_browser.allow_always_listener_generation != expected_gen {
+                            return false;
+                        }
+                        let _ = shell.persist_allowed_browser_origin_rule(&rule, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Subscribes to `WatchRuntime` broadcast events so background tasks stream live status/output
@@ -1922,10 +2072,9 @@ impl AppShell {
         if let Some(ref existing) = self.bot_browser.orchestrator {
             return Ok(Arc::clone(existing));
         }
-        let data_dir = match self.session_sync.user_id {
-            Some(uid) => user_bot_browser_dir(&self.preferences_dir, uid),
-            None => self.preferences_dir.join("bot_browser"),
-        };
+        let harness = self.ensure_fabushi_harness();
+        let data_dir = harness.bot_browser_dir(self.session_sync.user_id);
+        harness.record_runtime_component("bot_browser", &data_dir);
         let scope_slug = self.active_account_scope_slug();
         let vault = if let Some(ref key) = self.bot_browser.unlocked_vault_key {
             CredentialVault::open(data_dir.join("vault.db"), key.as_ref())?
@@ -2217,9 +2366,11 @@ impl AppShell {
         self.bot_browser.vault_custody_status = VaultCustodyStatus::LockedOrUninitialized;
         self.bot_browser.vault_custody_status_note = None;
 
-        let prefs_dir = self.preferences_dir.clone();
-        let user_browser_dir = user_bot_browser_dir(&prefs_dir, user_id);
-        let fabushi_dir = user_local_fabushi_dir(&prefs_dir, user_id);
+        let harness = self.ensure_fabushi_harness();
+        let user_browser_dir = harness.bot_browser_dir(Some(user_id));
+        let fabushi_dir = harness.local_fabushi_dir(user_id);
+        harness.record_runtime_component("bot_browser", &user_browser_dir);
+        harness.record_runtime_component("local_fabushi", &fabushi_dir);
         let cached_subs = self.magpie_local.discovered_items.clone();
         let Some(fence) = self.capture_client_fence() else {
             return;
@@ -2853,9 +3004,9 @@ impl AppShell {
             self.bot_browser.device_sync_poll_generation.wrapping_add(1);
         let poll_gen = self.bot_browser.device_sync_poll_generation;
         let runtime = self.client.runtime().clone();
-        let prefs_dir = self.preferences_dir.clone();
-        let user_browser_dir = user_bot_browser_dir(&prefs_dir, user_id);
-        let fabushi_dir = user_local_fabushi_dir(&prefs_dir, user_id);
+        let harness = self.ensure_fabushi_harness();
+        let user_browser_dir = harness.bot_browser_dir(Some(user_id));
+        let fabushi_dir = harness.local_fabushi_dir(user_id);
         let base_url = self.client.http_client.base_url.clone();
         let cached_subs = self.magpie_local.discovered_items.clone();
         let shared_cef_host = self.ensure_cef_host();
@@ -3636,9 +3787,9 @@ impl AppShell {
     ) {
         let lang = self.active_lang_id();
         let boot_gen = self.bot_browser.vault_bootstrap_generation;
-        let prefs_dir = self.preferences_dir.clone();
-        let user_browser_dir = user_bot_browser_dir(&prefs_dir, user_id);
-        let fabushi_dir = user_local_fabushi_dir(&prefs_dir, user_id);
+        let harness = self.ensure_fabushi_harness();
+        let user_browser_dir = harness.bot_browser_dir(Some(user_id));
+        let fabushi_dir = harness.local_fabushi_dir(user_id);
         let existing_orch = self.bot_browser.orchestrator.clone();
         let existing_fabushi = self.bot_browser.local_fabushi.clone();
         let cached_subs = self.magpie_local.discovered_items.clone();
@@ -3889,9 +4040,11 @@ impl AppShell {
     ) {
         let lang = self.active_lang_id();
         let boot_gen = self.bot_browser.vault_bootstrap_generation;
-        let prefs_dir = self.preferences_dir.clone();
-        let user_browser_dir = user_bot_browser_dir(&prefs_dir, user_id);
-        let fabushi_dir = user_local_fabushi_dir(&prefs_dir, user_id);
+        let harness = self.ensure_fabushi_harness();
+        let user_browser_dir = harness.bot_browser_dir(Some(user_id));
+        let fabushi_dir = harness.local_fabushi_dir(user_id);
+        harness.record_runtime_component("bot_browser", &user_browser_dir);
+        harness.record_runtime_component("local_fabushi", &fabushi_dir);
         let cached_subs = self.magpie_local.discovered_items.clone();
         let base_url = self.client.http_client.base_url.clone();
         let scope_slug = AccountScopeKey::new(&base_url, user_id).slug;
@@ -4170,7 +4323,10 @@ impl AppShell {
         };
         let boot_gen = self.bot_browser.vault_bootstrap_generation;
         let since_rev = self.bot_browser.vault_sync_revision;
-        let profiles_root = user_bot_browser_dir(&self.preferences_dir, user_id).join("profiles");
+        let profiles_root = self
+            .ensure_fabushi_harness()
+            .bot_browser_dir(Some(user_id))
+            .join("profiles");
         let runtime = self.client.runtime().clone();
 
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -4408,12 +4564,13 @@ impl AppShell {
         ) else {
             return;
         };
-        let profiles_root = self
-            .bot_browser
-            .orchestrator
-            .as_ref()
-            .map(|o| o.config().data_dir.join("profiles"))
-            .unwrap_or_else(|| user_bot_browser_dir(&self.preferences_dir, user_id).join("profiles"));
+        let profiles_root = if let Some(o) = self.bot_browser.orchestrator.as_ref() {
+            o.config().data_dir.join("profiles")
+        } else {
+            self.ensure_fabushi_harness()
+                .bot_browser_dir(Some(user_id))
+                .join("profiles")
+        };
         let Some(fence) = self.capture_client_fence() else {
             return;
         };
@@ -5785,6 +5942,11 @@ impl AppShell {
                             for plan_id in collapsed_plan_ids {
                                 shell.persist_local_chat_message_from_stage(chat_id, plan_id, cx);
                             }
+                            if !is_sleeping_done {
+                                shell.complete_browser_subagent_activity_cards_for_chat(
+                                    chat_id, cx,
+                                );
+                            }
                             shell.composer.update(cx, |c, ccx| {
                                 c.set_agent_busy(false);
                                 ccx.notify();
@@ -5862,6 +6024,76 @@ impl AppShell {
                         }
                         break;
                     }
+                    Ok(HermesEvent::BrowserSubagentStep {
+                        subagent_session_id,
+                        browser_session_id,
+                        step_index,
+                        operation,
+                        target,
+                        status,
+                        screenshot_path,
+                    }) => {
+                        let _ = weak.update(app, |shell, cx| {
+                            if !fence.is_valid(shell) {
+                                return;
+                            }
+                            shell.handle_browser_subagent_step_event(
+                                chat_id,
+                                subagent_session_id,
+                                browser_session_id,
+                                step_index,
+                                operation,
+                                target,
+                                status,
+                                screenshot_path,
+                                cx,
+                            );
+                        });
+                    }
+                    Ok(HermesEvent::BrowserDomainApprovalRequired {
+                        approval_id,
+                        subagent_session_id,
+                        browser_session_id,
+                        origin,
+                        host,
+                        is_loopback,
+                        display_warning,
+                    }) => {
+                        let _ = weak.update(app, |shell, cx| {
+                            if !fence.is_valid(shell) {
+                                return;
+                            }
+                            shell.handle_browser_domain_approval_requested(
+                                Some(chat_id),
+                                approval_id,
+                                subagent_session_id,
+                                browser_session_id,
+                                origin,
+                                host,
+                                is_loopback,
+                                display_warning,
+                                cx,
+                            );
+                        });
+                    }
+                    Ok(HermesEvent::BrowserTakeoverRequired {
+                        subagent_session_id,
+                        browser_session_id,
+                        reason,
+                    }) => {
+                        let _ = weak.update(app, |shell, cx| {
+                            if !fence.is_valid(shell) {
+                                return;
+                            }
+                            shell.handle_browser_structured_takeover_requested(
+                                Some(chat_id),
+                                subagent_session_id,
+                                browser_session_id,
+                                reason,
+                                cx,
+                            );
+                        });
+                    }
                     Ok(HermesEvent::Error { message, .. }) | Err(message) => {
                         turn_finished = true;
                         {
@@ -5889,6 +6121,7 @@ impl AppShell {
                             for plan_id in collapsed_plan_ids {
                                 shell.persist_local_chat_message_from_stage(chat_id, plan_id, cx);
                             }
+                            shell.complete_browser_subagent_activity_cards_for_chat(chat_id, cx);
                             shell.composer.update(cx, |c, ccx| {
                                 c.set_agent_busy(false);
                                 ccx.notify();
@@ -5939,6 +6172,7 @@ impl AppShell {
                     for plan_id in collapsed_plan_ids {
                         shell.persist_local_chat_message_from_stage(chat_id, plan_id, cx);
                     }
+                    shell.complete_browser_subagent_activity_cards_for_chat(chat_id, cx);
                     shell.composer.update(cx, |c, ccx| {
                         c.set_agent_busy(false);
                         ccx.notify();
@@ -7375,8 +7609,17 @@ impl AppShell {
             BrowserAutomationEvent::TakeoverRequested {
                 session_id,
                 reason,
+                takeover_reason,
                 ..
             } => {
+                if let Some(ref tr) = takeover_reason {
+                    self.bot_browser
+                        .active_takeover_reasons
+                        .insert(session_id.clone(), tr.clone());
+                }
+                let effective_takeover_reason = takeover_reason
+                    .clone()
+                    .or_else(|| self.bot_browser.active_takeover_reasons.get(&session_id).cloned());
                 let mut cur_url = String::new();
                 let mut cur_title = String::new();
                 let mut live_cef_png: Vec<u8> = Vec::new();
@@ -7514,8 +7757,15 @@ impl AppShell {
                         .bot_browser
                         .allocate_local_msg_id(&card_id, chat_id);
                     let ts = format_authoritative_timestamp(Some(now_ms));
+                    let tr_for_card = effective_takeover_reason.clone();
                     self.stage.update(cx, |st, st_cx| {
-                        st.upsert_bot_assist_card(chat_id, local_msg_id, payload, ts);
+                        st.upsert_bot_assist_card_with_takeover_reason(
+                            chat_id,
+                            local_msg_id,
+                            payload,
+                            tr_for_card,
+                            ts,
+                        );
                         st_cx.notify();
                     });
                     self.persist_bot_assist_card_by_id(Some(chat_id), &card_id, cx);
@@ -7594,10 +7844,32 @@ impl AppShell {
                         }
                     }
                 }
-                self.sync_side_browser_pane_from_workspace(cx);
-                cx.notify();
+                if let Some(ref bw) = self.browser_workspace {
+                    let tr_opt = effective_takeover_reason.clone();
+                    bw.update(cx, |w, wcx| {
+                        if tr_opt.is_some() {
+                            w.set_active_takeover_reason(tr_opt, wcx);
+                        }
+                    });
+                }
+                if self.preferences.browser.auto_open_agent_pages
+                    && self.active_panel == ActiveWorkspacePanel::Chats
+                {
+                    let url_opt = (!cur_url.trim().is_empty()).then_some(cur_url.as_str());
+                    self.open_browser_live_preview_in_side_panel(Some(&session_id), url_opt, cx);
+                } else {
+                    self.sync_side_browser_pane_from_workspace(cx);
+                    cx.notify();
+                }
             }
             BrowserAutomationEvent::ControlModeChanged { session_id, mode } => {
+                if matches!(
+                    mode,
+                    bot_browser::BrowserControlMode::AiControlling { .. }
+                        | bot_browser::BrowserControlMode::Idle
+                ) {
+                    self.bot_browser.active_takeover_reasons.remove(&session_id);
+                }
                 if let Some(live_sess) = self.bot_browser.browser_registry.get_session(&session_id)
                 {
                     let backend = live_sess.backend();
@@ -7719,6 +7991,34 @@ impl AppShell {
                 self.sync_side_browser_pane_from_workspace(cx);
                 cx.notify();
             }
+            BrowserAutomationEvent::DomainApprovalRequested {
+                approval_id,
+                subagent_session_id,
+                session_id,
+                origin,
+                host,
+                is_loopback,
+                display_warning,
+            } => {
+                let chat_id_opt = Self::extract_chat_id_from_browser_session_id(&session_id)
+                    .or_else(|| {
+                        resolve_active_target_chat_id(
+                            self.stage.read(cx).active_chat_id,
+                            self.sidebar.read(cx).active_chat_id,
+                        )
+                    });
+                self.handle_browser_domain_approval_requested(
+                    chat_id_opt,
+                    approval_id,
+                    subagent_session_id,
+                    session_id,
+                    origin,
+                    host,
+                    is_loopback,
+                    display_warning,
+                    cx,
+                );
+            }
             BrowserAutomationEvent::StepFailed { .. }
             | BrowserAutomationEvent::TraceCompleted { .. }
             | BrowserAutomationEvent::ScriptDistilled { .. } => {}
@@ -7831,6 +8131,54 @@ impl AppShell {
         match event {
             BotBrowserEvent::UpsertCard(payload) => {
                 let card_id = payload.card_id().to_string();
+                let is_subagent_session = self
+                    .bot_browser
+                    .active_browser_subagent_sessions
+                    .contains(payload.session_id())
+                    || self
+                        .bot_browser
+                        .local_fabushi
+                        .as_ref()
+                        .is_some_and(|h| h.browser_subagent_only_mode());
+                if crate::views::stage::cards::should_suppress_legacy_card_in_subagent_session(
+                    &payload,
+                    is_subagent_session,
+                ) {
+                    let chat_id_opt = self.resolve_bot_card_chat_id(&card_id, payload.chat_id(), cx);
+                    let sid = payload.session_id().to_string();
+                    let reason = match &payload {
+                        AssistCardPayload::ClickCaptcha {
+                            origin,
+                            instruction,
+                            ..
+                        } => bot_browser::TakeoverReason::Captcha {
+                            origin: origin.clone(),
+                            signal: instruction.clone(),
+                        },
+                        AssistCardPayload::QrLogin { origin, .. } => {
+                            let vault_available = self
+                                .bot_browser
+                                .orchestrator
+                                .as_ref()
+                                .and_then(|o| o.vault().list_for_origin(origin).ok())
+                                .is_some_and(|list| !list.is_empty());
+                            bot_browser::TakeoverReason::Login {
+                                origin: origin.clone(),
+                                signal: "qr_login".to_string(),
+                                vault_available,
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    self.handle_browser_structured_takeover_requested(
+                        chat_id_opt,
+                        None,
+                        sid,
+                        reason,
+                        cx,
+                    );
+                    return;
+                }
                 let Some(chat_id) =
                     self.resolve_bot_card_chat_id(&card_id, payload.chat_id(), cx)
                 else {
@@ -7994,7 +8342,9 @@ impl AppShell {
             | BotAssistCardAction::ToggleShowPassword { .. }
             | BotAssistCardAction::ToggleAutoReuse { .. }
             | BotAssistCardAction::ClickCaptchaPoint { .. }
-            | BotAssistCardAction::ResetCaptchaClicks { .. } => {}
+            | BotAssistCardAction::ResetCaptchaClicks { .. }
+            | BotAssistCardAction::ToggleSubagentActivityExpanded { .. }
+            | BotAssistCardAction::SetDomainApprovalDenyNote { .. } => {}
             BotAssistCardAction::SubmitLogin { card_id } => {
                 let cid_u64 = self.resolve_bot_card_chat_id(&card_id, None, cx);
                 let sub_res = self.stage.update(cx, |st, st_cx| {
@@ -8379,6 +8729,665 @@ impl AppShell {
             BotAssistCardAction::RefreshOrReauthConnector { card_id, app_id } => {
                 self.handle_connector_card_quick_reauth(card_id, app_id, cx);
             }
+            BotAssistCardAction::ExportSubagentDownload {
+                card_id,
+                sandbox_path,
+                file_name,
+            } => {
+                let target_dir = self
+                    .browser_workspace
+                    .as_ref()
+                    .map(|bw| bw.read(cx).cef_host.downloads_dir())
+                    .unwrap_or_else(|| {
+                        crate::views::drawer::downloads_manager::resolve_default_downloads_dir(
+                            &self.app_root_dir,
+                        )
+                    });
+                let activity_card = self
+                    .bot_browser
+                    .subagent_activity_cards
+                    .values()
+                    .find(|a| a.card_id == card_id)
+                    .cloned()
+                    .or_else(|| self.stage.read(cx).find_subagent_activity_card(&card_id));
+                let export_res = match activity_card {
+                    None => Err("安全拦截：未找到对应的浏览器子代理活动卡片，已拒绝导出".to_string()),
+                    Some(act) => {
+                        let registered_item = act
+                            .downloads
+                            .iter()
+                            .find(|d| d.sandbox_path == sandbox_path)
+                            .cloned();
+                        let sandbox_downloads_dir = self
+                            .bot_browser
+                            .orchestrator
+                            .as_ref()
+                            .and_then(|o| o.session_sandbox(&act.browser_session_id))
+                            .map(|sb| sb.downloads_dir());
+                        match (registered_item, sandbox_downloads_dir) {
+                            (Some(mut item), Some(downloads_root)) => {
+                                if item.file_name.trim().is_empty() {
+                                    item.file_name = file_name.clone();
+                                }
+                                crate::views::stage::cards::export_sandbox_download_to_dir_checked(
+                                    &item,
+                                    Some(&downloads_root),
+                                    &target_dir,
+                                )
+                            }
+                            (None, _) => Err(
+                                "安全拦截：目标下载项未登记在该子代理会话记录中，已拒绝导出"
+                                    .to_string(),
+                            ),
+                            (_, None) => Err(
+                                "安全拦截：该子代理会话隔离下载沙盒未就绪或已销毁，已拒绝导出"
+                                    .to_string(),
+                            ),
+                        }
+                    }
+                };
+                match export_res {
+                    Ok(saved_path) => {
+                        for act in self.bot_browser.subagent_activity_cards.values_mut() {
+                            if act.card_id == card_id {
+                                act.mark_download_exported(&sandbox_path);
+                            }
+                        }
+                        self.stage.update(cx, |st, st_cx| {
+                            if st.mark_subagent_download_exported(&card_id, &sandbox_path) {
+                                st_cx.notify();
+                            }
+                        });
+                        self.persist_bot_assist_card_by_id(None, &card_id, cx);
+                        let msg = if self.active_lang_id().starts_with("zh") {
+                            format!("已保存到下载目录：{}", saved_path.display())
+                        } else {
+                            format!("Saved to Downloads: {}", saved_path.display())
+                        };
+                        self.show_non_chat_toast(msg, 2800, cx);
+                    }
+                    Err(err) => {
+                        self.show_non_chat_toast(err, 3200, cx);
+                    }
+                }
+                cx.notify();
+            }
+            BotAssistCardAction::ResolveDomainApproval {
+                card_id,
+                approval_id,
+                decision,
+            } => {
+                let effective_decision = self.stage.update(cx, |st, _| {
+                    st.try_resolve_domain_approval_guard(&card_id, decision)
+                });
+                let effective_decision = match effective_decision {
+                    Ok(d) => d,
+                    Err(guard_msg) => {
+                        self.schedule_domain_approval_guard_tick(cx);
+                        self.show_non_chat_toast(guard_msg, 1800, cx);
+                        return;
+                    }
+                };
+                let res = if let Some(ref host) = self.bot_browser.local_fabushi {
+                    host.resolve_browser_origin_approval(&approval_id, effective_decision.clone())
+                } else {
+                    Err("本地 Fabushi 代理未就绪".to_string())
+                };
+                match res {
+                    Ok(meta) => {
+                        let resolved_card = self
+                            .bot_browser
+                            .pending_domain_approvals
+                            .remove(&approval_id)
+                            .unwrap_or_else(|| {
+                                crate::views::stage::cards::BrowserDomainApprovalCard::new(
+                                    meta.approval_id,
+                                    meta.subagent_session_id,
+                                    meta.browser_session_id,
+                                    meta.origin,
+                                    meta.host,
+                                    meta.is_loopback,
+                                    meta.display_warning,
+                                )
+                            });
+                        self.finalize_resolved_domain_approval_ui(
+                            resolved_card,
+                            &effective_decision,
+                            true,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        self.show_non_chat_toast(err, 2800, cx);
+                    }
+                }
+            }
+            BotAssistCardAction::FillFromCredentialVault {
+                card_id,
+                session_id,
+                origin,
+            } => {
+                let is_zh = self.active_lang_id().starts_with("zh");
+                let Some(orch) = self.bot_browser.orchestrator.clone() else {
+                    self.show_non_chat_toast(
+                        if is_zh {
+                            "本地密码库尚未初始化，请先在右侧实时浏览器直接登录。"
+                        } else {
+                            "Local credential vault is not initialized yet."
+                        }
+                        .to_string(),
+                        2800,
+                        cx,
+                    );
+                    return;
+                };
+                let cid_u64 = self.resolve_bot_card_chat_id(&card_id, None, cx);
+                let sid_req = session_id.clone();
+                let origin_req = origin.clone();
+                let task_id_req = format!("vault_assist_{card_id}");
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    let result = runtime
+                        .spawn(async move {
+                            let creds = orch.vault().list_for_origin(&origin_req)?;
+                            let Some(meta) = creds.into_iter().next() else {
+                                return Err(BotBrowserError::CredentialNotFound(origin_req));
+                            };
+                            let selectors = bot_browser::cdp::LoginFormSelectors {
+                                username_selector: "input[type=\"email\"], input[type=\"text\"], input[name*=\"user\"], input[name*=\"email\"]".to_string(),
+                                password_selector: "input[type=\"password\"]".to_string(),
+                                totp_selector: Some("input[autocomplete=\"one-time-code\"], input[name*=\"otp\"], input[name*=\"code\"]".to_string()),
+                                submit_selector: Some("button[type=\"submit\"], input[type=\"submit\"]".to_string()),
+                            };
+                            orch.tool_vault_fill(
+                                &sid_req,
+                                &task_id_req,
+                                cid_u64.map(|c| c as i64),
+                                &meta.credential_id,
+                                selectors,
+                            )
+                            .await
+                        })
+                        .await;
+                    let _ = weak.update(app, |shell, cx| {
+                        let zh = shell.active_lang_id().starts_with("zh");
+                        match result {
+                            Ok(Ok(_)) => {
+                                shell.show_non_chat_toast(
+                                    if zh {
+                                        "已从本地零知识密码库安全填入凭据（请核对页面状态后点击继续执行）。"
+                                    } else {
+                                        "Credentials filled from local zero-knowledge vault."
+                                    }
+                                    .to_string(),
+                                    3000,
+                                    cx,
+                                );
+                            }
+                            Ok(Err(BotBrowserError::ApprovalRequired { .. })) => {
+                                shell.show_non_chat_toast(
+                                    if zh {
+                                        "请在安全确认卡中确认使用密码库凭据。"
+                                    } else {
+                                        "Please confirm credential reuse on the security card."
+                                    }
+                                    .to_string(),
+                                    2800,
+                                    cx,
+                                );
+                            }
+                            Ok(Err(err)) => {
+                                shell.show_non_chat_toast(
+                                    if zh {
+                                        format!("密码库填入未完成：{err}（请直接在右侧实时浏览器完成登录）")
+                                    } else {
+                                        format!("Vault fill skipped: {err}")
+                                    },
+                                    3200,
+                                    cx,
+                                );
+                            }
+                            Err(e) => {
+                                shell.show_non_chat_toast(
+                                    format!("Vault fill task error: {e}"),
+                                    2800,
+                                    cx,
+                                );
+                            }
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Schedules a 525ms wakeup so armed 500ms `InputGuard`s unlock automatically on screen.
+    fn schedule_domain_approval_guard_tick(&self, cx: &mut Context<Self>) {
+        let tokio_handle = self.client.runtime().handle().clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let (tx, rx) = futures::channel::oneshot::channel::<()>();
+            tokio_handle.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(
+                    bot_browser::engine::prompts::ACTIVATION_DELAY_MS + 25,
+                ))
+                .await;
+                let _ = tx.send(());
+            });
+            let _ = rx.await;
+            let _ = weak.update(app, |shell, cx| {
+                let ticked = shell.stage.update(cx, |st, st_cx| {
+                    let changed = st.tick_domain_approval_guards();
+                    if changed {
+                        st_cx.notify();
+                    }
+                    changed
+                });
+                shell.sync_side_browser_pane_from_workspace(cx);
+                if ticked {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Synchronizes all UI surfaces after a domain approval is resolved (either from the chat
+    /// timeline card or from the `BrowserWorkspace` top approval bar): removes pending state,
+    /// updates the chat timeline card to `Completed`/`Denied`, persists card state, and
+    /// idempotently persists `AllowAlways` rules.
+    fn finalize_resolved_domain_approval_ui(
+        &mut self,
+        mut resolved_card: crate::views::stage::cards::BrowserDomainApprovalCard,
+        decision: &gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision,
+        sync_workspace_bar: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let approval_id = resolved_card.approval_id.clone();
+        let card_id = resolved_card.card_id.clone();
+        self.bot_browser
+            .pending_domain_approvals
+            .remove(&approval_id);
+        if matches!(
+            decision,
+            gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision::AllowAlways
+        ) {
+            let _ = self.persist_allowed_browser_origin_rule(&resolved_card.origin, cx);
+        }
+        resolved_card.apply_decision(decision);
+        let cid_u64 = self.resolve_bot_card_chat_id(&card_id, None, cx);
+        self.stage.update(cx, |st, st_cx| {
+            st.update_bot_assist_card_status(
+                cid_u64,
+                &card_id,
+                resolved_card.status,
+                resolved_card.status_note.clone(),
+                None,
+                None,
+                None,
+            );
+            st_cx.notify();
+        });
+        self.persist_bot_assist_card_by_id(cid_u64, &card_id, cx);
+        if sync_workspace_bar {
+            if let Some(ref bw) = self.browser_workspace {
+                let aid = approval_id.clone();
+                bw.update(cx, |w, wcx| {
+                    w.clear_pending_domain_approval(Some(&aid), wcx);
+                });
+            }
+            self.sync_side_browser_pane_from_workspace(cx);
+            cx.notify();
+        }
+    }
+
+    /// Marks all active `BrowserSubagentActivity` cards belonging to `chat_id` as `Completed`
+    /// once the turn finishes (or terminates), synchronizing final sandbox downloads and updating
+    /// both the chat timeline and the right-side browser summary banner.
+    pub fn complete_browser_subagent_activity_cards_for_chat(
+        &mut self,
+        chat_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let matching_keys: Vec<String> = self
+            .bot_browser
+            .subagent_activity_cards
+            .iter()
+            .filter(|(_, card)| {
+                card.status != bot_browser::AssistCardStatus::Completed
+                    && self
+                        .bot_browser
+                        .card_locations
+                        .get(&card.card_id)
+                        .is_some_and(|&(cid, _)| cid == chat_id)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        if matching_keys.is_empty() {
+            return;
+        }
+        let is_zh = self.active_lang_id().starts_with("zh");
+        let ts = format_authoritative_timestamp(Some(chrono::Utc::now().timestamp_millis()));
+        let mut last_summary: Option<String> = None;
+        for key in matching_keys {
+            let Some(entry) = self.bot_browser.subagent_activity_cards.get_mut(&key) else {
+                continue;
+            };
+            if let Some(ref orch) = self.bot_browser.orchestrator {
+                if let Some(sb) = orch.session_sandbox(&entry.browser_session_id) {
+                    let dl = sb.downloads();
+                    if !dl.is_empty() {
+                        entry.sync_downloads(&dl);
+                    }
+                }
+            }
+            entry.mark_completed();
+            let snapshot = entry.clone();
+            let card_id = snapshot.card_id.clone();
+            last_summary = Some(snapshot.summary_line(is_zh));
+            let local_msg_id = self
+                .bot_browser
+                .allocate_local_msg_id(&card_id, chat_id);
+            self.stage.update(cx, |st, st_cx| {
+                st.upsert_subagent_card(
+                    chat_id,
+                    local_msg_id,
+                    crate::views::stage::cards::BotAssistCard::BrowserSubagentActivity(snapshot),
+                    ts.clone(),
+                );
+                st_cx.notify();
+            });
+            self.persist_bot_assist_card_by_id(Some(chat_id), &card_id, cx);
+        }
+        if let Some(summary) = last_summary {
+            if let Some(ref bw) = self.browser_workspace {
+                let s_clone = summary.clone();
+                bw.update(cx, |w, wcx| {
+                    w.set_subagent_step_summary(Some(s_clone), wcx);
+                });
+            }
+            self.bot_fusion.side_panel.state.browser.subagent_step_summary = Some(summary);
+        }
+    }
+
+    /// Handles a `HermesEvent::BrowserSubagentStep` event: updates the collapsible timeline
+    /// activity card, syncs isolated sandbox downloads, and auto-slides the right-side live
+    /// browser panel on first step when `auto_open_agent_pages == true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_browser_subagent_step_event(
+        &mut self,
+        chat_id: u64,
+        subagent_session_id: String,
+        browser_session_id: String,
+        step_index: usize,
+        operation: String,
+        target: Option<String>,
+        status: String,
+        screenshot_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_first_for_session = self
+            .bot_browser
+            .active_browser_subagent_sessions
+            .insert(browser_session_id.clone());
+        let mut allowed_screenshot_roots: Vec<PathBuf> = Vec::new();
+        if let Some(ref orch) = self.bot_browser.orchestrator {
+            if let Some(sb) = orch.session_sandbox(&browser_session_id) {
+                allowed_screenshot_roots.push(sb.root_dir().to_path_buf());
+            }
+            allowed_screenshot_roots.push(orch.config().data_dir.clone());
+        }
+        let mut shot_png: Vec<u8> = Vec::new();
+        if let Some(ref sp) = screenshot_path {
+            if let Ok(bytes) = crate::views::stage::cards::read_verified_subagent_screenshot(
+                Path::new(sp),
+                &allowed_screenshot_roots,
+            ) {
+                shot_png = bytes;
+            }
+        }
+        let sandbox_downloads = self
+            .bot_browser
+            .orchestrator
+            .as_ref()
+            .and_then(|o| o.session_sandbox(&browser_session_id))
+            .map(|sb| sb.downloads())
+            .unwrap_or_default();
+
+        let entry = self
+            .bot_browser
+            .subagent_activity_cards
+            .entry(subagent_session_id.clone())
+            .or_insert_with(|| {
+                crate::views::stage::cards::BrowserSubagentActivityCard::new(
+                    subagent_session_id.clone(),
+                    browser_session_id.clone(),
+                )
+            });
+        entry.browser_session_id = browser_session_id.clone();
+        entry.push_step(crate::views::stage::cards::BrowserSubagentStepItem {
+            step_index,
+            operation,
+            target: target.clone(),
+            status,
+            screenshot_path,
+        });
+        if !shot_png.is_empty() {
+            entry.latest_screenshot_png = shot_png;
+        }
+        if !sandbox_downloads.is_empty() {
+            entry.sync_downloads(&sandbox_downloads);
+        }
+        let card_snapshot = entry.clone();
+        let card_id = card_snapshot.card_id.clone();
+        let summary_line = card_snapshot.summary_line(self.active_lang_id().starts_with("zh"));
+        let local_msg_id = self
+            .bot_browser
+            .allocate_local_msg_id(&card_id, chat_id);
+        let ts = format_authoritative_timestamp(Some(chrono::Utc::now().timestamp_millis()));
+        self.stage.update(cx, |st, st_cx| {
+            st.upsert_subagent_card(
+                chat_id,
+                local_msg_id,
+                crate::views::stage::cards::BotAssistCard::BrowserSubagentActivity(card_snapshot),
+                ts,
+            );
+            st_cx.notify();
+        });
+        self.persist_bot_assist_card_by_id(Some(chat_id), &card_id, cx);
+
+        if let Some(ref bw) = self.browser_workspace {
+            let sum_clone = summary_line.clone();
+            bw.update(cx, |w, wcx| {
+                w.set_subagent_step_summary(Some(sum_clone), wcx);
+            });
+        }
+        self.bot_fusion.side_panel.state.browser.subagent_step_summary = Some(summary_line);
+
+        if (is_first_for_session || step_index == 0)
+            && self.preferences.browser.auto_open_agent_pages
+            && self.active_panel == ActiveWorkspacePanel::Chats
+        {
+            let target_url = target
+                .as_deref()
+                .filter(|t| t.starts_with("http://") || t.starts_with("https://"));
+            self.open_browser_live_preview_in_side_panel(Some(&browser_session_id), target_url, cx);
+        } else {
+            self.sync_side_browser_pane_from_workspace(cx);
+            cx.notify();
+        }
+    }
+
+    /// Idempotent handler for both `HermesEvent::BrowserDomainApprovalRequired` and
+    /// `BrowserAutomationEvent::DomainApprovalRequested`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_browser_domain_approval_requested(
+        &mut self,
+        chat_id_opt: Option<u64>,
+        approval_id: String,
+        subagent_session_id: Option<String>,
+        browser_session_id: String,
+        origin: String,
+        host: String,
+        is_loopback: bool,
+        display_warning: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if subagent_session_id.is_some() {
+            self.bot_browser
+                .active_browser_subagent_sessions
+                .insert(browser_session_id.clone());
+        }
+        let already_pending = self
+            .bot_browser
+            .pending_domain_approvals
+            .contains_key(&approval_id);
+        let card = crate::views::stage::cards::BrowserDomainApprovalCard::new(
+            approval_id.clone(),
+            subagent_session_id,
+            browser_session_id.clone(),
+            origin.clone(),
+            host.clone(),
+            is_loopback,
+            display_warning.clone(),
+        );
+        self.bot_browser
+            .pending_domain_approvals
+            .insert(approval_id.clone(), card.clone());
+
+        let resolved_chat_id = chat_id_opt
+            .or_else(|| Self::extract_chat_id_from_browser_session_id(&browser_session_id))
+            .or_else(|| {
+                resolve_active_target_chat_id(
+                    self.stage.read(cx).active_chat_id,
+                    self.sidebar.read(cx).active_chat_id,
+                )
+            });
+        if let Some(chat_id) = resolved_chat_id {
+            let card_id = card.card_id.clone();
+            let local_msg_id = self
+                .bot_browser
+                .allocate_local_msg_id(&card_id, chat_id);
+            let ts = format_authoritative_timestamp(Some(card.created_at_ms));
+            self.stage.update(cx, |st, st_cx| {
+                st.upsert_subagent_card(
+                    chat_id,
+                    local_msg_id,
+                    crate::views::stage::cards::BotAssistCard::BrowserDomainApproval(card.clone()),
+                    ts,
+                );
+                st_cx.notify();
+            });
+            self.persist_bot_assist_card_by_id(Some(chat_id), &card_id, cx);
+        }
+
+        let bw = self.ensure_browser_workspace_background(cx);
+        let card_for_bw = card.clone();
+        bw.update(cx, |w, wcx| {
+            w.set_pending_domain_approval(card_for_bw, wcx);
+        });
+
+        if !already_pending {
+            // Schedule a 525ms wakeup so the 500ms InputGuard unlocks automatically on screen.
+            self.schedule_domain_approval_guard_tick(cx);
+        }
+
+        if self.preferences.browser.auto_open_agent_pages
+            && self.active_panel == ActiveWorkspacePanel::Chats
+        {
+            self.open_browser_live_preview_in_side_panel(
+                Some(&browser_session_id),
+                Some(&origin),
+                cx,
+            );
+        } else {
+            self.sync_side_browser_pane_from_workspace(cx);
+            cx.notify();
+        }
+    }
+
+    /// Handles a structured `HermesEvent::BrowserTakeoverRequired` (or converged legacy card):
+    /// updates timeline takeover card with structured `TakeoverReason`, highlights top bar in
+    /// `BrowserWorkspace` / `SideBrowserPaneState`, and auto-slides right-side browser panel.
+    pub fn handle_browser_structured_takeover_requested(
+        &mut self,
+        chat_id_opt: Option<u64>,
+        subagent_session_id: Option<String>,
+        browser_session_id: String,
+        reason: bot_browser::TakeoverReason,
+        cx: &mut Context<Self>,
+    ) {
+        if subagent_session_id.is_some() {
+            self.bot_browser
+                .active_browser_subagent_sessions
+                .insert(browser_session_id.clone());
+        }
+        self.bot_browser
+            .active_takeover_reasons
+            .insert(browser_session_id.clone(), reason.clone());
+        let is_zh = self.active_lang_id().starts_with("zh");
+        let spec = crate::views::stage::cards::takeover_banner_spec(&reason, is_zh);
+        let origin_str = reason.origin().to_string();
+
+        let bw = self.ensure_browser_workspace_background(cx);
+        let reason_bw = reason.clone();
+        bw.update(cx, |w, wcx| {
+            w.set_active_takeover_reason(Some(reason_bw), wcx);
+        });
+
+        let resolved_chat_id = chat_id_opt
+            .or_else(|| Self::extract_chat_id_from_browser_session_id(&browser_session_id))
+            .or_else(|| {
+                resolve_active_target_chat_id(
+                    self.stage.read(cx).active_chat_id,
+                    self.sidebar.read(cx).active_chat_id,
+                )
+            });
+        if let Some(chat_id) = resolved_chat_id {
+            let card_id = self
+                .stage
+                .read(cx)
+                .next_browser_live_card_id_for_session(chat_id, &browser_session_id);
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let payload = AssistCardPayload::BrowserLivePreview {
+                card_id: card_id.clone(),
+                task_id: browser_session_id.clone(),
+                session_id: browser_session_id.clone(),
+                chat_id: Some(chat_id as i64),
+                origin: origin_str.clone(),
+                target_url: origin_str.clone(),
+                page_title: spec.title.clone(),
+                status_label: spec.badge_label.clone(),
+                reason: Some(spec.guidance.clone()),
+                png_bytes: Vec::new(),
+                status: AssistCardStatus::AwaitingUser,
+                status_note: None,
+                created_at_ms: now_ms,
+            };
+            let local_msg_id = self
+                .bot_browser
+                .allocate_local_msg_id(&card_id, chat_id);
+            let ts = format_authoritative_timestamp(Some(now_ms));
+            self.stage.update(cx, |st, st_cx| {
+                st.upsert_bot_assist_card_with_takeover_reason(
+                    chat_id,
+                    local_msg_id,
+                    payload,
+                    Some(reason.clone()),
+                    ts,
+                );
+                st_cx.notify();
+            });
+            self.persist_bot_assist_card_by_id(Some(chat_id), &card_id, cx);
+        }
+
+        if self.preferences.browser.auto_open_agent_pages
+            && self.active_panel == ActiveWorkspacePanel::Chats
+        {
+            let url_opt = (!origin_str.trim().is_empty()).then_some(origin_str.as_str());
+            self.open_browser_live_preview_in_side_panel(Some(&browser_session_id), url_opt, cx);
+        } else {
+            self.sync_side_browser_pane_from_workspace(cx);
+            cx.notify();
         }
     }
 
@@ -8527,6 +9536,17 @@ impl AppShell {
 
         let final_cid =
             cid_u64.or_else(|| Self::extract_chat_id_from_browser_session_id(&effective_sid));
+
+        if !effective_sid.is_empty() {
+            self.bot_browser
+                .active_takeover_reasons
+                .remove(&effective_sid);
+        }
+        if let Some(ref bw) = self.browser_workspace {
+            bw.update(cx, |w, wcx| {
+                w.set_active_takeover_reason(None, wcx);
+            });
+        }
 
         // 1. Resume in-memory BrowserControlGate (if present) and record whether a live waiter woke.
         let mut woke_active_waiter = pre_resumed_waiter.unwrap_or(false);
@@ -8906,9 +9926,39 @@ impl AppShell {
         let Some(bw) = self.browser_workspace.clone() else {
             return;
         };
+        let resolved_from_bar = bw.update(cx, |w, _| w.drain_resolved_domain_approvals());
+        for (card, decision) in resolved_from_bar {
+            self.finalize_resolved_domain_approval_ui(card, &decision, false, cx);
+        }
         let is_zh = self.active_lang_id().starts_with("zh");
-        let (tabs, active_id, url_input, inspector_snap) = {
+        let (
+            tabs,
+            active_id,
+            url_input,
+            inspector_snap,
+            pending_apr_banner,
+            active_takeover_reason,
+            subagent_step_summary,
+        ) = {
             let r = bw.read(cx);
+            let pending_apr_banner = r.pending_domain_approval.as_ref().map(|apr| {
+                // Fail-closed: missing InputGuard keeps top-bar buttons locked.
+                let armed_unlocked = r
+                    .pending_domain_approval_guard
+                    .as_ref()
+                    .map(|g| g.is_unlocked(std::time::Instant::now()))
+                    .unwrap_or(false);
+                crate::views::openbot::side_panel::SideBrowserDomainApprovalBanner {
+                    approval_id: apr.approval_id.clone(),
+                    origin: apr.origin.clone(),
+                    host: apr.host.clone(),
+                    is_loopback: apr.is_loopback,
+                    display_warning: apr.display_warning.clone(),
+                    armed_unlocked,
+                }
+            });
+            let active_takeover_reason = r.active_takeover_reason.clone();
+            let subagent_step_summary = r.subagent_step_summary.clone();
             let tabs: Vec<crate::views::openbot::side_panel::SideBrowserTab> = r
                 .session
                 .tabs
@@ -8999,11 +10049,34 @@ impl AppShell {
                 tabs: insp_tabs,
                 preview_image,
             };
-            (tabs, r.session.active_tab_id.clone(), r.url_input.clone(), snap)
+            (
+                tabs,
+                r.session.active_tab_id.clone(),
+                r.url_input.clone(),
+                snap,
+                pending_apr_banner,
+                active_takeover_reason,
+                subagent_step_summary,
+            )
         };
         self.bot_fusion.side_panel.state.browser.tabs = tabs;
         self.bot_fusion.side_panel.state.browser.active_tab_id = active_id;
         self.bot_fusion.side_panel.state.browser.address_input = url_input;
+        self.bot_fusion
+            .side_panel
+            .state
+            .browser
+            .pending_domain_approval = pending_apr_banner;
+        self.bot_fusion
+            .side_panel
+            .state
+            .browser
+            .active_takeover_reason = active_takeover_reason;
+        self.bot_fusion
+            .side_panel
+            .state
+            .browser
+            .subagent_step_summary = subagent_step_summary;
         self.inspector.update(cx, |insp, icx| {
             insp.sync_browser_snapshot(inspector_snap, icx);
         });
@@ -9022,10 +10095,9 @@ impl AppShell {
         if let Some(existing) = self.browser_workspace.clone() {
             return existing;
         }
-        let data_dir = match self.session_sync.user_id {
-            Some(uid) => user_bot_browser_dir(&self.preferences_dir, uid),
-            None => self.preferences_dir.join("bot_browser"),
-        };
+        let harness = self.ensure_fabushi_harness();
+        let data_dir = harness.bot_browser_dir(self.session_sync.user_id);
+        harness.record_runtime_component("browser_workspace", &data_dir);
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id().to_string();
         let shared_fabushi = Arc::clone(&self.bot_browser.shared_local_fabushi);
@@ -9364,11 +10436,10 @@ impl AppShell {
     /// The ~150-300 MB CEF 156 engine binary lives once under `<app_root_dir>/global/browser-engine`
     /// while cookies, history, zoom, and site permissions remain strictly isolated per account.
     pub fn ensure_cef_host(&mut self) -> Arc<bot_browser::engine::CefEngineHost> {
-        let data_dir = match self.session_sync.user_id {
-            Some(uid) => user_bot_browser_dir(&self.preferences_dir, uid),
-            None => self.preferences_dir.join("bot_browser"),
-        };
-        let shared_engine_root = self.app_root_dir.join("global").join("browser-engine");
+        let harness = self.ensure_fabushi_harness();
+        let data_dir = harness.bot_browser_dir(self.session_sync.user_id);
+        let shared_engine_root = harness.shared_browser_engine_root();
+        harness.record_runtime_component("cef_engine", &shared_engine_root);
         let host = self
             .bot_browser
             .cef_host
@@ -9426,6 +10497,21 @@ impl AppShell {
         if !host.is_connected() {
             self.bot_browser.browser_cookie_count = None;
         }
+        let mut available_models: Vec<String> = Vec::new();
+        for item in &self.magpie_local.discovered_items {
+            if let Some(ref def_m) = item.account.default_model {
+                let m = def_m.trim();
+                if !m.is_empty() && !available_models.iter().any(|x| x == m) {
+                    available_models.push(m.to_string());
+                }
+            }
+            for m_raw in &item.available_models {
+                let m = m_raw.trim();
+                if !m.is_empty() && !available_models.iter().any(|x| x == m) {
+                    available_models.push(m.to_string());
+                }
+            }
+        }
         let snap = crate::views::settings::sections::BrowserSettingsSnapshot {
             diagnostics: Some(diagnostics),
             detected_browsers: self.bot_browser.browser_detected_sources.clone(),
@@ -9433,6 +10519,7 @@ impl AppShell {
             cookie_count: self.bot_browser.browser_cookie_count,
             status_notice: self.bot_browser.browser_settings_notice.clone(),
             busy_label: self.bot_browser.browser_settings_busy.clone(),
+            available_models,
         };
         self.settings_router.update(cx, |router, rcx| {
             router.sync_browser_snapshot(snap, rcx);
@@ -9553,6 +10640,7 @@ impl AppShell {
                     &next.default_search_engine,
                 ));
                 host.set_share_sign_ins(next.share_signins_with_remote);
+                self.sync_browser_subagent_preferences_to_active_host();
                 self.sync_browser_settings_view(cx);
             }
             SettingsBrowserEvent::DownloadOrStartEngine => {

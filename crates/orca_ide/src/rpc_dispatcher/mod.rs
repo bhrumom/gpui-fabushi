@@ -70,6 +70,37 @@ pub struct RegisteredWorktreePort {
     pub hostname: String,
 }
 
+/// Live snapshot returned by an attached [`BrowserRuntimeBridge`] (e.g. `bot-browser`).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct BrowserBridgeSnapshot {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub interactive_refs: Vec<serde_json::Value>,
+}
+
+/// Live navigation outcome returned by an attached [`BrowserRuntimeBridge`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BrowserBridgeNavOutcome {
+    pub final_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub navigated: bool,
+}
+
+/// Pluggable live browser runtime bridge (e.g. backed by `bot-browser`) used by
+/// `browser.navigate` and `browser.snapshot` so RPC handlers never fabricate hardcoded
+/// interactive refs or silently claim navigation success when unattached.
+pub trait BrowserRuntimeBridge: Send + Sync {
+    fn navigate(&self, tab_id: &str, url: &str) -> Result<BrowserBridgeNavOutcome>;
+    fn snapshot(&self, tab_id: &str, interactive_refs: bool) -> Result<BrowserBridgeSnapshot>;
+}
+
 /// Per-tab browser session state (Design Mode, viewport preset/dimensions, last capture).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BrowserTabSessionState {
@@ -136,6 +167,8 @@ pub struct RpcSubsystemHandles {
     pub snapshot_writers: Arc<Mutex<BTreeMap<PathBuf, Arc<AtomicSnapshotWriter>>>>,
     pub browser_tabs: Arc<RwLock<BTreeMap<String, BrowserTabSessionState>>>,
     pub browser_profiles: Arc<RwLock<BTreeMap<String, String>>>,
+    pub browser_bridge: RwLock<Option<Arc<dyn BrowserRuntimeBridge>>>,
+    pub browser_host_facts: Arc<fabushi_harness::browser_facts::HostFactsCollector>,
     pub secrets: Arc<ProtectedSecretPersistence>,
     pub closed_tab_tombstones: Arc<RwLock<BTreeMap<String, i64>>>,
     pub bots: Option<Arc<OrcaBotsFacade>>,

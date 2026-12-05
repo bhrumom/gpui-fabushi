@@ -143,6 +143,10 @@ impl CdpTransport for StatefulMockTransport {
                 }
             }
             "Page.reload" => Ok(json!({})),
+            "Page.getFrameTree" => {
+                let (_, url, _) = &st.history[st.history_idx];
+                Ok(json!({ "frameTree": { "frame": { "url": url } } }))
+            }
             "Runtime.evaluate" => {
                 let expr = params
                     .get("expression")
@@ -586,12 +590,19 @@ async fn ws_cdp_backend_connects_over_local_loopback_and_locator_priority_works(
                 Ok((stream, _)) = ws_listener.accept() => {
                     tokio::spawn(async move {
                         let Ok(mut ws) = accept_async(stream).await else { return; };
+                        let mut current_url = String::from("about:blank");
                         while let Some(Ok(Message::Text(txt))) = ws.next().await {
                             let Ok(req) = serde_json::from_str::<Value>(&txt) else { continue; };
                             let id = req.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
                             let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
                             let result = match method {
-                                "Page.navigate" => json!({ "frameId": "main" }),
+                                "Page.navigate" => {
+                                    if let Some(u) = req.get("params").and_then(|p| p.get("url")).and_then(|v| v.as_str()) {
+                                        current_url = u.to_string();
+                                    }
+                                    json!({ "frameId": "main" })
+                                }
+                                "Page.getFrameTree" => json!({ "frameTree": { "frame": { "url": current_url } } }),
                                 "Runtime.evaluate" => json!({ "result": { "value": "complete" } }),
                                 _ => json!({}),
                             };
@@ -669,10 +680,14 @@ async fn orchestrator_ensure_session_backend_and_cookie_roundtrip() {
     assert_eq!(exported[0].name, "session_id");
     assert_eq!(exported[0].value, "init_secret_cookie");
 
-    // Ensure CdpBridge::send_guarded_command is directly usable too.
+    // Ensure CdpBridge::send_guarded_command enforces strict 22-method policy allowlist.
     let bridge = CdpBridge::new(Arc::clone(b1.bridge().transport()));
-    let res = bridge
+    let denied = bridge
         .send_guarded_command("Page.reload", json!({ "ignoreCache": true }))
+        .await;
+    assert!(matches!(denied, Err(BotBrowserError::PermissionDenied(_))));
+    let res = bridge
+        .send_guarded_command("Page.getFrameTree", json!({}))
         .await;
     assert!(res.is_ok());
 
@@ -699,6 +714,7 @@ async fn ws_cdp_browser_url_with_uuid_attaches_target_and_sends_session_id() {
                     let reqs = Arc::clone(&recorded_srv);
                     tokio::spawn(async move {
                         let Ok(mut ws) = accept_async(stream).await else { return; };
+                        let mut current_url = String::from("about:blank");
                         while let Some(Ok(Message::Text(txt))) = ws.next().await {
                             let Ok(req) = serde_json::from_str::<Value>(&txt) else { continue; };
                             reqs.lock().await.push(req.clone());
@@ -722,9 +738,19 @@ async fn ws_cdp_browser_url_with_uuid_attaches_target_and_sends_session_id() {
                                 }),
                                 "Page.navigate" => {
                                     if session_id == Some("attached-sess-99") {
+                                        if let Some(u) = req.get("params").and_then(|p| p.get("url")).and_then(|v| v.as_str()) {
+                                            current_url = u.to_string();
+                                        }
                                         json!({ "id": id, "result": { "frameId": "main" } })
                                     } else {
                                         json!({ "id": id, "error": { "code": -32601, "message": "'Page.navigate' wasn't found" } })
+                                    }
+                                }
+                                "Page.getFrameTree" => {
+                                    if session_id == Some("attached-sess-99") {
+                                        json!({ "id": id, "result": { "frameTree": { "frame": { "url": current_url } } } })
+                                    } else {
+                                        json!({ "id": id, "error": { "code": -32601, "message": "'Page.getFrameTree' wasn't found" } })
                                     }
                                 }
                                 "Runtime.evaluate" => {
@@ -1183,12 +1209,12 @@ async fn page_navigate_error_text_and_chrome_error_url_are_rejected_while_downlo
         async fn send_command(&self, method: &str, _params: Value) -> Result<Value, BotBrowserError> {
             match method {
                 "Page.navigate" => Ok(self.nav_result.clone()),
+                "Page.getFrameTree" => Ok(json!({
+                    "frameTree": { "frame": { "url": self.eval_url } }
+                })),
                 "Runtime.evaluate" => Ok(json!({
                     "result": {
-                        "value": json!({
-                            "url": self.eval_url,
-                            "title": "Page Title"
-                        }).to_string()
+                        "value": "Page Title"
                     }
                 })),
                 _ => Ok(json!({})),
@@ -1199,18 +1225,32 @@ async fn page_navigate_error_text_and_chrome_error_url_are_rejected_while_downlo
         }
     }
 
-    // 1. errorText: "net::ERR_CONNECTION_REFUSED" -> CdpBridge::navigate & CdpBrowserBackend::navigate return Err
+    // 1. Default CdpBridge::navigate blocks loopback; explicit loopback policy passes through
+    //    to Chromium and surfaces `net::ERR_CONNECTION_REFUSED` from both bridge and backend.
     let refused_transport = Arc::new(NavResponseTransport {
         nav_result: json!({ "frameId": "main", "errorText": "net::ERR_CONNECTION_REFUSED" }),
         eval_url: "chrome-error://chromewebdata/".into(),
     });
+    let loopback_policy = browser_policy::OriginPolicyConfig {
+        allow_loopback_dev: true,
+        loopback_allowed_ports: vec![1],
+        ..Default::default()
+    };
     let bridge = CdpBridge::new(refused_transport.clone());
-    let bridge_err = bridge.navigate("http://127.0.0.1:1/").await.unwrap_err();
+    assert!(matches!(
+        bridge.navigate("http://127.0.0.1:1/").await,
+        Err(BotBrowserError::OriginDenied { .. })
+    ));
+    let bridge_err = bridge
+        .navigate_with_policy("http://127.0.0.1:1/", &loopback_policy, &[])
+        .await
+        .unwrap_err();
     assert!(
         matches!(bridge_err, BotBrowserError::Cdp(ref msg) if msg.contains("net::ERR_CONNECTION_REFUSED")),
         "expected Cdp errorText error from bridge, got {bridge_err:?}"
     );
-    let backend_refused = CdpBrowserBackend::new_mock(refused_transport);
+    let backend_refused =
+        CdpBrowserBackend::new_mock(refused_transport).with_origin_policy(loopback_policy);
     let backend_err = backend_refused.navigate("http://127.0.0.1:1/").await.unwrap_err();
     assert!(
         matches!(backend_err, BotBrowserError::Cdp(ref msg) if msg.contains("net::ERR_CONNECTION_REFUSED")),

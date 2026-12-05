@@ -2,7 +2,7 @@
 //! approval routing, git checkpoints, SQLite WAL state, and shutdown lifecycle.
 
 use crate::driver::{
-    DriverContext, DriverTurnRequest, execute_driver_turn,
+    DriverContext, DriverTimeouts, DriverTurnRequest, execute_driver_turn,
 };
 use crate::git::checkpoint::{
     DEFAULT_MAX_PATCH_BYTES, capture_checkpoint, current_branch, diff_checkpoints, is_git_repo,
@@ -72,9 +72,18 @@ pub struct LocalCodingHostRuntime {
 }
 
 impl LocalCodingHostRuntime {
-    /// Initializes persistent SQLite WAL storage and worktree container directory.
+    /// Initializes persistent SQLite WAL storage and worktree container directory,
+    /// recovering any leftover `running`/`in_progress` turn receipts from a previous crash.
     pub fn new(config: CodingHostRuntimeConfig) -> Result<Self, String> {
         let store = Arc::new(CodingStore::open(&config.db_path)?);
+        let recovered = store.recover_interrupted_turn_receipts(config.owner_user_id)?;
+        if recovered > 0 {
+            tracing::warn!(
+                owner_user_id = config.owner_user_id,
+                recovered_receipts = recovered,
+                "recovered leftover in-progress turn receipt(s) as interrupted on startup"
+            );
+        }
         if !config.worktrees_root.as_os_str().is_empty() {
             std::fs::create_dir_all(&config.worktrees_root).map_err(|e| {
                 format!(
@@ -446,26 +455,56 @@ impl LocalCodingHostRuntime {
             CodingControlAction::SetWorkspace { .. }
                 | CodingControlAction::RollbackCheckpoint { .. }
                 | CodingControlAction::CommitAndPr { .. }
+                | CodingControlAction::ResetSession
         ) || matches!(
             &action,
             CodingControlAction::WorktreeOp { op, .. }
-                if matches!(
+                if !matches!(
                     op.trim().to_ascii_lowercase().as_str(),
-                    "remove" | "clean" | "delete" | "force_remove"
+                    "list" | "status"
                 )
         );
+        let is_mutating_thread_meta = matches!(
+            action,
+            CodingControlAction::SetModel { .. } | CodingControlAction::SetPermissionMode { .. }
+        );
 
-        if is_mutating_workspace && self.inner.has_active_turn_on_thread(key) {
-            return control_err(
-                req_id,
-                "A coding turn is currently active on this thread. Run `/stop` first before modifying the workspace or rolling back.",
-            );
-        }
+        // Acquire per-thread mutex BEFORE checking active turns and hold it across the entire
+        // mutation to close the check-then-act TOCTOU window between `StartTurn` workers and
+        // workspace/thread control actions.
+        let thread_mutex = self.inner.thread_mutex(key);
+        let _thread_guard = if is_mutating_workspace {
+            let Ok(guard) = thread_mutex.try_lock() else {
+                return control_err(
+                    req_id,
+                    "A coding turn is currently active on this thread. Run `/stop` first before modifying the workspace or rolling back.",
+                );
+            };
+            if self.inner.has_active_turn_on_thread(key) {
+                return control_err(
+                    req_id,
+                    "A coding turn is currently active on this thread. Run `/stop` first before modifying the workspace or rolling back.",
+                );
+            }
+            Some(guard)
+        } else if is_mutating_thread_meta {
+            Some(thread_mutex.lock().await)
+        } else {
+            None
+        };
 
         match action {
             CodingControlAction::SetWorkspace { path } => {
-                let canonical = match tokio::task::spawn_blocking(move || validate_workspace_dir(&path)).await {
-                    Ok(Ok(p)) => p,
+                let (canonical, branch_name) = match tokio::task::spawn_blocking(move || {
+                    let canonical = validate_workspace_dir(&path)?;
+                    let branch = is_git_repo(&canonical)
+                        .then(|| current_branch(&canonical))
+                        .flatten();
+                    Ok::<(PathBuf, Option<String>), String>((canonical, branch))
+                })
+                .await
+                {
+                    Ok(Ok(pair)) => pair,
                     Ok(Err(e)) => return control_err(req_id, e),
                     Err(e) => return control_err(req_id, format!("workspace validation panicked: {e}")),
                 };
@@ -473,7 +512,7 @@ impl LocalCodingHostRuntime {
                 let mut rec = self.inner.load_or_init_thread(key, is_forum_topic, &config, &canonical_str);
                 rec.workspace_path = canonical_str.clone();
                 rec.worktree_path = None;
-                rec.branch_name = is_git_repo(&canonical).then(|| current_branch(&canonical)).flatten();
+                rec.branch_name = branch_name;
                 rec.provider_session_id = None;
                 rec.updated_at_ms = now_ms();
                 if let Err(e) = self.inner.store.upsert_thread(&rec) {
@@ -500,11 +539,19 @@ impl LocalCodingHostRuntime {
                     &config,
                     &config.workspace_path,
                 );
-                let base_ws = match validate_workspace_dir(&rec.workspace_path) {
-                    Ok(p) => p,
-                    Err(e) => return control_err(req_id, e),
+                let raw_ws = rec.workspace_path.clone();
+                let (base_ws, repo_root_opt) = match tokio::task::spawn_blocking(move || {
+                    let base_ws = validate_workspace_dir(&raw_ws)?;
+                    let repo_root = git_repo_root(&base_ws);
+                    Ok::<(PathBuf, Option<PathBuf>), String>((base_ws, repo_root))
+                })
+                .await
+                {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(e)) => return control_err(req_id, e),
+                    Err(e) => return control_err(req_id, format!("workspace lookup failed: {e}")),
                 };
-                let Some(repo_root) = git_repo_root(&base_ws) else {
+                let Some(repo_root) = repo_root_opt else {
                     return control_err(
                         req_id,
                         format!("Workspace `{}` is not a git repository.", base_ws.display()),
@@ -564,16 +611,26 @@ impl LocalCodingHostRuntime {
                     }
                     "off" | "disable" => {
                         let prev_wt = rec.worktree_path.take();
-                        let mut note = String::new();
-                        if let Some(ref wt_str) = prev_wt {
-                            let wt_p = PathBuf::from(wt_str);
-                            let rr = repo_root.clone();
-                            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || remove_worktree(&rr, &wt_p, false)).await {
-                                note = format!(" (kept existing dirty worktree `{wt_str}`: {err})");
+                        let rr = repo_root.clone();
+                        let base_for_branch = base_ws.clone();
+                        let (note, base_branch) = match tokio::task::spawn_blocking(move || {
+                            let mut note = String::new();
+                            if let Some(ref wt_str) = prev_wt {
+                                let wt_p = PathBuf::from(wt_str);
+                                if let Err(err) = remove_worktree(&rr, &wt_p, false) {
+                                    note = format!(" (kept existing dirty worktree `{wt_str}`: {err})");
+                                }
                             }
-                        }
+                            let br = current_branch(&base_for_branch);
+                            (note, br)
+                        })
+                        .await
+                        {
+                            Ok(pair) => pair,
+                            Err(e) => return control_err(req_id, format!("worktree disable failed: {e}")),
+                        };
                         rec.use_worktree = false;
-                        rec.branch_name = current_branch(&base_ws);
+                        rec.branch_name = base_branch;
                         rec.updated_at_ms = now_ms();
                         if let Err(e) = self.inner.store.upsert_thread(&rec) {
                             return control_err(req_id, e);
@@ -596,14 +653,20 @@ impl LocalCodingHostRuntime {
                         };
                         let wt_p = PathBuf::from(&wt_str);
                         let rr = repo_root.clone();
-                        match tokio::task::spawn_blocking(move || remove_worktree(&rr, &wt_p, force)).await {
-                            Ok(Ok(())) => {}
+                        let base_for_branch = base_ws.clone();
+                        let base_branch = match tokio::task::spawn_blocking(move || {
+                            remove_worktree(&rr, &wt_p, force)?;
+                            Ok::<Option<String>, String>(current_branch(&base_for_branch))
+                        })
+                        .await
+                        {
+                            Ok(Ok(br)) => br,
                             Ok(Err(e)) => return control_err(req_id, e),
                             Err(e) => return control_err(req_id, format!("worktree removal failed: {e}")),
-                        }
+                        };
                         rec.use_worktree = false;
                         rec.worktree_path = None;
-                        rec.branch_name = current_branch(&base_ws);
+                        rec.branch_name = base_branch;
                         rec.updated_at_ms = now_ms();
                         if let Err(e) = self.inner.store.upsert_thread(&rec) {
                             return control_err(req_id, e);
@@ -630,12 +693,6 @@ impl LocalCodingHostRuntime {
                     return control_ok(req_id, "No coding turns recorded for this thread yet.");
                 };
                 let cwd = resolve_effective_cwd_readonly(&rec, &config.workspace_path);
-                if !is_git_repo(&cwd) {
-                    return control_err(
-                        req_id,
-                        format!("Workspace `{}` is not a git repository.", cwd.display()),
-                    );
-                }
                 let cp = match self.inner.store.get_checkpoint(
                     self.inner.config.owner_user_id,
                     &rec.thread_id,
@@ -643,6 +700,16 @@ impl LocalCodingHostRuntime {
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => {
+                        let cwd_check = cwd.clone();
+                        let is_repo = tokio::task::spawn_blocking(move || is_git_repo(&cwd_check))
+                            .await
+                            .unwrap_or(false);
+                        if !is_repo {
+                            return control_err(
+                                req_id,
+                                format!("Workspace `{}` is not a git repository.", cwd.display()),
+                            );
+                        }
                         return control_ok(req_id, "No checkpoint recorded for the requested turn.");
                     }
                     Err(e) => return control_err(req_id, e),
@@ -651,6 +718,12 @@ impl LocalCodingHostRuntime {
                 let before = cp.before_ref.clone();
                 let after = cp.after_ref.clone();
                 let res = tokio::task::spawn_blocking(move || {
+                    if !is_git_repo(&cwd_clone) {
+                        return Err(format!(
+                            "Workspace `{}` is not a git repository.",
+                            cwd_clone.display()
+                        ));
+                    }
                     diff_checkpoints(&cwd_clone, &before, &after, DEFAULT_MAX_PATCH_BYTES)
                 })
                 .await;
@@ -681,24 +754,40 @@ impl LocalCodingHostRuntime {
                     return control_err(req_id, "No coding turns recorded for this thread yet.");
                 };
                 let cwd = resolve_effective_cwd_readonly(&rec, &config.workspace_path);
-                if !is_git_repo(&cwd) {
-                    return control_err(
-                        req_id,
-                        format!("Workspace `{}` is not a git repository.", cwd.display()),
-                    );
-                }
                 let cp = match self.inner.store.get_checkpoint(
                     self.inner.config.owner_user_id,
                     &rec.thread_id,
                     turn_idx,
                 ) {
                     Ok(Some(c)) => c,
-                    Ok(None) => return control_err(req_id, "Requested checkpoint turn was not found."),
+                    Ok(None) => {
+                        let cwd_check = cwd.clone();
+                        let is_repo = tokio::task::spawn_blocking(move || is_git_repo(&cwd_check))
+                            .await
+                            .unwrap_or(false);
+                        if !is_repo {
+                            return control_err(
+                                req_id,
+                                format!("Workspace `{}` is not a git repository.", cwd.display()),
+                            );
+                        }
+                        return control_err(req_id, "Requested checkpoint turn was not found.");
+                    }
                     Err(e) => return control_err(req_id, e),
                 };
                 let target_ref = cp.before_ref.clone();
                 let cwd_clone = cwd.clone();
-                match tokio::task::spawn_blocking(move || restore_checkpoint(&cwd_clone, &target_ref)).await {
+                match tokio::task::spawn_blocking(move || {
+                    if !is_git_repo(&cwd_clone) {
+                        return Err(format!(
+                            "Workspace `{}` is not a git repository.",
+                            cwd_clone.display()
+                        ));
+                    }
+                    restore_checkpoint(&cwd_clone, &target_ref)
+                })
+                .await
+                {
                     Ok(Ok(())) => control_ok(
                         req_id,
                         format!(
@@ -788,10 +877,16 @@ impl LocalCodingHostRuntime {
                 let rec = self.inner.load_reconciled_thread(key, is_forum_topic, &config);
                 let cwd = match rec.as_ref() {
                     Some(r) => resolve_effective_cwd_readonly(r, &config.workspace_path),
-                    None => match validate_workspace_dir(&config.workspace_path) {
-                        Ok(p) => p,
-                        Err(e) => return control_err(req_id, e),
-                    },
+                    None => {
+                        let raw_ws = config.workspace_path.clone();
+                        match tokio::task::spawn_blocking(move || validate_workspace_dir(&raw_ws))
+                            .await
+                        {
+                            Ok(Ok(p)) => p,
+                            Ok(Err(e)) => return control_err(req_id, e),
+                            Err(e) => return control_err(req_id, format!("workspace validation panicked: {e}")),
+                        }
+                    }
                 };
                 match commit_and_pr(&cwd, message.as_deref(), title.as_deref()).await {
                     Ok(reply) => control_ok(req_id, reply),
@@ -804,17 +899,23 @@ impl LocalCodingHostRuntime {
                     .as_ref()
                     .map(|r| resolve_effective_cwd_readonly(r, &config.workspace_path))
                     .unwrap_or_else(|| PathBuf::from(&config.workspace_path));
-                let is_git = is_git_repo(&effective_ws);
-                let branch = if is_git {
-                    current_branch(&effective_ws).unwrap_or_else(|| "detached".to_string())
-                } else {
-                    "n/a".to_string()
-                };
-                let dirty = if is_git {
-                    count_dirty_entries(&effective_ws)
-                } else {
-                    0
-                };
+                let ws_for_git = effective_ws.clone();
+                let (branch, dirty) = tokio::task::spawn_blocking(move || {
+                    let is_git = is_git_repo(&ws_for_git);
+                    let branch = if is_git {
+                        current_branch(&ws_for_git).unwrap_or_else(|| "detached".to_string())
+                    } else {
+                        "n/a".to_string()
+                    };
+                    let dirty = if is_git {
+                        count_dirty_entries(&ws_for_git)
+                    } else {
+                        0
+                    };
+                    (branch, dirty)
+                })
+                .await
+                .unwrap_or_else(|_| ("n/a".to_string(), 0));
                 let model = rec
                     .as_ref()
                     .and_then(|r| r.active_model.as_deref())
@@ -902,16 +1003,23 @@ impl LocalCodingHostRuntime {
                     .as_ref()
                     .map(|r| resolve_effective_cwd_readonly(r, &config.workspace_path))
                     .unwrap_or_else(|| PathBuf::from(&config.workspace_path));
-                let branch = if is_git_repo(&effective_ws) {
-                    current_branch(&effective_ws).unwrap_or_else(|| "detached".to_string())
-                } else {
-                    "n/a".to_string()
-                };
-                let dirty = if is_git_repo(&effective_ws) {
-                    count_dirty_entries(&effective_ws)
-                } else {
-                    0
-                };
+                let ws_for_git = effective_ws.clone();
+                let (branch, dirty) = tokio::task::spawn_blocking(move || {
+                    let is_git = is_git_repo(&ws_for_git);
+                    let branch = if is_git {
+                        current_branch(&ws_for_git).unwrap_or_else(|| "detached".to_string())
+                    } else {
+                        "n/a".to_string()
+                    };
+                    let dirty = if is_git {
+                        count_dirty_entries(&ws_for_git)
+                    } else {
+                        0
+                    };
+                    (branch, dirty)
+                })
+                .await
+                .unwrap_or_else(|_| ("n/a".to_string(), 0));
                 let checkpoints = rec
                     .as_ref()
                     .and_then(|r| {
@@ -1210,53 +1318,62 @@ async fn execute_queued_turn(inner: &Arc<RuntimeInner>, turn: QueuedTurn) {
     let mut branch_name_opt: Option<String> = None;
 
     if effective_use_worktree {
-        if let Some(repo_root) = git_repo_root(&base_ws) {
-            let wt_root = inner.config.worktrees_root.clone();
-            let slug = thread_worktree_slug_for_owner(
-                inner.config.owner_user_id,
-                turn.key.bot_user_id,
-                turn.key.chat_id,
-                (turn.key.topic_id != 0).then_some(turn.key.topic_id),
-            );
-            let preferred_branch = rec.branch_name.clone();
-            let wt_res = tokio::task::spawn_blocking(move || {
-                ensure_worktree(&repo_root, &wt_root, &slug, preferred_branch.as_deref())
-            })
-            .await;
+        let base_ws_for_wt = base_ws.clone();
+        let wt_root = inner.config.worktrees_root.clone();
+        let slug = thread_worktree_slug_for_owner(
+            inner.config.owner_user_id,
+            turn.key.bot_user_id,
+            turn.key.chat_id,
+            (turn.key.topic_id != 0).then_some(turn.key.topic_id),
+        );
+        let preferred_branch = rec.branch_name.clone();
+        let wt_res = tokio::task::spawn_blocking(move || {
+            let Some(repo_root) = git_repo_root(&base_ws_for_wt) else {
+                return Ok(None);
+            };
+            ensure_worktree(&repo_root, &wt_root, &slug, preferred_branch.as_deref()).map(Some)
+        })
+        .await;
 
-            match wt_res {
-                Ok(Ok(wt)) => {
-                    let wt_str = wt.path.to_string_lossy().into_owned();
-                    effective_cwd = wt.path;
-                    worktree_path_opt = Some(wt_str);
-                    branch_name_opt = Some(wt.branch);
-                }
-                Ok(Err(err)) => {
-                    finish_turn_failure(
-                        inner,
-                        &turn_id,
-                        rec.turn_count,
-                        format!("worktree setup failed: {err}"),
-                        &emit,
-                    );
-                    return;
-                }
-                Err(err) => {
-                    finish_turn_failure(
-                        inner,
-                        &turn_id,
-                        rec.turn_count,
-                        format!("worktree task failed: {err}"),
-                        &emit,
-                    );
-                    return;
-                }
+        match wt_res {
+            Ok(Ok(Some(wt))) => {
+                let wt_str = wt.path.to_string_lossy().into_owned();
+                effective_cwd = wt.path;
+                worktree_path_opt = Some(wt_str);
+                branch_name_opt = Some(wt.branch);
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
+                finish_turn_failure(
+                    inner,
+                    &turn_id,
+                    rec.turn_count,
+                    format!("worktree setup failed: {err}"),
+                    &emit,
+                );
+                return;
+            }
+            Err(err) => {
+                finish_turn_failure(
+                    inner,
+                    &turn_id,
+                    rec.turn_count,
+                    format!("worktree task failed: {err}"),
+                    &emit,
+                );
+                return;
             }
         }
     } else {
-        branch_name_opt = is_git_repo(&effective_cwd)
-            .then(|| current_branch(&effective_cwd))
-            .flatten();
+        let cwd_for_branch = effective_cwd.clone();
+        branch_name_opt = tokio::task::spawn_blocking(move || {
+            is_git_repo(&cwd_for_branch)
+                .then(|| current_branch(&cwd_for_branch))
+                .flatten()
+        })
+        .await
+        .ok()
+        .flatten();
     }
 
     rec.worktree_path = worktree_path_opt.clone();
@@ -1322,6 +1439,7 @@ async fn execute_queued_turn(inner: &Arc<RuntimeInner>, turn: QueuedTurn) {
         cancel_rx: turn.cancel_rx,
         pending_approvals: turn.pending_approvals,
         session_allow_rules: inner.thread_allow_rules(turn.key),
+        timeouts: DriverTimeouts::default(),
     };
 
     let output = execute_driver_turn(&driver_req, &mut driver_ctx).await;
@@ -2851,5 +2969,190 @@ for line in sys.stdin:
         }
 
         rt_bob.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn runtime_startup_recovers_crashed_in_progress_turn_receipts() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("crash.db");
+        let worktrees_root = tmp.path().join("worktrees");
+
+        // Simulate a host crash leaving an unfinished `running` receipt in SQLite.
+        {
+            let store = CodingStore::open(&db_path).unwrap();
+            assert!(matches!(
+                store
+                    .claim_turn_receipt(55, "turn_crashed_1", "thr_u55_1_2_0")
+                    .unwrap(),
+                TurnReceiptClaim::Claimed
+            ));
+        }
+
+        // Restarting `LocalCodingHostRuntime::new` must recover the stale receipt as interrupted
+        // so retrying `turn_crashed_1` produces an explicit failed TurnCompleted instead of
+        // being silently dropped as InProgress.
+        let rt = LocalCodingHostRuntime::new(CodingHostRuntimeConfig {
+            owner_user_id: 55,
+            device_id: "mac-recover".into(),
+            db_path,
+            worktrees_root,
+        })
+        .unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        rt.handle_command(
+            CodingHostCommand::StartTurn {
+                turn_id: "turn_crashed_1".into(),
+                owner_user_id: 55,
+                target_device_id: Some("mac-recover".into()),
+                bot_user_id: 1,
+                chat_id: 2,
+                topic_id: None,
+                is_forum_topic: false,
+                prompt: "retry after crash".into(),
+                config: CodingAgentBotConfig {
+                    workspace_path: tmp.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                },
+            },
+            tx,
+        )
+        .await;
+
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("retry after crash must NOT be silently dropped")
+            .expect("event channel open");
+        match ev {
+            CodingHostEvent::TurnCompleted {
+                turn_id,
+                ok,
+                error,
+                ..
+            } => {
+                assert_eq!(turn_id, "turn_crashed_1");
+                assert!(!ok);
+                assert!(
+                    error.as_deref().unwrap_or("").contains("interrupted"),
+                    "expected interrupted status error, got: {error:?}"
+                );
+            }
+            other => panic!("expected TurnCompleted(interrupted), got {other:?}"),
+        }
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn handle_control_action_acquires_thread_mutex_and_rejects_concurrent_workspace_mutation() {
+        let tmp = TempDir::new().unwrap();
+        let ws1 = tmp.path().join("ws1");
+        let ws2 = tmp.path().join("ws2");
+        std::fs::create_dir_all(&ws1).unwrap();
+        std::fs::create_dir_all(&ws2).unwrap();
+        init_git_repo(&ws1);
+
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let slow_acp = write_mock_script(
+            &bin_dir,
+            "slow_acp.py",
+            r#"#!/usr/bin/env python3
+import json, sys, time
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "slow_sess"}}), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "slow_sess", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "busy"}}}}), flush=True)
+        time.sleep(5)
+        print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}}), flush=True)
+    elif method == "session/cancel":
+        sys.exit(0)
+"#,
+        );
+
+        let rt = LocalCodingHostRuntime::new(CodingHostRuntimeConfig {
+            owner_user_id: 99,
+            device_id: "mac-lock".into(),
+            db_path: tmp.path().join("lock.db"),
+            worktrees_root: tmp.path().join("wt"),
+        })
+        .unwrap();
+
+        let cfg = CodingAgentBotConfig {
+            provider_kind: CodingProviderKind::AcpCustom,
+            workspace_path: ws1.to_string_lossy().into_owned(),
+            executable_override: Some(slow_acp.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        rt.handle_command(
+            CodingHostCommand::StartTurn {
+                turn_id: "turn_busy".into(),
+                owner_user_id: 99,
+                target_device_id: None,
+                bot_user_id: 7,
+                chat_id: 8,
+                topic_id: None,
+                is_forum_topic: false,
+                prompt: "slow work".into(),
+                config: cfg.clone(),
+            },
+            tx.clone(),
+        )
+        .await;
+
+        // Wait until worker holds `thread_mutex` and driver emits TurnTextDelta.
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, CodingHostEvent::TurnTextDelta { .. }) {
+                break;
+            }
+        }
+
+        // Concurrent SetWorkspace must fail cleanly via thread_mutex guard.
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        rt.handle_command(
+            CodingHostCommand::Control {
+                req_id: "ctrl_race".into(),
+                owner_user_id: 99,
+                target_device_id: None,
+                bot_user_id: 7,
+                chat_id: 8,
+                topic_id: None,
+                is_forum_topic: false,
+                config: cfg,
+                action: CodingControlAction::SetWorkspace {
+                    path: ws2.to_string_lossy().into_owned(),
+                },
+            },
+            ctrl_tx,
+        )
+        .await;
+
+        match ctrl_rx.recv().await.unwrap() {
+            CodingHostEvent::ControlResult {
+                ok, markdown_reply, ..
+            } => {
+                assert!(!ok, "SetWorkspace during active turn must be rejected");
+                assert!(
+                    markdown_reply.contains("currently active"),
+                    "unexpected reply: {markdown_reply}"
+                );
+            }
+            other => panic!("expected ControlResult rejection, got {other:?}"),
+        }
+
+        rt.shutdown().await;
     }
 }

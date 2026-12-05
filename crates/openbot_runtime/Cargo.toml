@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 # Internal workspace crates
+fabushi_harness = { workspace = true }
 gpui_telegram_core = { workspace = true }
 openbot_contracts = { workspace = true }
 openbot_storage = { workspace = true }
@@ -56,3 +57,6 @@ flate2 = "1"
 tar = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

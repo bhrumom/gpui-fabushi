@@ -1183,10 +1183,10 @@ fn write_endpoint_files(dir: &Path, addr: SocketAddr, token: &str) -> Result<()>
     std::fs::create_dir_all(dir)?;
     let url = format!("http://{addr}/hook");
     let env_body = format!(
-        "export ORCA_HOOK_URL='{url}'\nexport ORCA_HOOK_TOKEN='{token}'\n"
+        "export FABUSHI_HOOK_URL='{url}'\nexport FABUSHI_HOOK_TOKEN='{token}'\nexport ORCA_HOOK_URL='{url}'\nexport ORCA_HOOK_TOKEN='{token}'\n"
     );
     let cmd_body = format!(
-        "@echo off\r\nset \"ORCA_HOOK_URL={url}\"\r\nset \"ORCA_HOOK_TOKEN={token}\"\r\n"
+        "@echo off\r\nset \"FABUSHI_HOOK_URL={url}\"\r\nset \"FABUSHI_HOOK_TOKEN={token}\"\r\nset \"ORCA_HOOK_URL={url}\"\r\nset \"ORCA_HOOK_TOKEN={token}\"\r\n"
     );
     write_atomic_file(&dir.join("endpoint.env"), env_body.as_bytes())?;
     write_atomic_file(&dir.join("endpoint.cmd"), cmd_body.as_bytes())?;
@@ -1262,28 +1262,56 @@ async fn write_json_response(
     let _ = stream.flush().await;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookLineReadError {
+    Io,
+    TooLarge,
+    InvalidUtf8,
+}
+
+/// Strictly bounded streaming line reader using `fill_buf()` + `consume()`.
+/// Aborts immediately when `budget` is exceeded without allocating beyond `budget` (`SEC-08`).
 async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     budget: &mut usize,
-) -> std::result::Result<Option<String>, &'static str> {
+) -> std::result::Result<Option<String>, HookLineReadError> {
     let mut buf = Vec::new();
-    let n = reader
-        .read_until(b'\n', &mut buf)
-        .await
-        .map_err(|_| "io error")?;
-    if n == 0 {
-        return Ok(None);
+
+    loop {
+        let available = reader.fill_buf().await.map_err(|_| HookLineReadError::Io)?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if take > *budget {
+                return Err(HookLineReadError::TooLarge);
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            *budget -= take;
+            break;
+        }
+
+        let avail_len = available.len();
+        if avail_len > *budget {
+            return Err(HookLineReadError::TooLarge);
+        }
+        buf.extend_from_slice(available);
+        reader.consume(avail_len);
+        *budget -= avail_len;
     }
-    if n > *budget {
-        return Err("request header too large");
-    }
-    *budget -= n;
+
     while buf.ends_with(b"\n") || buf.ends_with(b"\r") {
         buf.pop();
     }
     String::from_utf8(buf)
         .map(Some)
-        .map_err(|_| "invalid utf-8 header")
+        .map_err(|_| HookLineReadError::InvalidUtf8)
 }
 
 async fn handle_hook_connection(
@@ -1302,6 +1330,27 @@ async fn handle_hook_connection(
     .await
     {
         Ok(Ok(Some(line))) => line,
+        Ok(Ok(None)) => return,
+        Ok(Err(HookLineReadError::TooLarge)) => {
+            let mut s = reader.into_inner();
+            write_json_response(
+                &mut s,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &serde_json::json!({"error":{"code":"payload_too_large","message":"request header too large"}}),
+            )
+            .await;
+            return;
+        }
+        Ok(Err(HookLineReadError::InvalidUtf8)) => {
+            let mut s = reader.into_inner();
+            write_json_response(
+                &mut s,
+                StatusCode::BAD_REQUEST,
+                &serde_json::json!({"error":{"code":"bad_request","message":"invalid utf-8 header"}}),
+            )
+            .await;
+            return;
+        }
         _ => return,
     };
 
@@ -1354,6 +1403,16 @@ async fn handle_hook_connection(
         {
             Ok(Ok(Some(l))) => l,
             Ok(Ok(None)) => return,
+            Ok(Err(HookLineReadError::TooLarge)) => {
+                let mut s = reader.into_inner();
+                write_json_response(
+                    &mut s,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &serde_json::json!({"error":{"code":"payload_too_large","message":"request header too large"}}),
+                )
+                .await;
+                return;
+            }
             _ => {
                 let mut s = reader.into_inner();
                 write_json_response(
@@ -1855,6 +1914,53 @@ mod tests {
         assert_eq!(
             engine.get_status("s-http").expect("unchanged").state,
             AgentRunState::Working
+        );
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_and_hook_server_reject_oversized_headers_without_oom() {
+        // 1. Direct unit test: 1 MiB line with NO newline aborts at budget without reading past it.
+        let huge = vec![b'B'; 1024 * 1024];
+        let mut cursor = std::io::Cursor::new(huge);
+        let mut reader = BufReader::with_capacity(1024, &mut cursor);
+        let mut budget = 2048usize;
+        let err = read_bounded_line(&mut reader, &mut budget).await;
+        assert_eq!(err, Err(HookLineReadError::TooLarge));
+        assert!(
+            cursor.position() <= 4096,
+            "bounded line reader must stop immediately, consumed {} bytes",
+            cursor.position()
+        );
+
+        // 2. Live AgentHookServer test: oversized request line & header both return 413 immediately.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Arc::new(AgentStatusEngine::new().expect("engine"));
+        let server = AgentHookServer::bind(engine, AgentHookServerConfig::new(dir.path()))
+            .await
+            .expect("bind hook server");
+        let addr = server.local_addr();
+
+        let oversized_req_line = format!(
+            "POST /hook/{} HTTP/1.1\r\n",
+            "X".repeat(MAX_HOOK_HEADER_BYTES + 1024)
+        );
+        let (code_req, body_req) = send_raw_http(addr, &oversized_req_line).await;
+        assert_eq!(
+            code_req, 413,
+            "oversized request line must return 413, got {code_req}: {body_req}"
+        );
+
+        let oversized_hdr = format!(
+            "POST /hook HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Big: {}",
+            addr.port(),
+            "Y".repeat(MAX_HOOK_HEADER_BYTES + 1024)
+        );
+        let (code_hdr, body_hdr) = send_raw_http(addr, &oversized_hdr).await;
+        assert_eq!(
+            code_hdr, 413,
+            "oversized header line must return 413, got {code_hdr}: {body_hdr}"
         );
 
         server.shutdown().await;

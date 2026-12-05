@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const NO_BUNDLED_SKILLS_MARKER: &str = ".no-bundled-skills";
+/// Maximum number of skill entries rendered into Tier-1 system prompts.
+pub const MAX_PROGRESSIVE_SKILL_INDEX_ENTRIES: usize = 48;
+/// Maximum character budget for the Tier-1 `<available_skills>` index block.
+pub const MAX_PROGRESSIVE_SKILL_INDEX_CHARS: usize = 6_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -328,28 +332,74 @@ impl SkillsManager {
         entries
     }
 
-    /// Compact XML/markdown skill index injected into Tier 1 stable prompt.
+    /// Compact XML/markdown skill index injected into Tier 1 stable prompt,
+    /// bounded by both entry count and character budget to prevent Tier-1 bloat.
     pub fn render_progressive_index(&self) -> String {
+        self.render_progressive_index_bounded(
+            MAX_PROGRESSIVE_SKILL_INDEX_ENTRIES,
+            MAX_PROGRESSIVE_SKILL_INDEX_CHARS,
+        )
+    }
+
+    /// Bounded progressive skill index renderer enforcing both `max_entries` and `max_chars`.
+    pub fn render_progressive_index_bounded(&self, max_entries: usize, max_chars: usize) -> String {
         let index = self.skills_list_index();
-        if index.is_empty() {
+        if index.is_empty() || max_entries == 0 || max_chars == 0 {
             return String::new();
         }
-        let mut out = String::from("<available_skills>\n");
-        for entry in index {
+        const OPEN_TAG: &str = "<available_skills>\n";
+        const CLOSE_TAG: &str = "</available_skills>";
+        const MAX_DESC_CHARS: usize = 160;
+        const FOOTER_RESERVE_CHARS: usize = 140;
+
+        let total = index.len();
+        let effective_budget = max_chars.max(OPEN_TAG.len() + CLOSE_TAG.len() + FOOTER_RESERVE_CHARS);
+        let entry_budget = effective_budget.saturating_sub(CLOSE_TAG.len() + FOOTER_RESERVE_CHARS);
+
+        let mut out = String::from(OPEN_TAG);
+        let mut rendered = 0usize;
+        let mut used_chars = out.chars().count();
+
+        for entry in &index {
+            if rendered >= max_entries {
+                break;
+            }
             let toolsets = if entry.toolsets.is_empty() {
                 String::new()
             } else {
                 format!(" [toolsets: {}]", entry.toolsets.join(", "))
             };
-            out.push_str(&format!(
+            let desc_clean = entry.description.replace('\n', " ");
+            let desc_trimmed = if desc_clean.chars().count() > MAX_DESC_CHARS {
+                let mut truncated: String = desc_clean.chars().take(MAX_DESC_CHARS - 1).collect();
+                truncated.push('…');
+                truncated
+            } else {
+                desc_clean
+            };
+            let line = format!(
                 "- `{}` ({}): {}{}\n",
                 entry.name,
                 entry.origin.as_str(),
-                entry.description,
+                desc_trimmed,
                 toolsets
+            );
+            let line_chars = line.chars().count();
+            if rendered > 0 && used_chars + line_chars > entry_budget {
+                break;
+            }
+            out.push_str(&line);
+            used_chars += line_chars;
+            rendered += 1;
+        }
+
+        let omitted = total.saturating_sub(rendered);
+        if omitted > 0 {
+            out.push_str(&format!(
+                "- ... ({omitted} more skill(s) omitted for Tier-1 budget; call `skill_list` to search all {total} skills)\n"
             ));
         }
-        out.push_str("</available_skills>");
+        out.push_str(CLOSE_TAG);
         out
     }
 
@@ -1291,5 +1341,52 @@ mod tests {
         assert_eq!(idx1, idx2);
         assert!(idx1.contains("hermes-debug"));
         assert!(idx1.contains("hermes-research"));
+    }
+
+    #[test]
+    fn test_progressive_index_enforces_entry_and_char_budgets() {
+        let mgr = SkillsManager::in_memory();
+        for i in 0..60 {
+            mgr.skill_create(CreateSkillRequest {
+                name: format!("budget-skill-{i:03}"),
+                description: format!("Detailed operational skill description number {i} for Tier-1 budget testing."),
+                body: "# Procedure\n1. Verify budget bounds.\n".to_string(),
+                platforms: None,
+                toolsets: Some(vec!["file".to_string()]),
+                tags: Some(vec!["budget".to_string()]),
+                version: Some("1.0.0".to_string()),
+                origin: Some(SkillOrigin::User),
+                trusted: Some(true),
+            })
+            .expect("create skill");
+        }
+
+        // Default index enforces MAX_PROGRESSIVE_SKILL_INDEX_ENTRIES & MAX_PROGRESSIVE_SKILL_INDEX_CHARS
+        let default_idx = mgr.render_progressive_index();
+        assert!(default_idx.starts_with("<available_skills>\n"));
+        assert!(default_idx.ends_with("</available_skills>"));
+        assert!(
+            default_idx.chars().count() <= MAX_PROGRESSIVE_SKILL_INDEX_CHARS,
+            "default index exceeded char budget: {}",
+            default_idx.chars().count()
+        );
+        let rendered_skill_lines = default_idx
+            .lines()
+            .filter(|l| l.starts_with("- `"))
+            .count();
+        assert!(
+            rendered_skill_lines <= MAX_PROGRESSIVE_SKILL_INDEX_ENTRIES,
+            "default index exceeded entry budget: {rendered_skill_lines}"
+        );
+        assert!(
+            default_idx.contains("omitted for Tier-1 budget; call `skill_list`"),
+            "omission hint must instruct model to call skill_list"
+        );
+
+        // Tight character budget truncates cleanly without breaking XML tags
+        let tight_idx = mgr.render_progressive_index_bounded(48, 600);
+        assert!(tight_idx.chars().count() <= 600);
+        assert!(tight_idx.contains("omitted for Tier-1 budget"));
+        assert!(tight_idx.ends_with("</available_skills>"));
     }
 }

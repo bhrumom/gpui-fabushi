@@ -358,12 +358,21 @@ fn tool_fabushi_update_agent(args: Value, ctx: &HermesToolContext) -> HermesTool
 // ----------------------------------------------------------------------------
 
 async fn tool_delegate_task(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    // Strictly monotonic depth ceiling: a child can narrow max_depth, never widen past ctx.max_depth.
+    let parent_depth_cap = ctx
+        .toolsets
+        .read()
+        .ok()
+        .and_then(|r| r.locked_policy().and_then(|p| p.max_delegation_depth))
+        .map(|d| ctx.max_depth.min(d))
+        .unwrap_or(ctx.max_depth)
+        .min(8);
     let max_depth = args
         .get("max_depth")
         .and_then(|v| v.as_u64())
         .map(|v| v as usize)
-        .unwrap_or(ctx.max_depth)
-        .min(8);
+        .unwrap_or(parent_depth_cap)
+        .min(parent_depth_cap);
 
     if ctx.caller_depth >= max_depth {
         return HermesToolResult::err(
@@ -375,12 +384,53 @@ async fn tool_delegate_task(args: Value, ctx: &HermesToolContext) -> HermesToolR
         );
     }
 
+    let parent_allowed_toolsets = ctx
+        .toolsets
+        .read()
+        .map(|r| r.effective_allowed_toolsets())
+        .unwrap_or_default();
+
+    let narrow_toolsets = |requested: Vec<ToolsetId>| -> Result<Vec<ToolsetId>, String> {
+        if requested.is_empty() {
+            let mut narrowed: Vec<ToolsetId> = super::toolsets::ToolsetPreset::Safe
+                .toolsets()
+                .into_iter()
+                .filter(|ts| parent_allowed_toolsets.contains(ts))
+                .collect();
+            if narrowed.is_empty() {
+                narrowed = parent_allowed_toolsets.iter().copied().collect();
+            }
+            return Ok(narrowed);
+        }
+        let narrowed: Vec<ToolsetId> = requested
+            .iter()
+            .copied()
+            .filter(|ts| parent_allowed_toolsets.contains(ts))
+            .collect();
+        if narrowed.is_empty() {
+            let denied: Vec<&str> = requested.iter().map(ToolsetId::as_str).collect();
+            return Err(format!(
+                "Delegated subagent requested toolset(s) [{}] outside parent's allowed policy",
+                denied.join(", ")
+            ));
+        }
+        Ok(narrowed)
+    };
+
     let max_concurrent = args
         .get("max_concurrent")
         .and_then(|v| v.as_u64())
         .map(|v| v as usize)
         .unwrap_or(ctx.max_concurrent_subagents)
         .clamp(1, 16);
+    let default_timeout_secs = args
+        .get("timeout_secs")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.clamp(1, 600));
+
+    if ctx.is_cancelled() {
+        return HermesToolResult::err("delegate_task", "Parent turn was cancelled");
+    }
 
     let mut requests: Vec<SubagentDelegationRequest> = Vec::new();
     if let Some(tasks) = args.get("tasks").and_then(|v| v.as_array()) {
@@ -406,12 +456,21 @@ async fn tool_delegate_task(args: Value, ctx: &HermesToolContext) -> HermesToolR
                 .and_then(|v| v.as_str())
                 .unwrap_or("worker")
                 .to_string();
-            let toolsets = parse_toolset_list(t.get("toolsets"));
+            let raw_toolsets = parse_toolset_list(t.get("toolsets"));
+            let toolsets = match narrow_toolsets(raw_toolsets) {
+                Ok(ts) => ts,
+                Err(err) => return HermesToolResult::err("delegate_task", err),
+            };
             let model = t
                 .get("model")
                 .or_else(|| args.get("model"))
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string);
+            let task_timeout_secs = t
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .map(|v| v.clamp(1, 600))
+                .or(default_timeout_secs);
             requests.push(SubagentDelegationRequest {
                 task_id: id,
                 parent_session_id: ctx.session_id.clone(),
@@ -421,6 +480,7 @@ async fn tool_delegate_task(args: Value, ctx: &HermesToolContext) -> HermesToolR
                 model,
                 depth: ctx.caller_depth + 1,
                 max_depth,
+                timeout_secs: task_timeout_secs,
             });
         }
     } else if let Some(prompt) = args
@@ -435,7 +495,11 @@ async fn tool_delegate_task(args: Value, ctx: &HermesToolContext) -> HermesToolR
             .and_then(|v| v.as_str())
             .unwrap_or("specialist")
             .to_string();
-        let toolsets = parse_toolset_list(args.get("toolsets"));
+        let raw_toolsets = parse_toolset_list(args.get("toolsets"));
+        let toolsets = match narrow_toolsets(raw_toolsets) {
+            Ok(ts) => ts,
+            Err(err) => return HermesToolResult::err("delegate_task", err),
+        };
         let model = args
             .get("model")
             .and_then(|v| v.as_str())
@@ -449,6 +513,7 @@ async fn tool_delegate_task(args: Value, ctx: &HermesToolContext) -> HermesToolR
             model,
             depth: ctx.caller_depth + 1,
             max_depth,
+            timeout_secs: default_timeout_secs,
         });
     }
 
@@ -478,9 +543,22 @@ async fn tool_delegate_task(args: Value, ctx: &HermesToolContext) -> HermesToolR
 
     let mut all_outcomes: Vec<SubagentDelegationOutcome> = Vec::with_capacity(requests.len());
     for batch in requests.chunks(max_concurrent) {
+        if ctx.is_cancelled() {
+            for req in batch {
+                all_outcomes.push(SubagentDelegationOutcome {
+                    task_id: req.task_id.clone(),
+                    role: req.role.clone(),
+                    success: false,
+                    summary: "Cancelled: parent turn was cancelled".into(),
+                    tool_calls_used: 0,
+                    duration_ms: 0,
+                });
+            }
+            continue;
+        }
         let mut join_set = JoinSet::new();
         for req in batch.iter().cloned() {
-            let child_ctx = ctx.child_for_subagent(
+            let mut child_ctx = ctx.child_for_subagent(
                 format!("{}:{}", ctx.session_id, req.task_id),
                 if req.toolsets.is_empty() {
                     None
@@ -488,6 +566,7 @@ async fn tool_delegate_task(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     Some(&req.toolsets)
                 },
             );
+            child_ctx.max_depth = max_depth;
             join_set.spawn(async move { run_single_subagent(req, child_ctx).await });
         }
         while let Some(joined) = join_set.join_next().await {
@@ -501,6 +580,9 @@ async fn tool_delegate_task(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     tool_calls_used: 0,
                     duration_ms: 0,
                 }),
+            }
+            if ctx.is_cancelled() {
+                join_set.abort_all();
             }
         }
     }
@@ -562,6 +644,16 @@ async fn run_single_subagent(
     child_ctx: HermesToolContext,
 ) -> SubagentDelegationOutcome {
     let start = std::time::Instant::now();
+    if child_ctx.is_cancelled() {
+        return SubagentDelegationOutcome {
+            task_id: req.task_id,
+            role: req.role,
+            success: false,
+            summary: "Cancelled: parent turn was cancelled".into(),
+            tool_calls_used: 0,
+            duration_ms: start.elapsed().as_millis() as u64,
+        };
+    }
     if let Some(bridge) = &child_ctx.state_bridge {
         match bridge.delegate_subagent(req.clone()).await {
             Ok(outcome) => return outcome,
@@ -578,20 +670,13 @@ async fn run_single_subagent(
         }
     }
 
-    // Standalone deterministic subagent synthesis with isolated context
-    let active_tools = child_ctx
-        .toolsets
-        .read()
-        .map(|r| r.active_specs().len())
-        .unwrap_or(0);
+    // Without an attached `HermesStateBridge`, subagent execution cannot run an isolated
+    // child turn; fail honestly rather than returning a fabricated `success: true` placeholder.
     SubagentDelegationOutcome {
         task_id: req.task_id,
-        role: req.role.clone(),
-        success: true,
-        summary: format!(
-            "Subagent '{}' (depth {}, {} isolated tools) synthesized task: {}",
-            req.role, req.depth, active_tools, req.prompt
-        ),
+        role: req.role,
+        success: false,
+        summary: "Subagent delegation unavailable: no HermesStateBridge is attached to execute isolated child turns".into(),
         tool_calls_used: 0,
         duration_ms: start.elapsed().as_millis() as u64,
     }
@@ -3455,7 +3540,7 @@ mod tests {
 
         assert!(HermesToolExecutor::execute("kanban_delete_card", json!({ "card_id": card_id }), &ctx).await.success);
 
-        // Concurrent subagent delegation + depth guard
+        // Concurrent subagent delegation fails honestly when no HermesStateBridge is attached
         let del = HermesToolExecutor::execute(
             "delegate_task",
             json!({
@@ -3469,8 +3554,14 @@ mod tests {
             &ctx,
         )
         .await;
-        assert!(del.success);
-        assert_eq!(del.structured.unwrap()["count"], 2);
+        assert!(!del.success, "delegate_task without state_bridge must fail honestly");
+        let del_st = del.structured.unwrap();
+        assert_eq!(del_st["count"], 2);
+        assert_eq!(del_st["outcomes"][0]["success"], false);
+        assert!(del_st["outcomes"][0]["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("HermesStateBridge"));
 
         // Clarify produces Telegram inline buttons
         let clar = HermesToolExecutor::execute(
@@ -3776,5 +3867,93 @@ mod tests {
         )
         .await;
         assert_eq!(diag_after.structured.unwrap()["unhealthy_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn test_sec01_delegate_task_clamps_depth_intersects_toolsets_and_links_cancellation() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hermes_sec01_agentic_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Model-supplied max_depth > ctx.max_depth must be clamped (never widens depth ceiling)
+        let mut ctx_at_limit = HermesToolContext::new(&tmp);
+        ctx_at_limit.caller_depth = 2;
+        ctx_at_limit.max_depth = 2;
+        let depth_res = HermesToolExecutor::execute(
+            "delegate_task",
+            json!({
+                "task": "Attempt depth escalation",
+                "max_depth": 8
+            }),
+            &ctx_at_limit,
+        )
+        .await;
+        assert!(
+            !depth_res.success,
+            "delegate_task must reject caller_depth >= ctx.max_depth even when args.max_depth=8"
+        );
+        assert!(depth_res.output.contains("depth limit reached"));
+
+        // 2. Low-privilege parent (only Web + Subagents) requesting Terminal/File must be denied
+        let mut restricted_ctx = HermesToolContext::new(&tmp);
+        restricted_ctx.toolsets = Arc::new(std::sync::RwLock::new(
+            crate::hermes::toolsets::ToolsetRegistry::new_locked(
+                crate::hermes::toolsets::LockedToolPolicy::for_generic_subagent([
+                    ToolsetId::Web,
+                    ToolsetId::Subagents,
+                ]),
+            ),
+        ));
+        let esc_res = HermesToolExecutor::execute(
+            "delegate_task",
+            json!({
+                "task": "Run shell command",
+                "toolsets": ["terminal", "file"]
+            }),
+            &restricted_ctx,
+        )
+        .await;
+        assert!(
+            !esc_res.success,
+            "delegate_task must reject toolsets outside parent policy"
+        );
+        assert!(esc_res.output.contains("outside parent's allowed policy"));
+
+        // 3. One-way parent -> child cancellation linkage (child cancel never mutates parent)
+        let parent_ctx = HermesToolContext::new(&tmp);
+        let child_a = parent_ctx.child_for_subagent("child_a", Some(&[ToolsetId::Web]));
+        let child_b = parent_ctx.child_for_subagent("child_b", Some(&[ToolsetId::Web]));
+        let grandchild = child_b.child_for_subagent("grandchild", Some(&[ToolsetId::Web]));
+
+        child_a.cancel();
+        assert!(child_a.is_cancelled());
+        assert!(!parent_ctx.is_cancelled());
+        assert!(!child_b.is_cancelled());
+        assert!(!grandchild.is_cancelled());
+
+        parent_ctx.cancel();
+        assert!(child_b.is_cancelled());
+        assert!(grandchild.is_cancelled());
+
+        // 4. Without an attached HermesStateBridge, `run_single_subagent` fails honestly (no fake `success: true`)
+        let no_bridge_ctx = HermesToolContext::new(&tmp);
+        let no_bridge_res = HermesToolExecutor::execute(
+            "delegate_task",
+            json!({
+                "task": "Verify no fake subagent synthesis",
+                "toolsets": ["web"]
+            }),
+            &no_bridge_ctx,
+        )
+        .await;
+        assert!(
+            !no_bridge_res.success,
+            "delegate_task without HermesStateBridge must not fabricate success=true"
+        );
+        assert!(no_bridge_res.output.contains("HermesStateBridge"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

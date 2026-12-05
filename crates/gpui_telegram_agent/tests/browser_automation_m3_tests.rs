@@ -151,14 +151,14 @@ async fn spawn_mock_web_server() -> (String, Arc<SyncMutex<MockWebSiteState>>) {
                                 parsed["query"].as_str().unwrap_or("").to_string();
                             json!({ "ok": true, "query": guard.last_search_query })
                         }
-                        ("GET", "/shop/checkout") => {
+                        ("GET", "/shop/cart") => {
                             let latest_order = guard
                                 .orders
                                 .last()
                                 .cloned()
                                 .unwrap_or_else(|| "PENDING".to_string());
                             json!({
-                                "title": "Checkout",
+                                "title": "Order Summary",
                                 "text_excerpt": format!("Item: {} | Order: {}", guard.selected_item, latest_order),
                                 "elements": [
                                     { "ref_id": "note", "tag": "input", "test_id": "customer-note", "selector": "[data-testid='customer-note']", "text": "", "value": guard.customer_note, "is_password": false },
@@ -421,7 +421,7 @@ impl BrowserSessionBackend for LiveHttpMockBackend {
                 .send()
                 .await
                 .map_err(|e| BotBrowserError::Cdp(e.to_string()))?;
-            *self.current_url.lock() = format!("{}/shop/checkout", self.base_url);
+            *self.current_url.lock() = format!("{}/shop/cart", self.base_url);
         } else if key.contains("place-order") {
             let note = self
                 .pending_inputs
@@ -710,13 +710,32 @@ impl SessionTransportFactory for CountingTransportFactory {
     }
 }
 
-struct StubCdpTransport;
+struct StubCdpTransport {
+    current_url: parking_lot::Mutex<String>,
+}
+
+impl StubCdpTransport {
+    fn new() -> Self {
+        Self {
+            current_url: parking_lot::Mutex::new("about:blank".to_string()),
+        }
+    }
+}
 
 #[async_trait]
 impl CdpTransport for StubCdpTransport {
-    async fn send_command(&self, method: &str, _params: Value) -> Result<Value, BotBrowserError> {
+    async fn send_command(&self, method: &str, params: Value) -> Result<Value, BotBrowserError> {
         match method {
-            "Page.navigate" => Ok(json!({ "frameId": "main" })),
+            "Page.navigate" => {
+                if let Some(u) = params.get("url").and_then(Value::as_str) {
+                    *self.current_url.lock() = u.to_string();
+                }
+                Ok(json!({ "frameId": "main" }))
+            }
+            "Page.getFrameTree" => {
+                let url = self.current_url.lock().clone();
+                Ok(json!({ "frameTree": { "frame": { "id": "main", "url": url } } }))
+            }
             "Runtime.evaluate" => Ok(json!({ "result": { "value": "ok" } })),
             _ => Ok(json!({})),
         }
@@ -741,7 +760,7 @@ impl SessionTransportFactory for StubTransportFactory {
         _event_tx: &broadcast::Sender<BotBrowserEvent>,
     ) -> Result<Arc<dyn CdpTransport>, BotBrowserError> {
         self.creations.fetch_add(1, Ordering::SeqCst);
-        Ok(Arc::new(StubCdpTransport))
+        Ok(Arc::new(StubCdpTransport::new()))
     }
 }
 
@@ -749,12 +768,28 @@ impl SessionTransportFactory for StubTransportFactory {
 // Tests
 // ============================================================================
 
+fn allow_mock_loopback(host: &FabushiBotHost, base_url: &str) {
+    let port: u16 = base_url
+        .rsplit(':')
+        .next()
+        .and_then(|s| s.split('/').next())
+        .and_then(|s| s.parse().ok())
+        .expect("mock server base_url must contain loopback port");
+    host.set_browser_origin_policy(browser_policy::OriginPolicyConfig {
+        allowlist: vec![],
+        blocklist: vec![],
+        allow_loopback_dev: true,
+        loopback_allowed_ports: vec![port],
+    });
+}
+
 #[tokio::test]
 async fn test_m3_x_social_and_general_web_workflows_via_hermes_and_fabushi_host() {
     let dir = TempDir::new().unwrap();
     let (base_url, site_state) = spawn_mock_web_server().await;
 
     let host = FabushiBotHost::new_unified_ephemeral("mock-gpt").unwrap();
+    allow_mock_loopback(&host, &base_url);
 
     // Attach a BotBrowserOrchestrator whose transport factory errors if a duplicate tab is spawned!
     let vault = Arc::new(
@@ -928,6 +963,7 @@ async fn test_m3_per_session_concurrency_lock_and_step_budget_termination() {
 
     let host = FabushiBotHost::new_unified_ephemeral("mock-gpt").unwrap();
     host.set_browser_registry(Arc::clone(&reg));
+    allow_mock_loopback(&host, &base_url);
     let engine = host.core_engine();
 
     // 1. Hold AI lock on `locked_tab` and verify overlapping AI turn AND replay are rejected!
@@ -1032,6 +1068,7 @@ async fn test_m3_per_session_concurrency_lock_and_step_budget_termination() {
 async fn test_m3_takeover_suspend_resume_refresh_and_cancel_abort() {
     let (base_url, site_state) = spawn_mock_web_server().await;
     let host = FabushiBotHost::new_unified_ephemeral("mock-gpt").unwrap();
+    allow_mock_loopback(&host, &base_url);
     let backend = LiveHttpMockBackend::new(base_url.clone(), Arc::clone(&site_state));
     let sess = host.register_browser_session(
         "takeover_tab",
@@ -1208,6 +1245,7 @@ async fn test_m3_takeover_suspend_resume_refresh_and_cancel_abort() {
 async fn test_m3_distill_slash_command_tool_api_and_zero_llm_replay() {
     let (base_url, site_state) = spawn_mock_web_server().await;
     let host = FabushiBotHost::new_unified_ephemeral("mock-gpt").unwrap();
+    allow_mock_loopback(&host, &base_url);
     let backend = LiveHttpMockBackend::new(base_url.clone(), Arc::clone(&site_state));
     let tab_id = "distill_tab";
     let sess = host.register_browser_session(
@@ -1408,6 +1446,7 @@ async fn test_m3_orchestrator_backward_compat_and_zero_chrome_invariants() {
 async fn test_m3_external_takeover_between_steps_refreshes_live_dom() {
     let (base_url, site_state) = spawn_mock_web_server().await;
     let host = FabushiBotHost::new_unified_ephemeral("mock-gpt").unwrap();
+    allow_mock_loopback(&host, &base_url);
     let backend = LiveHttpMockBackend::new(base_url.clone(), Arc::clone(&site_state));
     let sess = host.register_browser_session(
         "ext_takeover_tab",
@@ -3232,6 +3271,7 @@ async fn test_m3_orchestrator_human_assist_qr_wakes_immediately_on_user_resume_a
 async fn test_m3_hermes_loop_continues_autonomously_after_takeover_resume() {
     let (base_url, site_state) = spawn_mock_web_server().await;
     let host = FabushiBotHost::new_unified_ephemeral("mock-gpt").unwrap();
+    allow_mock_loopback(&host, &base_url);
 
     let sid = "local_chat_606_bot_900001";
     let backend = LiveHttpMockBackend::new(base_url.clone(), Arc::clone(&site_state));

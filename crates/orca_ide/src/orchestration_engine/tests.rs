@@ -552,3 +552,366 @@ fn idempotent_receipts_and_federation_and_gates() {
         Some(OrcaIdeErrorCode::WaitTimeout)
     );
 }
+
+#[test]
+fn execute_idempotent_concurrent_same_key_executes_op_strictly_once() {
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    let engine = Arc::new(OrchestrationEngine::in_memory().expect("in_memory"));
+    let exec_count = Arc::new(AtomicUsize::new(0));
+    let workers = 8usize;
+    let barrier = Arc::new(Barrier::new(workers));
+    let payload = serde_json::json!({ "title": "Concurrent Run", "version": 1 });
+
+    let mut handles = Vec::with_capacity(workers);
+    for idx in 0..workers {
+        let eng = Arc::clone(&engine);
+        let cnt = Arc::clone(&exec_count);
+        let bar = Arc::clone(&barrier);
+        let pl = payload.clone();
+        handles.push(std::thread::spawn(move || {
+            bar.wait();
+            eng.execute_idempotent("caller-concurrent", "req-race-1", &pl, Some(5_000), |e| {
+                cnt.fetch_add(1, Ordering::SeqCst);
+                // Intentionally widen the window that previously triggered TOCTOU double execution.
+                std::thread::sleep(Duration::from_millis(25));
+                e.create_run(CreateRunRequest {
+                    run_id: Some(format!("run-concurrent-{idx}")),
+                    title: "Concurrent Run".into(),
+                    coordinator_orca_session_id: None,
+                    mailbox_is_local_only: true,
+                    now_ms: Some(5_000),
+                })
+            })
+        }));
+    }
+
+    let mut fresh_count = 0usize;
+    let mut replay_count = 0usize;
+    let mut observed_run_id: Option<String> = None;
+    for handle in handles {
+        let (record, replayed) = handle.join().expect("thread join").expect("idempotent ok");
+        if replayed {
+            replay_count += 1;
+        } else {
+            fresh_count += 1;
+        }
+        match &observed_run_id {
+            None => observed_run_id = Some(record.run_id),
+            Some(expected) => assert_eq!(&record.run_id, expected),
+        }
+    }
+
+    assert_eq!(
+        exec_count.load(Ordering::SeqCst),
+        1,
+        "op(self) must execute strictly ONCE across concurrent duplicate request_ids"
+    );
+    assert_eq!(fresh_count, 1);
+    assert_eq!(replay_count, workers - 1);
+    assert!(
+        engine.idempotency_gate.in_flight.lock().is_empty(),
+        "idempotency gate slot map must reclaim entries once all waiters finish"
+    );
+}
+
+#[test]
+fn execute_idempotent_concurrent_mismatched_payload_and_error_retry() {
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    let engine = Arc::new(OrchestrationEngine::in_memory().expect("in_memory"));
+    let exec_count = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(Barrier::new(2));
+
+    let eng_a = Arc::clone(&engine);
+    let cnt_a = Arc::clone(&exec_count);
+    let bar_a = Arc::clone(&barrier);
+    let h_a = std::thread::spawn(move || {
+        bar_a.wait();
+        eng_a.execute_idempotent(
+            "caller-mismatch",
+            "req-mismatch-1",
+            &serde_json::json!({"v": 1}),
+            Some(6_000),
+            |_| {
+                cnt_a.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(20));
+                Ok("first-winner".to_string())
+            },
+        )
+    });
+
+    let eng_b = Arc::clone(&engine);
+    let cnt_b = Arc::clone(&exec_count);
+    let bar_b = Arc::clone(&barrier);
+    let h_b = std::thread::spawn(move || {
+        bar_b.wait();
+        eng_b.execute_idempotent(
+            "caller-mismatch",
+            "req-mismatch-1",
+            &serde_json::json!({"v": 2}),
+            Some(6_001),
+            |_| {
+                cnt_b.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(20));
+                Ok("second-winner".to_string())
+            },
+        )
+    });
+
+    let res_a = h_a.join().expect("join a");
+    let res_b = h_b.join().expect("join b");
+    assert_eq!(exec_count.load(Ordering::SeqCst), 1);
+    let (ok_cnt, conflict_cnt) = [&res_a, &res_b].iter().fold((0usize, 0usize), |(o, c), r| {
+        match r {
+            Ok(_) => (o + 1, c),
+            Err(e) if e.code_str() == "conflict" => (o, c + 1),
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    });
+    assert_eq!(ok_cnt, 1);
+    assert_eq!(conflict_cnt, 1);
+
+    // Failed op must NOT poison the idempotency key; a subsequent retry succeeds once.
+    let retry_execs = AtomicUsize::new(0);
+    let err = engine
+        .execute_idempotent::<_, String, _>(
+            "caller-retry",
+            "req-retry-1",
+            &serde_json::json!({"step": 1}),
+            Some(7_000),
+            |_| {
+                retry_execs.fetch_add(1, Ordering::SeqCst);
+                Err(OrcaIdeRuntimeError::invalid_argument("transient failure"))
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code_str(), "invalid_argument");
+
+    let (val, replayed) = engine
+        .execute_idempotent(
+            "caller-retry",
+            "req-retry-1",
+            &serde_json::json!({"step": 1}),
+            Some(7_001),
+            |_| {
+                retry_execs.fetch_add(1, Ordering::SeqCst);
+                Ok("recovered".to_string())
+            },
+        )
+        .expect("retry succeeds");
+    assert_eq!(val, "recovered");
+    assert!(!replayed);
+    assert_eq!(retry_execs.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn start_worker_bridges_real_isolated_execution_via_fabushi_harness_engine() {
+    use std::process::Command;
+
+    struct RecordingDagExecutor {
+        observed_workspace: parking_lot::Mutex<Option<std::path::PathBuf>>,
+        should_fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl fabushi_harness::engine::DagWorkerExecutor for RecordingDagExecutor {
+        async fn execute_node(
+            &self,
+            ctx: &fabushi_harness::engine::DagWorkerContext,
+        ) -> std::result::Result<serde_json::Value, String> {
+            let ws_dir = ctx.workspace_lease.working_dir().to_path_buf();
+            // Verify isolated git worktree contains a `.git` pointer file and is writable.
+            assert!(
+                ws_dir.join(".git").is_file(),
+                "expected isolated git worktree .git pointer file in {}",
+                ws_dir.display()
+            );
+            std::fs::write(ws_dir.join("worker_artifact.txt"), "isolated-write")
+                .map_err(|e| e.to_string())?;
+            *self.observed_workspace.lock() = Some(ws_dir);
+            if self.should_fail {
+                return Err("simulated harness worker failure".to_string());
+            }
+            Ok(serde_json::json!({
+                "task_id": ctx.task.task_id,
+                "generation": ctx.consumer_generation,
+                "status": "executed_in_isolated_worktree"
+            }))
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = tmp.path().join("repo");
+    let worktrees_root = tmp.path().join("worktrees");
+    std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    std::fs::write(repo_dir.join("README.md"), "# harness bridge test\n").expect("write readme");
+
+    for args in [
+        &["init"][..],
+        &["add", "README.md"][..],
+        &[
+            "-c",
+            "user.name=Fabushi Test",
+            "-c",
+            "user.email=test@fabushi.local",
+            "commit",
+            "-m",
+            "initial commit",
+        ][..],
+    ] {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let engine = OrchestrationEngine::in_memory().expect("in_memory engine");
+    assert!(!engine.has_worker_executor());
+
+    let ok_dag = Arc::new(RecordingDagExecutor {
+        observed_workspace: parking_lot::Mutex::new(None),
+        should_fail: false,
+    });
+    engine.attach_worker_executor(Arc::new(FabushiHarnessWorkerExecutor::new(
+        &repo_dir,
+        &worktrees_root,
+        true,
+        ok_dag.clone(),
+    )));
+    assert!(engine.has_worker_executor());
+
+    let run = engine
+        .create_run(CreateRunRequest {
+            run_id: Some("run-harness-bridge".into()),
+            title: "Harness Bridge Run".into(),
+            coordinator_orca_session_id: None,
+            mailbox_is_local_only: true,
+            now_ms: Some(10_000),
+        })
+        .expect("create_run");
+    let task_ok = engine
+        .create_task(CreateTaskRequest {
+            run_id: run.run_id.clone(),
+            task_id: Some("task-bridge-ok".into()),
+            title: "Execute in isolated worktree".into(),
+            depends_on: vec![],
+            parent_id: None,
+            nesting_depth: Some(1),
+            now_ms: Some(10_001),
+        })
+        .expect("create_task ok");
+
+    let started = engine
+        .start_worker(StartWorkerRequest {
+            run_id: run.run_id.clone(),
+            task_id: task_ok.task_id.clone(),
+            dispatch_id: Some("disp-bridge-ok".into()),
+            host_id: None,
+            agent_id: "claude".into(),
+            worktree_id: None,
+            depth: Some(1),
+            capability_manifest: None,
+            launch_token: None,
+            follow_up_of_dispatch_id: None,
+            keep_open: false,
+            tab_id: None,
+            pty_incarnation_id: None,
+            now_ms: Some(10_002),
+        })
+        .expect("start_worker must bridge through fabushi_harness");
+
+    let outcome = started
+        .execution
+        .expect("execution outcome must be present when worker executor is attached");
+    assert!(outcome.executed);
+    assert_eq!(outcome.executor_kind, "fabushi_harness_dag");
+    assert!(
+        outcome
+            .output_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("executed_in_isolated_worktree")
+    );
+    let observed_ws = ok_dag
+        .observed_workspace
+        .lock()
+        .clone()
+        .expect("worker must have executed in isolated workspace");
+    let canonical_repo = std::fs::canonicalize(&repo_dir).expect("canonical repo");
+    assert_ne!(observed_ws, canonical_repo);
+    // Main repository must remain untouched by worker writes.
+    assert!(!repo_dir.join("worker_artifact.txt").exists());
+    assert_eq!(
+        outcome.workspace_dir.as_deref(),
+        Some(observed_ws.to_string_lossy().as_ref())
+    );
+
+    let obs = engine
+        .list_observations(&started.dispatch.dispatch_id)
+        .expect("list_observations");
+    assert!(
+        obs.iter().any(|f| f.kind == "worker_execution_launched"),
+        "expected worker_execution_launched observation fact: {obs:?}"
+    );
+
+    // Failure path: executor error must fail-closed and mark setup_failed=true + status=failed.
+    let fail_dag = Arc::new(RecordingDagExecutor {
+        observed_workspace: parking_lot::Mutex::new(None),
+        should_fail: true,
+    });
+    engine.attach_worker_executor(Arc::new(FabushiHarnessWorkerExecutor::new(
+        &repo_dir,
+        &worktrees_root,
+        true,
+        fail_dag,
+    )));
+    let task_fail = engine
+        .create_task(CreateTaskRequest {
+            run_id: run.run_id.clone(),
+            task_id: Some("task-bridge-fail".into()),
+            title: "Failing isolated worker".into(),
+            depends_on: vec![],
+            parent_id: None,
+            nesting_depth: Some(1),
+            now_ms: Some(10_010),
+        })
+        .expect("create_task fail");
+    let err = engine
+        .start_worker(StartWorkerRequest {
+            run_id: run.run_id.clone(),
+            task_id: task_fail.task_id.clone(),
+            dispatch_id: Some("disp-bridge-fail".into()),
+            host_id: None,
+            agent_id: "claude".into(),
+            worktree_id: None,
+            depth: Some(1),
+            capability_manifest: None,
+            launch_token: None,
+            follow_up_of_dispatch_id: None,
+            keep_open: false,
+            tab_id: None,
+            pty_incarnation_id: None,
+            now_ms: Some(10_011),
+        })
+        .expect_err("failing worker executor must fail-closed");
+    assert!(
+        err.to_string().contains("simulated harness worker failure"),
+        "unexpected error: {err}"
+    );
+    let failed_show = engine
+        .get_worker_show("disp-bridge-fail")
+        .expect("get_worker_show for failed dispatch");
+    assert_eq!(failed_show["setupFailed"], true);
+    assert_eq!(failed_show["status"], "failed");
+}

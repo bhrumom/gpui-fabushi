@@ -9,7 +9,9 @@ autobins = false
 path = "src/lib.rs"
 
 [dependencies]
+fabushi_harness = { workspace = true }
 openbot_contracts = { workspace = true }
+fabushi_ui_specs = { workspace = true }
 openbot_storage = { workspace = true }
 openbot_runtime = { workspace = true }
 gpui_telegram_core = { workspace = true }
@@ -22,6 +24,7 @@ fabushi_remote_engine = { workspace = true }
 gpui_telegram_agent = { workspace = true }
 gpui_telegram_coding = { workspace = true }
 bot-browser = { workspace = true }
+browser-policy = { workspace = true }
 zeroize = { workspace = true }
 magpie_gateway = { workspace = true }
 gpui_telegram_webrtc = { workspace = true }

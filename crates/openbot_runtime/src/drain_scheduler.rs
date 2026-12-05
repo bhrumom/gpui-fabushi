@@ -49,7 +49,7 @@ use uuid::Uuid;
 
 use crate::attention_registry::AttentionRegistry;
 use crate::context_compactor::{
-    CompactionOutcome, CompactionReason, ContextCompactor, DEFAULT_CONTEXT_WINDOW,
+    CompactionOutcome, CompactionReason, ContextCompactor, estimate_messages_tokens,
     estimate_text_tokens,
 };
 use crate::error::{OpenBotRuntimeError, RuntimeResult};
@@ -816,15 +816,30 @@ impl DrainScheduler {
             },
         );
 
+        let context_window = self.compactor.effective_context_window(&thread_id);
+        let history_tokens = self
+            .thread_store
+            .read_conversation(&agent.id, Some(&thread_id))
+            .map(|snap| estimate_messages_tokens(&snap.messages))
+            .unwrap_or(0);
+        if history_tokens > 0 {
+            self.compactor
+                .sync_baseline_tokens(&thread_id, history_tokens, context_window);
+        }
         let est_in = estimate_text_tokens(&combined_prompt);
         if self
             .compactor
-            .expect_input(&thread_id, est_in, DEFAULT_CONTEXT_WINDOW)
+            .expect_input(&thread_id, est_in, context_window)
         {
             let _ = self
                 .compactor
                 .compact_thread(&agent.id, &thread_id, CompactionReason::Threshold);
         }
+        let pre_turn_context_tokens = self
+            .compactor
+            .budget(&thread_id)
+            .map(|b| b.used_tokens)
+            .unwrap_or(history_tokens);
 
         let exec_res = self.providers.execute_turn_with_failover(&StartTurnRequest {
             agent: agent.clone(),
@@ -934,9 +949,10 @@ impl DrainScheduler {
                 command_id: None,
             })?;
 
+        let cumulative_in = pre_turn_context_tokens.saturating_add(est_in);
         let est_out = estimate_text_tokens(&outcome.answer_text);
         self.compactor
-            .observe_usage(&thread_id, est_in, est_out, DEFAULT_CONTEXT_WINDOW);
+            .observe_usage(&thread_id, cumulative_in, est_out, context_window);
 
         Ok(Some(TurnDispatchOutcome {
             agent_id: agent.id,
@@ -981,15 +997,26 @@ impl DrainScheduler {
             .thread_store
             .read_conversation(&agent.id, Some(&thread_id))?;
 
+        let context_window = self.compactor.effective_context_window(&thread_id);
+        let history_tokens = estimate_messages_tokens(&snapshot.messages);
+        if history_tokens > 0 {
+            self.compactor
+                .sync_baseline_tokens(&thread_id, history_tokens, context_window);
+        }
         let est_in = estimate_text_tokens(trimmed);
         if self
             .compactor
-            .expect_input(&thread_id, est_in, DEFAULT_CONTEXT_WINDOW)
+            .expect_input(&thread_id, est_in, context_window)
         {
             let _ = self
                 .compactor
                 .compact_thread(&agent.id, &thread_id, CompactionReason::Threshold);
         }
+        let pre_turn_context_tokens = self
+            .compactor
+            .budget(&thread_id)
+            .map(|b| b.used_tokens)
+            .unwrap_or(history_tokens);
 
         let pre_handoff = (input.simulate_primary_rate_limit || agent.usage_limit_return.is_some())
             .then(|| build_handoff_packet(&snapshot.messages, None, trimmed));
@@ -1094,9 +1121,10 @@ impl DrainScheduler {
             )?;
         }
 
+        let cumulative_in = pre_turn_context_tokens.saturating_add(est_in);
         let est_out = estimate_text_tokens(&outcome.answer_text);
         self.compactor
-            .observe_usage(&thread_id, est_in, est_out, DEFAULT_CONTEXT_WINDOW);
+            .observe_usage(&thread_id, cumulative_in, est_out, context_window);
 
         let handoff_prompt = outcome.handoff_prompt.or(pre_handoff);
         Ok(SendChatMessageOutcome {

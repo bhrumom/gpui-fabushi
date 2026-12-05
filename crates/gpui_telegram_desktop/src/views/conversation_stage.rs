@@ -240,43 +240,74 @@ impl RowHeightCache {
             }
             MessageContent::LocalBotAssistCard(card) => {
                 use bot_browser::{AssistCardPayload, AssistCardStatus};
-                let h = match &card.payload {
-                    AssistCardPayload::VaultLogin { status, .. } => match status {
-                        AssistCardStatus::AwaitingUser | AssistCardStatus::TimedOutResumable => {
-                            340.0
+                let h = if let Some(ref sc) = card.subagent_card {
+                    match sc {
+                        BotAssistCard::BrowserSubagentActivity(act) => {
+                            if !act.expanded {
+                                60.0
+                            } else {
+                                let step_h = (act.steps.len().max(1) as f32 * 22.0).min(180.0);
+                                let shot_h = if act.latest_screenshot_png.is_empty() {
+                                    0.0
+                                } else {
+                                    168.0
+                                };
+                                let dl_h = if act.downloads.is_empty() {
+                                    0.0
+                                } else {
+                                    40.0 + (act.downloads.len() as f32 * 38.0).min(160.0)
+                                };
+                                (120.0 + step_h + shot_h + dl_h).clamp(160.0, 560.0)
+                            }
                         }
-                        _ => 112.0,
-                    },
-                    AssistCardPayload::ReuseConfirm { status, .. } => match status {
-                        AssistCardStatus::AwaitingUser | AssistCardStatus::TimedOutResumable => {
-                            210.0
-                        }
-                        _ => 112.0,
-                    },
-                    AssistCardPayload::QrLogin { status, .. } => match status {
-                        AssistCardStatus::AwaitingUser | AssistCardStatus::TimedOutResumable => {
-                            336.0
-                        }
-                        _ => 152.0,
-                    },
-                    AssistCardPayload::ClickCaptcha {
-                        status,
-                        element_rect,
-                        ..
-                    } => match status {
-                        AssistCardStatus::AwaitingUser | AssistCardStatus::TimedOutResumable => {
-                            let (_, disp_h) = compute_captcha_display_size(element_rect);
-                            disp_h + 150.0
-                        }
-                        _ => 112.0,
-                    },
-                    AssistCardPayload::BrowserLivePreview { .. } => 352.0,
-                    AssistCardPayload::ConnectorAction { status, .. } => match status {
-                        AssistCardStatus::AwaitingUser | AssistCardStatus::TimedOutResumable => {
-                            196.0
-                        }
-                        _ => 112.0,
-                    },
+                        BotAssistCard::BrowserDomainApproval(apr) => match apr.status {
+                            AssistCardStatus::AwaitingUser
+                            | AssistCardStatus::TimedOutResumable => {
+                                if apr.display_warning.is_some() {
+                                    270.0
+                                } else {
+                                    218.0
+                                }
+                            }
+                            _ => 118.0,
+                        },
+                    }
+                } else {
+                    match &card.payload {
+                        AssistCardPayload::VaultLogin { status, .. } => match status {
+                            AssistCardStatus::AwaitingUser
+                            | AssistCardStatus::TimedOutResumable => 340.0,
+                            _ => 112.0,
+                        },
+                        AssistCardPayload::ReuseConfirm { status, .. } => match status {
+                            AssistCardStatus::AwaitingUser
+                            | AssistCardStatus::TimedOutResumable => 210.0,
+                            _ => 112.0,
+                        },
+                        AssistCardPayload::QrLogin { status, .. } => match status {
+                            AssistCardStatus::AwaitingUser
+                            | AssistCardStatus::TimedOutResumable => 336.0,
+                            _ => 152.0,
+                        },
+                        AssistCardPayload::ClickCaptcha {
+                            status,
+                            element_rect,
+                            ..
+                        } => match status {
+                            AssistCardStatus::AwaitingUser
+                            | AssistCardStatus::TimedOutResumable => {
+                                let (_, disp_h) = compute_captcha_display_size(element_rect);
+                                disp_h + 150.0
+                            }
+                            _ => 112.0,
+                        },
+                        AssistCardPayload::BrowserLivePreview { .. } => 352.0,
+                        AssistCardPayload::ConnectorAction { status, .. } => match status {
+                            AssistCardStatus::AwaitingUser
+                            | AssistCardStatus::TimedOutResumable => 196.0,
+                            _ => 112.0,
+                        },
+                    }
                 };
                 h + margin
             }
@@ -871,6 +902,7 @@ pub struct ConversationStage {
     pub pending_bot_start: bool,
     pub bot_assist_login_drafts: HashMap<String, BotAssistLoginDraft>,
     pub bot_assist_click_drafts: HashMap<String, BotAssistClickDraft>,
+    pub bot_assist_domain_prompts: HashMap<String, DomainApprovalPromptState>,
     pub active_bot_card_field: Option<(String, BotAssistLoginField)>,
     pub bot_assist_ime_preedit: Option<String>,
     pub pending_bot_assist_action: Option<BotAssistCardAction>,
@@ -1134,6 +1166,7 @@ impl ConversationStage {
             pending_bot_start: false,
             bot_assist_login_drafts: HashMap::new(),
             bot_assist_click_drafts: HashMap::new(),
+            bot_assist_domain_prompts: HashMap::new(),
             active_bot_card_field: None,
             bot_assist_ime_preedit: None,
             pending_bot_assist_action: None,
@@ -3888,6 +3921,7 @@ impl ConversationStage {
                 Some(BotAssistRenderContext {
                     login_drafts: &self.bot_assist_login_drafts,
                     click_drafts: &self.bot_assist_click_drafts,
+                    domain_prompts: &self.bot_assist_domain_prompts,
                     active_field: self.active_bot_card_field.as_ref(),
                     ime_preedit: self.bot_assist_ime_preedit.as_deref(),
                     agent_name: self

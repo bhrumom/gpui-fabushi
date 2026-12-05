@@ -252,6 +252,20 @@ pub struct SideBrowserTab {
     pub loading: bool,
 }
 
+/// Summary banner shown at the top of the right-side Browser pane for a pending domain approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideBrowserDomainApprovalBanner {
+    pub approval_id: String,
+    pub origin: String,
+    pub host: String,
+    #[serde(default)]
+    pub is_loopback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_warning: Option<String>,
+    #[serde(default)]
+    pub armed_unlocked: bool,
+}
+
 /// Multi-tab browser state (`BrowserAddressRow`, `BrowserProfileSelect`, detach).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SideBrowserPaneState {
@@ -261,6 +275,12 @@ pub struct SideBrowserPaneState {
     pub profile_name: String,
     pub available_profiles: Vec<String>,
     pub detached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_domain_approval: Option<SideBrowserDomainApprovalBanner>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_takeover_reason: Option<bot_browser::TakeoverReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_step_summary: Option<String>,
 }
 
 impl Default for SideBrowserPaneState {
@@ -279,6 +299,9 @@ impl Default for SideBrowserPaneState {
             profile_name: "Default".to_string(),
             available_profiles: vec!["Default".to_string(), "Work".to_string()],
             detached: false,
+            pending_domain_approval: None,
+            active_takeover_reason: None,
+            subagent_step_summary: None,
         }
     }
 }
@@ -685,29 +708,191 @@ fn palette_color(palette: &OpenBotPalette, token: &str, fallback: u32) -> Rgba {
 }
 
 fn render_browser_pane(browser: &SideBrowserPaneState, palette: &OpenBotPalette) -> Div {
+    let text_primary = palette_color(palette, "--openbot-text-primary", 0xffffff);
     let text_secondary = palette_color(palette, "--openbot-text-secondary", 0xdcdcdc);
     let text_muted = palette_color(palette, "--openbot-text-muted", 0x979797);
+    let control = palette_color(palette, "--openbot-bg-control", 0x212121);
+    let border = palette_color(palette, "--openbot-border-strong", 0x333335);
+
+    let mut top_banners = div().w_full().flex().flex_col().gap(px(6.0));
+    let mut has_banner = false;
+
+    if let Some(ref apr) = browser.pending_domain_approval {
+        has_banner = true;
+        let disp = crate::views::stage::cards::build_domain_approval_display(
+            &apr.origin,
+            &apr.host,
+            apr.display_warning.as_deref(),
+        );
+        let accent_hex = if disp.has_spoof_warning {
+            0xEF4444
+        } else {
+            0x3B82F6
+        };
+        let mut bar = div()
+            .id("fabushi-side-browser-domain-approval-bar")
+            .w_full()
+            .p(px(10.0))
+            .rounded(px(10.0))
+            .bg(control)
+            .border_1()
+            .border_color(rgb(accent_hex))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(accent_hex))
+                            .child(if disp.has_spoof_warning {
+                                "高危域名告警 · 请核验"
+                            } else if apr.is_loopback {
+                                "本机回环开发授权"
+                            } else {
+                                "域名授权确认"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(text_muted)
+                            .child(if apr.armed_unlocked {
+                                "已解锁"
+                            } else {
+                                "500ms 防误点"
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(text_muted)
+                            .child(disp.host_prefix.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(text_primary)
+                            .child(disp.registrable.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(text_secondary)
+                            .child(disp.host_suffix.clone()),
+                    ),
+            );
+        if let Some(warn) = disp.warning_text {
+            bar = bar.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(0xEF4444))
+                    .child(warn),
+            );
+        }
+        top_banners = top_banners.child(bar);
+    }
+
+    if let Some(ref reason) = browser.active_takeover_reason {
+        has_banner = true;
+        let spec = crate::views::stage::cards::takeover_banner_spec(reason, true);
+        top_banners = top_banners.child(
+            div()
+                .id("fabushi-side-browser-takeover-bar")
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(control)
+                .border_1()
+                .border_color(rgb(spec.accent_rgb))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(spec.accent_rgb))
+                        .child(spec.badge_label),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(text_primary)
+                        .child(spec.title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(text_secondary)
+                        .child(spec.guidance),
+                ),
+        );
+    }
+
+    if let Some(ref summary) = browser.subagent_step_summary {
+        if !summary.trim().is_empty() {
+            has_banner = true;
+            top_banners = top_banners.child(
+                div()
+                    .id("fabushi-side-browser-step-bar")
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(control)
+                    .border_1()
+                    .border_color(border)
+                    .text_size(px(11.5))
+                    .text_color(text_secondary)
+                    .truncate()
+                    .child(summary.clone()),
+            );
+        }
+    }
 
     if browser.tabs.is_empty() {
         return div()
             .flex_1()
             .min_h(px(0.0))
-            .p(px(24.0))
+            .p(px(14.0))
             .flex()
             .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(8.0))
-            .child(crate::views::browser::openbot_browser_icon(
-                crate::views::browser::OpenBotBrowserIcon::Monitor,
-                26.0,
-                text_muted,
-            ))
+            .gap(px(10.0))
+            .when(has_banner, |col| col.child(top_banners))
             .child(
                 div()
-                    .text_size(px(13.0))
-                    .text_color(text_muted)
-                    .child("No browser tabs open"),
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .child(crate::views::browser::openbot_browser_icon(
+                        crate::views::browser::OpenBotBrowserIcon::Monitor,
+                        26.0,
+                        text_muted,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(text_muted)
+                            .child("No browser tabs open"),
+                    ),
             );
     }
 
@@ -717,7 +902,8 @@ fn render_browser_pane(browser: &SideBrowserPaneState, palette: &OpenBotPalette)
         .flex_1()
         .min_h(px(0.0))
         .gap(px(16.0))
-        .p(px(14.0));
+        .p(px(14.0))
+        .when(has_banner, |col| col.child(top_banners));
 
     for (idx, tab) in browser.tabs.iter().enumerate() {
         let mut entry = crate::views::browser::BrowserTabEntry::new(

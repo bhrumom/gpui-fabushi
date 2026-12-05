@@ -8,7 +8,7 @@
 //! - 10s Failed-Start Cache (`FAILED_START_MS = 10_000`) debouncing spawn failures & startup crashes.
 //! - Clean `shutdown_server` and `shutdown_all` terminating and awaiting child exit (zero leaks).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,7 +21,7 @@ use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 
 use crate::{OrcaBotsError, Result};
 
@@ -29,6 +29,13 @@ use crate::{OrcaBotsError, Result};
 pub const FAILED_START_MS: u64 = 10_000;
 /// Default per-request JSON-RPC timeout in milliseconds (30 seconds).
 pub const DEFAULT_MCP_RPC_TIMEOUT_MS: u64 = 30_000;
+/// Standard MCP protocol version advertised during `initialize` handshake.
+pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+const STDERR_RING_MAX_LINES: usize = 64;
+const STDERR_RING_MAX_BYTES: usize = 16 * 1024;
+const STDERR_DRAIN_WAIT_MS: u64 = 50;
+const PROCESS_GROUP_TERM_GRACE_MS: u64 = 150;
 
 const BLOCKED_INHERITED_ENV_PREFIXES: [&str; 4] = [
     "ORCA_",
@@ -173,17 +180,158 @@ struct FailedStartEntry {
 
 type PendingWaiterMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<JsonValue>>>>>;
 
+#[derive(Default)]
+struct StderrRingBuffer {
+    lines: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl StderrRingBuffer {
+    fn push_line(&mut self, raw: String) {
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return;
+        }
+        let bounded = truncate_utf8_bytes(trimmed, STDERR_RING_MAX_BYTES);
+        self.total_bytes = self.total_bytes.saturating_add(bounded.len());
+        self.lines.push_back(bounded);
+        while self.lines.len() > STDERR_RING_MAX_LINES || self.total_bytes > STDERR_RING_MAX_BYTES {
+            if let Some(evicted) = self.lines.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn tail_summary(&self) -> String {
+        self.lines
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+/// Reads at most one line (capped at `max_bytes`) from `reader` without unbounded allocation.
+/// If a line exceeds `max_bytes`, discards the remainder of that line until `\n` or EOF.
+async fn read_stderr_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut saw_any = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if !saw_any {
+                return Ok(None);
+            }
+            break;
+        }
+        saw_any = true;
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            let keep = max_bytes.saturating_sub(buf.len()).min(take);
+            if keep > 0 {
+                buf.extend_from_slice(&available[..keep]);
+            }
+            reader.consume(take);
+            break;
+        }
+        let avail_len = available.len();
+        let keep = max_bytes.saturating_sub(buf.len()).min(avail_len);
+        if keep > 0 {
+            buf.extend_from_slice(&available[..keep]);
+        }
+        reader.consume(avail_len);
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+fn format_with_stderr_tail(stderr_ring: &Arc<Mutex<StderrRingBuffer>>, base: String) -> String {
+    let tail = stderr_ring
+        .lock()
+        .ok()
+        .map(|ring| ring.tail_summary())
+        .unwrap_or_default();
+    if tail.is_empty() {
+        base
+    } else {
+        format!("{base} (stderr tail: {tail})")
+    }
+}
+
+fn default_initialize_params(override_params: Option<JsonValue>) -> JsonValue {
+    let mut obj = match override_params {
+        Some(JsonValue::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    obj.entry("protocolVersion".to_string())
+        .or_insert_with(|| JsonValue::String(MCP_PROTOCOL_VERSION.to_string()));
+    obj.entry("capabilities".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    obj.entry("clientInfo".to_string()).or_insert_with(|| {
+        serde_json::json!({
+            "name": "fabushi-harness",
+            "version": env!("CARGO_PKG_VERSION"),
+        })
+    });
+    JsonValue::Object(obj)
+}
+
+#[cfg(unix)]
+fn kill_process_group(pgid: u32, signal: &str) {
+    if pgid == 0 {
+        return;
+    }
+    let target = format!("-{pgid}");
+    let ran = std::process::Command::new("/bin/kill")
+        .args(["-s", signal, &target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if ran.is_err() {
+        let _ = std::process::Command::new("kill")
+            .args(["-s", signal, &target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 struct SharedMcpChild {
     fingerprint: String,
     pid: Option<u32>,
     alive: Arc<AtomicBool>,
     ever_responded: Arc<AtomicBool>,
+    reaped: AtomicBool,
+    init_lock: AsyncMutex<()>,
+    initialized: AtomicBool,
+    initialize_result: Mutex<Option<JsonValue>>,
     next_id: AtomicU64,
     stdin_tx: mpsc::Sender<String>,
     pending: PendingWaiterMap,
+    stderr_ring: Arc<Mutex<StderrRingBuffer>>,
+    stderr_eof: Arc<AtomicBool>,
+    stderr_done: Arc<Notify>,
     child: Arc<AsyncMutex<Option<Child>>>,
     reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     writer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    stderr_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl SharedMcpChild {
@@ -198,8 +346,12 @@ impl SharedMcpChild {
             .envs(child_env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
         if let Some(ref cwd) = config.cwd {
             cmd.current_dir(cwd);
         }
@@ -217,11 +369,33 @@ impl SharedMcpChild {
         let stdout = child.stdout.take().ok_or_else(|| {
             OrcaBotsError::mcp("spawn_failed", "MCP child stdout pipe unavailable.")
         })?;
+        let stderr = child.stderr.take().ok_or_else(|| {
+            OrcaBotsError::mcp("spawn_failed", "MCP child stderr pipe unavailable.")
+        })?;
 
         let (stdin_tx, mut stdin_rx) = mpsc::channel::<String>(256);
         let pending: PendingWaiterMap = Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
         let ever_responded = Arc::new(AtomicBool::new(false));
+        let stderr_ring = Arc::new(Mutex::new(StderrRingBuffer::default()));
+        let stderr_eof = Arc::new(AtomicBool::new(false));
+        let stderr_done = Arc::new(Notify::new());
+
+        let stderr_ring_task = stderr_ring.clone();
+        let stderr_eof_task = stderr_eof.clone();
+        let stderr_done_task = stderr_done.clone();
+        let stderr_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr);
+            while let Ok(Some(line)) =
+                read_stderr_line_bounded(&mut reader, STDERR_RING_MAX_BYTES).await
+            {
+                if let Ok(mut ring) = stderr_ring_task.lock() {
+                    ring.push_line(line);
+                }
+            }
+            stderr_eof_task.store(true, Ordering::SeqCst);
+            stderr_done_task.notify_waiters();
+        });
 
         let writer_alive = alive.clone();
         let writer_task = tokio::spawn(async move {
@@ -239,6 +413,9 @@ impl SharedMcpChild {
         let reader_pending = pending.clone();
         let reader_alive = alive.clone();
         let reader_ever = ever_responded.clone();
+        let reader_stderr = stderr_ring.clone();
+        let reader_stderr_eof = stderr_eof.clone();
+        let reader_stderr_done = stderr_done.clone();
         let reader_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -263,7 +440,10 @@ impl SharedMcpChild {
                             .get("message")
                             .and_then(JsonValue::as_str)
                             .unwrap_or("MCP server returned JSON-RPC error");
-                        let _ = tx.send(Err(OrcaBotsError::mcp("rpc_error", msg.to_string())));
+                        let _ = tx.send(Err(OrcaBotsError::mcp(
+                            "rpc_error",
+                            format_with_stderr_tail(&reader_stderr, msg.to_string()),
+                        )));
                     } else {
                         let result = val.get("result").cloned().unwrap_or(JsonValue::Null);
                         let _ = tx.send(Ok(result));
@@ -271,12 +451,20 @@ impl SharedMcpChild {
                 }
             }
             reader_alive.store(false, Ordering::SeqCst);
+            if !reader_stderr_eof.load(Ordering::SeqCst) {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(STDERR_DRAIN_WAIT_MS),
+                    reader_stderr_done.notified(),
+                )
+                .await;
+            }
+            let exit_msg = format_with_stderr_tail(
+                &reader_stderr,
+                "MCP child process closed stdout before responding.".to_string(),
+            );
             if let Ok(mut map) = reader_pending.lock() {
                 for (_, tx) in map.drain() {
-                    let _ = tx.send(Err(OrcaBotsError::mcp(
-                        "child_exited",
-                        "MCP child process closed stdout before responding.",
-                    )));
+                    let _ = tx.send(Err(OrcaBotsError::mcp("child_exited", exit_msg.clone())));
                 }
             }
         });
@@ -286,20 +474,117 @@ impl SharedMcpChild {
             pid,
             alive,
             ever_responded,
+            reaped: AtomicBool::new(false),
+            init_lock: AsyncMutex::new(()),
+            initialized: AtomicBool::new(false),
+            initialize_result: Mutex::new(None),
             next_id: AtomicU64::new(1),
             stdin_tx,
             pending,
+            stderr_ring,
+            stderr_eof,
+            stderr_done,
             child: Arc::new(AsyncMutex::new(Some(child))),
             reader_task: Mutex::new(Some(reader_task)),
             writer_task: Mutex::new(Some(writer_task)),
+            stderr_task: Mutex::new(Some(stderr_task)),
         }))
     }
 
-    async fn call(&self, method: &str, params: JsonValue, timeout: Duration) -> Result<JsonValue> {
+    async fn wait_briefly_for_stderr(&self) {
+        if !self.stderr_eof.load(Ordering::SeqCst) {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(STDERR_DRAIN_WAIT_MS),
+                self.stderr_done.notified(),
+            )
+            .await;
+        }
+    }
+
+    fn stderr_tail(&self) -> String {
+        self.stderr_ring
+            .lock()
+            .ok()
+            .map(|r| r.tail_summary())
+            .unwrap_or_default()
+    }
+
+    async fn notify_raw(&self, method: &str, params: JsonValue) -> Result<()> {
         if !self.alive.load(Ordering::SeqCst) {
+            self.wait_briefly_for_stderr().await;
             return Err(OrcaBotsError::mcp(
                 "child_exited",
-                "MCP child process is no longer alive.",
+                format_with_stderr_tail(
+                    &self.stderr_ring,
+                    "MCP child process is no longer alive.".to_string(),
+                ),
+            ));
+        }
+        let line = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        })
+        .to_string();
+        if self.stdin_tx.send(line).await.is_err() {
+            self.alive.store(false, Ordering::SeqCst);
+            self.wait_briefly_for_stderr().await;
+            return Err(OrcaBotsError::mcp(
+                "child_exited",
+                format_with_stderr_tail(
+                    &self.stderr_ring,
+                    format!("Failed writing JSON-RPC notification '{method}' to MCP child stdin."),
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn ensure_initialized(
+        &self,
+        timeout: Duration,
+        override_params: Option<JsonValue>,
+    ) -> Result<JsonValue> {
+        if self.initialized.load(Ordering::Acquire) {
+            let cached = self
+                .initialize_result
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or(JsonValue::Null);
+            return Ok(cached);
+        }
+        let _guard = self.init_lock.lock().await;
+        if self.initialized.load(Ordering::Acquire) {
+            let cached = self
+                .initialize_result
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or(JsonValue::Null);
+            return Ok(cached);
+        }
+
+        let init_params = default_initialize_params(override_params);
+        let init_result = self.call_raw("initialize", init_params, timeout).await?;
+        self.notify_raw("notifications/initialized", serde_json::json!({}))
+            .await?;
+        if let Ok(mut slot) = self.initialize_result.lock() {
+            *slot = Some(init_result.clone());
+        }
+        self.initialized.store(true, Ordering::Release);
+        Ok(init_result)
+    }
+
+    async fn call_raw(&self, method: &str, params: JsonValue, timeout: Duration) -> Result<JsonValue> {
+        if !self.alive.load(Ordering::SeqCst) {
+            self.wait_briefly_for_stderr().await;
+            return Err(OrcaBotsError::mcp(
+                "child_exited",
+                format_with_stderr_tail(
+                    &self.stderr_ring,
+                    "MCP child process is no longer alive.".to_string(),
+                ),
             ));
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
@@ -324,25 +609,38 @@ impl SharedMcpChild {
                 map.remove(&id);
             }
             self.alive.store(false, Ordering::SeqCst);
+            self.wait_briefly_for_stderr().await;
             return Err(OrcaBotsError::mcp(
                 "child_exited",
-                "Failed writing JSON-RPC request to MCP child stdin.",
+                format_with_stderr_tail(
+                    &self.stderr_ring,
+                    "Failed writing JSON-RPC request to MCP child stdin.".to_string(),
+                ),
             ));
         }
 
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(OrcaBotsError::mcp(
-                "child_exited",
-                "MCP child process terminated before replying.",
-            )),
+            Ok(Err(_)) => {
+                self.wait_briefly_for_stderr().await;
+                Err(OrcaBotsError::mcp(
+                    "child_exited",
+                    format_with_stderr_tail(
+                        &self.stderr_ring,
+                        "MCP child process terminated before replying.".to_string(),
+                    ),
+                ))
+            }
             Err(_) => {
                 if let Ok(mut map) = self.pending.lock() {
                     map.remove(&id);
                 }
                 Err(OrcaBotsError::mcp(
                     "rpc_timeout",
-                    format!("MCP JSON-RPC call '{method}' timed out."),
+                    format_with_stderr_tail(
+                        &self.stderr_ring,
+                        format!("MCP JSON-RPC call '{method}' timed out."),
+                    ),
                 ))
             }
         }
@@ -359,13 +657,56 @@ impl SharedMcpChild {
             }
         }
         if let Some(mut child) = self.child.lock().await.take() {
+            #[cfg(unix)]
+            if !self.reaped.load(Ordering::SeqCst)
+                && let Some(pid) = self.pid
+            {
+                kill_process_group(pid, "TERM");
+                let deadline = Instant::now() + Duration::from_millis(PROCESS_GROUP_TERM_GRACE_MS);
+                let mut exited = false;
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        exited = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                if !exited {
+                    kill_process_group(pid, "KILL");
+                }
+            }
             let _ = child.kill().await;
             let _ = child.wait().await;
+            self.reaped.store(true, Ordering::SeqCst);
         }
         if let Some(h) = self.writer_task.lock().ok().and_then(|mut s| s.take()) {
             h.abort();
         }
         if let Some(h) = self.reader_task.lock().ok().and_then(|mut s| s.take()) {
+            h.abort();
+        }
+        if let Some(h) = self.stderr_task.lock().ok().and_then(|mut s| s.take()) {
+            h.abort();
+        }
+    }
+}
+
+impl Drop for SharedMcpChild {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+        #[cfg(unix)]
+        if !self.reaped.swap(true, Ordering::SeqCst)
+            && let Some(pid) = self.pid
+        {
+            kill_process_group(pid, "KILL");
+        }
+        if let Some(h) = self.writer_task.lock().ok().and_then(|mut s| s.take()) {
+            h.abort();
+        }
+        if let Some(h) = self.reader_task.lock().ok().and_then(|mut s| s.take()) {
+            h.abort();
+        }
+        if let Some(h) = self.stderr_task.lock().ok().and_then(|mut s| s.take()) {
             h.abort();
         }
     }
@@ -384,6 +725,7 @@ pub struct SharedMcpPool {
     inner: Arc<AsyncMutex<PoolInner>>,
     failed_start_ttl: Duration,
     rpc_timeout: Duration,
+    require_handshake: bool,
 }
 
 impl std::fmt::Debug for SharedMcpPool {
@@ -391,6 +733,7 @@ impl std::fmt::Debug for SharedMcpPool {
         f.debug_struct("SharedMcpPool")
             .field("failed_start_ttl", &self.failed_start_ttl)
             .field("rpc_timeout", &self.rpc_timeout)
+            .field("require_handshake", &self.require_handshake)
             .finish()
     }
 }
@@ -402,8 +745,9 @@ impl Default for SharedMcpPool {
 }
 
 impl SharedMcpPool {
-    /// Creates a new `SharedMcpPool` with default `FAILED_START_MS` (10s) debounce
-    /// and `DEFAULT_MCP_RPC_TIMEOUT_MS` (30s) RPC timeout.
+    /// Creates a new `SharedMcpPool` with default `FAILED_START_MS` (10s) debounce,
+    /// `DEFAULT_MCP_RPC_TIMEOUT_MS` (30s) RPC timeout, and standard MCP `initialize`
+    /// handshake enabled.
     pub fn new() -> Self {
         Self {
             inner: Arc::new(AsyncMutex::new(PoolInner {
@@ -413,6 +757,7 @@ impl SharedMcpPool {
             })),
             failed_start_ttl: Duration::from_millis(FAILED_START_MS),
             rpc_timeout: Duration::from_millis(DEFAULT_MCP_RPC_TIMEOUT_MS),
+            require_handshake: true,
         }
     }
 
@@ -426,6 +771,21 @@ impl SharedMcpPool {
     pub fn with_rpc_timeout(mut self, timeout: Duration) -> Self {
         self.rpc_timeout = timeout;
         self
+    }
+
+    /// Controls whether the standard MCP `initialize` + `notifications/initialized` handshake
+    /// is performed automatically before forwarding tool requests (defaults to `true`).
+    pub fn with_handshake_required(mut self, required: bool) -> Self {
+        self.require_handshake = required;
+        self
+    }
+
+    /// Returns the bounded stderr diagnostic tail for a live logical `server_name`, if spawned.
+    pub async fn server_stderr_tail(&self, server_name: &str) -> Option<String> {
+        let inner = self.inner.lock().await;
+        let fp = inner.logical_servers.get(server_name)?;
+        let child = inner.processes.get(fp)?;
+        Some(child.stderr_tail())
     }
 
     /// Returns `true` if `fingerprint` currently sits in the active failed-start debounce cache.
@@ -564,13 +924,30 @@ impl SharedMcpPool {
             old.terminate_and_wait().await;
         }
 
-        let res = child_to_use.call(method, params, self.rpc_timeout).await;
+        let res = if self.require_handshake {
+            if method == "initialize" {
+                child_to_use
+                    .ensure_initialized(self.rpc_timeout, Some(params))
+                    .await
+            } else {
+                match child_to_use.ensure_initialized(self.rpc_timeout, None).await {
+                    Ok(_) => child_to_use.call_raw(method, params, self.rpc_timeout).await,
+                    Err(err) => Err(err),
+                }
+            }
+        } else {
+            child_to_use.call_raw(method, params, self.rpc_timeout).await
+        };
+
+        let handshake_failed =
+            self.require_handshake && !child_to_use.initialized.load(Ordering::Acquire);
         if let Err(ref err) = res
-            && !child_to_use.alive.load(Ordering::SeqCst)
+            && (!child_to_use.alive.load(Ordering::SeqCst) || handshake_failed)
         {
-            // Child died; remove from live pool and cache startup crash for FAILED_START_MS if it
-            // never completed a single JSON-RPC response!
-            let was_startup_crash = !child_to_use.ever_responded.load(Ordering::SeqCst);
+            // Child died or failed initial handshake; remove from live pool and cache startup
+            // failure for FAILED_START_MS if it never completed a full usable session.
+            let was_startup_crash = !child_to_use.ever_responded.load(Ordering::SeqCst)
+                || handshake_failed;
             let mut inner = self.inner.lock().await;
             if inner
                 .processes
@@ -816,5 +1193,167 @@ done
         assert!(cached_err.to_string().contains("failed_start_cached"));
 
         pool.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn shared_mcp_performs_standard_initialize_handshake_before_tools_list() {
+        // Strict MCP mock: rejects any call before `initialize` + `notifications/initialized`,
+        // and counts how many times `initialize` was received.
+        let strict_script = r#"
+init_count=0
+inited=0
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      init_count=$((init_count + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}}}}\n' "$id"
+      ;;
+    *'"method":"notifications/initialized"'*)
+      inited=1
+      ;;
+    *'"method":"tools/list"'*)
+      if [ "$inited" -eq 1 ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"demo"}],"init_count":%s}}\n' "$id" "$init_count"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"server not initialized"}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+"#;
+        let cfg = SharedMcpServerConfig {
+            command: "/bin/sh".into(),
+            args: vec!["-c".into(), strict_script.into()],
+            env: BTreeMap::new(),
+            cwd: None,
+        };
+        let pool = SharedMcpPool::new();
+
+        // Concurrent calls must handshake once and both succeed.
+        let (r1, r2) = tokio::join!(
+            pool.call("strict-mcp", &cfg, "tools/list", serde_json::json!({})),
+            pool.call("strict-mcp", &cfg, "tools/list", serde_json::json!({})),
+        );
+        let v1 = r1.expect("first tools/list must succeed after automatic MCP handshake");
+        let v2 = r2.expect("second tools/list must reuse initialized session");
+        assert_eq!(v1["init_count"].as_u64(), Some(1));
+        assert_eq!(v2["init_count"].as_u64(), Some(1));
+        assert_eq!(v1["tools"][0]["name"].as_str(), Some("demo"));
+
+        pool.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn shared_mcp_captures_bounded_stderr_tail_in_errors() {
+        // 1. Unit test ring buffer caps (64 lines / 16 KiB).
+        let mut ring = StderrRingBuffer::default();
+        for i in 0..100 {
+            ring.push_line(format!("stderr-line-{i:03}"));
+        }
+        assert!(ring.lines.len() <= STDERR_RING_MAX_LINES);
+        assert!(ring.total_bytes <= STDERR_RING_MAX_BYTES);
+        let summary = ring.tail_summary();
+        assert!(summary.contains("stderr-line-099"));
+        assert!(!summary.contains("stderr-line-000"));
+
+        // 2. Live child process crashing with stderr diagnostics surfaces stderr tail in error.
+        let crash_cfg = SharedMcpServerConfig {
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "echo 'FATAL_STDERR_MARKER: missing API key' >&2; exit 2".into(),
+            ],
+            env: BTreeMap::new(),
+            cwd: None,
+        };
+        let pool = SharedMcpPool::new();
+        let err = pool
+            .call("stderr-crash", &crash_cfg, "tools/list", serde_json::json!({}))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("FATAL_STDERR_MARKER: missing API key"),
+            "error must include captured stderr tail, got: {msg}"
+        );
+        pool.shutdown_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shared_mcp_process_group_kills_grandchild_on_shutdown_and_drop() {
+        let tmp = TempDir::new().unwrap();
+
+        let spawn_with_grandchild = |pid_file: &std::path::Path| -> SharedMcpServerConfig {
+            let script = format!(
+                r#"
+sleep 30 >/dev/null 2>&1 &
+echo $! > '{}'
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":true}}}}\n' "$id"
+  fi
+done
+"#,
+                pid_file.display()
+            );
+            SharedMcpServerConfig {
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), script],
+                env: BTreeMap::new(),
+                cwd: None,
+            }
+        };
+
+        let is_pid_alive = |pid: &str| -> bool {
+            std::process::Command::new("/bin/kill")
+                .args(["-0", pid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+
+        // 1. Explicit shutdown_all terminates the entire process group including grandchild.
+        let pid_file_1 = tmp.path().join("grandchild_shutdown.pid");
+        let cfg1 = spawn_with_grandchild(&pid_file_1);
+        let pool1 = SharedMcpPool::new();
+        pool1
+            .call("pg-shutdown", &cfg1, "ping", serde_json::json!({}))
+            .await
+            .unwrap();
+        let gc_pid_1 = fs::read_to_string(&pid_file_1).unwrap().trim().to_string();
+        assert!(
+            is_pid_alive(&gc_pid_1),
+            "grandchild {gc_pid_1} should be alive before shutdown"
+        );
+        pool1.shutdown_all().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !is_pid_alive(&gc_pid_1),
+            "grandchild {gc_pid_1} must be killed with process group on shutdown_all"
+        );
+
+        // 2. Dropping the pool without explicit shutdown_all also kills the process group.
+        let pid_file_2 = tmp.path().join("grandchild_drop.pid");
+        let cfg2 = spawn_with_grandchild(&pid_file_2);
+        let gc_pid_2 = {
+            let pool2 = SharedMcpPool::new();
+            pool2
+                .call("pg-drop", &cfg2, "ping", serde_json::json!({}))
+                .await
+                .unwrap();
+            let pid = fs::read_to_string(&pid_file_2).unwrap().trim().to_string();
+            assert!(is_pid_alive(&pid), "grandchild {pid} should be alive before drop");
+            pid
+        };
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !is_pid_alive(&gc_pid_2),
+            "grandchild {gc_pid_2} must be killed with process group on Drop"
+        );
     }
 }

@@ -307,11 +307,11 @@ pub fn tool_yielded_to_user(
 /// Returns `true` if a tool call is strictly read-only and safe to execute concurrently with
 /// other adjacent read-only calls (Codex `tools/parallel.rs` pattern).
 pub fn is_parallel_safe_tool(tool_name: &str, active_specs: &[HermesToolSpec]) -> bool {
-    if is_user_wait_tool(tool_name) {
+    if is_user_wait_tool(tool_name) || tool_name.starts_with("browser_") {
         return false;
     }
     if let Some(spec) = active_specs.iter().find(|s| s.name == tool_name) {
-        return spec.read_only;
+        return spec.read_only && spec.parallel_safe;
     }
     // MCP / marketplace connector read-only inspection conventions.
     let lower = tool_name.to_ascii_lowercase();

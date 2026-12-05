@@ -619,14 +619,60 @@ pub(super) fn dispatch_browser_namespace(
                 .get(&tab_id)
                 .cloned()
                 .unwrap_or_else(|| BrowserTabSessionState::new(tab_id.clone()));
-            let refs = if interactive_refs {
-                json!([
-                    { "ref": "@e1", "role": "button", "label": "Primary Action" },
-                    { "ref": "@e2", "role": "textbox", "label": "Search" },
-                ])
-            } else {
-                json!([])
-            };
+
+            if let Some(bridge) = handles.browser_bridge.read().clone() {
+                let live = bridge.snapshot(&tab_id, interactive_refs)?;
+                let redacted_url = fabushi_harness::browser_facts::redact_sensitive_url(&live.url);
+                let effective_url = if redacted_url.is_empty() {
+                    tab.url.clone()
+                } else {
+                    redacted_url
+                };
+                let origin = live
+                    .origin
+                    .clone()
+                    .or_else(|| fabushi_harness::browser_policy::destination_origin(&effective_url));
+                handles.browser_host_facts.update_current_page(
+                    &effective_url,
+                    origin.clone(),
+                    live.title.as_deref().unwrap_or(""),
+                );
+                if !effective_url.is_empty() {
+                    let mut tabs = handles.browser_tabs.write();
+                    let entry = tabs
+                        .entry(tab_id.clone())
+                        .or_insert_with(|| BrowserTabSessionState::new(tab_id.clone()));
+                    entry.url = effective_url.clone();
+                }
+                let refs = if interactive_refs {
+                    Value::Array(live.interactive_refs)
+                } else {
+                    json!([])
+                };
+                return Ok(json!({
+                    "tab_id": tab.tab_id,
+                    "url": effective_url,
+                    "origin": origin,
+                    "title": live.title,
+                    "design_mode_enabled": tab.design_mode_enabled,
+                    "viewport": {
+                        "preset": tab.viewport_preset,
+                        "width": tab.viewport_width,
+                        "height": tab.viewport_height,
+                    },
+                    "width": tab.viewport_width,
+                    "height": tab.viewport_height,
+                    "interactive_refs": refs,
+                    "last_capture": tab.last_capture,
+                    "backend": "bot-browser",
+                    "bridge_connected": true,
+                    "live_runtime_available": true,
+                    "host_facts_block": handles.browser_host_facts.render_system_block(None),
+                }));
+            }
+
+            // Never fabricate hardcoded `@e1`/`@e2` interactive refs when no live browser runtime
+            // bridge is attached; report honest unattached state and empty refs instead.
             Ok(json!({
                 "tab_id": tab.tab_id,
                 "url": tab.url,
@@ -638,8 +684,13 @@ pub(super) fn dispatch_browser_namespace(
                 },
                 "width": tab.viewport_width,
                 "height": tab.viewport_height,
-                "interactive_refs": refs,
+                "interactive_refs": [],
                 "last_capture": tab.last_capture,
+                "backend": "unattached",
+                "bridge_connected": false,
+                "live_runtime_available": false,
+                "unavailable_reason": "no live bot-browser runtime bridge is attached; live DOM interactive_refs are unavailable",
+                "host_facts_block": handles.browser_host_facts.render_system_block(None),
             }))
         }
         "certTrust.prompt" | "cert_trust.prompt" => {
@@ -670,10 +721,18 @@ pub(super) fn dispatch_browser_namespace(
                 .unwrap_or("tab-default")
                 .to_string();
             let url = req_str(params, &["url"])?;
-            let lc = url.trim().to_ascii_lowercase();
-            if !(lc.starts_with("http://") || lc.starts_with("https://") || lc == "about:blank") {
+            let trimmed_url = url.trim();
+            let is_blank = trimmed_url.eq_ignore_ascii_case("about:blank");
+            if !is_blank && !fabushi_harness::browser_policy::is_public_http_url(trimmed_url) {
+                handles.browser_host_facts.record_blocked_origin(
+                    trimmed_url,
+                    fabushi_harness::browser_policy::destination_origin(trimmed_url),
+                    "browser_policy_blocked",
+                    "disallowed or non-public browser navigation URL",
+                );
                 return Err(OrcaIdeRuntimeError::permission_denied(format!(
-                    "disallowed browser navigation scheme in URL '{url}'"
+                    "browser navigation blocked by fabushi_harness browser_policy: '{}'",
+                    fabushi_harness::browser_facts::redact_sensitive_url(trimmed_url)
                 )));
             }
             if let Some(expected_url) = opt_str(params, &["expected_url", "expectedUrl"]) {
@@ -687,28 +746,94 @@ pub(super) fn dispatch_browser_namespace(
                         .unwrap_or("")
                         .to_string()
                 };
-                if norm(url) != norm(expected_url) {
+                if norm(trimmed_url) != norm(expected_url) {
+                    let bridge_connected = handles.browser_bridge.read().is_some();
                     return Ok(json!({
                         "tab_id": tab_id,
-                        "url": url,
-                        "expected_url": expected_url,
+                        "url": fabushi_harness::browser_facts::redact_sensitive_url(trimmed_url),
+                        "expected_url": fabushi_harness::browser_facts::redact_sensitive_url(expected_url),
                         "surface": "security",
                         "auto_trusted": false,
                         "url_mismatch": true,
                         "navigated": false,
                         "security_surface_protected": true,
+                        "backend": if bridge_connected { "bot-browser" } else { "unattached" },
+                        "bridge_connected": bridge_connected,
+                        "host_facts_block": handles.browser_host_facts.render_system_block(None),
                     }));
                 }
             }
+
+            if let Some(bridge) = handles.browser_bridge.read().clone() {
+                let outcome = bridge.navigate(&tab_id, trimmed_url)?;
+                let final_trimmed = outcome.final_url.trim();
+                if !final_trimmed.eq_ignore_ascii_case("about:blank")
+                    && !fabushi_harness::browser_policy::is_public_http_url(final_trimmed)
+                {
+                    handles.browser_host_facts.record_blocked_origin(
+                        final_trimmed,
+                        fabushi_harness::browser_policy::destination_origin(final_trimmed),
+                        "browser_policy_redirect_blocked",
+                        "post-navigation URL violated fabushi_harness browser_policy",
+                    );
+                    return Err(OrcaIdeRuntimeError::permission_denied(format!(
+                        "browser redirect blocked by fabushi_harness browser_policy: '{}'",
+                        fabushi_harness::browser_facts::redact_sensitive_url(final_trimmed)
+                    )));
+                }
+                let redacted_final =
+                    fabushi_harness::browser_facts::redact_sensitive_url(final_trimmed);
+                let true_origin = outcome
+                    .origin
+                    .clone()
+                    .or_else(|| {
+                        fabushi_harness::browser_policy::destination_origin(final_trimmed)
+                    })
+                    .unwrap_or_else(|| "about:blank".to_string());
+                handles.browser_host_facts.record_navigation_observation(
+                    "navigate",
+                    &true_origin,
+                    final_trimmed,
+                    outcome.title.as_deref(),
+                );
+                let mut tabs = handles.browser_tabs.write();
+                let entry = tabs
+                    .entry(tab_id.clone())
+                    .or_insert_with(|| BrowserTabSessionState::new(tab_id.clone()));
+                entry.url = redacted_final.clone();
+                drop(tabs);
+                return Ok(json!({
+                    "tab_id": tab_id,
+                    "url": redacted_final,
+                    "origin": true_origin,
+                    "title": outcome.title,
+                    "navigated": outcome.navigated,
+                    "backend": "bot-browser",
+                    "bridge_connected": true,
+                    "live_runtime_available": true,
+                    "host_facts_block": handles.browser_host_facts.render_system_block(None),
+                }));
+            }
+
+            // Without an attached `bot-browser` bridge, never silently claim `navigated: true`.
+            // Persist the redacted intended URL on session state and report `navigated: false`.
+            let redacted_url = fabushi_harness::browser_facts::redact_sensitive_url(trimmed_url);
             let mut tabs = handles.browser_tabs.write();
             let entry = tabs
                 .entry(tab_id.clone())
                 .or_insert_with(|| BrowserTabSessionState::new(tab_id.clone()));
-            entry.url = url.to_string();
+            entry.url = redacted_url.clone();
+            drop(tabs);
             Ok(json!({
                 "tab_id": tab_id,
-                "url": url,
-                "navigated": true,
+                "url": redacted_url,
+                "navigated": false,
+                "backend": "unattached",
+                "bridge_connected": false,
+                "live_runtime_available": false,
+                "state_recorded_only": true,
+                "unavailable_reason": "no live bot-browser runtime bridge is attached; navigation was not executed",
+                "host_facts_block": handles.browser_host_facts.render_system_block(None),
             }))
         }
         other => Err(OrcaIdeRuntimeError::not_found(format!(

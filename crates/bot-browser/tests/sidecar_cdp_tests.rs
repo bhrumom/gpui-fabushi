@@ -681,6 +681,12 @@ fn test_socket_path_relocates_when_deep_account_dir_exceeds_sun_len() {
 fn install_mock_engine_script(engine_root: &std::path::Path, script_body: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let ver_dir = engine_root.join(expected_engine_version());
+    #[cfg(target_os = "macos")]
+    let bin_dir = ver_dir
+        .join("OpenCode Browser Engine.app")
+        .join("Contents")
+        .join("MacOS");
+    #[cfg(not(target_os = "macos"))]
     let bin_dir = ver_dir.join("OpenCode Browser Engine");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let exe = bin_dir.join("opencode-browser-engine");
@@ -709,7 +715,10 @@ async fn test_early_exit_captures_stderr_exit_code_and_writes_diagnostic_logs() 
     );
 
     let host = CefEngineHost::new_with_engine_root(&deep_data_dir, &engine_root);
-    let err = host.ensure_connected().expect_err("mock exit 42 must fail");
+    let err = {
+        let _guard = ENV_SOCKET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        host.ensure_connected().expect_err("mock exit 42 must fail")
+    };
     assert!(
         matches!(err, bot_browser::engine::Fault::Exited(Some(bot_browser::engine::Ended::Code(42)))),
         "expected Fault::Exited(Code(42)), got {err:?}"
@@ -752,7 +761,10 @@ async fn test_damaged_bundle_stderr_triggers_self_healing_discard() {
     assert!(ver_dir.is_dir());
 
     let host = CefEngineHost::new_with_engine_root(&data_dir, &engine_root);
-    let _ = host.ensure_connected();
+    {
+        let _guard = ENV_SOCKET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = host.ensure_connected();
+    }
     assert!(
         !ver_dir.exists(),
         "damaged engine version dir must be automatically discarded for self-healing reinstall"
@@ -1311,8 +1323,7 @@ async fn test_oauth_adopted_popup_opener_visibility_window_close_passkey_and_rel
         let mut reader = BufReader::new(stream);
         let send = |w: &mut std::os::unix::net::UnixStream, msg: &EngineMsg| {
             let mut s = serde_json::to_string(msg).unwrap();
-            s.push('
-');
+            s.push('\n');
             let _ = w.write_all(s.as_bytes());
             let _ = w.flush();
         };
@@ -1322,8 +1333,7 @@ async fn test_oauth_adopted_popup_opener_visibility_window_close_passkey_and_rel
             let mut w = writer_trigger;
             while let Ok(ev) = trigger_rx.recv() {
                 let mut s = serde_json::to_string(&ev).unwrap();
-                s.push('
-');
+                s.push('\n');
                 if w.write_all(s.as_bytes()).is_err() {
                     break;
                 }
@@ -1379,11 +1389,23 @@ async fn test_oauth_adopted_popup_opener_visibility_window_close_passkey_and_rel
                 }
                 HostMsg::OpenTab { tab_id, url, .. } => {
                     open_ids_srv.lock().unwrap().push(tab_id);
-                    let mut snap = TabSnapshot::default();
-                    snap.tab_id = tab_id;
-                    snap.url = url;
-                    snap.title = "X。尽是新鲜事 / X".to_string();
-                    snap.loading = false;
+                    let snap = TabSnapshot {
+                        tab_id,
+                        url,
+                        title: "X。尽是新鲜事 / X".to_string(),
+                        loading: false,
+                        can_go_back: false,
+                        can_go_forward: false,
+                        zoom: 1.0,
+                        cursor: CursorKind::Default,
+                        load_error: None,
+                        favicon: None,
+                        context: ContextKind::Default,
+                        preview: None,
+                        agent_driven: false,
+                        document: 1,
+                        audible: false,
+                    };
                     send(&mut writer, &EngineMsg::TabUpdate { tab: snap });
                 }
                 HostMsg::SetVisibleTabs { tab_ids } => {

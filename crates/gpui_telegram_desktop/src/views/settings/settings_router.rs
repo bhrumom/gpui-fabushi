@@ -21,7 +21,8 @@ use crate::views::settings::sections::{
     settings_notifications_reactions::ReactionsNotifySource,
     settings_privacy_security::SettingsVaultAction,
     SettingsActiveSessionsSections, SettingsAdvancedSections, SettingsAiProvidersSections,
-    SettingsBlockedPeersSections, SettingsBrowserEvent, SettingsBrowserSections,
+    SettingsBlockedPeersSections, SettingsBrowserEvent, SettingsBrowserInputField,
+    SettingsBrowserSections,
     SettingsBusinessSections, SettingsCallsSections, SettingsChatSections,
     SettingsComputersSections, SettingsCreditsSections, SettingsFoldersSections,
     SettingsGlobalTtlSections, SettingsInformationSections, SettingsLocalPasscodeSections,
@@ -206,6 +207,7 @@ pub enum SettingsActiveInputKey {
         field: AiProviderField,
         editor_gen: u64,
     },
+    Browser(SettingsBrowserInputField),
     SearchQuery,
     NavSearchQuery,
 }
@@ -1544,6 +1546,10 @@ impl SettingsRouter {
                     )
                 })
             }
+            SettingsSectionType::Browser => self.settings_browser.as_ref().and_then(|sb| {
+                let f = sb.read(cx).active_input;
+                (f != SettingsBrowserInputField::None).then_some(SettingsActiveInputKey::Browser(f))
+            }),
             SettingsSectionType::Search => Some(SettingsActiveInputKey::SearchQuery),
             _ => None,
         }
@@ -1620,6 +1626,11 @@ impl SettingsRouter {
                 .settings_ai_providers
                 .as_ref()
                 .map(|ap| ap.read(cx).active_field_text().to_string())
+                .unwrap_or_default(),
+            SettingsSectionType::Browser => self
+                .settings_browser
+                .as_ref()
+                .map(|sb| sb.read(cx).active_input_text().to_string())
                 .unwrap_or_default(),
             SettingsSectionType::Search => self
                 .settings_search
@@ -1711,6 +1722,15 @@ impl SettingsRouter {
                 cx.notify();
                 true
             }
+            SettingsSectionType::Browser => {
+                let sb = self.ensure_browser(cx);
+                sb.update(cx, |sb, sb_cx| {
+                    sb.ime_preedit = normalized;
+                    sb_cx.notify();
+                });
+                cx.notify();
+                true
+            }
             _ => false,
         }
     }
@@ -1789,6 +1809,15 @@ impl SettingsRouter {
                 }
             }
         }
+        if let Some(sb) = self.settings_browser.clone() {
+            if sb.read(cx).ime_preedit.is_some() {
+                sb.update(cx, |sb, sb_cx| {
+                    sb.ime_preedit = None;
+                    sb_cx.notify();
+                });
+                changed = true;
+            }
+        }
         if changed {
             cx.notify();
         }
@@ -1853,6 +1882,13 @@ impl SettingsRouter {
                 let ap = self.ensure_ai_providers(cx);
                 ap.update(cx, |ap, ap_cx| {
                     ap.clear_active_input(ap_cx);
+                });
+            }
+            SettingsSectionType::Browser => {
+                let sb = self.ensure_browser(cx);
+                sb.update(cx, |sb, sb_cx| {
+                    sb.clear_active_input();
+                    sb_cx.notify();
                 });
             }
             SettingsSectionType::Search => {
@@ -1927,6 +1963,14 @@ impl SettingsRouter {
                 let ap = self.ensure_ai_providers(cx);
                 ap.update(cx, |ap, ap_cx| {
                     ap.push_input_text(text, ap_cx);
+                });
+            }
+            SettingsSectionType::Browser => {
+                let sb = self.ensure_browser(cx);
+                sb.update(cx, |sb, sb_cx| {
+                    sb.ime_preedit = None;
+                    sb.push_input_text(text);
+                    sb_cx.notify();
                 });
             }
             SettingsSectionType::Search => {
@@ -2173,6 +2217,19 @@ impl SettingsRouter {
                     }
                 });
                 handled
+            }
+            SettingsSectionType::Browser => {
+                if !matches!(key, "backspace" | "enter" | "escape") {
+                    return Some(false);
+                }
+                let sb = self.ensure_browser(cx);
+                sb.update(cx, |sb, sb_cx| {
+                    let ok = sb.handle_non_char_key(key);
+                    if ok {
+                        sb_cx.notify();
+                    }
+                    ok
+                })
             }
             SettingsSectionType::Search => {
                 if !matches!(key, "backspace" | "up" | "down" | "enter") {

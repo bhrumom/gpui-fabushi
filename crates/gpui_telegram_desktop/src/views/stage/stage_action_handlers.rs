@@ -1649,6 +1649,12 @@ impl ConversationStage {
                             draft.clear();
                         }
                     }
+                    BotAssistCardAction::ToggleSubagentActivityExpanded { card_id } => {
+                        self.toggle_subagent_activity_expanded(&card_id);
+                    }
+                    BotAssistCardAction::SetDomainApprovalDenyNote { card_id, note } => {
+                        self.set_domain_approval_deny_note(&card_id, note);
+                    }
                     BotAssistCardAction::SubmitLogin { .. }
                     | BotAssistCardAction::ApproveReuse { .. }
                     | BotAssistCardAction::CancelCard { .. }
@@ -1657,7 +1663,10 @@ impl ConversationStage {
                     | BotAssistCardAction::CompleteBrowserTakeover { .. }
                     | BotAssistCardAction::CancelBrowserTakeover { .. }
                     | BotAssistCardAction::OpenConnectorPage { .. }
-                    | BotAssistCardAction::RefreshOrReauthConnector { .. } => {
+                    | BotAssistCardAction::RefreshOrReauthConnector { .. }
+                    | BotAssistCardAction::ExportSubagentDownload { .. }
+                    | BotAssistCardAction::ResolveDomainApproval { .. }
+                    | BotAssistCardAction::FillFromCredentialVault { .. } => {
                         self.pending_bot_assist_action = Some(ba);
                     }
                 },

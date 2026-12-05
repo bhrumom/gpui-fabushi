@@ -10,12 +10,14 @@
 //!   5-minute attempt TTL (`ATTEMPT_TTL_SECS = 300`), and 15s token deadline (`TOKEN_DEADLINE_SECS = 15`).
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use fabushi_harness::browser_policy;
+use fabushi_harness::security::policy::{HttpPolicyError, SafeHttpPolicy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
@@ -70,108 +72,39 @@ impl OAuthSecurityPolicy {
     }
 }
 
-fn is_blocked_ipv4(ip: Ipv4Addr, allow_loopback: bool) -> bool {
-    let [a, b, c, _d] = ip.octets();
-    if ip.is_loopback() {
-        return !allow_loopback;
+fn is_pure_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback(),
     }
-    if ip.is_unspecified()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-    {
-        return true;
-    }
-    // 0.0.0.0/8 ("this network")
-    if a == 0 {
-        return true;
-    }
-    // 100.64.0.0/10 (Carrier-Grade NAT RFC 6598)
-    if a == 100 && (64..=127).contains(&b) {
-        return true;
-    }
-    // 192.0.0.0/24 (IETF protocol assignments)
-    if a == 192 && b == 0 && c == 0 {
-        return true;
-    }
-    // 198.18.0.0/15 (Benchmarking)
-    if a == 198 && (b == 18 || b == 19) {
-        return true;
-    }
-    // 240.0.0.0/4 (Reserved / future use)
-    if a >= 240 {
-        return true;
-    }
-    false
-}
-
-fn is_blocked_ipv6(ip: Ipv6Addr, allow_loopback: bool) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_blocked_ipv4(v4, allow_loopback);
-    }
-    if ip.is_loopback() {
-        return !allow_loopback;
-    }
-    if ip.is_unspecified() || ip.is_multicast() {
-        return true;
-    }
-    let segs = ip.segments();
-    // Unique Local Addresses: fc00::/7
-    if (segs[0] & 0xfe00) == 0xfc00 {
-        return true;
-    }
-    // Link-Local Unicast: fe80::/10
-    if (segs[0] & 0xffc0) == 0xfe80 {
-        return true;
-    }
-    // Site-Local (deprecated): fec0::/10
-    if (segs[0] & 0xffc0) == 0xfec0 {
-        return true;
-    }
-    // Documentation: 2001:db8::/32
-    if segs[0] == 0x2001 && segs[1] == 0x0db8 {
-        return true;
-    }
-    // NAT64 well-known prefix: 64:ff9b::/96 (embedded IPv4 in last 32 bits)
-    if segs[0] == 0x0064
-        && segs[1] == 0xff9b
-        && segs[2] == 0
-        && segs[3] == 0
-        && segs[4] == 0
-        && segs[5] == 0
-    {
-        let embedded = Ipv4Addr::new(
-            (segs[6] >> 8) as u8,
-            (segs[6] & 0xff) as u8,
-            (segs[7] >> 8) as u8,
-            (segs[7] & 0xff) as u8,
-        );
-        return is_blocked_ipv4(embedded, allow_loopback);
-    }
-    false
 }
 
 /// Returns `true` when `ip` is disallowed by SSRF protection under `allow_loopback`.
+/// Delegates canonical IP classification directly to `fabushi_harness::browser_policy::is_public_ip`.
 pub fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_blocked_ipv4(v4, allow_loopback),
-        IpAddr::V6(v6) => is_blocked_ipv6(v6, allow_loopback),
+    if allow_loopback && is_pure_loopback_ip(ip) {
+        return false;
+    }
+    !browser_policy::is_public_ip(ip)
+}
+
+fn map_http_policy_error(err: HttpPolicyError) -> OrcaBotsError {
+    match err {
+        HttpPolicyError::InvalidUrl { .. } | HttpPolicyError::MissingHostOrPort { .. } => {
+            OrcaBotsError::oauth("invalid_endpoint_url", err.to_string())
+        }
+        HttpPolicyError::DnsResolutionFailed { .. } | HttpPolicyError::EmptyDnsResolution { .. } => {
+            OrcaBotsError::oauth("dns_resolution_failed", err.to_string())
+        }
+        HttpPolicyError::NonPublicResolvedIp { .. } => {
+            OrcaBotsError::oauth("ssrf_ip_blocked", err.to_string())
+        }
+        other => OrcaBotsError::oauth("ssrf_host_blocked", other.to_string()),
     }
 }
 
-fn is_forbidden_hostname(host_lower: &str, allow_loopback: bool) -> bool {
-    if host_lower == "localhost" || host_lower.ends_with(".localhost") {
-        return !allow_loopback;
-    }
-    host_lower == "metadata.google.internal"
-        || host_lower.ends_with(".internal")
-        || host_lower.ends_with(".local")
-        || host_lower.ends_with(".localdomain")
-}
-
-/// Validates an OAuth endpoint URL syntactically and against SSRF IP/scheme rules.
+/// Validates an OAuth endpoint URL syntactically and against SSRF IP/scheme rules
+/// backed by `fabushi_harness::security::policy::SafeHttpPolicy` and `browser_policy::network`.
 pub fn validate_oauth_endpoint_url(raw_url: &str, policy: OAuthSecurityPolicy) -> Result<Url> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 {
@@ -194,64 +127,50 @@ pub fn validate_oauth_endpoint_url(raw_url: &str, policy: OAuthSecurityPolicy) -
         ));
     };
 
-    let is_literal_loopback = match host {
-        Host::Ipv4(v4) => v4.is_loopback(),
-        Host::Ipv6(v6) => v6.is_loopback(),
-        Host::Domain(dom) => {
-            let lower = dom.to_ascii_lowercase();
-            lower == "localhost" || lower.ends_with(".localhost")
-        }
-    };
-
-    match parsed.scheme() {
-        "https" => {}
-        "http" if policy.allow_loopback_http && is_literal_loopback => {}
-        other => {
-            return Err(OrcaBotsError::oauth(
-                "ssrf_scheme_blocked",
-                format!("OAuth endpoint scheme '{other}' is blocked (HTTPS required)."),
-            ));
+    if policy.allow_loopback_http {
+        let is_test_loopback = match host {
+            Host::Ipv4(v4) => v4.is_loopback(),
+            Host::Ipv6(v6) => v6.is_loopback(),
+            Host::Domain(dom) => {
+                let lower = dom.trim_end_matches('.').to_ascii_lowercase();
+                lower == "localhost" || lower.ends_with(".localhost")
+            }
+        };
+        if is_test_loopback && matches!(parsed.scheme(), "http" | "https") {
+            return Ok(parsed);
         }
     }
 
-    match host {
-        Host::Ipv4(v4) => {
-            if is_blocked_ipv4(v4, policy.allow_loopback_http) {
-                return Err(OrcaBotsError::oauth(
-                    "ssrf_ip_blocked",
-                    format!("OAuth endpoint IP '{v4}' is blocked by SSRF guard."),
-                ));
-            }
-        }
-        Host::Ipv6(v6) => {
-            if is_blocked_ipv6(v6, policy.allow_loopback_http) {
-                return Err(OrcaBotsError::oauth(
-                    "ssrf_ip_blocked",
-                    format!("OAuth endpoint IP '{v6}' is blocked by SSRF guard."),
-                ));
-            }
-        }
-        Host::Domain(domain) => {
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lower.is_empty() || is_forbidden_hostname(&lower, policy.allow_loopback_http) {
-                return Err(OrcaBotsError::oauth(
-                    "ssrf_host_blocked",
-                    format!("OAuth endpoint host '{domain}' is blocked by SSRF guard."),
-                ));
-            }
-        }
+    if parsed.scheme() != "https" {
+        return Err(OrcaBotsError::oauth(
+            "ssrf_scheme_blocked",
+            format!(
+                "OAuth endpoint scheme '{}' is blocked (HTTPS required).",
+                parsed.scheme()
+            ),
+        ));
     }
 
-    Ok(parsed)
+    SafeHttpPolicy::validate_url_syntax(trimmed).map_err(map_http_policy_error)
 }
 
-/// Validates an OAuth endpoint URL AND resolves its DNS records, rejecting ANY
-/// resolved IP that violates `policy` (preventing DNS rebinding to private/metadata IPs).
+/// Validates an OAuth endpoint URL AND resolves its DNS records via
+/// `fabushi_harness::security::policy::SafeHttpPolicy`, rejecting ANY resolved IP that
+/// violates `policy` (preventing DNS rebinding to private/metadata IPs).
 pub async fn resolve_and_validate_oauth_url(
     raw_url: &str,
     policy: OAuthSecurityPolicy,
 ) -> Result<(Url, Vec<SocketAddr>)> {
     let parsed = validate_oauth_endpoint_url(raw_url, policy)?;
+
+    if !policy.allow_loopback_http {
+        let endpoint = SafeHttpPolicy::default()
+            .validate_url_and_resolved_ips(raw_url.trim())
+            .await
+            .map_err(map_http_policy_error)?;
+        return Ok((endpoint.url, endpoint.resolved_addrs));
+    }
+
     let port = parsed.port_or_known_default().ok_or_else(|| {
         OrcaBotsError::oauth("invalid_endpoint_url", "OAuth endpoint URL lacks a known port.")
     })?;
@@ -1091,6 +1010,13 @@ mod tests {
             "https://[::ffff:169.254.169.254]/token",
             "https://[::ffff:127.0.0.1]/token",
             "https://224.0.0.1/token",
+            // Non-canonical IPv4 encodings & cloud metadata domains guarded by browser_policy:
+            "https://127.1/token",
+            "https://0x7f000001/token",
+            "https://0177.0.0.1/token",
+            "https://2130706433/token",
+            "https://metadata.goog/token",
+            "https://printer.local/token",
         ];
         for raw in blocked_urls {
             assert!(

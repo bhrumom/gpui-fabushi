@@ -4460,7 +4460,7 @@ impl CommunityWorkspace {
                             );
                         }),
                     )
-                    .child(tr_str(lang, "发送到 Telegram 聊天", "Send via chat")),
+                    .child(tr_str(lang, "发送到 Fabushi 聊天", "Send to Fabushi Chat")),
             )
             .child(
                 div()

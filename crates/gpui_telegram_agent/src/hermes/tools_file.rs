@@ -3,7 +3,70 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+
+/// Hard ceiling (16 MiB) for single-call `read_file` to prevent OOM on huge files/logs.
+pub(crate) const MAX_READ_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum backtracking steps allowed per line in `MiniRegex` to prevent ReDoS CPU stalls.
+pub(crate) const MAX_REGEX_BACKTRACK_STEPS: usize = 50_000;
+
+fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("Failed to stat '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("Path '{}' is not a regular file", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "File '{}' is too large ({} bytes, limit {} bytes / {} MiB); refusing to read entire file into memory",
+            path.display(),
+            meta.len(),
+            max_bytes,
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    let file = fs::File::open(path)
+        .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(256 * 1024));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "File '{}' exceeded maximum read size limit ({} bytes / {} MiB)",
+            path.display(),
+            max_bytes,
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Atomically writes `bytes` to `target` by creating a sibling temporary file in the same
+/// directory, flushing & syncing it to disk, preserving existing file permissions when present,
+/// and atomically renaming it over `target`.
+pub(crate) fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let existing_perms = fs::metadata(target).ok().map(|m| m.permissions());
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| {
+        format!(
+            "Failed to create temporary sibling file in '{}': {e}",
+            parent.display()
+        )
+    })?;
+    tmp.write_all(bytes)
+        .map_err(|e| format!("Failed writing temporary file for '{}': {e}", target.display()))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("Failed syncing temporary file for '{}': {e}", target.display()))?;
+    if let Some(perms) = existing_perms {
+        let _ = fs::set_permissions(tmp.path(), perms);
+    }
+    tmp.persist(target)
+        .map_err(|e| format!("Failed atomically renaming into '{}': {}", target.display(), e.error))?;
+    Ok(())
+}
 
 use super::security::scan_content_for_injection;
 use super::toolsets::{HermesToolContext, HermesToolResult};
@@ -277,14 +340,9 @@ fn tool_read_file(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
         Ok(p) => p,
         Err(e) => return HermesToolResult::err("read_file", e),
     };
-    let bytes = match fs::read(&resolved) {
+    let bytes = match read_file_bounded(&resolved, MAX_READ_FILE_BYTES) {
         Ok(b) => b,
-        Err(e) => {
-            return HermesToolResult::err(
-                "read_file",
-                format!("Failed to read '{}': {e}", resolved.display()),
-            )
-        }
+        Err(e) => return HermesToolResult::err("read_file", e),
     };
     if is_probably_binary(&bytes) {
         return HermesToolResult::ok(
@@ -327,11 +385,23 @@ fn tool_read_file(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
         .and_then(|v| v.as_u64())
         .unwrap_or(400)
         .max(1) as usize;
-    let end_line = args
+    let raw_end_line = args
         .get("end_line")
         .and_then(|v| v.as_u64())
-        .map(|v| (v as usize).min(total_lines))
-        .unwrap_or_else(|| (start_line + limit - 1).min(total_lines));
+        .map(|v| v as usize);
+    if let Some(raw_end) = raw_end_line {
+        if raw_end < start_line {
+            return HermesToolResult::err(
+                "read_file",
+                format!(
+                    "Invalid line range: end_line ({raw_end}) cannot be less than start_line ({start_line})"
+                ),
+            );
+        }
+    }
+    let end_line = raw_end_line
+        .map(|v| v.min(total_lines))
+        .unwrap_or_else(|| (start_line.saturating_add(limit).saturating_sub(1)).min(total_lines));
     let with_line_numbers = args
         .get("with_line_numbers")
         .and_then(|v| v.as_bool())
@@ -425,18 +495,18 @@ async fn tool_write_file(args: Value, ctx: &HermesToolContext) -> HermesToolResu
     }
 
     let final_bytes = if append && resolved.exists() {
-        let mut existing = fs::read(&resolved).unwrap_or_default();
+        let mut existing = match read_file_bounded(&resolved, MAX_READ_FILE_BYTES) {
+            Ok(b) => b,
+            Err(e) => return HermesToolResult::err("write_file", e),
+        };
         existing.extend_from_slice(content.as_bytes());
         existing
     } else {
         content.as_bytes().to_vec()
     };
 
-    if let Err(e) = fs::write(&resolved, &final_bytes) {
-        return HermesToolResult::err(
-            "write_file",
-            format!("Failed to write '{}': {e}", resolved.display()),
-        );
+    if let Err(e) = atomic_write_file(&resolved, &final_bytes) {
+        return HermesToolResult::err("write_file", e);
     }
 
     HermesToolResult::ok(
@@ -535,11 +605,8 @@ async fn tool_patch(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
         return HermesToolResult::err("patch", e);
     }
 
-    if let Err(e) = fs::write(&resolved, patched.as_bytes()) {
-        return HermesToolResult::err(
-            "patch",
-            format!("Failed to write patched '{}': {e}", resolved.display()),
-        );
+    if let Err(e) = atomic_write_file(&resolved, patched.as_bytes()) {
+        return HermesToolResult::err("patch", e);
     }
 
     HermesToolResult::ok(
@@ -1080,23 +1147,58 @@ impl MiniRegex {
     }
 
     fn is_match(&self, line: &str) -> bool {
+        self.is_match_checked(line).0
+    }
+
+    /// Matches `line` with a hard backtracking budget (`MAX_REGEX_BACKTRACK_STEPS`), returning
+    /// `(matched, budget_exceeded)` so catastrophic backtracking / ReDoS aborts cleanly.
+    fn is_match_checked(&self, line: &str) -> (bool, bool) {
         if let Some(lit) = &self.literal_fallback {
-            return if self.case_insensitive {
+            let hit = if self.case_insensitive {
                 line.to_ascii_lowercase().contains(&lit.to_ascii_lowercase())
             } else {
                 line.contains(lit)
             };
+            return (hit, false);
         }
         let chars: Vec<char> = line.chars().collect();
-        self.branches.iter().any(|atoms| {
-            if self.anchored_start {
-                match_atoms_at(atoms, &chars, 0, self.anchored_end, self.case_insensitive)
-            } else {
-                (0..=chars.len()).any(|start| {
-                    match_atoms_at(atoms, &chars, start, self.anchored_end, self.case_insensitive)
-                })
+        let mut steps = 0usize;
+        for atoms in &self.branches {
+            if steps >= MAX_REGEX_BACKTRACK_STEPS {
+                return (false, true);
             }
-        })
+            if self.anchored_start {
+                if match_atoms_at(
+                    atoms,
+                    &chars,
+                    0,
+                    self.anchored_end,
+                    self.case_insensitive,
+                    &mut steps,
+                    MAX_REGEX_BACKTRACK_STEPS,
+                ) {
+                    return (true, false);
+                }
+            } else {
+                for start in 0..=chars.len() {
+                    if steps >= MAX_REGEX_BACKTRACK_STEPS {
+                        return (false, true);
+                    }
+                    if match_atoms_at(
+                        atoms,
+                        &chars,
+                        start,
+                        self.anchored_end,
+                        self.case_insensitive,
+                        &mut steps,
+                        MAX_REGEX_BACKTRACK_STEPS,
+                    ) {
+                        return (true, false);
+                    }
+                }
+            }
+        }
+        (false, steps >= MAX_REGEX_BACKTRACK_STEPS)
     }
 }
 
@@ -1246,7 +1348,13 @@ fn match_atoms_at(
     pos: usize,
     require_end: bool,
     ci: bool,
+    steps: &mut usize,
+    max_steps: usize,
 ) -> bool {
+    if *steps >= max_steps {
+        return false;
+    }
+    *steps += 1;
     if atoms.is_empty() {
         return !require_end || pos == chars.len();
     }
@@ -1256,32 +1364,46 @@ fn match_atoms_at(
         Quantifier::One => {
             pos < chars.len()
                 && char_matches(&first.matcher, chars[pos], ci)
-                && match_atoms_at(rest, chars, pos + 1, require_end, ci)
+                && match_atoms_at(rest, chars, pos + 1, require_end, ci, steps, max_steps)
         }
         Quantifier::ZeroOrOne => {
             (pos < chars.len()
                 && char_matches(&first.matcher, chars[pos], ci)
-                && match_atoms_at(rest, chars, pos + 1, require_end, ci))
-                || match_atoms_at(rest, chars, pos, require_end, ci)
+                && match_atoms_at(rest, chars, pos + 1, require_end, ci, steps, max_steps))
+                || match_atoms_at(rest, chars, pos, require_end, ci, steps, max_steps)
         }
         Quantifier::ZeroOrMore => {
             let mut max_end = pos;
             while max_end < chars.len() && char_matches(&first.matcher, chars[max_end], ci) {
                 max_end += 1;
             }
-            (pos..=max_end)
-                .rev()
-                .any(|p| match_atoms_at(rest, chars, p, require_end, ci))
+            for p in (pos..=max_end).rev() {
+                if *steps >= max_steps {
+                    return false;
+                }
+                if match_atoms_at(rest, chars, p, require_end, ci, steps, max_steps) {
+                    return true;
+                }
+            }
+            false
         }
         Quantifier::OneOrMore => {
             let mut max_end = pos;
             while max_end < chars.len() && char_matches(&first.matcher, chars[max_end], ci) {
                 max_end += 1;
             }
-            max_end > pos
-                && ((pos + 1)..=max_end)
-                    .rev()
-                    .any(|p| match_atoms_at(rest, chars, p, require_end, ci))
+            if max_end <= pos {
+                return false;
+            }
+            for p in ((pos + 1)..=max_end).rev() {
+                if *steps >= max_steps {
+                    return false;
+                }
+                if match_atoms_at(rest, chars, p, require_end, ci, steps, max_steps) {
+                    return true;
+                }
+            }
+            false
         }
     }
 }
@@ -1638,5 +1760,110 @@ mod tests {
         assert!(res.success);
         assert!(res.output.contains("a.rs:1:"));
         assert!(!res.output.contains("b.txt"));
+    }
+
+    #[tokio::test]
+    async fn test_atomic_write_and_patch_leave_no_temp_files() {
+        let tmp = TempDirGuard::new("atomic_write");
+        let ctx = HermesToolContext::new(&tmp.0).with_session("atomic_s1", 1);
+
+        let w = HermesToolExecutor::execute(
+            "write_file",
+            json!({ "path": "config.toml", "content": "mode = \"v1\"\n" }),
+            &ctx,
+        )
+        .await;
+        assert!(w.success, "write_file failed: {}", w.output);
+        assert_eq!(
+            fs::read_to_string(tmp.0.join("config.toml")).unwrap(),
+            "mode = \"v1\"\n"
+        );
+
+        let p = HermesToolExecutor::execute(
+            "patch",
+            json!({
+                "path": "config.toml",
+                "old_text": "mode = \"v1\"",
+                "new_text": "mode = \"v2\""
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(p.success, "patch failed: {}", p.output);
+        assert_eq!(
+            fs::read_to_string(tmp.0.join("config.toml")).unwrap(),
+            "mode = \"v2\"\n"
+        );
+
+        // No sibling tempfile should linger in the workspace directory
+        let entries: Vec<String> = fs::read_dir(&tmp.0)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["config.toml".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_read_file_rejects_oversized_file_and_inverted_line_range() {
+        let tmp = TempDirGuard::new("read_guards");
+        let small = tmp.0.join("lines.txt");
+        fs::write(&small, "l1\nl2\nl3\nl4\nl5\n").unwrap();
+        let ctx = HermesToolContext::new(&tmp.0);
+
+        // end_line < start_line must return an explicit error instead of silent empty output
+        let inverted = HermesToolExecutor::execute(
+            "read_file",
+            json!({ "path": "lines.txt", "start_line": 4, "end_line": 2 }),
+            &ctx,
+        )
+        .await;
+        assert!(!inverted.success, "expected error for end_line < start_line");
+        assert!(
+            inverted.output.contains("end_line") && inverted.output.contains("start_line"),
+            "unexpected message: {}",
+            inverted.output
+        );
+
+        // File exceeding 16 MiB must be refused before loading into memory (use sparse set_len)
+        let huge = tmp.0.join("huge.log");
+        let f = fs::File::create(&huge).unwrap();
+        f.set_len(MAX_READ_FILE_BYTES + 1).unwrap();
+        drop(f);
+
+        let huge_res = HermesToolExecutor::execute(
+            "read_file",
+            json!({ "path": "huge.log" }),
+            &ctx,
+        )
+        .await;
+        assert!(!huge_res.success, "oversized file must be rejected");
+        assert!(
+            huge_res.output.contains("too large") || huge_res.output.contains("limit"),
+            "unexpected error: {}",
+            huge_res.output
+        );
+    }
+
+    #[test]
+    fn test_mini_regex_redos_backtracking_budget_aborts_quickly() {
+        let re = MiniRegex::compile("a+a+a+a+a+a+a+a+a+a+b", true, false);
+        let evil = format!("{}c", "a".repeat(36));
+        let started = std::time::Instant::now();
+        let (matched, budget_exceeded) = re.is_match_checked(&evil);
+        let elapsed = started.elapsed();
+        assert!(!matched);
+        assert!(
+            budget_exceeded,
+            "pathological regex must trip MAX_REGEX_BACKTRACK_STEPS"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "ReDoS protection took too long: {elapsed:?}"
+        );
+
+        // Normal regex still works cleanly
+        let ok_re = MiniRegex::compile("^fn\\s+\\w+\\(", true, false);
+        assert_eq!(ok_re.is_match_checked("fn hello_world()"), (true, false));
     }
 }

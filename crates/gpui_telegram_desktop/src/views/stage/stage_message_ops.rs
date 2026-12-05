@@ -1219,6 +1219,7 @@ impl ConversationStage {
                 Some(BotAssistRenderContext {
                     login_drafts: &self.bot_assist_login_drafts,
                     click_drafts: &self.bot_assist_click_drafts,
+                    domain_prompts: &self.bot_assist_domain_prompts,
                     active_field: self.active_bot_card_field.as_ref(),
                     ime_preedit: self.bot_assist_ime_preedit.as_deref(),
                     agent_name: self
@@ -1358,6 +1359,7 @@ impl ConversationStage {
         }
         self.bot_assist_login_drafts.clear();
         self.bot_assist_click_drafts.clear();
+        self.bot_assist_domain_prompts.clear();
         self.active_bot_card_field = None;
         self.bot_assist_ime_preedit = None;
         self.pending_bot_assist_action = None;
@@ -1369,6 +1371,7 @@ impl ConversationStage {
             draft.clear_and_zeroize();
         }
         self.bot_assist_click_drafts.remove(card_id);
+        self.bot_assist_domain_prompts.remove(card_id);
         if self
             .active_bot_card_field
             .as_ref()
@@ -1746,6 +1749,7 @@ impl ConversationStage {
                 | bot_browser::AssistCardStatus::Cancelled
         ) {
             self.clear_bot_card_draft(card_id);
+            self.bot_assist_domain_prompts.remove(card_id);
         }
         if updated {
             if let Some(mid) = matched_msg_id {
@@ -1848,6 +1852,254 @@ impl ConversationStage {
                 apply_list(hist, &mut updated);
             }
         }
+        if updated {
+            self.row_height_cache.mark_dirty();
+        }
         updated
+    }
+
+    /// Inserts or updates a `LocalBotAssistCard` with an optional structured `TakeoverReason`.
+    pub fn upsert_bot_assist_card_with_takeover_reason(
+        &mut self,
+        chat_id: u64,
+        local_msg_id: u64,
+        payload: bot_browser::AssistCardPayload,
+        takeover_reason: Option<bot_browser::TakeoverReason>,
+        timestamp: String,
+    ) {
+        let card_id = payload.card_id().to_string();
+        self.upsert_bot_assist_card(chat_id, local_msg_id, payload, timestamp);
+        if let Some(reason) = takeover_reason {
+            let apply_reason = |list: &mut Vec<MessageItemModel>| {
+                for m in list.iter_mut() {
+                    if let MessageContent::LocalBotAssistCard(ref mut card) = m.content {
+                        if card.card_id() == card_id {
+                            card.takeover_reason = Some(reason.clone());
+                        }
+                    }
+                }
+            };
+            apply_reason(&mut self.messages);
+            if let Some(hist) = self.chat_histories.get_mut(&chat_id) {
+                apply_reason(hist);
+            }
+        }
+    }
+
+    /// Inserts or updates a desktop-native `BotAssistCard` (`BrowserSubagentActivity` / `BrowserDomainApproval`).
+    /// Arms a 500ms `InputGuard` when creating a new pending `BrowserDomainApproval` card and preserves
+    /// user expand/collapse state on existing `BrowserSubagentActivity` cards.
+    pub fn upsert_subagent_card(
+        &mut self,
+        chat_id: u64,
+        local_msg_id: u64,
+        card: BotAssistCard,
+        timestamp: String,
+    ) {
+        let card_id = card.card_id().to_string();
+        if let BotAssistCard::BrowserDomainApproval(ref apr) = card {
+            if matches!(
+                apr.status,
+                bot_browser::AssistCardStatus::AwaitingUser
+                    | bot_browser::AssistCardStatus::TimedOutResumable
+            ) {
+                self.bot_assist_domain_prompts
+                    .entry(card_id.clone())
+                    .or_insert_with(|| {
+                        DomainApprovalPromptState::arm(&apr.approval_id, std::time::Instant::now())
+                    });
+            }
+        }
+        let (sender_name, avatar_initials, avatar_color) = match &card {
+            BotAssistCard::BrowserSubagentActivity(_) => {
+                ("浏览器子代理".to_string(), "🌐".to_string(), 0x2563EB)
+            }
+            BotAssistCard::BrowserDomainApproval(_) => {
+                ("域名安全授权".to_string(), "🛡️".to_string(), 0x0284C7)
+            }
+        };
+        let model = MessageItemModel {
+            id: local_msg_id,
+            sender_id: 0,
+            sender_name,
+            avatar_initials,
+            avatar_color,
+            direction: MessageDirection::Incoming,
+            timestamp,
+            delivery_status: DeliveryStatus::Read,
+            reply_to: None,
+            reactions: Vec::new(),
+            content: MessageContent::LocalBotAssistCard(BotAssistCardModel::from_subagent_card(card)),
+            bot_keyboard: None,
+            is_pinned: false,
+        };
+
+        let upsert_in = |list: &mut Vec<MessageItemModel>| {
+            if let Some(existing) = list.iter_mut().find(|m| {
+                m.id == local_msg_id
+                    || matches!(
+                        &m.content,
+                        MessageContent::LocalBotAssistCard(c) if c.card_id() == card_id
+                    )
+            }) {
+                let mut next_content = model.content.clone();
+                if let (
+                    MessageContent::LocalBotAssistCard(prev_card),
+                    MessageContent::LocalBotAssistCard(next_card),
+                ) = (&existing.content, &mut next_content)
+                {
+                    if let (
+                        Some(BotAssistCard::BrowserSubagentActivity(prev_act)),
+                        Some(BotAssistCard::BrowserSubagentActivity(next_act)),
+                    ) = (&prev_card.subagent_card, &mut next_card.subagent_card)
+                    {
+                        next_act.expanded = prev_act.expanded;
+                        if next_act.latest_screenshot_png.is_empty()
+                            && !prev_act.latest_screenshot_png.is_empty()
+                        {
+                            next_act.latest_screenshot_png = prev_act.latest_screenshot_png.clone();
+                        }
+                    }
+                }
+                existing.content = next_content;
+            } else {
+                list.push(model.clone());
+            }
+        };
+
+        let hist = self.chat_histories.entry(chat_id).or_default();
+        upsert_in(hist);
+        if self.is_viewing_main_chat(chat_id) {
+            let was_at_bottom = self.is_at_bottom();
+            upsert_in(&mut self.messages);
+            self.row_heights_probe.borrow_mut().remove(&local_msg_id);
+            self.row_height_cache.measured_heights.remove(&local_msg_id);
+            self.row_height_cache.mark_dirty();
+            if was_at_bottom {
+                self.scroll_to_bottom();
+            }
+        }
+    }
+
+    /// Toggles collapsed/expanded detail state on a `BrowserSubagentActivity` card.
+    pub fn toggle_subagent_activity_expanded(&mut self, card_id: &str) -> bool {
+        let mut changed = false;
+        let mut matched_id = None;
+        let toggle_list = |list: &mut Vec<MessageItemModel>,
+                           flag: &mut bool,
+                           mid_out: &mut Option<u64>| {
+            for m in list.iter_mut() {
+                if let MessageContent::LocalBotAssistCard(ref mut card) = m.content {
+                    if card.card_id() == card_id {
+                        if let Some(BotAssistCard::BrowserSubagentActivity(ref mut act)) =
+                            card.subagent_card
+                        {
+                            act.toggle_expanded();
+                            *flag = true;
+                            *mid_out = Some(m.id);
+                        }
+                    }
+                }
+            }
+        };
+        toggle_list(&mut self.messages, &mut changed, &mut matched_id);
+        for hist in self.chat_histories.values_mut() {
+            toggle_list(hist, &mut changed, &mut matched_id);
+        }
+        if changed {
+            if let Some(mid) = matched_id {
+                self.row_heights_probe.borrow_mut().remove(&mid);
+                self.row_height_cache.measured_heights.remove(&mid);
+            }
+            self.row_height_cache.mark_dirty();
+        }
+        changed
+    }
+
+    /// Updates the optional denial note attached to a pending `BrowserDomainApproval` card.
+    pub fn set_domain_approval_deny_note(&mut self, card_id: &str, note: Option<String>) {
+        if let Some(prompt) = self.bot_assist_domain_prompts.get_mut(card_id) {
+            prompt.set_deny_note(note);
+        }
+    }
+
+    /// Ticks all armed 500ms `InputGuard`s for pending domain approval cards.
+    pub fn tick_domain_approval_guards(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let mut any_changed = false;
+        for prompt in self.bot_assist_domain_prompts.values_mut() {
+            if prompt.tick(now) {
+                any_changed = true;
+            }
+        }
+        any_changed
+    }
+
+    /// Validates that the 500ms `InputGuard` for `card_id` has unlocked and merges any deny note.
+    ///
+    /// Fail-closed: if no guard is currently armed for `card_id`, arms a fresh 500ms guard on the
+    /// spot and rejects the immediate click so rapid/synthetic clicks cannot bypass `InputGuard`.
+    pub fn try_resolve_domain_approval_guard(
+        &mut self,
+        card_id: &str,
+        decision: gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision,
+    ) -> Result<gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision, String> {
+        crate::views::stage::cards::try_resolve_domain_approval_guard_in_map(
+            &mut self.bot_assist_domain_prompts,
+            card_id,
+            decision,
+            std::time::Instant::now(),
+        )
+    }
+
+    /// Looks up a `BrowserSubagentActivityCard` by `card_id` across active messages and histories.
+    pub fn find_subagent_activity_card(
+        &self,
+        card_id: &str,
+    ) -> Option<crate::views::stage::cards::BrowserSubagentActivityCard> {
+        let find_in = |list: &[MessageItemModel]| {
+            list.iter().find_map(|m| {
+                if let MessageContent::LocalBotAssistCard(ref card) = m.content {
+                    if card.card_id() == card_id {
+                        if let Some(BotAssistCard::BrowserSubagentActivity(ref act)) =
+                            card.subagent_card
+                        {
+                            return Some(act.clone());
+                        }
+                    }
+                }
+                None
+            })
+        };
+        find_in(&self.messages).or_else(|| {
+            self.chat_histories
+                .values()
+                .find_map(|hist| find_in(hist))
+        })
+    }
+
+    /// Marks an isolated sandbox download item as exported to the user's Downloads directory.
+    pub fn mark_subagent_download_exported(&mut self, card_id: &str, sandbox_path: &str) -> bool {
+        let mut changed = false;
+        let mark_list = |list: &mut Vec<MessageItemModel>, flag: &mut bool| {
+            for m in list.iter_mut() {
+                if let MessageContent::LocalBotAssistCard(ref mut card) = m.content {
+                    if card.card_id() == card_id {
+                        if let Some(BotAssistCard::BrowserSubagentActivity(ref mut act)) =
+                            card.subagent_card
+                        {
+                            if act.mark_download_exported(sandbox_path) {
+                                *flag = true;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        mark_list(&mut self.messages, &mut changed);
+        for hist in self.chat_histories.values_mut() {
+            mark_list(hist, &mut changed);
+        }
+        changed
     }
 }

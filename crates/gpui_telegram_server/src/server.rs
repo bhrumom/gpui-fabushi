@@ -275,8 +275,8 @@ pub struct AppState {
     pub talk_sessions: Arc<RwLock<HashMap<String, gpui_telegram_agent::TalkCoordinator>>>,
     pub user_active_talk_sessions: Arc<RwLock<HashMap<UserId, String>>>,
     pub fabushi_bots: Arc<gpui_telegram_agent::fabushi_bot::FabushiBotHost>,
+    pub harness: Arc<crate::harness_service::FabushiHarnessService>,
     pub user_hermes_cores: Arc<RwLock<HashMap<u64, Arc<gpui_telegram_agent::hermes::HermesEngine>>>>,
-    hermes_users_root: Option<std::path::PathBuf>,
     pub webmcp_broker: Arc<crate::miniapp_webmcp::MiniAppWebMcpBroker>,
     pub coding_agent_broker: Arc<crate::coding_agent_broker::CodingAgentBroker>,
     pub self_weak: Arc<std::sync::OnceLock<std::sync::Weak<AppState>>>,
@@ -306,15 +306,12 @@ pub struct AppState {
     pub user_orca_contexts: Arc<RwLock<HashMap<u64, Arc<UserOrcaContext>>>>,
     pub orca_webhook_owners: Arc<RwLock<HashMap<String, UserId>>>,
     orca_root: std::path::PathBuf,
-    orca_host_id: String,
-    orca_allow_loopback_oauth: bool,
     pub orca_wake_hub: Arc<crate::routes::orca_share_wake::OrcaWakeHub>,
     pub orca_handover_lineage: Arc<orca_bots::InMemoryWorkspaceLineage>,
     pub orca_webhook_calls: Arc<RwLock<HashMap<String, Vec<orca_bots::WebhookCallRecord>>>>,
     pub orca_telegram_links: Arc<RwLock<HashMap<String, i64>>>,
     pub marketplace_oauth_broker: Arc<crate::routes::marketplace::MarketplaceOAuthBroker>,
     pub atproto: Arc<crate::atproto_bridge::AtprotoStack>,
-    _orca_temp_dir: Option<Arc<tempfile::TempDir>>,
 }
 
 impl Default for AppState {
@@ -347,134 +344,53 @@ impl AppState {
         self.fabushi_bots.core_engine()
     }
 
-    /// Returns a strictly account-isolated core `HermesEngine` for `user_id` so unscoped
-    /// Hermes Studio calls (`bot_id == None`: Kanban, Memory, Soul, Skills, Toolsets, Processes)
-    /// never leak across accounts.
-    pub fn hermes_core_for_user(&self, user_id: UserId) -> Arc<gpui_telegram_agent::hermes::HermesEngine> {
-        if let Some(existing) = self.user_hermes_cores.read().get(&user_id.0) {
-            return Arc::clone(existing);
-        }
-        let mut guard = self.user_hermes_cores.write();
-        if let Some(existing) = guard.get(&user_id.0) {
-            return Arc::clone(existing);
-        }
-        let workspace_root = std::env::current_dir()
-            .unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let data_dir = self.hermes_users_root.as_ref().map(|root| {
-            let dir = root.join(format!("user_{}", user_id.0)).join("core");
-            let _ = std::fs::create_dir_all(&dir);
-            dir
-        });
-        let cfg = gpui_telegram_agent::hermes::HermesEngineConfig {
-            workspace_root,
-            data_dir,
-            default_model: self.config.default_agent_model.clone(),
-            ..Default::default()
-        };
-        let engine = Arc::new(
-            gpui_telegram_agent::hermes::HermesEngine::new(cfg)
-                .or_else(|_| gpui_telegram_agent::hermes::HermesEngine::in_memory())
-                .expect("Failed to initialize user-isolated HermesEngine"),
-        );
-        engine.set_bound_agent_id(format!("user_{}_core", user_id.0));
-        engine.set_computer_provider(self.computers.clone());
-        engine.set_agentic_backend(self.db.clone());
-        engine.set_permission_dock(Arc::clone(&self.permission_dock));
-        engine.set_shared_mcp_registry(Arc::clone(&self.mcp_registry));
-        guard.insert(user_id.0, Arc::clone(&engine));
-        engine
+    /// Canonical accessor returning a strictly account-isolated Fabushi agent core for `user_id`.
+    pub fn harness_agent_for_user(
+        &self,
+        user_id: UserId,
+    ) -> Arc<gpui_telegram_agent::hermes::HermesEngine> {
+        self.harness.agent_for_user(
+            user_id,
+            &self.config.default_agent_model,
+            self.computers.clone(),
+            self.db.clone(),
+            Arc::clone(&self.permission_dock),
+            Arc::clone(&self.mcp_registry),
+        )
     }
 
-    /// Returns a strictly account-isolated Orca runtime bundle (`OrcaBotsFacade` + `OrcaIdeFacade`
-    /// + lineage + webhook logs + Telegram links) keyed by `user_id`, propagating an HTTP 500
-    /// `Response` on initialization failure instead of panicking or falling back to shared state.
-    pub fn try_orca_for_user(&self, user_id: UserId) -> Result<Arc<UserOrcaContext>, Response> {
-        if let Some(existing) = self.user_orca_contexts.read().get(&user_id.0) {
-            return Ok(Arc::clone(existing));
-        }
-        let mut guard = self.user_orca_contexts.write();
-        if let Some(existing) = guard.get(&user_id.0) {
-            return Ok(Arc::clone(existing));
-        }
-        let user_root = self.orca_root.join("users").join(format!("u_{}", user_id.0));
-        if let Err(e) = std::fs::create_dir_all(&user_root) {
-            tracing::error!(
-                user_id = user_id.0,
-                path = %user_root.display(),
-                error = %e,
-                "Failed to create user-isolated Orca workspace directory"
-            );
-            return Err(crate::routes::err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "orca_init_failed",
-                &format!("Failed to initialize user Orca workspace: {e}"),
-            ));
-        }
-        let oauth_policy = if self.orca_allow_loopback_oauth {
-            orca_bots::OAuthSecurityPolicy::allow_loopback_for_tests()
-        } else {
-            orca_bots::OAuthSecurityPolicy::strict()
-        };
-        let mut bots_cfg = orca_bots::OrcaBotsConfig::new(
-            user_root.join("bots_data"),
-            user_root.join("bots_home"),
-        );
-        bots_cfg.host_id = self.orca_host_id.clone();
-        bots_cfg.oauth_policy = oauth_policy;
-        bots_cfg.webhook_base_url = self.config.normalized_public_base_url().to_string();
-        // Never implicitly harvest host $HOME credentials/imports across accounts.
-        bots_cfg.import_roots = Some(orca_bots::BotImportDiscoveryRoots::default_for_home(
-            &user_root.join("isolated_home"),
-        ));
-        let bots = match orca_bots::OrcaBotsFacade::open(bots_cfg) {
-            Ok(facade) => Arc::new(facade),
-            Err(e) => {
-                tracing::error!(
-                    user_id = user_id.0,
-                    error = %e,
-                    "Failed to initialize user-isolated OrcaBotsFacade"
-                );
-                return Err(crate::routes::err_resp(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "orca_init_failed",
-                    &format!("Failed to initialize user Orca workspace: {e}"),
-                ));
-            }
-        };
-        let mut ide_cfg = orca_ide::OrcaIdeConfig::new(
-            user_root.join("ide_data"),
-            user_root.join("workspaces"),
-        );
-        ide_cfg.host_id = self.orca_host_id.clone();
-        let ide = match orca_ide::OrcaIdeFacade::open_with_bots(ide_cfg, bots.clone()) {
-            Ok(facade) => Arc::new(facade),
-            Err(e) => {
-                tracing::error!(
-                    user_id = user_id.0,
-                    error = %e,
-                    "Failed to initialize user-isolated OrcaIdeFacade"
-                );
-                return Err(crate::routes::err_resp(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "orca_init_failed",
-                    &format!("Failed to initialize user Orca workspace: {e}"),
-                ));
-            }
-        };
-        let ctx = Arc::new(UserOrcaContext {
+    /// Returns a strictly account-isolated core agent instance for `user_id` so unscoped
+    /// studio calls (`bot_id == None`: Kanban, Memory, Soul, Skills, Toolsets, Processes)
+    /// never leak across accounts. Delegates to [`FabushiHarnessService`].
+    pub fn hermes_core_for_user(
+        &self,
+        user_id: UserId,
+    ) -> Arc<gpui_telegram_agent::hermes::HermesEngine> {
+        self.harness_agent_for_user(user_id)
+    }
+
+    /// Canonical accessor returning a strictly account-isolated Fabushi workspace context
+    /// keyed by `user_id`, propagating HTTP 500 on initialization error.
+    pub fn try_harness_workspace_for_user(
+        &self,
+        user_id: UserId,
+    ) -> Result<Arc<UserOrcaContext>, Response> {
+        self.harness.try_workspace_for_user(
             user_id,
-            bots,
-            ide,
-            handover_lineage: Arc::new(orca_bots::InMemoryWorkspaceLineage::new()),
-            webhook_calls: Arc::new(RwLock::new(HashMap::new())),
-            telegram_links: Arc::new(RwLock::new(HashMap::new())),
-        });
-        guard.insert(user_id.0, Arc::clone(&ctx));
-        Ok(ctx)
+            self.config.normalized_public_base_url(),
+            Some(&self.orca_root),
+        )
+    }
+
+    /// Returns a strictly account-isolated workspace bundle keyed by `user_id`, propagating
+    /// an HTTP 500 `Response` on initialization failure instead of panicking or falling back
+    /// to shared state. Delegates to [`FabushiHarnessService`].
+    pub fn try_orca_for_user(&self, user_id: UserId) -> Result<Arc<UserOrcaContext>, Response> {
+        self.try_harness_workspace_for_user(user_id)
     }
 
     pub fn register_orca_webhook_owner(&self, hook_id: impl Into<String>, user_id: UserId) {
-        self.orca_webhook_owners.write().insert(hook_id.into(), user_id);
+        self.harness.register_webhook_owner(hook_id, user_id);
     }
 
     pub fn resolve_orca_for_webhook(
@@ -482,21 +398,12 @@ impl AppState {
         hook_id: &str,
         opt_user_id: Option<UserId>,
     ) -> Option<Arc<UserOrcaContext>> {
-        if let Some(owner) = self.orca_webhook_owners.read().get(hook_id).copied() {
-            return self.try_orca_for_user(owner).ok();
-        }
-        if let Some(uid) = opt_user_id {
-            return self.try_orca_for_user(uid).ok();
-        }
-        let contexts: Vec<Arc<UserOrcaContext>> =
-            self.user_orca_contexts.read().values().cloned().collect();
-        for ctx in contexts {
-            if ctx.bots.webhook_engine().show_cli_view(hook_id).is_ok() {
-                self.register_orca_webhook_owner(hook_id.to_string(), ctx.user_id);
-                return Some(ctx);
-            }
-        }
-        None
+        self.harness.resolve_workspace_for_webhook(
+            hook_id,
+            opt_user_id,
+            self.config.normalized_public_base_url(),
+            Some(&self.orca_root),
+        )
     }
 
     pub fn acp_runner(&self) -> Arc<gpui_telegram_agent::acp::AcpRunner> {
@@ -553,15 +460,12 @@ impl AppState {
         ));
         computers.set_tailnet_service(tailnet.clone());
 
-        let (fabushi_bots, hermes_users_root) = if config.is_in_memory() {
-            (
-                Arc::new(
-                    gpui_telegram_agent::fabushi_bot::FabushiBotHost::new_unified_ephemeral(
-                        &config.default_agent_model,
-                    )
-                    .expect("Failed to initialize ephemeral unified FabushiBotHost"),
-                ),
-                None,
+        let fabushi_bots = if config.is_in_memory() {
+            Arc::new(
+                gpui_telegram_agent::fabushi_bot::FabushiBotHost::new_unified_ephemeral(
+                    &config.default_agent_model,
+                )
+                .expect("Failed to initialize ephemeral unified FabushiBotHost"),
             )
         } else {
             let db_path = std::path::PathBuf::from(config.resolve_db_path());
@@ -570,7 +474,6 @@ impl AppState {
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| std::path::Path::new("."));
             let agents_dir = parent.join("fabushi_agents");
-            let users_root = agents_dir.join("users");
             let legacy_hermes_dir = parent.join("hermes");
             let core_cfg = gpui_telegram_agent::hermes::HermesEngineConfig {
                 workspace_root,
@@ -590,7 +493,7 @@ impl AppState {
                 )
                 .expect("Failed to initialize ephemeral unified FabushiBotHost")
             });
-            (Arc::new(host), Some(users_root))
+            Arc::new(host)
         };
         fabushi_bots.set_computer_provider(computers.clone());
         let self_weak: Arc<std::sync::OnceLock<std::sync::Weak<AppState>>> =
@@ -1099,64 +1002,19 @@ impl AppState {
 
         let agent_capability_key = Arc::new(ed25519_dalek::SigningKey::from_bytes(&action_approval_secret));
 
-        let (orca_root, _orca_temp_dir) = if let Ok(dir) = std::env::var("ORCA_DATA_DIR")
-            && !dir.trim().is_empty()
-        {
-            (std::path::PathBuf::from(dir.trim()), None)
-        } else if !config.is_in_memory() {
-            let db_path = std::path::PathBuf::from(config.resolve_db_path());
-            let parent = db_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| std::path::Path::new("."));
-            (parent.join("orca"), None)
-        } else {
-            let td = tempfile::Builder::new()
-                .prefix("gpui_orca_inmem_")
-                .tempdir()
-                .expect("Failed to create ephemeral Orca tempdir");
-            let root = td.path().to_path_buf();
-            (root, Some(Arc::new(td)))
-        };
-
-        let orca_host_id = std::env::var("ORCA_HOST_ID")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| orca_core::LOCAL_EXECUTION_HOST_ID.to_string());
-        let allow_loopback_oauth = std::env::var("GPUI_OFFLINE_TEST").ok().as_deref() == Some("1")
-            || std::env::var("ORCA_ALLOW_LOOPBACK_OAUTH").ok().as_deref() == Some("1");
-        let oauth_policy = if allow_loopback_oauth {
-            orca_bots::OAuthSecurityPolicy::allow_loopback_for_tests()
-        } else {
-            orca_bots::OAuthSecurityPolicy::strict()
-        };
-
-        let mut bots_cfg = orca_bots::OrcaBotsConfig::new(
-            orca_root.join("bots_data"),
-            orca_root.join("bots_home"),
+        let harness = Arc::new(
+            crate::harness_service::FabushiHarnessService::initialize(
+                &config,
+                &db,
+                Arc::clone(&fabushi_bots),
+            )?,
         );
-        bots_cfg.host_id = orca_host_id.clone();
-        bots_cfg.oauth_policy = oauth_policy;
-        bots_cfg.webhook_base_url = format!("http://{}:{}", config.host, config.port);
-        if config.is_in_memory() {
-            bots_cfg.import_roots = Some(orca_bots::BotImportDiscoveryRoots::default_for_home(
-                &orca_root.join("fake_home"),
-            ));
-        }
-        let orca_bots = Arc::new(
-            orca_bots::OrcaBotsFacade::open(bots_cfg).expect("Failed to initialize OrcaBotsFacade"),
-        );
-
-        let mut ide_cfg = orca_ide::OrcaIdeConfig::new(
-            orca_root.join("ide_data"),
-            orca_root.join("workspaces"),
-        );
-        ide_cfg.host_id = orca_host_id.clone();
-        let orca_ide = Arc::new(
-            orca_ide::OrcaIdeFacade::open_with_bots(ide_cfg, orca_bots.clone())
-                .expect("Failed to initialize OrcaIdeFacade"),
-        );
+        let user_hermes_cores = Arc::clone(harness.user_agents());
+        let orca_bots = Arc::clone(harness.default_orca_bots());
+        let orca_ide = Arc::clone(harness.default_orca_ide());
+        let user_orca_contexts = Arc::clone(harness.user_orca_contexts());
+        let orca_webhook_owners = Arc::clone(harness.webhook_owners());
+        let orca_root = harness.workspace_root().to_path_buf();
         let orca_wake_hub = Arc::new(crate::routes::orca_share_wake::OrcaWakeHub::new());
         let orca_handover_lineage = Arc::new(orca_bots::InMemoryWorkspaceLineage::new());
         let orca_webhook_calls = Arc::new(RwLock::new(HashMap::new()));
@@ -1208,8 +1066,8 @@ impl AppState {
             talk_sessions: Arc::new(RwLock::new(HashMap::new())),
             user_active_talk_sessions: Arc::new(RwLock::new(HashMap::new())),
             fabushi_bots,
-            user_hermes_cores: Arc::new(RwLock::new(HashMap::new())),
-            hermes_users_root,
+            harness,
+            user_hermes_cores,
             webmcp_broker,
             coding_agent_broker,
             self_weak,
@@ -1236,18 +1094,15 @@ impl AppState {
             community_ticker_started,
             orca_bots,
             orca_ide,
-            user_orca_contexts: Arc::new(RwLock::new(HashMap::new())),
-            orca_webhook_owners: Arc::new(RwLock::new(HashMap::new())),
+            user_orca_contexts,
+            orca_webhook_owners,
             orca_root,
-            orca_host_id,
-            orca_allow_loopback_oauth: allow_loopback_oauth,
             orca_wake_hub,
             orca_handover_lineage,
             orca_webhook_calls,
             orca_telegram_links,
             marketplace_oauth_broker: Arc::new(crate::routes::marketplace::MarketplaceOAuthBroker::new()),
             atproto,
-            _orca_temp_dir,
         })
     }
 
@@ -1545,6 +1400,7 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
 
     let main_router: Router = Router::new()
         .merge(routes::community::router())
+        .merge(routes::fabushi_harness_router())
         .merge(routes::orca_router())
         .merge(routes::im_parity::router())
         .merge(routes::link_preview::router())
@@ -2423,9 +2279,14 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
                 axum::http::HeaderName::from_static("ratelimit-limit"),
                 axum::http::HeaderName::from_static("ratelimit-remaining"),
                 axum::http::HeaderName::from_static("ratelimit-reset"),
+                axum::http::HeaderName::from_static("deprecation"),
+                axum::http::HeaderName::from_static("x-fabushi-canonical-prefix"),
                 axum::http::header::CONTENT_DISPOSITION,
             ]),
         )
+        .layer(axum::middleware::from_fn(
+            routes::legacy_prefix_deprecation_middleware,
+        ))
         .layer(TraceLayer::new_for_http())
         .layer(axum::middleware::from_fn_with_state(
             state,
@@ -2618,7 +2479,7 @@ async fn server_status(State(state): State<Arc<AppState>>) -> Json<Value> {
             "statistics", "export", "wallet_stars", "acp_durable",
             "hermes_agent", "hermes_gateway", "openai_compat", "acp_json_rpc",
             "auto_update_relay", "official_mcp_oauth21", "remote_control",
-            "remote_assist", "community", "orca",
+            "remote_assist", "community", "fabushi_harness", "orca",
             "atproto", "bluesky", "atproto_pds", "atproto_relay",
             "bsky_appview", "bsky_feedgen", "bsky_ozone", "jetstream"
         ]

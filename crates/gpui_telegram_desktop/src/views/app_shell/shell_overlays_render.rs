@@ -1962,7 +1962,7 @@ impl AppShell {
                             .text_size(px(pal.scaled_px(18.0)))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(pal.text_primary))
-                            .child(tr_str(lang, "Telegram 已锁定", "Telegram Locked")),
+                            .child(tr_str(lang, "Fabushi 已锁定", "Fabushi Locked")),
                     )
                     .child(
                         div()

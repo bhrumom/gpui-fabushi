@@ -26,8 +26,10 @@ fn orca_m5_nav_rail_exposes_13_destinations_including_bots_and_ide() {
     assert_eq!(rail.items.len(), 13);
     assert!(rail.items.iter().any(|i| i.destination == NavDestination::OrcaBots));
     assert!(rail.items.iter().any(|i| i.destination == NavDestination::OrcaIde));
-    assert_eq!(NavDestination::OrcaBots.localized_label("en"), "Orca Bots");
-    assert_eq!(NavDestination::OrcaIde.localized_label("en"), "Orca IDE");
+    assert_eq!(NavDestination::OrcaBots.localized_label("en"), "Fabushi Agents");
+    assert_eq!(NavDestination::OrcaIde.localized_label("en"), "Fabushi Workspace");
+    assert_eq!(NavDestination::OrcaBots.localized_label("zh-CN"), "Fabushi 智能体");
+    assert_eq!(NavDestination::OrcaIde.localized_label("zh-CN"), "Fabushi 工作台");
 }
 
 #[test]

@@ -410,8 +410,8 @@ pub fn render_left_nav(
                                 CommunityWorkspaceAction::ShowToast {
                                     text: tr_str(
                                         &l,
-                                        "按 ⌘⇧C 可随时返回 Telegram 私信",
-                                        "Press ⌘⇧C anytime to return to Telegram Chats",
+                                        "按 ⌘⇧C 可随时返回 Fabushi 私信",
+                                        "Press ⌘⇧C anytime to return to Fabushi Chats",
                                     )
                                     .to_string(),
                                     is_error: false,

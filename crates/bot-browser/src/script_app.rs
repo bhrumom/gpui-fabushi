@@ -2748,104 +2748,364 @@ enum IterJsonOutcome {
     Invalid { fail_offset: usize },
 }
 
+fn skip_rfc8259_string(s: &str, start: usize) -> Result<usize, usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return Err(start);
+    }
+    let len = bytes.len();
+    let mut i = start + 1;
+    while i < len {
+        let Some(rel_dq) = s[i..].find('"') else {
+            // Unclosed string: verify no earlier invalid control byte/escape and fail at EOF.
+            let mut p = i;
+            while p < len {
+                if bytes[p] < 0x20 {
+                    return Err(p);
+                }
+                p += 1;
+            }
+            return Err(len);
+        };
+        let dq = i + rel_dq;
+        let bs_in_seg = s[i..dq].find('\\').map(|r| i + r);
+        let stop = bs_in_seg.unwrap_or(dq);
+        let mut p = i;
+        while p < stop {
+            if bytes[p] < 0x20 {
+                return Err(p);
+            }
+            p += 1;
+        }
+        if bs_in_seg.is_none() {
+            return Ok(dq + 1);
+        }
+        i = stop + 1;
+        let Some(&esc) = bytes.get(i) else {
+            return Err(len);
+        };
+        match esc {
+            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                i += 1;
+            }
+            b'u' => {
+                i += 1;
+                let parse_4hex = |pos: usize| -> Result<u16, usize> {
+                    if pos + 4 > len {
+                        return Err(len);
+                    }
+                    let hex_slice = std::str::from_utf8(&bytes[pos..pos + 4]).map_err(|_| pos)?;
+                    u16::from_str_radix(hex_slice, 16).map_err(|_| pos)
+                };
+                let cp = parse_4hex(i)?;
+                i += 4;
+                if (0xD800..=0xDBFF).contains(&cp) {
+                    if bytes.get(i) == Some(&b'\\') && bytes.get(i + 1) == Some(&b'u') {
+                        let lo = parse_4hex(i + 2)?;
+                        if (0xDC00..=0xDFFF).contains(&lo) {
+                            i += 6;
+                        } else {
+                            return Err(i);
+                        }
+                    } else {
+                        return Err(i);
+                    }
+                } else if (0xDC00..=0xDFFF).contains(&cp) {
+                    return Err(i - 4);
+                }
+            }
+            _ => return Err(i),
+        }
+    }
+    Err(len)
+}
+
+fn validate_rfc8259_json_prefix(slice: &str) -> Result<(usize, usize), usize> {
+    #[derive(Clone, Copy)]
+    enum St {
+        ObjKeyOrEnd,
+        ObjKey,
+        ObjColon,
+        ObjVal,
+        ObjCommaOrEnd,
+        ArrValOrEnd,
+        ArrVal,
+        ArrCommaOrEnd,
+    }
+
+    let bytes = slice.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    while pos < len && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r') {
+        pos += 1;
+    }
+    let mut stack: Vec<St> = Vec::with_capacity(32);
+    match bytes.get(pos) {
+        Some(b'{') => {
+            pos += 1;
+            stack.push(St::ObjKeyOrEnd);
+        }
+        Some(b'[') => {
+            pos += 1;
+            stack.push(St::ArrValOrEnd);
+        }
+        _ => return Err(pos.min(len)),
+    }
+    let mut max_depth = 1usize;
+
+    while let Some(&top) = stack.last() {
+        while pos < len && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r') {
+            pos += 1;
+        }
+        let is_arr;
+        match top {
+            St::ObjKeyOrEnd => {
+                if bytes.get(pos) == Some(&b'}') {
+                    pos += 1;
+                    stack.pop();
+                    continue;
+                }
+                if bytes.get(pos) == Some(&b'"') {
+                    pos = skip_rfc8259_string(slice, pos)?;
+                    *stack.last_mut().unwrap() = St::ObjColon;
+                    continue;
+                }
+                return Err(pos.min(len));
+            }
+            St::ObjKey => {
+                if bytes.get(pos) == Some(&b'"') {
+                    pos = skip_rfc8259_string(slice, pos)?;
+                    *stack.last_mut().unwrap() = St::ObjColon;
+                    continue;
+                }
+                return Err(pos.min(len));
+            }
+            St::ObjColon => {
+                if bytes.get(pos) == Some(&b':') {
+                    pos += 1;
+                    *stack.last_mut().unwrap() = St::ObjVal;
+                    continue;
+                }
+                return Err(pos.min(len));
+            }
+            St::ObjVal => {
+                is_arr = false;
+            }
+            St::ObjCommaOrEnd => match bytes.get(pos) {
+                Some(b',') => {
+                    pos += 1;
+                    *stack.last_mut().unwrap() = St::ObjKey;
+                    continue;
+                }
+                Some(b'}') => {
+                    pos += 1;
+                    stack.pop();
+                    continue;
+                }
+                _ => return Err(pos.min(len)),
+            },
+            St::ArrValOrEnd => {
+                if bytes.get(pos) == Some(&b']') {
+                    pos += 1;
+                    stack.pop();
+                    continue;
+                }
+                is_arr = true;
+            }
+            St::ArrVal => {
+                is_arr = true;
+            }
+            St::ArrCommaOrEnd => match bytes.get(pos) {
+                Some(b',') => {
+                    pos += 1;
+                    *stack.last_mut().unwrap() = St::ArrVal;
+                    continue;
+                }
+                Some(b']') => {
+                    pos += 1;
+                    stack.pop();
+                    continue;
+                }
+                _ => return Err(pos.min(len)),
+            },
+        }
+
+        let after_val = if is_arr {
+            St::ArrCommaOrEnd
+        } else {
+            St::ObjCommaOrEnd
+        };
+        match bytes.get(pos) {
+            Some(b'{') => {
+                *stack.last_mut().unwrap() = after_val;
+                pos += 1;
+                stack.push(St::ObjKeyOrEnd);
+                max_depth = max_depth.max(stack.len());
+            }
+            Some(b'[') => {
+                *stack.last_mut().unwrap() = after_val;
+                pos += 1;
+                stack.push(St::ArrValOrEnd);
+                max_depth = max_depth.max(stack.len());
+            }
+            Some(b'"') => {
+                pos = skip_rfc8259_string(slice, pos)?;
+                *stack.last_mut().unwrap() = after_val;
+            }
+            Some(b't') if bytes[pos..].starts_with(b"true") => {
+                pos += 4;
+                *stack.last_mut().unwrap() = after_val;
+            }
+            Some(b'f') if bytes[pos..].starts_with(b"false") => {
+                pos += 5;
+                *stack.last_mut().unwrap() = after_val;
+            }
+            Some(b'n') if bytes[pos..].starts_with(b"null") => {
+                pos += 4;
+                *stack.last_mut().unwrap() = after_val;
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                if is_arr {
+                    let mut cur = pos;
+                    loop {
+                        cur = parse_rfc8259_number(bytes, cur)?;
+                        while cur < len && matches!(bytes[cur], b' ' | b'\t' | b'\n' | b'\r') {
+                            cur += 1;
+                        }
+                        if bytes.get(cur) == Some(&b',') {
+                            let mut next = cur + 1;
+                            while next < len && matches!(bytes[next], b' ' | b'\t' | b'\n' | b'\r')
+                            {
+                                next += 1;
+                            }
+                            if matches!(bytes.get(next), Some(b'-' | b'0'..=b'9')) {
+                                cur = next;
+                                continue;
+                            }
+                            pos = next;
+                            *stack.last_mut().unwrap() = St::ArrVal;
+                            break;
+                        }
+                        pos = cur;
+                        *stack.last_mut().unwrap() = St::ArrCommaOrEnd;
+                        break;
+                    }
+                } else {
+                    pos = parse_rfc8259_number(bytes, pos)?;
+                    *stack.last_mut().unwrap() = after_val;
+                }
+            }
+            _ => return Err(pos.min(len)),
+        }
+    }
+    Ok((pos, max_depth))
+}
+
 fn parse_rfc8259_string(s: &str, start: usize) -> Result<(String, usize), usize> {
     let bytes = s.as_bytes();
     if bytes.get(start) != Some(&b'"') {
         return Err(start);
     }
+    let len = bytes.len();
     let mut out = String::new();
     let mut i = start + 1;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b < 0x20 {
-            return Err(i);
+    while i < len {
+        let Some(rel_dq) = s[i..].find('"') else {
+            let mut p = i;
+            while p < len {
+                if bytes[p] < 0x20 {
+                    return Err(p);
+                }
+                p += 1;
+            }
+            return Err(len);
+        };
+        let dq = i + rel_dq;
+        let bs_in_seg = s[i..dq].find('\\').map(|r| i + r);
+        let stop = bs_in_seg.unwrap_or(dq);
+        let mut p = i;
+        while p < stop {
+            if bytes[p] < 0x20 {
+                return Err(p);
+            }
+            p += 1;
         }
-        if b == b'"' {
-            return Ok((out, i + 1));
+        out.push_str(&s[i..stop]);
+        if bs_in_seg.is_none() {
+            return Ok((out, dq + 1));
         }
-        if b == b'\\' {
-            i += 1;
-            let Some(&esc) = bytes.get(i) else {
-                return Err(bytes.len());
-            };
-            match esc {
-                b'"' => {
-                    out.push('"');
-                    i += 1;
-                }
-                b'\\' => {
-                    out.push('\\');
-                    i += 1;
-                }
-                b'/' => {
-                    out.push('/');
-                    i += 1;
-                }
-                b'b' => {
-                    out.push('\u{0008}');
-                    i += 1;
-                }
-                b'f' => {
-                    out.push('\u{000C}');
-                    i += 1;
-                }
-                b'n' => {
-                    out.push('\n');
-                    i += 1;
-                }
-                b'r' => {
-                    out.push('\r');
-                    i += 1;
-                }
-                b't' => {
-                    out.push('\t');
-                    i += 1;
-                }
-                b'u' => {
-                    i += 1;
-                    let parse_4hex = |pos: usize| -> Result<u16, usize> {
-                        if pos + 4 > bytes.len() {
-                            return Err(bytes.len());
-                        }
-                        let hex_slice = std::str::from_utf8(&bytes[pos..pos + 4]).map_err(|_| pos)?;
-                        u16::from_str_radix(hex_slice, 16).map_err(|_| pos)
-                    };
-                    let cp = parse_4hex(i)?;
-                    i += 4;
-                    if (0xD800..=0xDBFF).contains(&cp) {
-                        if bytes.get(i) == Some(&b'\\') && bytes.get(i + 1) == Some(&b'u') {
-                            let lo = parse_4hex(i + 2)?;
-                            if (0xDC00..=0xDFFF).contains(&lo) {
-                                i += 6;
-                                let combined =
-                                    0x10000 + (((cp as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
-                                out.push(char::from_u32(combined).unwrap_or(char::REPLACEMENT_CHARACTER));
-                            } else {
-                                return Err(i);
-                            }
+        i = stop + 1;
+        let Some(&esc) = bytes.get(i) else {
+            return Err(len);
+        };
+        match esc {
+            b'"' => {
+                out.push('"');
+                i += 1;
+            }
+            b'\\' => {
+                out.push('\\');
+                i += 1;
+            }
+            b'/' => {
+                out.push('/');
+                i += 1;
+            }
+            b'b' => {
+                out.push('\u{0008}');
+                i += 1;
+            }
+            b'f' => {
+                out.push('\u{000C}');
+                i += 1;
+            }
+            b'n' => {
+                out.push('\n');
+                i += 1;
+            }
+            b'r' => {
+                out.push('\r');
+                i += 1;
+            }
+            b't' => {
+                out.push('\t');
+                i += 1;
+            }
+            b'u' => {
+                i += 1;
+                let parse_4hex = |pos: usize| -> Result<u16, usize> {
+                    if pos + 4 > len {
+                        return Err(len);
+                    }
+                    let hex_slice = std::str::from_utf8(&bytes[pos..pos + 4]).map_err(|_| pos)?;
+                    u16::from_str_radix(hex_slice, 16).map_err(|_| pos)
+                };
+                let cp = parse_4hex(i)?;
+                i += 4;
+                if (0xD800..=0xDBFF).contains(&cp) {
+                    if bytes.get(i) == Some(&b'\\') && bytes.get(i + 1) == Some(&b'u') {
+                        let lo = parse_4hex(i + 2)?;
+                        if (0xDC00..=0xDFFF).contains(&lo) {
+                            i += 6;
+                            let combined =
+                                0x10000 + (((cp as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
+                            out.push(char::from_u32(combined).unwrap_or(char::REPLACEMENT_CHARACTER));
                         } else {
                             return Err(i);
                         }
-                    } else if (0xDC00..=0xDFFF).contains(&cp) {
-                        return Err(i - 4);
                     } else {
-                        out.push(char::from_u32(cp as u32).unwrap_or(char::REPLACEMENT_CHARACTER));
+                        return Err(i);
                     }
+                } else if (0xDC00..=0xDFFF).contains(&cp) {
+                    return Err(i - 4);
+                } else {
+                    out.push(char::from_u32(cp as u32).unwrap_or(char::REPLACEMENT_CHARACTER));
                 }
-                _ => return Err(i),
             }
-            continue;
-        }
-        if b < 0x80 {
-            out.push(b as char);
-            i += 1;
-        } else {
-            let ch = s[i..].chars().next().ok_or(i)?;
-            out.push(ch);
-            i += ch.len_utf8();
+            _ => return Err(i),
         }
     }
-    Err(bytes.len())
+    Err(len)
 }
 
 fn parse_rfc8259_number(bytes: &[u8], start: usize) -> Result<usize, usize> {
@@ -3138,18 +3398,63 @@ fn scan_json_slice_iteratively(
                 mark_parent_after_val(stack.last_mut().unwrap());
                 pos += 4;
             }
-            Some(b'-' | b'0'..=b'9') => match parse_rfc8259_number(bytes, pos) {
-                Ok(next_pos) => {
-                    check_pending_kv(stack.last_mut(), false, None, val_depth)?;
-                    mark_parent_after_val(stack.last_mut().unwrap());
-                    pos = next_pos;
+            Some(b'-' | b'0'..=b'9') => {
+                if matches!(stack.last(), Some(StackFrame::Array { .. })) {
+                    let mut cur = pos;
+                    loop {
+                        match parse_rfc8259_number(bytes, cur) {
+                            Ok(next_pos) => cur = next_pos,
+                            Err(err_pos) => {
+                                return Ok(IterJsonOutcome::Invalid {
+                                    fail_offset: err_pos,
+                                });
+                            }
+                        }
+                        while bytes
+                            .get(cur)
+                            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                        {
+                            cur += 1;
+                        }
+                        if bytes.get(cur) == Some(&b',') {
+                            let mut after_comma = cur + 1;
+                            while bytes
+                                .get(after_comma)
+                                .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                            {
+                                after_comma += 1;
+                            }
+                            if matches!(bytes.get(after_comma), Some(b'-' | b'0'..=b'9')) {
+                                cur = after_comma;
+                                continue;
+                            }
+                            pos = after_comma;
+                            if let Some(StackFrame::Array { state }) = stack.last_mut() {
+                                *state = ArrState::ExpectValue;
+                            }
+                            break;
+                        }
+                        pos = cur;
+                        if let Some(StackFrame::Array { state }) = stack.last_mut() {
+                            *state = ArrState::ExpectCommaOrEnd;
+                        }
+                        break;
+                    }
+                } else {
+                    match parse_rfc8259_number(bytes, pos) {
+                        Ok(next_pos) => {
+                            check_pending_kv(stack.last_mut(), false, None, val_depth)?;
+                            mark_parent_after_val(stack.last_mut().unwrap());
+                            pos = next_pos;
+                        }
+                        Err(err_pos) => {
+                            return Ok(IterJsonOutcome::Invalid {
+                                fail_offset: err_pos,
+                            });
+                        }
+                    }
                 }
-                Err(err_pos) => {
-                    return Ok(IterJsonOutcome::Invalid {
-                        fail_offset: err_pos,
-                    });
-                }
-            },
+            }
             _ => {
                 return Ok(IterJsonOutcome::Invalid {
                     fail_offset: pos.min(bytes.len()),
@@ -3169,24 +3474,52 @@ fn scan_json_slice_iteratively(
 enum ParsedJsonContainer {
     Parsed(serde_json::Value),
     RecursionLimitExceeded,
-    NotJson,
+    NotJson {
+        fail: Option<TopLevelJsonFail>,
+    },
+}
+
+enum TopLevelJsonFail {
+    ByteOffset(usize),
+    LineCol(usize, usize),
 }
 
 fn try_parse_json_container_classified(text: &str) -> ParsedJsonContainer {
     let trimmed = text.trim();
     if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
-        return ParsedJsonContainer::NotJson;
+        return ParsedJsonContainer::NotJson { fail: None };
+    }
+    if trimmed.len() >= 4096 {
+        match validate_rfc8259_json_prefix(trimmed) {
+            Err(fail_offset) => {
+                return ParsedJsonContainer::NotJson {
+                    fail: Some(TopLevelJsonFail::ByteOffset(fail_offset)),
+                };
+            }
+            Ok((consumed, max_depth)) => {
+                if !trimmed[consumed..].trim().is_empty() {
+                    return ParsedJsonContainer::NotJson {
+                        fail: Some(TopLevelJsonFail::ByteOffset(consumed)),
+                    };
+                }
+                if max_depth > 120 {
+                    return ParsedJsonContainer::RecursionLimitExceeded;
+                }
+            }
+        }
     }
     match serde_json::from_str::<serde_json::Value>(trimmed) {
         Ok(val @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
             ParsedJsonContainer::Parsed(val)
         }
-        Ok(_) => ParsedJsonContainer::NotJson,
+        Ok(_) => ParsedJsonContainer::NotJson { fail: None },
         Err(err) => {
             if err.to_string().contains("recursion limit exceeded") {
                 ParsedJsonContainer::RecursionLimitExceeded
             } else {
-                ParsedJsonContainer::NotJson
+                ParsedJsonContainer::NotJson {
+                    fail: Some(TopLevelJsonFail::LineCol(err.line(), err.column())),
+                }
             }
         }
     }
@@ -3270,76 +3603,121 @@ fn scan_json_object_brace_map(
     std::collections::HashMap<usize, (usize, usize)>,
     std::collections::HashSet<usize>,
 ) {
-    const IS_JSON_SYNTAX: [bool; 256] = {
-        let mut t = [false; 256];
-        t[b'"' as usize] = true;
-        t[b'\\' as usize] = true;
-        t[b'\n' as usize] = true;
-        t[b'\r' as usize] = true;
-        t[b'{' as usize] = true;
-        t[b'}' as usize] = true;
-        t[b'[' as usize] = true;
-        t[b']' as usize] = true;
-        t
-    };
     let mut matched = std::collections::HashMap::new();
     let mut unclosed = std::collections::HashSet::new();
     let mut stack: Vec<(usize, usize)> = Vec::new();
     let mut in_str = false;
-    let mut escaped = false;
 
     let bytes = variant.as_bytes();
+    let len = bytes.len();
     let mut idx = 0usize;
-    while idx < bytes.len() {
-        let b = bytes[idx];
-        if !IS_JSON_SYNTAX[b as usize] {
-            if escaped {
-                escaped = false;
+
+    // Lazily cached next positions for ASCII structural bytes so `str::find(char)` uses std's
+    // SIMD memchr fast path instead of byte-by-byte unoptimized scanning on large inputs.
+    let mut next_dq = 0usize;
+    let mut next_bs = 0usize;
+    let mut next_nl = 0usize;
+    let mut next_cr = 0usize;
+    let mut next_lb = 0usize;
+    let mut next_rb = 0usize;
+    let mut next_ls = 0usize;
+    let mut next_rs = 0usize;
+    let mut init_dq = false;
+    let mut init_bs = false;
+    let mut init_nl = false;
+    let mut init_cr = false;
+    let mut init_lb = false;
+    let mut init_rb = false;
+    let mut init_ls = false;
+    let mut init_rs = false;
+
+    macro_rules! next_char_pos {
+        ($cache:ident, $init:ident, $ch:expr, $from:expr) => {{
+            if !$init || $cache < $from {
+                $init = true;
+                $cache = variant[$from..]
+                    .find($ch)
+                    .map_or(usize::MAX, |r| $from + r);
             }
-            idx += 1;
-            continue;
-        }
+            $cache
+        }};
+    }
+
+    while idx < len {
         if in_str {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
-            } else if b == b'\n' || b == b'\r' {
-                in_str = false;
-                for &(open_idx, _) in &stack {
-                    if open_idx != usize::MAX {
-                        unclosed.insert(open_idx);
+            let p_dq = next_char_pos!(next_dq, init_dq, '"', idx);
+            let p_bs = next_char_pos!(next_bs, init_bs, '\\', idx);
+            let p_nl = next_char_pos!(next_nl, init_nl, '\n', idx);
+            let p_cr = next_char_pos!(next_cr, init_cr, '\r', idx);
+            let next_pos = p_dq.min(p_bs).min(p_nl).min(p_cr);
+            if next_pos == usize::MAX {
+                break;
+            }
+            idx = next_pos;
+            match bytes[idx] {
+                b'\\' => {
+                    idx += 1;
+                    if idx < len {
+                        let eb = bytes[idx];
+                        idx += if eb < 0x80 {
+                            1
+                        } else {
+                            variant[idx..].chars().next().map_or(1, char::len_utf8)
+                        };
                     }
                 }
-                stack.clear();
+                b'"' => {
+                    in_str = false;
+                    idx += 1;
+                }
+                b'\n' | b'\r' => {
+                    in_str = false;
+                    for &(open_idx, _) in &stack {
+                        if open_idx != usize::MAX {
+                            unclosed.insert(open_idx);
+                        }
+                    }
+                    stack.clear();
+                    idx += 1;
+                }
+                _ => idx += 1,
             }
-            idx += 1;
             continue;
         }
         if stack.is_empty() {
-            if b == b'{' {
-                if bytes.get(idx + 1) == Some(&b'{') {
-                    idx += 2;
-                    continue;
-                }
-                let after = variant[idx + 1..].trim_start();
-                if after.starts_with('"') || after.starts_with('}') {
-                    stack.push((idx, 1));
-                }
+            let p_lb = next_char_pos!(next_lb, init_lb, '{', idx);
+            if p_lb == usize::MAX {
+                break;
+            }
+            idx = p_lb;
+            if bytes.get(idx + 1) == Some(&b'{') {
+                idx += 2;
+                continue;
+            }
+            let after = variant[idx + 1..].trim_start();
+            if after.starts_with('"') || after.starts_with('}') {
+                stack.push((idx, 1));
             }
             idx += 1;
             continue;
         }
-        match b {
+        let p_dq = next_char_pos!(next_dq, init_dq, '"', idx);
+        let p_lb = next_char_pos!(next_lb, init_lb, '{', idx);
+        let p_rb = next_char_pos!(next_rb, init_rb, '}', idx);
+        let p_ls = next_char_pos!(next_ls, init_ls, '[', idx);
+        let p_rs = next_char_pos!(next_rs, init_rs, ']', idx);
+        let next_pos = p_dq.min(p_lb).min(p_rb).min(p_ls).min(p_rs);
+        if next_pos == usize::MAX {
+            break;
+        }
+        idx = next_pos;
+        match bytes[idx] {
             b'"' => {
                 in_str = true;
-                escaped = false;
             }
             b'{' | b'[' => {
                 let abs_depth = stack.len() + 1;
-                if b == b'{' {
+                if bytes[idx] == b'{' {
                     stack.push((idx, abs_depth));
                 } else {
                     stack.push((usize::MAX, abs_depth));
@@ -3390,34 +3768,33 @@ fn line_col_to_byte_offset(s: &str, line: usize, col: usize) -> usize {
     if line == 0 {
         return 0;
     }
+    let bytes = s.as_bytes();
     let mut cur_line = 1usize;
     let mut line_start = 0usize;
-    if cur_line < line {
-        for (i, b) in s.bytes().enumerate() {
-            if b == b'\n' {
-                cur_line += 1;
-                if cur_line == line {
-                    line_start = i + 1;
-                    break;
-                }
-            }
-        }
-        if cur_line < line {
+    while cur_line < line {
+        let Some(rel) = s[line_start..].find('\n') else {
             return s.len();
-        }
+        };
+        line_start += rel + 1;
+        cur_line += 1;
     }
     let target_chars = col.saturating_sub(1);
-    let mut line_end = s.len();
-    for (count, (rel_i, ch)) in s[line_start..].char_indices().enumerate() {
-        if count == target_chars {
-            return line_start + rel_i;
+    let mut count = 0usize;
+    let mut i = line_start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (b & 0xC0) != 0x80 {
+            if count == target_chars {
+                return i;
+            }
+            if b == b'\n' {
+                return i;
+            }
+            count += 1;
         }
-        if ch == '\n' {
-            line_end = line_start + rel_i;
-            break;
-        }
+        i += 1;
     }
-    line_end
+    s.len()
 }
 
 fn mark_unclosed_braces_before_fail(
@@ -3463,11 +3840,12 @@ fn mark_unclosed_braces_before_fail(
     }
 }
 
-fn scan_embedded_json_objects(
+fn scan_embedded_json_objects_with_hint(
     variant: &str,
     context: &str,
     params: &[ScriptParameter],
     depth: usize,
+    top_level_fail: Option<(usize, usize, TopLevelJsonFail)>,
 ) -> Result<Vec<(usize, usize)>, BotBrowserError> {
     let mut verified_spans = Vec::new();
     let Some(last_colon) = variant.rfind(':') else {
@@ -3484,6 +3862,22 @@ fn scan_embedded_json_objects(
     let mut fail_points: BTreeSet<usize> = BTreeSet::new();
     let mut fail_skipped_opens: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut failed_parse_bytes = 0usize;
+    if let Some((ts, te, hint)) = top_level_fail
+        && te > ts + 1
+        && matched_braces
+            .get(&ts)
+            .is_some_and(|&(close_idx, _)| close_idx + 1 == te)
+    {
+        let err_rel = match hint {
+            TopLevelJsonFail::ByteOffset(off) => off,
+            TopLevelJsonFail::LineCol(line, col) => {
+                line_col_to_byte_offset(&variant[ts..te], line, col)
+            }
+        };
+        let fail_abs = ts.saturating_add(err_rel.max(1)).min(te - 1);
+        fail_points.insert(fail_abs);
+        failed_parse_bytes = failed_parse_bytes.saturating_add(err_rel.max(1));
+    }
     let max_failed_parse_bytes = variant.len().saturating_mul(4).max(262_144);
     let mut search_pos = 0usize;
     let stop_at = last_colon.min(last_close);
@@ -3517,6 +3911,61 @@ fn scan_embedded_json_objects(
             }
             slice
         };
+        if candidate.len() >= 4096 {
+            match validate_rfc8259_json_prefix(candidate) {
+                Err(err_rel) => {
+                    failed_parse_bytes = failed_parse_bytes.saturating_add(err_rel.max(1));
+                    if let Some((close_idx, _)) = matched_close_opt {
+                        let fail_abs = idx.saturating_add(err_rel.max(1)).min(close_idx);
+                        fail_points.insert(fail_abs);
+                    } else {
+                        let fail_abs = idx.saturating_add(err_rel.max(1)).min(variant.len());
+                        mark_unclosed_braces_before_fail(
+                            variant,
+                            idx,
+                            fail_abs,
+                            &mut fail_skipped_opens,
+                        );
+                    }
+                    continue;
+                }
+                Ok((_, max_depth)) if max_depth > 120 => {
+                    match scan_json_slice_iteratively(
+                        candidate,
+                        &format!("{context}.<embedded_json>"),
+                        params,
+                        depth + 1,
+                    )? {
+                        IterJsonOutcome::Valid { consumed } => {
+                            if consumed > 0 {
+                                verified_spans.push((idx, idx + consumed));
+                                skip_until = idx + consumed;
+                            }
+                        }
+                        IterJsonOutcome::Invalid { fail_offset } => {
+                            failed_parse_bytes =
+                                failed_parse_bytes.saturating_add(fail_offset.max(1));
+                            if let Some((close_idx, _)) = matched_close_opt {
+                                let fail_abs =
+                                    idx.saturating_add(fail_offset.max(1)).min(close_idx);
+                                fail_points.insert(fail_abs);
+                            } else {
+                                let fail_abs =
+                                    idx.saturating_add(fail_offset.max(1)).min(variant.len());
+                                mark_unclosed_braces_before_fail(
+                                    variant,
+                                    idx,
+                                    fail_abs,
+                                    &mut fail_skipped_opens,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Ok(_) => {}
+            }
+        }
         let mut stream = serde_json::Deserializer::from_str(candidate).into_iter::<serde_json::Value>();
         match stream.next() {
             Some(Ok(val)) => {
@@ -3621,6 +4070,10 @@ fn scan_text_for_secret_leaks_with_depth(
     {
         return Ok(());
     }
+    let trimmed_start = trimmed_text.as_ptr() as usize - text.as_ptr() as usize;
+    let trimmed_end = trimmed_start + trimmed_text.len();
+    let trimmed_is_braced = trimmed_text.starts_with('{') && trimmed_text.ends_with('}');
+    let mut step_a_fail: Option<(usize, usize, TopLevelJsonFail)> = None;
     match try_parse_json_container_classified(trimmed_text) {
         ParsedJsonContainer::Parsed(val) => {
             scan_json_value_with_depth(
@@ -3644,18 +4097,35 @@ fn scan_text_for_secret_leaks_with_depth(
             return Ok(());
         }
         ParsedJsonContainer::RecursionLimitExceeded => {
-            if let IterJsonOutcome::Valid { consumed } = scan_json_slice_iteratively(
+            match scan_json_slice_iteratively(
                 trimmed_text,
                 &format!("{context}.<json>"),
                 params,
                 depth + 1,
             )? {
-                if trimmed_text[consumed..].trim().is_empty() {
-                    return Ok(());
+                IterJsonOutcome::Valid { consumed } => {
+                    if trimmed_text[consumed..].trim().is_empty() {
+                        return Ok(());
+                    }
+                }
+                IterJsonOutcome::Invalid { fail_offset } => {
+                    if trimmed_is_braced {
+                        step_a_fail = Some((
+                            trimmed_start,
+                            trimmed_end,
+                            TopLevelJsonFail::ByteOffset(fail_offset),
+                        ));
+                    }
                 }
             }
         }
-        ParsedJsonContainer::NotJson => {}
+        ParsedJsonContainer::NotJson { fail } => {
+            if trimmed_is_braced
+                && let Some(hint) = fail
+            {
+                step_a_fail = Some((trimmed_start, trimmed_end, hint));
+            }
+        }
     }
 
     const MAX_DECODE_PASSES: usize = 4;
@@ -3704,7 +4174,7 @@ fn scan_text_for_secret_leaks_with_depth(
                         }
                     }
                 }
-                ParsedJsonContainer::NotJson => {}
+                ParsedJsonContainer::NotJson { .. } => {}
             }
             unescaped = next;
         }
@@ -3712,7 +4182,8 @@ fn scan_text_for_secret_leaks_with_depth(
 
     // Step C: Multi-pass decoding variants (Variant 0 always scanned first).
     if !text.contains('%') && !text.contains('+') && !text.contains('\\') {
-        let verified_spans = scan_embedded_json_objects(text, context, params, depth)?;
+        let verified_spans =
+            scan_embedded_json_objects_with_hint(text, context, params, depth, step_a_fail)?;
         scan_variant_clean(text, context, params, &verified_spans)?;
         return Ok(());
     }
@@ -3769,11 +4240,20 @@ fn scan_text_for_secret_leaks_with_depth(
     for (var_idx, variant) in variants.iter().enumerate() {
         if var_idx == 0 {
             // Variant 0 is identical to `text`, which Step A already verified is not a valid full JSON container.
-            let verified_spans = scan_embedded_json_objects(variant, context, params, depth)?;
+            let verified_spans = scan_embedded_json_objects_with_hint(
+                variant,
+                context,
+                params,
+                depth,
+                step_a_fail.take(),
+            )?;
             scan_variant_clean(variant, context, params, &verified_spans)?;
             continue;
         }
         let var_trimmed = variant.trim();
+        let var_ts = var_trimmed.as_ptr() as usize - variant.as_ptr() as usize;
+        let var_te = var_ts + var_trimmed.len();
+        let var_braced = var_trimmed.starts_with('{') && var_trimmed.ends_with('}');
         match try_parse_json_container_classified(var_trimmed) {
             ParsedJsonContainer::Parsed(val) => {
                 scan_json_value_with_depth(&val, &format!("{context}.<json>"), params, depth + 1)?;
@@ -3792,23 +4272,52 @@ fn scan_text_for_secret_leaks_with_depth(
             }
             ParsedJsonContainer::RecursionLimitExceeded => {
                 let mut valid_full_json = false;
-                if let IterJsonOutcome::Valid { consumed } = scan_json_slice_iteratively(
+                let mut var_fail = None;
+                match scan_json_slice_iteratively(
                     var_trimmed,
                     &format!("{context}.<json>"),
                     params,
                     depth + 1,
                 )? {
-                    if var_trimmed[consumed..].trim().is_empty() {
-                        valid_full_json = true;
+                    IterJsonOutcome::Valid { consumed } => {
+                        if var_trimmed[consumed..].trim().is_empty() {
+                            valid_full_json = true;
+                        }
+                    }
+                    IterJsonOutcome::Invalid { fail_offset } => {
+                        if var_braced {
+                            var_fail = Some((
+                                var_ts,
+                                var_te,
+                                TopLevelJsonFail::ByteOffset(fail_offset),
+                            ));
+                        }
                     }
                 }
                 if !valid_full_json {
-                    let verified_spans = scan_embedded_json_objects(variant, context, params, depth)?;
+                    let verified_spans = scan_embedded_json_objects_with_hint(
+                        variant,
+                        context,
+                        params,
+                        depth,
+                        var_fail,
+                    )?;
                     scan_variant_clean(variant, context, params, &verified_spans)?;
                 }
             }
-            ParsedJsonContainer::NotJson => {
-                let verified_spans = scan_embedded_json_objects(variant, context, params, depth)?;
+            ParsedJsonContainer::NotJson { fail } => {
+                let var_fail = if var_braced {
+                    fail.map(|hint| (var_ts, var_te, hint))
+                } else {
+                    None
+                };
+                let verified_spans = scan_embedded_json_objects_with_hint(
+                    variant,
+                    context,
+                    params,
+                    depth,
+                    var_fail,
+                )?;
                 scan_variant_clean(variant, context, params, &verified_spans)?;
             }
         }
@@ -4510,33 +5019,6 @@ impl LineSegIndex {
             ..Default::default()
         };
 
-        const SINGLE_SEGMENTS: &[&str] = &[
-            "ct0",
-            "password",
-            "passwd",
-            "passcode",
-            "pwd",
-            "apikey",
-            "authorization",
-            "token",
-            "secret",
-            "cookie",
-        ];
-        const PAIR_SEGMENTS: &[(&str, &str)] = &[
-            ("ct", "0"),
-            ("auth", "token"),
-            ("api", "key"),
-            ("access", "token"),
-            ("refresh", "token"),
-            ("id", "token"),
-            ("session", "id"),
-            ("set", "cookie"),
-            ("private", "key"),
-            ("pass", "word"),
-            ("pass", "wd"),
-            ("pass", "code"),
-        ];
-
         let mut cur = String::with_capacity(24);
         let mut cur_overflow = false;
         let mut cur_start = line_start;
@@ -4550,17 +5032,44 @@ impl LineSegIndex {
                 return;
             }
             if !*overflow {
-                if SINGLE_SEGMENTS.contains(&seg.as_str()) {
+                let s = seg.as_str();
+                if matches!(
+                    s,
+                    "ct0"
+                        | "password"
+                        | "passwd"
+                        | "passcode"
+                        | "pwd"
+                        | "apikey"
+                        | "authorization"
+                        | "token"
+                        | "secret"
+                        | "cookie"
+                ) {
                     idx_obj.single_sensitive.push((seg_start, seg_end));
                 }
-                if seg == "bearer" {
+                if s == "bearer" {
                     idx_obj.bearer_segs.push((seg_start, seg_end));
-                } else if seg == "basic" {
+                } else if s == "basic" {
                     idx_obj.basic_segs.push((seg_start, seg_end));
                 }
                 if has_prev
                     && !prev_overflow
-                    && PAIR_SEGMENTS.contains(&(prev_seg.as_str(), seg.as_str()))
+                    && matches!(
+                        (prev_seg.as_str(), s),
+                        ("ct", "0")
+                            | ("auth", "token")
+                            | ("api", "key")
+                            | ("access", "token")
+                            | ("refresh", "token")
+                            | ("id", "token")
+                            | ("session", "id")
+                            | ("set", "cookie")
+                            | ("private", "key")
+                            | ("pass", "word")
+                            | ("pass", "wd")
+                            | ("pass", "code")
+                    )
                 {
                     idx_obj.pair_sensitive.push((prev_start, seg_end));
                 }
@@ -5545,6 +6054,9 @@ fn is_safe_bearer_kv_rhs_text(s: &str, params: &[ScriptParameter]) -> bool {
     let mut local_memo = EnclosureOverflowMemo::default();
     for (sep_idx, _) in s.match_indices([':', '=']) {
         let rhs_raw = &s[sep_idx + 1..];
+        if rhs_raw.trim_start().starts_with("{{") {
+            continue;
+        }
         let rhs = extract_auth_payload(rhs_raw);
         if let Some(ov) = rhs.enclosure_overflow {
             let trimmed = rhs_raw.trim_start();
@@ -6540,6 +7052,9 @@ fn is_safe_bearer_kv_rhs_text_prefix(
             idx
         };
         let rhs_raw = &s[sep_idx + 1..];
+        if rhs_raw.trim_start().starts_with("{{") {
+            continue;
+        }
         let rhs = extract_auth_payload(rhs_raw);
         if let Some(ov) = rhs.enclosure_overflow {
             let trimmed = rhs_raw.trim_start();
@@ -6660,6 +7175,7 @@ fn is_safe_kv_same_line_trailing(
     let mut toks = toks_slice.split_whitespace().peekable();
     let mut last_safe_tok_a = "";
     let mut last_safe_tok_b = "";
+    let mut last_safe_kv_label_key: Option<&str> = None;
     while let Some(raw_tok) = toks.next() {
         if raw_tok == last_safe_tok_a || raw_tok == last_safe_tok_b {
             continue;
@@ -6679,8 +7195,14 @@ fn is_safe_kv_same_line_trailing(
             && !raw_tok.contains('\'')
             && !raw_tok.contains('{')
             && !raw_tok.contains('}')
-            && (is_safe_bearer_or_basic_value(key_name, true, true, params)
-                || is_clean_kv_key_identifier(key_name));
+            && (last_safe_kv_label_key == Some(key_name) || {
+                let ok = is_safe_bearer_or_basic_value(key_name, true, true, params)
+                    || is_clean_kv_key_identifier(key_name);
+                if ok {
+                    last_safe_kv_label_key = Some(key_name);
+                }
+                ok
+            });
         if is_kv_label {
             continue;
         }
@@ -7458,21 +7980,69 @@ fn scan_variant_clean(
     }
 
     // 2. Bearer tokens ("Authorization: Bearer ..." or "Bearer <token>")
-    let lower = if text.contains('b') || text.contains('B') {
-        text.to_ascii_lowercase()
-    } else {
-        String::new()
-    };
+    struct AsciiBFinder<'a> {
+        text: &'a str,
+        bytes: &'a [u8],
+        next_lo: usize,
+        next_hi: usize,
+    }
+    impl<'a> AsciiBFinder<'a> {
+        fn new(text: &'a str) -> Self {
+            Self {
+                text,
+                bytes: text.as_bytes(),
+                next_lo: text.find('b').unwrap_or(usize::MAX),
+                next_hi: text.find('B').unwrap_or(usize::MAX),
+            }
+        }
+        fn next_match(&mut self, min_pos: usize, needle: &[u8]) -> Option<usize> {
+            let nlen = needle.len();
+            loop {
+                if self.next_lo < min_pos {
+                    self.next_lo = self.text[min_pos..]
+                        .find('b')
+                        .map_or(usize::MAX, |r| min_pos + r);
+                }
+                if self.next_hi < min_pos {
+                    self.next_hi = self.text[min_pos..]
+                        .find('B')
+                        .map_or(usize::MAX, |r| min_pos + r);
+                }
+                if self.next_lo == usize::MAX && self.next_hi == usize::MAX {
+                    return None;
+                }
+                let idx = if self.next_lo < self.next_hi {
+                    let i = self.next_lo;
+                    self.next_lo = self.text[i + 1..]
+                        .find('b')
+                        .map_or(usize::MAX, |r| i + 1 + r);
+                    i
+                } else {
+                    let i = self.next_hi;
+                    self.next_hi = self.text[i + 1..]
+                        .find('B')
+                        .map_or(usize::MAX, |r| i + 1 + r);
+                    i
+                };
+                if idx + nlen > self.bytes.len() {
+                    return None;
+                }
+                if self.bytes[idx..idx + nlen].eq_ignore_ascii_case(needle) {
+                    return Some(idx);
+                }
+            }
+        }
+    }
+    let mut bearer_finder = AsciiBFinder::new(text);
     let mut search_from = 0usize;
     let mut bearer_bracket_stack: Vec<char> = Vec::new();
     let mut bearer_bracket_cursor = 0usize;
-    while !lower.is_empty() && let Some(rel_idx) = lower[search_from..].find("bearer") {
-        let abs_idx = search_from + rel_idx;
+    while let Some(abs_idx) = bearer_finder.next_match(search_from, b"bearer") {
         search_from = abs_idx + 6;
         if in_verified_json(abs_idx) {
             continue;
         }
-        if abs_idx > 0 && lower.as_bytes()[abs_idx - 1].is_ascii_alphanumeric() {
+        if abs_idx > 0 && text_bytes[abs_idx - 1].is_ascii_alphanumeric() {
             continue;
         }
         let enclosing_quote = (abs_idx > 0
@@ -7694,16 +8264,16 @@ fn scan_variant_clean(
     }
 
     // 3. Standalone Basic <base64/token> (with chained KV traversal up to 8 levels)
+    let mut basic_finder = AsciiBFinder::new(text);
     let mut search_from = 0usize;
     let mut basic_bracket_stack: Vec<char> = Vec::new();
     let mut basic_bracket_cursor = 0usize;
-    while !lower.is_empty() && let Some(rel_idx) = lower[search_from..].find("basic") {
-        let abs_idx = search_from + rel_idx;
+    while let Some(abs_idx) = basic_finder.next_match(search_from, b"basic") {
         search_from = abs_idx + 5;
         if in_verified_json(abs_idx) {
             continue;
         }
-        if abs_idx > 0 && lower.as_bytes()[abs_idx - 1].is_ascii_alphanumeric() {
+        if abs_idx > 0 && text_bytes[abs_idx - 1].is_ascii_alphanumeric() {
             continue;
         }
         let enclosing_quote = (abs_idx > 0

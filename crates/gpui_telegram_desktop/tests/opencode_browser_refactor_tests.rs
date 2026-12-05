@@ -37,7 +37,7 @@ fn test_opencode_browser_engine_defaults_and_bgra_frame_conversion() {
     );
     assert_eq!(
         BrowserEngineKind::CefEngine.display_name(),
-        "OpenCode CEF 156"
+        "Fabushi Browser Engine"
     );
     assert!(BrowserEngineKind::CefEngine.is_cef_engine());
     assert!(BrowserEngineKind::CefEngine.supports_cdp_surface());

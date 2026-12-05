@@ -975,6 +975,50 @@ impl AcpRunner {
                             })
                             .await;
                     }
+                    HermesEvent::BrowserSubagentStep {
+                        operation,
+                        status,
+                        target,
+                        ..
+                    } => {
+                        let target_suffix = target
+                            .as_deref()
+                            .map(|t| format!(" ({t})"))
+                            .unwrap_or_default();
+                        let _ = tx
+                            .send(AgentTurnOutput::Thinking {
+                                token: format!("[browser_subagent:{status}] {operation}{target_suffix}"),
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            })
+                            .await;
+                    }
+                    HermesEvent::BrowserDomainApprovalRequired {
+                        approval_id,
+                        host,
+                        origin,
+                        ..
+                    } => {
+                        let _ = tx
+                            .send(AgentTurnOutput::Thinking {
+                                token: format!(
+                                    "[browser domain approval {approval_id}] {host} ({origin})"
+                                ),
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            })
+                            .await;
+                    }
+                    HermesEvent::BrowserTakeoverRequired { reason, .. } => {
+                        let _ = tx
+                            .send(AgentTurnOutput::Thinking {
+                                token: format!(
+                                    "[browser takeover required {}] {}",
+                                    reason.code(),
+                                    reason.origin()
+                                ),
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            })
+                            .await;
+                    }
                     HermesEvent::Done { response_text, .. } => {
                         let _ = tx
                             .send(AgentTurnOutput::FinalResponse {

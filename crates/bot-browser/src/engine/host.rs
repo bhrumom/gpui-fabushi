@@ -178,6 +178,9 @@ pub struct CefTabState {
     /// Last user/agent reload attempt `(timestamp, surface_frame_count)` for automatic
     /// hung-renderer escalation to single-tab respawn when consecutive reloads produce zero frames.
     pub last_reload_attempt: Option<(Instant, u64)>,
+    /// Monotonically increasing main-frame document counter reported by CEF (`TabSnapshot.document`),
+    /// used to distinguish freshly committed navigations from stale in-flight `TabUpdate` frames.
+    pub document: u64,
 }
 
 impl CefTabState {
@@ -245,6 +248,7 @@ struct InnerState {
     engine_root: PathBuf,
     profile_dir: PathBuf,
     downloads_dir: PathBuf,
+    tab_sandboxes: HashMap<u64, Arc<crate::sandbox::SessionSandbox>>,
     recent_downloads: Vec<DownloadFile>,
     locale: String,
     search_engine: SearchEngine,
@@ -427,6 +431,7 @@ impl CefEngineHost {
                 engine_root,
                 profile_dir,
                 downloads_dir,
+                tab_sandboxes: HashMap::new(),
                 recent_downloads: Vec::new(),
                 locale: "zh-CN".to_owned(),
                 search_engine: SearchEngine::Google,
@@ -994,10 +999,9 @@ impl CefEngineHost {
         }
     }
 
-    /// Connects to an existing sidecar socket (env override) or spawns the installed CEF 156 sidecar.
-    /// Callers on UI threads should prefer [`Self::connect_async`].
-    #[cfg(test)]
-    pub(crate) fn connect_to_existing_socket(
+    /// Connects directly to an existing CEF sidecar Unix/IPC socket without spawning a child
+    /// process. Primarily useful for out-of-process harnesses and integration tests.
+    pub fn connect_to_existing_socket(
         self: &Arc<Self>,
         sock_path: &Path,
     ) -> Result<(), Fault> {
@@ -1692,6 +1696,7 @@ impl CefEngineHost {
                     permission_sync,
                     frame_authority,
                     cookies,
+                    agent_files,
                     menu_extras,
                     tab_lifecycle,
                     tab_hibernation,
@@ -1717,6 +1722,7 @@ impl CefEngineHost {
                         permission_sync,
                         frame_authority,
                         cookies,
+                        agent_files,
                         menu_extras,
                         tab_lifecycle,
                         tab_hibernation,
@@ -1824,6 +1830,7 @@ impl CefEngineHost {
                         guard.tabs.retain(|t| t.id != tab_id);
                         guard.ui_attached_tabs.remove(&tab_id);
                         guard.unthrottled_tabs.remove(&tab_id);
+                        guard.tab_sandboxes.remove(&tab_id);
                         let restored = opener_tab_id
                             .filter(|oid| guard.tabs.iter().any(|t| t.id == *oid))
                             .or_else(|| guard.tabs.last().map(|t| t.id));
@@ -2082,6 +2089,7 @@ impl CefEngineHost {
                             recent_diagnostics: Vec::new(),
                             last_recorded_history: None,
                             last_reload_attempt: None,
+                            document: 0,
                         };
                         let eff_zoom = popup_tab.effective_zoom();
                         popup_tab.applied_zoom = eff_zoom;
@@ -2187,8 +2195,25 @@ impl CefEngineHost {
                     }
                 }
                 EngineMsg::Download { tab_id, mut file } => {
-                    if file.state == DownloadState::Completed && !file.user_save {
-                        mirror_agent_download_to_user_dir(&guard.downloads_dir, &mut file);
+                    if file.state == DownloadState::Completed {
+                        let tab_is_agent = guard
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .map(|t| t.prompts.agent_driven)
+                            .unwrap_or(true);
+                        let sandbox_opt = if tab_is_agent {
+                            guard.tab_sandboxes.get(&tab_id).cloned()
+                        } else {
+                            None
+                        };
+                        if let Some(sandbox) = sandbox_opt {
+                            // Always enforce sandbox isolation & SHA-256 recording for sandbox-bound
+                            // agent tabs, even when `DownloadSaveRequest` set `user_save: true`.
+                            isolate_agent_download_to_sandbox(&sandbox, &mut file);
+                        } else if !file.user_save {
+                            mirror_agent_download_to_user_dir(&guard.downloads_dir, &mut file);
+                        }
                     }
                     if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
                         if let Some(existing) = tab.downloads.iter_mut().find(|d| d.id == file.id) {
@@ -2216,7 +2241,36 @@ impl CefEngineHost {
                     total_bytes,
                     auto_open,
                 } => {
-                    if !executable {
+                    let tab_is_agent = guard
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .map(|t| t.prompts.agent_driven)
+                        .unwrap_or(false);
+                    let bound_sandbox = if tab_is_agent {
+                        guard.tab_sandboxes.get(&tab_id).cloned()
+                    } else {
+                        None
+                    };
+                    if let Some(sandbox) = bound_sandbox {
+                        let is_dangerous = executable
+                            || browser_policy::is_dangerous_download(&name, mime.as_str());
+                        let dest = if is_dangerous {
+                            None
+                        } else {
+                            allocate_unique_download_path(
+                                &sandbox.downloads_dir(),
+                                &guard.profile_dir,
+                                &name,
+                            )
+                            .and_then(|p| p.to_str().map(str::to_owned))
+                        };
+                        followups.push(HostMsg::AnswerDownloadSave {
+                            tab_id,
+                            id,
+                            path: dest,
+                        });
+                    } else if !executable {
                         let dest = allocate_unique_download_path(
                             &guard.downloads_dir,
                             &guard.profile_dir,
@@ -2457,13 +2511,30 @@ impl CefEngineHost {
             if snap.favicon.is_some() {
                 tab.favicon = snap.favicon;
             }
+            tab.document = snap.document;
             tab.prompts.on_snapshot_document(snap.document);
+            let sandbox_origin_sync = if url_changed && !snap.url.trim().is_empty() {
+                if let Some(sandbox) = guard.tab_sandboxes.get(&snap.tab_id).cloned() {
+                    Some((sandbox, snap.url.clone()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             if url_changed {
                 tab.find.step(FindEvent::DocumentChanged);
                 tab.zoom = saved_zoom;
                 tab.unsupported_video = None;
                 if origin_changed {
                     tab.passkey_refused = None;
+                }
+            }
+            if let Some((sandbox, next_url)) = sandbox_origin_sync {
+                if !next_url.trim().eq_ignore_ascii_case("about:blank") {
+                    if let Some(origin) = browser_policy::destination_origin(&next_url) {
+                        let _ = sandbox.on_origin_changed(&origin);
+                    }
                 }
             }
             let desired_zoom = tab.effective_zoom();
@@ -2497,7 +2568,15 @@ impl CefEngineHost {
         } else {
             browser_policy::with_scheme(raw_url)
         };
-        let refusal = browser_policy::refusal(&candidate, &[]).map(|r| r.code().to_owned());
+        let refusal = browser_policy::refusal(&candidate, &[])
+            .map(|r| r.code().to_owned())
+            .or_else(|| {
+                if agent_driven {
+                    agent_hard_origin_refusal(&candidate)
+                } else {
+                    None
+                }
+            });
         let target_url = if refusal.is_some() {
             "about:blank".to_owned()
         } else {
@@ -2576,6 +2655,7 @@ impl CefEngineHost {
                 recent_diagnostics: Vec::new(),
                 last_recorded_history: None,
                 last_reload_attempt: None,
+                document: 0,
             };
             let eff_zoom = new_tab.effective_zoom();
             if connected {
@@ -2678,6 +2758,7 @@ impl CefEngineHost {
                 guard.tabs.retain(|t| t.id != tab_id);
                 guard.pending_opens.retain(|(id, _)| *id != tab_id);
                 guard.ui_attached_tabs.remove(&tab_id);
+                guard.tab_sandboxes.remove(&tab_id);
                 let was_unthrottled = guard.unthrottled_tabs.remove(&tab_id);
                 if guard.focused_tab == Some(tab_id) {
                     guard.focused_tab = guard.tabs.last().map(|t| t.id);
@@ -2907,6 +2988,7 @@ impl CefEngineHost {
                 recent_diagnostics: Vec::new(),
                 last_recorded_history: None,
                 last_reload_attempt: None,
+                document: 0,
             };
             let eff_zoom = new_tab.effective_zoom();
             if connected {
@@ -3133,14 +3215,29 @@ impl CefEngineHost {
         } else {
             browser_policy::with_scheme(raw_url)
         };
-        if let Some(refusal) = browser_policy::refusal(&candidate, &[]) {
+        let is_agent_driven = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|g| g.tabs.iter().find(|t| t.id == tab_id).map(|t| t.prompts.agent_driven))
+            .unwrap_or(false);
+        let refusal_code = browser_policy::refusal(&candidate, &[])
+            .map(|r| r.code().to_owned())
+            .or_else(|| {
+                if is_agent_driven {
+                    agent_hard_origin_refusal(&candidate)
+                } else {
+                    None
+                }
+            });
+        if let Some(code) = refusal_code {
             let token = self.next_notice_token.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut guard) = self.inner.lock() {
                 if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
                     let origin = tab.url.clone();
                     tab.prompts.refusal = Some(RefusalNotice::new(
                         token,
-                        refusal.code(),
+                        code.clone(),
                         origin,
                         Some(raw_url.to_owned()),
                         Instant::now(),
@@ -3148,7 +3245,7 @@ impl CefEngineHost {
                 }
             }
             self.wake();
-            return Err(refusal.code().to_owned());
+            return Err(code);
         }
         let mut cancel_menu_id: Option<u64> = None;
         let mut dismiss_dialogs: Vec<(u64, bool, String)> = Vec::new();
@@ -4381,6 +4478,231 @@ impl CefEngineHost {
         }
     }
 
+    /// Binds a per-session [`crate::sandbox::SessionSandbox`] to `tab_id` so agent downloads
+    /// stay isolated inside `sandbox.downloads_dir()` (with SHA-256 recording and dangerous
+    /// executable blocking) instead of mirroring into user global `~/Downloads`.
+    pub fn bind_tab_sandbox(
+        &self,
+        tab_id: u64,
+        sandbox: Arc<crate::sandbox::SessionSandbox>,
+    ) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.tab_sandboxes.insert(tab_id, sandbox);
+        }
+    }
+
+    /// Removes any [`crate::sandbox::SessionSandbox`] binding for `tab_id`.
+    pub fn unbind_tab_sandbox(&self, tab_id: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.tab_sandboxes.remove(&tab_id);
+        }
+    }
+
+    /// Returns the bound [`crate::sandbox::SessionSandbox`] for `tab_id`, if any.
+    pub fn tab_sandbox(&self, tab_id: u64) -> Option<Arc<crate::sandbox::SessionSandbox>> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|guard| guard.tab_sandboxes.get(&tab_id).cloned())
+    }
+
+    /// Stages physically verified sandbox files into `<profile>/opencode-page-uploads/<tab_id>/`
+    /// and invokes `HostMsg::UploadFiles` over the CEF sidecar wire protocol, cleaning up staging
+    /// artifacts immediately afterward.
+    ///
+    /// Fail-Closed: strictly requires a bound [`crate::sandbox::SessionSandbox`] on `tab_id`,
+    /// verifies the tab has not crossed origins since files were staged, and validates that every
+    /// file physically resides inside `sandbox.uploads_dir()`.
+    pub async fn upload_files_async(
+        &self,
+        tab_id: u64,
+        backend_node_id: i64,
+        verified_paths: &[PathBuf],
+        session_id: Option<String>,
+        frame_id: Option<String>,
+    ) -> Result<Value, String> {
+        let request_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        let (profile_dir, sandbox, tab_url) = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| "engine mutex poisoned".to_string())?;
+            if guard.conn.is_none() {
+                return Err("CEF browser engine is not connected".to_string());
+            }
+            let sandbox = guard.tab_sandboxes.get(&tab_id).cloned().ok_or_else(|| {
+                format!(
+                    "refusing CEF UploadFiles: no SessionSandbox bound to tab {tab_id}"
+                )
+            })?;
+            let tab_url = guard
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .map(|t| t.url.clone())
+                .unwrap_or_default();
+            let dir = guard.profile_dir.clone();
+            guard
+                .pending_requests
+                .insert(request_id, PendingRequest::Cdp(tx));
+            (dir, sandbox, tab_url)
+        };
+
+        let contained_paths = match verify_cef_tab_sandbox_upload(&sandbox, &tab_url, verified_paths)
+        {
+            Ok(paths) => paths,
+            Err(err) => {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.pending_requests.remove(&request_id);
+                }
+                return Err(err);
+            }
+        };
+
+        let staged =
+            match stage_files_for_cef_tab(&profile_dir, tab_id, request_id, &contained_paths) {
+                Ok(s) => s,
+                Err(err) => {
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.pending_requests.remove(&request_id);
+                    }
+                    return Err(err);
+                }
+            };
+
+        let sent = self.send(HostMsg::UploadFiles {
+            tab_id,
+            request_id,
+            backend_node_id,
+            files: staged.file_strings(),
+            session_id,
+            frame_id,
+        });
+        if !sent {
+            if let Ok(mut g) = self.inner.lock() {
+                g.pending_requests.remove(&request_id);
+            }
+            drop(staged);
+            return Err("failed sending UploadFiles to CEF browser engine".to_string());
+        }
+
+        let res = match tokio::time::timeout(Duration::from_secs(30), rx).await {
+            Ok(Ok(res)) => {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.consecutive_cdp_timeouts = 0;
+                }
+                res
+            }
+            Ok(Err(_)) => Err("UploadFiles response channel closed".to_string()),
+            Err(_) => {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.pending_requests.remove(&request_id);
+                    g.consecutive_cdp_timeouts = g.consecutive_cdp_timeouts.saturating_add(1);
+                }
+                Err("UploadFiles timed out after 30s".to_string())
+            }
+        };
+        drop(staged);
+        res
+    }
+
+    /// Stages physically verified sandbox files into `<profile>/opencode-page-uploads/<tab_id>/`
+    /// and invokes `HostMsg::DropFiles` at `(x, y)` over the CEF sidecar wire protocol.
+    ///
+    /// Fail-Closed: strictly requires a bound [`crate::sandbox::SessionSandbox`] on `tab_id`,
+    /// verifies the tab has not crossed origins since files were staged, and validates that every
+    /// file physically resides inside `sandbox.uploads_dir()`.
+    pub async fn drop_files_async(
+        &self,
+        tab_id: u64,
+        x: f64,
+        y: f64,
+        verified_paths: &[PathBuf],
+    ) -> Result<Value, String> {
+        let request_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        let (profile_dir, sandbox, tab_url) = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| "engine mutex poisoned".to_string())?;
+            if guard.conn.is_none() {
+                return Err("CEF browser engine is not connected".to_string());
+            }
+            let sandbox = guard.tab_sandboxes.get(&tab_id).cloned().ok_or_else(|| {
+                format!("refusing CEF DropFiles: no SessionSandbox bound to tab {tab_id}")
+            })?;
+            let tab_url = guard
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .map(|t| t.url.clone())
+                .unwrap_or_default();
+            let dir = guard.profile_dir.clone();
+            guard
+                .pending_requests
+                .insert(request_id, PendingRequest::Cdp(tx));
+            (dir, sandbox, tab_url)
+        };
+
+        let contained_paths = match verify_cef_tab_sandbox_upload(&sandbox, &tab_url, verified_paths)
+        {
+            Ok(paths) => paths,
+            Err(err) => {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.pending_requests.remove(&request_id);
+                }
+                return Err(err);
+            }
+        };
+
+        let staged =
+            match stage_files_for_cef_tab(&profile_dir, tab_id, request_id, &contained_paths) {
+                Ok(s) => s,
+                Err(err) => {
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.pending_requests.remove(&request_id);
+                    }
+                    return Err(err);
+                }
+            };
+
+        let sent = self.send(HostMsg::DropFiles {
+            tab_id,
+            request_id,
+            x,
+            y,
+            files: staged.file_strings(),
+        });
+        if !sent {
+            if let Ok(mut g) = self.inner.lock() {
+                g.pending_requests.remove(&request_id);
+            }
+            drop(staged);
+            return Err("failed sending DropFiles to CEF browser engine".to_string());
+        }
+
+        let res = match tokio::time::timeout(Duration::from_secs(30), rx).await {
+            Ok(Ok(res)) => {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.consecutive_cdp_timeouts = 0;
+                }
+                res
+            }
+            Ok(Err(_)) => Err("DropFiles response channel closed".to_string()),
+            Err(_) => {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.pending_requests.remove(&request_id);
+                    g.consecutive_cdp_timeouts = g.consecutive_cdp_timeouts.saturating_add(1);
+                }
+                Err("DropFiles timed out after 30s".to_string())
+            }
+        };
+        drop(staged);
+        res
+    }
+
     /// Sends a CDP call over the CEF engine socket and awaits its correlated response.
     pub async fn send_cdp_async(
         &self,
@@ -5145,6 +5467,223 @@ pub(crate) fn allocate_unique_download_path(
         }
     }
     None
+}
+
+const CEF_UPLOADS_DIR: &str = "opencode-page-uploads";
+const CEF_UPLOADS_MARKER: &str = ".opencode-page-uploads";
+const CEF_MAX_UPLOAD_TOTAL_BYTES: u64 = 5 * 1024 * 1024;
+
+struct StagedCefUploads {
+    staged_files: Vec<PathBuf>,
+}
+
+impl StagedCefUploads {
+    fn file_strings(&self) -> Vec<String> {
+        self.staged_files
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
+    }
+}
+
+impl Drop for StagedCefUploads {
+    fn drop(&mut self) {
+        for path in &self.staged_files {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn verify_cef_tab_sandbox_upload(
+    sandbox: &crate::sandbox::SessionSandbox,
+    tab_url: &str,
+    verified_paths: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    if verified_paths.is_empty() || verified_paths.len() > browser_policy::MAX_UPLOAD_FILES_PER_CALL
+    {
+        return Err(format!(
+            "Expected 1..={} upload files.",
+            browser_policy::MAX_UPLOAD_FILES_PER_CALL
+        ));
+    }
+    let trimmed = tab_url.trim();
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("about:blank") {
+        if let Some(origin) = browser_policy::destination_origin(trimmed) {
+            let cleanup = sandbox
+                .on_origin_changed(&origin)
+                .map_err(|e| e.to_string())?;
+            if cleanup.origin_changed {
+                return Err(format!(
+                    "Uploads cleared automatically due to cross-origin transition to '{origin}'; re-stage explicitly if intended."
+                ));
+            }
+        }
+    }
+    let mut contained = Vec::with_capacity(verified_paths.len());
+    for path in verified_paths {
+        let canon = sandbox
+            .verify_upload_path_contained(path)
+            .map_err(|e| e.to_string())?;
+        contained.push(canon);
+    }
+    Ok(contained)
+}
+
+/// Enforces non-overridable SSRF / private-network / metadata / obfuscated-IP / extension-origin
+/// hard blocks on `agent_driven` tabs at the CEF host layer (while leaving loopback-dev & allowlist
+/// decisions to the upper `OriginPolicyConfig` layer).
+fn agent_hard_origin_refusal(candidate: &str) -> Option<String> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return None;
+    }
+    let cfg = browser_policy::OriginPolicyConfig {
+        allow_loopback_dev: true,
+        ..Default::default()
+    };
+    match browser_policy::evaluate_origin_policy(trimmed, &cfg, &[]) {
+        browser_policy::OriginDecision::Deny { code, .. } => {
+            Some(crate::backend::origin_deny_code_str(code).to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn ensure_cef_private_dir(path: &Path, label: &str) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("{label} is not a regular directory."));
+        }
+    } else {
+        std::fs::create_dir_all(path).map_err(|e| format!("failed to create {label}: {e}"))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed to set 0o700 on {label}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn stage_files_for_cef_tab(
+    profile_dir: &Path,
+    tab_id: u64,
+    request_id: u64,
+    verified_paths: &[PathBuf],
+) -> Result<StagedCefUploads, String> {
+    if verified_paths.is_empty() || verified_paths.len() > browser_policy::MAX_UPLOAD_FILES_PER_CALL
+    {
+        return Err(format!(
+            "Expected 1..={} upload files.",
+            browser_policy::MAX_UPLOAD_FILES_PER_CALL
+        ));
+    }
+    let uploads_root = profile_dir.join(CEF_UPLOADS_DIR);
+    ensure_cef_private_dir(&uploads_root, "CEF uploads root")?;
+    let marker = uploads_root.join(CEF_UPLOADS_MARKER);
+    if let Ok(meta) = std::fs::symlink_metadata(&marker) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("CEF uploads ownership marker is not a regular file.".to_owned());
+        }
+    } else {
+        std::fs::write(&marker, b"opencode-page-uploads\n")
+            .map_err(|e| format!("failed to write CEF uploads ownership marker: {e}"))?;
+    }
+    let tab_dir = uploads_root.join(tab_id.to_string());
+    ensure_cef_private_dir(&tab_dir, "CEF tab uploads dir")?;
+
+    // Construct RAII guard upfront so any mid-batch failure automatically cleans up prior staged files.
+    let mut staged = StagedCefUploads {
+        staged_files: Vec::with_capacity(verified_paths.len()),
+    };
+    let mut total_bytes = 0u64;
+    for (idx, src) in verified_paths.iter().enumerate() {
+        let meta = std::fs::symlink_metadata(src)
+            .map_err(|e| format!("upload source '{}' missing: {e}", src.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("Upload source must be a regular non-symlink file.".to_owned());
+        }
+        total_bytes = total_bytes.saturating_add(meta.len());
+        if total_bytes > CEF_MAX_UPLOAD_TOTAL_BYTES {
+            return Err("Staged upload files exceed the 5 MiB CEF transfer limit.".to_owned());
+        }
+        let raw_name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("upload.bin");
+        let safe_name = browser_policy::validate_single_segment_filename(raw_name)
+            .unwrap_or_else(|_| browser_policy::sanitize_download_name(raw_name));
+        let dest = tab_dir.join(format!("req{request_id}_{idx}_{safe_name}"));
+        if std::fs::hard_link(src, &dest).is_err() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut reader = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(src)
+                    .map_err(|e| format!("failed opening upload source '{safe_name}': {e}"))?;
+                let mut writer = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&dest)
+                    .map_err(|e| format!("failed creating staged upload '{safe_name}': {e}"))?;
+                std::io::copy(&mut reader, &mut writer)
+                    .map_err(|e| format!("failed copying staged upload '{safe_name}': {e}"))?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::copy(src, &dest)
+                    .map_err(|e| format!("failed staging upload file '{safe_name}': {e}"))?;
+            }
+        }
+        let canon = std::fs::canonicalize(&dest).unwrap_or(dest);
+        staged.staged_files.push(canon);
+    }
+
+    Ok(staged)
+}
+
+fn isolate_agent_download_to_sandbox(
+    sandbox: &crate::sandbox::SessionSandbox,
+    file: &mut DownloadFile,
+) {
+    if file.path.is_empty() {
+        return;
+    }
+    let original_path = PathBuf::from(&file.path);
+    let mime = (!file.mime.trim().is_empty()).then_some(file.mime.as_str());
+    let source_origin = file
+        .source_url
+        .as_deref()
+        .and_then(browser_policy::destination_origin);
+
+    match sandbox.record_download(
+        &file.name,
+        &original_path,
+        mime,
+        source_origin.as_deref(),
+    ) {
+        Ok(record) => {
+            if original_path != record.sandbox_path && original_path.is_file() {
+                let _ = std::fs::remove_file(&original_path);
+            }
+            file.name = record.file_name;
+            file.path = record.sandbox_path.to_string_lossy().into_owned();
+            file.bytes = record.size_bytes;
+        }
+        Err(err) => {
+            if original_path.is_file() {
+                let _ = std::fs::remove_file(&original_path);
+            }
+            file.state = DownloadState::Failed;
+            file.error = Some(err.to_string());
+            file.path.clear();
+        }
+    }
 }
 
 fn mirror_agent_download_to_user_dir(downloads_dir: &Path, file: &mut DownloadFile) {

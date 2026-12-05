@@ -94,7 +94,7 @@ pub fn render_send_credits<V: 'static>(
     modal_card(390.0, pal)
         .child(modal_header(
             IconName::WalletStars,
-            tr_str(lang, "确认星币支付", "Confirm Telegram Stars"),
+            tr_str(lang, "确认星币支付", "Confirm Fabushi Stars"),
             pal,
             on_close,
             cx,

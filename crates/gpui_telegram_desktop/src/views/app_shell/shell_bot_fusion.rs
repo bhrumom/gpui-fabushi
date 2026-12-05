@@ -1813,7 +1813,7 @@ fn workflow_node_display_label(node: &WorkflowNode) -> String {
 }
 
 impl AppShell {
-    /// Lazily opens the local `OpenBotHostRuntime` under the active account's `openbot_data_dir()`.
+    /// Lazily opens the local `OpenBotHostRuntime` coordinated via `FabushiLocalHarness`.
     pub fn ensure_native_openbot_runtime(&mut self) -> Option<Arc<OpenBotHostRuntime>> {
         if !self.is_authenticated || self.session_sync.user_id.is_none() {
             return None;
@@ -1821,9 +1821,11 @@ impl AppShell {
         if let Some(ref rt) = self.bot_fusion.runtime {
             return Some(Arc::clone(rt));
         }
-        let dir = self.openbot_data_dir();
+        let harness = self.ensure_fabushi_harness();
+        let dir = harness.agent_workspace_dir();
         match OpenBotHostRuntime::open(&dir) {
             Ok(rt) => {
+                harness.record_runtime_component("agent_workspace", &dir);
                 self.bot_fusion.runtime = Some(Arc::clone(&rt));
                 Some(rt)
             }

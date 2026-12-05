@@ -14,6 +14,7 @@ pub mod creations;
 pub mod creator_bot;
 pub mod devices;
 pub mod e2ee;
+pub mod fabushi_harness;
 pub mod hermes;
 pub mod im_parity;
 pub mod link_preview;
@@ -45,6 +46,9 @@ pub mod updates;
 pub mod user_vault;
 pub mod users;
 
+pub use fabushi_harness::{
+    canonical_router as fabushi_harness_router, legacy_prefix_deprecation_middleware,
+};
 pub use orca_rpc::orca_router;
 
 use crate::db::schema::{ChatMemberRecord, ChatRecord, UserRecord};

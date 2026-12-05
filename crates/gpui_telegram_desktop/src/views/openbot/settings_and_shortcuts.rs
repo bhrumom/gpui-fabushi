@@ -1190,7 +1190,7 @@ pub fn render_server_settings_modal(state: &ServerSettingsState, palette: &OpenB
         ServerSettingsSection::Desktop => content
             .child(render_setting_row("Remote Desktop", "Interactive desktop bridge & screen stream", if state.remote_desktop_enabled { "Enabled".into() } else { "Disabled".into() }, palette)),
         ServerSettingsSection::Import => content
-            .child(render_setting_row("Archive Import", "Supports .openbot bundles, Grok .zip, and Hermes", "Ready".into(), palette)),
+            .child(render_setting_row("Archive Import", "Supports .fabushi / legacy .openbot bundles and Grok .zip", "Ready".into(), palette)),
         ServerSettingsSection::Transfer => content
             .child(render_setting_row("Instance Transfer", "Migrate SQLite database & agent workspaces cleanly", "Available".into(), palette)),
         ServerSettingsSection::Experimental => content

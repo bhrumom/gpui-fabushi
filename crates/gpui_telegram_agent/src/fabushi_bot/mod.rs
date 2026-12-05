@@ -15,6 +15,10 @@ use crate::acp::AcpRunner;
 use crate::computer::ComputerCloudProvider;
 use crate::hermes::browser_session::{
     BrowserAutomationEvent, BrowserAutomationSession, BrowserSessionRegistry,
+    OriginAllowAlwaysCallback, OriginApprovalDecision, PendingOriginApproval,
+};
+use crate::hermes::browser_subagent::{
+    BrowserSubagentManager, DEFAULT_BROWSER_SUBAGENT_MAX_ITERATIONS,
 };
 use crate::hermes::memory::{MemoryTarget, SoulProfile};
 use crate::hermes::security::ApprovalMode;
@@ -27,6 +31,7 @@ use bot_browser::script_app::{
     AutomationScriptApp, ScriptAppMetadata, ScriptReplayReport, VaultSecretResolver,
 };
 use bot_browser::types::BotBrowserError;
+use browser_policy::OriginPolicyConfig;
 use crate::mcp::{McpRegistry, ToolPermissionDock};
 use crate::multi_agent::GroupWorkspaceBridge;
 use chrono::Utc;
@@ -186,6 +191,10 @@ pub struct FabushiBotRuntimeSettings {
     pub thinking_level: String,
     pub approval_mode: String,
     pub toolset_preset: String,
+    /// Optional dedicated model for the isolated browser subagent (`None` inherits active model).
+    pub browser_subagent_model: Option<String>,
+    /// Iteration cap per `browser_subagent` turn (default 24, clamped to 1..=60).
+    pub browser_subagent_max_iterations: usize,
 }
 
 pub struct FabushiBotInstance {
@@ -745,6 +754,93 @@ impl FabushiBotHost {
         self.browser_registry().subscribe()
     }
 
+    pub fn set_browser_origin_policy(&self, policy: OriginPolicyConfig) {
+        self.browser_registry().set_origin_policy(policy);
+    }
+
+    pub fn browser_origin_policy(&self) -> OriginPolicyConfig {
+        self.browser_registry().origin_policy()
+    }
+
+    pub fn set_browser_subagent_model(&self, model: Option<String>) {
+        self.core_engine.set_browser_subagent_model(model.clone());
+        if let Ok(instances) = self.instances.read() {
+            for inst in instances.values() {
+                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
+                    inst.hermes.set_browser_subagent_model(model.clone());
+                }
+                if let Ok(mut st) = inst.settings.write() {
+                    st.browser_subagent_model = model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                }
+            }
+        }
+    }
+
+    pub fn browser_subagent_model(&self) -> Option<String> {
+        self.core_engine.browser_subagent_model()
+    }
+
+    pub fn set_browser_subagent_max_iterations(&self, max_iterations: usize) {
+        self.core_engine
+            .set_browser_subagent_max_iterations(max_iterations);
+        let effective = self.core_engine.browser_subagent_max_iterations();
+        if let Ok(instances) = self.instances.read() {
+            for inst in instances.values() {
+                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
+                    inst.hermes.set_browser_subagent_max_iterations(effective);
+                }
+                if let Ok(mut st) = inst.settings.write() {
+                    st.browser_subagent_max_iterations = effective;
+                }
+            }
+        }
+    }
+
+    pub fn browser_subagent_max_iterations(&self) -> usize {
+        self.core_engine.browser_subagent_max_iterations()
+    }
+
+    pub fn set_browser_subagent_only_mode(&self, enabled: bool) {
+        self.core_engine.set_browser_subagent_only_mode(enabled);
+        if let Ok(instances) = self.instances.read() {
+            for inst in instances.values() {
+                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
+                    inst.hermes.set_browser_subagent_only_mode(enabled);
+                }
+            }
+        }
+    }
+
+    pub fn browser_subagent_only_mode(&self) -> bool {
+        self.core_engine.browser_subagent_only_mode()
+    }
+
+    pub fn list_pending_browser_origin_approvals(&self) -> Vec<PendingOriginApproval> {
+        self.browser_registry().list_pending_origin_approvals()
+    }
+
+    pub fn resolve_browser_origin_approval(
+        &self,
+        approval_id: &str,
+        decision: OriginApprovalDecision,
+    ) -> std::result::Result<PendingOriginApproval, String> {
+        self.browser_registry()
+            .resolve_origin_approval(approval_id, decision)
+    }
+
+    pub fn register_origin_allow_always_callback(&self, cb: OriginAllowAlwaysCallback) {
+        self.browser_registry()
+            .register_origin_allow_always_callback(cb);
+    }
+
+    pub fn browser_subagent_manager(&self) -> Arc<BrowserSubagentManager> {
+        self.core_engine.browser_subagent_manager()
+    }
+
     pub fn watch_runtime(&self) -> Arc<WatchRuntime> {
         self.watch_runtime
             .read()
@@ -1278,6 +1374,16 @@ impl FabushiBotHost {
             "toolsetPreset".to_string(),
             Value::String(settings.toolset_preset.clone()),
         );
+        if let Some(ref sub_model) = settings.browser_subagent_model {
+            map.insert(
+                "browserSubagentModel".to_string(),
+                Value::String(sub_model.clone()),
+            );
+        }
+        map.insert(
+            "browserSubagentMaxIterations".to_string(),
+            Value::from(settings.browser_subagent_max_iterations as u64),
+        );
         let _ = write_sand_settings_file(path, &map);
     }
 
@@ -1486,6 +1592,10 @@ impl FabushiBotHost {
             thinking_level,
             approval_mode: approval_mode.clone(),
             toolset_preset: toolset_preset.clone(),
+            browser_subagent_model: self.browser_subagent_model(),
+            browser_subagent_max_iterations: self
+                .browser_subagent_max_iterations()
+                .max(DEFAULT_BROWSER_SUBAGENT_MAX_ITERATIONS.min(1)),
         };
         Self::write_settings_json(&settings_path, &runtime_settings);
 
@@ -1523,6 +1633,9 @@ impl FabushiBotHost {
                 default_approval_mode: effective_approval_mode,
                 terminal_backend: core_cfg.terminal_backend.clone(),
                 allow_external_paths: core_cfg.allow_external_paths,
+                browser_subagent_model: self.browser_subagent_model(),
+                browser_subagent_max_iterations: self.browser_subagent_max_iterations(),
+                browser_subagent_only_mode: self.browser_subagent_only_mode(),
                 ..Default::default()
             };
             let engine = Arc::new(HermesEngine::new(bot_hermes_cfg)?);

@@ -206,8 +206,8 @@ pub use memory_service::{
     TidyUpSchedule, TurnEndMemoryGovernanceResult, TurnMemorySyncResult,
 };
 pub use shared_mcp::{
-    DEFAULT_MCP_RPC_TIMEOUT_MS, FAILED_START_MS, SharedMcpChildInfo, SharedMcpPool,
-    SharedMcpServerConfig, build_child_environment, compute_server_fingerprint,
+    DEFAULT_MCP_RPC_TIMEOUT_MS, FAILED_START_MS, MCP_PROTOCOL_VERSION, SharedMcpChildInfo,
+    SharedMcpPool, SharedMcpServerConfig, build_child_environment, compute_server_fingerprint,
     drop_inherited_orca_identity_env,
 };
 pub use tool_oauth::{

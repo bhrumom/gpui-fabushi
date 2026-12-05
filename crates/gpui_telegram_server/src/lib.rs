@@ -6,6 +6,7 @@ pub mod coding_agent_broker;
 pub mod config;
 pub mod db;
 pub mod domain;
+pub mod harness_service;
 pub mod hermes_im_bridge;
 pub mod media;
 pub mod messaging;

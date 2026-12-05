@@ -830,12 +830,7 @@ impl InspectorAiModelCatalog {
         let active_provider_name = if effective_needs_selection {
             String::new()
         } else if let Some(sub) = active_sub {
-            sub.label
-                .strip_prefix("Magpie ")
-                .unwrap_or(&sub.label)
-                .trim_end_matches(" (Magpie)")
-                .trim()
-                .to_string()
+            crate::views::app_shell::strip_legacy_gateway_brand(&sub.label)
         } else if let Some(prov) = active_prov.filter(|p| !p.name.trim().is_empty()) {
             prov.name.trim().to_string()
         } else if !active_provider_id.is_empty() && active_provider_id != "local_hermes" {

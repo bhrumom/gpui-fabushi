@@ -2,8 +2,10 @@
 //! and `.worktreeinclude` copy execution engine (`F10`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use orca_core::workspace_layout::{
     ORCA_YAML_MAX_SHARED_DIRS, OrcaYamlConfig, SetupAgentStartupPolicy, WorktreeCopyCandidate,
@@ -15,6 +17,107 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::{OrcaIdeRuntimeError, Result};
+
+/// Default per-step wall-clock execution timeout for `orca.yaml` scripts (120 seconds).
+pub const DEFAULT_ORCA_YAML_STEP_TIMEOUT: Duration = Duration::from_secs(120);
+
+const MAX_SCRIPT_STREAM_BYTES: usize = 2 * 1024 * 1024;
+
+/// Strictly allowlisted baseline host environment variables forwarded to `orca.yaml` scripts
+/// after `env_clear()`. Never inherits secrets (`*_API_KEY`, `*_TOKEN`, `ORCA_*`, `FABUSHI_*`, etc.).
+const SAFE_SETUP_ENV_WHITELIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "TZ",
+    "NO_COLOR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_RUNTIME_DIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "GOPATH",
+    "NVM_DIR",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "PATHEXT",
+    "WINDIR",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMFILES",
+    "NUMBER_OF_PROCESSORS",
+];
+
+/// Filters inherited host environment variables through [`SAFE_SETUP_ENV_WHITELIST`]
+/// and overlays explicit `orca.yaml` `env` declarations.
+pub fn sanitize_setup_script_env(
+    inherited: &[(String, String)],
+    explicit_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (key, val) in inherited {
+        if SAFE_SETUP_ENV_WHITELIST
+            .iter()
+            .any(|allowed| key.eq_ignore_ascii_case(allowed))
+        {
+            out.insert(key.clone(), val.clone());
+        }
+    }
+    for (k, v) in explicit_env {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() && !trimmed.contains('\0') && !trimmed.contains('=') {
+            out.insert(trimmed.to_string(), v.clone());
+        }
+    }
+    out
+}
+
+fn read_stream_bounded<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(n) = reader.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        let keep = cap.saturating_sub(out.len()).min(n);
+        if keep > 0 {
+            out.extend_from_slice(&chunk[..keep]);
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn kill_script_process_group(pgid: u32) {
+    if pgid == 0 {
+        return;
+    }
+    let target = format!("-{pgid}");
+    let ran = Command::new("/bin/kill")
+        .args(["-s", "KILL", &target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if ran.is_err() {
+        let _ = Command::new("kill")
+            .args(["-s", "KILL", &target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
 
 /// Precedence mode for merging shared `orca.yaml` vs local `orca.local.yaml` scripts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -307,12 +410,33 @@ pub fn plan_orca_yaml_scripts(req: &OrcaYamlRunRequest) -> Result<OrcaYamlRunner
     })
 }
 
-/// Executes a validated `OrcaYamlRunnerPlan` inside `worktree_dir`, stopping on first non-zero exit.
+/// Executes a validated `OrcaYamlRunnerPlan` inside `worktree_dir` with `env_clear()`,
+/// allowlisted baseline environment variables, and [`DEFAULT_ORCA_YAML_STEP_TIMEOUT`],
+/// stopping on first non-zero exit.
 pub fn execute_orca_yaml_scripts(
     worktree_dir: &Path,
     plan: &OrcaYamlRunnerPlan,
     platform: ScriptPlatform,
     git_bash_available: bool,
+) -> Result<OrcaYamlExecutionReport> {
+    execute_orca_yaml_scripts_with_timeout(
+        worktree_dir,
+        plan,
+        platform,
+        git_bash_available,
+        DEFAULT_ORCA_YAML_STEP_TIMEOUT,
+    )
+}
+
+/// Executes a validated `OrcaYamlRunnerPlan` inside `worktree_dir` with an explicit per-step
+/// execution timeout, sanitized allowlisted environment (`env_clear()`), and Unix process-group
+/// cleanup on timeout.
+pub fn execute_orca_yaml_scripts_with_timeout(
+    worktree_dir: &Path,
+    plan: &OrcaYamlRunnerPlan,
+    platform: ScriptPlatform,
+    git_bash_available: bool,
+    step_timeout: Duration,
 ) -> Result<OrcaYamlExecutionReport> {
     if !worktree_dir.is_dir() {
         return Err(OrcaIdeRuntimeError::not_found(format!(
@@ -320,32 +444,90 @@ pub fn execute_orca_yaml_scripts(
             worktree_dir.display()
         )));
     }
+    if step_timeout.is_zero() {
+        return Err(OrcaIdeRuntimeError::invalid_argument(
+            "step_timeout must be greater than zero",
+        ));
+    }
+
+    let inherited: Vec<(String, String)> = std::env::vars().collect();
+    let sanitized_env = sanitize_setup_script_env(&inherited, &plan.env);
 
     let mut executed_steps = Vec::with_capacity(plan.steps.len());
     let mut succeeded = true;
 
     for step in &plan.steps {
         validate_script_platform(&step.command, platform, git_bash_available)?;
-        let output = if platform == ScriptPlatform::Windows {
-            Command::new("cmd")
-                .args(["/C", &step.command])
-                .current_dir(worktree_dir)
-                .envs(&plan.env)
-                .output()?
+        let mut cmd = if platform == ScriptPlatform::Windows {
+            let mut c = Command::new("cmd");
+            c.args(["/C", &step.command]);
+            c
         } else {
-            Command::new("sh")
-                .args(["-c", &step.command])
-                .current_dir(worktree_dir)
-                .envs(&plan.env)
-                .output()?
+            let mut c = Command::new("sh");
+            c.args(["-c", &step.command]);
+            c
         };
-        let exit_code = output.status.code().unwrap_or(-1);
+        cmd.current_dir(worktree_dir)
+            .env_clear()
+            .envs(&sanitized_env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd.spawn()?;
+        let child_pid = child.id();
+        let stdout_handle = child.stdout.take().map(|out| {
+            std::thread::spawn(move || read_stream_bounded(out, MAX_SCRIPT_STREAM_BYTES))
+        });
+        let stderr_handle = child.stderr.take().map(|err| {
+            std::thread::spawn(move || read_stream_bounded(err, MAX_SCRIPT_STREAM_BYTES))
+        });
+
+        let deadline = Instant::now() + step_timeout;
+        let status = loop {
+            if let Some(st) = child.try_wait()? {
+                break Some(st);
+            }
+            if Instant::now() >= deadline {
+                #[cfg(unix)]
+                kill_script_process_group(child_pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        let stdout_bytes = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        let Some(status) = status else {
+            return Err(OrcaIdeRuntimeError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "setup script step '{}' timed out after {}ms",
+                    step.source,
+                    step_timeout.as_millis()
+                ),
+            )));
+        };
+
+        let exit_code = status.code().unwrap_or(-1);
         executed_steps.push(ExecutedScriptStep {
             source: step.source.clone(),
             command: step.command.clone(),
             exit_code,
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         });
         if exit_code != 0 {
             succeeded = false;

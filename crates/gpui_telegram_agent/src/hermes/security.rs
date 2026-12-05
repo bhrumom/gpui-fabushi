@@ -470,6 +470,7 @@ pub enum ApprovalMode {
     AskOnce,
     SessionAllow,
     PermanentAllow,
+    Strict,
     Deny,
 }
 
@@ -482,6 +483,7 @@ impl ApprovalMode {
             "ask_once" | "once" => Some(Self::AskOnce),
             "session_allow" | "session" => Some(Self::SessionAllow),
             "permanent_allow" | "always" | "permanent" => Some(Self::PermanentAllow),
+            "strict" => Some(Self::Strict),
             "deny" => Some(Self::Deny),
             _ => None,
         }
@@ -495,6 +497,7 @@ impl ApprovalMode {
             Self::AskOnce => "ask_once",
             Self::SessionAllow => "session_allow",
             Self::PermanentAllow => "permanent_allow",
+            Self::Strict => "strict",
             Self::Deny => "deny",
         }
     }
@@ -556,6 +559,10 @@ pub struct ApprovalQueue {
     pub pending: Vec<PendingApproval>,
     pub resolved: Vec<PendingApproval>,
     pub session_allowed_keys: HashMap<String, HashSet<String>>,
+    /// Single-use approval grants keyed by `session_id -> exact_key -> remaining_uses`.
+    /// Atomically decremented and removed on first execution so `ApproveOnce` never persists.
+    #[serde(default)]
+    pub single_use_approvals: HashMap<String, HashMap<String, usize>>,
     pub permanent_allowed_keys: HashSet<String>,
     pub audit_trail: Vec<ApprovalAuditEntry>,
 }
@@ -600,6 +607,7 @@ impl ApprovalQueue {
         let key = Self::approval_key(tool_name, command, detailed.rule_id.as_deref());
         let cmd_exact_key = format!("{tool_name}:exact:{}", command.trim());
 
+        let mut consumed_once = false;
         let allowed = match &detailed.assessment {
             RiskAssessment::Safe => true,
             RiskAssessment::Caution => match mode {
@@ -608,8 +616,17 @@ impl ApprovalQueue {
                     self.record_audit(session_id, tool_name, command, detailed, "denied_by_policy", mode, "policy");
                     return Err("Command denied by active ApprovalMode::Deny policy".into());
                 }
+                ApprovalMode::Strict => {
+                    self.record_audit(session_id, tool_name, command, detailed, "denied_by_strict_policy", mode, "policy");
+                    return Err("Command denied by active ApprovalMode::Strict subagent policy".into());
+                }
                 ApprovalMode::SessionAllow | ApprovalMode::AskOnce | ApprovalMode::Prompt => {
-                    self.is_key_allowed(session_id, &key, &cmd_exact_key)
+                    if self.is_key_allowed(session_id, &key, &cmd_exact_key) {
+                        true
+                    } else {
+                        consumed_once = self.consume_single_use_approval(session_id, &cmd_exact_key);
+                        consumed_once
+                    }
                 }
             },
             RiskAssessment::Dangerous { .. } => match mode {
@@ -621,14 +638,32 @@ impl ApprovalQueue {
                         detailed.reason.as_deref().unwrap_or("dangerous operation")
                     ));
                 }
+                ApprovalMode::Strict => {
+                    self.record_audit(session_id, tool_name, command, detailed, "denied_by_strict_policy", mode, "policy");
+                    return Err(format!(
+                        "Dangerous command blocked by ApprovalMode::Strict: {}",
+                        detailed.reason.as_deref().unwrap_or("dangerous operation")
+                    ));
+                }
                 ApprovalMode::PermanentAllow => {
                     // PermanentAllow trusts permanently allowlisted rules or permits pre-approved patterns
-                    self.permanent_allowed_keys.contains(&key)
+                    if self.permanent_allowed_keys.contains(&key)
                         || self.permanent_allowed_keys.contains(&cmd_exact_key)
                         || self.is_key_allowed(session_id, &key, &cmd_exact_key)
+                    {
+                        true
+                    } else {
+                        consumed_once = self.consume_single_use_approval(session_id, &cmd_exact_key);
+                        consumed_once
+                    }
                 }
                 ApprovalMode::SessionAllow | ApprovalMode::AskOnce | ApprovalMode::Prompt | ApprovalMode::SmartApprove => {
-                    self.is_key_allowed(session_id, &key, &cmd_exact_key)
+                    if self.is_key_allowed(session_id, &key, &cmd_exact_key) {
+                        true
+                    } else {
+                        consumed_once = self.consume_single_use_approval(session_id, &cmd_exact_key);
+                        consumed_once
+                    }
                 }
             },
         };
@@ -639,7 +674,11 @@ impl ApprovalQueue {
                 tool_name,
                 command,
                 detailed,
-                "auto_or_preapproved",
+                if consumed_once {
+                    "approved_once_consumed"
+                } else {
+                    "auto_or_preapproved"
+                },
                 mode,
                 "system",
             );
@@ -656,6 +695,29 @@ impl ApprovalQueue {
         self.session_allowed_keys
             .get(session_id)
             .is_some_and(|set| set.contains(rule_key) || set.contains(exact_key))
+    }
+
+    fn consume_single_use_approval(&mut self, session_id: &str, exact_key: &str) -> bool {
+        let mut consumed = false;
+        let mut remove_session = false;
+        if let Some(grants) = self.single_use_approvals.get_mut(session_id) {
+            if let Some(count) = grants.get_mut(exact_key) {
+                if *count > 0 {
+                    *count -= 1;
+                    consumed = true;
+                }
+                if *count == 0 {
+                    grants.remove(exact_key);
+                }
+            }
+            if grants.is_empty() {
+                remove_session = true;
+            }
+        }
+        if remove_session {
+            self.single_use_approvals.remove(session_id);
+        }
+        consumed
     }
 
     pub fn enqueue(
@@ -710,10 +772,12 @@ impl ApprovalQueue {
         let decision_label = match action {
             ApprovalDecisionAction::ApproveOnce => {
                 item.status = ApprovalStatus::ApprovedOnce;
-                self.session_allowed_keys
+                *self
+                    .single_use_approvals
                     .entry(item.session_id.clone())
                     .or_default()
-                    .insert(exact_key);
+                    .entry(exact_key)
+                    .or_insert(0) += 1;
                 "approved_once"
             }
             ApprovalDecisionAction::ApproveSession => {
@@ -1177,6 +1241,8 @@ pub struct TirPolicy {
     pub workspace_roots: Vec<PathBuf>,
     pub allow_external_paths: bool,
     pub blocked_system_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub denied_paths: Vec<PathBuf>,
     pub max_argument_bytes: usize,
 }
 
@@ -1194,6 +1260,7 @@ impl TirPolicy {
                 PathBuf::from("/private/etc/master.passwd"),
                 PathBuf::from("/System"),
             ],
+            denied_paths: Vec::new(),
             max_argument_bytes: 2 * 1024 * 1024,
         }
     }
@@ -1298,6 +1365,23 @@ pub fn validate_path_within_workspace(
             return Err(format!(
                 "TIR blocked access to restricted system path '{}'",
                 resolved.display()
+            ));
+        }
+    }
+
+    // Always block explicitly denied paths (e.g. browser subagent `uploads/` directory),
+    // regardless of `allow_external_paths`.
+    for denied in &policy.denied_paths {
+        let denied_resolved = resolve_safe_target_path(denied, &base_root);
+        let denied_lex = normalize_lexical_path(denied);
+        if resolved == denied_resolved
+            || resolved.starts_with(&denied_resolved)
+            || resolved == denied_lex
+            || resolved.starts_with(&denied_lex)
+        {
+            return Err(format!(
+                "TIR blocked access to explicitly denied sandbox path '{}'",
+                raw_path.display()
             ));
         }
     }
@@ -1868,6 +1952,52 @@ impl SecurityEngine {
         self.tir_policy.workspace_roots.push(root.into());
     }
 
+    pub fn add_denied_path(&mut self, path: impl Into<PathBuf>) {
+        self.tir_policy.denied_paths.push(path.into());
+    }
+
+    /// Builds an isolated `SecurityEngine` for a generic delegated subagent:
+    /// - Never inherits the parent session's `ApprovalMode::Yolo`, `SessionAllow`, or
+    ///   `PermanentAllow` grants (downgrades to `ApprovalMode::Strict`, preserving `Deny` if set).
+    /// - Preserves the parent's `TirPolicy` and `AutoReviewPolicy` without loosening path boundaries.
+    /// - Uses fresh isolated `ApprovalQueue` and `ValueBoundApprovalLedger`.
+    pub fn for_delegated_subagent(&self) -> Self {
+        let mode = if self.approvals.default_mode == ApprovalMode::Deny {
+            ApprovalMode::Deny
+        } else {
+            ApprovalMode::Strict
+        };
+        Self {
+            rules: self.rules.clone(),
+            approvals: ApprovalQueue::new(mode),
+            tir_policy: self.tir_policy.clone(),
+            auto_review: self.auto_review.clone(),
+            value_bound_ledger: ValueBoundApprovalLedger::new(),
+        }
+    }
+
+    /// Builds an isolated strict `SecurityEngine` dedicated to a browser subagent session:
+    /// - Uses `ApprovalMode::Strict` (completely isolated from parent session `Yolo` mode).
+    /// - Confines `TirPolicy.workspace_roots` strictly to `references_dir` (`allow_external_paths = false`).
+    /// - Explicitly denies `uploads_dir` so the subagent can never read staged upload contents.
+    pub fn for_browser_subagent(
+        references_dir: impl Into<PathBuf>,
+        uploads_dir: impl Into<PathBuf>,
+    ) -> Self {
+        let refs_dir = references_dir.into();
+        let up_dir = uploads_dir.into();
+        let mut tir_policy = TirPolicy::for_workspace(refs_dir);
+        tir_policy.allow_external_paths = false;
+        tir_policy.denied_paths.push(up_dir);
+        Self {
+            rules: builtin_danger_rules(),
+            approvals: ApprovalQueue::new(ApprovalMode::Strict),
+            tir_policy,
+            auto_review: AutoReviewPolicy::default(),
+            value_bound_ledger: ValueBoundApprovalLedger::new(),
+        }
+    }
+
     pub fn evaluate_command(&self, cmd: &str) -> DetailedRiskAssessment {
         evaluate_command_risk_detailed(cmd)
     }
@@ -2005,5 +2135,77 @@ mod tests {
             &serde_json::json!({"path": "/etc/shadow"}),
         );
         assert!(matches!(blocked_shadow, TirVerdict::Block { .. }));
+    }
+
+    #[test]
+    fn test_sec02_approve_once_is_single_use_and_atomically_consumed() {
+        let mut queue = ApprovalQueue::new(ApprovalMode::Prompt);
+        let dangerous_cmd = "rm -rf ./tmp_build_artifact";
+        let other_dangerous_cmd = "rm -rf ./other_dir";
+        let risk = evaluate_command_risk_detailed(dangerous_cmd);
+        let other_risk = evaluate_command_risk_detailed(other_dangerous_cmd);
+
+        // Initially requires approval
+        assert!(!queue
+            .check_execution("sess_once", "terminal", dangerous_cmd, &risk)
+            .unwrap());
+
+        let pending = queue.enqueue("sess_once", "terminal", dangerous_cmd, &risk);
+        let decided = queue
+            .decide(&pending.id, ApprovalDecisionAction::ApproveOnce, "user")
+            .unwrap();
+        assert_eq!(decided.status, ApprovalStatus::ApprovedOnce);
+
+        // Must NOT leak into permanent session_allowed_keys
+        assert!(
+            queue
+                .session_allowed_keys
+                .get("sess_once")
+                .is_none_or(|s| s.is_empty()),
+            "ApproveOnce must never insert into session_allowed_keys"
+        );
+        assert!(
+            !queue.single_use_approvals.is_empty(),
+            "ApproveOnce must be stored in single_use_approvals"
+        );
+
+        // Different command matching same danger rule must NOT be permitted
+        assert!(!queue
+            .check_execution("sess_once", "terminal", other_dangerous_cmd, &other_risk)
+            .unwrap());
+
+        // First execution of the exact approved command succeeds and consumes the grant
+        assert!(queue
+            .check_execution("sess_once", "terminal", dangerous_cmd, &risk)
+            .unwrap());
+        assert!(
+            queue.single_use_approvals.is_empty(),
+            "single_use_approvals entry must be atomically removed on consumption"
+        );
+
+        // Second execution of the exact same command MUST re-trigger approval
+        assert!(
+            !queue
+                .check_execution("sess_once", "terminal", dangerous_cmd, &risk)
+                .unwrap(),
+            "second execution after ApproveOnce must require fresh approval"
+        );
+
+        // Verify Caution-level command (e.g. `sudo ls`) also honors single-use consumption
+        let caution_cmd = "sudo ls /tmp";
+        let caution_risk = evaluate_command_risk_detailed(caution_cmd);
+        assert!(!queue
+            .check_execution("sess_once", "terminal", caution_cmd, &caution_risk)
+            .unwrap());
+        let p2 = queue.enqueue("sess_once", "terminal", caution_cmd, &caution_risk);
+        queue
+            .decide(&p2.id, ApprovalDecisionAction::ApproveOnce, "user")
+            .unwrap();
+        assert!(queue
+            .check_execution("sess_once", "terminal", caution_cmd, &caution_risk)
+            .unwrap());
+        assert!(!queue
+            .check_execution("sess_once", "terminal", caution_cmd, &caution_risk)
+            .unwrap());
     }
 }

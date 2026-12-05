@@ -1,8 +1,23 @@
 //! Git worktree isolation for parallel per-thread/topic coding sessions.
 
 use super::{hex_encode, run_git_ok, run_git_raw};
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+static REPO_WORKTREE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn repo_worktree_lock(repo_hash: &str) -> Arc<Mutex<()>> {
+    let table = REPO_WORKTREE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = table.lock();
+    Arc::clone(
+        guard
+            .entry(repo_hash.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeInfo {
@@ -138,6 +153,9 @@ pub fn ensure_worktree(
 
     let safe_slug = sanitize_slug(thread_slug);
     let hash_dir = repo_hash_12(&actual_root);
+    let repo_lock = repo_worktree_lock(&hash_dir);
+    let _repo_guard = repo_lock.lock();
+
     let container_dir = worktrees_root.join(&hash_dir);
     std::fs::create_dir_all(&container_dir).map_err(|e| {
         format!(
@@ -152,6 +170,11 @@ pub fn ensure_worktree(
         Some(b) => sanitize_branch_name(b)?,
         None => format!("fabushi/{safe_slug}"),
     };
+
+    // CRITICAL ORDERING: prune stale worktree metadata FIRST, then list active worktrees.
+    // Otherwise an externally deleted worktree directory still appears in `existing` and
+    // falsely blocks recreating the worktree for `desired_branch`.
+    let _ = run_git_raw(&actual_root, &["worktree", "prune"], &[]);
 
     // Reuse if target_path is already a registered worktree of this repo.
     let existing = list_worktrees(&actual_root)?;
@@ -176,9 +199,6 @@ pub fn ensure_worktree(
         ));
     }
 
-    // Prune stale metadata in case a directory was deleted externally earlier.
-    let _ = run_git_raw(&actual_root, &["worktree", "prune"], &[]);
-
     let target_str = target_path.to_string_lossy().into_owned();
     let local_ref = format!("refs/heads/{desired_branch}");
     let branch_exists = run_git_raw(
@@ -190,10 +210,10 @@ pub fn ensure_worktree(
     .success();
 
     if branch_exists {
-        // Check if branch is already checked out in another worktree.
+        // Check if branch is already checked out in another active (non-prunable) worktree.
         if let Some(checked_out) = existing
             .iter()
-            .find(|e| e.branch.as_deref() == Some(desired_branch.as_str()))
+            .find(|e| !e.is_prunable && e.branch.as_deref() == Some(desired_branch.as_str()))
         {
             return Err(format!(
                 "branch `{desired_branch}` is already checked out at `{}`",
@@ -290,6 +310,10 @@ pub fn remove_worktree(
     force: bool,
 ) -> Result<(), String> {
     let actual_root = git_repo_root(repo_root).unwrap_or_else(|| repo_root.to_path_buf());
+    let hash_dir = repo_hash_12(&actual_root);
+    let repo_lock = repo_worktree_lock(&hash_dir);
+    let _repo_guard = repo_lock.lock();
+
     let canonical_wt = std::fs::canonicalize(worktree_path)
         .unwrap_or_else(|_| worktree_path.to_path_buf());
 
@@ -388,5 +412,59 @@ mod tests {
         assert!(wt2.created);
         assert_eq!(wt2.branch, "feat/custom");
         remove_worktree(&valid, &wt2.path, false).unwrap();
+    }
+
+    #[test]
+    fn ensure_worktree_prunes_before_listing_when_directory_deleted_externally() {
+        let repo_dir = TempDir::new().unwrap();
+        let wt_root = TempDir::new().unwrap();
+        init_repo_with_commit(repo_dir.path());
+        let valid = validate_workspace_dir(&repo_dir.path().to_string_lossy()).unwrap();
+
+        let wt = ensure_worktree(&valid, wt_root.path(), "topic_stale", None).unwrap();
+        assert!(wt.created);
+        assert_eq!(wt.branch, "fabushi/topic_stale");
+        assert!(wt.path.exists());
+
+        // Simulate external deletion of the worktree directory without `git worktree remove`,
+        // leaving stale metadata in `.git/worktrees` for branch `fabushi/topic_stale`.
+        std::fs::remove_dir_all(&wt.path).unwrap();
+        assert!(!wt.path.exists());
+
+        // Because `ensure_worktree` now runs `git worktree prune` BEFORE `list_worktrees`,
+        // recreating the worktree on the same branch succeeds cleanly.
+        let recreated = ensure_worktree(&valid, wt_root.path(), "topic_stale", None)
+            .expect("ensure_worktree must prune stale metadata before checking branch occupancy");
+        assert!(recreated.created);
+        assert_eq!(recreated.branch, "fabushi/topic_stale");
+        assert!(recreated.path.exists());
+
+        remove_worktree(&valid, &recreated.path, false).unwrap();
+    }
+
+    #[test]
+    fn ensure_worktree_serializes_concurrent_calls_on_same_repo() {
+        let repo_dir = TempDir::new().unwrap();
+        let wt_root = TempDir::new().unwrap();
+        init_repo_with_commit(repo_dir.path());
+        let valid = validate_workspace_dir(&repo_dir.path().to_string_lossy()).unwrap();
+
+        let handles: Vec<_> = (0..6)
+            .map(|i| {
+                let repo = valid.clone();
+                let root = wt_root.path().to_path_buf();
+                // Mix distinct slugs and shared slugs across concurrent threads.
+                let slug = format!("parallel_topic_{}", i % 3);
+                std::thread::spawn(move || ensure_worktree(&repo, &root, &slug, None))
+            })
+            .collect();
+
+        for handle in handles {
+            let info = handle
+                .join()
+                .expect("worker thread must not panic")
+                .expect("concurrent ensure_worktree must succeed without git metadata races");
+            assert!(info.path.exists());
+        }
     }
 }

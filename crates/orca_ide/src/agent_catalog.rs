@@ -257,7 +257,7 @@ struct EntrySeed<'a> {
     auto_update_cmd: Option<&'a [&'a str]>,
 }
 
-fn override_env_for(agent_id: &str) -> String {
+fn override_env_suffix_for(agent_id: &str) -> String {
     let upper: String = agent_id
         .chars()
         .map(|c| {
@@ -268,7 +268,15 @@ fn override_env_for(agent_id: &str) -> String {
             }
         })
         .collect();
-    format!("ORCA_{upper}_BIN")
+    format!("{upper}_BIN")
+}
+
+fn override_env_for(agent_id: &str) -> String {
+    format!(
+        "{}{}",
+        fabushi_harness::brand::PRIMARY_ENV_PREFIX,
+        override_env_suffix_for(agent_id)
+    )
 }
 
 fn build_models_for(agent_id: &str) -> (Vec<AgentModelOption>, Vec<String>) {
@@ -590,12 +598,20 @@ impl AgentCatalog {
     ) -> Result<AgentLaunchPlan> {
         let (entry, migrated_from) = self.resolve_agent(agent_id)?;
 
+        let env_suffix = override_env_suffix_for(&entry.id);
         let binary = self
             .binary_overrides
             .get(&entry.id)
             .cloned()
-            .or_else(|| extra_env.get(&entry.binary_override_env).cloned())
-            .or_else(|| std::env::var(&entry.binary_override_env).ok().filter(|v| !v.trim().is_empty()))
+            .or_else(|| {
+                fabushi_harness::brand::BrandEnvResolver::resolve_with_lookup(&env_suffix, |k| {
+                    extra_env.get(k).cloned()
+                })
+                .map(|r| r.value)
+            })
+            .or_else(|| {
+                fabushi_harness::brand::BrandEnvResolver::resolve(&env_suffix).map(|r| r.value)
+            })
             .unwrap_or_else(|| entry.binary.clone());
 
         let mut args = entry.default_args.clone();
@@ -891,5 +907,28 @@ mod tests {
         );
         assert_eq!(desktop_diff.len(), 1);
         assert_eq!(desktop_diff[0].command, "/diff");
+    }
+
+    #[test]
+    fn binary_override_env_prefers_fabushi_prefix_with_orca_legacy_fallback() {
+        let catalog = AgentCatalog::new();
+        let claude = catalog.resolve_agent("claude").expect("claude").0;
+        assert_eq!(claude.binary_override_env, "FABUSHI_CLAUDE_BIN");
+
+        let legacy_env =
+            BTreeMap::from([("ORCA_CLAUDE_BIN".to_string(), "/legacy/claude".to_string())]);
+        let legacy_plan = catalog
+            .build_launch_plan("claude", &BotLaunchConfig::default(), None, None, &legacy_env)
+            .expect("legacy plan");
+        assert_eq!(legacy_plan.binary, "/legacy/claude");
+
+        let both_env = BTreeMap::from([
+            ("ORCA_CLAUDE_BIN".to_string(), "/legacy/claude".to_string()),
+            ("FABUSHI_CLAUDE_BIN".to_string(), "/fabushi/claude".to_string()),
+        ]);
+        let primary_plan = catalog
+            .build_launch_plan("claude", &BotLaunchConfig::default(), None, None, &both_env)
+            .expect("primary plan");
+        assert_eq!(primary_plan.binary, "/fabushi/claude");
     }
 }

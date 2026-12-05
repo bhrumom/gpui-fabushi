@@ -15,14 +15,23 @@ use serde_json::Value;
 use crate::backend::BrowserSessionBackend;
 use crate::types::{BotBrowserError, BrowserTransientEvent, SemanticLocator};
 
-/// Idempotent, strictly read-only-DOM bootstrap script installed as `window.__fabushiObserver`
-/// (v1). Safe to run repeatedly on any page; no-ops in <0.1ms once installed on the current
-/// document. Automatically pierces and observes same-origin `<iframe>` documents as well.
+/// Dedicated V8 Isolated World name used by CDP `Page.addScriptToEvaluateOnNewDocument` and
+/// `Page.createIsolatedWorld` so webpage main-world scripts can never inspect, tamper with, or
+/// spoof the transient observer state or monkey-patch JS globals used by observation.
+pub const FABUSHI_OBSERVER_ISOLATED_WORLD_NAME: &str = "fabushi_isolated_observer";
+
+/// Idempotent, strictly read-only-DOM bootstrap script installed inside the dedicated isolated
+/// world (`fabushi_isolated_observer`). Safe to run repeatedly on any page; no-ops in <0.1ms once
+/// installed on the current document. Never monkey-patches webpage `window.fetch` or
+/// `XMLHttpRequest.prototype`, and freezes its handle so page scripts cannot overwrite or forge
+/// observer events. Automatically pierces and observes same-origin `<iframe>` documents as well.
 pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
   try {
-    if (window.__fabushiObserver && window.__fabushiObserver.v === 1) {
-      window.__fabushiObserver.ensureFrames();
-      return window.__fabushiObserver.seq();
+    const OBS_SYM = Symbol.for('__fabushi_isolated_observer__');
+    const existing = globalThis[OBS_SYM] || globalThis.__fabushiObserver;
+    if (existing && existing.v === 1) {
+      existing.ensureFrames();
+      return existing.seq();
     }
     const MAX_EVENTS = 48;
     const TOAST_SELECTOR = [
@@ -498,28 +507,6 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
       for (const doc of collectDocs()) attachDoc(doc);
     }
 
-    function inspectJsonErrorPayload(rawText, urlPath, status) {
-      if (!rawText || rawText.length > 32768) return null;
-      const trimmed = rawText.trim();
-      if (!trimmed.startsWith('{')) return null;
-      try {
-        const obj = JSON.parse(trimmed);
-        if (!obj || typeof obj !== 'object') return null;
-        const msg = obj.msg || obj.message || obj.errMsg || obj.errorMsg || obj.retMsg || obj.error_description || obj.detail || (typeof obj.error === 'string' ? obj.error : '');
-        const cleanMsg = sanitizeText(msg);
-        if (status >= 400) {
-          return cleanMsg ? ('HTTP ' + status + ' (' + urlPath + '): ' + cleanMsg) : ('HTTP ' + status + ' (' + urlPath + ')');
-        }
-        const explicitFail = obj.success === false || obj.ok === false || obj.status === 'error' || obj.status === 'fail';
-        const code = obj.code !== undefined ? obj.code : (obj.errcode !== undefined ? obj.errcode : obj.retCode);
-        const badCode = code !== undefined && code !== null && code !== 0 && code !== '0' && code !== 200 && code !== '200' && code !== '0000' && code !== '000000' && code !== 'SUCCESS' && code !== 'success';
-        if ((explicitFail || badCode) && cleanMsg && cleanMsg.length >= 2) {
-          return cleanMsg;
-        }
-      } catch (_) {}
-      return status >= 400 ? ('HTTP ' + status + ' (' + urlPath + ')') : null;
-    }
-
     function shortUrlPath(rawUrl) {
       try {
         const u = new URL(String(rawUrl || ''), window.location.href);
@@ -529,91 +516,50 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
       }
     }
 
-    if (!window.__fabushiNetHooked) {
-      window.__fabushiNetHooked = true;
+    // Isolated-world passive resource error observer (read-only PerformanceObserver; NEVER
+    // monkey-patches webpage `window.fetch` or `XMLHttpRequest.prototype`). Primary network/log
+    // failure signals come from host-side CDP `Network.*` / `Log.*` / `Runtime.exceptionThrown`.
+    const seenResourceErrors = new Set();
+    function inspectResourceEntry(entry) {
       try {
-        if (typeof window.fetch === 'function') {
-          const origFetch = window.fetch;
-          window.fetch = function(...args) {
-            state.pendingRequests += 1;
-            const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
-            const p = origFetch.apply(this, args);
-            Promise.resolve(p).then((resp) => {
-              state.pendingRequests = Math.max(0, state.pendingRequests - 1);
-              try {
-                if (!resp) return;
-                const ct = String((resp.headers && resp.headers.get && resp.headers.get('content-type')) || '').toLowerCase();
-                if (resp.status >= 400 || ct.includes('json')) {
-                  resp.clone().text().then((body) => {
-                    const msg = inspectJsonErrorPayload(body, shortUrlPath(reqUrl), resp.status);
-                    if (msg) pushEvent('network_error', 'error', msg, 'fetch:' + shortUrlPath(reqUrl));
-                  }).catch(() => {});
-                }
-              } catch (_) {}
-            }, (err) => {
-              state.pendingRequests = Math.max(0, state.pendingRequests - 1);
-              const em = sanitizeText(err && err.message ? err.message : String(err || ''));
-              if (em && !/abort/i.test(em)) {
-                pushEvent('network_error', 'error', 'Network error (' + shortUrlPath(reqUrl) + '): ' + em, 'fetch');
-              }
-            });
-            return p;
-          };
+        if (!entry) return;
+        const st = Number(entry.responseStatus || 0);
+        if (st >= 400) {
+          const key = String(entry.name || '') + '|' + st + '|' + Math.round(Number(entry.startTime || 0));
+          if (seenResourceErrors.has(key)) return;
+          seenResourceErrors.add(key);
+          if (seenResourceErrors.size > 128) seenResourceErrors.clear();
+          const path = shortUrlPath(entry.name);
+          pushEvent('network_error', 'error', 'HTTP ' + st + ' (' + path + ')', 'resource:' + path);
         }
-      } catch (_) {}
-
-      try {
-        if (window.XMLHttpRequest && window.XMLHttpRequest.prototype) {
-          const origOpen = window.XMLHttpRequest.prototype.open;
-          const origSend = window.XMLHttpRequest.prototype.send;
-          window.XMLHttpRequest.prototype.open = function(method, url, ...rest) {
-            try { this.__fabushiUrl = String(url || ''); } catch (_) {}
-            return origOpen.call(this, method, url, ...rest);
-          };
-          window.XMLHttpRequest.prototype.send = function(...args) {
-            state.pendingRequests += 1;
-            let done = false;
-            const finish = () => {
-              if (done) return;
-              done = true;
-              state.pendingRequests = Math.max(0, state.pendingRequests - 1);
-              try {
-                const st = Number(this.status || 0);
-                const rt = this.responseType;
-                if (st >= 400 || (!rt || rt === 'text' || rt === 'json')) {
-                  const ct = String((this.getResponseHeader && this.getResponseHeader('content-type')) || '').toLowerCase();
-                  if (st >= 400 || ct.includes('json')) {
-                    const raw = rt === 'json' && this.response ? JSON.stringify(this.response) : String(this.responseText || '');
-                    const msg = inspectJsonErrorPayload(raw, shortUrlPath(this.__fabushiUrl), st);
-                    if (msg) pushEvent('network_error', 'error', msg, 'xhr:' + shortUrlPath(this.__fabushiUrl));
-                  }
-                }
-              } catch (_) {}
-            };
-            try {
-              this.addEventListener('loadend', finish, { once: true });
-              this.addEventListener('abort', finish, { once: true });
-              this.addEventListener('error', finish, { once: true });
-            } catch (_) {
-              state.pendingRequests = Math.max(0, state.pendingRequests - 1);
-            }
-            return origSend.apply(this, args);
-          };
-        }
-      } catch (_) {}
-
-      try {
-        window.addEventListener('error', (ev) => {
-          const m = sanitizeText((ev && ev.message) || (ev && ev.error && ev.error.message) || '');
-          if (m && !/resizeobserver/i.test(m)) pushEvent('console_error', 'error', m, 'window.error');
-        });
-        window.addEventListener('unhandledrejection', (ev) => {
-          const r = ev && ev.reason;
-          const m = sanitizeText((r && r.message) ? r.message : String(r || ''));
-          if (m && !/abort/i.test(m)) pushEvent('console_error', 'error', m, 'unhandledrejection');
-        });
       } catch (_) {}
     }
+
+    try {
+      if (typeof PerformanceObserver === 'function') {
+        const po = new PerformanceObserver((list) => {
+          try {
+            for (const entry of list.getEntries()) inspectResourceEntry(entry);
+          } catch (_) {}
+        });
+        po.observe({ type: 'resource', buffered: true });
+      } else if (window.performance && typeof window.performance.getEntriesByType === 'function') {
+        const entries = window.performance.getEntriesByType('resource') || [];
+        for (const entry of entries.slice(-32)) inspectResourceEntry(entry);
+      }
+    } catch (_) {}
+
+    try {
+      window.addEventListener('error', (ev) => {
+        const m = sanitizeText((ev && ev.message) || (ev && ev.error && ev.error.message) || '');
+        if (m && !/resizeobserver/i.test(m)) pushEvent('console_error', 'error', m, 'window.error');
+      });
+      window.addEventListener('unhandledrejection', (ev) => {
+        const r = ev && ev.reason;
+        const m = sanitizeText((r && r.message) ? r.message : String(r || ''));
+        if (m && !/abort/i.test(m)) pushEvent('console_error', 'error', m, 'unhandledrejection');
+      });
+    } catch (_) {}
 
     ensureFrames();
 
@@ -630,7 +576,14 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
       }));
     }
 
-    window.__fabushiObserver = {
+    function eventsSinceFn(sinceSeq, maxAgeMs) {
+      const s = Number(sinceSeq || 0);
+      const cap = Number(maxAgeMs || 30000);
+      const now = Date.now();
+      return formatEvents(state.events.filter((e) => e.seq > s && (now - e.ts_ms) <= cap));
+    }
+
+    const observerApi = Object.freeze({
       v: 1,
       seq: () => state.seq,
       ensureFrames,
@@ -638,12 +591,7 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
         ensureFrames();
         for (const doc of collectDocs()) scanVisibleInDoc(doc);
       },
-      eventsSince: (sinceSeq, maxAgeMs) => {
-        const s = Number(sinceSeq || 0);
-        const cap = Number(maxAgeMs || 30000);
-        const now = Date.now();
-        return formatEvents(state.events.filter((e) => e.seq > s && (now - e.ts_ms) <= cap));
-      },
+      eventsSince: eventsSinceFn,
       recent: (maxAgeMs, limit) => {
         const cap = Number(maxAgeMs || 20000);
         const lim = Number(limit || 12);
@@ -680,7 +628,7 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
           pending_requests: state.pendingRequests,
           ms_since_mutation: Math.max(0, Date.now() - state.lastMutationAt),
           overlay_count: countVisibleOverlays(),
-          events: window.__fabushiObserver.eventsSince(sinceSeq, 30000),
+          events: eventsSinceFn(sinceSeq, 30000),
           inline_errors: collectInlineErrors(),
           active_element_tag: activeTag,
           active_element_value: activeVal,
@@ -689,7 +637,26 @@ pub const FABUSHI_OBSERVER_BOOT_JS: &str = r####"(() => {
           text_hash: h.toString(16) + ':' + raw.length
         };
       }
-    };
+    });
+
+    try {
+      Object.defineProperty(globalThis, OBS_SYM, {
+        value: observerApi,
+        writable: false,
+        configurable: false,
+        enumerable: false
+      });
+    } catch (_) {}
+    try {
+      if (!Object.prototype.hasOwnProperty.call(globalThis, '__fabushiObserver')) {
+        Object.defineProperty(globalThis, '__fabushiObserver', {
+          value: observerApi,
+          writable: false,
+          configurable: false,
+          enumerable: false
+        });
+      }
+    } catch (_) {}
     return state.seq;
   } catch (_) {
     return 0;
@@ -752,14 +719,15 @@ pub struct PreActionBaseline {
     pub text_hash: String,
 }
 
-/// Builds a fast JS snippet that installs `window.__fabushiObserver` (if absent) and returns
-/// a JSON-encoded [`PreActionBaseline`].
+/// Builds a fast JS snippet executed in the isolated observer world that ensures the observer is
+/// installed and returns a JSON-encoded [`PreActionBaseline`].
 pub fn build_ensure_observer_baseline_js() -> String {
     format!(
         r#"(() => {{
   {boot};
-  if (window.__fabushiObserver && typeof window.__fabushiObserver.state === 'function') {{
-    const s = window.__fabushiObserver.state(window.__fabushiObserver.seq());
+  const obs = globalThis[Symbol.for('__fabushi_isolated_observer__')] || globalThis.__fabushiObserver;
+  if (obs && typeof obs.state === 'function') {{
+    const s = obs.state(obs.seq());
     return JSON.stringify({{
       seq: s.seq || 0,
       url: s.url || '',
@@ -780,14 +748,16 @@ pub fn build_ensure_observer_baseline_js() -> String {
     )
 }
 
-/// Builds a fast JS snippet that ensures `window.__fabushiObserver` is installed, scans visible
-/// toasts/errors, and returns a JSON-encoded [`PostActionProbe`] with all events since `since_seq`.
+/// Builds a fast JS snippet executed in the isolated observer world that ensures the observer is
+/// installed, scans visible toasts/errors, and returns a JSON-encoded [`PostActionProbe`] with all
+/// events since `since_seq`.
 pub fn build_probe_post_action_js(since_seq: u64) -> String {
     format!(
         r#"(() => {{
   {boot};
-  if (window.__fabushiObserver && typeof window.__fabushiObserver.state === 'function') {{
-    return JSON.stringify(window.__fabushiObserver.state({since_seq}));
+  const obs = globalThis[Symbol.for('__fabushi_isolated_observer__')] || globalThis.__fabushiObserver;
+  if (obs && typeof obs.state === 'function') {{
+    return JSON.stringify(obs.state({since_seq}));
   }}
   return JSON.stringify({{
     seq: 0,
@@ -810,6 +780,32 @@ pub fn build_probe_post_action_js(since_seq: u64) -> String {
     )
 }
 
+/// Builds an isolated-world JS snippet returning recent transient events, inline errors, and
+/// observer sequence number for merging into `capture_redacted_snapshot` without touching the
+/// webpage main world.
+pub fn build_read_observer_snapshot_js(max_age_ms: u64, limit: usize) -> String {
+    format!(
+        r#"(() => {{
+  {boot};
+  const obs = globalThis[Symbol.for('__fabushi_isolated_observer__')] || globalThis.__fabushiObserver;
+  if (obs && typeof obs.scanVisible === 'function') {{
+    obs.scanVisible();
+    return {{
+      observer_seq: Number(obs.seq() || 0),
+      transient_events: obs.recent({max_age_ms}, {limit}) || [],
+      inline_errors: obs.inlineErrors() || []
+    }};
+  }}
+  return {{
+    observer_seq: 0,
+    transient_events: [],
+    inline_errors: []
+  }};
+}})()"#,
+        boot = FABUSHI_OBSERVER_BOOT_JS
+    )
+}
+
 pub fn parse_json_eval_value<T: for<'de> Deserialize<'de>>(val: Value) -> Option<T> {
     if let Some(s) = val.as_str() {
         serde_json::from_str::<T>(s).ok()
@@ -818,22 +814,48 @@ pub fn parse_json_eval_value<T: for<'de> Deserialize<'de>>(val: Value) -> Option
     }
 }
 
-/// Captures a lightweight [`PreActionBaseline`] via `backend.eval_js`. Returns `Default` on mock
-/// backends that do not interpret arbitrary JS.
+/// Captures a lightweight [`PreActionBaseline`] inside the isolated observer world via
+/// `backend.eval_observer_js`. Returns `Default` on mock backends that do not interpret arbitrary JS.
 pub async fn capture_pre_action_baseline(backend: &dyn BrowserSessionBackend) -> PreActionBaseline {
     let script = build_ensure_observer_baseline_js();
-    match tokio::time::timeout(Duration::from_millis(800), backend.eval_js(&script)).await {
+    let mut baseline = match tokio::time::timeout(
+        Duration::from_millis(800),
+        backend.eval_observer_js(&script),
+    )
+    .await
+    {
         Ok(Ok(val)) => parse_json_eval_value::<PreActionBaseline>(val).unwrap_or_default(),
         _ => PreActionBaseline::default(),
+    };
+    let host_seq = backend
+        .host_observer_events_since(0, 64)
+        .into_iter()
+        .map(|ev| ev.seq)
+        .max()
+        .unwrap_or(0);
+    baseline.seq = baseline.seq.max(host_seq);
+    baseline
+}
+
+fn merge_host_observer_events(probe: &mut PostActionProbe, host_events: Vec<BrowserTransientEvent>) {
+    for ev in host_events {
+        probe.seq = probe.seq.max(ev.seq);
+        let duplicate = probe
+            .events
+            .iter()
+            .any(|existing| existing.kind == ev.kind && existing.text == ev.text);
+        if !duplicate {
+            probe.events.push(ev);
+        }
     }
 }
 
 /// Runs an adaptive post-action micro-settle loop:
-/// - Gives synchronous JS handlers, microtasks, and AJAX save calls a brief beat (`initial_wait_ms`).
-/// - Exits early (~120-250ms) as soon as the DOM + in-flight XHR/fetch requests stabilize, or as
-///   soon as a transient toast/alert finishes appearing.
-/// - Extends up to `pending_request_cap_ms` (e.g. 900ms) ONLY while `pending_requests > 0` so an
-///   in-flight form Save API has time to return its success/error toast before returning to the LLM!
+/// - Evaluates the observer probe in the isolated observer world (`backend.eval_observer_js`) and
+///   merges host-side CDP `Network.*` / `Log.*` / `Runtime.exceptionThrown` events so webpage
+///   main-world scripts cannot spoof or suppress observation.
+/// - Exits early (~120-250ms) as soon as the DOM + in-flight requests stabilize, or as soon as a
+///   transient toast/alert finishes appearing.
 /// - Returns immediately on mock/non-JS backends without adding artificial delay.
 pub async fn adaptive_post_action_probe(
     backend: &dyn BrowserSessionBackend,
@@ -854,16 +876,26 @@ pub async fn adaptive_post_action_probe(
     loop {
         let eval_res = tokio::time::timeout(
             Duration::from_millis(900),
-            backend.eval_js(&probe_script),
+            backend.eval_observer_js(&probe_script),
         )
         .await;
         let parsed = match eval_res {
             Ok(Ok(val)) => parse_json_eval_value::<PostActionProbe>(val),
             _ => None,
         };
-        let Some(probe) = parsed else {
-            return latest;
+        let host_events = backend.host_observer_events_since(since_seq, 24);
+        let mut probe = match parsed {
+            Some(p) => p,
+            None => {
+                if !host_events.is_empty() {
+                    let mut fallback = latest.unwrap_or_default();
+                    merge_host_observer_events(&mut fallback, host_events);
+                    return Some(fallback);
+                }
+                return latest;
+            }
         };
+        merge_host_observer_events(&mut probe, host_events);
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let navigated = !pre_url.is_empty() && !probe.url.is_empty() && probe.url != pre_url;

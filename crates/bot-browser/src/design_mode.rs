@@ -1589,7 +1589,7 @@ fn build_dom_inspect_script(
 async fn resolve_cdp_node_for_point(bridge: &CdpBridge, x: f64, y: f64) -> Option<i64> {
     let _ = bridge.send_guarded_command("DOM.enable", json!({})).await;
     let _ = bridge
-        .send_guarded_command("DOM.getDocument", json!({ "depth": 1, "pierce": true }))
+        .send_guarded_command("DOM.getDocument", json!({ "depth": 1 }))
         .await;
     let res = bridge
         .send_guarded_command(
@@ -1635,7 +1635,7 @@ async fn resolve_cdp_node_for_point(bridge: &CdpBridge, x: f64, y: f64) -> Optio
 async fn resolve_cdp_node_for_selector(bridge: &CdpBridge, selector: &str) -> Option<i64> {
     let _ = bridge.send_guarded_command("DOM.enable", json!({})).await;
     let doc = bridge
-        .send_guarded_command("DOM.getDocument", json!({ "depth": 1, "pierce": true }))
+        .send_guarded_command("DOM.getDocument", json!({ "depth": 1 }))
         .await
         .ok()?;
     let root_id = doc

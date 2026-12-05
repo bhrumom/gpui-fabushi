@@ -713,7 +713,9 @@ impl CodingStore {
 
         match row {
             None => Ok(TurnReceiptClaim::Claimed),
-            Some((status, _idx, _)) if status == "running" => Ok(TurnReceiptClaim::InProgress),
+            Some((status, _idx, _)) if status == "running" || status == "in_progress" => {
+                Ok(TurnReceiptClaim::InProgress)
+            }
             Some((status, idx, Some(json))) => {
                 if let Ok(ev) = serde_json::from_str::<CodingHostEvent>(&json) {
                     Ok(TurnReceiptClaim::AlreadyCompleted(ev))
@@ -729,6 +731,27 @@ impl CodingStore {
                 status,
             }),
         }
+    }
+
+    /// Marks any leftover `running` / `in_progress` turn receipts for `owner_user_id` as
+    /// `"interrupted"` on host startup so retries after a crash receive a clear interrupted
+    /// completion instead of being silently dropped forever as `InProgress`.
+    pub fn recover_interrupted_turn_receipts(&self, owner_user_id: u64) -> Result<usize, String> {
+        let now = now_ms();
+        let conn = self.conn.lock();
+        let updated = conn
+            .execute(
+                "
+                UPDATE command_receipts
+                SET status = 'interrupted',
+                    updated_at_ms = ?2
+                WHERE owner_user_id = ?1
+                  AND status IN ('running', 'in_progress')
+                ",
+                params![owner_user_id as i64, now],
+            )
+            .map_err(|e| format!("failed to recover interrupted turn receipts: {e}"))?;
+        Ok(updated)
     }
 
     /// Updates `command_receipts` once a turn finishes (success, failure, or cancellation).
@@ -1099,6 +1122,54 @@ mod tests {
         assert!(matches!(
             store.claim_turn_receipt(1001, "shared_turn_1", "thr_shared").unwrap(),
             TurnReceiptClaim::AlreadyCompleted(_)
+        ));
+    }
+
+    #[test]
+    fn store_recovers_leftover_running_and_in_progress_receipts_on_startup() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("crash_recovery.db");
+        let store = CodingStore::open(&db_path).unwrap();
+
+        assert!(matches!(
+            store.claim_turn_receipt(77, "turn_running", "thr_1").unwrap(),
+            TurnReceiptClaim::Claimed
+        ));
+        // Also seed a legacy `in_progress` row directly.
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "INSERT INTO command_receipts (owner_user_id, turn_id, thread_id, status, turn_idx, completed_event_json, created_at_ms, updated_at_ms)
+                 VALUES (77, 'turn_in_progress', 'thr_1', 'in_progress', 2, NULL, 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        // Unrelated owner's running receipt must remain untouched when recovering owner 77.
+        assert!(matches!(
+            store.claim_turn_receipt(88, "other_owner_turn", "thr_2").unwrap(),
+            TurnReceiptClaim::Claimed
+        ));
+
+        let recovered = store.recover_interrupted_turn_receipts(77).unwrap();
+        assert_eq!(recovered, 2);
+
+        match store.claim_turn_receipt(77, "turn_running", "thr_1").unwrap() {
+            TurnReceiptClaim::FinishedWithoutEvent { status, .. } => {
+                assert_eq!(status, "interrupted");
+            }
+            other => panic!("expected FinishedWithoutEvent(interrupted), got {other:?}"),
+        }
+        match store.claim_turn_receipt(77, "turn_in_progress", "thr_1").unwrap() {
+            TurnReceiptClaim::FinishedWithoutEvent { status, turn_idx } => {
+                assert_eq!(status, "interrupted");
+                assert_eq!(turn_idx, 2);
+            }
+            other => panic!("expected FinishedWithoutEvent(interrupted), got {other:?}"),
+        }
+        assert!(matches!(
+            store.claim_turn_receipt(88, "other_owner_turn", "thr_2").unwrap(),
+            TurnReceiptClaim::InProgress
         ));
     }
 }

@@ -112,7 +112,7 @@ impl OrcaBotsWorkspace {
     ) {
         self.state.inject_design_mode_handoff(handoff);
         self.pending_actions.push(OrcaBotsAction::ShowToast(
-            "Design Mode capture attached to Orca Bot chat".to_string(),
+            "Design Mode capture attached to Fabushi Agent chat".to_string(),
         ));
         cx.notify();
     }
@@ -1140,7 +1140,7 @@ impl OrcaBotsWorkspace {
                                             .text_sm()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(pal.text_primary))
-                                            .child(tr_str(lang, "Orca 机器人", "Orca Bots")),
+                                            .child(tr_str(lang, "Fabushi 智能体", "Fabushi Agents")),
                                     ),
                             )
                             .child(
@@ -1162,7 +1162,7 @@ impl OrcaBotsWorkspace {
                                             cx.notify();
                                         }),
                                     )
-                                    .child("Agent IDE"),
+                                    .child(tr_str(lang, "Fabushi 工作台", "Fabushi Workspace")),
                             ),
                     )
                     .child(
@@ -1450,7 +1450,7 @@ impl Render for OrcaBotsWorkspace {
                         .text_sm()
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(pal.text_primary))
-                        .child(tr_str(&lang, "欢迎使用 Orca 机器人操作系统", "Welcome to Orca Bot OS")),
+                        .child(tr_str(&lang, "欢迎使用 Fabushi 智能体系统", "Welcome to Fabushi Agent OS")),
                 )
                 .child(
                     div()

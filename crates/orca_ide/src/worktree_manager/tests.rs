@@ -500,3 +500,238 @@ fn orca_yaml_runner_windows_shebang_guard_shared_dirs_and_worktreeinclude_copy()
             .expect_err("over 50k entries must fail");
     assert_eq!(entries_err.code, OrcaIdeErrorCode::CopyBudgetExceeded);
 }
+
+#[test]
+fn setup_scripts_sanitize_env_with_whitelist_and_enforce_timeout() {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    // 1. Unit-test whitelist sanitizer drops secrets & host identity vars while keeping safe & explicit vars.
+    let inherited = vec![
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("HOME".into(), "/tmp/safe-home".into()),
+        ("OPENAI_API_KEY".into(), "sk-secret-123".into()),
+        ("FABUSHI_MASTER_TOKEN".into(), "fab-secret".into()),
+        ("ORCA_INTERNAL_SECRET".into(), "orca-secret".into()),
+        ("AWS_SECRET_ACCESS_KEY".into(), "aws-secret".into()),
+    ];
+    let mut explicit = BTreeMap::new();
+    explicit.insert("APP_MODE".into(), "setup".into());
+
+    let sanitized = sanitize_setup_script_env(&inherited, &explicit);
+    assert_eq!(sanitized.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+    assert_eq!(sanitized.get("HOME").map(String::as_str), Some("/tmp/safe-home"));
+    assert_eq!(sanitized.get("APP_MODE").map(String::as_str), Some("setup"));
+    assert!(!sanitized.contains_key("OPENAI_API_KEY"));
+    assert!(!sanitized.contains_key("FABUSHI_MASTER_TOKEN"));
+    assert!(!sanitized.contains_key("ORCA_INTERNAL_SECRET"));
+    assert!(!sanitized.contains_key("AWS_SECRET_ACCESS_KEY"));
+
+    #[cfg(unix)]
+    {
+        let dir = TempDir::new().expect("tempdir");
+
+        // 2. Verify explicit env passes through and non-allowlisted vars are cleared.
+        let plan_ok = plan_orca_yaml_scripts(&OrcaYamlRunRequest {
+            shared_yaml_bytes: Some(
+                b"env:\n  EXPLICIT_FLAG: visible-ok\nsetup:\n  - \"printf '%s' \\\"$EXPLICIT_FLAG\\\"\"\n"
+                    .to_vec(),
+            ),
+            local_yaml_bytes: None,
+            override_mode: ScriptOverrideMode::SharedOnly,
+            phase: OrcaYamlScriptPhase::Setup,
+            platform: ScriptPlatform::Unix,
+            git_bash_available: true,
+            approved_trust_hash: None,
+            require_trust_approval: false,
+        })
+        .expect("plan ok");
+        let rep = execute_orca_yaml_scripts_with_timeout(
+            dir.path(),
+            &plan_ok,
+            ScriptPlatform::Unix,
+            true,
+            Duration::from_secs(5),
+        )
+        .expect("run ok");
+        assert!(rep.succeeded);
+        assert_eq!(rep.executed_steps[0].stdout, "visible-ok");
+
+        // 3. Verify hanging setup script is killed on timeout and returns TimedOut IO error.
+        let plan_hang = plan_orca_yaml_scripts(&OrcaYamlRunRequest {
+            shared_yaml_bytes: Some(b"setup:\n  - \"sleep 30\"\n".to_vec()),
+            local_yaml_bytes: None,
+            override_mode: ScriptOverrideMode::SharedOnly,
+            phase: OrcaYamlScriptPhase::Setup,
+            platform: ScriptPlatform::Unix,
+            git_bash_available: true,
+            approved_trust_hash: None,
+            require_trust_approval: false,
+        })
+        .expect("plan hang");
+        let err = execute_orca_yaml_scripts_with_timeout(
+            dir.path(),
+            &plan_hang,
+            ScriptPlatform::Unix,
+            true,
+            Duration::from_millis(150),
+        )
+        .expect_err("hanging setup script must time out");
+        match err {
+            OrcaIdeRuntimeError::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut);
+            }
+            other => panic!("expected Io(TimedOut), got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn real_git_worktree_create_move_branch_rename_and_harness_lease_preserve_gitdir() {
+    use std::process::Command;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let repo_root = tmp.path().join("real-repo");
+    std::fs::create_dir_all(&repo_root).expect("mkdir repo");
+
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&repo_root, &["init", "-b", "main"]);
+    run_git(&repo_root, &["config", "user.email", "test@fabushi.local"]);
+    run_git(&repo_root, &["config", "user.name", "Fabushi Test"]);
+    std::fs::write(repo_root.join("README.md"), "hello real git\n").expect("write readme");
+    run_git(&repo_root, &["add", "README.md"]);
+    run_git(&repo_root, &["commit", "-m", "initial commit"]);
+
+    let mgr = WorktreeManager::open(tmp.path().join("state")).expect("open mgr");
+    let wt_dir = tmp.path().join("linked-wt");
+
+    // 1. Real Git repo creates a real Git worktree via `prune -> list -> add`.
+    let created = mgr
+        .create_worktree(CreateWorktreeRequest {
+            id: Some("wt-real-1".into()),
+            repo_root: repo_root.clone(),
+            worktree_path: wt_dir.clone(),
+            branch_name: None,
+            title: None,
+            parent_worktree_id: None,
+            project_group_id: None,
+            created_by_orca: true,
+            existing_branches: BTreeSet::new(),
+            seed_hint: Some("real-git-seed".into()),
+        })
+        .expect("create real git worktree");
+    assert!(created.is_git_worktree);
+    assert_eq!(created.workspace_kind, "git_worktree");
+    assert!(Path::new(&created.worktree_path).join(".git").is_file());
+    assert_eq!(
+        run_git(Path::new(&created.worktree_path), &["rev-parse", "--abbrev-ref", "HEAD"]),
+        created.branch_name
+    );
+
+    // Verify registered in `fabushi_harness::workspace::WorkspaceManager::list_worktrees`.
+    let listed_before =
+        fabushi_harness::workspace::WorkspaceManager::list_worktrees(&repo_root).expect("list");
+    assert!(
+        listed_before
+            .iter()
+            .any(|e| e.branch.as_deref() == Some(created.branch_name.as_str()))
+    );
+
+    // 2. First-Work Auto-Rename uses `git branch -m` + `git worktree move` + `git worktree repair`
+    //    instead of raw `fs::rename`, keeping `.git` pointers completely intact.
+    let outcome = mgr
+        .evaluate_and_apply_first_work_rename(&FirstWorkRenameContext {
+            worktree_id: created.id.clone(),
+            agent_state: AgentRunState::Working,
+            prompt_summary: "Add unified harness worktree bridge".into(),
+            checkout_locked: false,
+            upstream_published: false,
+            existing_branches: BTreeSet::new(),
+            rename_directory_on_disk: true,
+            base_backoff_ms: DEFAULT_FIRST_WORK_RENAME_BACKOFF_MS,
+            now_ms: 50_000,
+        })
+        .expect("rename real git worktree");
+    match outcome {
+        FirstWorkRenameOutcome::Renamed {
+            new_branch,
+            new_path,
+            ..
+        } => {
+            assert_eq!(new_branch, "add-unified-harness-worktree-bridge");
+            let new_dir = Path::new(&new_path);
+            assert!(new_dir.join(".git").is_file());
+            assert!(!wt_dir.exists());
+            // Git commands inside moved worktree MUST succeed and show renamed branch!
+            assert_eq!(
+                run_git(new_dir, &["rev-parse", "--abbrev-ref", "HEAD"]),
+                new_branch
+            );
+            let _ = run_git(new_dir, &["status", "--short"]);
+            let listed_after =
+                fabushi_harness::workspace::WorkspaceManager::list_worktrees(&repo_root)
+                    .expect("list after");
+            assert!(
+                listed_after
+                    .iter()
+                    .any(|e| e.branch.as_deref() == Some(new_branch.as_str()))
+            );
+        }
+        other => panic!("expected Renamed, got {other:?}"),
+    }
+
+    // 3. Direct harness isolated worktree lease acquisition & auto-cleanup works end-to-end.
+    let leases_root = tmp.path().join("harness-leases");
+    let lease_path = {
+        let lease = mgr
+            .acquire_isolated_worktree_lease(
+                &repo_root,
+                &leases_root,
+                "worker-slot-1",
+                Some("fabushi/worker-slot-1"),
+                true,
+            )
+            .expect("acquire lease");
+        let p = lease.working_dir().to_path_buf();
+        assert!(p.join(".git").is_file());
+        p
+    };
+    assert!(!lease_path.exists(), "auto-cleanup lease should remove worktree on drop");
+
+    // 4. Non-Git directory explicitly records `folder_workspace` semantics (`is_git_worktree = false`).
+    let non_git_root = tmp.path().join("plain-folder");
+    let non_git_wt = tmp.path().join("plain-wt");
+    std::fs::create_dir_all(&non_git_root).expect("mkdir plain");
+    std::fs::create_dir_all(&non_git_wt).expect("mkdir plain wt");
+    let folder_rec = mgr
+        .create_worktree(CreateWorktreeRequest {
+            id: Some("wt-folder-only".into()),
+            repo_root: non_git_root,
+            worktree_path: non_git_wt,
+            branch_name: Some("notes".into()),
+            title: None,
+            parent_worktree_id: None,
+            project_group_id: None,
+            created_by_orca: true,
+            existing_branches: BTreeSet::new(),
+            seed_hint: None,
+        })
+        .expect("create folder workspace");
+    assert!(!folder_rec.is_git_worktree);
+    assert_eq!(folder_rec.workspace_kind, "folder_workspace");
+}

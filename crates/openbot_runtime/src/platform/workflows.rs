@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock};
 
 use chrono::{Datelike, TimeZone, Utc};
+use openbot_contracts::agents::AgentProviderId;
 use openbot_contracts::channels::{
     ChannelMessage, ChannelMessageAuthor, ChannelMessageAuthorKind,
 };
@@ -27,13 +28,14 @@ use openbot_storage::{
     WorkflowRunStore, WorkflowStepEnd, WorkflowStepSource, WorkflowStore, WorkflowValuesMode,
     node_timezone, runtime_fields_of_node,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{OpenBotRuntimeError, RuntimeResult};
+use crate::providers::ProviderRuntimeManager;
 
 pub const GITHUB_CHAIN_RUNS: u64 = 3;
 pub const GITHUB_CHAIN_WINDOW_MS: i64 = 600_000;
@@ -155,6 +157,78 @@ pub struct GitHubEventFacts {
     pub object_key: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct WorkflowLlmStepInput {
+    pub run_id: String,
+    pub workflow_id: String,
+    pub node_id: String,
+    pub step_id: String,
+    pub provider: AgentProviderId,
+    pub model: String,
+    pub system_prompt: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkflowAgentStepInput {
+    pub run_id: String,
+    pub workflow_id: String,
+    pub node_id: String,
+    pub step_id: String,
+    pub agent_id: String,
+    pub delivery_id: Option<String>,
+    pub input: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkflowImageStepInput {
+    pub run_id: String,
+    pub workflow_id: String,
+    pub node_id: String,
+    pub step_id: String,
+    pub media_kind: String,
+    pub model: String,
+    pub prompt: String,
+}
+
+/// Real execution result returned by a [`WorkflowNodeExecutor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkflowStepExecutionOutcome {
+    Completed { output: String },
+    Pending,
+}
+
+/// Pluggable executor for `Llm`, `Agent`, and `Image` workflow nodes.
+///
+/// Nodes that depend on external LLM/agent/media backends must never fabricate output and
+/// mark steps `Done` when no real backend executed them.
+pub trait WorkflowNodeExecutor: Send + Sync {
+    fn execute_llm(&self, input: &WorkflowLlmStepInput) -> RuntimeResult<WorkflowStepExecutionOutcome> {
+        Err(OpenBotRuntimeError::ProviderUnavailable {
+            provider: input.provider.as_str().to_string(),
+            message: format!(
+                "No LLM workflow node executor implemented for '{}/{}'.",
+                input.provider.as_str(),
+                input.model
+            ),
+        })
+    }
+
+    fn execute_agent(&self, _input: &WorkflowAgentStepInput) -> RuntimeResult<WorkflowStepExecutionOutcome> {
+        Ok(WorkflowStepExecutionOutcome::Pending)
+    }
+
+    fn execute_image(&self, input: &WorkflowImageStepInput) -> RuntimeResult<WorkflowStepExecutionOutcome> {
+        Err(OpenBotRuntimeError::ProviderUnavailable {
+            provider: input.model.clone(),
+            message: format!(
+                "No media workflow node executor implemented for '{}' ({}).",
+                input.media_kind, input.model
+            ),
+        })
+    }
+}
+
 pub struct WorkflowEngine {
     database: OpenBotDatabase,
     store: WorkflowStore,
@@ -163,6 +237,8 @@ pub struct WorkflowEngine {
     webhooks: WebhookRouteStore,
     channels: ChannelStore,
     mailbox_cache: Mutex<Option<MailboxStore>>,
+    providers: RwLock<Option<Arc<ProviderRuntimeManager>>>,
+    node_executor: RwLock<Option<Arc<dyn WorkflowNodeExecutor>>>,
 }
 
 impl WorkflowEngine {
@@ -174,8 +250,91 @@ impl WorkflowEngine {
             webhooks: database.webhook_route_store(),
             channels: database.channel_store(),
             mailbox_cache: Mutex::new(None),
+            providers: RwLock::new(None),
+            node_executor: RwLock::new(None),
             database,
         })
+    }
+
+    /// Attaches [`ProviderRuntimeManager`] so `Llm` nodes execute through real configured providers.
+    pub fn attach_providers(&self, providers: Arc<ProviderRuntimeManager>) {
+        *self.providers.write() = Some(providers);
+    }
+
+    /// Attaches an explicit [`WorkflowNodeExecutor`] for `Llm`, `Agent`, and `Image` nodes.
+    pub fn set_node_executor(&self, executor: Option<Arc<dyn WorkflowNodeExecutor>>) {
+        *self.node_executor.write() = executor;
+    }
+
+    /// Settles an asynchronously running workflow step (e.g., an `Agent` step after the target
+    /// agent finishes processing its mailbox delivery) and advances downstream DAG nodes.
+    pub fn settle_external_step(
+        &self,
+        run_id: &str,
+        node_or_step_id: &str,
+        result: Result<String, String>,
+        condition_mocks: &BTreeMap<String, String>,
+    ) -> RuntimeResult<WorkflowRunOutcome> {
+        let run = self
+            .runs
+            .run(run_id)
+            .map_err(map_storage_error)?
+            .ok_or_else(|| {
+                OpenBotRuntimeError::NotFound(format!("workflow run {run_id} not found"))
+            })?;
+        let steps = self.runs.steps(run_id).map_err(map_storage_error)?;
+        let target = steps
+            .iter()
+            .rev()
+            .find(|s| {
+                s.status == WorkflowStepStatus::Running
+                    && (s.id == node_or_step_id || s.node_id == node_or_step_id)
+            })
+            .cloned()
+            .ok_or_else(|| {
+                OpenBotRuntimeError::NotFound(format!(
+                    "no running step matching '{node_or_step_id}' in run {run_id}"
+                ))
+            })?;
+
+        let now_ms = Utc::now().timestamp_millis();
+        match result {
+            Ok(output) => {
+                self.runs
+                    .settle_step(
+                        &target.id,
+                        &WorkflowStepEnd {
+                            status: WorkflowStepStatus::Done,
+                            output: Some(output),
+                            branch: None,
+                            error: None,
+                        },
+                        Some(now_ms),
+                    )
+                    .map_err(map_storage_error)?;
+            }
+            Err(err_msg) => {
+                self.runs
+                    .settle_step(
+                        &target.id,
+                        &WorkflowStepEnd {
+                            status: WorkflowStepStatus::Failed,
+                            output: None,
+                            branch: None,
+                            error: Some(err_msg),
+                        },
+                        Some(now_ms),
+                    )
+                    .map_err(map_storage_error)?;
+            }
+        }
+        let title = self
+            .store
+            .detail(&run.workflow_id)
+            .map_err(map_storage_error)?
+            .map(|d| d.summary.title)
+            .unwrap_or_default();
+        self.advance_run(run_id, &title, condition_mocks)
     }
 
     pub fn github_store(&self) -> &WorkflowGitHubStore {
@@ -787,23 +946,73 @@ impl WorkflowEngine {
                 let system = fill_workflow_template(field_text(node, "system"), template_values);
                 let prompt = fill_workflow_template(field_text(node, "prompt"), template_values);
                 let composed = model_step_prompt(&system, &prompt, &step.input);
-                let output = if composed.is_empty() {
+                let effective_prompt = if composed.is_empty() {
                     step.input.clone()
                 } else {
                     composed
                 };
-                self.runs
-                    .settle_step(
-                        &step.id,
-                        &WorkflowStepEnd {
-                            status: WorkflowStepStatus::Done,
-                            output: Some(output),
-                            branch: None,
-                            error: None,
-                        },
-                        Some(now_ms),
-                    )
-                    .map_err(map_storage_error)?;
+                let provider = AgentProviderId::parse(field_text(node, "provider"))
+                    .unwrap_or(AgentProviderId::Codex);
+                let model = field_text(node, "model").trim().to_string();
+                let llm_input = WorkflowLlmStepInput {
+                    run_id: run.id.clone(),
+                    workflow_id: run.workflow_id.clone(),
+                    node_id: node.id.clone(),
+                    step_id: step.id.clone(),
+                    provider,
+                    model: model.clone(),
+                    system_prompt: system,
+                    prompt: effective_prompt.clone(),
+                };
+                let outcome = if let Some(exec) = self.node_executor.read().clone() {
+                    exec.execute_llm(&llm_input)
+                } else if let Some(providers) = self.providers.read().clone() {
+                    providers
+                        .generate_ephemeral_text(provider, &model, &effective_prompt, false)
+                        .map(|output| WorkflowStepExecutionOutcome::Completed { output })
+                } else {
+                    Err(OpenBotRuntimeError::ProviderUnavailable {
+                        provider: provider.as_str().to_string(),
+                        message: format!(
+                            "Workflow LLM node '{}' unavailable: no WorkflowNodeExecutor or configured provider is attached.",
+                            node.id
+                        ),
+                    })
+                };
+
+                match outcome {
+                    Ok(WorkflowStepExecutionOutcome::Completed { output }) => {
+                        self.runs
+                            .settle_step(
+                                &step.id,
+                                &WorkflowStepEnd {
+                                    status: WorkflowStepStatus::Done,
+                                    output: Some(output),
+                                    branch: None,
+                                    error: None,
+                                },
+                                Some(now_ms),
+                            )
+                            .map_err(map_storage_error)?;
+                    }
+                    Ok(WorkflowStepExecutionOutcome::Pending) => {
+                        // Leave step open in `Running` status until real completion arrives.
+                    }
+                    Err(err) => {
+                        self.runs
+                            .settle_step(
+                                &step.id,
+                                &WorkflowStepEnd {
+                                    status: WorkflowStepStatus::Failed,
+                                    output: None,
+                                    branch: None,
+                                    error: Some(err.to_string()),
+                                },
+                                Some(now_ms),
+                            )
+                            .map_err(map_storage_error)?;
+                    }
+                }
             }
             WorkflowNodeKind::Agent => {
                 let Some(agent_id) = node.agent_id() else {
@@ -839,23 +1048,59 @@ impl WorkflowEngine {
                         ..Default::default()
                     })
                     .map_err(map_storage_error)?;
-                if let Some(deliv) = receipt.deliveries.first() {
+                let delivery_id = receipt.deliveries.first().map(|d| d.id.clone());
+                if let Some(ref deliv_id) = delivery_id {
                     self.runs
-                        .attach_delivery(&step.id, &deliv.id, Some(now_ms))
+                        .attach_delivery(&step.id, deliv_id, Some(now_ms))
                         .map_err(map_storage_error)?;
                 }
-                self.runs
-                    .settle_step(
-                        &step.id,
-                        &WorkflowStepEnd {
-                            status: WorkflowStepStatus::Done,
-                            output: Some(step.input.clone()),
-                            branch: None,
-                            error: None,
-                        },
-                        Some(now_ms),
-                    )
-                    .map_err(map_storage_error)?;
+
+                if let Some(exec) = self.node_executor.read().clone() {
+                    let agent_input = WorkflowAgentStepInput {
+                        run_id: run.id.clone(),
+                        workflow_id: run.workflow_id.clone(),
+                        node_id: node.id.clone(),
+                        step_id: step.id.clone(),
+                        agent_id: agent_id.to_string(),
+                        delivery_id,
+                        input: step.input.clone(),
+                    };
+                    match exec.execute_agent(&agent_input) {
+                        Ok(WorkflowStepExecutionOutcome::Completed { output }) => {
+                            self.runs
+                                .settle_step(
+                                    &step.id,
+                                    &WorkflowStepEnd {
+                                        status: WorkflowStepStatus::Done,
+                                        output: Some(output),
+                                        branch: None,
+                                        error: None,
+                                    },
+                                    Some(now_ms),
+                                )
+                                .map_err(map_storage_error)?;
+                        }
+                        Ok(WorkflowStepExecutionOutcome::Pending) => {
+                            // Keep step in `Running` until the target agent finishes execution.
+                        }
+                        Err(err) => {
+                            self.runs
+                                .settle_step(
+                                    &step.id,
+                                    &WorkflowStepEnd {
+                                        status: WorkflowStepStatus::Failed,
+                                        output: None,
+                                        branch: None,
+                                        error: Some(err.to_string()),
+                                    },
+                                    Some(now_ms),
+                                )
+                                .map_err(map_storage_error)?;
+                        }
+                    }
+                }
+                // Without a synchronous executor, the delivery is queued and the step honestly
+                // remains `Running` (pending external settlement via `settle_external_step`).
             }
             WorkflowNodeKind::Image => {
                 let media = field_text(node, "media");
@@ -863,7 +1108,12 @@ impl WorkflowEngine {
                 let model = field_text(node, "model");
                 let model_id = if model.is_empty() { "gpt-image" } else { model };
                 let prompt = field_text(node, "prompt").trim();
-                if prompt.is_empty() && step.input.trim().is_empty() {
+                let effective_prompt = if prompt.is_empty() {
+                    step.input.trim()
+                } else {
+                    prompt
+                };
+                if effective_prompt.is_empty() {
                     self.runs
                         .settle_step(
                             &step.id,
@@ -876,16 +1126,61 @@ impl WorkflowEngine {
                             Some(now_ms),
                         )
                         .map_err(map_storage_error)?;
+                } else if let Some(exec) = self.node_executor.read().clone() {
+                    let image_input = WorkflowImageStepInput {
+                        run_id: run.id.clone(),
+                        workflow_id: run.workflow_id.clone(),
+                        node_id: node.id.clone(),
+                        step_id: step.id.clone(),
+                        media_kind: media_kind.to_string(),
+                        model: model_id.to_string(),
+                        prompt: effective_prompt.to_string(),
+                    };
+                    match exec.execute_image(&image_input) {
+                        Ok(WorkflowStepExecutionOutcome::Completed { output }) => {
+                            self.runs
+                                .settle_step(
+                                    &step.id,
+                                    &WorkflowStepEnd {
+                                        status: WorkflowStepStatus::Done,
+                                        output: Some(output),
+                                        branch: None,
+                                        error: None,
+                                    },
+                                    Some(now_ms),
+                                )
+                                .map_err(map_storage_error)?;
+                        }
+                        Ok(WorkflowStepExecutionOutcome::Pending) => {
+                            // Keep step in `Running` until asynchronous media rendering completes.
+                        }
+                        Err(err) => {
+                            self.runs
+                                .settle_step(
+                                    &step.id,
+                                    &WorkflowStepEnd {
+                                        status: WorkflowStepStatus::Failed,
+                                        output: None,
+                                        branch: None,
+                                        error: Some(err.to_string()),
+                                    },
+                                    Some(now_ms),
+                                )
+                                .map_err(map_storage_error)?;
+                        }
+                    }
                 } else {
-                    let artifact_ref = format!("media:{media_kind}:{model_id}:{}", step.id);
                     self.runs
                         .settle_step(
                             &step.id,
                             &WorkflowStepEnd {
-                                status: WorkflowStepStatus::Done,
-                                output: Some(artifact_ref),
+                                status: WorkflowStepStatus::Failed,
+                                output: None,
                                 branch: None,
-                                error: None,
+                                error: Some(format!(
+                                    "Media generation backend unavailable for '{}' ({}): no real WorkflowNodeExecutor attached.",
+                                    media_kind, model_id
+                                )),
                             },
                             Some(now_ms),
                         )

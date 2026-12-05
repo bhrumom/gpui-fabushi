@@ -613,6 +613,9 @@ impl std::fmt::Debug for HermesStateStore {
     }
 }
 
+/// Current versioned SQLite schema baseline stored in `PRAGMA user_version`.
+pub const HERMES_STATE_SCHEMA_VERSION: i32 = 1;
+
 impl HermesStateStore {
     /// Opens a file-backed SQLite state store with WAL mode enabled.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -657,7 +660,7 @@ impl HermesStateStore {
         )
         .map_err(db_err)?;
 
-        conn.execute_batch(SCHEMA_SQL).map_err(db_err)?;
+        Self::run_schema_migrations(&conn)?;
 
         let fts5_available = conn.execute_batch(FTS5_SCHEMA_SQL).is_ok();
 
@@ -666,6 +669,46 @@ impl HermesStateStore {
             conn: Arc::new(Mutex::new(conn)),
             fts5_available,
         })
+    }
+
+    fn run_schema_migrations(conn: &Connection) -> Result<()> {
+        let current_version: i32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(db_err)?;
+
+        if current_version > HERMES_STATE_SCHEMA_VERSION {
+            return Err(TelegramError::Database(format!(
+                "Hermes state DB schema version {current_version} is newer than supported version {HERMES_STATE_SCHEMA_VERSION}"
+            )));
+        }
+
+        if current_version < 1 {
+            conn.execute_batch("BEGIN IMMEDIATE;").map_err(db_err)?;
+            let apply_res = conn
+                .execute_batch(SCHEMA_SQL)
+                .and_then(|_| {
+                    conn.execute_batch(&format!(
+                        "PRAGMA user_version = {HERMES_STATE_SCHEMA_VERSION};"
+                    ))
+                });
+            match apply_res {
+                Ok(()) => conn.execute_batch("COMMIT;").map_err(db_err)?,
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(db_err(err));
+                }
+            }
+        } else {
+            // Idempotent baseline integrity check for v1 databases.
+            conn.execute_batch(SCHEMA_SQL).map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> Result<i32> {
+        let conn = self.conn.lock();
+        conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(db_err)
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -3107,4 +3150,41 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_schema_version_migration_and_future_version_rejection() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let db_path = tmp.path().join("hermes_state.db");
+
+        // Fresh DB initializes PRAGMA user_version = HERMES_STATE_SCHEMA_VERSION (1)
+        let store = HermesStateStore::open(&db_path).expect("open fresh db");
+        assert_eq!(store.schema_version().unwrap(), HERMES_STATE_SCHEMA_VERSION);
+        drop(store);
+
+        // Re-opening is idempotent and preserves schema version 1
+        let reopened = HermesStateStore::open(&db_path).expect("reopen v1 db");
+        assert_eq!(reopened.schema_version().unwrap(), HERMES_STATE_SCHEMA_VERSION);
+        drop(reopened);
+
+        // Future schema version (> HERMES_STATE_SCHEMA_VERSION) must be rejected fail-closed
+        {
+            let raw_conn = Connection::open(&db_path).expect("raw sqlite open");
+            raw_conn
+                .execute_batch("PRAGMA user_version = 99;")
+                .expect("set future user_version");
+        }
+        let err = match HermesStateStore::open(&db_path) {
+            Ok(_) => panic!("opening DB with newer user_version=99 must fail"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("schema version 99"),
+            "unexpected schema version error: {err}"
+        );
+    }
 }

@@ -2038,7 +2038,7 @@ fn canonicalize_openbot_provider(raw: &str) -> (String, String) {
         "devin" => ("devin".into(), "Devin".into()),
         "pi" => ("pi".into(), "Pi".into()),
         "muse" => ("muse".into(), "Muse".into()),
-        "hermes" => ("hermes".into(), "Hermes".into()),
+        "hermes" | "fabushi" => ("fabushi".into(), "Fabushi".into()),
         "local" | "local_hermes" | "ollama" | "lmstudio" | "vllm" => ("local".into(), "Local".into()),
         "" => ("other".into(), "Other".into()),
         other if other.starts_with("codex_") || other.starts_with("openai_") => {

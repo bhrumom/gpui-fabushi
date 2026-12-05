@@ -281,7 +281,7 @@ fn summarize_magpie_for_main(state: &MagpieStateDto, lang: &str) -> (Option<Stri
         .iter()
         .find(|s| s.active && s.is_selectable())
     {
-        sub.label.clone()
+        crate::views::app_shell::strip_legacy_gateway_brand(&sub.label)
     } else {
         tr_str(lang, "已配置", "Ready").to_string()
     };
@@ -1476,13 +1476,13 @@ impl AppShell {
                             .discovered_items
                             .iter()
                             .find(|i| i.account.id == activated_pid)
-                            .map(|i| i.account.label.clone())
+                            .map(|i| crate::views::app_shell::strip_legacy_gateway_brand(&i.account.label))
                             .or_else(|| {
                                 resp.state.as_ref().and_then(|st| {
                                     st.providers
                                         .iter()
                                         .find(|p| p.provider_id == activated_pid)
-                                        .map(|p| p.name.clone())
+                                        .map(|p| crate::views::app_shell::strip_legacy_gateway_brand(&p.name))
                                 })
                             })
                             .unwrap_or_else(|| activated_pid.clone());

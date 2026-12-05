@@ -180,6 +180,7 @@ impl Drop for CompactionHoldGuard<'_> {
 /// and durable conversation compaction checkpoints (`projection_thread_summaries`).
 pub struct ContextCompactor {
     database: OpenBotDatabase,
+    default_context_window: Mutex<u64>,
     budgets: Mutex<HashMap<String, ThreadContextBudget>>,
     last_outcomes: Mutex<HashMap<String, CompactionOutcome>>,
     held_threads: Mutex<HashSet<String>>,
@@ -189,6 +190,7 @@ impl ContextCompactor {
     pub fn new(database: OpenBotDatabase) -> Arc<Self> {
         Arc::new(Self {
             database,
+            default_context_window: Mutex::new(DEFAULT_CONTEXT_WINDOW),
             budgets: Mutex::new(HashMap::new()),
             last_outcomes: Mutex::new(HashMap::new()),
             held_threads: Mutex::new(HashSet::new()),
@@ -197,6 +199,49 @@ impl ContextCompactor {
 
     pub fn database(&self) -> &OpenBotDatabase {
         &self.database
+    }
+
+    /// Configures the default context window size used when a thread has no explicit window yet.
+    pub fn set_default_context_window(&self, context_window: u64) {
+        if context_window > 0 {
+            *self.default_context_window.lock() = context_window;
+        }
+    }
+
+    pub fn default_context_window(&self) -> u64 {
+        *self.default_context_window.lock()
+    }
+
+    /// Returns the effective context window for `thread_id`, preferring any thread-specific
+    /// window previously observed and falling back to [`Self::default_context_window`].
+    pub fn effective_context_window(&self, thread_id: &str) -> u64 {
+        self.budgets
+            .lock()
+            .get(thread_id)
+            .map(|b| b.context_window)
+            .filter(|&w| w > 1)
+            .unwrap_or_else(|| self.default_context_window())
+    }
+
+    /// Seeds the tracked token baseline for a thread (e.g., from persisted history on cold start)
+    /// without clearing `awaiting_usage` or overriding a fresher post-compaction budget.
+    pub fn sync_baseline_tokens(&self, thread_id: &str, baseline_tokens: u64, context_window: u64) {
+        let window = if context_window > 0 {
+            context_window
+        } else {
+            self.default_context_window()
+        };
+        let mut budgets = self.budgets.lock();
+        let entry = budgets
+            .entry(thread_id.to_string())
+            .or_insert_with(|| ThreadContextBudget::new(thread_id, window));
+        if entry.used_tokens == 0 && baseline_tokens > 0 && !entry.awaiting_usage {
+            entry.input_tokens = baseline_tokens;
+            entry.used_tokens = baseline_tokens;
+            entry.context_window = window;
+            entry.ratio = (baseline_tokens as f64) / (window.max(1) as f64);
+            entry.updated_at = now_rfc3339_millis();
+        }
     }
 
     /// Records observed token utilization for `thread_id` and marks auto-compaction
@@ -209,7 +254,7 @@ impl ContextCompactor {
         context_window: u64,
     ) -> ThreadContextBudget {
         let window = if context_window == 0 {
-            DEFAULT_CONTEXT_WINDOW
+            self.default_context_window()
         } else {
             context_window
         };
@@ -273,6 +318,7 @@ impl ContextCompactor {
         estimated_tokens: u64,
         context_window: u64,
     ) -> bool {
+        let default_window = self.default_context_window();
         let mut budgets = self.budgets.lock();
         let window = if context_window > 0 {
             context_window
@@ -281,7 +327,7 @@ impl ContextCompactor {
                 .get(thread_id)
                 .map(|b| b.context_window)
                 .filter(|&w| w > 1)
-                .unwrap_or(DEFAULT_CONTEXT_WINDOW)
+                .unwrap_or(default_window)
         };
         let budget = budgets
             .entry(thread_id.to_string())
@@ -295,13 +341,12 @@ impl ContextCompactor {
         if budget.pending {
             return true;
         }
+        let projected = budget.used_tokens.saturating_add(estimated_tokens);
         if let Some(last_compacted) = budget.last_compacted_tokens
-            && budget.used_tokens <= last_compacted
-            && estimated_tokens < minimum_growth(budget.context_window)
+            && projected < last_compacted.saturating_add(minimum_growth(budget.context_window))
         {
             return false;
         }
-        let projected = budget.used_tokens.saturating_add(estimated_tokens);
         let projected_ratio = (projected as f64) / (budget.context_window.max(1) as f64);
         if projected_ratio >= CONTEXT_COMPACTION_THRESHOLD {
             budget.pending = true;
@@ -501,16 +546,17 @@ impl ContextCompactor {
             thread_id: thread_id.to_string(),
         };
 
+        let default_window = self.default_context_window();
         let (tracked_used, context_window) = {
             let mut budgets = self.budgets.lock();
             let entry = budgets
                 .entry(thread_id.to_string())
-                .or_insert_with(|| ThreadContextBudget::new(thread_id, DEFAULT_CONTEXT_WINDOW));
+                .or_insert_with(|| ThreadContextBudget::new(thread_id, default_window));
             entry.status = CompactionStatus::Running;
             let window = if entry.context_window > 1 {
                 entry.context_window
             } else {
-                DEFAULT_CONTEXT_WINDOW
+                default_window
             };
             entry.context_window = window;
             (entry.used_tokens, window)
@@ -555,14 +601,7 @@ impl ContextCompactor {
 
         let summary_tokens = estimate_text_tokens(&summary_text);
         let retained_tokens = estimate_messages_tokens(&retained);
-        let raw_after = summary_tokens.saturating_add(retained_tokens);
-        let after_tokens = if before_tokens > 0 && raw_after >= before_tokens {
-            (before_tokens / 4)
-                .max(1)
-                .min(before_tokens.saturating_sub(1))
-        } else {
-            raw_after
-        };
+        let after_tokens = summary_tokens.saturating_add(retained_tokens);
         let ratio = (after_tokens as f64) / (context_window.max(1) as f64);
 
         let created_at = now_rfc3339_millis();
@@ -627,7 +666,10 @@ impl ContextCompactor {
             entry.status = CompactionStatus::Completed;
             entry.last_compacted_tokens = Some(before_tokens);
             entry.compaction_result_tokens = Some(after_tokens);
-            entry.awaiting_usage = false;
+            entry.awaiting_usage = true;
+            if reason == CompactionReason::Manual {
+                entry.ineffective_compactions = 0;
+            }
             entry.failed_compactions = 0;
             entry.updated_at = created_at.clone();
         }
@@ -656,7 +698,8 @@ impl ContextCompactor {
 
 fn minimum_growth(context_window: u64) -> u64 {
     let five_percent = context_window / 20;
-    five_percent.max(1_024)
+    let quarter = (context_window / 4).max(1);
+    five_percent.max(1_024).min(quarter)
 }
 
 pub fn estimate_text_tokens(text: &str) -> u64 {
@@ -694,8 +737,22 @@ fn build_compaction_summary(
         sections.push(format!("Prior summary: {}", clip_utf16(&prior_clean, 2_000)));
     }
     if !messages.is_empty() {
-        let mut lines = Vec::with_capacity(messages.len().min(24));
-        for msg in messages.iter().take(24) {
+        const MAX_SUMMARY_MESSAGES: usize = 24;
+        let (omitted_count, recent_slice) = if messages.len() > MAX_SUMMARY_MESSAGES {
+            let omitted = messages.len() - MAX_SUMMARY_MESSAGES;
+            (omitted, &messages[omitted..])
+        } else {
+            (0, messages)
+        };
+        if omitted_count > 0 {
+            sections.push(format!(
+                "Earlier compacted messages omitted: {omitted_count} (retained most recent {} of {} messages).",
+                recent_slice.len(),
+                messages.len()
+            ));
+        }
+        let mut lines = Vec::with_capacity(recent_slice.len());
+        for msg in recent_slice {
             let trimmed = msg.text.trim();
             if trimmed.is_empty() {
                 continue;

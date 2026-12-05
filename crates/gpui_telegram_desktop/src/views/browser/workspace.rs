@@ -33,6 +33,7 @@ use gpui::*;
 use gpui_telegram_agent::fabushi_bot::FabushiBotHost;
 use gpui_telegram_agent::hermes::browser_session::{
     BrowserAutomationEvent, BrowserAutomationSession, BrowserSessionRegistry,
+    OriginApprovalDecision,
 };
 use gpui_telegram_agent::hermes::toolsets::ToolsetId;
 use gpui_telegram_agent::hermes::HermesTurnRequest;
@@ -600,6 +601,14 @@ pub struct BrowserWorkspace {
     pub can_go_forward: bool,
     pub is_loading: bool,
     pub control_mode: BrowserControlMode,
+    pub pending_domain_approval: Option<crate::views::stage::cards::BrowserDomainApprovalCard>,
+    pub pending_domain_approval_guard: Option<crate::views::stage::cards::DomainApprovalPromptState>,
+    pub resolved_domain_approvals_queue: Vec<(
+        crate::views::stage::cards::BrowserDomainApprovalCard,
+        OriginApprovalDecision,
+    )>,
+    pub active_takeover_reason: Option<bot_browser::TakeoverReason>,
+    pub subagent_step_summary: Option<String>,
     pub last_error: Option<String>,
     pub status_banner: Option<String>,
     pub inspector_open: bool,
@@ -809,6 +818,11 @@ impl BrowserWorkspace {
             can_go_forward: false,
             is_loading: false,
             control_mode: BrowserControlMode::Idle,
+            pending_domain_approval: None,
+            pending_domain_approval_guard: None,
+            resolved_domain_approvals_queue: Vec::new(),
+            active_takeover_reason: None,
+            subagent_step_summary: None,
             last_error: None,
             status_banner: None,
             inspector_open: false,
@@ -845,6 +859,436 @@ impl BrowserWorkspace {
                 .unwrap_or_else(std::time::Instant::now),
             auto_opened_download_ids: std::collections::HashSet::new(),
         }
+    }
+
+    fn schedule_domain_approval_guard_unlock_timer(&self, aid: String, cx: &mut Context<Self>) {
+        let handle = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let (tx, rx) = oneshot::channel::<()>();
+            handle.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    bot_browser::engine::prompts::ACTIVATION_DELAY_MS + 25,
+                ))
+                .await;
+                let _ = tx.send(());
+            });
+            let _ = rx.await;
+            let _ = weak.update(app, |this, cx| {
+                if let Some(ref mut guard) = this.pending_domain_approval_guard {
+                    if guard.approval_id == aid && guard.tick(std::time::Instant::now()) {
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn drain_resolved_domain_approvals(
+        &mut self,
+    ) -> Vec<(
+        crate::views::stage::cards::BrowserDomainApprovalCard,
+        OriginApprovalDecision,
+    )> {
+        std::mem::take(&mut self.resolved_domain_approvals_queue)
+    }
+
+    pub fn set_pending_domain_approval(
+        &mut self,
+        card: crate::views::stage::cards::BrowserDomainApprovalCard,
+        cx: &mut Context<Self>,
+    ) {
+        let already_same = self
+            .pending_domain_approval
+            .as_ref()
+            .is_some_and(|existing| existing.approval_id == card.approval_id);
+        let aid = card.approval_id.clone();
+        self.pending_domain_approval = Some(card);
+        if !already_same || self.pending_domain_approval_guard.is_none() {
+            self.pending_domain_approval_guard = Some(
+                crate::views::stage::cards::DomainApprovalPromptState::arm(
+                    aid.clone(),
+                    std::time::Instant::now(),
+                ),
+            );
+            self.schedule_domain_approval_guard_unlock_timer(aid, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_pending_domain_approval(
+        &mut self,
+        approval_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let should_clear = match approval_id {
+            Some(aid) => self
+                .pending_domain_approval
+                .as_ref()
+                .is_some_and(|cur| cur.approval_id == aid),
+            None => self.pending_domain_approval.is_some(),
+        };
+        if should_clear {
+            self.pending_domain_approval = None;
+            self.pending_domain_approval_guard = None;
+            cx.notify();
+        }
+    }
+
+    pub fn set_active_takeover_reason(
+        &mut self,
+        reason: Option<bot_browser::TakeoverReason>,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_takeover_reason = reason;
+        cx.notify();
+    }
+
+    pub fn set_subagent_step_summary(&mut self, summary: Option<String>, cx: &mut Context<Self>) {
+        self.subagent_step_summary = summary;
+        cx.notify();
+    }
+
+    pub fn resolve_pending_domain_approval_from_bar(
+        &mut self,
+        decision: OriginApprovalDecision,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(card) = self.pending_domain_approval.clone() else {
+            return Ok(());
+        };
+        let now = std::time::Instant::now();
+        // Fail-closed: if the 500ms InputGuard is missing, arm a fresh guard now and reject click.
+        let resolved_decision = if let Some(ref mut guard) = self.pending_domain_approval_guard {
+            guard.try_resolve(decision, now)?
+        } else {
+            let mut fresh = crate::views::stage::cards::DomainApprovalPromptState::arm(
+                &card.approval_id,
+                now,
+            );
+            let err = fresh.try_resolve(decision, now);
+            self.pending_domain_approval_guard = Some(fresh);
+            self.schedule_domain_approval_guard_unlock_timer(card.approval_id.clone(), cx);
+            cx.notify();
+            return err.map(|_| ());
+        };
+        let Some(host) = self.effective_local_fabushi() else {
+            return Err("本地 Fabushi 代理未就绪".to_string());
+        };
+        host.resolve_browser_origin_approval(&card.approval_id, resolved_decision.clone())?;
+        self.pending_domain_approval = None;
+        self.pending_domain_approval_guard = None;
+        self.resolved_domain_approvals_queue
+            .push((card, resolved_decision));
+        cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+        cx.notify();
+        Ok(())
+    }
+
+    fn render_subagent_top_banners(
+        &self,
+        ob: &crate::theme::openbot_palette::OpenBotPalette,
+        is_zh: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let has_apr = self.pending_domain_approval.is_some();
+        let has_takeover = self.active_takeover_reason.is_some();
+        if !has_apr && !has_takeover {
+            return None;
+        }
+        let mut container = div()
+            .id("fabushi-bw-subagent-top-banners")
+            .w_full()
+            .flex_shrink_0()
+            .px(px(12.0))
+            .py(px(8.0))
+            .bg(ob.bg_surface())
+            .border_b_1()
+            .border_color(ob.border_hairline())
+            .flex()
+            .flex_col()
+            .gap(px(8.0));
+
+        if let Some(ref apr) = self.pending_domain_approval {
+            let disp = apr.display_info();
+            // Fail-closed: missing InputGuard keeps top-bar action buttons locked.
+            let unlocked = self
+                .pending_domain_approval_guard
+                .as_ref()
+                .map(|g| g.is_unlocked(std::time::Instant::now()))
+                .unwrap_or(false);
+            let accent_hex = if disp.has_spoof_warning {
+                0xEF4444
+            } else {
+                0x3B82F6
+            };
+
+            let mut allow_once = div()
+                .id("fabushi-bw-domain-allow-once")
+                .h(px(26.0))
+                .px(px(10.0))
+                .rounded(px(7.0))
+                .bg(ob.bg_control())
+                .border_1()
+                .border_color(ob.border_strong_hairline())
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ob.text_primary())
+                .child(if is_zh { "本次允许" } else { "Allow Once" });
+
+            let mut allow_always = div()
+                .id("fabushi-bw-domain-allow-always")
+                .h(px(26.0))
+                .px(px(10.0))
+                .rounded(px(7.0))
+                .bg(ob.accent())
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0xFFFFFF))
+                .child(if is_zh {
+                    "永久加入白名单"
+                } else {
+                    "Allow Always"
+                });
+
+            let mut deny_btn = div()
+                .id("fabushi-bw-domain-deny")
+                .h(px(26.0))
+                .px(px(10.0))
+                .rounded(px(7.0))
+                .bg(TdesktopThemePalette::rgba_with_alpha(0xEF4444, 0.14))
+                .border_1()
+                .border_color(TdesktopThemePalette::rgba_with_alpha(0xEF4444, 0.42))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(0xEF4444))
+                .child(if is_zh { "拒绝" } else { "Deny" });
+
+            if unlocked {
+                allow_once = allow_once
+                    .cursor_pointer()
+                    .hover(|s| s.bg(ob.bg_control_hover()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            let _ = this.resolve_pending_domain_approval_from_bar(
+                                OriginApprovalDecision::AllowOnce,
+                                cx,
+                            );
+                        }),
+                    );
+                allow_always = allow_always
+                    .cursor_pointer()
+                    .hover(|s| s.bg(ob.accent_hover()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            let _ = this.resolve_pending_domain_approval_from_bar(
+                                OriginApprovalDecision::AllowAlways,
+                                cx,
+                            );
+                        }),
+                    );
+                deny_btn = deny_btn
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.85))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            let _ = this.resolve_pending_domain_approval_from_bar(
+                                OriginApprovalDecision::Deny { note: None },
+                                cx,
+                            );
+                        }),
+                    );
+            } else {
+                allow_once = allow_once.opacity(0.45);
+                allow_always = allow_always.opacity(0.45);
+                deny_btn = deny_btn.opacity(0.45);
+            }
+
+            let mut apr_bar = div()
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(ob.bg_control())
+                .border_1()
+                .border_color(rgb(accent_hex))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(TdesktopThemePalette::rgba_with_alpha(accent_hex, 0.16))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(accent_hex))
+                                        .child(if is_zh { "域名授权" } else { "Domain Approval" }),
+                                )
+                                .when(!disp.host_prefix.is_empty(), |r| {
+                                    r.child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(ob.text_muted())
+                                            .child(disp.host_prefix.clone()),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(accent_hex))
+                                        .child(disp.registrable.clone()),
+                                )
+                                .when(!disp.host_suffix.is_empty(), |r| {
+                                    r.child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(ob.text_secondary())
+                                            .child(disp.host_suffix.clone()),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(deny_btn)
+                                .child(allow_once)
+                                .child(allow_always),
+                        ),
+                );
+            if let Some(warn) = disp.warning_text {
+                apr_bar = apr_bar.child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xEF4444))
+                        .child(format!("{warn}（Punycode: {}）", disp.punycode_host)),
+                );
+            }
+            container = container.child(apr_bar);
+        }
+
+        if let Some(ref reason) = self.active_takeover_reason {
+            let spec = crate::views::stage::cards::takeover_banner_spec(reason, is_zh);
+            container = container.child(
+                div()
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(TdesktopThemePalette::rgba_with_alpha(spec.accent_rgb, 0.12))
+                    .border_1()
+                    .border_color(rgb(spec.accent_rgb))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(1.5))
+                                            .rounded_full()
+                                            .bg(TdesktopThemePalette::rgba_with_alpha(
+                                                spec.accent_rgb,
+                                                0.22,
+                                            ))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(spec.accent_rgb))
+                                            .child(spec.badge_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ob.text_primary())
+                                            .truncate()
+                                            .child(spec.title),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(ob.text_secondary())
+                                    .child(spec.guidance),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("fabushi-bw-takeover-resume")
+                            .flex_shrink_0()
+                            .h(px(28.0))
+                            .px(px(11.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(spec.accent_rgb))
+                            .hover(|s| s.opacity(0.9))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.active_takeover_reason = None;
+                                    this.user_resume_ai(cx);
+                                }),
+                            )
+                            .child(if is_zh {
+                                "我已完成 / 继续执行"
+                            } else {
+                                "I'm done / Resume"
+                            }),
+                    ),
+            );
+        }
+
+        Some(container.into_any_element())
     }
 
     pub fn cef_host(&self) -> &Arc<CefEngineHost> {
@@ -1827,7 +2271,7 @@ impl BrowserWorkspace {
                 session_id,
                 reason,
                 paused_at_step,
-                ..
+                takeover_reason,
             } => {
                 let is_active_tab = self.active_session_id == session_id
                     && self
@@ -1835,6 +2279,9 @@ impl BrowserWorkspace {
                         .active_tab_id
                         .as_deref()
                         .map_or(true, |aid| aid == session_id);
+                if let Some(tr) = takeover_reason {
+                    self.active_takeover_reason = Some(tr);
+                }
                 if is_active_tab {
                     self.control_mode = BrowserControlMode::WaitingForTakeover {
                         reason: reason.clone(),
@@ -1869,6 +2316,12 @@ impl BrowserWorkspace {
                         .as_deref()
                         .map_or(true, |aid| aid == session_id);
                 if is_active_tab {
+                    if matches!(
+                        mode,
+                        BrowserControlMode::AiControlling { .. } | BrowserControlMode::Idle
+                    ) {
+                        self.active_takeover_reason = None;
+                    }
                     self.control_mode = mode.clone();
                     self.sync_cdp_surface_interactivity(cx);
                     if let Some(ref surface) = self.cdp_surface {
@@ -2011,6 +2464,27 @@ impl BrowserWorkspace {
                 );
                 self.store.selected_draft_app = Some(app.clone());
                 self.recorder.upsert_script(app);
+            }
+            BrowserAutomationEvent::DomainApprovalRequested {
+                approval_id,
+                subagent_session_id,
+                session_id,
+                origin,
+                host,
+                is_loopback,
+                display_warning,
+            } => {
+                let card = crate::views::stage::cards::BrowserDomainApprovalCard::new(
+                    approval_id,
+                    subagent_session_id,
+                    session_id,
+                    origin,
+                    host,
+                    is_loopback,
+                    display_warning,
+                );
+                self.set_pending_domain_approval(card, cx);
+                cx.emit(BrowserWorkspaceEvent::TabsUpdated);
             }
         }
     }
@@ -3051,8 +3525,8 @@ impl BrowserWorkspace {
             self.status_banner = Some(
                 tr_str(
                     &self.language_id,
-                    "当前环境不支持原生 WKWebView，已保持 OpenCode CEF 156 引擎模式。",
-                    "Native WKWebView unavailable in headless/non-macOS env; staying on OpenCode CEF 156.",
+                    "当前环境不支持原生 WKWebView，已保持 Fabushi Browser Engine 引擎模式。",
+                    "Native WKWebView unavailable in headless/non-macOS env; staying on Fabushi Browser Engine.",
                 )
                 .to_string(),
             );
@@ -6094,7 +6568,7 @@ impl BrowserWorkspace {
             }
             DesignHandoffTarget::OrcaBot { .. } => {
                 self.design_mode.last_status =
-                    Some("Design capture dispatched to Orca Bot".to_string());
+                    Some("Design capture dispatched to Fabushi Agent".to_string());
             }
             DesignHandoffTarget::ActiveChat => {
                 self.design_mode.last_status =
@@ -6383,8 +6857,24 @@ impl Render for BrowserWorkspace {
                 .into_any_element()
         };
 
+        let subagent_banners = self.render_subagent_top_banners(&ob, is_zh, cx);
+        let viewport_with_banners: AnyElement = if let Some(banners) = subagent_banners {
+            div()
+                .flex_1()
+                .size_full()
+                .min_h(px(0.0))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(banners)
+                .child(viewport_element)
+                .into_any_element()
+        } else {
+            viewport_element
+        };
+
         self.render_openbot_full_view(
-            viewport_element,
+            viewport_with_banners,
             inspector_body,
             !is_live_native_wkwebview,
             cx,

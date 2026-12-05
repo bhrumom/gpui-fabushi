@@ -351,12 +351,13 @@ pub use orchestration_engine::{
     CheckMailboxRequest, CompleteWorkerOutcome, CompleteWorkerRequest, CreateGateRequest,
     CreateRunRequest, CreateTaskRequest, DecisionGateKind, DecisionGatePayload,
     DecisionGateRecord, DeliveryWithMessage, DispatchContextRecord, DispatchFederatedRequest,
-    FederatedDispatchRecord, FederationRelayDirection, FederationRelayItem,
-    FollowUpReopenOutcome, LivenessReportOutcome, ORCHESTRATION_SCHEMA_VERSION, ObservationFact,
-    OrchestrationEngine, OrchestrationQuestion, OrchestrationRunRecord, OrchestrationRunStatus,
-    OrchestrationWakeEvent, PeerMailConversation, PeerMailMessage, PeerRunRecord,
-    RemoteDispatchAttachment, RemoteQuestionRecord, ResolveGateAction, SendMessageOutcome,
-    SendMessageRequest, SendPeerMailRequest, StartWorkerRequest, StartWorkerResult,
+    FabushiHarnessWorkerExecutor, FederatedDispatchRecord, FederationRelayDirection,
+    FederationRelayItem, FollowUpReopenOutcome, LivenessReportOutcome,
+    ORCHESTRATION_SCHEMA_VERSION, ObservationFact, OrchestrationEngine, OrchestrationQuestion,
+    OrchestrationRunRecord, OrchestrationRunStatus, OrchestrationWakeEvent, PeerMailConversation,
+    PeerMailMessage, PeerRunRecord, RemoteDispatchAttachment, RemoteQuestionRecord,
+    ResolveGateAction, SendMessageOutcome, SendMessageRequest, SendPeerMailRequest,
+    StartWorkerRequest, StartWorkerResult, WorkerDispatchExecutionOutcome, WorkerDispatchExecutor,
     WorkerTerminalArchive, WorkerTerminalResource, parse_mailbox_target,
 };
 pub use accounts_usage::{
@@ -385,16 +386,17 @@ pub use pty_multiplex::{
 };
 pub use worktree_manager::{
     CleanupWorktreeOutcome, CleanupWorktreeRequest, CreateWorktreeRequest,
-    DEFAULT_FIRST_WORK_RENAME_BACKOFF_MS, DiskUsageEntry, DiskUsageReport, ExecutedScriptStep,
-    FirstWorkRenameContext, FirstWorkRenameOutcome, FirstWorkRenameSkipReason,
-    MAX_FIRST_WORK_RENAME_BACKOFF_MS, OrcaYamlExecutionReport, OrcaYamlRunRequest,
-    OrcaYamlRunnerPlan, OrcaYamlScriptPhase, PlannedScriptStep, ProjectGroup,
+    DEFAULT_FIRST_WORK_RENAME_BACKOFF_MS, DEFAULT_ORCA_YAML_STEP_TIMEOUT, DiskUsageEntry,
+    DiskUsageReport, ExecutedScriptStep, FirstWorkRenameContext, FirstWorkRenameOutcome,
+    FirstWorkRenameSkipReason, MAX_FIRST_WORK_RENAME_BACKOFF_MS, OrcaYamlExecutionReport,
+    OrcaYamlRunRequest, OrcaYamlRunnerPlan, OrcaYamlScriptPhase, PlannedScriptStep, ProjectGroup,
     RemovalLedgerState, RemovalRecoveryReport, ScriptOverrideMode, ScriptPlatform,
     SharedDirectoryLinkResult, SparseCheckoutPreset, TrustedFloatingCwd,
     WorktreeIncludeCopyOptions, WorktreeIncludeCopyReport, WorktreeManager, WorktreeRecord,
     WorktreeRemovalEntry, WorkspaceStatus, execute_orca_yaml_scripts,
-    execute_worktree_include_copy, is_creature_branch_name, link_shared_directories,
-    parse_orca_yaml_text, plan_orca_yaml_scripts, slugify_semantic_branch,
+    execute_orca_yaml_scripts_with_timeout, execute_worktree_include_copy,
+    is_creature_branch_name, link_shared_directories, parse_orca_yaml_text,
+    plan_orca_yaml_scripts, sanitize_setup_script_env, slugify_semantic_branch,
 };
 pub use diff_review::{
     AttributionExport, CommitPrDraft, CommitPrDraftRequest, DiffFileChange, HubTaskRecord,
@@ -413,25 +415,29 @@ pub use plugin_host::{
     validate_plugin_manifest_and_contributions,
 };
 pub use profile_state::{
-    AtomicSnapshotWriter, DirtyDomainMutation, InMemoryKeyringProvider, KeyringMasterKeyProvider,
-    KeyringState, PROFILE_STATE_SCHEMA_VERSION, PersistedSecretEnvelope, ProfileStateAuthority,
+    AtomicSnapshotWriter, DEFAULT_KEYRING_ACCOUNT_PREFIX, DEFAULT_KEYRING_SERVICE_ID,
+    DirtyDomainMutation, FileKeyringMasterKeyProvider, InMemoryKeyringProvider,
+    KeyringMasterKeyProvider, KeyringState, OsKeyringMasterKeyProvider,
+    PROFILE_STATE_SCHEMA_VERSION, PersistedSecretEnvelope, ProfileStateAuthority,
     ProfileStateAutomationRun, ProfileStateDocument, ProfileStateDocumentPart,
     ProtectedSecretPersistence, SecretPersistenceOutcome, StagedAsyncSnapshot,
     open_versioned_cache_db,
 };
 pub use rpc_dispatcher::{
+    BrowserBridgeNavOutcome, BrowserBridgeSnapshot, BrowserRuntimeBridge,
     DEFAULT_RPC_DEDUP_CAPACITY, E2eeHandshakeInitRequest, E2eeHandshakeServerResponse,
     E2eeV2SessionManager, RpcSubsystemHandles, UnifiedRpcDispatcher,
 };
 pub use system_services::{
-    ArtifactKind, ArtifactPublicView, AxDiffOp, AxNode, AxTreeDiffEntry, AxTreeDiffReport,
-    BASE_SNAPSHOT_CONTAMINATION_FILES, CappedAxTree, ComputerUseService, EMULATOR_AX_MAX_NODES,
-    EphemeralVmService, HangBreadcrumb, MobileEmulatorService, PublishArtifactRequest,
-    STT_GPU_FAILURE_MARKER_FILE, ShareableArtifactStore, SleepAwareHangWatchdog, StallSeverity,
-    SttBackendMode, SttDictationService, SttStatus, VmDoctorReport, VmLifecycleOp, VmRecipePlan,
-    WaitCondition, WaitProbeSnapshot, WatchdogStatus, WatchdogThresholds, WatchdogTickOutcome,
-    bp_to_norm_float, cap_emulator_ax_tree, cleanup_dictation_text, compute_ax_tree_diff,
-    flatten_ax_tree_value, norm_float_to_bp, redact_stdin_secret_args,
+    AppAxStateReport, ArtifactKind, ArtifactPublicView, AxDiffOp, AxNode, AxTreeDiffEntry,
+    AxTreeDiffReport, BASE_SNAPSHOT_CONTAMINATION_FILES, CappedAxTree, ComputerUseAxBridge,
+    ComputerUseService, EMULATOR_AX_MAX_NODES, EphemeralVmService, HangBreadcrumb,
+    MobileEmulatorService, PublishArtifactRequest, STT_GPU_FAILURE_MARKER_FILE,
+    ShareableArtifactStore, SleepAwareHangWatchdog, StallSeverity, SttBackendMode,
+    SttDictationService, SttStatus, VmDoctorReport, VmLifecycleOp, VmRecipePlan, WaitCondition,
+    WaitProbeSnapshot, WatchdogStatus, WatchdogThresholds, WatchdogTickOutcome, bp_to_norm_float,
+    cap_emulator_ax_tree, cleanup_dictation_text, compute_ax_tree_diff, flatten_ax_tree_value,
+    norm_float_to_bp, redact_stdin_secret_args,
 };
 pub use vault_search::{
     AiVaultSearchEngine, VAULT_SCHEMA_VERSION, VaultIndexFileReport, VaultMessageInput,

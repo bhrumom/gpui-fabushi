@@ -308,10 +308,29 @@ pub fn redact_stdin_secret_args(args: &[String]) -> Vec<String> {
     out
 }
 
+/// Host accessibility-tree bridge supplying live OS AX snapshots when connected.
+pub trait ComputerUseAxBridge: Send + Sync {
+    fn capture_app_ax_nodes(&self, app: &str) -> std::result::Result<Vec<AxNode>, String>;
+}
+
+/// Structured result of querying an application's live accessibility tree.
+/// When no real AX bridge is attached and no live nodes were injected, `available == false`
+/// and `nodes` is empty (NEVER fabricates hardcoded placeholder nodes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppAxStateReport {
+    pub app: String,
+    pub available: bool,
+    pub bridge_attached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+    pub nodes: Vec<AxNode>,
+}
+
 /// Safe Computer Use coordinator (`Send + Sync`).
 pub struct ComputerUseService {
     policy: RwLock<ComputerUsePolicy>,
     app_trees: RwLock<BTreeMap<String, Vec<AxNode>>>,
+    ax_bridge: RwLock<Option<Arc<dyn ComputerUseAxBridge>>>,
     audit_entries: Mutex<Vec<serde_json::Value>>,
 }
 
@@ -323,37 +342,28 @@ impl Default for ComputerUseService {
 
 impl fmt::Debug for ComputerUseService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ComputerUseService").finish()
+        f.debug_struct("ComputerUseService")
+            .field("ax_bridge_attached", &self.ax_bridge.read().is_some())
+            .finish()
     }
 }
 
-fn default_app_ax_nodes(app: &str) -> Vec<AxNode> {
-    vec![
-        AxNode {
-            node_id: "root".to_string(),
-            role: "window".to_string(),
-            label: app.to_string(),
-            value: None,
-            enabled: true,
-            bounds_bp: Some((0, 0, 10_000, 10_000)),
-        },
-        AxNode {
-            node_id: "@e1".to_string(),
-            role: "button".to_string(),
-            label: "Submit".to_string(),
-            value: None,
-            enabled: true,
-            bounds_bp: Some((7_500, 8_800, 2_000, 700)),
-        },
-        AxNode {
-            node_id: "@e2".to_string(),
-            role: "textbox".to_string(),
-            label: "Input".to_string(),
-            value: Some(String::new()),
-            enabled: true,
-            bounds_bp: Some((500, 8_800, 6_500, 700)),
-        },
-    ]
+fn filter_ax_nodes_by_query(nodes: Vec<AxNode>, query: Option<&str>) -> Vec<AxNode> {
+    let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) else {
+        return nodes;
+    };
+    let q_lc = q.to_ascii_lowercase();
+    nodes
+        .into_iter()
+        .filter(|n| {
+            n.label.to_ascii_lowercase().contains(&q_lc)
+                || n.node_id.to_ascii_lowercase().contains(&q_lc)
+                || n.role.to_ascii_lowercase().contains(&q_lc)
+                || n.value
+                    .as_deref()
+                    .is_some_and(|v| v.to_ascii_lowercase().contains(&q_lc))
+        })
+        .collect()
 }
 
 impl ComputerUseService {
@@ -361,6 +371,7 @@ impl ComputerUseService {
         Self {
             policy: RwLock::new(policy),
             app_trees: RwLock::new(BTreeMap::new()),
+            ax_bridge: RwLock::new(None),
             audit_entries: Mutex::new(Vec::new()),
         }
     }
@@ -377,33 +388,97 @@ impl ComputerUseService {
         self.policy.write().approved_targets.insert(target_id.into());
     }
 
-    /// Queries the observed AX tree for `app` (seeding standard window/controls when newly
-    /// queried) and filters by optional substring `query`.
-    pub fn get_app_state(&self, app: &str, query: Option<&str>) -> Vec<AxNode> {
+    /// Attaches a real OS accessibility bridge used to capture live app AX trees.
+    pub fn attach_ax_bridge(&self, bridge: Arc<dyn ComputerUseAxBridge>) {
+        *self.ax_bridge.write() = Some(bridge);
+    }
+
+    /// Returns `true` when a live OS accessibility bridge is attached.
+    pub fn has_ax_bridge(&self) -> bool {
+        self.ax_bridge.read().is_some()
+    }
+
+    /// Injects genuinely observed accessibility nodes for `app`.
+    pub fn update_app_state(&self, app: impl Into<String>, nodes: Vec<AxNode>) {
+        let key = app.into().trim().to_string();
+        if !key.is_empty() {
+            self.app_trees.write().insert(key, nodes);
+        }
+    }
+
+    /// Queries the accessibility tree for `app` using a live attached bridge or previously
+    /// injected real nodes. Returns a structured `available = false` report when neither
+    /// exists (NEVER fabricates hardcoded placeholder nodes).
+    pub fn query_app_state(&self, app: &str, query: Option<&str>) -> AppAxStateReport {
         let key = app.trim().to_string();
-        let all = {
-            let mut map = self.app_trees.write();
-            map.entry(key.clone())
-                .or_insert_with(|| default_app_ax_nodes(&key))
-                .clone()
+        let bridge_opt = self.ax_bridge.read().clone();
+
+        if let Some(bridge) = bridge_opt {
+            match bridge.capture_app_ax_nodes(&key) {
+                Ok(live_nodes) => {
+                    self.app_trees.write().insert(key.clone(), live_nodes.clone());
+                    return AppAxStateReport {
+                        app: key,
+                        available: true,
+                        bridge_attached: true,
+                        unavailable_reason: None,
+                        nodes: filter_ax_nodes_by_query(live_nodes, query),
+                    };
+                }
+                Err(reason) => {
+                    return AppAxStateReport {
+                        app: key,
+                        available: false,
+                        bridge_attached: true,
+                        unavailable_reason: Some(format!("accessibility bridge error: {reason}")),
+                        nodes: Vec::new(),
+                    };
+                }
+            }
+        }
+
+        let stored = {
+            let map = self.app_trees.read();
+            map.get(&key).cloned()
         };
-        let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) else {
-            return all;
-        };
-        let q_lc = q.to_ascii_lowercase();
-        let filtered: Vec<AxNode> = all
-            .iter()
-            .filter(|n| {
-                n.label.to_ascii_lowercase().contains(&q_lc)
-                    || n.node_id.to_ascii_lowercase().contains(&q_lc)
-                    || n.role.to_ascii_lowercase().contains(&q_lc)
-                    || n.value
-                        .as_deref()
-                        .is_some_and(|v| v.to_ascii_lowercase().contains(&q_lc))
-            })
-            .cloned()
-            .collect();
-        if filtered.is_empty() { all } else { filtered }
+        match stored {
+            Some(nodes) => AppAxStateReport {
+                app: key,
+                available: true,
+                bridge_attached: false,
+                unavailable_reason: None,
+                nodes: filter_ax_nodes_by_query(nodes, query),
+            },
+            None => AppAxStateReport {
+                app: key.clone(),
+                available: false,
+                bridge_attached: false,
+                unavailable_reason: Some(format!(
+                    "accessibility bridge unavailable for app '{key}': no live OS AX bridge attached and no real AX nodes injected"
+                )),
+                nodes: Vec::new(),
+            },
+        }
+    }
+
+    /// Fail-closed variant of [`Self::query_app_state`] returning an error when no live bridge
+    /// or real injected AX tree is available.
+    pub fn try_get_app_state(&self, app: &str, query: Option<&str>) -> Result<Vec<AxNode>> {
+        let report = self.query_app_state(app, query);
+        if !report.available {
+            return Err(OrcaIdeRuntimeError::not_found(
+                report
+                    .unavailable_reason
+                    .unwrap_or_else(|| "accessibility bridge unavailable".to_string()),
+            ));
+        }
+        Ok(report.nodes)
+    }
+
+    /// Queries the observed AX tree for `app` and filters by optional substring `query`.
+    /// Returns an empty `Vec` when no live bridge is attached and no real nodes were injected.
+    pub fn get_app_state(&self, app: &str, query: Option<&str>) -> Vec<AxNode> {
+        self.query_app_state(app, query).nodes
     }
 
     /// Computes compact AX tree diff between `before` and `after` (supporting both nested
@@ -436,15 +511,16 @@ impl ComputerUseService {
         report
     }
 
-    /// Builds a [`WaitProbeSnapshot`] from the currently observed AX tree for `app`.
+    /// Builds a [`WaitProbeSnapshot`] strictly from live bridge / injected AX nodes for `app`.
+    /// Never synthesizes hardcoded placeholder nodes when no AX data is available.
     pub fn observed_snapshot(&self, app: &str) -> WaitProbeSnapshot {
         let key = app.trim();
-        let nodes = {
+        let report = self.query_app_state(key, None);
+        let nodes = if report.available {
+            report.nodes
+        } else {
             let map = self.app_trees.read();
-            map.get(key)
-                .or_else(|| map.get("default"))
-                .cloned()
-                .unwrap_or_else(|| default_app_ax_nodes(key))
+            map.get("default").cloned().unwrap_or_default()
         };
         let visible_text = nodes
             .iter()
@@ -1801,5 +1877,71 @@ mod tests {
             })
         ));
         assert_eq!(wd.status().critical_count, 1);
+    }
+
+    fn test_fixture_ax_nodes(app: &str) -> Vec<AxNode> {
+        vec![
+            AxNode {
+                node_id: "win-0".to_string(),
+                role: "window".to_string(),
+                label: app.to_string(),
+                value: None,
+                enabled: true,
+                bounds_bp: Some((0, 0, 10_000, 10_000)),
+            },
+            AxNode {
+                node_id: "btn-save".to_string(),
+                role: "button".to_string(),
+                label: "Save Changes".to_string(),
+                value: None,
+                enabled: true,
+                bounds_bp: Some((7_000, 8_500, 1_800, 600)),
+            },
+        ]
+    }
+
+    struct MockAxBridge {
+        nodes: Vec<AxNode>,
+    }
+
+    impl ComputerUseAxBridge for MockAxBridge {
+        fn capture_app_ax_nodes(&self, _app: &str) -> std::result::Result<Vec<AxNode>, String> {
+            Ok(self.nodes.clone())
+        }
+    }
+
+    #[test]
+    fn computer_use_never_fabricates_hardcoded_ax_nodes_and_accepts_injected_or_bridged_trees() {
+        let svc = ComputerUseService::default();
+
+        // 1. Without a bridge or injected nodes: structured unavailable, empty nodes (no @e1/@e2!).
+        let unavailable = svc.query_app_state("Fabushi", Some("Submit"));
+        assert!(!unavailable.available);
+        assert!(!unavailable.bridge_attached);
+        assert!(unavailable.unavailable_reason.is_some());
+        assert!(unavailable.nodes.is_empty());
+        assert!(svc.get_app_state("Fabushi", None).is_empty());
+        assert!(svc.try_get_app_state("Fabushi", None).is_err());
+        assert!(svc.observed_snapshot("Fabushi").nodes.is_empty());
+
+        // 2. Explicitly injected real nodes are returned and accurately filtered by query.
+        svc.update_app_state("Fabushi", test_fixture_ax_nodes("Fabushi"));
+        let injected = svc.query_app_state("Fabushi", Some("Save"));
+        assert!(injected.available);
+        assert_eq!(injected.nodes.len(), 1);
+        assert_eq!(injected.nodes[0].node_id, "btn-save");
+        // Non-matching query returns empty instead of falling back to all nodes.
+        assert!(svc.get_app_state("Fabushi", Some("nonexistent-xyz")).is_empty());
+
+        // 3. Attached live bridge supplies authoritative nodes for any app.
+        svc.attach_ax_bridge(Arc::new(MockAxBridge {
+            nodes: test_fixture_ax_nodes("LiveApp"),
+        }));
+        assert!(svc.has_ax_bridge());
+        let bridged = svc.query_app_state("LiveApp", None);
+        assert!(bridged.available);
+        assert!(bridged.bridge_attached);
+        assert_eq!(bridged.nodes.len(), 2);
+        assert_eq!(svc.try_get_app_state("LiveApp", Some("Save")).unwrap().len(), 1);
     }
 }

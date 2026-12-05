@@ -1,0 +1,1306 @@
+//! Stateful, privilege-locked browser subagent orchestrator and transport boundary.
+//!
+//! Architecture:
+//! - Main agent delegates web workflows through the high-level `browser_subagent` /
+//!   `browser_subagent_close` tools.
+//! - Each `bsub_<uuid>` session binds a persistent Hermes sub-session history, a fixed browser
+//!   tab session (`browser_session_id`), a role-segregated [`SessionSandbox`], a host-owned
+//!   [`HostFactsCollector`], and per-session `AllowOnce` origin approvals.
+//! - Subagent turns execute inside an immutable [`LockedToolPolicy::for_browser_subagent`] and
+//!   isolated [`SecurityEngine::for_browser_subagent`] (`ApprovalMode::Strict`, `references/`
+//!   read-only, `uploads/` explicitly denied).
+//! - Idle sessions hold zero running LLM tasks (zero token consumption) and are reaped after
+//!   `idle_ttl` unless pinned by active execution, human takeover, or pending domain approval.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock, Weak};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use bot_browser::{
+    BrowserControlMode, BrowserHostFacts, HostFactsCollector, NormalizedOrigin, SessionSandbox,
+};
+use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use super::browser_session::BrowserSessionRegistry;
+use super::context::build_browser_subagent_tier1_prompt;
+use super::security::SecurityEngine;
+use super::toolsets::{HermesToolArtifact, LockedToolPolicy};
+use super::{HermesEngine, HermesEngineInner, HermesEvent, HermesTurnRequest};
+
+pub const DEFAULT_BROWSER_SUBAGENT_MAX_ITERATIONS: usize = 24;
+pub const MAX_BROWSER_SUBAGENT_MAX_ITERATIONS: usize = 60;
+pub const DEFAULT_BROWSER_SUBAGENT_IDLE_TTL_SECS: u64 = 900;
+
+/// Completion status of a single `browser_subagent` delegation round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserSubagentStatus {
+    Completed,
+    NeedsUserInput,
+    Blocked,
+    MaxStepsReached,
+    Failed,
+}
+
+/// Request envelope crossing the main-agent -> browser-subagent boundary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserSubagentRequest {
+    pub task: String,
+    /// When `None`, allocates a new `bsub_<uuid>` session and dedicated tab.
+    /// When `Some(id)`, resumes the existing subagent conversation and bound browser tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_session_id: Option<String>,
+    /// Optional initial URL (always enforced by host origin policy and SSRF checks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_url: Option<String>,
+    /// Host-authorized upload filenames (or source paths) to project into `uploads/`.
+    #[serde(default)]
+    pub staged_uploads: Vec<String>,
+    /// Host-authorized read-only reference filenames (or source paths) to project into `references/`.
+    #[serde(default)]
+    pub reference_files: Vec<String>,
+    /// Per-call iteration cap (defaults to `browser_subagent_max_iterations`, clamped to 1..=60).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_iterations: Option<usize>,
+    /// If true, closes the session and cleans up its temporary sandbox immediately after the turn.
+    #[serde(default)]
+    pub close_after_turn: bool,
+}
+
+/// Dual-channel response returned by a browser subagent transport:
+/// - `untrusted_summary` is prose from the subagent LLM and MUST be dynamically fenced before
+///   entering the main agent's context.
+/// - `host_facts` is collected directly by the host browser layer and injected out-of-band.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserSubagentResponse {
+    pub subagent_session_id: String,
+    pub browser_session_id: String,
+    pub status: BrowserSubagentStatus,
+    pub untrusted_summary: String,
+    pub host_facts: BrowserHostFacts,
+    pub iterations_used: usize,
+    #[serde(default)]
+    pub artifacts: Vec<HermesToolArtifact>,
+}
+
+/// Host call metadata passed alongside a [`BrowserSubagentRequest`].
+#[derive(Clone)]
+pub struct BrowserSubagentCallContext {
+    pub parent_session_id: String,
+    pub chat_id: Option<i64>,
+    pub bot_id: Option<String>,
+    pub user_id: Option<String>,
+    pub workspace_root: PathBuf,
+    pub active_model: Option<String>,
+    pub caller_depth: usize,
+    pub cancellation: Arc<AtomicBool>,
+    pub parent_event_tx: Option<mpsc::Sender<HermesEvent>>,
+    /// Parent session's `SecurityEngine` used to enforce `TirPolicy` before projecting any
+    /// host file into the subagent sandbox. When `None`, a strict workspace-confined
+    /// `SecurityEngine::new(&workspace_root)` is constructed as a fail-closed fallback.
+    pub parent_security: Option<Arc<RwLock<SecurityEngine>>>,
+}
+
+/// In-process runtime binding attached to a browser subagent's `HermesTurnRequest` (`#[serde(skip)]`).
+#[derive(Clone)]
+pub struct BrowserSubagentRuntimeBinding {
+    pub subagent_session_id: String,
+    pub browser_session_id: String,
+    pub sandbox: Arc<SessionSandbox>,
+    pub host_facts: Arc<HostFactsCollector>,
+    pub session_allowed_origins: Arc<RwLock<HashSet<String>>>,
+    pub parent_event_tx: Option<mpsc::Sender<HermesEvent>>,
+}
+
+impl std::fmt::Debug for BrowserSubagentRuntimeBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserSubagentRuntimeBinding")
+            .field("subagent_session_id", &self.subagent_session_id)
+            .field("browser_session_id", &self.browser_session_id)
+            .field("sandbox_root", &self.sandbox.root_dir())
+            .finish()
+    }
+}
+
+/// Cloud/desktop extension boundary trait for executing browser subagent tasks.
+/// Phase 1 implements [`LocalBrowserSubagentTransport`]; future server deployments may inject
+/// a WebSocket-backed reverse-control transport without altering main-agent tool contracts.
+#[async_trait]
+pub trait BrowserSubagentTransport: Send + Sync {
+    async fn run_task(
+        &self,
+        req: BrowserSubagentRequest,
+        parent_ctx: BrowserSubagentCallContext,
+    ) -> Result<BrowserSubagentResponse, String>;
+
+    async fn close_session(&self, subagent_session_id: &str) -> Result<(), String>;
+}
+
+/// Stateful per-session record owned by [`BrowserSubagentManager`].
+pub struct ManagedBrowserSubagentSession {
+    pub subagent_session_id: String,
+    pub browser_session_id: String,
+    pub owns_browser_tab: bool,
+    pub sandbox: Arc<SessionSandbox>,
+    pub host_facts: Arc<HostFactsCollector>,
+    pub session_allowed_origins: Arc<RwLock<HashSet<String>>>,
+    /// Serializes concurrent `browser_subagent` turns targeting the same `subagent_session_id`
+    /// so `host_facts`, `uploads/`, and the bound browser tab are never raced.
+    turn_lock: Arc<tokio::sync::Mutex<()>>,
+    last_active_at: SyncMutex<Instant>,
+    pinned_count: AtomicUsize,
+}
+
+impl ManagedBrowserSubagentSession {
+    pub fn touch(&self) {
+        *self.last_active_at.lock() = Instant::now();
+    }
+
+    pub fn idle_elapsed(&self) -> Duration {
+        self.last_active_at.lock().elapsed()
+    }
+
+    pub fn pin(&self) {
+        self.pinned_count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn unpin(&self) {
+        let _ = self
+            .pinned_count
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1)));
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.pinned_count.load(Ordering::SeqCst) > 0
+    }
+
+    /// Test/diagnostics helper to backdate `last_active_at` when testing TTL reaping.
+    pub fn set_last_active_at_for_test(&self, instant: Instant) {
+        *self.last_active_at.lock() = instant;
+    }
+
+    pub fn allowed_origins_snapshot(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .session_allowed_origins
+            .read()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+}
+
+struct SubagentActivityGuard {
+    session: Arc<ManagedBrowserSubagentSession>,
+}
+
+impl SubagentActivityGuard {
+    fn acquire(session: Arc<ManagedBrowserSubagentSession>) -> Self {
+        session.pin();
+        session.touch();
+        Self { session }
+    }
+}
+
+impl Drop for SubagentActivityGuard {
+    fn drop(&mut self) {
+        self.session.touch();
+        self.session.unpin();
+    }
+}
+
+/// RAII guard guaranteeing `uploads/` is wiped even if staging fails mid-way, a task panics,
+/// or the parent turn is cancelled/dropped.
+struct UploadsCleanupGuard {
+    sandbox: Arc<SessionSandbox>,
+    host_facts: Arc<HostFactsCollector>,
+    active: bool,
+}
+
+impl UploadsCleanupGuard {
+    fn new(sandbox: Arc<SessionSandbox>, host_facts: Arc<HostFactsCollector>) -> Self {
+        Self {
+            sandbox,
+            host_facts,
+            active: true,
+        }
+    }
+
+    fn cleanup_now(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Ok(cleanup) = self.sandbox.clear_uploads() {
+            if cleanup.removed_files > 0 {
+                self.host_facts.record_uploads_cleaned(cleanup.removed_files);
+            }
+        }
+    }
+}
+
+impl Drop for UploadsCleanupGuard {
+    fn drop(&mut self) {
+        self.cleanup_now();
+    }
+}
+
+/// Aborts an owned `tokio::task::JoinHandle` if dropped before completion.
+struct AbortJoinOnDrop<T> {
+    handle: Option<tokio::task::JoinHandle<T>>,
+}
+
+impl<T> AbortJoinOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    fn abort(&mut self) {
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+    }
+
+    fn take(&mut self) -> Option<tokio::task::JoinHandle<T>> {
+        self.handle.take()
+    }
+}
+
+impl<T> Drop for AbortJoinOnDrop<T> {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+/// Releases any blocked human-takeover or domain-approval gates if the subagent turn future
+/// is dropped/cancelled mid-flight.
+struct SubagentGateCancelOnDrop {
+    registry: Arc<BrowserSessionRegistry>,
+    browser_session_id: String,
+    armed: bool,
+}
+
+impl SubagentGateCancelOnDrop {
+    fn new(registry: Arc<BrowserSessionRegistry>, browser_session_id: String) -> Self {
+        Self {
+            registry,
+            browser_session_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn trigger_cancel(&self) {
+        self.registry
+            .origin_approval_gate()
+            .cancel_for_session(&self.browser_session_id);
+        if let Some(bs) = self.registry.get_session(&self.browser_session_id) {
+            bs.user_cancel_ai();
+        }
+    }
+}
+
+impl Drop for SubagentGateCancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.trigger_cancel();
+        }
+    }
+}
+
+/// Manages stateful `bsub_<uuid>` browser subagent sessions, model tiering, iteration budget,
+/// idle TTL reaping, and pluggable [`BrowserSubagentTransport`] dispatch.
+pub struct BrowserSubagentManager {
+    sandbox_base_dir: PathBuf,
+    sessions: SyncRwLock<HashMap<String, Arc<ManagedBrowserSubagentSession>>>,
+    model_override: SyncRwLock<Option<String>>,
+    max_iterations: AtomicUsize,
+    idle_ttl: SyncRwLock<Duration>,
+    transport: SyncRwLock<Option<Arc<dyn BrowserSubagentTransport>>>,
+}
+
+impl BrowserSubagentManager {
+    pub fn new(
+        sandbox_base_dir: impl Into<PathBuf>,
+        model_override: Option<String>,
+        max_iterations: usize,
+    ) -> Self {
+        let clean_model = model_override
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let clamped_iters = if max_iterations == 0 {
+            DEFAULT_BROWSER_SUBAGENT_MAX_ITERATIONS
+        } else {
+            max_iterations.clamp(1, MAX_BROWSER_SUBAGENT_MAX_ITERATIONS)
+        };
+        Self {
+            sandbox_base_dir: sandbox_base_dir.into(),
+            sessions: SyncRwLock::new(HashMap::new()),
+            model_override: SyncRwLock::new(clean_model),
+            max_iterations: AtomicUsize::new(clamped_iters),
+            idle_ttl: SyncRwLock::new(Duration::from_secs(DEFAULT_BROWSER_SUBAGENT_IDLE_TTL_SECS)),
+            transport: SyncRwLock::new(None),
+        }
+    }
+
+    pub fn sandbox_base_dir(&self) -> &Path {
+        &self.sandbox_base_dir
+    }
+
+    pub fn set_transport(&self, transport: Arc<dyn BrowserSubagentTransport>) {
+        *self.transport.write() = Some(transport);
+    }
+
+    pub fn transport(&self) -> Option<Arc<dyn BrowserSubagentTransport>> {
+        self.transport.read().clone()
+    }
+
+    pub fn set_model(&self, model: Option<String>) {
+        let clean = model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        *self.model_override.write() = clean;
+    }
+
+    pub fn model(&self) -> Option<String> {
+        self.model_override.read().clone()
+    }
+
+    pub fn set_max_iterations(&self, max_iterations: usize) {
+        let clamped = if max_iterations == 0 {
+            DEFAULT_BROWSER_SUBAGENT_MAX_ITERATIONS
+        } else {
+            max_iterations.clamp(1, MAX_BROWSER_SUBAGENT_MAX_ITERATIONS)
+        };
+        self.max_iterations.store(clamped, Ordering::SeqCst);
+    }
+
+    pub fn max_iterations(&self) -> usize {
+        self.max_iterations.load(Ordering::SeqCst)
+    }
+
+    pub fn set_idle_ttl(&self, ttl: Duration) {
+        *self.idle_ttl.write() = ttl;
+    }
+
+    pub fn idle_ttl(&self) -> Duration {
+        *self.idle_ttl.read()
+    }
+
+    pub fn get_session(&self, subagent_session_id: &str) -> Option<Arc<ManagedBrowserSubagentSession>> {
+        self.sessions.read().get(subagent_session_id).cloned()
+    }
+
+    pub fn list_session_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.sessions.read().keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Resolves an existing stateful session or allocates a fresh `bsub_<uuid>` session bound to
+    /// an isolated [`SessionSandbox`] and [`HostFactsCollector`].
+    pub fn get_or_create_session(
+        &self,
+        requested_id: Option<&str>,
+        registry: Option<&BrowserSessionRegistry>,
+    ) -> Result<Arc<ManagedBrowserSubagentSession>, String> {
+        let cleaned_id = requested_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        if let Some(ref existing_id) = cleaned_id {
+            if let Some(existing) = self.get_session(existing_id) {
+                existing.touch();
+                return Ok(existing);
+            }
+        }
+
+        let subagent_session_id = cleaned_id
+            .filter(|id| id.starts_with("bsub_"))
+            .unwrap_or_else(|| format!("bsub_{}", Uuid::new_v4().simple()));
+
+        // Determine browser_session_id:
+        // - If an orchestrator is attached, allocate a dedicated tab session id per subagent.
+        // - Otherwise, if a registered in-app/test backend exists in the registry, reuse its active tab.
+        let (browser_session_id, owns_browser_tab) = match registry {
+            Some(reg) if reg.orchestrator().is_some() => (
+                format!("btab_{}", subagent_session_id.trim_start_matches("bsub_")),
+                true,
+            ),
+            Some(reg) => {
+                if let Some(active_id) = reg.active_session_id() {
+                    if reg.get_session(&active_id).is_some() {
+                        (active_id, false)
+                    } else {
+                        (
+                            format!("btab_{}", subagent_session_id.trim_start_matches("bsub_")),
+                            true,
+                        )
+                    }
+                } else if let Some(first_id) = reg.list_session_ids().into_iter().next() {
+                    (first_id, false)
+                } else {
+                    (
+                        format!("btab_{}", subagent_session_id.trim_start_matches("bsub_")),
+                        true,
+                    )
+                }
+            }
+            None => (
+                format!("btab_{}", subagent_session_id.trim_start_matches("bsub_")),
+                true,
+            ),
+        };
+
+        let sandbox = Arc::new(
+            SessionSandbox::new(&self.sandbox_base_dir, &subagent_session_id)
+                .map_err(|e| format!("Failed creating browser subagent sandbox: {e}"))?,
+        );
+        let host_facts = Arc::new(HostFactsCollector::new(
+            &subagent_session_id,
+            &browser_session_id,
+        ));
+
+        if let Some(reg) = registry {
+            if let Some(orch) = reg.orchestrator() {
+                orch.bind_session_sandbox(&browser_session_id, Arc::clone(&sandbox));
+            }
+        }
+
+        let managed = Arc::new(ManagedBrowserSubagentSession {
+            subagent_session_id: subagent_session_id.clone(),
+            browser_session_id,
+            owns_browser_tab,
+            sandbox,
+            host_facts,
+            session_allowed_origins: Arc::new(RwLock::new(HashSet::new())),
+            turn_lock: Arc::new(tokio::sync::Mutex::new(())),
+            last_active_at: SyncMutex::new(Instant::now()),
+            pinned_count: AtomicUsize::new(0),
+        });
+
+        let mut guard = self.sessions.write();
+        if let Some(race_existing) = guard.get(&subagent_session_id) {
+            return Ok(Arc::clone(race_existing));
+        }
+        guard.insert(subagent_session_id, Arc::clone(&managed));
+        Ok(managed)
+    }
+
+    /// Host-side helper to stage raw bytes into a session's `uploads/` directory.
+    pub fn stage_upload_bytes(
+        &self,
+        subagent_session_id: &str,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<PathBuf, String> {
+        let sess = self
+            .get_session(subagent_session_id)
+            .ok_or_else(|| format!("Browser subagent session '{subagent_session_id}' not found"))?;
+        sess.sandbox
+            .stage_upload_bytes(filename, bytes)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Host-side helper to stage raw bytes into a session's read-only `references/` directory.
+    pub fn stage_reference_bytes(
+        &self,
+        subagent_session_id: &str,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<PathBuf, String> {
+        let sess = self
+            .get_session(subagent_session_id)
+            .ok_or_else(|| format!("Browser subagent session '{subagent_session_id}' not found"))?;
+        sess.sandbox
+            .stage_reference_bytes(filename, bytes)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Closes a browser subagent session, cleaning up all temporary sandbox directories and
+    /// releasing any owned browser tab registration.
+    pub fn close_session(
+        &self,
+        subagent_session_id: &str,
+        registry: Option<&BrowserSessionRegistry>,
+    ) -> Result<(), String> {
+        let Some(removed) = self.sessions.write().remove(subagent_session_id) else {
+            return Ok(());
+        };
+        let _ = removed.sandbox.cleanup_all();
+        if let Some(reg) = registry {
+            reg.origin_approval_gate()
+                .cancel_for_session(&removed.browser_session_id);
+            if removed.owns_browser_tab {
+                let _ = reg.unregister_backend(&removed.browser_session_id);
+                if let Some(orch) = reg.orchestrator() {
+                    let _ = orch.close_session(&removed.browser_session_id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reaps idle sessions whose inactivity exceeds `idle_ttl` and are not pinned by an active
+    /// run, human takeover, or pending domain approval prompt.
+    pub fn reap_idle_sessions(&self, registry: Option<&BrowserSessionRegistry>) -> usize {
+        let ttl = self.idle_ttl();
+        let candidates: Vec<String> = {
+            let guard = self.sessions.read();
+            guard
+                .values()
+                .filter(|sess| {
+                    if sess.is_pinned() || sess.idle_elapsed() < ttl {
+                        return false;
+                    }
+                    if let Some(reg) = registry {
+                        if reg
+                            .origin_approval_gate()
+                            .has_pending_for_subagent_session(&sess.subagent_session_id)
+                            || reg
+                                .origin_approval_gate()
+                                .has_pending_for_browser_session(&sess.browser_session_id)
+                        {
+                            return false;
+                        }
+                        if let Some(bs) = reg.get_session(&sess.browser_session_id) {
+                            if matches!(
+                                bs.control_mode(),
+                                BrowserControlMode::WaitingForTakeover { .. }
+                                    | BrowserControlMode::UserTakeover { .. }
+                            ) {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                })
+                .map(|s| s.subagent_session_id.clone())
+                .collect()
+        };
+
+        let mut reaped = 0usize;
+        for sid in candidates {
+            if self.close_session(&sid, registry).is_ok() {
+                reaped += 1;
+            }
+        }
+        reaped
+    }
+}
+
+/// Default local transport executing the browser subagent inside the host `HermesEngine` with
+/// immutable tool locking and isolated `SecurityEngine`.
+pub struct LocalBrowserSubagentTransport {
+    engine: Weak<HermesEngineInner>,
+    manager: Arc<BrowserSubagentManager>,
+}
+
+impl LocalBrowserSubagentTransport {
+    pub(crate) fn new(
+        engine: Weak<HermesEngineInner>,
+        manager: Arc<BrowserSubagentManager>,
+    ) -> Self {
+        Self { engine, manager }
+    }
+}
+
+fn validate_host_projection_source(
+    workspace_root: &Path,
+    parent_security: Option<&Arc<RwLock<SecurityEngine>>>,
+    raw_entry: &str,
+) -> Result<PathBuf, String> {
+    let raw_path = Path::new(raw_entry);
+
+    // 1. Validate against parent session's TirPolicy (or strict workspace-confined fallback).
+    let validated = if let Some(sec_lock) = parent_security {
+        let sec = sec_lock
+            .read()
+            .map_err(|_| "Parent SecurityEngine lock poisoned".to_string())?;
+        sec.validate_path(raw_path)?
+    } else {
+        SecurityEngine::new(workspace_root).validate_path(raw_path)?
+    };
+
+    // 2. Reject symlink sources (and any relative component traversing a symlink) before copying.
+    let expanded = gpui_telegram_core::shell_env::expand_leading_tilde(raw_entry);
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else {
+        workspace_root.join(&expanded)
+    };
+    let cand_meta = std::fs::symlink_metadata(&candidate).map_err(|e| {
+        format!("Cannot inspect host source file '{raw_entry}': {e}")
+    })?;
+    if cand_meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing to project symlink '{raw_entry}' into browser subagent sandbox"
+        ));
+    }
+    if !cand_meta.is_file() {
+        return Err(format!(
+            "Host source '{raw_entry}' is not a regular file"
+        ));
+    }
+
+    // For relative paths inside workspace_root, also verify no intermediate path component is a symlink.
+    if !Path::new(raw_entry).is_absolute() && !raw_entry.starts_with('~') {
+        let mut probe = workspace_root.to_path_buf();
+        for comp in Path::new(raw_entry).components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    return Err(format!(
+                        "Refusing relative parent traversal '..' in sandbox projection '{raw_entry}'"
+                    ));
+                }
+                std::path::Component::Normal(seg) => {
+                    probe.push(seg);
+                    let meta = std::fs::symlink_metadata(&probe).map_err(|e| {
+                        format!("Cannot inspect path component '{}': {e}", probe.display())
+                    })?;
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Refusing to traverse symlink component '{}' while projecting '{raw_entry}'",
+                            probe.display()
+                        ));
+                    }
+                }
+                std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+            }
+        }
+    }
+
+    // 3. Re-validate the canonicalized file path against TirPolicy to catch any symlinked ancestors.
+    let canon = std::fs::canonicalize(&validated).map_err(|e| {
+        format!("Cannot canonicalize host source file '{raw_entry}': {e}")
+    })?;
+    let canon_meta = std::fs::symlink_metadata(&canon).map_err(|e| {
+        format!("Cannot inspect canonical host source '{raw_entry}': {e}")
+    })?;
+    if !canon_meta.is_file() {
+        return Err(format!("Host source '{raw_entry}' is not a regular file"));
+    }
+    if let Some(sec_lock) = parent_security {
+        let sec = sec_lock
+            .read()
+            .map_err(|_| "Parent SecurityEngine lock poisoned".to_string())?;
+        sec.validate_path(&canon)?;
+    } else {
+        SecurityEngine::new(workspace_root).validate_path(&canon)?;
+    }
+
+    Ok(canon)
+}
+
+fn project_host_file_into_sandbox(
+    sandbox: &SessionSandbox,
+    workspace_root: &Path,
+    parent_security: Option<&Arc<RwLock<SecurityEngine>>>,
+    entry: &str,
+    for_upload: bool,
+) -> Result<String, String> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return Err("Empty filename in sandbox staging list".into());
+    }
+    // 1. Already staged inside the role directory as a single-segment filename.
+    if !trimmed.contains('/') && !trimmed.contains('\\') {
+        let existing = if for_upload {
+            sandbox.resolve_upload_file(trimmed)
+        } else {
+            sandbox.resolve_reference_file(trimmed)
+        };
+        if existing.is_ok() {
+            return Ok(trimmed.to_string());
+        }
+    }
+
+    // 2. Project an existing host file ONLY after passing parent TirPolicy + no-symlink checks.
+    let src_path = validate_host_projection_source(workspace_root, parent_security, trimmed)?;
+    let staged_path = if for_upload {
+        sandbox
+            .stage_upload_from_path(&src_path, None)
+            .map_err(|e| format!("Failed staging upload '{trimmed}': {e}"))?
+    } else {
+        sandbox
+            .stage_reference_from_path(&src_path, None)
+            .map_err(|e| format!("Failed staging reference '{trimmed}': {e}"))?
+    };
+    staged_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(ToString::to_string)
+        .ok_or_else(|| format!("Staged file '{trimmed}' has invalid UTF-8 filename"))
+}
+
+fn extract_step_target(tool_name: &str, arguments: &Value) -> Option<String> {
+    let obj = arguments.as_object()?;
+    for key in [
+        "url",
+        "filename",
+        "path",
+        "selector",
+        "ref_id",
+        "text_anchor",
+        "aria_label",
+        "reason",
+        "key",
+    ] {
+        if let Some(val) = obj.get(key).and_then(Value::as_str) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.chars().take(160).collect());
+            }
+        }
+    }
+    if tool_name == "browser_upload_file" {
+        if let Some(arr) = obj.get("files").and_then(Value::as_array) {
+            let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            if !joined.is_empty() {
+                return Some(joined.join(", "));
+            }
+        }
+    }
+    None
+}
+
+#[async_trait]
+impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
+    async fn run_task(
+        &self,
+        req: BrowserSubagentRequest,
+        parent_ctx: BrowserSubagentCallContext,
+    ) -> Result<BrowserSubagentResponse, String> {
+        let Some(inner) = self.engine.upgrade() else {
+            return Err("HermesEngine dropped before browser subagent execution".into());
+        };
+        let engine = HermesEngine { inner };
+        let registry = engine.browser_registry();
+
+        // Opportunistically reap expired idle sessions before creating or resuming.
+        let _ = self.manager.reap_idle_sessions(Some(&registry));
+
+        let managed = self
+            .manager
+            .get_or_create_session(req.subagent_session_id.as_deref(), Some(&registry))?;
+        let _activity_guard = SubagentActivityGuard::acquire(Arc::clone(&managed));
+        // Serialize concurrent calls targeting the same `subagent_session_id` while remaining
+        // responsive to parent turn cancellation.
+        let _turn_lock_guard = {
+            let cancel_ref = &parent_ctx.cancellation;
+            let lock_fut = managed.turn_lock.lock();
+            tokio::pin!(lock_fut);
+            loop {
+                if cancel_ref.load(Ordering::SeqCst) {
+                    return Err("CANCELLED: parent turn cancelled while waiting for browser subagent session lock".into());
+                }
+                tokio::select! {
+                    biased;
+                    guard = &mut lock_fut => break guard,
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                }
+            }
+        };
+
+        // Reset per-turn host facts while retaining session identity and current page state.
+        managed.host_facts.reset_turn_events();
+
+        // Arm RAII uploads cleanup BEFORE projecting any files so partial staging failures,
+        // panics, or cancellation can NEVER leave sensitive files stranded in `uploads/`.
+        let mut uploads_cleanup_guard = UploadsCleanupGuard::new(
+            Arc::clone(&managed.sandbox),
+            Arc::clone(&managed.host_facts),
+        );
+
+        // Project any host-authorized upload files and read-only reference files into the sandbox.
+        let mut staged_upload_names: Vec<String> = Vec::new();
+        for item in &req.staged_uploads {
+            let clean_name = project_host_file_into_sandbox(
+                &managed.sandbox,
+                &parent_ctx.workspace_root,
+                parent_ctx.parent_security.as_ref(),
+                item,
+                true,
+            )?;
+            staged_upload_names.push(clean_name);
+        }
+        // Also surface any files previously staged directly on the sandbox for this turn.
+        if let Ok(existing_uploads) = managed.sandbox.list_uploads() {
+            for name in existing_uploads {
+                if !staged_upload_names.contains(&name) {
+                    staged_upload_names.push(name);
+                }
+            }
+        }
+
+        let mut reference_names: Vec<String> = Vec::new();
+        for item in &req.reference_files {
+            let clean_name = project_host_file_into_sandbox(
+                &managed.sandbox,
+                &parent_ctx.workspace_root,
+                parent_ctx.parent_security.as_ref(),
+                item,
+                false,
+            )?;
+            reference_names.push(clean_name);
+        }
+        if let Ok(existing_refs) = managed.sandbox.list_references() {
+            for name in existing_refs {
+                if !reference_names.contains(&name) {
+                    reference_names.push(name);
+                }
+            }
+        }
+
+        // Emit initial lifecycle step so desktop UI can slide open SidePanelPaneKind::Browser immediately.
+        if let Some(ref parent_tx) = parent_ctx.parent_event_tx {
+            let _ = parent_tx
+                .send(HermesEvent::BrowserSubagentStep {
+                    subagent_session_id: managed.subagent_session_id.clone(),
+                    browser_session_id: managed.browser_session_id.clone(),
+                    step_index: 0,
+                    operation: "browser_subagent_start".to_string(),
+                    target: req.start_url.clone(),
+                    status: "started".to_string(),
+                    screenshot_path: None,
+                })
+                .await;
+        }
+
+        // Build isolated strict SecurityEngine & immutable LockedToolPolicy.
+        let scoped_security = Arc::new(SecurityEngine::for_browser_subagent(
+            managed.sandbox.references_dir(),
+            managed.sandbox.uploads_dir(),
+        ));
+        let locked_policy = LockedToolPolicy::for_browser_subagent();
+
+        // Model tiering: explicit browser_subagent_model overrides parent model; None inherits parent.
+        let effective_model = self
+            .manager
+            .model()
+            .or_else(|| {
+                parent_ctx
+                    .active_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            });
+
+        let max_iters = req
+            .max_iterations
+            .unwrap_or_else(|| self.manager.max_iterations())
+            .clamp(1, MAX_BROWSER_SUBAGENT_MAX_ITERATIONS);
+
+        let subagent_system_prompt = build_browser_subagent_tier1_prompt(
+            &managed.browser_session_id,
+            &staged_upload_names,
+            &reference_names,
+        );
+
+        let mut prompt_lines = vec![req.task.trim().to_string()];
+        if let Some(ref start_url) = req.start_url {
+            let trimmed = start_url.trim();
+            if !trimmed.is_empty() {
+                prompt_lines.push(format!("Starting URL: {trimmed}"));
+            }
+        }
+        if !staged_upload_names.is_empty() {
+            prompt_lines.push(format!(
+                "Host-staged upload filenames available for `browser_upload_file` ONLY (DO NOT attempt to read them): {}",
+                staged_upload_names.join(", ")
+            ));
+        }
+        if !reference_names.is_empty() {
+            prompt_lines.push(format!(
+                "Read-only reference files available via `read_reference_file`: {}",
+                reference_names.join(", ")
+            ));
+        }
+        let subagent_prompt = prompt_lines.join("\n");
+
+        let runtime_binding = BrowserSubagentRuntimeBinding {
+            subagent_session_id: managed.subagent_session_id.clone(),
+            browser_session_id: managed.browser_session_id.clone(),
+            sandbox: Arc::clone(&managed.sandbox),
+            host_facts: Arc::clone(&managed.host_facts),
+            session_allowed_origins: Arc::clone(&managed.session_allowed_origins),
+            parent_event_tx: parent_ctx.parent_event_tx.clone(),
+        };
+
+        let child_cancel_flag = Arc::new(AtomicBool::new(
+            parent_ctx.cancellation.load(Ordering::SeqCst),
+        ));
+        let child_req = HermesTurnRequest {
+            session_id: Some(managed.subagent_session_id.clone()),
+            chat_id: parent_ctx.chat_id,
+            bot_id: parent_ctx.bot_id.clone(),
+            bot_name: None,
+            user_id: parent_ctx.user_id.clone(),
+            source: "browser_subagent".to_string(),
+            prompt: subagent_prompt,
+            model: effective_model,
+            system_prompt: Some(subagent_system_prompt),
+            thinking_budget_tokens: None,
+            preset: None,
+            adaptive_toolsets: None,
+            max_iterations: Some(max_iters),
+            max_tokens: None,
+            temperature: None,
+            skip_slash_commands: true,
+            caller_depth: parent_ctx.caller_depth.saturating_add(1),
+            caller_allowed_chat_ids: None,
+            caller_is_admin: false,
+            caller_owns_bot: Some(false),
+            images: Vec::new(),
+            scoped_security: Some(scoped_security),
+            locked_tool_policy: Some(locked_policy),
+            browser_subagent_runtime: Some(runtime_binding),
+            parent_cancel_flags: vec![Arc::clone(&parent_ctx.cancellation)],
+            external_cancel_flag: Some(Arc::clone(&child_cancel_flag)),
+        };
+
+        let parent_tx_opt = parent_ctx.parent_event_tx.clone();
+        let sub_sid_for_task = managed.subagent_session_id.clone();
+        let browser_sid_for_task = managed.browser_session_id.clone();
+        let host_facts_for_task = Arc::clone(&managed.host_facts);
+        let parent_cancel = Arc::clone(&parent_ctx.cancellation);
+        let child_cancel_for_task = Arc::clone(&child_cancel_flag);
+        let registry_for_task = Arc::clone(&registry);
+
+        let mut gate_cancel_guard = SubagentGateCancelOnDrop::new(
+            Arc::clone(&registry),
+            managed.browser_session_id.clone(),
+        );
+
+        // Spawn on tokio to break mutual async recursion between HermesEngine::run_agent_loop and tools.
+        let mut spawned_guard = AbortJoinOnDrop::new(tokio::spawn(async move {
+            if parent_cancel.load(Ordering::SeqCst) {
+                child_cancel_for_task.store(true, Ordering::SeqCst);
+                registry_for_task
+                    .origin_approval_gate()
+                    .cancel_for_session(&browser_sid_for_task);
+                if let Some(bs) = registry_for_task.get_session(&browser_sid_for_task) {
+                    bs.user_cancel_ai();
+                }
+                return Ok::<(String, usize, Option<String>), String>((
+                    String::new(),
+                    0,
+                    Some("CANCELLED: parent turn cancelled".into()),
+                ));
+            }
+
+            let (mut rx, turn_handle) = engine
+                .run_turn_stream_with_handle(child_req)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut turn_guard = AbortJoinOnDrop::new(turn_handle);
+
+            let mut step_counter = 0usize;
+            let mut active_step_by_call: HashMap<String, (usize, String, Option<String>)> =
+                HashMap::new();
+            let mut final_text = String::new();
+            let mut iterations_used = 0usize;
+            let mut error_msg: Option<String> = None;
+
+            loop {
+                if parent_cancel.load(Ordering::SeqCst) {
+                    child_cancel_for_task.store(true, Ordering::SeqCst);
+                    turn_guard.abort();
+                    registry_for_task
+                        .origin_approval_gate()
+                        .cancel_for_session(&browser_sid_for_task);
+                    if let Some(bs) = registry_for_task.get_session(&browser_sid_for_task) {
+                        bs.user_cancel_ai();
+                    }
+                    error_msg = Some("CANCELLED: parent turn cancelled".into());
+                    break;
+                }
+
+                let ev_opt = tokio::select! {
+                    biased;
+                    maybe_ev = rx.recv() => maybe_ev,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                        if parent_cancel.load(Ordering::SeqCst) {
+                            child_cancel_for_task.store(true, Ordering::SeqCst);
+                            turn_guard.abort();
+                            registry_for_task
+                                .origin_approval_gate()
+                                .cancel_for_session(&browser_sid_for_task);
+                            if let Some(bs) = registry_for_task.get_session(&browser_sid_for_task) {
+                                bs.user_cancel_ai();
+                            }
+                            error_msg = Some("CANCELLED: parent turn cancelled".into());
+                            break;
+                        }
+                        continue;
+                    }
+                };
+
+                let Some(ev) = ev_opt else {
+                    break;
+                };
+                match ev {
+                    HermesEvent::ToolStart {
+                        tool_call_id,
+                        tool_name,
+                        arguments,
+                    } => {
+                        step_counter += 1;
+                        let target = extract_step_target(&tool_name, &arguments);
+                        active_step_by_call.insert(
+                            tool_call_id,
+                            (step_counter, tool_name.clone(), target.clone()),
+                        );
+                        if let Some(ref ptx) = parent_tx_opt {
+                            let _ = ptx
+                                .send(HermesEvent::BrowserSubagentStep {
+                                    subagent_session_id: sub_sid_for_task.clone(),
+                                    browser_session_id: browser_sid_for_task.clone(),
+                                    step_index: step_counter,
+                                    operation: tool_name,
+                                    target,
+                                    status: "running".to_string(),
+                                    screenshot_path: None,
+                                })
+                                .await;
+                        }
+                    }
+                    HermesEvent::ToolResult {
+                        tool_call_id,
+                        tool_name,
+                        success,
+                        ..
+                    } => {
+                        let (step_idx, op, target) = active_step_by_call
+                            .remove(&tool_call_id)
+                            .unwrap_or_else(|| (step_counter, tool_name.clone(), None));
+                        let latest_shot = host_facts_for_task
+                            .snapshot()
+                            .latest_screenshot_path
+                            .map(|p| p.to_string_lossy().into_owned());
+                        if let Some(ref ptx) = parent_tx_opt {
+                            let _ = ptx
+                                .send(HermesEvent::BrowserSubagentStep {
+                                    subagent_session_id: sub_sid_for_task.clone(),
+                                    browser_session_id: browser_sid_for_task.clone(),
+                                    step_index: step_idx,
+                                    operation: op,
+                                    target,
+                                    status: if success { "completed" } else { "failed" }
+                                        .to_string(),
+                                    screenshot_path: if tool_name == "browser_screenshot" {
+                                        latest_shot
+                                    } else {
+                                        None
+                                    },
+                                })
+                                .await;
+                        }
+                    }
+                    HermesEvent::Done {
+                        response_text,
+                        iterations,
+                        ..
+                    } => {
+                        final_text = response_text;
+                        iterations_used = iterations;
+                    }
+                    HermesEvent::Error { code, message } => {
+                        error_msg = Some(format!("{code}: {message}"));
+                    }
+                    _ => {}
+                }
+            }
+
+            if parent_cancel.load(Ordering::SeqCst) {
+                child_cancel_for_task.store(true, Ordering::SeqCst);
+                turn_guard.abort();
+                registry_for_task
+                    .origin_approval_gate()
+                    .cancel_for_session(&browser_sid_for_task);
+                if let Some(bs) = registry_for_task.get_session(&browser_sid_for_task) {
+                    bs.user_cancel_ai();
+                }
+                if error_msg.is_none() {
+                    error_msg = Some("CANCELLED: parent turn cancelled".into());
+                }
+            }
+
+            if let Some(h) = turn_guard.take() {
+                if error_msg.is_some() {
+                    h.abort();
+                } else {
+                    let _ = h.await;
+                }
+            }
+
+            Ok::<(String, usize, Option<String>), String>((final_text, iterations_used, error_msg))
+        }));
+
+        let exec_outcome = if let Some(handle) = spawned_guard.take() {
+            // Keep aborting if this future itself is dropped mid-await.
+            struct AbortHandleGuard(tokio::task::AbortHandle, bool);
+            impl Drop for AbortHandleGuard {
+                fn drop(&mut self) {
+                    if self.1 {
+                        self.0.abort();
+                    }
+                }
+            }
+            let mut ah_guard = AbortHandleGuard(handle.abort_handle(), true);
+            let res = handle
+                .await
+                .map_err(|e| format!("Browser subagent task panicked or cancelled: {e}"))?;
+            ah_guard.1 = false;
+            res
+        } else {
+            return Err("Browser subagent task handle unexpectedly missing".into());
+        };
+        gate_cancel_guard.disarm();
+
+        // Always refresh authoritative page facts from host backend and wipe `uploads/` at end of turn.
+        if let Some(bs) = registry.get_session(&managed.browser_session_id) {
+            let backend = bs.backend();
+            let live_url = tokio::time::timeout(Duration::from_secs(3), backend.current_url())
+                .await
+                .ok()
+                .and_then(Result::ok);
+            let live_title = tokio::time::timeout(Duration::from_secs(3), backend.page_title())
+                .await
+                .ok()
+                .and_then(Result::ok);
+            if let Some(u) = live_url {
+                if !u.trim().is_empty() {
+                    let origin = NormalizedOrigin::parse(&u)
+                        .ok()
+                        .map(|o| o.as_str().to_string());
+                    managed
+                        .host_facts
+                        .update_current_page(u, origin, live_title.unwrap_or_default());
+                }
+            }
+        }
+
+        uploads_cleanup_guard.cleanup_now();
+        managed
+            .host_facts
+            .sync_downloads(managed.sandbox.downloads());
+
+        let host_facts = managed.host_facts.snapshot();
+
+        // Collect host-verified screenshot and isolated download artifacts.
+        let mut artifacts: Vec<HermesToolArtifact> = Vec::new();
+        if let Some(ref shot_path) = host_facts.latest_screenshot_path {
+            let name = shot_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("screenshot.png")
+                .to_string();
+            artifacts.push(HermesToolArtifact {
+                kind: "image".to_string(),
+                name,
+                mime_type: "image/png".to_string(),
+                path: Some(shot_path.to_string_lossy().into_owned()),
+                data_base64: None,
+                metadata: json!({
+                    "subagent_session_id": managed.subagent_session_id,
+                    "browser_session_id": managed.browser_session_id,
+                }),
+            });
+        }
+        for dl in &host_facts.downloads {
+            artifacts.push(HermesToolArtifact {
+                kind: "file".to_string(),
+                name: dl.file_name.clone(),
+                mime_type: "application/octet-stream".to_string(),
+                path: Some(dl.sandbox_path.to_string_lossy().into_owned()),
+                data_base64: None,
+                metadata: json!({
+                    "size_bytes": dl.size_bytes,
+                    "sha256": dl.sha256,
+                    "source_origin": dl.source_origin,
+                }),
+            });
+        }
+
+        let (summary_text, iterations_used, err_opt) = exec_outcome?;
+
+        let status = if err_opt.is_some() {
+            BrowserSubagentStatus::Failed
+        } else if iterations_used >= max_iters && summary_text.contains("step ceiling") {
+            BrowserSubagentStatus::MaxStepsReached
+        } else if !host_facts.user_denied_origins.is_empty()
+            || (!host_facts.blocked_origins.is_empty() && host_facts.visited_origins.is_empty())
+        {
+            BrowserSubagentStatus::Blocked
+        } else {
+            BrowserSubagentStatus::Completed
+        };
+
+        let untrusted_summary = match err_opt {
+            Some(err) if summary_text.trim().is_empty() => format!("Browser subagent error: {err}"),
+            Some(err) => format!("{summary_text}\n[error: {err}]"),
+            None => summary_text,
+        };
+
+        let subagent_session_id = managed.subagent_session_id.clone();
+        let browser_session_id = managed.browser_session_id.clone();
+
+        if let Some(ref parent_tx) = parent_ctx.parent_event_tx {
+            let _ = parent_tx
+                .send(HermesEvent::BrowserSubagentStep {
+                    subagent_session_id: subagent_session_id.clone(),
+                    browser_session_id: browser_session_id.clone(),
+                    step_index: iterations_used,
+                    operation: "browser_subagent_finish".to_string(),
+                    target: host_facts.current_origin.clone(),
+                    status: format!("{status:?}").to_ascii_lowercase(),
+                    screenshot_path: host_facts
+                        .latest_screenshot_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                })
+                .await;
+        }
+
+        if req.close_after_turn {
+            let _ = self
+                .manager
+                .close_session(&subagent_session_id, Some(&registry));
+        }
+
+        Ok(BrowserSubagentResponse {
+            subagent_session_id,
+            browser_session_id,
+            status,
+            untrusted_summary,
+            host_facts,
+            iterations_used,
+            artifacts,
+        })
+    }
+
+    async fn close_session(&self, subagent_session_id: &str) -> Result<(), String> {
+        let registry = self
+            .engine
+            .upgrade()
+            .map(|inner| HermesEngine { inner }.browser_registry());
+        self.manager
+            .close_session(subagent_session_id, registry.as_deref())
+    }
+}

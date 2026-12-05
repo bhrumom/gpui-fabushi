@@ -11,10 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use fabushi_harness::brand::{BrandConfigPaths, BrandEnvResolver};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 
@@ -305,22 +305,30 @@ pub fn managed_runtimes_root(data_dir: &Path) -> PathBuf {
     data_dir.join("provider-runtimes")
 }
 
-/// Returns candidate external OpenBot runtime directories so runtimes already downloaded by
-/// OpenBot on this machine are reused without redundant downloads.
+/// Returns candidate external runtime directories (`FABUSHI_*` / `~/.fabushi` first,
+/// followed by read-only legacy `OPENBOT_*` / `~/.openbot` and OS paths) so runtimes
+/// already downloaded on this machine are reused without redundant downloads.
 fn external_openbot_runtime_roots() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for env_key in ["OPENBOT_USER_DATA", "OPENBOT_DATA_DIR"] {
-        if let Some(dir) = std::env::var_os(env_key).filter(|s| !s.is_empty()) {
-            out.push(PathBuf::from(dir).join("provider-runtimes"));
+    for suffix in ["USER_DATA", "DATA_DIR"] {
+        if let Some(resolved) = BrandEnvResolver::resolve(suffix) {
+            out.push(PathBuf::from(resolved.value.trim()).join("provider-runtimes"));
         }
     }
-    let home = std::env::var_os("HOME")
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()))
-        .map(PathBuf::from);
-    if let Some(h) = home {
+    if let Some(brand_paths) = BrandConfigPaths::detect() {
+        out.push(brand_paths.primary_config_dir().join("provider-runtimes"));
+        for (_, legacy_dir) in brand_paths.legacy_dirs() {
+            out.push(legacy_dir.join("provider-runtimes"));
+        }
+        let h = brand_paths.home_dir().to_path_buf();
         #[cfg(target_os = "macos")]
         {
+            out.push(
+                h.join("Library")
+                    .join("Application Support")
+                    .join("Fabushi")
+                    .join("provider-runtimes"),
+            );
             out.push(
                 h.join("Library")
                     .join("Application Support")
@@ -337,11 +345,13 @@ fn external_openbot_runtime_roots() -> Vec<PathBuf> {
         #[cfg(target_os = "windows")]
         {
             if let Some(appdata) = std::env::var_os("APPDATA").filter(|s| !s.is_empty()) {
+                out.push(PathBuf::from(&appdata).join("Fabushi").join("provider-runtimes"));
                 out.push(PathBuf::from(appdata).join("OpenBot").join("provider-runtimes"));
             }
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
+            out.push(h.join(".config").join("Fabushi").join("provider-runtimes"));
             out.push(h.join(".config").join("OpenBot").join("provider-runtimes"));
             out.push(
                 h.join(".local")
@@ -566,10 +576,9 @@ fn cached_login_shell_path_dirs() -> Vec<PathBuf> {
 }
 
 fn configured_cli_path_override(provider_id: &str) -> Option<PathBuf> {
-    let key = format!("OPENBOT_{}_PATH", provider_id.trim().to_ascii_uppercase());
-    std::env::var_os(key)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+    let suffix = format!("{}_PATH", provider_id.trim().to_ascii_uppercase());
+    BrandEnvResolver::resolve(&suffix)
+        .map(|resolved| PathBuf::from(resolved.value.trim()))
         .filter(|p| p.is_file())
 }
 

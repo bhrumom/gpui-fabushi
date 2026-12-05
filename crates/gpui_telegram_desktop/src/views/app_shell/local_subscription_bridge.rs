@@ -431,7 +431,7 @@ fn vertex_token_url_from_item(item: &ClientSubscriptionSyncItem) -> Option<Strin
 }
 
 fn is_local_offline_test_mode() -> bool {
-    if std::env::var_os("HERMES_FORCE_LIVE_HEALTH_CHECK").is_some() {
+    if fabushi_harness::brand::BrandEnvResolver::resolve("FORCE_LIVE_HEALTH_CHECK").is_some() {
         return false;
     }
     if cfg!(test)

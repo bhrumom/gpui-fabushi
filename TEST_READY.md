@@ -615,3 +615,16 @@ Every row below is verified directly against `scripts/run_tdesktop_fusion_e2e.py
 | `TD-F71` Multi-Human + Multi-Bot Group Orchestration & Real Talk Mode | `CALL-007`, `CALL-008`, `BOT-025`, `BOT-026`, `BOT-027` | `BOT-012` (`EC-12`), `BOT-013` (`EC-11`), `BOT-014` | `PAIR-001` (`flow-a`), `PAIR-008` | `SCEN-003`, `SCEN-005` | `11` live / `1` static |
 | `TD-F72` Zero-Telegram Purity, Self-Hosted Production Packaging & Live Deploy | `PURE-001`, `PURE-002`, `PURE-003`, `PURE-004` | `PURE-001`, `PURE-002`, `PURE-003`, `PURE-004` | `PAIR-008`, `PAIR-012`, `PAIR-024` | `SCEN-008`, `SCEN-009` | `7` live / `6` static |
 | `TD-F73` Preserved OpenBot Shell, Apple ContentHub & Ledger Closure | `PURE-005`, `PURE-006`, `PURE-007`, `PURE-008` | `PURE-005`, `PURE-006`, `PURE-007`, `PURE-008`, `PURE-009` | `PAIR-006` (`flow-f`), `PAIR-024` | `SCEN-010` | `6` live / `6` static |
+
+
+---
+
+## Dual-Layer Browser Subagent Framework Readiness Matrix (Append-Only)
+
+| Feature ID | Capability Scope | Automated Suites & Verified Counts | Security & Guardrail Status |
+| :--- | :--- | :--- | :--- |
+| `BSUB-01` | `browser-policy` Origin Policy, SSRF/IDN/IPv6/Obfuscated-IPv4, Protected Page Classifier & Sandbox Path Policy | `cargo test -p browser-policy --offline` (`75 passed, 0 failed`) | `apps/browser-engine` standalone `cargo metadata` PASS; `#![deny(unsafe_code)]` |
+| `BSUB-02` | `bot-browser` Anti-Stealth Removal, Strict 22-Method CDP, Authoritative `Page.getFrameTree` Origin, `SessionSandbox` Cross-Origin Auto-Cleanup & `BrowserHostFacts` | `cargo test -p bot-browser --offline -- --test-threads=2` (9 targets, `132 passed, 0 failed`) | Zero stealth flags (`0` grep matches); Phase A/B independent red-team audit PASS |
+| `BSUB-03` | `gpui_telegram_agent` Immutable `LockedToolPolicy`, Isolated `SecurityEngine`, Stateful `BrowserSubagentManager`, Dual-Channel Fence + `[BROWSER_HOST_FACTS]` (4 LLM Protocols) & `OriginApprovalGate` | `browser_subagent_e2e_tests` (`18 passed`), `browser_automation_m3_tests` (`15 passed`), `--lib` (`159 passed`) | Phase C independent red-team audit (H1–H6, M1–M3) PASS |
+| `BSUB-04` | `gpui_telegram_desktop` Auto Side-Panel Companion, Collapsible Activity/Artifacts Card, Fail-Closed 500ms Domain Approval UI, Structured `TakeoverReason` & `Settings > Browser` Persistence | `cargo test -p gpui_telegram_desktop --test browser_subagent_ui_tests --offline` (`12 passed, 0 failed`) | Phase D independent red-team audit (H1–H2, M1–M2) PASS; `Fabushi` branding clean |
+| `BSUB-05` | Workspace Guardrails & Redlines | `check_opencode_guardrails.py` (`6/6 PASS`), `check_fabushi_harness_guardrails.py` (`7/7 PASS`), `verify_ledger_closure.py --ci-without-upstream --skip-cargo` (Gates 1–6.6 & code-level 0 violations) | Append-only prefix preserved (`0` deleted lines in `TEST_INFRA.md` / `TEST_READY.md`) |

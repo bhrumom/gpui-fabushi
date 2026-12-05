@@ -17,9 +17,16 @@ pub mod voice_card;
 
 pub use album_card::AlbumMessageView;
 pub use bot_assist_card::{
-    compute_captcha_display_size, mask_secret_bullets, pixel_to_normalized_click_point,
-    render_bot_assist_card, BotAssistCardAction, BotAssistCardModel, BotAssistClickDraft,
-    BotAssistLoginDraft, BotAssistLoginField,
+    build_domain_approval_display, compute_captcha_display_size, export_sandbox_download_to_dir,
+    export_sandbox_download_to_dir_checked, format_download_size, format_sha256_short,
+    is_domain_approval_prompt_unlocked, mask_secret_bullets, pixel_to_normalized_click_point,
+    read_verified_subagent_screenshot, render_bot_assist_card,
+    should_suppress_legacy_card_in_subagent_session, takeover_banner_spec,
+    try_resolve_domain_approval_guard_in_map, BotAssistCard, BotAssistCardAction,
+    BotAssistCardModel, BotAssistClickDraft, BotAssistLoginDraft, BotAssistLoginField,
+    BrowserDomainApprovalCard, BrowserSubagentActivityCard, BrowserSubagentDownloadItem,
+    BrowserSubagentStepItem, DomainApprovalDisplayInfo, DomainApprovalPromptState,
+    TakeoverBannerSpec,
 };
 pub use bot_keyboard::InlineBotKeyboardView;
 pub use call_card::CallMessageView;

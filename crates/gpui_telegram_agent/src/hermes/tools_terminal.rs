@@ -7,9 +7,102 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{broadcast, oneshot};
+
+/// Reads from an async stream in fixed chunks, retaining at most `max_bytes` in memory while
+/// draining any excess output to prevent unbounded OOM allocations or pipe deadlocks.
+async fn read_bounded_stream<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> (Vec<u8>, bool) {
+    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < max_bytes {
+                    let remaining = max_bytes - buf.len();
+                    let take = n.min(remaining);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (buf, truncated)
+}
+
+/// Reads a single newline-delimited line while strictly capping in-memory bytes per line to
+/// `max_line_bytes` (draining any remainder up to `\n`/EOF) so a huge single-line stream cannot OOM.
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_line_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut line_bytes = Vec::new();
+    let mut saw_any = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            break;
+        }
+        saw_any = true;
+        let (consume_len, found_nl) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        let slice = if found_nl {
+            let mut end = consume_len - 1;
+            if end > 0 && available[end - 1] == b'\r' {
+                end -= 1;
+            }
+            &available[..end]
+        } else {
+            &available[..consume_len]
+        };
+        if line_bytes.len() < max_line_bytes {
+            let take = slice.len().min(max_line_bytes - line_bytes.len());
+            line_bytes.extend_from_slice(&slice[..take]);
+        }
+        reader.consume(consume_len);
+        if found_nl {
+            break;
+        }
+    }
+    if !saw_any {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8_lossy(&line_bytes).into_owned()))
+}
+
+/// Force-terminates an entire Unix process group (`-pid`) created via `Command::process_group(0)`
+/// so background/grandchild processes are never leaked as orphans.
+fn kill_process_group_unix(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        let kill_bin = if Path::new("/bin/kill").is_file() {
+            "/bin/kill"
+        } else {
+            "kill"
+        };
+        let _ = std::process::Command::new(kill_bin)
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
 
 use super::security::{evaluate_command_risk_detailed, scan_content_for_injection};
 use super::toolsets::{
@@ -372,22 +465,22 @@ impl TerminalBackend for ConfiguredTerminalBackend {
             })?;
             let child_pid = child.id();
 
-            let mut stdout_pipe = child.stdout.take();
-            let mut stderr_pipe = child.stderr.take();
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
 
             let stdout_task = tokio::spawn(async move {
-                let mut buf = Vec::new();
-                if let Some(ref mut r) = stdout_pipe {
-                    let _ = r.read_to_end(&mut buf).await;
+                if let Some(r) = stdout_pipe {
+                    read_bounded_stream(r, max_output_bytes).await
+                } else {
+                    (Vec::new(), false)
                 }
-                buf
             });
             let stderr_task = tokio::spawn(async move {
-                let mut buf = Vec::new();
-                if let Some(ref mut r) = stderr_pipe {
-                    let _ = r.read_to_end(&mut buf).await;
+                if let Some(r) = stderr_pipe {
+                    read_bounded_stream(r, max_output_bytes).await
+                } else {
+                    (Vec::new(), false)
                 }
-                buf
             });
 
             let mut timed_out = false;
@@ -403,29 +496,25 @@ impl TerminalBackend for ConfiguredTerminalBackend {
                 }
                 Err(_) => {
                     timed_out = true;
-                    #[cfg(unix)]
-                    if let Some(pid) = child_pid {
-                        let kill_bin = if Path::new("/bin/kill").is_file() {
-                            "/bin/kill"
-                        } else {
-                            "kill"
-                        };
-                        let _ = std::process::Command::new(kill_bin)
-                            .args(["-KILL", "--", &format!("-{pid}")])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
-                    }
-                    let _ = child_pid;
+                    kill_process_group_unix(child_pid);
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                     124
                 }
             };
 
-            let raw_out = stdout_task.await.unwrap_or_default();
-            let raw_err = stderr_task.await.unwrap_or_default();
+            let (raw_out, out_stream_trunc) =
+                tokio::time::timeout(Duration::from_millis(500), stdout_task)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+            let (raw_err, err_stream_trunc) =
+                tokio::time::timeout(Duration::from_millis(500), stderr_task)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
             let (stdout, out_trunc) = truncate_lossy(&raw_out, max_output_bytes);
             let (stderr, err_trunc) = truncate_lossy(&raw_err, max_output_bytes);
 
@@ -434,7 +523,7 @@ impl TerminalBackend for ConfiguredTerminalBackend {
                 exit_code,
                 stdout,
                 stderr,
-                truncated: out_trunc || err_trunc,
+                truncated: out_stream_trunc || err_stream_trunc || out_trunc || err_trunc,
                 timed_out,
                 duration_ms: started.elapsed().as_millis() as u64,
             })
@@ -706,10 +795,14 @@ pub struct ProcessPollResult {
     pub stderr_delta: String,
 }
 
+/// Default maximum number of exited background processes retained in `ProcessRegistry`.
+const DEFAULT_MAX_EXITED_PROCESSES: usize = 64;
+
 /// Live registry of persistent background child processes keyed by `process_id` / handle.
 pub struct ProcessRegistry {
     next_id: AtomicU64,
-    processes: Mutex<HashMap<String, Arc<ManagedProcess>>>,
+    processes: Arc<Mutex<HashMap<String, Arc<ManagedProcess>>>>,
+    max_exited: usize,
 }
 
 impl Default for ProcessRegistry {
@@ -720,9 +813,36 @@ impl Default for ProcessRegistry {
 
 impl ProcessRegistry {
     pub fn new() -> Self {
+        Self::with_max_exited(DEFAULT_MAX_EXITED_PROCESSES)
+    }
+
+    pub fn with_max_exited(max_exited: usize) -> Self {
         Self {
             next_id: AtomicU64::new(1),
-            processes: Mutex::new(HashMap::new()),
+            processes: Arc::new(Mutex::new(HashMap::new())),
+            max_exited,
+        }
+    }
+
+    fn prune_exited_map(map: &mut HashMap<String, Arc<ManagedProcess>>, max_exited: usize) {
+        let mut exited: Vec<(DateTime<Utc>, String)> = map
+            .iter()
+            .filter_map(|(id, proc_entry)| {
+                let is_running = proc_entry.buffer.lock().map(|b| b.running).unwrap_or(false);
+                if !is_running {
+                    Some((proc_entry.started_at, id.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if exited.len() <= max_exited {
+            return;
+        }
+        exited.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let to_remove = exited.len() - max_exited;
+        for (_, id) in exited.into_iter().take(to_remove) {
+            map.remove(&id);
         }
     }
 
@@ -740,6 +860,10 @@ impl ProcessRegistry {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            command.process_group(0);
+        }
 
         let mut child: Child = command.spawn().map_err(|e| {
             format!(
@@ -817,12 +941,15 @@ impl ProcessRegistry {
             let buf_ref = Arc::clone(&buffer);
             let ev_tx = event_tx.clone();
             let pid_str = process_id.clone();
+            let processes_weak = Arc::downgrade(&self.processes);
+            let max_exited = self.max_exited;
             tokio::spawn(async move {
                 let exit_code = tokio::select! {
                     status_res = child.wait() => {
                         status_res.ok().and_then(|s| s.code())
                     }
                     _ = kill_rx => {
+                        kill_process_group_unix(os_pid);
                         let _ = child.kill().await;
                         child.wait().await.ok().and_then(|s| s.code()).or(Some(-9))
                     }
@@ -846,6 +973,11 @@ impl ProcessRegistry {
                 } else {
                     (String::new(), String::new())
                 };
+                if let Some(map_arc) = processes_weak.upgrade() {
+                    if let Ok(mut map) = map_arc.lock() {
+                        Self::prune_exited_map(&mut map, max_exited);
+                    }
+                }
                 let _ = ev_tx.send(ProcessEvent::Exited {
                     process_id: pid_str,
                     exit_code,
@@ -871,6 +1003,7 @@ impl ProcessRegistry {
 
         let summary = Self::summarize_entry(&proc_arc).await;
         if let Ok(mut map) = self.processes.lock() {
+            Self::prune_exited_map(&mut map, self.max_exited);
             map.insert(process_id, proc_arc);
         }
         Ok(summary)
@@ -1502,20 +1635,26 @@ async fn run_subprocess_sandbox(
         resolved_path
     };
 
+    let sandbox_str = sandbox_dir.to_string_lossy().into_owned();
     let mut cmd = Command::new(&program);
     cmd.args(&prog_args)
         .current_dir(&sandbox_dir)
         .env_clear()
         .env("PATH", effective_path)
-        .env("TMPDIR", sandbox_dir.to_string_lossy().as_ref())
+        .env("HOME", &sandbox_str)
+        .env("USERPROFILE", &sandbox_str)
+        .env("XDG_CONFIG_HOME", sandbox_dir.join(".config").to_string_lossy().as_ref())
+        .env("XDG_CACHE_HOME", sandbox_dir.join(".cache").to_string_lossy().as_ref())
+        .env("TMPDIR", &sandbox_str)
         .env("LANG", "C.UTF-8")
         .env("HERMES_INPUT_JSON", input_val.to_string())
         .env("HERMES_ALLOWED_TOOLS", allowed_tools.join(","))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(home) = gpui_telegram_core::shell_env::user_home_dir() {
-        cmd.env("HOME", home);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
     }
 
     let mut child = match cmd.spawn() {
@@ -1527,17 +1666,18 @@ async fn run_subprocess_sandbox(
             )
         }
     };
+    let child_pid = child.id();
 
     let mut child_stdin = child.stdin.take();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
     let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf).await;
+        if let Some(r) = stderr_pipe {
+            read_bounded_stream(r, 32_768).await.0
+        } else {
+            Vec::new()
         }
-        buf
     });
 
     let mut stdout_collected = String::new();
@@ -1545,9 +1685,10 @@ async fn run_subprocess_sandbox(
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
 
     if let Some(out_pipe) = stdout_pipe {
-        let mut lines = BufReader::new(out_pipe).lines();
+        let mut reader = BufReader::new(out_pipe);
         loop {
-            let next_line = tokio::time::timeout_at(deadline, lines.next_line()).await;
+            let next_line =
+                tokio::time::timeout_at(deadline, read_bounded_line(&mut reader, 256 * 1024)).await;
             match next_line {
                 Ok(Ok(Some(line))) => {
                     if let Some(rpc_json_str) = line.strip_prefix("__HERMES_RPC__:") {
@@ -1557,17 +1698,18 @@ async fn run_subprocess_sandbox(
                             let _ = stdin.write_all(format!("{reply}\n").as_bytes()).await;
                             let _ = stdin.flush().await;
                         }
-                    } else {
-                        if stdout_collected.len() < 65_536 {
-                            stdout_collected.push_str(&line);
-                            stdout_collected.push('\n');
-                        }
+                    } else if stdout_collected.len() < 65_536 {
+                        stdout_collected.push_str(&line);
+                        stdout_collected.push('\n');
                     }
                 }
                 Ok(Ok(None)) => break,
                 Ok(Err(_)) => break,
                 Err(_) => {
+                    kill_process_group_unix(child_pid);
                     let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    stderr_task.abort();
                     return HermesToolResult::err(
                         "execute_code",
                         format!("Sandboxed {language} execution timed out after {timeout_ms}ms"),
@@ -1581,11 +1723,18 @@ async fn run_subprocess_sandbox(
     let status = match tokio::time::timeout_at(deadline, child.wait()).await {
         Ok(Ok(s)) => s,
         _ => {
+            kill_process_group_unix(child_pid);
             let _ = child.kill().await;
+            let _ = child.wait().await;
+            stderr_task.abort();
             return HermesToolResult::err("execute_code", "Sandboxed process timed out on exit");
         }
     };
-    let err_bytes = stderr_task.await.unwrap_or_default();
+    let err_bytes = tokio::time::timeout(Duration::from_millis(500), stderr_task)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
     let (stderr_str, _) = truncate_lossy(&err_bytes, 32_768);
     let exit_code = status.code().unwrap_or(-1);
 
@@ -2322,6 +2471,183 @@ mod tests {
                 .expect("inspect hydrated PATH");
             assert_eq!(path_out.exit_code, 0);
             assert!(!path_out.stdout.trim().is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_sec08_foreground_streaming_cap_bounds_output() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hermes_sec08_cap_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        #[cfg(unix)]
+        {
+            let backend = ConfiguredTerminalBackend::new(TerminalBackendConfig::default());
+            // Emit ~128 KiB to stdout while capping capture to 2048 bytes
+            let out = backend
+                .execute(
+                    "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'A'",
+                    &tmp,
+                    5_000,
+                    2048,
+                    true,
+                )
+                .await
+                .expect("bounded foreground exec");
+            assert_eq!(out.exit_code, 0);
+            assert!(out.truncated, "oversized stdout must set truncated=true");
+            assert!(
+                out.stdout.len() <= 2048,
+                "stdout exceeded cap: {} > 2048",
+                out.stdout.len()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_sec08_background_process_group_kill_and_exited_pruning() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hermes_sec08_bg_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        #[cfg(unix)]
+        {
+            let reg = ProcessRegistry::with_max_exited(2);
+            let cfg = TerminalBackendConfig::default();
+
+            // 1. Spawn background shell that spawns a grandchild `sleep 30`, then kill the group
+            let bg = reg
+                .spawn_background(&cfg, "sleep 30 & echo CHILD_PID:$!; wait", &tmp, true)
+                .await
+                .expect("spawn bg with child");
+            let mut grandchild_pid: Option<u32> = None;
+            for _ in 0..20 {
+                let poll = reg.poll(&bg.process_id, 100).await.unwrap();
+                if let Some(idx) = poll.stdout_delta.find("CHILD_PID:") {
+                    let rest = &poll.stdout_delta[idx + "CHILD_PID:".len()..];
+                    let num_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(p) = num_str.parse::<u32>() {
+                        grandchild_pid = Some(p);
+                        break;
+                    }
+                }
+            }
+            let gpid = grandchild_pid.expect("should capture grandchild pid");
+            let killed = reg.kill(&bg.process_id).await.expect("kill bg");
+            assert!(!killed.running);
+
+            // Give OS a brief moment to reap the SIGKILLed grandchild in the killed process group
+            let mut still_alive = true;
+            for _ in 0..20 {
+                let status = std::process::Command::new("/bin/kill")
+                    .args(["-0", &gpid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                if !status.is_ok_and(|s| s.success()) {
+                    still_alive = false;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                !still_alive,
+                "grandchild pid {gpid} must be terminated when background process group is killed"
+            );
+
+            // 2. Exited process pruning keeps at most `max_exited` (2) exited entries
+            for i in 0..4 {
+                let p = reg
+                    .spawn_background(&cfg, &format!("echo done_{i}"), &tmp, true)
+                    .await
+                    .unwrap();
+                let _ = reg.poll(&p.process_id, 1000).await;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let remaining = reg.list().await;
+            let exited_count = remaining.iter().filter(|p| !p.running).count();
+            assert!(
+                exited_count <= 2,
+                "exited process count ({exited_count}) must be pruned to <= 2"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_sec08_execute_code_isolates_home_and_kills_group_on_timeout() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hermes_sec08_sandbox_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        #[cfg(unix)]
+        {
+            let ctx = HermesToolContext::new(&tmp);
+            let res = HermesToolExecutor::execute(
+                "execute_code",
+                json!({
+                    "language": "sh",
+                    "code": "printf '%s' \"$HOME\""
+                }),
+                &ctx,
+            )
+            .await;
+            assert!(res.success, "execute_code failed: {}", res.output);
+            let reported_home = res.output.trim();
+            assert!(
+                reported_home.contains("hermes_sandbox_"),
+                "sandbox HOME should point to isolated temp sandbox_dir, got: '{reported_home}'"
+            );
+            if let Some(real_home) = gpui_telegram_core::shell_env::user_home_dir() {
+                assert_ne!(
+                    Path::new(reported_home),
+                    real_home.as_path(),
+                    "execute_code must NEVER pass real host HOME into sandbox"
+                );
+            }
+
+            // Timeout kills entire process group including spawned grandchild
+            let pid_file = tmp.join("sandbox_child.pid");
+            let timeout_res = HermesToolExecutor::execute(
+                "execute_code",
+                json!({
+                    "language": "sh",
+                    "timeout_ms": 350,
+                    "code": format!("sleep 30 & echo $! > \"{}\"; wait", pid_file.display())
+                }),
+                &ctx,
+            )
+            .await;
+            assert!(!timeout_res.success, "timed out sandbox must return error");
+            assert!(timeout_res.output.contains("timed out"));
+            if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
+                if let Ok(gpid) = raw_pid.trim().parse::<u32>() {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let alive = std::process::Command::new("/bin/kill")
+                        .args(["-0", &gpid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    assert!(
+                        !alive,
+                        "sandbox grandchild {gpid} must be terminated on timeout via killpg"
+                    );
+                }
+            }
         }
 
         let _ = std::fs::remove_dir_all(&tmp);

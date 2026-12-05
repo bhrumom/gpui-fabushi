@@ -732,14 +732,16 @@ async fn test_tools_toolsets_patch_rollback_backends_processes_security_tts_kanb
     assert_eq!(&wav[8..12], b"WAVE");
     assert!(dur_ms > 0 && !wf.is_empty());
 
+    // text_to_speech must reject synthetic local sine-wave fallback honestly
     let tts_res = HermesToolExecutor::execute(
         "text_to_speech",
         json!({ "text": "Audio subsystem online", "provider": "local" }),
         &ctx,
     )
     .await;
-    assert!(tts_res.success);
-    assert!(!tts_res.artifacts.is_empty());
+    assert!(!tts_res.success, "text_to_speech(local) must fail honestly");
+    assert_eq!(tts_res.structured.as_ref().unwrap()["status"], "unavailable");
+    assert!(tts_res.artifacts.is_empty());
 
     // All 14 kanban_* tools
     let b = HermesToolExecutor::execute(
@@ -836,7 +838,7 @@ async fn test_tools_toolsets_patch_rollback_backends_processes_security_tts_kanb
     assert_eq!(search_cards.structured.unwrap()["count"], 1);
     assert!(HermesToolExecutor::execute("kanban_delete_card", json!({ "card_id": &card_id }), &ctx).await.success);
 
-    // delegate_task concurrent subagents
+    // delegate_task concurrent subagents fail honestly when no HermesStateBridge is attached
     let del_res = HermesToolExecutor::execute(
         "delegate_task",
         json!({
@@ -850,8 +852,14 @@ async fn test_tools_toolsets_patch_rollback_backends_processes_security_tts_kanb
         &ctx,
     )
     .await;
-    assert!(del_res.success, "delegate_task failed: {:?}", del_res.error);
-    assert_eq!(del_res.structured.unwrap()["outcomes"].as_array().unwrap().len(), 2);
+    assert!(
+        !del_res.success,
+        "delegate_task without state_bridge must fail honestly instead of returning placeholder text"
+    );
+    let del_st = del_res.structured.unwrap();
+    let outcomes = del_st["outcomes"].as_array().unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes.iter().all(|o| o["success"] == false));
 
     // cronjob_manage
     let cron_res = HermesToolExecutor::execute(

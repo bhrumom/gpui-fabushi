@@ -24,7 +24,8 @@ pub enum ExportFormat {
     Cli,
     OpenApi,
     Mcp,
-    Hermes,
+    /// Primary Fabushi tool schema export (`--format fabushi`, legacy alias `--format hermes`).
+    Fabushi,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +49,8 @@ impl GlobalOptions {
         let env_server = std::env::var("FABUSHI_SERVER_URL")
             .ok()
             .or_else(|| std::env::var("GPUI_TELEGRAM_SERVER_URL").ok())
+            .or_else(|| std::env::var("OPENBOT_SERVER_URL").ok())
+            .or_else(|| std::env::var("ORCA_SERVER_URL").ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let server_explicit = env_server.is_some();
@@ -57,11 +60,16 @@ impl GlobalOptions {
             .ok()
             .or_else(|| std::env::var("GPUI_TELEGRAM_TOKEN").ok())
             .or_else(|| std::env::var("GPUI_TG_TOKEN").ok())
+            .or_else(|| std::env::var("OPENBOT_TOKEN").ok())
+            .or_else(|| std::env::var("ORCA_AUTH_TOKEN").ok())
+            .or_else(|| std::env::var("ORCA_TOKEN").ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
         let socket_path = std::env::var("FABUSHI_IPC_SOCKET")
             .ok()
+            .or_else(|| std::env::var("GPUI_TELEGRAM_IPC_SOCKET").ok())
+            .or_else(|| std::env::var("ORCA_IPC_SOCKET").ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
@@ -405,6 +413,14 @@ pub fn parse_args(
         "schema" => parse_schema_args(args, idx, opts, help_requested),
         "approve" => parse_approve_args(args, idx, opts, help_requested),
         "fabushi" | "runtime" | "openbot" => parse_openbot_args(args, idx, opts, help_requested),
+        "avatar-eval" | "theme-eval" | "ui-probe" => {
+            parse_openbot_args(args, idx - 1, opts, help_requested)
+        }
+        "workflow" => parse_top_level_workflow_args(args, idx, opts, help_requested),
+        "agent" => parse_top_level_agent_args(args, idx, opts, help_requested),
+        "serve" if has_local_runtime_serve_flag(&args[idx..]) => {
+            parse_openbot_args(args, idx - 1, opts, help_requested)
+        }
         other => {
             if let Some(outcome) =
                 parse_unified_command(other, args, idx, &mut opts, help_requested)?
@@ -639,10 +655,10 @@ fn parse_export_schema_args(
                     "cli" => ExportFormat::Cli,
                     "openapi" => ExportFormat::OpenApi,
                     "mcp" => ExportFormat::Mcp,
-                    "fabushi" | "hermes" => ExportFormat::Hermes,
+                    "fabushi" | "hermes" => ExportFormat::Fabushi,
                     other => {
                         return Err(CliError::Usage(format!(
-                            "Unsupported export format '{other}' (expected cli, openapi, mcp, fabushi, or hermes)"
+                            "Unsupported export format '{other}' (expected cli, openapi, mcp, fabushi, or legacy alias hermes)"
                         )));
                     }
                 };
@@ -1143,5 +1159,171 @@ fn parse_typed_arg(
             Ok(val)
         }
         _ => Ok(Value::String(raw.to_string())),
+    }
+}
+
+fn has_local_runtime_serve_flag(tail: &[String]) -> bool {
+    tail.iter().any(|raw| {
+        matches!(
+            split_flag_eq(raw).0,
+            "--data-dir" | "--bind" | "--team-token" | "--automation-port"
+        )
+    })
+}
+
+fn parse_top_level_workflow_args(
+    args: &[String],
+    mut idx: usize,
+    opts: GlobalOptions,
+    mut help_requested: bool,
+) -> Result<ParsedCli, CliError> {
+    let mut leading_flags: Vec<String> = Vec::new();
+    while idx < args.len() && args[idx].starts_with('-') {
+        let raw = &args[idx];
+        let (flag, eq_val) = split_flag_eq(raw);
+        if matches!(flag, "-h" | "--help") {
+            help_requested = true;
+            idx += 1;
+            continue;
+        }
+        leading_flags.push(raw.clone());
+        if flag == "--data-dir" && eq_val.is_none() && idx + 1 < args.len() {
+            idx += 1;
+            leading_flags.push(args[idx].clone());
+        }
+        idx += 1;
+    }
+
+    if idx >= args.len() {
+        return Ok(ParsedCli {
+            options: opts,
+            command: CliCommand::Help {
+                topic: Some("workflow".into()),
+            },
+        });
+    }
+
+    let raw_action = args[idx].as_str();
+    idx += 1;
+    let mapped_action = match raw_action {
+        "save" | "workflow-save" => "workflow-save",
+        "run" | "workflow-run" => "workflow-run",
+        "help" => {
+            return Ok(ParsedCli {
+                options: opts,
+                command: CliCommand::Help {
+                    topic: Some("workflow".into()),
+                },
+            });
+        }
+        other => {
+            return Err(CliError::UnknownCommand(format!(
+                "Unknown workflow action '{other}' (expected save|run)"
+            )));
+        }
+    };
+
+    let mut synth = Vec::with_capacity(2 + leading_flags.len() + args.len().saturating_sub(idx));
+    synth.push("platform".to_string());
+    synth.push(mapped_action.to_string());
+    synth.extend(leading_flags);
+    synth.extend_from_slice(&args[idx..]);
+    parse_openbot_args(&synth, 0, opts, help_requested)
+}
+
+fn parse_top_level_agent_args(
+    args: &[String],
+    idx: usize,
+    mut opts: GlobalOptions,
+    help_requested: bool,
+) -> Result<ParsedCli, CliError> {
+    let tail = &args[idx..];
+    let sub = crate::orca_commands::peek_subcommand(args, idx);
+    let tail_has_help = tail
+        .iter()
+        .any(|raw| matches!(split_flag_eq(raw).0, "-h" | "--help"));
+
+    if sub.is_none() {
+        if tail.is_empty() || help_requested || tail_has_help {
+            return Ok(ParsedCli {
+                options: opts,
+                command: CliCommand::Help {
+                    topic: Some("agent".into()),
+                },
+            });
+        }
+    }
+
+    if sub == Some("bind-computer") {
+        if let Some(outcome) = parse_unified_command("bot", args, idx, &mut opts, help_requested)? {
+            return match outcome {
+                UnifiedParseOutcome::Command(cmd) => Ok(ParsedCli {
+                    options: opts,
+                    command: CliCommand::Unified(cmd),
+                }),
+                UnifiedParseOutcome::Help(_) => Ok(ParsedCli {
+                    options: opts,
+                    command: CliCommand::Help {
+                        topic: Some("agent".into()),
+                    },
+                }),
+                UnifiedParseOutcome::Version => Ok(ParsedCli {
+                    options: opts.clone(),
+                    command: CliCommand::Version {
+                        envelope: opts.output_format == Some(OutputFormat::Json),
+                    },
+                }),
+            };
+        }
+    }
+
+    let has_data_dir = tail.iter().any(|t| split_flag_eq(t).0 == "--data-dir");
+    let has_remote_bot_flag = tail.iter().any(|t| {
+        matches!(
+            split_flag_eq(t).0,
+            "--server"
+                | "-s"
+                | "--server-url"
+                | "--remote"
+                | "--handle"
+                | "--bot-id"
+                | "--display-name"
+                | "--workspace-id"
+                | "--actor-json"
+        )
+    });
+    let is_local_only_action = matches!(
+        sub,
+        Some("generate-profile" | "duplicate" | "export" | "import")
+    );
+    let is_shared_crud = matches!(sub, Some("create" | "list" | "get" | "update" | "delete"));
+    let use_local_runtime = has_data_dir
+        || is_local_only_action
+        || (is_shared_crud && !has_remote_bot_flag && !opts.server_explicit && !opts.remote);
+
+    if use_local_runtime {
+        let mut synth = Vec::with_capacity(1 + tail.len());
+        synth.push("agent".to_string());
+        synth.extend_from_slice(tail);
+        return parse_openbot_args(&synth, 0, opts, help_requested);
+    }
+
+    match crate::orca_commands::parse_orca_command("bot", args, idx, &mut opts, help_requested)? {
+        UnifiedParseOutcome::Command(cmd) => Ok(ParsedCli {
+            options: opts,
+            command: CliCommand::Unified(cmd),
+        }),
+        UnifiedParseOutcome::Help(_) => Ok(ParsedCli {
+            options: opts,
+            command: CliCommand::Help {
+                topic: Some("agent".into()),
+            },
+        }),
+        UnifiedParseOutcome::Version => Ok(ParsedCli {
+            options: opts.clone(),
+            command: CliCommand::Version {
+                envelope: opts.output_format == Some(OutputFormat::Json),
+            },
+        }),
     }
 }

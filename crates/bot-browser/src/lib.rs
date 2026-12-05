@@ -3,8 +3,10 @@ pub mod cdp;
 pub mod design_mode;
 pub mod e2ee_sync;
 pub mod engine;
+pub mod host_facts;
 pub mod observer;
 pub mod orchestrator;
+pub mod sandbox;
 pub mod script_app;
 pub mod session_import;
 pub mod sidecar;
@@ -16,13 +18,23 @@ pub use backend::{
     ActionOutcome, BrowserHealthReport, BrowserHealthState, BrowserPerformanceMetrics,
     BrowserSessionBackend, CdpBrowserBackend, ChromeLaunchConfig, KeyEventKind, KeyInputEvent,
     NavigationResult, OffscreenFrameBuffer, PointerButton, PointerEventKind, PointerInputEvent,
-    discover_chrome_binary,
+    canonicalize_navigation_url, discover_chrome_binary, evaluate_navigation_url_policy,
+    origin_deny_code_str, validate_and_canonicalize_navigation_url, validate_navigation_dns_ips,
+    validate_navigation_url, validate_navigation_url_with_policy, validate_resolved_ips,
 };
+pub use cdp::validate_cdp_command;
 pub use engine::*;
+pub use host_facts::{
+    BlockedOriginEvent, BrowserHostFacts, HostFactsCollector, OriginObservation,
+    UserDeniedOriginEvent, generate_untrusted_fence_nonce, redact_sensitive_url,
+    wrap_untrusted_browser_payload, wrap_untrusted_browser_payload_with_nonce,
+};
+pub use sandbox::{SandboxCleanupReport, SandboxDownloadRecord, SessionSandbox, sha256_prefix};
 pub use observer::{
-    FABUSHI_OBSERVER_BOOT_JS, PostActionProbe, PreActionBaseline, adaptive_post_action_probe,
-    build_click_overlay_option_js, build_ensure_observer_baseline_js,
-    build_native_select_or_inspect_js, build_probe_post_action_js, capture_pre_action_baseline,
+    FABUSHI_OBSERVER_BOOT_JS, FABUSHI_OBSERVER_ISOLATED_WORLD_NAME, PostActionProbe,
+    PreActionBaseline, adaptive_post_action_probe, build_click_overlay_option_js,
+    build_ensure_observer_baseline_js, build_native_select_or_inspect_js,
+    build_probe_post_action_js, build_read_observer_snapshot_js, capture_pre_action_baseline,
 };
 pub use design_mode::{
     DesignBoxEdges, DesignBoxModel, DesignCaptureContract, DesignDiffMode, DesignDomPayload,

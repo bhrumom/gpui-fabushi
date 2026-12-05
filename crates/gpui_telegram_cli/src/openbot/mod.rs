@@ -479,21 +479,47 @@ pub fn resolve_data_dir(explicit: Option<&Path>) -> PathBuf {
     {
         return dir.to_path_buf();
     }
-    if let Ok(env_dir) = std::env::var("OPENBOT_DATA_DIR") {
+    if let Ok(env_dir) = std::env::var("FABUSHI_DATA_DIR") {
         let trimmed = env_dir.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
         }
     }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        let trimmed = xdg.trim();
+    if let Ok(fabushi_home) = std::env::var("FABUSHI_HOME") {
+        let trimmed = fabushi_home.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+            return PathBuf::from(trimmed).join("data");
         }
     }
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(".openbot-data")
+    // Legacy read-only env fallbacks (`OPENBOT_DATA_DIR`, `ORCA_DATA_DIR`, `XDG_DATA_HOME`).
+    for legacy_key in ["OPENBOT_DATA_DIR", "ORCA_DATA_DIR", "XDG_DATA_HOME"] {
+        if let Ok(env_dir) = std::env::var(legacy_key) {
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+    }
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("USERPROFILE").ok().filter(|s| !s.trim().is_empty()));
+    let default_fabushi_dir = match home {
+        Some(h) => PathBuf::from(h).join(".fabushi").join("data"),
+        None => std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(".fabushi")
+            .join("data"),
+    };
+    if !default_fabushi_dir.exists() {
+        let legacy_cwd = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(".openbot-data");
+        if legacy_cwd.is_dir() {
+            return legacy_cwd;
+        }
+    }
+    default_fabushi_dir
 }
 
 pub fn open_host_runtime(data_dir: &Path) -> Result<Arc<OpenBotHostRuntime>, CliError> {
@@ -682,20 +708,23 @@ pub fn parse_avatar_hue(raw: &str) -> Result<AvatarHue, CliError> {
 
 fn openbot_help_text(subcommand: Option<&str>, action: Option<&str>) -> String {
     let target = match (subcommand, action) {
-        (Some(s), Some(a)) if s != "help" => format!("fabushi {s} {a}"),
-        (Some(s), None) if s != "help" => format!("fabushi {s}"),
-        _ => "fabushi".to_string(),
+        (Some(s), Some(a)) if s != "help" => format!("{s} {a}"),
+        (Some(s), None) if s != "help" => s.to_string(),
+        _ => "<subcommand>".to_string(),
     };
     format!(
         "Usage: fabushi {target} [flags] [--data-dir <dir>] [--json]\n\
+         Compat aliases: fabushi openbot ... | fabushi runtime ... | fabushi fabushi ...\n\
+         Config & Data:  --data-dir > $FABUSHI_DATA_DIR > $FABUSHI_HOME/data > ~/.fabushi/data\n\
+                         (legacy read-only fallbacks: $OPENBOT_DATA_DIR, $ORCA_DATA_DIR, $XDG_DATA_HOME)\n\
          \n\
-         Subcommands:\n\
+         Fabushi Runtime Subcommands:\n\
            avatar-eval   Evaluate Bloub/Plush avatar profiles, geometry, motion, clusters & images\n\
            theme-eval    Evaluate Fabushi dark/light/custom palettes, OKLab chat colors & backdrops\n\
-           ui-probe      Run any of the 15 headless Fabushi GPUI UI & dual-surface probes\n\
+           ui-probe      Run any of the 15 headless Fabushi UI & dual-surface probes\n\
            agent         Manage agents (create|list|get|update|delete|duplicate|generate-profile|export|import)\n\
            chat          1:1 chat, queue, branching, side-question, reactions, pins, DMs & mailbox\n\
-           channel       Multi-bot group channels (create|list|get|update|archive|restore|delete|post|assign|transfer|reply|result|stop|cancel|continue|reassign|history-packet)\n\
+           channel       Multi-agent group channels (create|list|get|update|archive|restore|delete|post|assign|transfer|reply|result|stop|cancel|continue|reassign|history-packet)\n\
            tools         Tool catalog, memory, shared agent-data SQL, skills, MCP, browser & vault\n\
            platform      Workflows, routines, webhooks, CRM, static sites, marketplace, HTML, voice & bridges\n\
            serve         Start live /v1/* Team API HTTP/SSE and loopback automation servers\n"

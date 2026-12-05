@@ -1105,6 +1105,7 @@ name = "browser-policy"
 version = "0.0.1"
 dependencies = [
  "libc",
+ "serde",
  "serde_json",
  "windows-sys 0.61.2",
 ]
@@ -2687,6 +2688,38 @@ name = "fabushi_cli_shim"
 version = "2.2.6"
 
 [[package]]
+name = "fabushi_harness"
+version = "2.2.6"
+dependencies = [
+ "async-trait",
+ "bot-browser",
+ "browser-policy",
+ "chacha20poly1305",
+ "chrono",
+ "fs2",
+ "getrandom 0.2.17",
+ "hex",
+ "keyring",
+ "libc",
+ "notify",
+ "opencode_core",
+ "parking_lot",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "fabushi_miniapp"
 version = "1.3.0"
 dependencies = [
@@ -2754,6 +2787,22 @@ dependencies = [
  "tracing",
  "uuid",
  "xcap",
+]
+
+[[package]]
+name = "fabushi_ui_specs"
+version = "2.2.6"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "image",
+ "notify",
+ "openbot_contracts",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]
@@ -3571,11 +3620,13 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bot-browser",
+ "browser-policy",
  "chacha20poly1305",
  "chrono",
  "chrono-tz",
  "ed25519-dalek",
  "fabushi-messaging-core",
+ "fabushi_harness",
  "getrandom 0.2.17",
  "gpui_telegram_community",
  "gpui_telegram_core",
@@ -3587,6 +3638,7 @@ dependencies = [
  "mahayana-host-protocol",
  "mahayana-host-runtime",
  "mahayana-node-agent-coordinator",
+ "orca_core",
  "parking_lot",
  "reqwest",
  "rusqlite",
@@ -3610,8 +3662,8 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "fabushi_remote_engine",
+ "fabushi_ui_specs",
  "gpui_telegram_core",
- "gpui_telegram_desktop",
  "gpui_telegram_proto",
  "gpui_telegram_server",
  "openbot_contracts",
@@ -3692,6 +3744,7 @@ dependencies = [
  "chrono",
  "gpui_telegram_core",
  "gpui_telegram_proto",
+ "libc",
  "parking_lot",
  "rusqlite",
  "serde",
@@ -3753,10 +3806,13 @@ dependencies = [
  "atproto_core",
  "base64 0.22.1",
  "bot-browser",
+ "browser-policy",
  "cc",
  "chrono",
  "fabushi-messaging-core",
+ "fabushi_harness",
  "fabushi_remote_engine",
+ "fabushi_ui_specs",
  "futures",
  "getrandom 0.2.17",
  "gpui",
@@ -3846,6 +3902,7 @@ dependencies = [
  "crossbeam-queue",
  "ed25519-dalek",
  "fabushi-messaging-core",
+ "fabushi_harness",
  "futures",
  "getrandom 0.2.17",
  "gpui_telegram_agent",
@@ -6051,6 +6108,7 @@ dependencies = [
  "chacha20poly1305",
  "chrono",
  "chrono-tz",
+ "fabushi_harness",
  "flate2",
  "futures",
  "getrandom 0.2.17",
@@ -6060,6 +6118,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "image",
+ "libc",
  "magpie_gateway",
  "openbot_contracts",
  "openbot_storage",
@@ -6129,6 +6188,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "fabushi_harness",
  "futures-util",
  "getrandom 0.2.17",
  "hex",
@@ -6176,12 +6236,15 @@ dependencies = [
 name = "orca_ide"
 version = "2.2.6"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "fabushi_harness",
  "getrandom 0.2.17",
  "hex",
  "http",
+ "keyring",
  "orca_bots",
  "orca_core",
  "parking_lot",

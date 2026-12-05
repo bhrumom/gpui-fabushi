@@ -66,8 +66,8 @@ impl NavDestination {
             Self::RemoteComputer => tr_str(lang_id, "远程电脑", "Remote Computer"),
             Self::Browser => tr_str(lang_id, "浏览器", "Browser"),
             Self::Community => tr_str(lang_id, "社区", "Community"),
-            Self::OrcaBots => tr_str(lang_id, "Orca 机器人", "Orca Bots"),
-            Self::OrcaIde => tr_str(lang_id, "Orca IDE", "Orca IDE"),
+            Self::OrcaBots => tr_str(lang_id, "Fabushi 智能体", "Fabushi Agents"),
+            Self::OrcaIde => tr_str(lang_id, "Fabushi 工作台", "Fabushi Workspace"),
             Self::SavedMessages => tr_str(lang_id, "收藏夹", "Saved Messages"),
             Self::Settings => tr_str(lang_id, "设置", "Settings"),
             Self::OpenBot => tr_str(lang_id, "法布施工作台", "Fabushi"),
@@ -199,13 +199,13 @@ impl NavRail {
             NavItem {
                 destination: NavDestination::OrcaBots,
                 icon_label: "orca_bots".to_string(),
-                tooltip: "Orca Bots".to_string(),
+                tooltip: "Fabushi Agents".to_string(),
                 unread_badge: 0,
             },
             NavItem {
                 destination: NavDestination::OrcaIde,
                 icon_label: "orca_ide".to_string(),
-                tooltip: "Orca IDE".to_string(),
+                tooltip: "Fabushi Workspace".to_string(),
                 unread_badge: 0,
             },
         ];

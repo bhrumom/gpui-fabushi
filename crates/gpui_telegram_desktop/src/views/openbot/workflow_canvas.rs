@@ -1060,15 +1060,17 @@ impl WorkflowCanvasState {
         })
     }
 
-    /// Validates and imports a portable `.openbot-workflow.json` envelope into this canvas.
+    /// Validates and imports a portable `.fabushi-workflow.json` (or legacy `.openbot-workflow.json`)
+    /// envelope into this canvas.
     pub fn import_portable_json(&mut self, raw: &serde_json::Value) -> Result<(), String> {
         let obj = raw
             .as_object()
             .ok_or_else(|| "portable workflow must be a JSON object".to_string())?;
         let fmt = obj.get("format").and_then(serde_json::Value::as_str).unwrap_or("");
-        if fmt != WORKFLOW_EXPORT_FORMAT {
+        if !crate::views::app_shell::is_supported_workflow_export_format(fmt) {
             return Err(format!(
-                "unsupported workflow export format '{fmt}': expected '{WORKFLOW_EXPORT_FORMAT}'"
+                "unsupported workflow export format '{fmt}': expected '{}' or '{WORKFLOW_EXPORT_FORMAT}'",
+                crate::views::app_shell::FABUSHI_WORKFLOW_EXPORT_FORMAT
             ));
         }
         let ver = obj.get("version").and_then(serde_json::Value::as_u64).unwrap_or(0);

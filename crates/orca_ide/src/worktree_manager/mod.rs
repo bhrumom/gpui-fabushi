@@ -9,7 +9,9 @@ mod tests;
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
+use fabushi_harness::workspace::{WorkspaceError, WorkspaceLease, WorkspaceManager};
 use orca_core::workspace_layout::{FolderWorkspace, validate_worktree_relative_path};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -22,11 +24,12 @@ use crate::agent_status_hooks::AgentRunState;
 use crate::{OrcaIdeRuntimeError, Result, now_epoch_ms};
 
 pub use yaml_include::{
-    ExecutedScriptStep, OrcaYamlExecutionReport, OrcaYamlRunRequest, OrcaYamlRunnerPlan,
-    OrcaYamlScriptPhase, PlannedScriptStep, ScriptOverrideMode, ScriptPlatform,
-    SharedDirectoryLinkResult, WorktreeIncludeCopyOptions, WorktreeIncludeCopyReport,
-    execute_orca_yaml_scripts, execute_worktree_include_copy, link_shared_directories,
-    parse_orca_yaml_text, plan_orca_yaml_scripts,
+    DEFAULT_ORCA_YAML_STEP_TIMEOUT, ExecutedScriptStep, OrcaYamlExecutionReport,
+    OrcaYamlRunRequest, OrcaYamlRunnerPlan, OrcaYamlScriptPhase, PlannedScriptStep,
+    ScriptOverrideMode, ScriptPlatform, SharedDirectoryLinkResult, WorktreeIncludeCopyOptions,
+    WorktreeIncludeCopyReport, execute_orca_yaml_scripts, execute_orca_yaml_scripts_with_timeout,
+    execute_worktree_include_copy, link_shared_directories, parse_orca_yaml_text,
+    plan_orca_yaml_scripts, sanitize_setup_script_env,
 };
 
 /// Default base backoff window (5 minutes) after a failed first-work rename attempt.
@@ -112,6 +115,10 @@ pub struct TrustedFloatingCwd {
     pub approved_at_ms: i64,
 }
 
+fn default_workspace_kind_folder() -> String {
+    "folder_workspace".to_string()
+}
+
 /// Persisted Git worktree metadata with parent/child lineage, creature auto-naming,
 /// rename backoff tracking, checkpoints, and kanban status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +145,13 @@ pub struct WorktreeRecord {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sparse_preset_id: Option<String>,
+    /// `true` when backed by a real Git worktree verified via `fabushi_harness::workspace`;
+    /// `false` when explicitly representing a non-Git folder workspace.
+    #[serde(default)]
+    pub is_git_worktree: bool,
+    /// Explicit semantic kind: `"git_worktree"` or `"folder_workspace"`.
+    #[serde(default = "default_workspace_kind_folder")]
+    pub workspace_kind: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -799,6 +813,162 @@ impl WorktreeManager {
             suffix = suffix.saturating_add(1);
         }
     }
+}
+
+fn map_harness_workspace_error(err: WorkspaceError) -> OrcaIdeRuntimeError {
+    match err {
+        WorkspaceError::BranchAlreadyCheckedOut { .. }
+        | WorkspaceError::UnregisteredExistingPath { .. } => {
+            OrcaIdeRuntimeError::conflict(err.to_string())
+        }
+        WorkspaceError::Io(io_err) => OrcaIdeRuntimeError::Io(io_err),
+        other => OrcaIdeRuntimeError::invalid_argument(other.to_string()),
+    }
+}
+
+fn run_git_cmd(cwd: &Path, args: &[&str]) -> std::result::Result<String, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to spawn git {:?}: {e}", args))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!("git {} failed: {detail}", args.join(" ")));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn detect_real_git_repo_root(path: &Path) -> Option<PathBuf> {
+    if !path.is_dir() {
+        return None;
+    }
+    // Verify via `fabushi_harness::workspace::WorkspaceManager::list_worktrees` so repo detection
+    // shares the exact same Git authority as the unified harness.
+    WorkspaceManager::list_worktrees(path).ok()?;
+    let top = run_git_cmd(path, &["rev-parse", "--show-toplevel"]).ok()?;
+    if top.is_empty() {
+        return None;
+    }
+    Some(canonicalize_best_effort(Path::new(&top)))
+}
+
+/// Provisions or validates a real Git worktree at `target_path` on `branch_name` using the
+/// strict `git worktree prune -> fabushi_harness WorkspaceManager::list_worktrees -> add` order.
+fn provision_real_git_worktree(
+    repo_root: &Path,
+    target_path: &Path,
+    branch_name: &str,
+) -> Result<PathBuf> {
+    // 1. Ensure repository has at least one commit (HEAD valid).
+    run_git_cmd(repo_root, &["rev-parse", "--verify", "HEAD"]).map_err(|e| {
+        OrcaIdeRuntimeError::invalid_argument(format!(
+            "git repository '{}' has unborn HEAD: {e}",
+            repo_root.display()
+        ))
+    })?;
+
+    // 2. Strict sequence: prune stale metadata -> list live worktrees via fabushi_harness.
+    let _ = run_git_cmd(repo_root, &["worktree", "prune"]);
+    let existing = WorkspaceManager::list_worktrees(repo_root).map_err(map_harness_workspace_error)?;
+
+    let canonical_target = canonicalize_best_effort(target_path);
+    if existing
+        .iter()
+        .any(|entry| canonicalize_best_effort(&entry.path) == canonical_target)
+    {
+        return Ok(canonical_target);
+    }
+
+    // If `target_path` is an empty shell directory without `.git`, remove it so `git worktree add`
+    // can materialize the real checkout cleanly; refuse clobbering non-empty unregistered dirs.
+    if target_path.exists() {
+        if target_path.is_dir() && !target_path.join(".git").exists() {
+            let is_empty = std::fs::read_dir(target_path)?
+                .next()
+                .is_none();
+            if is_empty {
+                std::fs::remove_dir(target_path)?;
+            } else {
+                return Err(OrcaIdeRuntimeError::conflict(format!(
+                    "target worktree path '{}' exists and is non-empty without git worktree metadata",
+                    target_path.display()
+                )));
+            }
+        } else {
+            return Err(OrcaIdeRuntimeError::conflict(format!(
+                "target worktree path '{}' exists outside registered git worktrees",
+                target_path.display()
+            )));
+        }
+    }
+
+    if let Some(parent) = target_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let local_ref = format!("refs/heads/{branch_name}");
+    let branch_exists = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["show-ref", "--verify", "--quiet", &local_ref])
+        .status()
+        .is_ok_and(|s| s.success());
+
+    let target_str = target_path.to_string_lossy().into_owned();
+    if branch_exists {
+        if let Some(checked_out) = existing
+            .iter()
+            .find(|entry| entry.branch.as_deref() == Some(branch_name))
+        {
+            return Err(OrcaIdeRuntimeError::conflict(format!(
+                "branch '{branch_name}' is already checked out at '{}'",
+                checked_out.path.display()
+            )));
+        }
+        run_git_cmd(repo_root, &["worktree", "add", &target_str, branch_name])
+            .map_err(OrcaIdeRuntimeError::invalid_argument)?;
+    } else {
+        run_git_cmd(
+            repo_root,
+            &["worktree", "add", "-b", branch_name, &target_str],
+        )
+        .map_err(OrcaIdeRuntimeError::invalid_argument)?;
+    }
+
+    Ok(canonicalize_best_effort(target_path))
+}
+
+impl WorktreeManager {
+    /// Acquires a concurrency-locked isolated [`WorkspaceLease`] directly via
+    /// `fabushi_harness::workspace::WorkspaceManager::acquire_git_worktree`
+    /// (`prune -> list -> add` under per-repo mutex + `fs2` file lock).
+    pub fn acquire_isolated_worktree_lease(
+        &self,
+        repo_root: &Path,
+        worktrees_root: &Path,
+        lease_slug: &str,
+        preferred_branch: Option<&str>,
+        auto_cleanup_on_drop: bool,
+    ) -> Result<WorkspaceLease> {
+        WorkspaceManager::acquire_git_worktree(
+            repo_root,
+            worktrees_root,
+            lease_slug,
+            preferred_branch,
+            auto_cleanup_on_drop,
+        )
+        .map_err(map_harness_workspace_error)
+    }
 
     pub fn create_worktree(&self, req: CreateWorktreeRequest) -> Result<WorktreeRecord> {
         self.create_worktree_with_auto_flag(req, None)
@@ -810,7 +980,8 @@ impl WorktreeManager {
         auto_generated_name: Option<bool>,
     ) -> Result<WorktreeRecord> {
         let repo_root = normalize_absolute_or_clean_path(&req.repo_root.to_string_lossy())?;
-        let worktree_path = normalize_absolute_or_clean_path(&req.worktree_path.to_string_lossy())?;
+        let mut worktree_path =
+            normalize_absolute_or_clean_path(&req.worktree_path.to_string_lossy())?;
 
         if let Some(parent_id) = &req.parent_worktree_id {
             let _ = self.get_worktree(parent_id)?;
@@ -836,6 +1007,23 @@ impl WorktreeManager {
             ),
         };
 
+        // When `repo_root` is a real Git repository, materialize/verify a genuine Git worktree
+        // via `prune -> list -> add` (backed by `fabushi_harness::workspace`). Otherwise record
+        // explicit non-Git `folder_workspace` semantics instead of fabricating Git metadata.
+        let (is_git_worktree, workspace_kind) =
+            if let Some(actual_repo_root) = detect_real_git_repo_root(Path::new(&repo_root)) {
+                let resolved_wt = provision_real_git_worktree(
+                    &actual_repo_root,
+                    Path::new(&worktree_path),
+                    &branch_name,
+                )?;
+                worktree_path =
+                    normalize_absolute_or_clean_path(&resolved_wt.to_string_lossy())?;
+                (true, "git_worktree".to_string())
+            } else {
+                (false, "folder_workspace".to_string())
+            };
+
         let now = now_epoch_ms();
         let id = req.id.unwrap_or_else(|| Uuid::new_v4().to_string());
         let title = req.title.unwrap_or_else(|| branch_name.clone());
@@ -856,6 +1044,8 @@ impl WorktreeManager {
             workspace_status: Some(WorkspaceStatus::Todo.as_str().to_string()),
             pinned: false,
             sparse_preset_id: None,
+            is_git_worktree,
+            workspace_kind,
             created_at_ms: now,
             updated_at_ms: now,
         };
@@ -1058,9 +1248,79 @@ impl WorktreeManager {
             Some(parent) => parent.join(&new_branch),
             None => PathBuf::from(&new_branch),
         };
-        let new_path = normalize_absolute_or_clean_path(&new_path_buf.to_string_lossy())?;
+        let mut new_path = normalize_absolute_or_clean_path(&new_path_buf.to_string_lossy())?;
 
-        if ctx.rename_directory_on_disk
+        // Detect whether this worktree belongs to a genuine Git repository. For real Git
+        // worktrees, NEVER corrupt `.git` gitdir links via raw `fs::rename`: perform real
+        // `git branch -m` + `git worktree move` + `git worktree repair`.
+        let git_repo_root = detect_real_git_repo_root(Path::new(&wt.repo_root));
+        let is_real_git_wt = git_repo_root.as_ref().is_some_and(|repo_root| {
+            let canonical_old = canonicalize_best_effort(&old_path_buf);
+            WorkspaceManager::list_worktrees(repo_root).is_ok_and(|entries| {
+                entries
+                    .iter()
+                    .any(|e| canonicalize_best_effort(&e.path) == canonical_old)
+            })
+        });
+
+        if is_real_git_wt {
+            let repo_root = git_repo_root.as_ref().expect("checked above");
+            let canonical_repo = canonicalize_best_effort(repo_root);
+            let canonical_old = canonicalize_best_effort(&old_path_buf);
+            let is_linked_worktree = canonical_old != canonical_repo;
+
+            // Step 1: Rename the Git branch inside the worktree.
+            if old_branch != new_branch
+                && let Err(err) = run_git_cmd(&old_path_buf, &["branch", "-m", &old_branch, &new_branch])
+            {
+                wt.rename_failure_count = wt.rename_failure_count.saturating_add(1);
+                wt.last_rename_failure_at_ms = Some(ctx.now_ms);
+                wt.updated_at_ms = ctx.now_ms;
+                self.save_worktree(&wt)?;
+                let backoff =
+                    compute_rename_backoff_ms(ctx.base_backoff_ms, wt.rename_failure_count);
+                return Ok(FirstWorkRenameOutcome::Failed {
+                    error: err,
+                    failure_count: wt.rename_failure_count,
+                    retry_after_ms: backoff,
+                });
+            }
+
+            // Step 2: Move linked Git worktree via `git worktree move` + `git worktree repair`.
+            if ctx.rename_directory_on_disk
+                && is_linked_worktree
+                && old_path_buf.exists()
+                && old_path_buf != new_path_buf
+            {
+                let old_str = old_path_buf.to_string_lossy().into_owned();
+                let new_str = new_path_buf.to_string_lossy().into_owned();
+                if let Err(err) = run_git_cmd(repo_root, &["worktree", "move", &old_str, &new_str])
+                {
+                    // Roll back the branch rename so Git & metadata remain consistent.
+                    if old_branch != new_branch {
+                        let _ = run_git_cmd(&old_path_buf, &["branch", "-m", &new_branch, &old_branch]);
+                    }
+                    wt.rename_failure_count = wt.rename_failure_count.saturating_add(1);
+                    wt.last_rename_failure_at_ms = Some(ctx.now_ms);
+                    wt.updated_at_ms = ctx.now_ms;
+                    self.save_worktree(&wt)?;
+                    let backoff =
+                        compute_rename_backoff_ms(ctx.base_backoff_ms, wt.rename_failure_count);
+                    return Ok(FirstWorkRenameOutcome::Failed {
+                        error: err,
+                        failure_count: wt.rename_failure_count,
+                        retry_after_ms: backoff,
+                    });
+                }
+                let _ = run_git_cmd(repo_root, &["worktree", "repair", &new_str]);
+                new_path = normalize_absolute_or_clean_path(
+                    &canonicalize_best_effort(&new_path_buf).to_string_lossy(),
+                )?;
+            } else if !is_linked_worktree {
+                // Main repository checkout directory itself cannot be moved by `git worktree move`.
+                new_path = old_path.clone();
+            }
+        } else if ctx.rename_directory_on_disk
             && old_path_buf.exists()
             && old_path_buf != new_path_buf
             && let Err(err) = std::fs::rename(&old_path_buf, &new_path_buf)

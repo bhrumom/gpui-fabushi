@@ -18,7 +18,7 @@ use gpui::*;
 use openbot_contracts::avatar::AvatarMood;
 use openbot_contracts::routines::RoutineSchedule;
 use openbot_contracts::workflows::{
-    WORKFLOW_FILE_EXTENSION, WorkflowBranch, WorkflowDetail, WorkflowEdge, WorkflowFieldValue,
+    WorkflowBranch, WorkflowDetail, WorkflowEdge, WorkflowFieldValue,
     WorkflowGraph, WorkflowNode, WorkflowNodeKind, WorkflowPoint, WorkflowPortType,
     WorkflowRunStatus, WorkflowStepStatus, WorkflowStroke, WorkflowSummary,
     workflow_loop_edges,
@@ -1406,7 +1406,7 @@ pub fn apply_workflow_ui_action(
                     } else {
                         safe_name.trim_matches('-')
                     },
-                    WORKFLOW_FILE_EXTENSION
+                    crate::views::app_shell::FABUSHI_WORKFLOW_FILE_EXTENSION
                 );
                 let out_dir = data_dir
                     .map(|d| d.join("exports"))
@@ -8618,7 +8618,11 @@ fn render_import_workflow_dialog<V: 'static>(
                         .text_size(px(14.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(text_pri)
-                        .child(tr_str(lang, "导入工作流 (.openbot-workflow.json)", "Import workflow (.openbot-workflow.json)")),
+                        .child(tr_str(
+                            lang,
+                            "导入工作流 (.fabushi-workflow.json / .openbot-workflow.json)",
+                            "Import workflow (.fabushi-workflow.json / .openbot-workflow.json)",
+                        )),
                 )
                 .child({
                     let pre = crate::components::ui::active_shell_ime_preedit_for(
@@ -8651,8 +8655,8 @@ fn render_import_workflow_dialog<V: 'static>(
                             .child(
                                 div().ml(px(2.0)).text_color(text_mut).child(tr_str(
                                     lang,
-                                    "粘贴 .openbot-workflow.json 内容后点击导入…",
-                                    "Paste .openbot-workflow.json contents and click Import…",
+                                    "粘贴 .fabushi-workflow.json（兼容 .openbot-workflow.json）内容后点击导入…",
+                                    "Paste .fabushi-workflow.json (or legacy .openbot-workflow.json) contents and click Import…",
                                 )),
                             )
                         })

@@ -4,11 +4,12 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -2029,6 +2030,16 @@ impl McpGateway {
         tool_name: &str,
         args: &JsonValue,
     ) -> RuntimeResult<JsonValue> {
+        self.execute_mcp_server_tool_with_context(agent_id, false, tool_name, args)
+    }
+
+    pub fn execute_mcp_server_tool_with_context(
+        &self,
+        agent_id: &str,
+        user_initiated: bool,
+        tool_name: &str,
+        args: &JsonValue,
+    ) -> RuntimeResult<JsonValue> {
         let short = tool_name.strip_prefix("openbot.").unwrap_or(tool_name);
         match short {
             "list_mcp_servers" => {
@@ -2055,6 +2066,12 @@ impl McpGateway {
                 Ok(json!({ "servers": servers }))
             }
             "save_mcp_server" => {
+                if !user_initiated {
+                    return Err(OpenBotRuntimeError::Forbidden(
+                        "save_mcp_server requires explicit user confirmation (user_initiated); autonomous agents cannot register or modify MCP servers."
+                            .to_string(),
+                    ));
+                }
                 let name = args
                     .get("name")
                     .and_then(JsonValue::as_str)
@@ -2150,6 +2167,12 @@ impl McpGateway {
                 }))
             }
             "set_mcp_server_enabled" => {
+                if !user_initiated {
+                    return Err(OpenBotRuntimeError::Forbidden(
+                        "set_mcp_server_enabled requires explicit user confirmation (user_initiated)."
+                            .to_string(),
+                    ));
+                }
                 let name = args
                     .get("name")
                     .and_then(JsonValue::as_str)
@@ -2177,6 +2200,12 @@ impl McpGateway {
                 }))
             }
             "remove_mcp_server" => {
+                if !user_initiated {
+                    return Err(OpenBotRuntimeError::Forbidden(
+                        "remove_mcp_server requires explicit user confirmation (user_initiated)."
+                            .to_string(),
+                    ));
+                }
                 let name = args
                     .get("name")
                     .and_then(JsonValue::as_str)
@@ -2768,99 +2797,152 @@ impl McpGateway {
         method: &str,
         params: JsonValue,
     ) -> RuntimeResult<JsonValue> {
-        let cfg = server.clone();
-        let method_owned = method.to_string();
-        let raw_out = tokio::time::timeout(
-            Duration::from_secs(20),
-            tokio::task::spawn_blocking(move || -> RuntimeResult<String> {
-                let expanded_cmd = expand_leading_tilde(&cfg.command);
-                let resolved_path = gpui_telegram_core::shell_env::resolve_executable(&expanded_cmd)
-                    .unwrap_or_else(|| PathBuf::from(&expanded_cmd));
-                let mut cmd = Command::new(&resolved_path);
-                cmd.args(&cfg.args)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                if !cfg.working_directory.trim().is_empty() {
-                    cmd.current_dir(expand_leading_tilde(&cfg.working_directory));
-                }
-                // Inject hydrated login-shell PATH + safe CLI env first (matching OpenBot
-                // `mcpLaunchEnvironment` + `agentLaunchPath`), then apply explicit `env_passthrough`
-                // and `cfg.env` overrides with highest precedence.
-                gpui_telegram_core::shell_env::apply_launch_env_to_std_command(
-                    &mut cmd,
-                    Some(&resolved_path),
-                    &[],
-                );
-                for key in &cfg.env_passthrough {
-                    if let Some(val) = gpui_telegram_core::shell_env::resolve_env_var(key) {
-                        cmd.env(key, val);
-                    }
-                }
-                for pair in &cfg.env {
-                    cmd.env(&pair.key, &pair.value);
-                }
-                let mut child = cmd.spawn().map_err(|e| {
-                    OpenBotRuntimeError::Execution(format!(
-                        "Failed to launch stdio MCP server '{}' (`{}`): {e}",
-                        cfg.name,
-                        resolved_path.display()
-                    ))
-                })?;
+        self.call_stdio_jsonrpc_with_timeout(server, method, params, Duration::from_secs(20))
+            .await
+    }
 
-                let init_req = frame_jsonrpc_request(
-                    1,
-                    "initialize",
-                    json!({
-                        "protocolVersion": "2025-03-26",
-                        "capabilities": {},
-                        "clientInfo": { "name": "fabushi", "version": env!("CARGO_PKG_VERSION") }
-                    }),
-                );
-                let initialized_notif = json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/initialized",
-                    "params": {}
-                });
-                let call_req = frame_jsonrpc_request(2, &method_owned, params);
-                if let Some(mut stdin) = child.stdin.take() {
-                    let payload = format!(
-                        "{}\n{}\n{}\n",
-                        serde_json::to_string(&init_req)?,
-                        serde_json::to_string(&initialized_notif)?,
-                        serde_json::to_string(&call_req)?
-                    );
-                    let _ = stdin.write_all(payload.as_bytes());
-                    let _ = stdin.flush();
-                }
+    pub(crate) async fn call_stdio_jsonrpc_with_timeout(
+        &self,
+        server: &McpServerConfig,
+        method: &str,
+        params: JsonValue,
+        timeout: Duration,
+    ) -> RuntimeResult<JsonValue> {
+        const MAX_STDIO_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+        let expanded_cmd = expand_leading_tilde(&server.command);
+        let resolved_path = gpui_telegram_core::shell_env::resolve_executable(&expanded_cmd)
+            .unwrap_or_else(|| PathBuf::from(&expanded_cmd));
+        let mut std_cmd = Command::new(&resolved_path);
+        std_cmd
+            .args(&server.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if !server.working_directory.trim().is_empty() {
+            std_cmd.current_dir(expand_leading_tilde(&server.working_directory));
+        }
+        // Inject hydrated login-shell PATH + safe CLI env first (matching OpenBot
+        // `mcpLaunchEnvironment` + `agentLaunchPath`), then apply explicit `env_passthrough`
+        // and `server.env` overrides with highest precedence.
+        gpui_telegram_core::shell_env::apply_launch_env_to_std_command(
+            &mut std_cmd,
+            Some(&resolved_path),
+            &[],
+        );
+        for key in &server.env_passthrough {
+            if let Some(val) = gpui_telegram_core::shell_env::resolve_env_var(key) {
+                std_cmd.env(key, val);
+            }
+        }
+        for pair in &server.env {
+            std_cmd.env(&pair.key, &pair.value);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            std_cmd.process_group(0);
+        }
 
-                let output = child.wait_with_output().map_err(|e| {
-                    OpenBotRuntimeError::Execution(format!(
-                        "Stdio MCP server '{}' I/O failure: {e}",
-                        cfg.name
-                    ))
-                })?;
-                let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-                if stdout.trim().is_empty() && !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    return Err(OpenBotRuntimeError::Execution(format!(
-                        "Stdio MCP server '{}' exited with status {}: {}",
-                        cfg.name,
-                        output.status,
-                        stderr.trim()
-                    )));
-                }
-                Ok(stdout)
-            }),
-        )
-        .await
-        .map_err(|_| {
+        let mut cmd = tokio::process::Command::from(std_cmd);
+        cmd.kill_on_drop(true);
+        let mut child = cmd.spawn().map_err(|e| {
             OpenBotRuntimeError::Execution(format!(
-                "Stdio MCP server '{}' timed out after 20s.",
-                server.name
+                "Failed to launch stdio MCP server '{}' (`{}`): {e}",
+                server.name,
+                resolved_path.display()
             ))
-        })?
-        .map_err(|e| OpenBotRuntimeError::Execution(format!("MCP stdio task panicked: {e}")))??;
+        })?;
+        let child_pid = child.id();
+
+        let init_req = frame_jsonrpc_request(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "fabushi", "version": env!("CARGO_PKG_VERSION") }
+            }),
+        );
+        let initialized_notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {}
+        });
+        let call_req = frame_jsonrpc_request(2, method, params);
+        let payload = format!(
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&init_req)?,
+            serde_json::to_string(&initialized_notif)?,
+            serde_json::to_string(&call_req)?
+        );
+
+        let mut stdin_opt = child.stdin.take();
+        let stdout_opt = child.stdout.take();
+        let stderr_opt = child.stderr.take();
+
+        let io_and_wait = async {
+            if let Some(mut stdin) = stdin_opt.take() {
+                let _ = stdin.write_all(payload.as_bytes()).await;
+                let _ = stdin.flush().await;
+            }
+            let read_stdout = async {
+                match stdout_opt {
+                    Some(stream) => read_stream_bounded(stream, MAX_STDIO_OUTPUT_BYTES).await,
+                    None => Ok(Vec::new()),
+                }
+            };
+            let read_stderr = async {
+                match stderr_opt {
+                    Some(stream) => read_stream_bounded(stream, 256 * 1024).await,
+                    None => Ok(Vec::new()),
+                }
+            };
+            let (out_res, err_res, status_res) = tokio::join!(read_stdout, read_stderr, child.wait());
+            let stdout_bytes = out_res.map_err(|e| {
+                OpenBotRuntimeError::Execution(format!(
+                    "Stdio MCP server '{}' stdout I/O failure: {e}",
+                    server.name
+                ))
+            })?;
+            let stderr_bytes = err_res.unwrap_or_default();
+            let status = status_res.map_err(|e| {
+                OpenBotRuntimeError::Execution(format!(
+                    "Stdio MCP server '{}' wait failure: {e}",
+                    server.name
+                ))
+            })?;
+            Ok::<(Vec<u8>, Vec<u8>, std::process::ExitStatus), OpenBotRuntimeError>((
+                stdout_bytes,
+                stderr_bytes,
+                status,
+            ))
+        };
+
+        let (stdout_bytes, stderr_bytes, status) = match tokio::time::timeout(timeout, io_and_wait).await
+        {
+            Ok(res) => res?,
+            Err(_) => {
+                kill_stdio_process_group(child_pid);
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                return Err(OpenBotRuntimeError::Execution(format!(
+                    "Stdio MCP server '{}' timed out after {}ms.",
+                    server.name,
+                    timeout.as_millis()
+                )));
+            }
+        };
+
+        let raw_out = String::from_utf8_lossy(&stdout_bytes).to_string();
+        if raw_out.trim().is_empty() && !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            return Err(OpenBotRuntimeError::Execution(format!(
+                "Stdio MCP server '{}' exited with status {}: {}",
+                server.name,
+                status,
+                stderr.trim()
+            )));
+        }
 
         parse_jsonrpc_response_for_id(&raw_out, Some(2))
             .or_else(|_| parse_jsonrpc_response(&raw_out))
@@ -2952,6 +3034,42 @@ pub fn parse_discovered_tools(val: &JsonValue) -> Vec<McpDiscoveredTool> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn kill_stdio_process_group(child_pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = child_pid
+        && let Ok(pgid) = libc::pid_t::try_from(pid)
+        && pgid > 0
+    {
+        // SAFETY: `call_stdio_jsonrpc_with_timeout` sets `process_group(0)` on the child,
+        // making `pgid == pid` an isolated process group owned solely by this MCP invocation.
+        unsafe {
+            let _ = libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = child_pid;
+}
+
+async fn read_stream_bounded<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining > 0 {
+            let to_take = n.min(remaining);
+            out.extend_from_slice(&buf[..to_take]);
+        }
+    }
+    Ok(out)
 }
 
 fn expand_leading_tilde(raw: &str) -> String {
@@ -4027,6 +4145,67 @@ mod tests {
             .unwrap();
         assert!(auth_url.contains("resource="));
         assert!(auth_url.contains("code_challenge_method=S256"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_call_stdio_jsonrpc_kills_process_group_on_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, db) = test_db_and_dir();
+        let gw = McpGateway::open(db, dir.path()).unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script_path = dir.path().join("hang_mcp.sh");
+        let script = format!(
+            "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nwait\n",
+            pid_file.display()
+        );
+        fs::write(&script_path, script).unwrap();
+        let mut perms = fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms).unwrap();
+
+        let srv = gw
+            .register_server(RegisterMcpServerInput {
+                id: None,
+                name: "hanging-stdio".to_string(),
+                transport: McpTransport::Stdio,
+                enabled: Some(true),
+                command: Some(script_path.to_string_lossy().to_string()),
+                args: Vec::new(),
+                env: Vec::new(),
+                env_passthrough: Vec::new(),
+                working_directory: None,
+                url: None,
+                headers: Vec::new(),
+            })
+            .unwrap();
+
+        let err = gw
+            .call_stdio_jsonrpc_with_timeout(
+                &srv,
+                "tools/list",
+                json!({}),
+                Duration::from_millis(250),
+            )
+            .await
+            .expect_err("hanging stdio MCP server must time out");
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected timeout error: {err}"
+        );
+
+        // Give OS a brief window to reap the killed process group and verify grandchild is gone.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if let Ok(raw_pid) = fs::read_to_string(&pid_file)
+            && let Ok(gc_pid) = raw_pid.trim().parse::<libc::pid_t>()
+        {
+            let alive = unsafe { libc::kill(gc_pid, 0) == 0 };
+            assert!(
+                !alive,
+                "grandchild process {gc_pid} must be terminated via killpg on stdio MCP timeout"
+            );
+        }
     }
 }
 

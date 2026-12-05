@@ -434,7 +434,12 @@ impl OpenBotToolRouter {
             | "save_mcp_server"
             | "test_mcp_server"
             | "set_mcp_server_enabled"
-            | "remove_mcp_server" => self.mcp.execute_mcp_server_tool(&ctx.agent_id, short, args),
+            | "remove_mcp_server" => self.mcp.execute_mcp_server_tool_with_context(
+                &ctx.agent_id,
+                ctx.user_initiated,
+                short,
+                args,
+            ),
 
             // --- Vault API Key Tools ---
             "request_api_key" | "list_api_keys" | "save_api_key" | "remove_api_key" => {
@@ -540,6 +545,15 @@ impl OpenBotToolRouter {
         });
 
         let store = self.database.agent_memory_store();
+        if !input.user_controlled
+            && let Some(mid) = input.memory_id.as_deref()
+            && let Some(sel) = store.get_selection(&input.agent_id, mid)?
+            && sel.user_controlled
+        {
+            return Err(OpenBotRuntimeError::Forbidden(
+                "The user controls this memory and only the user can modify it.".to_string(),
+            ));
+        }
         let actor = if input.user_controlled {
             MemorySelectionActor::User
         } else {
@@ -799,12 +813,17 @@ impl OpenBotToolRouter {
                     }
                 };
                 let essential = args.get("essential").and_then(JsonValue::as_bool);
-                let user_controlled = ctx.user_initiated
-                    || args
-                        .get("userControlled")
-                        .or_else(|| args.get("user_controlled"))
-                        .and_then(JsonValue::as_bool)
-                        .unwrap_or(false);
+                let requested_user_controlled = args
+                    .get("userControlled")
+                    .or_else(|| args.get("user_controlled"))
+                    .and_then(JsonValue::as_bool);
+                if !ctx.user_initiated && requested_user_controlled == Some(true) {
+                    return Err(OpenBotRuntimeError::Forbidden(
+                        "Only user-initiated requests may mark or modify userControlled memories."
+                            .to_string(),
+                    ));
+                }
+                let user_controlled = ctx.user_initiated;
                 let outcome = self.memory_put(MemoryPutInput {
                     agent_id: ctx.agent_id.clone(),
                     text,
@@ -985,6 +1004,12 @@ impl OpenBotToolRouter {
                 Ok(json!({ "keys": keys }))
             }
             "save_api_key" => {
+                if !ctx.user_initiated {
+                    return Err(OpenBotRuntimeError::Forbidden(
+                        "save_api_key requires explicit user confirmation (user_initiated); agents must use request_api_key."
+                            .to_string(),
+                    ));
+                }
                 let name = json_req_str(args, &["name"], "name")?;
                 let value = json_req_str(args, &["key", "value", "secret"], "key")?;
                 let saved = self
@@ -993,6 +1018,12 @@ impl OpenBotToolRouter {
                 Ok(serde_json::to_value(saved)?)
             }
             "remove_api_key" => {
+                if !ctx.user_initiated {
+                    return Err(OpenBotRuntimeError::Forbidden(
+                        "remove_api_key requires explicit user confirmation (user_initiated)."
+                            .to_string(),
+                    ));
+                }
                 let name = json_req_str(args, &["name"], "name")?;
                 let removed = self.vault.remove_api_key(&name)?;
                 Ok(json!({ "removed": removed, "name": name }))
@@ -1120,6 +1151,12 @@ impl OpenBotToolRouter {
                 map.entry("agentId".to_string())
                     .or_insert_with(|| JsonValue::String(ctx.agent_id.clone()));
                 let input = parse_update_agent_input(&map, &ctx.agent_id)?;
+                if !ctx.user_initiated && input.agent_id != ctx.agent_id {
+                    return Err(OpenBotRuntimeError::Forbidden(
+                        "An agent can only update its own profile; updating another agent requires user confirmation."
+                            .to_string(),
+                    ));
+                }
                 let initiator = (!ctx.user_initiated).then_some(ctx.agent_id.as_str());
                 let updated = self.agents.update_agent(&input, initiator)?;
                 Ok(serde_json::to_value(updated)?)
@@ -1127,7 +1164,7 @@ impl OpenBotToolRouter {
             "update_agents" => {
                 let initiator = (!ctx.user_initiated).then_some(ctx.agent_id.as_str());
                 if let Some(updates) = args.get("updates").and_then(JsonValue::as_array) {
-                    let mut results = Vec::with_capacity(updates.len());
+                    let mut parsed_inputs = Vec::with_capacity(updates.len());
                     for item in updates {
                         let map = item.as_object().ok_or_else(|| {
                             OpenBotRuntimeError::Validation(
@@ -1135,6 +1172,16 @@ impl OpenBotToolRouter {
                             )
                         })?;
                         let input = parse_update_agent_input(map, &ctx.agent_id)?;
+                        if !ctx.user_initiated && input.agent_id != ctx.agent_id {
+                            return Err(OpenBotRuntimeError::Forbidden(
+                                "An agent cannot update other agents; updating other agents requires user confirmation."
+                                    .to_string(),
+                            ));
+                        }
+                        parsed_inputs.push(input);
+                    }
+                    let mut results = Vec::with_capacity(parsed_inputs.len());
+                    for input in parsed_inputs {
                         results.push(self.agents.update_agent(&input, initiator)?);
                     }
                     return Ok(json!({ "agents": results }));
@@ -1145,6 +1192,12 @@ impl OpenBotToolRouter {
                 if agent_ids.is_empty() {
                     return Err(OpenBotRuntimeError::Validation(
                         "Provide non-empty 'agentIds' or 'updates' array for update_agents."
+                            .to_string(),
+                    ));
+                }
+                if !ctx.user_initiated && agent_ids.iter().any(|aid| aid != &ctx.agent_id) {
+                    return Err(OpenBotRuntimeError::Forbidden(
+                        "An agent cannot update other agents; updating other agents requires user confirmation."
                             .to_string(),
                     ));
                 }
@@ -1268,13 +1321,18 @@ impl OpenBotToolRouter {
                     "targetAgentId",
                 )?;
                 let reason = json_opt_str(args, &["reason"]);
-                let owner_hint = json_opt_str(args, &["activeTurnOwner", "active_turn_owner"])
-                    .and_then(|raw| ActiveTurnOwnerHint::parse(&raw));
+                // Never trust tool-supplied `activeTurnOwner`; derive ownership solely from
+                // authenticated runtime context (`ctx.agent_id` & `ctx.user_initiated`).
+                let derived_owner_hint = if ctx.user_initiated {
+                    Some(ActiveTurnOwnerHint::Caller)
+                } else {
+                    None
+                };
                 let outcome = self.scheduler.interrupt_agent(InterruptAgentInput {
                     caller_agent_id: ctx.agent_id.clone(),
                     target_agent_id,
                     reason,
-                    active_turn_owner: owner_hint,
+                    active_turn_owner: derived_owner_hint,
                     requester_ids: Vec::new(),
                     idempotency_key: ctx.call_id.clone(),
                 })?;
@@ -1427,8 +1485,22 @@ impl OpenBotToolRouter {
             }
             "close_wait" => {
                 let wait_id = json_req_str(args, &["waitId", "wait_id", "id"], "waitId")?;
-                let owner_id = json_opt_str(args, &["agentId", "agent_id"])
-                    .unwrap_or_else(|| ctx.agent_id.clone());
+                let requested_owner = json_opt_str(args, &["agentId", "agent_id"]);
+                if !ctx.user_initiated
+                    && requested_owner
+                        .as_deref()
+                        .is_some_and(|id| id != ctx.agent_id)
+                {
+                    return Err(OpenBotRuntimeError::Forbidden(
+                        "An agent can only close its own waits; closing another agent's wait requires user confirmation."
+                            .to_string(),
+                    ));
+                }
+                let owner_id = if ctx.user_initiated {
+                    requested_owner.unwrap_or_else(|| ctx.agent_id.clone())
+                } else {
+                    ctx.agent_id.clone()
+                };
                 let closed = self
                     .database
                     .agent_wait_store()
@@ -1436,8 +1508,22 @@ impl OpenBotToolRouter {
                 Ok(json!({ "closed": closed, "waitId": wait_id }))
             }
             "list_waits" => {
-                let owner_id = json_opt_str(args, &["agentId", "agent_id"])
-                    .unwrap_or_else(|| ctx.agent_id.clone());
+                let requested_owner = json_opt_str(args, &["agentId", "agent_id"]);
+                if !ctx.user_initiated
+                    && requested_owner
+                        .as_deref()
+                        .is_some_and(|id| id != ctx.agent_id)
+                {
+                    return Err(OpenBotRuntimeError::Forbidden(
+                        "An agent can only list its own waits; listing another agent's waits requires user confirmation."
+                            .to_string(),
+                    ));
+                }
+                let owner_id = if ctx.user_initiated {
+                    requested_owner.unwrap_or_else(|| ctx.agent_id.clone())
+                } else {
+                    ctx.agent_id.clone()
+                };
                 let waits = self.database.agent_wait_store().list(&owner_id)?;
                 Ok(json!({ "waits": waits, "count": waits.len() }))
             }

@@ -6,6 +6,8 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write as _;
+use std::path::Path;
+use std::sync::Arc;
 
 use openbot_contracts::agents::{
     AgentAccess, AgentBackupModels, AgentModelChoice, UpdateAgentInput,
@@ -29,11 +31,11 @@ use openbot_runtime::{
     FillCardRequest, FillFieldEntry, FillFieldsRequest, GenerateProfileRequest, HANDOFF_MAX_CHARS,
     HANDOFF_START, InterruptAgentInput, LinkPaymentRequest, MAX_BROWSER_TABS, MailboxSendInput,
     MemoryPutInput, MemorySearchInput, OpenBotHostRuntime, OpenBotRuntimeError, PinActor,
-    PinMessageInput, PostChannelMessageInput, QueueAddInput, QueueSteerInput, ReactMessageInput,
-    RegisterMcpServerInput, SaveSkillInput, SendChatMessageInput, SideQuestionInput,
-    StartTurnRequest, SubmitSecretRequest, TakeoverRequest, ToolCallContext, UpdateChannelInput,
-    VaultSaveInput, all_provider_harnesses, build_handoff_packet, compute_totp, generate_pkce_s256,
-    verify_pkce_s256,
+    PinMessageInput, PostChannelMessageInput, ProviderBackend, ProviderCompletionInput,
+    QueueAddInput, QueueSteerInput, ReactMessageInput, RegisterMcpServerInput, RuntimeResult,
+    SaveSkillInput, SendChatMessageInput, SideQuestionInput, StartTurnRequest, SubmitSecretRequest,
+    TakeoverRequest, ToolCallContext, UpdateChannelInput, VaultSaveInput, all_provider_harnesses,
+    build_handoff_packet, compute_totp, generate_pkce_s256, verify_pkce_s256,
 };
 use openbot_storage::{
     AgentSqlMode, McpTransport, MemoryInclusion, SendDirectMessageInput, direct_thread_id,
@@ -41,6 +43,55 @@ use openbot_storage::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
+
+/// Explicit deterministic test backend injected only by integration tests that exercise
+/// scheduler/channel/lifecycle state machines without live external LLM API keys.
+struct TestDeterministicProviderBackend;
+
+impl ProviderBackend for TestDeterministicProviderBackend {
+    fn complete_turn(&self, input: &ProviderCompletionInput) -> RuntimeResult<String> {
+        let mode_tag = if input.handoff_prompt.is_some() {
+            "continued via backup handoff"
+        } else {
+            "completed"
+        };
+        Ok(format!(
+            "{} ({}/{} — {}): Processed request \"{}\".",
+            input.agent.name,
+            input.provider.as_str(),
+            input.model,
+            mode_tag,
+            input.prompt.trim()
+        ))
+    }
+
+    fn generate_ephemeral_text(
+        &self,
+        provider: AgentProviderId,
+        model: &str,
+        prompt: &str,
+    ) -> RuntimeResult<String> {
+        if prompt.contains("Return a JSON object with exactly: name (1-80 characters)") {
+            return Ok(json!({
+                "name": "Database Migration Assistant",
+                "title": "Build a database migration assistant",
+                "description": "Dedicated specialist focused on database migrations.",
+                "avatarSeed": "database-migration-assistant",
+                "avatarHue": 180,
+                "sectionId": null
+            })
+            .to_string());
+        }
+        Ok(format!("[{}/{}] {}", provider.as_str(), model, prompt.trim()))
+    }
+}
+
+fn open_test_host(path: &Path) -> Arc<OpenBotHostRuntime> {
+    let host = OpenBotHostRuntime::open(path).expect("open host runtime");
+    host.providers()
+        .set_provider_backend(Some(Arc::new(TestDeterministicProviderBackend)));
+    host
+}
 
 fn make_agent(host: &OpenBotHostRuntime, name: &str) -> openbot_contracts::agents::AgentSummary {
     host.agents()
@@ -61,7 +112,7 @@ fn make_agent(host: &OpenBotHostRuntime, name: &str) -> openbot_contracts::agent
 #[test]
 fn ob_f06_providers_failover_lifecycle_dup_import_export_and_privilege_guard() {
     let dir = TempDir::new().expect("tempdir");
-    let host = OpenBotHostRuntime::open(dir.path()).expect("open host runtime");
+    let host = open_test_host(dir.path());
 
     // 1. All 18 built-in provider harnesses + zero starter bots on empty DB
     assert_eq!(host.agents().list_agents().len(), 0);
@@ -184,7 +235,7 @@ fn ob_f06_providers_failover_lifecycle_dup_import_export_and_privilege_guard() {
 #[test]
 fn ob_f06_muse_refusal_duplication_import_export_privilege_guard_and_cap() {
     let dir = TempDir::new().expect("tempdir");
-    let host = OpenBotHostRuntime::open(dir.path()).expect("open host runtime");
+    let host = open_test_host(dir.path());
 
     // 1. Muse refusal on generate_profile vs valid Codex generate_profile + welcome delivery
     let muse_err = host.agents().generate_profile(&GenerateProfileRequest {
@@ -290,7 +341,7 @@ fn ob_f06_muse_refusal_duplication_import_export_privilege_guard_and_cap() {
     assert_eq!(exported.exported_count, 1);
 
     let dir2 = TempDir::new().expect("tempdir2");
-    let host2 = OpenBotHostRuntime::open(dir2.path()).expect("host2");
+    let host2 = open_test_host(dir2.path());
     let imported = host2
         .agents()
         .import_archive(&bundle_path, None)
@@ -326,7 +377,7 @@ fn ob_f06_muse_refusal_duplication_import_export_privilege_guard_and_cap() {
 
     // 5. <= 100 agent cap
     let cap_dir = TempDir::new().expect("cap_dir");
-    let cap_host = OpenBotHostRuntime::open(cap_dir.path()).expect("cap_host");
+    let cap_host = open_test_host(cap_dir.path());
     for i in 0..100 {
         let _ = make_agent(&cap_host, &format!("Bot-{i:03}"));
     }
@@ -342,7 +393,7 @@ fn ob_f06_muse_refusal_duplication_import_export_privilege_guard_and_cap() {
 #[test]
 fn ob_f07_compaction_attention_scheduler_mailbox_and_dms() {
     let dir = TempDir::new().expect("tempdir");
-    let host = OpenBotHostRuntime::open(dir.path()).expect("open host runtime");
+    let host = open_test_host(dir.path());
     let a1 = make_agent(&host, "Alpha");
     let a2 = make_agent(&host, "Beta");
     let acp_agent = host
@@ -637,7 +688,7 @@ fn ob_f07_compaction_attention_scheduler_mailbox_and_dms() {
 #[test]
 fn ob_f07_fifty_pin_limit_guard() {
     let dir = TempDir::new().expect("tempdir");
-    let host = OpenBotHostRuntime::open(dir.path()).expect("open host runtime");
+    let host = open_test_host(dir.path());
     let a1 = make_agent(&host, "Pinner");
     let mut msg_ids = Vec::with_capacity(51);
     for i in 0..51 {
@@ -677,7 +728,7 @@ fn ob_f07_fifty_pin_limit_guard() {
 #[test]
 fn ob_f08_channel_crud_contexts_mentions_router_and_followups() {
     let dir = TempDir::new().expect("tempdir");
-    let host = OpenBotHostRuntime::open(dir.path()).expect("open host runtime");
+    let host = open_test_host(dir.path());
     let lead = make_agent(&host, "LeadBot");
     let renee = make_agent(&host, "Renée");
     let renee_ops = make_agent(&host, "Renée Ops");
@@ -877,7 +928,7 @@ fn ob_f08_channel_crud_contexts_mentions_router_and_followups() {
 #[test]
 fn ob_f09_channel_delegation_limits_quarantine_dag_mutex_and_history_packets() {
     let dir = TempDir::new().expect("tempdir");
-    let host = OpenBotHostRuntime::open(dir.path()).expect("open host runtime");
+    let host = open_test_host(dir.path());
     let a = make_agent(&host, "Alice");
     let b = make_agent(&host, "Bob");
     let c = make_agent(&host, "Carol");
@@ -1205,7 +1256,7 @@ fn ob_f09_channel_delegation_limits_quarantine_dag_mutex_and_history_packets() {
 #[test]
 fn ob_f10_catalog_router_memory_isolation_sql_skills_mcp_vault_and_browser() {
     let dir = TempDir::new().expect("tempdir");
-    let host = OpenBotHostRuntime::open(dir.path()).expect("open host runtime");
+    let host = open_test_host(dir.path());
     let a1 = make_agent(&host, "ToolMaster");
     let a2 = make_agent(&host, "OtherBot");
 
@@ -1375,7 +1426,7 @@ fn ob_f10_catalog_router_memory_isolation_sql_skills_mcp_vault_and_browser() {
 #[test]
 fn ob_f10_skills_mcp_vault_and_browser_security_guards() {
     let dir = TempDir::new().expect("tempdir");
-    let host = OpenBotHostRuntime::open(dir.path()).expect("open host runtime");
+    let host = open_test_host(dir.path());
     let a1 = make_agent(&host, "SecBot");
     let cua_bot = host
         .agents()
@@ -1659,7 +1710,7 @@ fn ob_f10_skills_mcp_vault_and_browser_security_guards() {
 #[test]
 fn m3_r2_regression_catalog_schema_aligned_router_tools() {
     let dir = TempDir::new().expect("tempdir");
-    let host = OpenBotHostRuntime::open(dir.path()).expect("open host runtime");
+    let host = open_test_host(dir.path());
     let owner = make_agent(&host, "SchemaOwner");
     let mut user_ctx = ToolCallContext::for_agent(&owner.id);
     user_ctx.user_initiated = true;
@@ -1862,7 +1913,7 @@ fn m3_r2_regression_catalog_schema_aligned_router_tools() {
 #[test]
 fn m3_r2_regression_router_aliases_and_extended_browser_tools() {
     let dir = TempDir::new().expect("tempdir");
-    let host = OpenBotHostRuntime::open(dir.path()).expect("open host runtime");
+    let host = open_test_host(dir.path());
     let a1 = make_agent(&host, "AliasRunner");
     let a2 = make_agent(&host, "AliasPeer");
     let ctx = ToolCallContext::for_agent(&a1.id);
@@ -2117,7 +2168,8 @@ fn m3_r2_regression_router_aliases_and_extended_browser_tools() {
             json!({ "tabId": &tab1_id, "url": "https://two.example.com/report.csv" }),
         )
         .expect("browser.download");
-    let upload_fixture = dir.path().join("sample-upload.txt");
+    let upload_fixture = std::path::Path::new(&a1.workspace_path).join("sample-upload.txt");
+    fs::create_dir_all(std::path::Path::new(&a1.workspace_path)).expect("create agent workspace");
     fs::write(&upload_fixture, "upload payload").expect("write upload fixture");
     let _ = host
         .tool_router()
@@ -2162,7 +2214,7 @@ fn m3_r2_regression_router_aliases_and_extended_browser_tools() {
 #[test]
 fn m3_r2_regression_queued_channel_reply_blocks_premature_channel_result() {
     let dir = TempDir::new().expect("tempdir");
-    let host = OpenBotHostRuntime::open(dir.path()).expect("open host runtime");
+    let host = open_test_host(dir.path());
     let alice = make_agent(&host, "Alice");
     let bob = make_agent(&host, "Bob");
 
@@ -2338,7 +2390,7 @@ fn m3_r2_regression_queued_channel_reply_blocks_premature_channel_result() {
 #[test]
 fn m3_r2_regression_isolated_channel_remember_redirects_without_private_leak() {
     let dir = TempDir::new().expect("tempdir");
-    let host = OpenBotHostRuntime::open(dir.path()).expect("open host runtime");
+    let host = open_test_host(dir.path());
     let alice = make_agent(&host, "IsolatedAlice");
 
     let private_mem = host
@@ -2455,7 +2507,7 @@ fn m3_r2_regression_isolated_channel_remember_redirects_without_private_leak() {
 #[test]
 fn m6_t2_regression_channel_empty_create_rejected_update_and_reassign_member_rules() {
     let dir = TempDir::new().expect("tempdir");
-    let host = OpenBotHostRuntime::open(dir.path()).expect("open host runtime");
+    let host = open_test_host(dir.path());
     let a1 = make_agent(&host, "MemberOne");
     let a2 = make_agent(&host, "MemberTwo");
     let outsider = make_agent(&host, "OutsiderThree");

@@ -1,4 +1,9 @@
-//! Wire contracts and prefixed `Orca*` DTOs for Orca REST, WebSocket, and Unified RPC v3.
+//! Wire contracts and prefixed `Orca*` DTOs for legacy `/api/v1/orca/*` compatibility,
+//! WebSocket, and Unified RPC v3.
+//!
+//! Canonical `Fabushi`-branded harness contracts and type exports live in
+//! [`crate::fabushi_harness_contracts`]. All `Orca*` types here remain 100% intact for
+//! backward wire compatibility with existing clients and E2E suites.
 //!
 //! Every exported type in this module is prefixed with `Orca` to guarantee zero naming
 //! collisions with existing `gpui_telegram_proto` wildcard re-exports (`miniapp_contracts`,

@@ -2,6 +2,9 @@
 //! terminal auto-teardown/archives, 9-type mailbox routing, follow-up reopen,
 //! and worker questions.
 
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
 use orca_core::orchestration_protocol::{
     DispatchRecord, DispatchStatus, MailboxDeliveryState, MailboxMessage, MailboxMessageType,
     MailboxPriority, MailboxRoute, MailboxTarget, OrchestrationTaskStatus, WorkerLivenessState,
@@ -113,6 +116,216 @@ pub struct StartWorkerRequest {
     pub now_ms: Option<i64>,
 }
 
+/// Real isolated execution outcome recorded when a [`WorkerDispatchExecutor`] is attached
+/// to [`OrchestrationEngine`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerDispatchExecutionOutcome {
+    pub executed: bool,
+    pub executor_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_summary: Option<String>,
+}
+
+/// Pluggable execution hook invoked by [`OrchestrationEngine::start_worker`] to bridge
+/// SQLite orchestration state transitions onto a real isolated task executor (e.g.
+/// [`FabushiHarnessWorkerExecutor`]).
+pub trait WorkerDispatchExecutor: Send + Sync {
+    fn launch_worker(
+        &self,
+        context: &DispatchContextRecord,
+        dispatch: &DispatchRecord,
+    ) -> Result<WorkerDispatchExecutionOutcome>;
+}
+
+/// Default production [`WorkerDispatchExecutor`] bridging `orca_ide` worker dispatches onto
+/// [`fabushi_harness::engine::FabushiAgentEngine`] with real isolated `WorkspaceLease`
+/// acquisition (`GitWorktree` / `TempSandbox` / `ReadOnlyInherit`) and attenuated
+/// [`fabushi_harness::security::capability::CapabilityToken`].
+pub struct FabushiHarnessWorkerExecutor {
+    workspace_root: PathBuf,
+    worktrees_root: PathBuf,
+    requires_write: bool,
+    dag_executor: Arc<dyn fabushi_harness::engine::DagWorkerExecutor>,
+}
+
+impl std::fmt::Debug for FabushiHarnessWorkerExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FabushiHarnessWorkerExecutor")
+            .field("workspace_root", &self.workspace_root)
+            .field("worktrees_root", &self.worktrees_root)
+            .field("requires_write", &self.requires_write)
+            .finish()
+    }
+}
+
+impl FabushiHarnessWorkerExecutor {
+    pub fn new(
+        workspace_root: impl Into<PathBuf>,
+        worktrees_root: impl Into<PathBuf>,
+        requires_write: bool,
+        dag_executor: Arc<dyn fabushi_harness::engine::DagWorkerExecutor>,
+    ) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+            worktrees_root: worktrees_root.into(),
+            requires_write,
+            dag_executor,
+        }
+    }
+
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    pub fn worktrees_root(&self) -> &Path {
+        &self.worktrees_root
+    }
+}
+
+impl WorkerDispatchExecutor for FabushiHarnessWorkerExecutor {
+    fn launch_worker(
+        &self,
+        context: &DispatchContextRecord,
+        dispatch: &DispatchRecord,
+    ) -> Result<WorkerDispatchExecutionOutcome> {
+        let workspace_root = self.workspace_root.clone();
+        let worktrees_root = self.worktrees_root.clone();
+        let requires_write = self.requires_write;
+        let dag_executor = Arc::clone(&self.dag_executor);
+        let dag_run_id = format!("{}-{}", context.run_id, dispatch.dispatch_id);
+        let task_id = context.task_id.clone();
+        // `FabushiAgentEngine::run_dag` attenuates `parent_capability` via `derive_child`
+        // (decrementing `max_depth` by 1), so ensure root depth is always >= 2.
+        let max_depth = context
+            .depth
+            .max(1)
+            .saturating_add(1)
+            .min(u32::from(u8::MAX)) as u8;
+        let spec = fabushi_harness::engine::DagTaskSpec {
+            task_id: task_id.clone(),
+            title: format!(
+                "dispatch:{} agent:{}",
+                dispatch.dispatch_id, context.agent_id
+            ),
+            dependencies: Vec::new(),
+            requires_write,
+            preferred_branch: context.worktree_id.clone(),
+            payload: serde_json::json!({
+                "run_id": context.run_id,
+                "task_id": context.task_id,
+                "dispatch_id": dispatch.dispatch_id,
+                "agent_id": context.agent_id,
+                "host_id": dispatch.host_id,
+                "generation": dispatch.generation,
+                "depth": context.depth,
+                "capability_hash": context.capability_hash,
+            }),
+        };
+
+        // Run the async `FabushiAgentEngine::run_dag` on a dedicated thread with its own
+        // current-thread Tokio runtime so synchronous callers and `#[tokio::test]` callers
+        // both execute safely without nested runtime panics.
+        let task_id_for_inbox = task_id.clone();
+        let (report, assigned_workspace_dir) = std::thread::spawn(
+            move || -> Result<(fabushi_harness::engine::DagRunReport, Option<String>)> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| {
+                        OrcaIdeRuntimeError::invalid_argument(format!(
+                            "failed to build worker execution runtime: {e}"
+                        ))
+                    })?;
+                let engine = fabushi_harness::engine::FabushiAgentEngine::new(
+                    fabushi_harness::tools::catalog::FabushiToolCatalog::new(),
+                    Arc::new(fabushi_harness::security::approval::ApprovalLedger::new()),
+                    worktrees_root,
+                );
+                let parent_cap = fabushi_harness::security::capability::CapabilityToken::new_root(
+                    ["workspace", "orchestration", "tools"],
+                    max_depth,
+                    false,
+                    None,
+                    workspace_root.clone(),
+                );
+                let report = rt
+                    .block_on(engine.run_dag(
+                        dag_run_id,
+                        vec![spec],
+                        &parent_cap,
+                        &workspace_root,
+                        dag_executor,
+                    ))
+                    .map_err(|e| {
+                        OrcaIdeRuntimeError::invalid_argument(format!(
+                            "fabushi_harness worker execution failed: {e}"
+                        ))
+                    })?;
+                let assigned_workspace = engine
+                    .mailbox()
+                    .drain_inbox(&report.run_id, &task_id_for_inbox)
+                    .into_iter()
+                    .find(|msg| {
+                        msg.kind == fabushi_harness::engine::MailboxMessageKind::TaskAssigned
+                    })
+                    .and_then(|msg| {
+                        msg.payload
+                            .get("workspace")
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned)
+                    });
+                Ok((report, assigned_workspace))
+            },
+        )
+        .join()
+        .map_err(|_| {
+            OrcaIdeRuntimeError::invalid_argument("fabushi_harness worker execution thread panicked")
+        })??;
+
+        if let Some(err_msg) = report.node_errors.get(&task_id) {
+            return Err(OrcaIdeRuntimeError::invalid_argument(format!(
+                "worker task '{task_id}' failed in fabushi_harness engine: {err_msg}"
+            )));
+        }
+        if !matches!(
+            report.node_statuses.get(&task_id),
+            Some(fabushi_harness::engine::DagTaskStatus::Completed)
+        ) {
+            return Err(OrcaIdeRuntimeError::invalid_argument(format!(
+                "worker task '{task_id}' did not complete in fabushi_harness engine (status={:?})",
+                report.node_statuses.get(&task_id)
+            )));
+        }
+
+        let workspace_dir = assigned_workspace_dir.or_else(|| {
+            report
+                .mailbox_messages
+                .iter()
+                .find(|msg| {
+                    msg.kind == fabushi_harness::engine::MailboxMessageKind::TaskAssigned
+                        && msg.to == task_id
+                })
+                .and_then(|msg| msg.payload.get("workspace"))
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+        });
+
+        let output_summary = report.node_outputs.get(&task_id).map(|val| match val {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        });
+
+        Ok(WorkerDispatchExecutionOutcome {
+            executed: true,
+            executor_kind: "fabushi_harness_dag".to_string(),
+            workspace_dir,
+            output_summary,
+        })
+    }
+}
+
 /// Result returned by `OrchestrationEngine::start_worker`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartWorkerResult {
@@ -120,6 +333,8 @@ pub struct StartWorkerResult {
     pub dispatch: DispatchRecord,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_resource: Option<WorkerTerminalResource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<WorkerDispatchExecutionOutcome>,
 }
 
 /// Outcome returned by `OrchestrationEngine::report_liveness`.
@@ -446,6 +661,51 @@ impl OrchestrationEngine {
             created_at_ms: now_ms,
         };
 
+        let execution = if let Some(executor) = self.worker_executor.read().clone() {
+            match executor.launch_worker(&context, &dispatch) {
+                Ok(outcome) => {
+                    let _ = self.record_observation(
+                        &dispatch_id,
+                        "worker_execution_launched",
+                        serde_json::json!({
+                            "executed": outcome.executed,
+                            "executor_kind": &outcome.executor_kind,
+                            "workspace_dir": &outcome.workspace_dir,
+                            "output_summary": &outcome.output_summary,
+                        }),
+                        Some(now_ms),
+                    );
+                    Some(outcome)
+                }
+                Err(err) => {
+                    let conn = self.conn.lock();
+                    let _ = conn.execute(
+                        "UPDATE dispatch_contexts SET setup_failed = 1 WHERE dispatch_id = ?1",
+                        params![&dispatch_id],
+                    );
+                    let _ = conn.execute(
+                        "UPDATE worker_dispatches SET status = ?1, updated_at_ms = ?2 WHERE dispatch_id = ?3",
+                        params![
+                            dispatch_status_to_str(DispatchStatus::Failed),
+                            now_ms,
+                            &dispatch_id
+                        ],
+                    );
+                    let _ = conn.execute(
+                        "UPDATE tasks SET status = ?1, updated_at_ms = ?2 WHERE task_id = ?3",
+                        params![
+                            task_status_to_str(OrchestrationTaskStatus::Failed),
+                            now_ms,
+                            &req.task_id
+                        ],
+                    );
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
         self.emit_wake(OrchestrationWakeEvent::WorkerStarted {
             run_id: req.run_id,
             task_id: req.task_id,
@@ -459,6 +719,7 @@ impl OrchestrationEngine {
             context,
             dispatch,
             terminal_resource,
+            execution,
         })
     }
 
@@ -508,6 +769,40 @@ impl OrchestrationEngine {
             payload_json,
             observed_at_ms: now_ms,
         })
+    }
+
+    /// Lists structured observation facts recorded for `dispatch_id` in chronological order.
+    pub fn list_observations(&self, dispatch_id: &str) -> Result<Vec<ObservationFact>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT fact_id, dispatch_id, kind, payload_json, observed_at_ms
+             FROM attempt_observation_facts
+             WHERE dispatch_id = ?1
+             ORDER BY observed_at_ms ASC, rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![dispatch_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (fact_id, dispatch_id, kind, payload_raw, observed_at_ms) in rows {
+            let payload_json = serde_json::from_str(&payload_raw).unwrap_or(serde_json::Value::Null);
+            out.push(ObservationFact {
+                fact_id,
+                dispatch_id,
+                kind,
+                payload_json,
+                observed_at_ms,
+            });
+        }
+        Ok(out)
     }
 
     /// Marks whether an active worker is currently idle (used for `@idle` group addressing).

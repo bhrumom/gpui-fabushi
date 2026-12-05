@@ -58,8 +58,9 @@ pub use marketplace::{
     MarketplaceService, MarketplaceTab,
 };
 pub use routines::{
-    RoutineEngine, RoutineRunOutcome, RoutineRunRequest, RoutineSaveOutcome, RoutineSaveRequest,
-    RoutineTimer, WebhookPostOutcome, WebhookPostRequest,
+    RoutineEngine, RoutineExecutionInput, RoutineExecutionOutcome, RoutineExecutor,
+    RoutineRunOutcome, RoutineRunRequest, RoutineSaveOutcome, RoutineSaveRequest, RoutineTimer,
+    WebhookPostOutcome, WebhookPostRequest,
 };
 pub use static_sites::{
     StaticSiteDeleteOutcome, StaticSiteDeleteRequest, StaticSitePublishRequest, StaticSiteRecord,
@@ -72,8 +73,9 @@ pub use team_api::{
 pub use tool_delegate::PlatformToolDelegate;
 pub use voice::{VoiceEvalMode, VoiceEvalOutcome, VoiceEvalRequest, VoiceService};
 pub use workflows::{
-    WorkflowEngine, WorkflowRunOutcome, WorkflowRunRequest, WorkflowSaveOutcome,
-    WorkflowSaveRequest, WorkflowStepReport,
+    WorkflowAgentStepInput, WorkflowEngine, WorkflowImageStepInput, WorkflowLlmStepInput,
+    WorkflowNodeExecutor, WorkflowRunOutcome, WorkflowRunRequest, WorkflowSaveOutcome,
+    WorkflowSaveRequest, WorkflowStepExecutionOutcome, WorkflowStepReport,
 };
 
 /// Constant-time byte-slice equality check without early-exit on content mismatch.

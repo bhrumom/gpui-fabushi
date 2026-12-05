@@ -45,10 +45,12 @@ pub use attention_registry::{
     TakeoverStatus, UiBlockResolutionOutcome,
 };
 pub use browser_service::{
-    BROWSER_SCRIPT_MAX_STEPS, BrowserRunScriptResult, BrowserRunStepsRequest, BrowserService,
-    BrowserSnapshotView, BrowserTabSummary, BrowserTarget, CardFillTargets, FillCardRequest,
-    FillCardResult, FillFieldEntry, FillFieldsRequest, FillFieldsResult, MAX_BROWSER_TABS,
-    SubmitSecretRequest, SubmitSecretResult, TakeoverRequest, TakeoverState,
+    BROWSER_SCRIPT_MAX_STEPS, BotBrowserOrchestratorBridge, BrowserBackendBridge,
+    BrowserRunScriptResult, BrowserRunStepsRequest, BrowserService, BrowserSnapshotView,
+    BrowserTabSummary, BrowserTarget, CardFillTargets, FillCardRequest, FillCardResult,
+    FillFieldEntry, FillFieldsRequest, FillFieldsResult, MAX_BROWSER_TABS,
+    RealBrowserNavigationData, RealBrowserScreenshot, SubmitSecretRequest, SubmitSecretResult,
+    TakeoverRequest, TakeoverState,
 };
 pub use channel_history::{
     BoundedHistoryPage, ChannelHistoryBuilder, ChannelHistorySlice, PacketMode,
@@ -77,7 +79,11 @@ pub use drain_scheduler::{
     SideQuestionTurn, TurnDispatchOutcome,
 };
 pub use error::{FailoverCause, OpenBotRuntimeError, RuntimeResult, SoftRefusal};
-pub use host_runtime::OpenBotHostRuntime;
+pub use host_runtime::{
+    OpenBotHostRuntime, resolve_default_runtime_data_dir,
+    resolve_default_runtime_data_dir_with_env, resolve_existing_runtime_path_with_env,
+    resolve_runtime_env,
+};
 pub use platform::{
     AutomationHttpServer, AutomationServerConfig, AutomationServerHandle, BridgeEvalOutcome,
     BridgeEvalRequest, ConnectedAppRecord, CreditMediaOutcome, CrmProposeOutcome,
@@ -89,14 +95,16 @@ pub use platform::{
     JoinedServerClient, MarketplaceItem, MarketplaceSearchOutcome, MarketplaceSearchRequest,
     MarketplaceService, MarketplaceTab, NativeConnectorVerified, OpenBotPageRpcOutcome,
     OpenBotServeConfig, OpenBotServeHandle, PlatformServices, PlatformToolDelegate, RoutineEngine,
-    RoutineRunOutcome, RoutineRunRequest, RoutineSaveOutcome, RoutineSaveRequest, RoutineTimer,
+    RoutineExecutionInput, RoutineExecutionOutcome, RoutineExecutor, RoutineRunOutcome,
+    RoutineRunRequest, RoutineSaveOutcome, RoutineSaveRequest, RoutineTimer,
     SLACK_BOT_SCOPES, StaticSiteDeleteOutcome, StaticSiteDeleteRequest, StaticSitePublishRequest,
     StaticSiteRecord, StaticSiteService, TeamApiConfig, TeamApiHandle, TeamApiServer,
     TeamProtocolEvalOutcome, TeamProtocolEvalRequest, VaultCliProbeStatus, VoiceEvalMode,
     VoiceEvalOutcome, VoiceEvalRequest, VoiceService, WebhookPostOutcome, WebhookPostRequest,
-    WhatsAppDecision, WhatsAppSenderFacts, WhatsAppSenderRules, WorkflowEngine,
+    WhatsAppDecision, WhatsAppSenderFacts, WhatsAppSenderRules, WorkflowAgentStepInput,
+    WorkflowEngine, WorkflowImageStepInput, WorkflowLlmStepInput, WorkflowNodeExecutor,
     WorkflowRunOutcome, WorkflowRunRequest, WorkflowSaveOutcome, WorkflowSaveRequest,
-    WorkflowStepReport, build_discord_oauth_authorize_url, build_github_oauth_authorize_url,
+    WorkflowStepExecutionOutcome, WorkflowStepReport, build_discord_oauth_authorize_url, build_github_oauth_authorize_url,
     build_github_oauth_authorize_url_at, build_self_hosted_bot_link_url,
     build_slack_app_manifest_url, build_slack_oauth_authorize_url, build_telegram_link_url, ct_eq,
     exchange_github_oauth_code, exchange_github_oauth_code_at, execute_native_connector_tool,
@@ -108,9 +116,9 @@ pub use platform::{
     resolve_github_client_secret, run_proton_pass_browser_login, verify_native_connector,
 };
 pub use providers::{
-    HANDOFF_MAX_CHARS, HANDOFF_START, ProviderCliProbe, ProviderHarnessInfo,
-    ProviderProtocolKind, ProviderRuntimeManager, StartTurnRequest, TurnExecutionOutcome,
-    all_provider_harnesses, build_handoff_packet, provider_harness_info,
+    HANDOFF_MAX_CHARS, HANDOFF_START, ProviderBackend, ProviderCliProbe, ProviderCompletionInput,
+    ProviderHarnessInfo, ProviderProtocolKind, ProviderRuntimeManager, StartTurnRequest,
+    TurnExecutionOutcome, all_provider_harnesses, build_handoff_packet, provider_harness_info,
 };
 pub use runtime_downloads::{
     LocalProviderPrefsStore, MANAGED_RUNTIME_PROVIDER_IDS, ManagedRuntimeSpec,

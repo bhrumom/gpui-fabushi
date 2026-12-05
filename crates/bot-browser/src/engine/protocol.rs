@@ -411,6 +411,7 @@ pub struct EngineCapabilities {
     pub permission_sync: bool,
     pub frame_authority: bool,
     pub cookies: bool,
+    pub agent_files: bool,
     pub menu_extras: bool,
     pub tab_lifecycle: bool,
     pub tab_hibernation: bool,
@@ -501,6 +502,25 @@ pub enum HostMsg {
         session_id: Option<String>,
         #[serde(default)]
         frame_id: Option<String>,
+    },
+    /// Sets files on a `<input type="file">` strictly from `<profile>/opencode-page-uploads/<tab_id>/`.
+    UploadFiles {
+        tab_id: u64,
+        request_id: u64,
+        backend_node_id: i64,
+        files: Vec<String>,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        frame_id: Option<String>,
+    },
+    /// Drops staged files onto `(x, y)` strictly from `<profile>/opencode-page-uploads/<tab_id>/`.
+    DropFiles {
+        tab_id: u64,
+        request_id: u64,
+        x: f64,
+        y: f64,
+        files: Vec<String>,
     },
     SiteCookies { tab_id: u64, request_id: u64 },
     ClearSite { tab_id: u64, request_id: u64 },

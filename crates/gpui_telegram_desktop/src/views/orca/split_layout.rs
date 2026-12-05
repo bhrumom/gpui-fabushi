@@ -936,7 +936,7 @@ fn render_active_tab_content(
                     .text_xs()
                     .text_color(rgb(pal.text_secondary))
                     .child(format!(
-                        "Attributed *.orca.localhost ports: {}",
+                        "Attributed local workspace ports: {}",
                         ws.state.worktree_ports.len()
                     )),
             )
@@ -1012,7 +1012,11 @@ fn render_active_tab_content(
                             cx.notify();
                         }),
                     )
-                    .child("Switch to Orca Bots Workspace"),
+                    .child(tr_str(
+                        lang,
+                        "切换到 Fabushi 智能体工作区",
+                        "Switch to Fabushi Agents Workspace",
+                    )),
             )
             .into_any_element(),
     }

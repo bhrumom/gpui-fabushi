@@ -1,0 +1,787 @@
+//! Unified server-side `FabushiHarnessService` consolidating per-account agent runtimes,
+//! `FabushiStateDb`, `FabushiMemoryService`, progressive `FabushiToolCatalog`, `FabushiMcpHub`,
+//! `ApprovalLedger`, canonical `Fabushi` brand configuration resolution (`~/.fabushi/` and
+//! `FABUSHI_*` with read-only legacy fallback), and isolated workspace/Orca bridge handles.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::{http::StatusCode, response::Response};
+use fabushi_harness::brand::{
+    BRAND_NAME, BrandConfigPaths, BrandEnvResolver, PRIMARY_ENV_PREFIX, PathSource,
+};
+use fabushi_harness::mcp::{
+    FabushiMcpHub, McpRegisteredTool, McpServerDescriptor, McpServerHealth, McpToolRiskLevel,
+};
+use fabushi_harness::memory::{FabushiMemoryService, L1MemoryLimits};
+use fabushi_harness::security::approval::ApprovalLedger;
+use fabushi_harness::storage::FabushiStateDb;
+use fabushi_harness::tools::catalog::{
+    FabushiToolCatalog, ToolDefinition, ToolExposureTier, ToolSource,
+};
+use gpui_telegram_agent::hermes::toolsets::{ToolsetId, all_builtin_tool_specs};
+use gpui_telegram_core::types::UserId;
+use gpui_telegram_proto::fabushi_harness_contracts::{
+    FABUSHI_CANONICAL_API_PREFIX, FABUSHI_DEPRECATED_API_PREFIXES,
+    FabushiDeprecatedPrefixDto, FabushiHarnessApprovalSummaryDto, FabushiHarnessBrandPathsDto,
+    FabushiHarnessHealthDto, FabushiHarnessOverviewDto, FabushiHarnessToolCatalogResponse,
+    FabushiHarnessToolHitDto, FabushiHarnessToolSummaryDto,
+};
+use parking_lot::RwLock;
+use serde_json::Value;
+
+use crate::config::ServerConfig;
+use crate::server::UserOrcaContext;
+
+/// Core high-frequency tools exposed directly in Tier-1 prompts; all remaining built-in
+/// and external MCP tools stay in Tier-2 deferred discovery to prevent prompt schema bloat.
+const DIRECT_CORE_TOOL_NAMES: &[&str] = &[
+    "toolset_list", "read_file", "write_file", "patch", "search_files", "terminal",
+    "web_search", "web_extract", "memory", "delegate_subagent", "session_search", "todo", "clarify",
+];
+
+/// Resolved brand/bootstrap settings produced via `fabushi_harness::brand` with
+/// `FABUSHI_*` precedence and read-only legacy fallback (`ORCA_*`, `HERMES_*`, `OPENBOT_*`).
+#[derive(Debug, Clone)]
+pub struct ResolvedHarnessBootstrap {
+    pub brand_paths: Option<BrandConfigPaths>,
+    pub data_root: PathBuf,
+    pub workspace_root: PathBuf,
+    pub agent_users_root: Option<PathBuf>,
+    pub host_id: String,
+    pub allow_loopback_oauth: bool,
+    pub in_memory_mode: bool,
+    pub env_sources: BTreeMap<String, String>,
+}
+
+/// Resolves unified harness bootstrap paths & flags using `BrandConfigPaths` and
+/// `BrandEnvResolver` (`FABUSHI_*` primary, read-only fallback to legacy prefixes).
+pub fn resolve_harness_bootstrap_with_env<F>(
+    config: &ServerConfig,
+    lookup: F,
+) -> Result<(ResolvedHarnessBootstrap, Option<Arc<tempfile::TempDir>>), String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let brand_paths = BrandConfigPaths::detect_with_env(&lookup);
+    let mut env_sources = BTreeMap::new();
+    let mut temp_dir: Option<Arc<tempfile::TempDir>> = None;
+
+    let (data_root, workspace_root, agent_users_root) =
+        if let Some(resolved) = BrandEnvResolver::resolve_with_lookup("DATA_DIR", &lookup) {
+            env_sources.insert("DATA_DIR".to_string(), resolved.key);
+            let root = PathBuf::from(resolved.value.trim());
+            let users_root = (!config.is_in_memory()).then(|| root.join("agents").join("users"));
+            (root.clone(), root, users_root)
+        } else if !config.is_in_memory() {
+            let db_path = PathBuf::from(config.resolve_db_path());
+            let parent = db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let harness_root = parent.join("fabushi_harness");
+            let legacy_orca_dir = parent.join("orca");
+            let ws_root = if legacy_orca_dir.exists() {
+                legacy_orca_dir
+            } else {
+                harness_root.join("workspaces")
+            };
+            (harness_root, ws_root, Some(parent.join("fabushi_agents").join("users")))
+        } else {
+            let td = tempfile::Builder::new()
+                .prefix("fabushi_harness_inmem_")
+                .tempdir()
+                .map_err(|e| format!("Failed to create ephemeral Fabushi harness tempdir: {e}"))?;
+            let root = td.path().to_path_buf();
+            let ws_root = root.join("workspaces");
+            temp_dir = Some(Arc::new(td));
+            (root, ws_root, None)
+        };
+
+    let host_id = if let Some(resolved) = BrandEnvResolver::resolve_with_lookup("HOST_ID", &lookup)
+    {
+        env_sources.insert("HOST_ID".to_string(), resolved.key);
+        resolved.value.trim().to_string()
+    } else {
+        orca_core::LOCAL_EXECUTION_HOST_ID.to_string()
+    };
+
+    let offline_test = lookup("GPUI_OFFLINE_TEST")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
+    let allow_loopback_env =
+        if let Some(resolved) = BrandEnvResolver::resolve_with_lookup("ALLOW_LOOPBACK_OAUTH", &lookup)
+        {
+            env_sources.insert("ALLOW_LOOPBACK_OAUTH".to_string(), resolved.key);
+            matches!(
+                resolved.value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        } else {
+            false
+        };
+
+    Ok((
+        ResolvedHarnessBootstrap {
+            brand_paths,
+            data_root,
+            workspace_root,
+            agent_users_root,
+            host_id,
+            allow_loopback_oauth: offline_test || allow_loopback_env,
+            in_memory_mode: config.is_in_memory(),
+            env_sources,
+        },
+        temp_dir,
+    ))
+}
+
+/// Returns true when `FABUSHI_ENABLE_PUBLIC_CLOUD_FALLBACK` (or legacy fallback prefix) is set.
+pub fn public_cloud_fallback_env_configured() -> bool {
+    BrandEnvResolver::resolve("ENABLE_PUBLIC_CLOUD_FALLBACK").is_some()
+}
+
+/// Unified server-side Fabushi Agent Harness coordinator mounted on `AppState::harness`.
+pub struct FabushiHarnessService {
+    bootstrap: ResolvedHarnessBootstrap,
+    state_db: Arc<FabushiStateDb>,
+    memory_service: Arc<FabushiMemoryService>,
+    approvals: Arc<ApprovalLedger>,
+    tool_catalog: Arc<RwLock<FabushiToolCatalog>>,
+    mcp_hub: Arc<FabushiMcpHub>,
+    fabushi_bots: Arc<gpui_telegram_agent::fabushi_bot::FabushiBotHost>,
+    user_agents: Arc<RwLock<HashMap<u64, Arc<gpui_telegram_agent::hermes::HermesEngine>>>>,
+    default_orca_bots: Arc<orca_bots::OrcaBotsFacade>,
+    default_orca_ide: Arc<orca_ide::OrcaIdeFacade>,
+    user_orca_contexts: Arc<RwLock<HashMap<u64, Arc<UserOrcaContext>>>>,
+    webhook_owners: Arc<RwLock<HashMap<String, UserId>>>,
+    _temp_dir: Option<Arc<tempfile::TempDir>>,
+}
+
+impl FabushiHarnessService {
+    pub fn initialize(
+        config: &ServerConfig,
+        db: &crate::db::ServerDatabase,
+        fabushi_bots: Arc<gpui_telegram_agent::fabushi_bot::FabushiBotHost>,
+    ) -> Result<Self, String> {
+        let (bootstrap, temp_dir) =
+            resolve_harness_bootstrap_with_env(config, |k| std::env::var(k).ok())?;
+        Self::initialize_with_bootstrap(config, db, fabushi_bots, bootstrap, temp_dir)
+    }
+
+    pub fn initialize_with_bootstrap(
+        config: &ServerConfig,
+        db: &crate::db::ServerDatabase,
+        fabushi_bots: Arc<gpui_telegram_agent::fabushi_bot::FabushiBotHost>,
+        bootstrap: ResolvedHarnessBootstrap,
+        temp_dir: Option<Arc<tempfile::TempDir>>,
+    ) -> Result<Self, String> {
+        std::fs::create_dir_all(&bootstrap.data_root)
+            .map_err(|e| format!("Failed to create harness data dir '{}': {e}", bootstrap.data_root.display()))?;
+        std::fs::create_dir_all(&bootstrap.workspace_root)
+            .map_err(|e| format!("Failed to create harness workspace dir '{}': {e}", bootstrap.workspace_root.display()))?;
+
+        let state_db_path = bootstrap.data_root.join("fabushi_state.db");
+        let (state_db_raw, recovery) = FabushiStateDb::open_with_recovery(&state_db_path)
+            .map_err(|e| format!("Failed to initialize FabushiStateDb at '{}': {e}", state_db_path.display()))?;
+        let state_db = Arc::new(state_db_raw);
+        if !recovery.recovered_task_ids.is_empty() || recovery.cleared_in_flight_receipts > 0 {
+            tracing::info!(
+                recovered_tasks = recovery.recovered_task_ids.len(),
+                cleared_receipts = recovery.cleared_in_flight_receipts,
+                recovered_job_runs = recovery.recovered_job_runs,
+                "FabushiStateDb completed startup crash recovery"
+            );
+        }
+
+        let memory_service = Arc::new(
+            FabushiMemoryService::open(
+                bootstrap.data_root.join("memory"),
+                Arc::clone(&state_db),
+                bootstrap.data_root.join("fabushi_search_cache.db"),
+                L1MemoryLimits::default(),
+            )
+            .map_err(|e| format!("Failed to initialize FabushiMemoryService: {e}"))?,
+        );
+
+        let approvals = Arc::new(ApprovalLedger::new());
+        let mcp_hub = Arc::new(FabushiMcpHub::new(Arc::clone(&approvals)));
+        let tool_catalog = Arc::new(RwLock::new(build_initial_tool_catalog()));
+
+        let bots_cfg = build_bots_config(
+            &bootstrap.workspace_root,
+            &bootstrap.host_id,
+            bootstrap.allow_loopback_oauth,
+            if config.is_in_memory() {
+                format!("http://{}:{}", config.host, config.port)
+            } else {
+                config.normalized_public_base_url().to_string()
+            },
+            config.is_in_memory().then(|| bootstrap.workspace_root.join("fake_home")),
+        );
+        let default_orca_bots = Arc::new(
+            orca_bots::OrcaBotsFacade::open(bots_cfg)
+                .map_err(|e| format!("Failed to initialize unified workspace bots facade: {e}"))?,
+        );
+        let default_orca_ide = Arc::new(
+            open_ide_facade_for_root(
+                &bootstrap.workspace_root,
+                &bootstrap.host_id,
+                bootstrap.in_memory_mode,
+                Arc::clone(&default_orca_bots),
+            )
+            .map_err(|e| format!("Failed to initialize unified workspace IDE facade: {e}"))?,
+        );
+
+        let service = Self {
+            bootstrap,
+            state_db,
+            memory_service,
+            approvals,
+            tool_catalog,
+            mcp_hub,
+            fabushi_bots,
+            user_agents: Arc::new(RwLock::new(HashMap::new())),
+            default_orca_bots,
+            default_orca_ide,
+            user_orca_contexts: Arc::new(RwLock::new(HashMap::new())),
+            webhook_owners: Arc::new(RwLock::new(HashMap::new())),
+            _temp_dir: temp_dir,
+        };
+        service.sync_mcp_servers_from_db(db);
+        Ok(service)
+    }
+
+    pub fn bootstrap(&self) -> &ResolvedHarnessBootstrap { &self.bootstrap }
+    pub fn data_root(&self) -> &Path { &self.bootstrap.data_root }
+    pub fn workspace_root(&self) -> &Path { &self.bootstrap.workspace_root }
+    pub fn host_id(&self) -> &str { &self.bootstrap.host_id }
+    pub fn allow_loopback_oauth(&self) -> bool { self.bootstrap.allow_loopback_oauth }
+    pub fn state_db(&self) -> &Arc<FabushiStateDb> { &self.state_db }
+    pub fn memory_service(&self) -> &Arc<FabushiMemoryService> { &self.memory_service }
+    pub fn approvals(&self) -> &Arc<ApprovalLedger> { &self.approvals }
+    pub fn tool_catalog(&self) -> &Arc<RwLock<FabushiToolCatalog>> { &self.tool_catalog }
+    pub fn mcp_hub(&self) -> &Arc<FabushiMcpHub> { &self.mcp_hub }
+    pub fn fabushi_bots(&self) -> &Arc<gpui_telegram_agent::fabushi_bot::FabushiBotHost> {
+        &self.fabushi_bots
+    }
+    pub fn user_agents(
+        &self,
+    ) -> &Arc<RwLock<HashMap<u64, Arc<gpui_telegram_agent::hermes::HermesEngine>>>> {
+        &self.user_agents
+    }
+    pub fn default_orca_bots(&self) -> &Arc<orca_bots::OrcaBotsFacade> { &self.default_orca_bots }
+    pub fn default_orca_ide(&self) -> &Arc<orca_ide::OrcaIdeFacade> { &self.default_orca_ide }
+    pub fn user_orca_contexts(&self) -> &Arc<RwLock<HashMap<u64, Arc<UserOrcaContext>>>> {
+        &self.user_orca_contexts
+    }
+    pub fn webhook_owners(&self) -> &Arc<RwLock<HashMap<String, UserId>>> { &self.webhook_owners }
+
+    /// Synchronizes persisted MCP server descriptors & tools from SQLite into [`FabushiMcpHub`]
+    /// and [`FabushiToolCatalog`] strictly as `Deferred` tools.
+    pub fn sync_mcp_servers_from_db(&self, db: &crate::db::ServerDatabase) -> usize {
+        let Ok(rows) = db.load_mcp_servers() else {
+            return 0;
+        };
+        let mut catalog = self.tool_catalog.write();
+        let mut added = 0usize;
+        for (server_id, name, endpoint, status, tools_val) in rows {
+            let transport = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+                "streamable-http"
+            } else {
+                "stdio"
+            };
+            let mut descriptor = McpServerDescriptor::new(&server_id, &name, transport, &status);
+            if !endpoint.trim().is_empty() {
+                descriptor.endpoint = Some(endpoint);
+            }
+            let mut registered_tools = Vec::new();
+            if let Ok(defs) =
+                serde_json::from_value::<Vec<gpui_telegram_agent::McpToolDefinition>>(tools_val)
+            {
+                for def in defs {
+                    let schema: Value = serde_json::from_str(&def.input_schema_json)
+                        .unwrap_or_else(|_| serde_json::json!({ "type": "object" }));
+                    registered_tools.push(McpRegisteredTool::new(
+                        def.name,
+                        &server_id,
+                        compact_summary(&def.description),
+                        def.description,
+                        schema,
+                        map_agent_risk_level(def.risk_level),
+                    ));
+                }
+            }
+            if let Ok(count) = self.mcp_hub.register_server_into_catalog(
+                descriptor,
+                registered_tools,
+                &mut catalog,
+            ) {
+                added += count;
+            }
+        }
+        added
+    }
+
+    /// Returns a strictly account-isolated core agent instance for `user_id`.
+    pub fn agent_for_user(
+        &self,
+        user_id: UserId,
+        default_model: &str,
+        computers: Arc<crate::routes::computers::ComputerControlService>,
+        db: Arc<crate::db::ServerDatabase>,
+        permission_dock: Arc<gpui_telegram_agent::ToolPermissionDock>,
+        mcp_registry: Arc<std::sync::RwLock<gpui_telegram_agent::McpRegistry>>,
+    ) -> Arc<gpui_telegram_agent::hermes::HermesEngine> {
+        if let Some(existing) = self.user_agents.read().get(&user_id.0) {
+            return Arc::clone(existing);
+        }
+        let mut guard = self.user_agents.write();
+        if let Some(existing) = guard.get(&user_id.0) {
+            return Arc::clone(existing);
+        }
+        let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let data_dir = self.bootstrap.agent_users_root.as_ref().map(|root| {
+            let dir = root.join(format!("user_{}", user_id.0)).join("core");
+            let _ = std::fs::create_dir_all(&dir);
+            dir
+        });
+        let cfg = gpui_telegram_agent::hermes::HermesEngineConfig {
+            workspace_root,
+            data_dir,
+            default_model: default_model.to_string(),
+            ..Default::default()
+        };
+        let engine = Arc::new(
+            gpui_telegram_agent::hermes::HermesEngine::new(cfg)
+                .or_else(|_| gpui_telegram_agent::hermes::HermesEngine::in_memory())
+                .expect("Failed to initialize user-isolated Fabushi agent core"),
+        );
+        engine.set_bound_agent_id(format!("user_{}_core", user_id.0));
+        engine.set_computer_provider(computers);
+        engine.set_agentic_backend(db);
+        engine.set_permission_dock(permission_dock);
+        engine.set_shared_mcp_registry(mcp_registry);
+        guard.insert(user_id.0, Arc::clone(&engine));
+        engine
+    }
+
+    /// Returns a strictly account-isolated workspace context keyed by `user_id`, returning
+    /// HTTP 500 on initialization error instead of panicking or falling back to shared state.
+    pub fn try_workspace_for_user(
+        &self,
+        user_id: UserId,
+        public_base_url: &str,
+        workspace_root_override: Option<&Path>,
+    ) -> Result<Arc<UserOrcaContext>, Response> {
+        if let Some(existing) = self.user_orca_contexts.read().get(&user_id.0) {
+            return Ok(Arc::clone(existing));
+        }
+        let mut guard = self.user_orca_contexts.write();
+        if let Some(existing) = guard.get(&user_id.0) {
+            return Ok(Arc::clone(existing));
+        }
+
+        let base_root = workspace_root_override.unwrap_or(&self.bootstrap.workspace_root);
+        let user_root = base_root.join("users").join(format!("u_{}", user_id.0));
+        std::fs::create_dir_all(&user_root)
+            .map_err(|e| workspace_init_err(user_id, "workspace directory", &e))?;
+
+        let bots_cfg = build_bots_config(
+            &user_root,
+            &self.bootstrap.host_id,
+            self.bootstrap.allow_loopback_oauth,
+            public_base_url.to_string(),
+            Some(user_root.join("isolated_home")),
+        );
+        let bots = Arc::new(
+            orca_bots::OrcaBotsFacade::open(bots_cfg)
+                .map_err(|e| workspace_init_err(user_id, "bots facade", &e))?,
+        );
+        let ide = Arc::new(
+            open_ide_facade_for_root(
+                &user_root,
+                &self.bootstrap.host_id,
+                self.bootstrap.in_memory_mode,
+                Arc::clone(&bots),
+            )
+            .map_err(|e| workspace_init_err(user_id, "IDE facade", &e))?,
+        );
+
+        let ctx = Arc::new(UserOrcaContext {
+            user_id,
+            bots,
+            ide,
+            handover_lineage: Arc::new(orca_bots::InMemoryWorkspaceLineage::new()),
+            webhook_calls: Arc::new(RwLock::new(HashMap::new())),
+            telegram_links: Arc::new(RwLock::new(HashMap::new())),
+        });
+        guard.insert(user_id.0, Arc::clone(&ctx));
+        Ok(ctx)
+    }
+
+    pub fn register_webhook_owner(&self, hook_id: impl Into<String>, user_id: UserId) {
+        self.webhook_owners.write().insert(hook_id.into(), user_id);
+    }
+
+    pub fn resolve_workspace_for_webhook(
+        &self,
+        hook_id: &str,
+        opt_user_id: Option<UserId>,
+        public_base_url: &str,
+        workspace_root_override: Option<&Path>,
+    ) -> Option<Arc<UserOrcaContext>> {
+        if let Some(owner) = self.webhook_owners.read().get(hook_id).copied() {
+            return self
+                .try_workspace_for_user(owner, public_base_url, workspace_root_override)
+                .ok();
+        }
+        if let Some(uid) = opt_user_id {
+            return self
+                .try_workspace_for_user(uid, public_base_url, workspace_root_override)
+                .ok();
+        }
+        let contexts: Vec<Arc<UserOrcaContext>> =
+            self.user_orca_contexts.read().values().cloned().collect();
+        for ctx in contexts {
+            if ctx.bots.webhook_engine().show_cli_view(hook_id).is_ok() {
+                self.register_webhook_owner(hook_id.to_string(), ctx.user_id);
+                return Some(ctx);
+            }
+        }
+        None
+    }
+
+    pub async fn sync_startup(&self) -> Result<(), String> {
+        self.default_orca_ide.sync_startup().await.map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    pub async fn shutdown(&self) -> Result<(), String> {
+        self.mcp_hub.shutdown().await;
+        self.default_orca_ide.shutdown().await.map_err(|e| e.to_string())
+    }
+
+    pub fn health_dto(&self) -> FabushiHarnessHealthDto {
+        let schema_version = self.state_db.schema_version();
+        let journal_mode = self.state_db.journal_mode();
+        let state_db_ok = schema_version.is_ok() && journal_mode.is_ok();
+        let memory_service_ok = self.memory_service.capture_frozen_snapshot().is_ok();
+        let recovery = self.state_db.startup_recovery();
+
+        let servers = self.mcp_hub.registry().list_servers();
+        let unhealthy = servers.iter().filter(|s| s.health != McpServerHealth::Healthy).count();
+
+        FabushiHarnessHealthDto {
+            healthy: state_db_ok && memory_service_ok,
+            brand: BRAND_NAME.to_string(),
+            engine: "fabushi-harness".to_string(),
+            canonical_api_prefix: FABUSHI_CANONICAL_API_PREFIX.to_string(),
+            deprecated_prefixes: FABUSHI_DEPRECATED_API_PREFIXES
+                .iter()
+                .map(|p| (*p).to_string())
+                .collect(),
+            state_db_ok,
+            state_db_schema_version: schema_version.unwrap_or(0),
+            state_db_journal_mode: journal_mode.unwrap_or_else(|_| "unknown".to_string()),
+            memory_service_ok,
+            recovered_tasks_on_startup: recovery.recovered_task_ids.len(),
+            cleared_in_flight_receipts_on_startup: recovery.cleared_in_flight_receipts,
+            mcp_healthy_servers: servers.len().saturating_sub(unhealthy),
+            mcp_unhealthy_servers: unhealthy,
+            active_user_agents: self.user_agents.read().len(),
+            active_user_workspaces: self.user_orca_contexts.read().len(),
+        }
+    }
+
+    pub fn tool_summary_dto(&self) -> FabushiHarnessToolSummaryDto {
+        let payload = self.tool_catalog.read().build_prompt_payload(&[], &HashSet::new());
+        let servers = self.mcp_hub.registry().list_servers();
+        let mcp_unhealthy = servers.iter().filter(|s| s.health != McpServerHealth::Healthy).count();
+        FabushiHarnessToolSummaryDto {
+            total_registered: payload.total_registered,
+            direct_schema_count: payload.injected_schema_count,
+            deferred_directory_count: payload.deferred_count,
+            mcp_servers_total: servers.len(),
+            mcp_healthy_servers: servers.len().saturating_sub(mcp_unhealthy),
+            mcp_unhealthy_servers: mcp_unhealthy,
+            mcp_tools_total: self.mcp_hub.registry().list_tools().len(),
+        }
+    }
+
+    pub fn tool_catalog_response(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+    ) -> FabushiHarnessToolCatalogResponse {
+        let catalog = self.tool_catalog.read();
+        let payload = catalog.build_prompt_payload(&[], &HashSet::new());
+        let direct_tools = payload.direct_schemas.iter().map(|s| s.name.clone()).collect();
+        let deferred_tools = payload.deferred_directory.iter().map(|d| d.name.clone()).collect();
+        let search_hits = match query.map(str::trim).filter(|q| !q.is_empty()) {
+            Some(q) => catalog
+                .search(q, limit.clamp(1, 50))
+                .into_iter()
+                .map(|hit| FabushiHarnessToolHitDto {
+                    name: hit.name,
+                    short_summary: hit.short_summary,
+                    source: match hit.source {
+                        ToolSource::Builtin => "builtin".to_string(),
+                        ToolSource::Mcp { server_id } => format!("mcp:{server_id}"),
+                    },
+                    tier: match hit.tier {
+                        ToolExposureTier::DirectCore => "direct_core".to_string(),
+                        ToolExposureTier::DirectScene { scene } => format!("direct_scene:{scene}"),
+                        ToolExposureTier::Deferred => "deferred".to_string(),
+                    },
+                    score: hit.score,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        drop(catalog);
+
+        FabushiHarnessToolCatalogResponse {
+            summary: self.tool_summary_dto(),
+            direct_tools,
+            deferred_tools,
+            search_hits,
+        }
+    }
+
+    pub fn overview_dto(&self, pending_approvals: usize) -> FabushiHarnessOverviewDto {
+        let primary_config_dir = self
+            .bootstrap
+            .brand_paths
+            .as_ref()
+            .map(|p| p.primary_config_dir().display().to_string())
+            .unwrap_or_else(|| "~/.fabushi".to_string());
+        let legacy_config_dirs_detected = self
+            .bootstrap
+            .brand_paths
+            .as_ref()
+            .map(|p| {
+                p.discover_existing_legacy_dirs()
+                    .into_iter()
+                    .map(|entry| match entry.source {
+                        PathSource::Legacy(label) => label,
+                        PathSource::Primary => entry.path.display().to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let deprecated_routes = FABUSHI_DEPRECATED_API_PREFIXES
+            .iter()
+            .map(|prefix| FabushiDeprecatedPrefixDto {
+                legacy_prefix: (*prefix).to_string(),
+                canonical_prefix: FABUSHI_CANONICAL_API_PREFIX.to_string(),
+                deprecated: true,
+            })
+            .collect();
+
+        FabushiHarnessOverviewDto {
+            health: self.health_dto(),
+            brand_paths: FabushiHarnessBrandPathsDto {
+                brand_name: BRAND_NAME.to_string(),
+                primary_config_dir,
+                data_root: self.bootstrap.data_root.display().to_string(),
+                primary_env_prefix: PRIMARY_ENV_PREFIX.to_string(),
+                legacy_config_dirs_detected,
+                env_sources: self.bootstrap.env_sources.clone(),
+            },
+            tools: self.tool_summary_dto(),
+            approvals: FabushiHarnessApprovalSummaryDto {
+                pending_approvals,
+                single_use_policy_enforced: true,
+                shell_prefix_generalization_blocked: true,
+                untrusted_arg_stripping_enabled: true,
+            },
+            host_id: self.bootstrap.host_id.clone(),
+            capabilities: [
+                "fabushi_harness", "progressive_tool_catalog", "unified_mcp_hub",
+                "three_tier_memory", "single_use_approvals", "isolated_worktrees", "unified_rpc_v3",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+            deprecated_routes,
+        }
+    }
+}
+
+fn build_bots_config(
+    root: &Path,
+    host_id: &str,
+    allow_loopback: bool,
+    webhook_base_url: String,
+    import_home: Option<PathBuf>,
+) -> orca_bots::OrcaBotsConfig {
+    let mut cfg = orca_bots::OrcaBotsConfig::new(root.join("bots_data"), root.join("bots_home"));
+    cfg.host_id = host_id.to_string();
+    cfg.oauth_policy = if allow_loopback {
+        orca_bots::OAuthSecurityPolicy::allow_loopback_for_tests()
+    } else {
+        orca_bots::OAuthSecurityPolicy::strict()
+    };
+    cfg.webhook_base_url = webhook_base_url;
+    if let Some(home) = import_home {
+        cfg.import_roots = Some(orca_bots::BotImportDiscoveryRoots::default_for_home(&home));
+    }
+    cfg
+}
+
+fn workspace_init_err(user_id: UserId, stage: &str, err: &dyn std::fmt::Display) -> Response {
+    tracing::error!(user_id = user_id.0, stage, error = %err, "Failed to initialize user Fabushi workspace");
+    crate::routes::err_resp(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "harness_workspace_init_failed",
+        &format!("Failed to initialize user Fabushi workspace ({stage}): {err}"),
+    )
+}
+
+fn open_ide_facade_for_root(
+    root: &Path,
+    host_id: &str,
+    in_memory_mode: bool,
+    bots: Arc<orca_bots::OrcaBotsFacade>,
+) -> orca_ide::Result<orca_ide::OrcaIdeFacade> {
+    let mut ide_cfg = if in_memory_mode {
+        orca_ide::OrcaIdeConfig::isolated(root)
+    } else {
+        let ide_data = root.join("ide_data");
+        let fallback_key = ide_data.join(".fabushi_master.key");
+        orca_ide::OrcaIdeConfig::new(ide_data, root.join("workspaces"))
+            .with_os_keyring_and_file_fallback(fallback_key)
+    };
+    ide_cfg.host_id = host_id.to_string();
+    orca_ide::OrcaIdeFacade::open_with_bots(ide_cfg, bots)
+}
+
+fn build_initial_tool_catalog() -> FabushiToolCatalog {
+    let mut catalog = FabushiToolCatalog::new();
+    for spec in all_builtin_tool_specs() {
+        let tier = if DIRECT_CORE_TOOL_NAMES.contains(&spec.name.as_str()) {
+            ToolExposureTier::DirectCore
+        } else if spec.toolset == ToolsetId::Browser {
+            ToolExposureTier::DirectScene { scene: "browser".to_string() }
+        } else {
+            ToolExposureTier::Deferred
+        };
+        let _ = catalog.register(ToolDefinition {
+            name: spec.name,
+            short_summary: compact_summary(&spec.description),
+            description: spec.description,
+            parameters_schema: spec.parameters_schema,
+            tags: vec![spec.toolset.as_str().to_string()],
+            tier,
+            source: ToolSource::Builtin,
+            concurrency_safe: spec.read_only && spec.parallel_safe,
+        });
+    }
+    catalog
+}
+
+fn compact_summary(desc: &str) -> String {
+    let first_line = desc.lines().next().unwrap_or(desc).trim();
+    if first_line.chars().count() <= 120 {
+        first_line.to_string()
+    } else {
+        let truncated: String = first_line.chars().take(117).collect();
+        format!("{truncated}...")
+    }
+}
+
+fn map_agent_risk_level(level: gpui_telegram_agent::ToolRiskLevel) -> McpToolRiskLevel {
+    match level {
+        gpui_telegram_agent::ToolRiskLevel::ReadOnly => McpToolRiskLevel::ReadOnly,
+        gpui_telegram_agent::ToolRiskLevel::Low => McpToolRiskLevel::Low,
+        gpui_telegram_agent::ToolRiskLevel::Medium => McpToolRiskLevel::Medium,
+        gpui_telegram_agent::ToolRiskLevel::High => McpToolRiskLevel::High,
+        gpui_telegram_agent::ToolRiskLevel::CriticalDestructive => {
+            McpToolRiskLevel::CriticalDestructive
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_prioritizes_fabushi_env_and_falls_back_read_only_to_legacy() {
+        let td = tempfile::Builder::new().prefix("fabushi_env_").tempdir().expect("tempdir");
+        let primary_dir = td.path().join("fabushi_data").display().to_string();
+        let legacy_dir = td.path().join("legacy_orca").display().to_string();
+        let prio_env = HashMap::from([
+            ("HOME", td.path().display().to_string()),
+            ("FABUSHI_DATA_DIR", primary_dir.clone()),
+            ("ORCA_DATA_DIR", legacy_dir.clone()),
+            ("FABUSHI_HOST_ID", "fabushi-prod-1".to_string()),
+            ("ORCA_HOST_ID", "legacy-orca-host".to_string()),
+            ("FABUSHI_ALLOW_LOOPBACK_OAUTH", "1".to_string()),
+        ]);
+        let (boot, _) = resolve_harness_bootstrap_with_env(&ServerConfig::default(), |k| prio_env.get(k).cloned()).unwrap();
+        assert_eq!(boot.data_root, PathBuf::from(&primary_dir));
+        assert_eq!(boot.host_id, "fabushi-prod-1");
+        assert!(boot.allow_loopback_oauth);
+        assert_eq!(boot.env_sources.get("DATA_DIR").map(String::as_str), Some("FABUSHI_DATA_DIR"));
+        assert_eq!(boot.brand_paths.as_ref().unwrap().primary_config_dir(), td.path().join(".fabushi"));
+
+        let legacy_env = HashMap::from([
+            ("HOME", td.path().display().to_string()),
+            ("ORCA_DATA_DIR", legacy_dir.clone()),
+            ("ORCA_HOST_ID", "legacy-host-9".to_string()),
+            ("ORCA_ALLOW_LOOPBACK_OAUTH", "1".to_string()),
+        ]);
+        let (legacy_boot, _) = resolve_harness_bootstrap_with_env(&ServerConfig::default(), |k| legacy_env.get(k).cloned()).unwrap();
+        assert_eq!(legacy_boot.data_root, PathBuf::from(&legacy_dir));
+        assert_eq!(legacy_boot.host_id, "legacy-host-9");
+        assert!(legacy_boot.allow_loopback_oauth);
+        assert_eq!(legacy_boot.env_sources.get("DATA_DIR").map(String::as_str), Some("ORCA_DATA_DIR"));
+    }
+
+    #[test]
+    fn harness_service_initializes_state_db_catalog_and_user_isolation() {
+        let td = tempfile::Builder::new().prefix("fabushi_harness_svc_").tempdir().expect("tempdir");
+        let env_map: HashMap<&str, String> = HashMap::from([
+            ("HOME", td.path().display().to_string()),
+            ("FABUSHI_DATA_DIR", td.path().join("harness_data").display().to_string()),
+            ("FABUSHI_HOST_ID", "unit-test-host".to_string()),
+        ]);
+
+        let cfg = ServerConfig::default();
+        let db = crate::db::ServerDatabase::open_in_memory().expect("in-memory db");
+        let bots = Arc::new(
+            gpui_telegram_agent::fabushi_bot::FabushiBotHost::new_unified_ephemeral(
+                &cfg.default_agent_model,
+            )
+            .expect("ephemeral bot host"),
+        );
+        let (boot, tmp) = resolve_harness_bootstrap_with_env(&cfg, |k| env_map.get(k).cloned())
+            .expect("boot");
+        let svc = FabushiHarnessService::initialize_with_bootstrap(&cfg, &db, bots, boot, tmp)
+            .expect("init harness service");
+
+        let health = svc.health_dto();
+        assert!(health.healthy);
+        assert_eq!(health.brand, "Fabushi");
+        assert_eq!(health.canonical_api_prefix, "/api/v1/fabushi");
+        assert!(health.state_db_ok);
+        assert_eq!(health.state_db_schema_version, fabushi_harness::CURRENT_SCHEMA_VERSION);
+        assert!(health.memory_service_ok);
+
+        let catalog_resp = svc.tool_catalog_response(Some("terminal"), 5);
+        assert!(catalog_resp.summary.total_registered > catalog_resp.summary.direct_schema_count);
+        assert!(catalog_resp.summary.deferred_directory_count > 0);
+        assert!(!catalog_resp.search_hits.is_empty());
+
+        let u1 = svc
+            .try_workspace_for_user(UserId(1001), "https://connect.example.com", None)
+            .expect("user 1001 workspace");
+        let u2 = svc
+            .try_workspace_for_user(UserId(1002), "https://connect.example.com", None)
+            .expect("user 1002 workspace");
+        assert_ne!(u1.bots.config().data_dir, u2.bots.config().data_dir);
+        assert_eq!(svc.health_dto().active_user_workspaces, 2);
+    }
+}

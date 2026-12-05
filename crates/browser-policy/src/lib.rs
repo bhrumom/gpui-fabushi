@@ -20,8 +20,10 @@ mod app_links;
 mod download;
 mod local_fs;
 mod local_path;
+mod origin_policy;
 mod osc8_display;
 pub mod preview;
+mod sandbox;
 mod workspace_root;
 pub use app_links::{
     AppSchemeAction, AppSchemeSource, classify_app_link, is_confirmed_app_scheme_url,
@@ -40,7 +42,17 @@ pub use local_path::{
     is_allowed_local_reparse_tag, is_clsid_folder_name, is_macos_bundle_path, is_raw_unc_href,
     is_unc_or_device_path, is_unc_or_device_path_for, is_unix_autofs_path, safe_local_reveal_path,
 };
+pub use origin_policy::{
+    OriginDecision, OriginDenyCode, OriginPolicyConfig, PageSignalInput, ProtectedPageKind,
+    ProtectedPageMatch, classify_protected_page, evaluate_origin_policy, is_valid_origin_rule,
+    normalize_origin_rule,
+};
 pub use osc8_display::{Osc8Display, format_osc8_target, osc8_needs_confirm};
+pub use sandbox::{
+    MAX_UPLOAD_FILE_BYTES, MAX_UPLOAD_FILES_PER_CALL, SandboxPathError, SandboxRole,
+    resolve_sandbox_file, validate_single_segment_filename, validate_upload_batch_count,
+    validate_upload_file_size,
+};
 pub use workspace_root::{
     LocalWorkspaceRoot, WorkspaceRootSafety, classify_workspace_root,
     is_safe_local_workspace_root, is_safe_workspace_root, path_within_root_lex,

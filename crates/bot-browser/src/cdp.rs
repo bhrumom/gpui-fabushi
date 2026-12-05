@@ -1,4 +1,6 @@
+use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -15,9 +17,11 @@ use tokio::sync::{Mutex, RwLock};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 use zeroize::Zeroizing;
 
+use crate::sandbox::SessionSandbox;
 use crate::types::{
     BotBrowserError, BrowserCookie, BrowserSnapshot, BrowserTransientEvent, DecryptedSecret,
-    DomNodeSnapshot, ElementRect, NormalizedClickPoint, NormalizedOrigin, ViewportMetrics,
+    DomNodeSnapshot, ElementRect, NormalizedClickPoint, NormalizedOrigin, PageProtectionSignals,
+    ViewportMetrics,
 };
 
 const DEFAULT_CDP_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -36,10 +40,261 @@ const SENSITIVE_FIELD_MARKERS: &[&str] = &[
     "ct0",
 ];
 
+/// Strictly enforces `browser_policy::check_cdp(method, params, true)` (the exact 22-method
+/// DevTools allow-list) across all raw/guarded CDP entrypoints (`WsCdpTransport::send_command`,
+/// `CefEngineCdpTransport::send_command`, `CdpBridge::send_cdp_raw`, `CdpBridge::send_guarded_command`).
+///
+/// Unconditionally blocks:
+/// - `DOM.setFileInputFiles` (only reachable through the sandbox-bound upload channel)
+/// - Browser extension origins in any URL/origin parameter
+/// - Any method outside `browser_policy::check_cdp`'s 22-method allow-list (including
+///   `Network.getCookies`, `Storage.getCookies`, `Network.setCookies`, `Network.setExtraHTTPHeaders`,
+///   `Page.navigate`, `Page.reload`, `Browser.close`, `Browser.setDownloadBehavior`, `Debugger.*`, etc.)
+/// - `pierce: true`, `userGesture: true`, explicit execution contexts, middle-click paste, and
+///   clipboard/context-menu keyboard shortcuts.
+pub fn validate_cdp_command(method: &str, params: &Value) -> Result<(), BotBrowserError> {
+    if method == "DOM.setFileInputFiles" {
+        return Err(BotBrowserError::PermissionDenied(
+            "DevTools method 'DOM.setFileInputFiles' is restricted to the sandboxed upload channel."
+                .to_string(),
+        ));
+    }
+
+    if let Some(obj) = params.as_object() {
+        for key in ["url", "origin", "frameUrl"] {
+            if let Some(raw_url) = obj.get(key).and_then(Value::as_str) {
+                if browser_policy::extension_origin(raw_url) {
+                    return Err(BotBrowserError::PermissionDenied(
+                        browser_policy::extension_page_refusal(raw_url),
+                    ));
+                }
+            }
+        }
+    }
+
+    browser_policy::check_cdp(method, params, true).map_err(BotBrowserError::PermissionDenied)
+}
+
+pub(crate) fn verify_sandboxed_upload_paths(
+    sandbox: &SessionSandbox,
+    verified_paths: &[PathBuf],
+) -> Result<Vec<PathBuf>, BotBrowserError> {
+    if verified_paths.is_empty() {
+        return Err(BotBrowserError::Sandbox(
+            "upload file list cannot be empty".to_string(),
+        ));
+    }
+    browser_policy::validate_upload_batch_count(verified_paths.len())?;
+
+    let mut canonical_paths = Vec::with_capacity(verified_paths.len());
+    for path in verified_paths {
+        let canonical = sandbox.verify_upload_path_contained(path)?;
+        canonical_paths.push(canonical);
+    }
+    Ok(canonical_paths)
+}
+
 #[async_trait]
 pub trait CdpTransport: Send + Sync {
     async fn send_command(&self, method: &str, params: Value) -> Result<Value, BotBrowserError>;
     async fn current_endpoint(&self) -> Result<String, BotBrowserError>;
+
+    /// Returns `true` for real browser transports (`WsCdpTransport`, `CefEngineCdpTransport`)
+    /// where browser-process authority (`Page.getFrameTree` / `CefTabState`) must be enforced
+    /// strictly Fail-Closed without falling back to webpage Main-World JS.
+    fn is_real_browser_transport(&self) -> bool {
+        false
+    }
+
+    /// Host-controlled navigation channel (never exposed through `send_cdp_raw`).
+    async fn host_navigate(&self, url: &str) -> Result<Value, BotBrowserError> {
+        self.send_command("Page.navigate", json!({ "url": url })).await
+    }
+
+    /// Host-controlled reload channel (never exposed through `send_cdp_raw`).
+    async fn host_reload(&self, ignore_cache: bool) -> Result<Value, BotBrowserError> {
+        self.send_command("Page.reload", json!({ "ignoreCache": ignore_cache }))
+            .await
+    }
+
+    /// Host-controlled navigation history query (never exposed through `send_cdp_raw`).
+    async fn host_get_navigation_history(&self) -> Result<Value, BotBrowserError> {
+        self.send_command("Page.getNavigationHistory", json!({})).await
+    }
+
+    /// Host-controlled history entry navigation (never exposed through `send_cdp_raw`).
+    async fn host_navigate_to_history_entry(&self, entry_id: i64) -> Result<Value, BotBrowserError> {
+        self.send_command("Page.navigateToHistoryEntry", json!({ "entryId": entry_id }))
+            .await
+    }
+
+    /// Host-controlled viewport resize channel (never exposed through `send_cdp_raw`).
+    async fn host_set_viewport(
+        &self,
+        width: u32,
+        height: u32,
+        device_scale_factor: f64,
+    ) -> Result<(), BotBrowserError> {
+        self.send_command(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": width,
+                "height": height,
+                "deviceScaleFactor": device_scale_factor,
+                "mobile": false
+            }),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Host-controlled desktop viewport, locale, Accept-Language, and observer boot setup
+    /// (never exposes UA/webdriver spoofing or arbitrary new-document scripts).
+    async fn host_configure_desktop_locale(
+        &self,
+        width: u32,
+        height: u32,
+        locale: &str,
+    ) -> Result<(), BotBrowserError> {
+        let _ = self.send_command("Page.enable", json!({})).await;
+        let _ = self
+            .send_command(
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": width.max(320),
+                    "height": height.max(240),
+                    "deviceScaleFactor": 1,
+                    "mobile": false
+                }),
+            )
+            .await;
+
+        let accept_lang = if locale.to_ascii_lowercase().starts_with("zh") {
+            "zh-CN,zh;q=0.9,en;q=0.8"
+        } else {
+            "en-US,en;q=0.9,zh-CN;q=0.8"
+        };
+        let _ = self
+            .send_command("Emulation.setLocaleOverride", json!({ "locale": locale }))
+            .await;
+        let _ = self
+            .send_command(
+                "Network.setExtraHTTPHeaders",
+                json!({ "headers": { "Accept-Language": accept_lang } }),
+            )
+            .await;
+        let _ = self
+            .send_command(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({
+                    "source": crate::observer::FABUSHI_OBSERVER_BOOT_JS,
+                    "worldName": crate::observer::FABUSHI_OBSERVER_ISOLATED_WORLD_NAME
+                }),
+            )
+            .await;
+        Ok(())
+    }
+
+    /// Host-controlled evaluation inside a dedicated V8 Isolated World (`worldName`) so webpage
+    /// main-world scripts cannot tamper with or spoof observer APIs or JS built-ins.
+    async fn host_eval_in_isolated_world(
+        &self,
+        _world_name: &str,
+        expression: &str,
+    ) -> Result<Value, BotBrowserError> {
+        self.send_command(
+            "Runtime.evaluate",
+            json!({ "expression": expression, "returnByValue": true }),
+        )
+        .await
+    }
+
+    /// Returns host-collected CDP `Network.*` / `Log.*` / `Runtime.exceptionThrown` transient
+    /// events with `seq > since_seq` (immune to webpage main-world spoofing).
+    fn host_observer_events_since(
+        &self,
+        _since_seq: u64,
+        _limit: usize,
+    ) -> Vec<BrowserTransientEvent> {
+        Vec::new()
+    }
+
+    /// Host-controlled cookie export channel (never exposed through `send_cdp_raw`).
+    async fn host_get_cookies(&self) -> Result<Vec<Value>, BotBrowserError> {
+        let res = match self.send_command("Network.getCookies", json!({})).await {
+            Ok(v) => v,
+            Err(BotBrowserError::Cdp(_)) => {
+                self.send_command("Storage.getCookies", json!({})).await?
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(res
+            .get("cookies")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Host-controlled cookie import channel (never exposed through `send_cdp_raw`).
+    async fn host_set_cookies(&self, cookies: &[Value]) -> Result<usize, BotBrowserError> {
+        if cookies.is_empty() {
+            return Ok(0);
+        }
+        match self
+            .send_command("Network.setCookies", json!({ "cookies": cookies }))
+            .await
+        {
+            Ok(_) => Ok(cookies.len()),
+            Err(BotBrowserError::Cdp(_)) => {
+                if self
+                    .send_command("Storage.setCookies", json!({ "cookies": cookies }))
+                    .await
+                    .is_ok()
+                {
+                    return Ok(cookies.len());
+                }
+                let mut count = 0usize;
+                for cookie in cookies {
+                    let res = self.send_command("Network.setCookie", cookie.clone()).await?;
+                    if res.get("success").and_then(|v| v.as_bool()) == Some(false) {
+                        return Err(BotBrowserError::Cdp(
+                            "Network.setCookie rejected cookie".to_string(),
+                        ));
+                    }
+                    count += 1;
+                }
+                Ok(count)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Host-controlled browser/tab close channel (never exposed through `send_cdp_raw`).
+    async fn host_close(&self) -> Result<(), BotBrowserError> {
+        let _ = self.send_command("Browser.close", json!({})).await;
+        Ok(())
+    }
+
+    /// Private/controlled file upload channel bound to pre-verified sandbox paths.
+    /// Never exposes arbitrary `DOM.setFileInputFiles` through generic `send_command`.
+    async fn set_file_input_files_sandboxed(
+        &self,
+        _backend_node_id: i64,
+        _verified_paths: &[PathBuf],
+    ) -> Result<Value, BotBrowserError> {
+        Err(BotBrowserError::Unsupported(
+            "sandboxed file upload is not supported by this CDP transport".to_string(),
+        ))
+    }
+
+    /// Configures the transport's download destination to an isolated session sandbox directory
+    /// so agent downloads do not write to global user `~/Downloads`.
+    async fn configure_sandbox_download_dir(
+        &self,
+        _downloads_dir: &Path,
+    ) -> Result<(), BotBrowserError> {
+        Ok(())
+    }
 
     /// If backed by a live out-of-process `CefEngineHost` tab, exposes `(host, tab_id)` so UI
     /// viewports can attach `CefEngineSurface` directly for native zero-PNG rendering.
@@ -67,12 +322,171 @@ struct ResolvedWsTarget {
     needs_target_attach: bool,
 }
 
+const MAX_HOST_OBSERVER_EVENTS: usize = 64;
+
+struct HostCdpObserverBuffer {
+    next_seq: u64,
+    events: VecDeque<BrowserTransientEvent>,
+}
+
+impl HostCdpObserverBuffer {
+    fn new() -> Self {
+        Self {
+            next_seq: 0,
+            events: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, kind: &str, level: &str, raw_text: &str, source: &str) {
+        let cleaned = sanitize_host_observer_text(raw_text);
+        if cleaned.len() < 2 {
+            return;
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if let Some(last) = self.events.back() {
+            if last.kind == kind && last.text == cleaned && now_ms.saturating_sub(last.ts_ms) < 1500
+            {
+                return;
+            }
+        }
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.events.push_back(BrowserTransientEvent {
+            seq: self.next_seq,
+            ts_ms: now_ms,
+            age_ms: 0,
+            kind: kind.to_string(),
+            level: level.to_string(),
+            text: cleaned,
+            source: Some(source.chars().take(80).collect()),
+        });
+        while self.events.len() > MAX_HOST_OBSERVER_EVENTS {
+            self.events.pop_front();
+        }
+    }
+
+    fn ingest_cdp_event(&mut self, msg: &Value) {
+        let Some(method) = msg.get("method").and_then(Value::as_str) else {
+            return;
+        };
+        let params = msg.get("params").unwrap_or(&Value::Null);
+        match method {
+            "Network.loadingFailed" => {
+                if params.get("canceled").and_then(Value::as_bool) == Some(true) {
+                    return;
+                }
+                let err_text = params
+                    .get("errorText")
+                    .and_then(Value::as_str)
+                    .unwrap_or("request failed");
+                if err_text.to_ascii_lowercase().contains("aborted") {
+                    return;
+                }
+                self.push(
+                    "network_error",
+                    "error",
+                    &format!("Network loading failed: {err_text}"),
+                    "cdp:Network.loadingFailed",
+                );
+            }
+            "Network.responseReceived" => {
+                let Some(resp) = params.get("response") else {
+                    return;
+                };
+                let status = resp.get("status").and_then(Value::as_u64).unwrap_or(0);
+                if status >= 400 {
+                    let raw_url = resp.get("url").and_then(Value::as_str).unwrap_or("");
+                    let redacted = crate::host_facts::redact_sensitive_url(raw_url);
+                    let short = url::Url::parse(&redacted)
+                        .map(|u| u.path().to_string())
+                        .unwrap_or(redacted);
+                    self.push(
+                        "network_error",
+                        "error",
+                        &format!("HTTP {status} ({short})"),
+                        "cdp:Network.responseReceived",
+                    );
+                }
+            }
+            "Log.entryAdded" => {
+                let Some(entry) = params.get("entry") else {
+                    return;
+                };
+                let level = entry.get("level").and_then(Value::as_str).unwrap_or("");
+                if matches!(level, "error" | "warning") {
+                    let text = entry.get("text").and_then(Value::as_str).unwrap_or("");
+                    self.push("console_error", level, text, "cdp:Log.entryAdded");
+                }
+            }
+            "Runtime.exceptionThrown" => {
+                let details = params.get("exceptionDetails");
+                let text = details
+                    .and_then(|d| {
+                        d.get("exception")
+                            .and_then(|e| e.get("description").or_else(|| e.get("value")))
+                            .and_then(Value::as_str)
+                            .or_else(|| d.get("text").and_then(Value::as_str))
+                    })
+                    .unwrap_or("");
+                if !text.to_ascii_lowercase().contains("resizeobserver") {
+                    self.push(
+                        "console_error",
+                        "error",
+                        text,
+                        "cdp:Runtime.exceptionThrown",
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn events_since(&self, since_seq: u64, limit: usize) -> Vec<BrowserTransientEvent> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut matched: Vec<BrowserTransientEvent> = self
+            .events
+            .iter()
+            .filter(|e| e.seq > since_seq)
+            .cloned()
+            .map(|mut e| {
+                e.age_ms = now_ms.saturating_sub(e.ts_ms).max(0) as u64;
+                e
+            })
+            .collect();
+        if matched.len() > limit {
+            matched = matched.split_off(matched.len() - limit);
+        }
+        matched
+    }
+}
+
+fn sanitize_host_observer_text(raw: &str) -> String {
+    let collapsed: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("bearer ")
+        || lower.contains("sk-")
+        || lower.contains("ghp_")
+        || lower.contains("gho_")
+        || lower.contains("access_token=")
+    {
+        return "[REDACTED]".to_string();
+    }
+    trimmed.chars().take(280).collect()
+}
+
 pub struct WsCdpTransport {
     endpoint: String,
     http_client: reqwest::Client,
     command_timeout: Duration,
     next_id: AtomicU64,
     ws_conn: Mutex<Option<WsConn>>,
+    observer_events: Arc<parking_lot::Mutex<HostCdpObserverBuffer>>,
 }
 
 impl WsCdpTransport {
@@ -99,6 +513,7 @@ impl WsCdpTransport {
             command_timeout,
             next_id: AtomicU64::new(1),
             ws_conn: Mutex::new(None),
+            observer_events: Arc::new(parking_lot::Mutex::new(HostCdpObserverBuffer::new())),
         }
     }
 
@@ -188,8 +603,13 @@ impl WsCdpTransport {
 
         let session_id = if resolved.needs_target_attach {
             Some(
-                attach_or_create_page_session(&mut stream, &self.next_id, self.command_timeout)
-                    .await?,
+                attach_or_create_page_session(
+                    &mut stream,
+                    &self.next_id,
+                    self.command_timeout,
+                    Some(&self.observer_events),
+                )
+                .await?,
             )
         } else {
             None
@@ -215,6 +635,7 @@ async fn attach_or_create_page_session(
     stream: &mut WsStream,
     next_id: &AtomicU64,
     command_timeout: Duration,
+    observer_events: Option<&parking_lot::Mutex<HostCdpObserverBuffer>>,
 ) -> Result<String, BotBrowserError> {
     let targets = send_raw_cdp_on_stream(
         stream,
@@ -223,6 +644,7 @@ async fn attach_or_create_page_session(
         "Target.getTargets",
         json!({}),
         None,
+        observer_events,
     )
     .await?;
 
@@ -248,6 +670,7 @@ async fn attach_or_create_page_session(
                 "Target.createTarget",
                 json!({ "url": "about:blank" }),
                 None,
+                observer_events,
             )
             .await?;
             created
@@ -268,6 +691,7 @@ async fn attach_or_create_page_session(
         "Target.attachToTarget",
         json!({ "targetId": target_id, "flatten": true }),
         None,
+        observer_events,
     )
     .await?;
 
@@ -286,6 +710,7 @@ async fn send_raw_cdp_on_stream(
     method: &str,
     params: Value,
     session_id: Option<&str>,
+    observer_events: Option<&parking_lot::Mutex<HostCdpObserverBuffer>>,
 ) -> Result<Value, BotBrowserError> {
     let id = next_id.fetch_add(1, Ordering::Relaxed);
     let mut payload_obj = json!({
@@ -309,12 +734,16 @@ async fn send_raw_cdp_on_stream(
         loop {
             match stream.next().await {
                 Some(Ok(Message::Text(txt))) => {
-                    if let Some(parsed) = parse_cdp_response_frame(txt.as_bytes(), id, method)? {
+                    if let Some(parsed) =
+                        parse_cdp_response_frame(txt.as_bytes(), id, method, observer_events)?
+                    {
                         return Ok(parsed);
                     }
                 }
                 Some(Ok(Message::Binary(bytes))) => {
-                    if let Some(parsed) = parse_cdp_response_frame(&bytes, id, method)? {
+                    if let Some(parsed) =
+                        parse_cdp_response_frame(&bytes, id, method, observer_events)?
+                    {
                         return Ok(parsed);
                     }
                 }
@@ -353,9 +782,8 @@ async fn send_raw_cdp_on_stream(
     }
 }
 
-#[async_trait]
-impl CdpTransport for WsCdpTransport {
-    async fn send_command(&self, method: &str, params: Value) -> Result<Value, BotBrowserError> {
+impl WsCdpTransport {
+    async fn send_raw_internal(&self, method: &str, params: Value) -> Result<Value, BotBrowserError> {
         let mut guard = self.ws_conn.lock().await;
 
         // Reconnect once if a previously pooled WebSocket closed while idle, or lazy-attach if
@@ -374,6 +802,7 @@ impl CdpTransport for WsCdpTransport {
                 method,
                 params.clone(),
                 session_id.as_deref(),
+                Some(&self.observer_events),
             )
             .await;
 
@@ -386,6 +815,7 @@ impl CdpTransport for WsCdpTransport {
                         &mut conn.stream,
                         &self.next_id,
                         self.command_timeout,
+                        Some(&self.observer_events),
                     )
                     .await?;
                     conn.session_id = Some(sid);
@@ -404,9 +834,298 @@ impl CdpTransport for WsCdpTransport {
             "CDP WebSocket send failed after reconnect for '{method}'"
         )))
     }
+}
+
+#[async_trait]
+impl CdpTransport for WsCdpTransport {
+    async fn send_command(&self, method: &str, params: Value) -> Result<Value, BotBrowserError> {
+        validate_cdp_command(method, &params)?;
+        self.send_raw_internal(method, params).await
+    }
 
     async fn current_endpoint(&self) -> Result<String, BotBrowserError> {
         Ok(self.endpoint.clone())
+    }
+
+    fn is_real_browser_transport(&self) -> bool {
+        true
+    }
+
+    async fn host_navigate(&self, url: &str) -> Result<Value, BotBrowserError> {
+        self.send_raw_internal("Page.navigate", json!({ "url": url }))
+            .await
+    }
+
+    async fn host_reload(&self, ignore_cache: bool) -> Result<Value, BotBrowserError> {
+        self.send_raw_internal("Page.reload", json!({ "ignoreCache": ignore_cache }))
+            .await
+    }
+
+    async fn host_get_navigation_history(&self) -> Result<Value, BotBrowserError> {
+        self.send_raw_internal("Page.getNavigationHistory", json!({}))
+            .await
+    }
+
+    async fn host_navigate_to_history_entry(&self, entry_id: i64) -> Result<Value, BotBrowserError> {
+        self.send_raw_internal("Page.navigateToHistoryEntry", json!({ "entryId": entry_id }))
+            .await
+    }
+
+    async fn host_set_viewport(
+        &self,
+        width: u32,
+        height: u32,
+        device_scale_factor: f64,
+    ) -> Result<(), BotBrowserError> {
+        self.send_raw_internal(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": width,
+                "height": height,
+                "deviceScaleFactor": device_scale_factor,
+                "mobile": false
+            }),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn host_configure_desktop_locale(
+        &self,
+        width: u32,
+        height: u32,
+        locale: &str,
+    ) -> Result<(), BotBrowserError> {
+        let _ = self.send_raw_internal("Page.enable", json!({})).await;
+        let _ = self
+            .send_raw_internal(
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": width.max(320),
+                    "height": height.max(240),
+                    "deviceScaleFactor": 1,
+                    "mobile": false
+                }),
+            )
+            .await;
+
+        let accept_lang = if locale.to_ascii_lowercase().starts_with("zh") {
+            "zh-CN,zh;q=0.9,en;q=0.8"
+        } else {
+            "en-US,en;q=0.9,zh-CN;q=0.8"
+        };
+        let _ = self
+            .send_raw_internal("Emulation.setLocaleOverride", json!({ "locale": locale }))
+            .await;
+        let _ = self
+            .send_raw_internal(
+                "Network.setExtraHTTPHeaders",
+                json!({ "headers": { "Accept-Language": accept_lang } }),
+            )
+            .await;
+        let _ = self.send_raw_internal("Network.enable", json!({})).await;
+        let _ = self.send_raw_internal("Log.enable", json!({})).await;
+        let _ = self
+            .send_raw_internal(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({
+                    "source": crate::observer::FABUSHI_OBSERVER_BOOT_JS,
+                    "worldName": crate::observer::FABUSHI_OBSERVER_ISOLATED_WORLD_NAME
+                }),
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn host_eval_in_isolated_world(
+        &self,
+        world_name: &str,
+        expression: &str,
+    ) -> Result<Value, BotBrowserError> {
+        let frame_tree = self.send_raw_internal("Page.getFrameTree", json!({})).await?;
+        let frame_id = frame_tree
+            .get("frameTree")
+            .and_then(|ft| ft.get("frame"))
+            .and_then(|f| f.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                BotBrowserError::Cdp(
+                    "Page.getFrameTree missing main frame.id for isolated observer world"
+                        .to_string(),
+                )
+            })?;
+        let created = self
+            .send_raw_internal(
+                "Page.createIsolatedWorld",
+                json!({
+                    "frameId": frame_id,
+                    "worldName": world_name,
+                    "grantUniveralAccess": false
+                }),
+            )
+            .await?;
+        let context_id = created
+            .get("executionContextId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                BotBrowserError::Cdp(
+                    "Page.createIsolatedWorld missing executionContextId".to_string(),
+                )
+            })?;
+        self.send_raw_internal(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "contextId": context_id,
+                "returnByValue": true
+            }),
+        )
+        .await
+    }
+
+    fn host_observer_events_since(
+        &self,
+        since_seq: u64,
+        limit: usize,
+    ) -> Vec<BrowserTransientEvent> {
+        self.observer_events.lock().events_since(since_seq, limit)
+    }
+
+    async fn host_get_cookies(&self) -> Result<Vec<Value>, BotBrowserError> {
+        let res = match self.send_raw_internal("Network.getCookies", json!({})).await {
+            Ok(v) => v,
+            Err(BotBrowserError::Cdp(_)) => {
+                self.send_raw_internal("Storage.getCookies", json!({}))
+                    .await?
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(res
+            .get("cookies")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn host_set_cookies(&self, cookies: &[Value]) -> Result<usize, BotBrowserError> {
+        if cookies.is_empty() {
+            return Ok(0);
+        }
+        match self
+            .send_raw_internal("Network.setCookies", json!({ "cookies": cookies }))
+            .await
+        {
+            Ok(_) => Ok(cookies.len()),
+            Err(BotBrowserError::Cdp(_)) => {
+                if self
+                    .send_raw_internal("Storage.setCookies", json!({ "cookies": cookies }))
+                    .await
+                    .is_ok()
+                {
+                    return Ok(cookies.len());
+                }
+                let mut count = 0usize;
+                for cookie in cookies {
+                    let res = self
+                        .send_raw_internal("Network.setCookie", cookie.clone())
+                        .await?;
+                    if res.get("success").and_then(|v| v.as_bool()) == Some(false) {
+                        return Err(BotBrowserError::Cdp(
+                            "Network.setCookie rejected cookie".to_string(),
+                        ));
+                    }
+                    count += 1;
+                }
+                Ok(count)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn host_close(&self) -> Result<(), BotBrowserError> {
+        let _ = self.send_raw_internal("Browser.close", json!({})).await;
+        Ok(())
+    }
+
+    async fn set_file_input_files_sandboxed(
+        &self,
+        backend_node_id: i64,
+        verified_paths: &[PathBuf],
+    ) -> Result<Value, BotBrowserError> {
+        if verified_paths.is_empty() {
+            return Err(BotBrowserError::Sandbox(
+                "upload file list cannot be empty".to_string(),
+            ));
+        }
+        browser_policy::validate_upload_batch_count(verified_paths.len())?;
+        let mut file_strings = Vec::with_capacity(verified_paths.len());
+        for path in verified_paths {
+            let path_str = path.to_str().ok_or_else(|| {
+                BotBrowserError::Sandbox("upload path contains invalid UTF-8".to_string())
+            })?;
+            let verified = browser_policy::verify_local_path(path_str).map_err(|err| {
+                BotBrowserError::Sandbox(format!(
+                    "upload file '{}' failed physical path verification: {err:?}",
+                    path.display()
+                ))
+            })?;
+            if !verified.is_file {
+                return Err(BotBrowserError::Sandbox(format!(
+                    "upload path '{}' is not a regular file",
+                    path.display()
+                )));
+            }
+            let meta = std::fs::symlink_metadata(&verified.path)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(BotBrowserError::Sandbox(
+                    "upload path must be a regular non-symlink file".to_string(),
+                ));
+            }
+            browser_policy::validate_upload_file_size(meta.len())?;
+            file_strings.push(verified.path);
+        }
+        self.send_raw_internal(
+            "DOM.setFileInputFiles",
+            json!({
+                "backendNodeId": backend_node_id,
+                "files": file_strings,
+            }),
+        )
+        .await
+    }
+
+    async fn configure_sandbox_download_dir(
+        &self,
+        downloads_dir: &Path,
+    ) -> Result<(), BotBrowserError> {
+        let dir_str = downloads_dir.to_str().ok_or_else(|| {
+            BotBrowserError::Sandbox("sandbox downloads_dir contains invalid UTF-8".to_string())
+        })?;
+        let verified = browser_policy::verify_local_path(dir_str).map_err(|err| {
+            BotBrowserError::Sandbox(format!(
+                "sandbox downloads_dir '{}' failed verification: {err:?}",
+                downloads_dir.display()
+            ))
+        })?;
+        if !verified.is_dir {
+            return Err(BotBrowserError::Sandbox(format!(
+                "sandbox downloads_dir '{}' is not a directory",
+                downloads_dir.display()
+            )));
+        }
+        let _ = self
+            .send_raw_internal(
+                "Browser.setDownloadBehavior",
+                json!({
+                    "behavior": "allowAndName",
+                    "downloadPath": verified.path,
+                    "eventsEnabled": true
+                }),
+            )
+            .await?;
+        Ok(())
     }
 }
 
@@ -414,11 +1133,17 @@ fn parse_cdp_response_frame(
     raw: &[u8],
     expected_id: u64,
     method: &str,
+    observer_events: Option<&parking_lot::Mutex<HostCdpObserverBuffer>>,
 ) -> Result<Option<Value>, BotBrowserError> {
     let Ok(msg) = serde_json::from_slice::<Value>(raw) else {
         return Ok(None);
     };
     if msg.get("id").and_then(|v| v.as_u64()) != Some(expected_id) {
+        if msg.get("id").is_none() && msg.get("method").is_some() {
+            if let Some(buf) = observer_events {
+                buf.lock().ingest_cdp_event(&msg);
+            }
+        }
         return Ok(None);
     }
     if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
@@ -509,12 +1234,110 @@ impl CdpBridge {
             .map_err(|_| BotBrowserError::SessionLockedForSecretFill)
     }
 
+    /// Navigates via the host-controlled navigation channel after enforcing
+    /// [`crate::backend::validate_and_canonicalize_navigation_url`] (blocking SSRF, private/IMDS,
+    /// loopback, obfuscated/fullwidth hosts, extensions, and embedded credentials) and post-redirect
+    /// authoritative main-frame URL verification, transmitting only the canonicalized ASCII URL.
     pub async fn navigate(&self, url: &str) -> Result<Value, BotBrowserError> {
         let _guard = self.acquire_public_guard()?;
-        let res = self
-            .transport
-            .send_command("Page.navigate", json!({ "url": url }))
-            .await?;
+        self.navigate_and_verify_policy(url, None, &[]).await
+    }
+
+    /// Navigates via the host-controlled navigation channel under an explicit
+    /// [`browser_policy::OriginPolicyConfig`] and session allowlist, enforcing both pre-navigation
+    /// policy/DNS checks and post-redirect authoritative main-frame URL verification.
+    pub async fn navigate_with_policy(
+        &self,
+        url: &str,
+        policy: &browser_policy::OriginPolicyConfig,
+        session_allows: &[String],
+    ) -> Result<Value, BotBrowserError> {
+        let _guard = self.acquire_public_guard()?;
+        self.navigate_and_verify_policy(url, Some(policy), session_allows)
+            .await
+    }
+
+    async fn navigate_and_verify_policy(
+        &self,
+        url: &str,
+        policy: Option<&browser_policy::OriginPolicyConfig>,
+        session_allows: &[String],
+    ) -> Result<Value, BotBrowserError> {
+        let (canonical_url, _) =
+            crate::backend::validate_and_canonicalize_navigation_url(url, policy, session_allows)?;
+        let is_real = self.transport.is_real_browser_transport();
+        if is_real && !canonical_url.eq_ignore_ascii_case("about:blank") {
+            crate::backend::validate_navigation_dns_ips(&canonical_url, policy).await?;
+        }
+
+        let res = self.navigate_canonical_unchecked(&canonical_url).await?;
+        if canonical_url.eq_ignore_ascii_case("about:blank") {
+            return Ok(res);
+        }
+
+        // Re-verify the post-redirect authoritative main-frame URL directly at `CdpBridge` so
+        // callers invoking `CdpBridge::navigate` / `navigate_with_policy` directly cannot bypass
+        // open-redirect or DNS-rebinding guards.
+        let final_url_opt = match self.authoritative_main_frame_url_internal().await {
+            Ok(final_url) => Some(final_url),
+            Err(origin_err) => {
+                if is_real {
+                    let _ = self.navigate_canonical_unchecked("about:blank").await;
+                    return Err(BotBrowserError::OriginDenied {
+                        code: "authoritative_origin_unavailable".to_string(),
+                        reason: format!(
+                            "unable to verify authoritative main-frame URL after navigation: {origin_err}"
+                        ),
+                    });
+                }
+                res.get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            }
+        };
+
+        if let Some(final_url) = final_url_opt {
+            let trimmed = final_url.trim();
+            if trimmed.starts_with("chrome-error://") {
+                return Err(BotBrowserError::Cdp(format!(
+                    "navigation failed: landed on browser error page ({trimmed})"
+                )));
+            }
+            if !trimmed.eq_ignore_ascii_case("about:blank") {
+                let post_check: Result<(), BotBrowserError> = match crate::backend::validate_and_canonicalize_navigation_url(
+                    trimmed,
+                    policy,
+                    session_allows,
+                ) {
+                    Ok((final_canon, _)) => {
+                        if is_real {
+                            crate::backend::validate_navigation_dns_ips(&final_canon, policy).await
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = post_check {
+                    let _ = self.navigate_canonical_unchecked("about:blank").await;
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok(res)
+    }
+
+    /// Safely resets the tab to `about:blank` (used on Fail-Closed redirect/policy blocks).
+    pub async fn navigate_about_blank(&self) -> Result<Value, BotBrowserError> {
+        let _guard = self.acquire_public_guard()?;
+        self.navigate_canonical_unchecked("about:blank").await
+    }
+
+    async fn navigate_canonical_unchecked(&self, canonical_url: &str) -> Result<Value, BotBrowserError> {
+        let res = self.transport.host_navigate(canonical_url).await?;
         if let Some(err_text) = res
             .get("errorText")
             .and_then(|v| v.as_str())
@@ -532,6 +1355,118 @@ impl CdpBridge {
             }
         }
         Ok(res)
+    }
+
+    pub async fn reload_page(&self, ignore_cache: bool) -> Result<Value, BotBrowserError> {
+        let _guard = self.acquire_public_guard()?;
+        self.transport.host_reload(ignore_cache).await
+    }
+
+    pub async fn get_navigation_history(&self) -> Result<Value, BotBrowserError> {
+        let _guard = self.acquire_public_guard()?;
+        self.transport.host_get_navigation_history().await
+    }
+
+    pub async fn navigate_to_history_entry(&self, entry_id: i64) -> Result<Value, BotBrowserError> {
+        let _guard = self.acquire_public_guard()?;
+        self.transport.host_navigate_to_history_entry(entry_id).await
+    }
+
+    pub async fn close_transport(&self) -> Result<(), BotBrowserError> {
+        let _guard = self.acquire_public_guard()?;
+        self.transport.host_close().await
+    }
+
+    /// Queries the browser-process authoritative main-frame URL via allowlisted `Page.getFrameTree`
+    /// (never spoofable by webpage Main-World JS such as overriding `JSON.stringify`).
+    ///
+    /// - On real browser transports (`WsCdpTransport`, `CefEngineCdpTransport`), this is strictly
+    ///   Fail-Closed: if neither `Page.getFrameTree` nor CEF host tab state supplies a non-empty
+    ///   URL, an error is returned without falling back to webpage Main-World JS.
+    /// - On lightweight in-memory test mock transports that do not implement `Page.getFrameTree`,
+    ///   falls back to direct primitive evaluation (`String(window.location.href || "")`, without
+    ///   `JSON.stringify`) and fails closed if no valid URL is returned.
+    pub async fn authoritative_main_frame_url(&self) -> Result<String, BotBrowserError> {
+        let _guard = self.acquire_public_guard()?;
+        self.authoritative_main_frame_url_internal().await
+    }
+
+    async fn authoritative_main_frame_url_internal(&self) -> Result<String, BotBrowserError> {
+        if let Ok(frame_tree) = self
+            .transport
+            .send_command("Page.getFrameTree", json!({}))
+            .await
+        {
+            if let Some(url) = extract_frame_tree_url(&frame_tree) {
+                return Ok(url);
+            }
+        }
+
+        if let Some((host, tab_id)) = self.transport.cef_surface_target() {
+            if let Some(tab) = host.tab(tab_id) {
+                let u = tab.url.trim();
+                if !u.is_empty() {
+                    return Ok(u.to_string());
+                }
+            }
+        }
+
+        if self.transport.is_real_browser_transport() {
+            return Err(BotBrowserError::Cdp(
+                "failed to obtain authoritative main-frame URL from browser process (Page.getFrameTree)"
+                    .to_string(),
+            ));
+        }
+
+        // In-memory test mocks that do not implement `Page.getFrameTree`: query primitive
+        // `window.location.href` directly (avoiding spoofable `JSON.stringify`), then fallback
+        // to legacy mock `page_origin/frame_origin` handler if needed; Fail-Closed on failure.
+        if let Ok(res) = self
+            .transport
+            .send_command(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "String(window.location.href || '')",
+                    "returnByValue": true
+                }),
+            )
+            .await
+        {
+            if check_eval_exception(&res, "authoritative_main_frame_url").is_ok() {
+                if let Some(raw_val) = extract_eval_value(&res).and_then(Value::as_str) {
+                    if let Some(extracted) = extract_url_from_primitive_or_mock_json(raw_val) {
+                        return Ok(extracted);
+                    }
+                }
+            }
+        }
+
+        if let Ok(res) = self
+            .transport
+            .send_command(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "(() => ({ page_origin: String(window.location.origin || ''), frame_origin: null, href: String(window.location.href || '') }))()",
+                    "returnByValue": true
+                }),
+            )
+            .await
+        {
+            if let Ok(payload) = parse_eval_json::<InspectOriginPayload>(&res, "authoritative_origin_fallback") {
+                let candidate = if !payload.href.trim().is_empty() {
+                    payload.href.trim()
+                } else {
+                    payload.page_origin.trim()
+                };
+                if is_plausible_browser_url(candidate) {
+                    return Ok(candidate.to_string());
+                }
+            }
+        }
+
+        Err(BotBrowserError::Cdp(
+            "failed to obtain authoritative main-frame URL after navigation".to_string(),
+        ))
     }
 
     pub async fn click_selector(&self, selector: &str) -> Result<Value, BotBrowserError> {
@@ -571,16 +1506,242 @@ impl CdpBridge {
             .await
     }
 
-    pub async fn send_guarded_command(
+    /// Evaluates an observer snippet inside the dedicated isolated V8 world
+    /// (`fabushi_isolated_observer`) so webpage main-world scripts cannot tamper with or spoof
+    /// observer state.
+    pub async fn evaluate_in_observer_world(
+        &self,
+        expression: &str,
+    ) -> Result<Value, BotBrowserError> {
+        let _guard = self.acquire_public_guard()?;
+        self.transport
+            .host_eval_in_isolated_world(
+                crate::observer::FABUSHI_OBSERVER_ISOLATED_WORLD_NAME,
+                expression,
+            )
+            .await
+    }
+
+    /// Returns host-collected CDP `Network.*` / `Log.*` / `Runtime.exceptionThrown` transient
+    /// events newer than `since_seq`.
+    pub fn host_observer_events_since(
+        &self,
+        since_seq: u64,
+        limit: usize,
+    ) -> Vec<BrowserTransientEvent> {
+        self.transport.host_observer_events_since(since_seq, limit)
+    }
+
+    pub async fn send_cdp_raw(
         &self,
         method: &str,
         params: Value,
     ) -> Result<Value, BotBrowserError> {
         let _guard = self.acquire_public_guard()?;
+        validate_cdp_command(method, &params)?;
         self.transport.send_command(method, params).await
     }
 
-    /// Dynamically resizes the active browser viewport via `Emulation.setDeviceMetricsOverride`
+    pub async fn send_guarded_command(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, BotBrowserError> {
+        self.send_cdp_raw(method, params).await
+    }
+
+    /// Private/controlled file upload channel that strictly enforces physical containment inside
+    /// `sandbox.uploads_dir()` (Fail-Closed) and resolves the target `<input type="file">` via
+    /// allowlisted `DOM` calls.
+    pub async fn upload_sandboxed_files(
+        &self,
+        sandbox: &SessionSandbox,
+        css_selector: &str,
+        verified_paths: &[PathBuf],
+    ) -> Result<Value, BotBrowserError> {
+        let _guard = self.acquire_public_guard()?;
+        let canonical_paths = verify_sandboxed_upload_paths(sandbox, verified_paths)?;
+
+        let doc = self
+            .transport
+            .send_command("DOM.getDocument", json!({ "depth": 1 }))
+            .await?;
+        let root_node_id = doc
+            .get("root")
+            .and_then(|r| r.get("nodeId"))
+            .and_then(Value::as_i64)
+            .filter(|&id| id >= 0)
+            .ok_or_else(|| {
+                BotBrowserError::Cdp("DOM.getDocument missing root.nodeId for upload".to_string())
+            })?;
+
+        let queried = self
+            .transport
+            .send_command(
+                "DOM.querySelector",
+                json!({ "nodeId": root_node_id, "selector": css_selector }),
+            )
+            .await?;
+        let node_id = queried
+            .get("nodeId")
+            .and_then(Value::as_i64)
+            .filter(|&id| id > 0)
+            .ok_or_else(|| {
+                BotBrowserError::LocatorNotFound(format!(
+                    "file input selector not found: '{css_selector}'"
+                ))
+            })?;
+
+        let described = self
+            .transport
+            .send_command("DOM.describeNode", json!({ "nodeId": node_id }))
+            .await?;
+        let node_obj = described.get("node").unwrap_or(&described);
+        if let Some(node_name) = node_obj.get("nodeName").and_then(Value::as_str) {
+            if !node_name.eq_ignore_ascii_case("INPUT") {
+                return Err(BotBrowserError::PermissionDenied(format!(
+                    "upload target '{css_selector}' is <{node_name}>, expected <input type=\"file\">"
+                )));
+            }
+        }
+        if let Some(attrs) = node_obj.get("attributes").and_then(Value::as_array) {
+            let mut idx = 0usize;
+            while idx + 1 < attrs.len() {
+                if attrs[idx]
+                    .as_str()
+                    .is_some_and(|k| k.eq_ignore_ascii_case("type"))
+                {
+                    let typ = attrs[idx + 1].as_str().unwrap_or("");
+                    if !typ.eq_ignore_ascii_case("file") {
+                        return Err(BotBrowserError::PermissionDenied(format!(
+                            "upload target '{css_selector}' has input type '{typ}', expected 'file'"
+                        )));
+                    }
+                }
+                idx += 2;
+            }
+        }
+        let backend_node_id = node_obj
+            .get("backendNodeId")
+            .and_then(Value::as_i64)
+            .filter(|&id| id > 0)
+            .ok_or_else(|| {
+                BotBrowserError::Cdp(format!(
+                    "DOM.describeNode missing backendNodeId for upload selector '{css_selector}'"
+                ))
+            })?;
+
+        self.transport
+            .set_file_input_files_sandboxed(backend_node_id, &canonical_paths)
+            .await
+    }
+
+    /// Inspects live page DOM & iframe signals used by [`browser_policy::classify_protected_page`].
+    ///
+    /// Returns a native JS object via `returnByValue: true` (never relying on spoofable
+    /// `window.JSON.stringify`) and overlays the browser-process authoritative URL/origin from
+    /// `Page.getFrameTree` so a malicious page cannot hide its host/path from protection rules.
+    pub async fn inspect_page_protection_signals(
+        &self,
+    ) -> Result<PageProtectionSignals, BotBrowserError> {
+        let _guard = self.acquire_public_guard()?;
+        let auth_url_opt = self.authoritative_main_frame_url_internal().await.ok();
+        let script = r####"(() => {
+  const url = String(window.location.href || "");
+  const origin = String(window.location.origin || "");
+  const title = String(document.title || "");
+  let hasPassword = false;
+  let hasOtp = false;
+  let hasCard = false;
+  const iframeOrigins = [];
+  const seenIframes = new Set();
+
+  function inspectDoc(doc, depth) {
+    if (!doc || depth > 3) return;
+    let inputs = [];
+    try { inputs = Array.from(doc.querySelectorAll("input, textarea")); } catch (_) {}
+    for (const el of inputs) {
+      const t = String((typeof el.getAttribute === "function" ? el.getAttribute("type") : "") || el.type || "").toLowerCase();
+      if (t === "hidden") continue;
+      const ac = String((typeof el.getAttribute === "function" ? el.getAttribute("autocomplete") : "") || "").toLowerCase();
+      const nm = String((typeof el.getAttribute === "function" ? el.getAttribute("name") : "") || "").toLowerCase();
+      const id = String((typeof el.getAttribute === "function" ? el.getAttribute("id") : "") || "").toLowerCase();
+      const aria = String((typeof el.getAttribute === "function" ? el.getAttribute("aria-label") : "") || "").toLowerCase();
+      const ph = String((typeof el.getAttribute === "function" ? el.getAttribute("placeholder") : "") || "").toLowerCase();
+      const hay = [ac, nm, id, aria, ph].join(" ");
+      if (t === "password" || ac.includes("password") || /\b(password|passwd|passcode)\b/.test(hay)) {
+        hasPassword = true;
+      }
+      if (ac === "one-time-code" || hay.includes("one-time-code") || hay.includes("totp") || hay.includes("2fa") || hay.includes("mfa") || /(?:^|[^a-z0-9])otp(?:[^a-z0-9]|$)/.test(hay)) {
+        hasOtp = true;
+      }
+      if (
+        ac.includes("cc-number") || ac.includes("cc-csc") || ac.includes("cc-exp") ||
+        hay.includes("cardnumber") || hay.includes("card-number") || hay.includes("card_number") ||
+        hay.includes("credit-card") || hay.includes("credit_card") || hay.includes("creditcard") ||
+        /(?:^|[^a-z0-9])(cvv|cvc)(?:[^a-z0-9]|$)/.test(hay)
+      ) {
+        hasCard = true;
+      }
+    }
+    let frames = [];
+    try { frames = Array.from(doc.querySelectorAll("iframe")); } catch (_) {}
+    for (const f of frames) {
+      const rawSrc = String((typeof f.getAttribute === "function" ? f.getAttribute("src") : "") || f.src || "").trim();
+      if (rawSrc && !rawSrc.startsWith("about:") && !rawSrc.startsWith("javascript:")) {
+        try {
+          const resolved = new URL(rawSrc, url);
+          const tag = resolved.href.toLowerCase().includes("/recaptcha") ? resolved.href : resolved.origin;
+          if (tag && tag !== "null" && !seenIframes.has(tag)) {
+            seenIframes.add(tag);
+            iframeOrigins.push(tag);
+          }
+        } catch (_) {}
+      }
+      try {
+        if (f.contentDocument) inspectDoc(f.contentDocument, depth + 1);
+      } catch (_) {}
+    }
+  }
+
+  inspectDoc(document, 0);
+  const body = document.body || document.documentElement;
+  const visibleText = body ? String(body.innerText || body.textContent || "").replace(/\s+/g, " ").trim().slice(0, 4000) : "";
+  return {
+    url,
+    origin,
+    title,
+    visible_text_excerpt: visibleText,
+    has_password_input: hasPassword,
+    has_otp_input: hasOtp,
+    has_card_input: hasCard,
+    iframe_origins: iframeOrigins
+  };
+})()"####;
+
+        let res = self
+            .transport
+            .send_command(
+                "Runtime.evaluate",
+                json!({ "expression": script, "returnByValue": true }),
+            )
+            .await?;
+        let mut signals: PageProtectionSignals =
+            parse_eval_json(&res, "inspect_page_protection_signals")?;
+        if let Some(auth_url) = auth_url_opt.filter(|u| !u.trim().is_empty()) {
+            signals.url = auth_url.clone();
+            if let Ok(norm) = NormalizedOrigin::parse(&auth_url) {
+                signals.origin = norm.as_str().to_string();
+            }
+        } else if signals.origin.trim().is_empty() {
+            if let Ok(norm) = NormalizedOrigin::parse(&signals.url) {
+                signals.origin = norm.as_str().to_string();
+            }
+        }
+        Ok(signals)
+    }
+
+    /// Dynamically resizes the active browser viewport via the host-controlled viewport channel
     /// so embedded panes reflow natively edge-to-edge without letterboxing.
     pub async fn set_viewport(
         &self,
@@ -596,21 +1757,10 @@ impl CdpBridge {
         } else {
             1.0
         };
-        self.transport
-            .send_command(
-                "Emulation.setDeviceMetricsOverride",
-                json!({
-                    "width": w,
-                    "height": h,
-                    "deviceScaleFactor": dpr,
-                    "mobile": false
-                }),
-            )
-            .await
-            .map(|_| ())
+        self.transport.host_set_viewport(w, h, dpr).await
     }
 
-    /// Best-effort desktop viewport, locale, Accept-Language, and anti-headless stealth setup.
+    /// Best-effort desktop viewport, locale, Accept-Language, and observer setup.
     /// Safe against lightweight CDP servers (like mock transports) that ignore optional domains.
     pub async fn configure_desktop_viewport_and_locale(
         &self,
@@ -622,83 +1772,9 @@ impl CdpBridge {
             Ok(g) => g,
             Err(_) => return,
         };
-        let _ = self.transport.send_command("Page.enable", json!({})).await;
         let _ = self
             .transport
-            .send_command(
-                "Emulation.setDeviceMetricsOverride",
-                json!({
-                    "width": width.max(320),
-                    "height": height.max(240),
-                    "deviceScaleFactor": 1,
-                    "mobile": false
-                }),
-            )
-            .await;
-
-        let accept_lang = if locale.to_ascii_lowercase().starts_with("zh") {
-            "zh-CN,zh;q=0.9,en;q=0.8"
-        } else {
-            "en-US,en;q=0.9,zh-CN;q=0.8"
-        };
-        let _ = self
-            .transport
-            .send_command("Emulation.setLocaleOverride", json!({ "locale": locale }))
-            .await;
-        let _ = self
-            .transport
-            .send_command(
-                "Network.setExtraHTTPHeaders",
-                json!({ "headers": { "Accept-Language": accept_lang } }),
-            )
-            .await;
-
-        // Replace `HeadlessChrome` token with standard desktop Chrome UA when running headless Chrome.
-        if let Ok(ua_res) = self
-            .transport
-            .send_command(
-                "Runtime.evaluate",
-                json!({ "expression": "navigator.userAgent", "returnByValue": true }),
-            )
-            .await
-        {
-            if let Some(ua) = ua_res
-                .get("result")
-                .and_then(|r| r.get("value"))
-                .and_then(|v| v.as_str())
-            {
-                if ua.contains("HeadlessChrome") {
-                    let clean_ua = ua.replace("HeadlessChrome", "Chrome");
-                    let _ = self
-                        .transport
-                        .send_command(
-                            "Emulation.setUserAgentOverride",
-                            json!({
-                                "userAgent": clean_ua,
-                                "acceptLanguage": accept_lang
-                            }),
-                        )
-                        .await;
-                }
-            }
-        }
-        let _ = self
-            .transport
-            .send_command(
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({
-                    "source": "try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch (_) {}"
-                }),
-            )
-            .await;
-        let _ = self
-            .transport
-            .send_command(
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({
-                    "source": crate::observer::FABUSHI_OBSERVER_BOOT_JS
-                }),
-            )
+            .host_configure_desktop_locale(width, height, locale)
             .await;
     }
 
@@ -784,7 +1860,50 @@ impl CdpBridge {
             )
             .await?;
 
-        let raw: RawBrowserSnapshot = parse_eval_json(&res, "capture_redacted_snapshot")?;
+        let mut raw: RawBrowserSnapshot = parse_eval_json(&res, "capture_redacted_snapshot")?;
+
+        // Pull transient observer state from the dedicated isolated world (never webpage main
+        // world) and merge host-collected CDP Network/Log/Exception events before redaction.
+        let obs_script = crate::observer::build_read_observer_snapshot_js(20_000, 12);
+        if let Ok(obs_res) = self
+            .transport
+            .host_eval_in_isolated_world(
+                crate::observer::FABUSHI_OBSERVER_ISOLATED_WORLD_NAME,
+                &obs_script,
+            )
+            .await
+        {
+            if let Ok(obs_payload) =
+                parse_eval_json::<IsolatedObserverSnapshotPayload>(&obs_res, "isolated_observer")
+            {
+                raw.observer_seq = raw.observer_seq.max(obs_payload.observer_seq);
+                for ev in obs_payload.transient_events {
+                    if !raw
+                        .transient_events
+                        .iter()
+                        .any(|e| e.kind == ev.kind && e.text == ev.text)
+                    {
+                        raw.transient_events.push(ev);
+                    }
+                }
+                for err in obs_payload.inline_errors {
+                    if !raw.inline_errors.iter().any(|e| e == &err) {
+                        raw.inline_errors.push(err);
+                    }
+                }
+            }
+        }
+        for host_ev in self.transport.host_observer_events_since(0, 12) {
+            raw.observer_seq = raw.observer_seq.max(host_ev.seq);
+            if !raw
+                .transient_events
+                .iter()
+                .any(|e| e.kind == host_ev.kind && e.text == host_ev.text)
+            {
+                raw.transient_events.push(host_ev);
+            }
+        }
+
         Ok(sanitize_snapshot(raw))
     }
 
@@ -995,63 +2114,12 @@ impl CdpBridge {
 
     pub async fn get_cookies(&self) -> Result<Vec<Value>, BotBrowserError> {
         let _guard = self.acquire_public_guard()?;
-        let res = match self
-            .transport
-            .send_command("Network.getCookies", json!({}))
-            .await
-        {
-            Ok(v) => v,
-            Err(BotBrowserError::Cdp(_)) => {
-                self.transport
-                    .send_command("Storage.getCookies", json!({}))
-                    .await?
-            }
-            Err(e) => return Err(e),
-        };
-        Ok(res
-            .get("cookies")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default())
+        self.transport.host_get_cookies().await
     }
 
     pub async fn set_cookies(&self, cookies: &[Value]) -> Result<usize, BotBrowserError> {
         let _guard = self.acquire_public_guard()?;
-        if cookies.is_empty() {
-            return Ok(0);
-        }
-        match self
-            .transport
-            .send_command("Network.setCookies", json!({ "cookies": cookies }))
-            .await
-        {
-            Ok(_) => Ok(cookies.len()),
-            Err(BotBrowserError::Cdp(_)) => {
-                if self
-                    .transport
-                    .send_command("Storage.setCookies", json!({ "cookies": cookies }))
-                    .await
-                    .is_ok()
-                {
-                    return Ok(cookies.len());
-                }
-                let mut count = 0usize;
-                for cookie in cookies {
-                    let res = self
-                        .transport
-                        .send_command("Network.setCookie", cookie.clone())
-                        .await?;
-                    if res.get("success").and_then(|v| v.as_bool()) == Some(false) {
-                        return Err(BotBrowserError::Cdp(
-                            "Network.setCookie rejected cookie".to_string(),
-                        ));
-                    }
-                    count += 1;
-                }
-                Ok(count)
-            }
-            Err(e) => Err(e),
-        }
+        self.transport.host_set_cookies(cookies).await
     }
 
     pub async fn get_browser_cookies(
@@ -1093,12 +2161,80 @@ impl CdpBridge {
         &self,
         target_selector: Option<&str>,
     ) -> Result<(NormalizedOrigin, Option<NormalizedOrigin>, String), BotBrowserError> {
+        let is_real = self.transport.is_real_browser_transport();
+
+        // First query the browser-process authoritative frame tree (`Page.getFrameTree` / CEF tab
+        // state) so webpage Main-World JS can never forge `page_origin`, `frame_origin`, or `href`.
+        let frame_tree_index = self
+            .transport
+            .send_command("Page.getFrameTree", json!({}))
+            .await
+            .ok()
+            .and_then(|v| extract_frame_tree_index(&v));
+
+        let auth_frame_url = frame_tree_index
+            .as_ref()
+            .map(|idx| idx.main_frame_url.clone())
+            .or_else(|| {
+                self.transport
+                    .cef_surface_target()
+                    .and_then(|(host, tab_id)| host.tab(tab_id))
+                    .map(|t| t.url)
+                    .filter(|u| !u.trim().is_empty())
+            });
+
+        if target_selector.is_none() {
+            if let Some(ref auth_url) = auth_frame_url {
+                let page_origin = NormalizedOrigin::parse(auth_url)?;
+                return Ok((page_origin, None, auth_url.clone()));
+            }
+            if is_real {
+                return Err(BotBrowserError::Cdp(
+                    "failed to obtain authoritative main-frame origin from browser process (Page.getFrameTree)"
+                        .to_string(),
+                ));
+            }
+        }
+
+        if let Some(sel) = target_selector {
+            if let Some(ref auth_url) = auth_frame_url {
+                let page_origin = NormalizedOrigin::parse(auth_url)?;
+                match self
+                    .verify_selector_frame_origin_via_protocol(
+                        sel,
+                        &page_origin,
+                        auth_url,
+                        frame_tree_index.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(frame_origin) => return Ok((page_origin, frame_origin, auth_url.clone())),
+                    Err(err @ BotBrowserError::FrameOriginMismatch { .. })
+                    | Err(err @ BotBrowserError::OriginMismatch { .. }) => return Err(err),
+                    Err(proto_err) => {
+                        if is_real {
+                            return Err(BotBrowserError::Cdp(format!(
+                                "protocol-layer frame origin verification failed for selector '{sel}': {proto_err}"
+                            )));
+                        }
+                    }
+                }
+            } else if is_real {
+                return Err(BotBrowserError::Cdp(
+                    "failed to obtain authoritative main-frame origin from browser process (Page.getFrameTree)"
+                        .to_string(),
+                ));
+            }
+        }
+
+        // In-memory test mock fallback ONLY (`!self.transport.is_real_browser_transport()`).
         let sel_json = match target_selector {
             Some(sel) => serde_json::to_string(sel)
                 .map_err(|e| BotBrowserError::Cdp(format!("invalid selector: {e}")))?,
             None => "null".to_string(),
         };
 
+        // Return a native object via `returnByValue: true` without invoking spoofable `JSON.stringify`.
         let script = format!(
             r#"(() => {{
   const pageOrigin = String(window.location.origin || "");
@@ -1132,7 +2268,7 @@ impl CdpBridge {
       }}
     }}
   }}
-  return JSON.stringify({{ page_origin: pageOrigin, frame_origin: frameOrigin, href }});
+  return {{ page_origin: pageOrigin, frame_origin: frameOrigin, href }};
 }})()"#
         );
 
@@ -1145,7 +2281,9 @@ impl CdpBridge {
             .await?;
 
         let payload: InspectOriginPayload = parse_eval_json(&res, "inspect_true_origin")?;
-        let page_origin_src = if !payload.page_origin.trim().is_empty() {
+        let page_origin_src = if let Some(ref auth_url) = auth_frame_url {
+            auth_url.as_str()
+        } else if !payload.page_origin.trim().is_empty() {
             payload.page_origin.as_str()
         } else {
             payload.href.as_str()
@@ -1165,12 +2303,183 @@ impl CdpBridge {
             _ => None,
         };
 
-        let href = if payload.href.is_empty() {
+        let href = if let Some(auth_url) = auth_frame_url {
+            auth_url
+        } else if payload.href.is_empty() {
             page_origin.as_str().to_string()
         } else {
             payload.href
         };
         Ok((page_origin, frame_origin, href))
+    }
+
+    /// Verifies the owning frame origin of `selector` purely through browser-process CDP protocol
+    /// calls (`DOM.getDocument`, `DOM.querySelector`, `DOM.describeNode`, `DOM.getFrameOwner`, and
+    /// `Page.getFrameTree`) without executing any webpage main-world JavaScript.
+    async fn verify_selector_frame_origin_via_protocol(
+        &self,
+        selector: &str,
+        page_origin: &NormalizedOrigin,
+        main_frame_url: &str,
+        frame_tree: Option<&FrameTreeIndex>,
+    ) -> Result<Option<NormalizedOrigin>, BotBrowserError> {
+        let doc = self
+            .transport
+            .send_command("DOM.getDocument", json!({ "depth": 1 }))
+            .await?;
+        let root_node_id = doc
+            .get("root")
+            .and_then(|r| r.get("nodeId"))
+            .and_then(Value::as_i64)
+            .filter(|&id| id >= 0)
+            .ok_or_else(|| {
+                BotBrowserError::Cdp("DOM.getDocument missing root.nodeId".to_string())
+            })?;
+
+        let queried = self
+            .transport
+            .send_command(
+                "DOM.querySelector",
+                json!({ "nodeId": root_node_id, "selector": selector }),
+            )
+            .await?;
+        let node_id = queried
+            .get("nodeId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                BotBrowserError::Cdp("DOM.querySelector missing nodeId".to_string())
+            })?;
+
+        if node_id > 0 {
+            let described = self
+                .transport
+                .send_command("DOM.describeNode", json!({ "nodeId": node_id }))
+                .await?;
+            let node_obj = described.get("node").unwrap_or(&described);
+            let node_name = node_obj
+                .get("nodeName")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let node_frame_id = node_obj
+                .get("frameId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if node_name.eq_ignore_ascii_case("IFRAME") || node_name.eq_ignore_ascii_case("FRAME")
+            {
+                if let Some(fid) = node_frame_id {
+                    if let Some(frame_info) = frame_tree.and_then(|idx| idx.frames_by_id.get(fid))
+                    {
+                        let origin = resolve_frame_info_origin(frame_info, page_origin)?;
+                        return Ok(Some(origin));
+                    }
+                }
+                if let Some(doc_url) = node_obj
+                    .get("contentDocument")
+                    .and_then(|d| d.get("documentURL"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let origin = resolve_raw_frame_origin(doc_url, main_frame_url, page_origin)?;
+                    return Ok(Some(origin));
+                }
+                if let Some(src) = extract_dom_attribute(node_obj, "src") {
+                    let origin = resolve_raw_frame_origin(src, main_frame_url, page_origin)?;
+                    return Ok(Some(origin));
+                }
+                return Err(BotBrowserError::FrameOriginMismatch {
+                    expected: page_origin.as_str().to_string(),
+                    actual: "null".to_string(),
+                });
+            }
+
+            if let Some(fid) = node_frame_id {
+                if let Some(frame_info) = frame_tree.and_then(|idx| idx.frames_by_id.get(fid)) {
+                    let origin = resolve_frame_info_origin(frame_info, page_origin)?;
+                    return Ok(Some(origin));
+                }
+            }
+            return Ok(Some(page_origin.clone()));
+        }
+
+        // Element was not directly in the main document: inspect child frames from the
+        // browser-process `Page.getFrameTree` without piercing via untrusted JS.
+        if let Some(idx) = frame_tree {
+            let mut cross_origin_child: Option<String> = None;
+            for child in idx.child_frames() {
+                let child_origin_res = resolve_frame_info_origin(child, page_origin);
+                if let Ok(owner) = self
+                    .transport
+                    .send_command("DOM.getFrameOwner", json!({ "frameId": child.id }))
+                    .await
+                {
+                    if let Some(backend_node_id) = owner
+                        .get("backendNodeId")
+                        .and_then(Value::as_i64)
+                        .filter(|&id| id > 0)
+                    {
+                        if let Ok(desc) = self
+                            .transport
+                            .send_command(
+                                "DOM.describeNode",
+                                json!({ "backendNodeId": backend_node_id, "depth": 1 }),
+                            )
+                            .await
+                        {
+                            if let Some(doc_node_id) = desc
+                                .get("node")
+                                .unwrap_or(&desc)
+                                .get("contentDocument")
+                                .and_then(|d| d.get("nodeId"))
+                                .and_then(Value::as_i64)
+                                .filter(|&id| id > 0)
+                            {
+                                if let Ok(child_q) = self
+                                    .transport
+                                    .send_command(
+                                        "DOM.querySelector",
+                                        json!({ "nodeId": doc_node_id, "selector": selector }),
+                                    )
+                                    .await
+                                {
+                                    if child_q
+                                        .get("nodeId")
+                                        .and_then(Value::as_i64)
+                                        .is_some_and(|id| id > 0)
+                                    {
+                                        let child_origin = child_origin_res?;
+                                        return Ok(Some(child_origin));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                match child_origin_res {
+                    Ok(origin) if origin != *page_origin => {
+                        if cross_origin_child.is_none() {
+                            cross_origin_child = Some(origin.as_str().to_string());
+                        }
+                    }
+                    Err(BotBrowserError::FrameOriginMismatch { actual, .. }) => {
+                        if cross_origin_child.is_none() {
+                            cross_origin_child = Some(actual);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(actual) = cross_origin_child {
+                return Err(BotBrowserError::FrameOriginMismatch {
+                    expected: page_origin.as_str().to_string(),
+                    actual,
+                });
+            }
+        }
+
+        Ok(None)
     }
 
     async fn click_selector_internal(&self, selector: &str) -> Result<Value, BotBrowserError> {
@@ -1234,7 +2543,7 @@ impl CdpBridge {
     async fn focus_selector_via_cdp(&self, selector: &str) -> Result<(), BotBrowserError> {
         if let Ok(doc) = self
             .transport
-            .send_command("DOM.getDocument", json!({ "depth": 1, "pierce": true }))
+            .send_command("DOM.getDocument", json!({ "depth": 1 }))
             .await
         {
             if let Some(root_node_id) = doc
@@ -1358,6 +2667,230 @@ struct InspectOriginPayload {
     frame_origin: Option<String>,
     #[serde(default)]
     href: String,
+}
+
+#[derive(Deserialize)]
+struct IsolatedObserverSnapshotPayload {
+    #[serde(default)]
+    observer_seq: u64,
+    #[serde(default)]
+    transient_events: Vec<BrowserTransientEvent>,
+    #[serde(default)]
+    inline_errors: Vec<String>,
+}
+
+struct FrameTreeInfo {
+    id: String,
+    url: String,
+    security_origin: Option<String>,
+}
+
+struct FrameTreeIndex {
+    main_frame_id: String,
+    main_frame_url: String,
+    frames_by_id: HashMap<String, FrameTreeInfo>,
+    ordered_ids: Vec<String>,
+}
+
+impl FrameTreeIndex {
+    fn child_frames(&self) -> Vec<&FrameTreeInfo> {
+        self.ordered_ids
+            .iter()
+            .filter(|id| *id != &self.main_frame_id)
+            .filter_map(|id| self.frames_by_id.get(id))
+            .collect()
+    }
+}
+
+fn collect_frame_tree_node(
+    node: &Value,
+    frames_by_id: &mut HashMap<String, FrameTreeInfo>,
+    ordered_ids: &mut Vec<String>,
+) {
+    if let Some(frame) = node.get("frame") {
+        let id = frame
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let url = frame
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let security_origin = frame
+            .get("securityOrigin")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if !id.is_empty() && !frames_by_id.contains_key(&id) {
+            ordered_ids.push(id.clone());
+            frames_by_id.insert(
+                id.clone(),
+                FrameTreeInfo {
+                    id,
+                    url,
+                    security_origin,
+                },
+            );
+        }
+    }
+    if let Some(children) = node.get("childFrames").and_then(Value::as_array) {
+        for child in children {
+            collect_frame_tree_node(child, frames_by_id, ordered_ids);
+        }
+    }
+}
+
+fn extract_frame_tree_index(frame_tree: &Value) -> Option<FrameTreeIndex> {
+    let root = frame_tree.get("frameTree")?;
+    let main_frame = root.get("frame")?;
+    let main_frame_url = main_frame
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let main_frame_id = main_frame
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let mut frames_by_id = HashMap::new();
+    let mut ordered_ids = Vec::new();
+    collect_frame_tree_node(root, &mut frames_by_id, &mut ordered_ids);
+    Some(FrameTreeIndex {
+        main_frame_id,
+        main_frame_url,
+        frames_by_id,
+        ordered_ids,
+    })
+}
+
+fn extract_dom_attribute<'a>(node_obj: &'a Value, attr_name: &str) -> Option<&'a str> {
+    let attrs = node_obj.get("attributes")?.as_array()?;
+    let mut idx = 0usize;
+    while idx + 1 < attrs.len() {
+        if attrs[idx]
+            .as_str()
+            .is_some_and(|k| k.eq_ignore_ascii_case(attr_name))
+        {
+            return attrs[idx + 1]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+        }
+        idx += 2;
+    }
+    None
+}
+
+fn resolve_frame_info_origin(
+    info: &FrameTreeInfo,
+    page_origin: &NormalizedOrigin,
+) -> Result<NormalizedOrigin, BotBrowserError> {
+    if let Some(sec_origin) = info.security_origin.as_deref() {
+        if sec_origin == "null" || sec_origin == "://" {
+            return Err(BotBrowserError::FrameOriginMismatch {
+                expected: page_origin.as_str().to_string(),
+                actual: "null".to_string(),
+            });
+        }
+        if let Ok(parsed) = NormalizedOrigin::parse(sec_origin) {
+            return Ok(parsed);
+        }
+    }
+    if info.url.eq_ignore_ascii_case("about:blank") || info.url.eq_ignore_ascii_case("about:srcdoc")
+    {
+        return Ok(page_origin.clone());
+    }
+    NormalizedOrigin::parse(&info.url).map_err(|_| BotBrowserError::FrameOriginMismatch {
+        expected: page_origin.as_str().to_string(),
+        actual: if info.url.is_empty() {
+            "null".to_string()
+        } else {
+            info.url.clone()
+        },
+    })
+}
+
+fn resolve_raw_frame_origin(
+    raw: &str,
+    base_url: &str,
+    page_origin: &NormalizedOrigin,
+) -> Result<NormalizedOrigin, BotBrowserError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Err(BotBrowserError::FrameOriginMismatch {
+            expected: page_origin.as_str().to_string(),
+            actual: "null".to_string(),
+        });
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank") || trimmed.eq_ignore_ascii_case("about:srcdoc") {
+        return Ok(page_origin.clone());
+    }
+    if let Ok(parsed) = NormalizedOrigin::parse(trimmed) {
+        return Ok(parsed);
+    }
+    if let Ok(base) = url::Url::parse(base_url) {
+        if let Ok(joined) = base.join(trimmed) {
+            if let Ok(parsed) = NormalizedOrigin::parse(joined.as_str()) {
+                return Ok(parsed);
+            }
+        }
+    }
+    Err(BotBrowserError::FrameOriginMismatch {
+        expected: page_origin.as_str().to_string(),
+        actual: trimmed.to_string(),
+    })
+}
+
+fn extract_frame_tree_url(frame_tree: &Value) -> Option<String> {
+    frame_tree
+        .get("frameTree")
+        .and_then(|ft| ft.get("frame"))
+        .and_then(|f| f.get("url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn is_plausible_browser_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.eq_ignore_ascii_case("about:blank")
+        || trimmed.contains("://")
+        || trimmed.starts_with("about:")
+        || trimmed.starts_with("data:")
+        || trimmed.starts_with("blob:")
+}
+
+fn extract_url_from_primitive_or_mock_json(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_plausible_browser_url(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(u) = parsed
+                .get("url")
+                .or_else(|| parsed.get("href"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| is_plausible_browser_url(s))
+            {
+                return Some(u.to_string());
+            }
+        }
+    }
+    None
 }
 
 #[derive(Deserialize)]
@@ -1833,19 +3366,11 @@ pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, 
     }
   }
 
-  // Ensure always-on transient observer is installed and up to date before capturing state.
-  let transient_events = [];
-  let inline_errors = [];
-  let observer_seq = 0;
-  try {
-    __OBSERVER_BOOT__;
-    if (window.__fabushiObserver) {
-      window.__fabushiObserver.scanVisible();
-      observer_seq = Number(window.__fabushiObserver.seq() || 0);
-      transient_events = window.__fabushiObserver.recent(20000, 12) || [];
-      inline_errors = window.__fabushiObserver.inlineErrors() || [];
-    }
-  } catch (_) {}
+  // Transient events and inline errors are collected out-of-band inside the dedicated isolated
+  // observer world + host CDP Network/Log listeners (never read from spoofable webpage Main World).
+  const transient_events = [];
+  const inline_errors = [];
+  const observer_seq = 0;
 
   // Strictly read-only extraction: NEVER mutates live DOM Text nodes (which breaks streaming
   // Angular/Lit/React SPAs like Gemini) and avoids forced synchronous `innerText` reflow storms.
@@ -1957,9 +3482,7 @@ pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, 
     observer_seq
   });
 })()"####;
-    Ok(script_template
-        .replace("__ROOT_SEL__", &root_json)
-        .replace("__OBSERVER_BOOT__", crate::observer::FABUSHI_OBSERVER_BOOT_JS))
+    Ok(script_template.replace("__ROOT_SEL__", &root_json))
 }
 
 #[derive(Deserialize)]
@@ -2291,4 +3814,87 @@ pub(crate) fn crop_element_png_if_needed(
         .write_to(&mut out, ImageFormat::Png)
         .map_err(|e| BotBrowserError::Cdp(format!("failed to encode cropped PNG: {e}")))?;
     Ok(out.into_inner())
+}
+
+#[cfg(test)]
+mod stealth_removal_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct CaptureTransport {
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+
+    #[async_trait]
+    impl CdpTransport for CaptureTransport {
+        async fn send_command(
+            &self,
+            method: &str,
+            params: Value,
+        ) -> Result<Value, BotBrowserError> {
+            self.calls
+                .lock()
+                .expect("capture lock")
+                .push((method.to_string(), params));
+            Ok(json!({}))
+        }
+
+        async fn current_endpoint(&self) -> Result<String, BotBrowserError> {
+            Ok("ws://127.0.0.1:9222/devtools/page/test".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn configure_desktop_viewport_does_not_spoof_ua_or_webdriver() {
+        let transport = Arc::new(CaptureTransport {
+            calls: Mutex::new(Vec::new()),
+        });
+        let bridge = CdpBridge::new(transport.clone());
+
+        bridge
+            .configure_desktop_viewport_and_locale(1280, 800, "zh-CN")
+            .await;
+
+        let calls = transport.calls.lock().expect("capture lock");
+        assert!(
+            !calls.iter().any(|(m, _)| m == "Emulation.setUserAgentOverride"),
+            "must not override User-Agent to hide headless automation"
+        );
+        assert!(
+            !calls.iter().any(|(m, _)| m == "Runtime.evaluate"),
+            "must not probe userAgent for UA spoofing"
+        );
+        let new_doc_calls: Vec<&Value> = calls
+            .iter()
+            .filter(|(m, _)| m == "Page.addScriptToEvaluateOnNewDocument")
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(
+            new_doc_calls.len(),
+            1,
+            "only FABUSHI_OBSERVER_BOOT_JS should be registered on new document"
+        );
+        let new_doc_script = new_doc_calls[0]
+            .get("source")
+            .and_then(|v| v.as_str())
+            .expect("source string");
+        assert_eq!(new_doc_script, crate::observer::FABUSHI_OBSERVER_BOOT_JS);
+        assert_eq!(
+            new_doc_calls[0].get("worldName").and_then(|v| v.as_str()),
+            Some(crate::observer::FABUSHI_OBSERVER_ISOLATED_WORLD_NAME),
+            "observer boot script MUST run in an isolated world, never webpage main world"
+        );
+        assert!(
+            !new_doc_script.contains("webdriver"),
+            "boot script must not spoof automation webdriver flag"
+        );
+        assert!(
+            !new_doc_script.contains("window.fetch ="),
+            "observer boot script must not monkey-patch main-world window.fetch"
+        );
+        assert!(
+            !new_doc_script.contains("XMLHttpRequest.prototype.open ="),
+            "observer boot script must not monkey-patch main-world XMLHttpRequest"
+        );
+    }
 }

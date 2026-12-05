@@ -4,12 +4,14 @@
 
 use super::{
     CodingProviderDriver, DriverContext, DriverTurnOutput, DriverTurnRequest,
-    GRACEFUL_CANCEL_TIMEOUT, ManagedChild, preview_str, read_bounded_line,
-    resolve_provider_executable, value_to_preview, write_ndjson_line,
+    GRACEFUL_CANCEL_TIMEOUT, ManagedChild, build_command_approval_rule_key,
+    build_json_approval_rule_key, preview_str, read_bounded_line, resolve_provider_executable,
+    value_to_preview, write_ndjson_line,
 };
 use async_trait::async_trait;
 use gpui_telegram_proto::{
-    CodingApprovalDecision, CodingHostEvent, CodingProviderKind, CodingTokenUsage,
+    CodingApprovalDecision, CodingHostEvent, CodingPermissionMode, CodingProviderKind,
+    CodingTokenUsage,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -150,8 +152,9 @@ impl CodingProviderDriver for AcpDriver {
             };
         }
 
-        // 2. session/load (if resuming) or session/new
+        // 2. session/load (if resuming) or session/new (with permissionMode mapped)
         let cwd_str = req.cwd.to_string_lossy().into_owned();
+        let acp_permission_mode = map_acp_permission_mode(req.permission_mode);
         let mut session_result: Option<Value> = None;
         let mut active_session_id: Option<String> = None;
 
@@ -164,7 +167,8 @@ impl CodingProviderDriver for AcpDriver {
                 "params": {
                     "sessionId": existing_sid,
                     "cwd": cwd_str,
-                    "mcpServers": []
+                    "mcpServers": [],
+                    "permissionMode": acp_permission_mode
                 }
             });
             if write_ndjson_line(&mut stdin, &load_req).await.is_ok() {
@@ -191,7 +195,8 @@ impl CodingProviderDriver for AcpDriver {
                 "method": "session/new",
                 "params": {
                     "cwd": cwd_str,
-                    "mcpServers": []
+                    "mcpServers": [],
+                    "permissionMode": acp_permission_mode
                 }
             });
             if let Err(err) = write_ndjson_line(&mut stdin, &new_req).await {
@@ -237,6 +242,40 @@ impl CodingProviderDriver for AcpDriver {
                 ..Default::default()
             };
         };
+
+        // Best-effort ACP session mode sync when server advertises `modes` in `session/new` or
+        // `session/load`, ensuring `req.permission_mode` is applied by ACP servers that use
+        // `session/set_mode`.
+        if let Some(res) = session_result.as_ref() {
+            if let Some(desired_mode_id) = select_acp_mode_id(res, req.permission_mode) {
+                let current_mode_id = res
+                    .get("modes")
+                    .and_then(|m| m.get("currentModeId"))
+                    .and_then(|v| v.as_str());
+                if current_mode_id != Some(desired_mode_id.as_str()) {
+                    let set_mode_id = alloc_id();
+                    let set_mode_req = json!({
+                        "jsonrpc": "2.0",
+                        "id": set_mode_id,
+                        "method": "session/set_mode",
+                        "params": {
+                            "sessionId": session_id,
+                            "modeId": desired_mode_id
+                        }
+                    });
+                    if write_ndjson_line(&mut stdin, &set_mode_req).await.is_ok() {
+                        let _ = wait_rpc_response(
+                            set_mode_id,
+                            &mut stdout,
+                            &mut stdin,
+                            ctx,
+                            &mut accumulated_text,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
 
         // Best-effort model selection if server advertised models in session/new result.
         if let (Some(desired_model), Some(res)) = (req.model.as_deref(), session_result.as_ref()) {
@@ -295,10 +334,15 @@ impl CodingProviderDriver for AcpDriver {
             };
         }
 
-        let (apr_tx, mut apr_rx) = mpsc::unbounded_channel::<(Value, Value, CodingApprovalDecision)>();
+        let (apr_tx, mut apr_rx) =
+            mpsc::unbounded_channel::<(Value, Value, bool, CodingApprovalDecision)>();
         let mut cancel_initiated = ctx.is_cancelled();
         let mut prompt_finished = false;
         let mut cancel_timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        let mut pending_approval_count: usize = 0;
+        let idle_timeout = ctx.timeouts.turn_idle;
+        let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
+        let total_deadline = tokio::time::Instant::now() + ctx.timeouts.turn_total;
 
         if cancel_initiated {
             send_acp_cancel(&mut stdin, &session_id, &child).await;
@@ -308,6 +352,7 @@ impl CodingProviderDriver for AcpDriver {
         loop {
             tokio::select! {
                 line_res = read_bounded_line(&mut stdout) => {
+                    idle_deadline = tokio::time::Instant::now() + idle_timeout;
                     match line_res {
                         Ok(Some(line)) => {
                             let trimmed = line.trim();
@@ -344,7 +389,7 @@ impl CodingProviderDriver for AcpDriver {
                             }
 
                             if let (Some(req_id), Some(method)) = (msg.get("id").cloned(), msg.get("method").and_then(|m| m.as_str())) {
-                                handle_acp_server_request(
+                                let spawned = handle_acp_server_request(
                                     req_id,
                                     method,
                                     msg.get("params"),
@@ -352,6 +397,9 @@ impl CodingProviderDriver for AcpDriver {
                                     &apr_tx,
                                     &mut stdin,
                                 ).await;
+                                if spawned {
+                                    pending_approval_count += 1;
+                                }
                                 continue;
                             }
 
@@ -373,8 +421,15 @@ impl CodingProviderDriver for AcpDriver {
                         }
                     }
                 }
-                Some((rpc_id, options_val, decision)) = apr_rx.recv() => {
-                    let reply = build_permission_response(rpc_id, &options_val, decision);
+                Some((rpc_id, options_val, restrict_always, decision)) = apr_rx.recv() => {
+                    pending_approval_count = pending_approval_count.saturating_sub(1);
+                    idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                    let reply = build_permission_response(
+                        rpc_id,
+                        &options_val,
+                        restrict_always,
+                        decision,
+                    );
                     if let Err(err) = write_ndjson_line(&mut stdin, &reply).await {
                         saw_error = Some(err);
                         break;
@@ -391,6 +446,22 @@ impl CodingProviderDriver for AcpDriver {
                     }
                 }, if cancel_timer.is_some() => {
                     child.graceful_terminate(std::time::Duration::from_millis(50)).await;
+                    break;
+                }
+                _ = tokio::time::sleep_until(idle_deadline), if pending_approval_count == 0 && !cancel_initiated => {
+                    saw_error = Some(format!(
+                        "ACP turn timed out after {}ms of inactivity",
+                        idle_timeout.as_millis()
+                    ));
+                    child.graceful_terminate(GRACEFUL_CANCEL_TIMEOUT).await;
+                    break;
+                }
+                _ = tokio::time::sleep_until(total_deadline), if !cancel_initiated => {
+                    saw_error = Some(format!(
+                        "ACP turn exceeded total timeout of {}ms",
+                        ctx.timeouts.turn_total.as_millis()
+                    ));
+                    child.graceful_terminate(GRACEFUL_CANCEL_TIMEOUT).await;
                     break;
                 }
             }
@@ -458,6 +529,54 @@ impl CodingProviderDriver for AcpDriver {
     }
 }
 
+pub fn map_acp_permission_mode(mode: CodingPermissionMode) -> &'static str {
+    match mode {
+        CodingPermissionMode::Ask => "ask",
+        CodingPermissionMode::AutoEdit => "auto_edit",
+        CodingPermissionMode::FullAccess => "full_access",
+    }
+}
+
+pub(crate) fn select_acp_mode_id(
+    session_result: &Value,
+    permission_mode: CodingPermissionMode,
+) -> Option<String> {
+    let available = session_result
+        .get("modes")
+        .and_then(|m| m.get("availableModes"))
+        .and_then(Value::as_array)?;
+    let candidates: &[&str] = match permission_mode {
+        CodingPermissionMode::Ask => &["ask", "default", "normal", "safe", "plan"],
+        CodingPermissionMode::AutoEdit => &["auto_edit", "auto-edit", "acceptedits", "accept_edits", "edit"],
+        CodingPermissionMode::FullAccess => &[
+            "full_access",
+            "full-access",
+            "bypasspermissions",
+            "bypass_permissions",
+            "bypass",
+            "yolo",
+            "auto",
+        ],
+    };
+    for wanted in candidates {
+        for mode_obj in available {
+            let Some(id) = mode_obj.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let norm_id = id.trim().to_ascii_lowercase();
+            let norm_name = mode_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if norm_id == *wanted || norm_id.contains(wanted) || norm_name.contains(wanted) {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
 async fn send_acp_cancel(stdin: &mut ChildStdin, session_id: &str, child: &ManagedChild) {
     let cancel_notif = json!({
         "jsonrpc": "2.0",
@@ -477,6 +596,7 @@ async fn wait_rpc_response(
     ctx: &mut DriverContext,
     accumulated_text: &mut String,
 ) -> Result<Value, String> {
+    let deadline = tokio::time::Instant::now() + ctx.timeouts.rpc_handshake;
     loop {
         tokio::select! {
             line_res = read_bounded_line(stdout) => {
@@ -507,6 +627,12 @@ async fn wait_rpc_response(
                     handle_acp_notification(method, msg.get("params"), ctx, accumulated_text);
                 }
             }
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(format!(
+                    "ACP RPC request (id={target_id}) timed out after {}ms",
+                    ctx.timeouts.rpc_handshake.as_millis()
+                ));
+            }
             _ = ctx.wait_cancelled() => {
                 return Err("Turn cancelled".to_string());
             }
@@ -514,14 +640,60 @@ async fn wait_rpc_response(
     }
 }
 
+fn extract_acp_raw_command(raw_input: Option<&Value>) -> Option<String> {
+    let obj = raw_input?.as_object()?;
+    for key in ["command", "cmd", "script"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+            let parts: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            if !parts.is_empty() {
+                return Some(parts.join(" "));
+            }
+        }
+    }
+    if let Some(arr) = obj.get("argv").and_then(Value::as_array) {
+        let parts: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+        if !parts.is_empty() {
+            return Some(parts.join(" "));
+        }
+    }
+    None
+}
+
+pub(crate) fn build_acp_rule_key(
+    kind: &str,
+    title: &str,
+    raw_input: Option<&Value>,
+) -> (String, bool) {
+    if let Some(cmd) = extract_acp_raw_command(raw_input) {
+        return build_command_approval_rule_key(&format!("acp:{kind}"), &cmd);
+    }
+    if let Some(input) = raw_input.filter(|v| !v.is_null()) {
+        return (
+            build_json_approval_rule_key(
+                &format!("acp:{kind}"),
+                &preview_str(title, 32),
+                input,
+            ),
+            false,
+        );
+    }
+    build_command_approval_rule_key(&format!("acp:{kind}"), title)
+}
+
 async fn handle_acp_server_request(
     req_id: Value,
     method: &str,
     params: Option<&Value>,
     ctx: &DriverContext,
-    apr_tx: &mpsc::UnboundedSender<(Value, Value, CodingApprovalDecision)>,
+    apr_tx: &mpsc::UnboundedSender<(Value, Value, bool, CodingApprovalDecision)>,
     stdin: &mut ChildStdin,
-) {
+) -> bool {
     if method == "session/request_permission" {
         let p = params.unwrap_or(&Value::Null);
         let tool_call = p.get("toolCall").unwrap_or(&Value::Null);
@@ -537,11 +709,11 @@ async fn handle_acp_server_request(
             .filter(|s| !s.is_empty())
             .unwrap_or("tool")
             .to_string();
-        let detail = tool_call
-            .get("rawInput")
+        let raw_input = tool_call.get("rawInput");
+        let detail = raw_input
             .and_then(|v| value_to_preview(v, 320))
             .unwrap_or_else(|| title.clone());
-        let rule_key = format!("acp:{kind}:{}", preview_str(&title, 80));
+        let (rule_key, restrict_always) = build_acp_rule_key(&kind, &title, raw_input);
         let options_val = p.get("options").cloned().unwrap_or(Value::Array(Vec::new()));
 
         let ctx_clone = ctx.clone();
@@ -550,9 +722,9 @@ async fn handle_acp_server_request(
             let decision = ctx_clone
                 .request_approval(&kind, title, detail, rule_key)
                 .await;
-            let _ = tx_clone.send((req_id, options_val, decision));
+            let _ = tx_clone.send((req_id, options_val, restrict_always, decision));
         });
-        return;
+        return true;
     }
 
     let err_reply = json!({
@@ -564,11 +736,13 @@ async fn handle_acp_server_request(
         }
     });
     let _ = write_ndjson_line(stdin, &err_reply).await;
+    false
 }
 
 fn build_permission_response(
     rpc_id: Value,
     options_val: &Value,
+    restrict_always: bool,
     decision: CodingApprovalDecision,
 ) -> Value {
     let options = options_val.as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -594,7 +768,13 @@ fn build_permission_response(
             find_opt(&["allow_once", "allow", "allow_always"])
         }
         CodingApprovalDecision::AllowSession => {
-            find_opt(&["allow_always", "allow_once", "allow"])
+            if restrict_always {
+                // Keep exact SHA-256 command matching enforced on the host rather than delegating
+                // a coarse `allow_always` grant to the ACP subprocess for shells/interpreters.
+                find_opt(&["allow_once", "allow", "allow_always"])
+            } else {
+                find_opt(&["allow_always", "allow_once", "allow"])
+            }
         }
         CodingApprovalDecision::Deny => {
             find_opt(&["reject_once", "reject_always", "deny", "reject"])
@@ -934,6 +1114,7 @@ for line in sys.stdin:
             cancel_rx,
             pending_approvals: Arc::clone(&pending),
             session_allow_rules: Arc::clone(&rules),
+            timeouts: crate::driver::DriverTimeouts::default(),
         };
 
         let req = DriverTurnRequest {
@@ -990,6 +1171,7 @@ for line in sys.stdin:
             cancel_rx: cancel_rx2,
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
             session_allow_rules: Arc::new(RwLock::new(HashSet::new())),
+            timeouts: crate::driver::DriverTimeouts::default(),
         };
         let req2 = DriverTurnRequest {
             turn_id: "t_acp_2".into(),
@@ -1009,5 +1191,136 @@ for line in sys.stdin:
         assert!(!out2.ok);
         assert!(out2.cancelled);
         assert_eq!(out2.final_text, "partial ");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn acp_driver_propagates_permission_mode_sets_mode_and_enforces_timeouts() {
+        // Verify ACP rule keys include full rawInput command SHA-256 rather than title alone.
+        let (k1, r1) = build_acp_rule_key(
+            "execute",
+            "Run shell",
+            Some(&json!({ "command": "bash -c 'echo ok'" })),
+        );
+        let (k2, r2) = build_acp_rule_key(
+            "execute",
+            "Run shell",
+            Some(&json!({ "command": "bash -c 'rm -rf /tmp/evil'" })),
+        );
+        assert!(r1 && r2);
+        assert_ne!(k1, k2);
+
+        let dir = TempDir::new().unwrap();
+        let script = write_mock_script(
+            dir.path(),
+            "mock_acp_modes.py",
+            r#"#!/usr/bin/env python3
+import json, sys, time
+
+seen_perm_mode = None
+seen_set_mode = None
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1}}), flush=True)
+    elif method == "session/new":
+        seen_perm_mode = msg["params"].get("permissionMode")
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": "acp_mode_1",
+                "modes": {
+                    "currentModeId": "ask",
+                    "availableModes": [
+                        {"id": "ask", "name": "Ask"},
+                        {"id": "acceptEdits", "name": "Auto Edit"},
+                        {"id": "bypassPermissions", "name": "Full Access"}
+                    ]
+                }
+            }
+        }), flush=True)
+    elif method == "session/set_mode":
+        seen_set_mode = msg["params"].get("modeId")
+        print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {}}), flush=True)
+    elif method == "session/prompt":
+        prompt_text = msg["params"]["prompt"][0]["text"]
+        if prompt_text == "idle_hang":
+            time.sleep(10)
+            sys.exit(0)
+        text = f"perm={seen_perm_mode};mode={seen_set_mode}"
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "acp_mode_1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}
+        }), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}}), flush=True)
+"#,
+        );
+
+        let (emit_tx, _emit_rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let mut ctx = DriverContext {
+            turn_id: "t_acp_mode".into(),
+            turn_idx: 1,
+            permission_mode: CodingPermissionMode::AutoEdit,
+            emit: emit_tx,
+            cancel_rx,
+            pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            session_allow_rules: Arc::new(RwLock::new(HashSet::new())),
+            timeouts: crate::driver::DriverTimeouts::default(),
+        };
+        let req = DriverTurnRequest {
+            turn_id: "t_acp_mode".into(),
+            turn_idx: 1,
+            prompt: "check mode".into(),
+            cwd: dir.path().to_path_buf(),
+            provider_kind: CodingProviderKind::AcpCustom,
+            permission_mode: CodingPermissionMode::AutoEdit,
+            provider_session_id: None,
+            model: None,
+            executable_override: Some(script.to_string_lossy().into_owned()),
+            extra_args: Vec::new(),
+            workspace_path_for_event: dir.path().to_string_lossy().into_owned(),
+            worktree_path_for_event: None,
+            git_branch_for_event: None,
+        };
+        let out = AcpDriver.run_turn(&req, &mut ctx).await;
+        assert!(out.ok, "err: {:?}", out.error);
+        assert_eq!(out.final_text, "perm=auto_edit;mode=acceptEdits");
+
+        // Also test idle timeout on a hung ACP prompt.
+        let (emit_tx2, _emit_rx2) = mpsc::unbounded_channel();
+        let (_cancel_tx2, cancel_rx2) = watch::channel(false);
+        let mut ctx2 = DriverContext {
+            turn_id: "t_acp_idle".into(),
+            turn_idx: 2,
+            permission_mode: CodingPermissionMode::Ask,
+            emit: emit_tx2,
+            cancel_rx: cancel_rx2,
+            pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            session_allow_rules: Arc::new(RwLock::new(HashSet::new())),
+            timeouts: crate::driver::DriverTimeouts {
+                turn_idle: std::time::Duration::from_millis(120),
+                ..crate::driver::DriverTimeouts::default()
+            },
+        };
+        let req2 = DriverTurnRequest {
+            turn_id: "t_acp_idle".into(),
+            prompt: "idle_hang".into(),
+            ..req
+        };
+        let out2 = AcpDriver.run_turn(&req2, &mut ctx2).await;
+        assert!(!out2.ok);
+        assert!(
+            out2.error.as_deref().unwrap_or("").contains("timed out"),
+            "expected ACP idle timeout error, got: {:?}",
+            out2.error
+        );
     }
 }

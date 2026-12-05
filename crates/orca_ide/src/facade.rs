@@ -25,13 +25,13 @@ use crate::orchestration_engine::OrchestrationEngine;
 use crate::plugin_host::{PluginHostV2, SkillRecoveryReport, TransactionalSkillInstaller};
 use crate::ports_proxy::{ListeningPortScanner, LocalhostWorktreeLabelProxy};
 use crate::profile_state::{
-    InMemoryKeyringProvider, KeyringMasterKeyProvider, ProfileStateAuthority,
-    ProtectedSecretPersistence,
+    FileKeyringMasterKeyProvider, KeyringMasterKeyProvider, OsKeyringMasterKeyProvider,
+    ProfileStateAuthority, ProtectedSecretPersistence,
 };
 use crate::pty_multiplex::{MultiplexConfig, PtyMultiplexController};
 use crate::rpc_dispatcher::{
-    DEFAULT_RPC_DEDUP_CAPACITY, E2eeV2SessionManager, RegisteredWorktreePort, RpcSubsystemHandles,
-    UnifiedRpcDispatcher,
+    BrowserRuntimeBridge, DEFAULT_RPC_DEDUP_CAPACITY, E2eeV2SessionManager,
+    RegisteredWorktreePort, RpcSubsystemHandles, UnifiedRpcDispatcher,
 };
 use crate::system_services::{
     ComputerUseService, EphemeralVmService, MobileEmulatorService, ShareableArtifactStore,
@@ -68,22 +68,73 @@ impl fmt::Debug for OrcaIdeConfig {
 
 impl OrcaIdeConfig {
     /// Creates a standard production configuration with `host_id = "local"`.
+    /// When `keyring` is left `None`, [`OrcaIdeFacade::open`] defaults to a persistent
+    /// [`OsKeyringMasterKeyProvider`] under `com.fabushi.harness-secrets`.
+    /// Reads `FABUSHI_ARTIFACT_BASE_URL` (with read-only legacy fallback to
+    /// `ORCA_ARTIFACT_BASE_URL` via `fabushi_harness::brand::BrandEnvResolver`).
     pub fn new(data_dir: impl Into<PathBuf>, workspaces_root: impl Into<PathBuf>) -> Self {
+        let artifact_base_url =
+            fabushi_harness::brand::BrandEnvResolver::resolve("ARTIFACT_BASE_URL")
+                .map(|resolved| resolved.value)
+                .unwrap_or_else(|| "https://share.fabushi.local".to_string());
         Self {
             data_dir: data_dir.into(),
             workspaces_root: workspaces_root.into(),
             host_id: LOCAL_EXECUTION_HOST_ID.to_string(),
             plugins_enabled: true,
-            artifact_base_url: "https://share.orca.local".to_string(),
+            artifact_base_url,
             rpc_dedup_capacity: DEFAULT_RPC_DEDUP_CAPACITY,
             keyring: None,
         }
     }
 
-    /// Creates a self-contained isolated configuration rooted under `root_dir`.
+    /// Creates a default configuration anchored under the canonical `~/.fabushi/` brand root
+    /// (`~/.fabushi/ide_data` and `~/.fabushi/workspaces`) resolved via
+    /// [`fabushi_harness::brand::BrandConfigPaths`].
+    pub fn default_for_brand() -> Self {
+        if let Some(paths) = fabushi_harness::brand::BrandConfigPaths::detect() {
+            Self::new(
+                paths.primary_file_for_write("ide_data"),
+                paths.primary_file_for_write("workspaces"),
+            )
+        } else {
+            Self::new(
+                PathBuf::from(".fabushi").join("ide_data"),
+                PathBuf::from(".fabushi").join("workspaces"),
+            )
+        }
+    }
+
+    /// Creates a self-contained isolated configuration rooted under `root_dir`, wired to
+    /// an isolated `0600` file keyring under `ide_data/.isolated_master.key` so headless
+    /// and test environments never touch the host OS keychain while still persisting secrets
+    /// across restarts within `root_dir`.
     pub fn isolated(root_dir: impl Into<PathBuf>) -> Self {
         let root = root_dir.into();
-        Self::new(root.join("ide_data"), root.join("workspaces"))
+        let ide_data = root.join("ide_data");
+        let workspaces = root.join("workspaces");
+        let key_path = ide_data.join(".isolated_master.key");
+        let mut cfg = Self::new(ide_data, workspaces);
+        cfg.keyring = Some(Arc::new(FileKeyringMasterKeyProvider::new(key_path)));
+        cfg
+    }
+
+    /// Configures an explicit [`KeyringMasterKeyProvider`].
+    pub fn with_keyring(mut self, keyring: Arc<dyn KeyringMasterKeyProvider>) -> Self {
+        self.keyring = Some(keyring);
+        self
+    }
+
+    /// Configures a production [`OsKeyringMasterKeyProvider`] with an explicit `0600` file
+    /// fallback path for headless environments where the OS keychain is unavailable.
+    pub fn with_os_keyring_and_file_fallback(
+        mut self,
+        fallback_key_file: impl Into<PathBuf>,
+    ) -> Self {
+        let provider = OsKeyringMasterKeyProvider::for_data_dir(&self.data_dir)
+            .with_explicit_file_fallback(fallback_key_file);
+        self.keyring = Some(Arc::new(provider));
+        self
     }
 }
 
@@ -130,7 +181,7 @@ impl OrcaIdeFacade {
 
         let keyring: Arc<dyn KeyringMasterKeyProvider> = match &config.keyring {
             Some(k) => k.clone(),
-            None => Arc::new(InMemoryKeyringProvider::generate_available()?),
+            None => Arc::new(OsKeyringMasterKeyProvider::for_data_dir(&config.data_dir)),
         };
         let secrets = Arc::new(ProtectedSecretPersistence::open(
             config.data_dir.join("protected_secrets.json"),
@@ -230,6 +281,13 @@ impl OrcaIdeFacade {
             snapshot_writers: Arc::new(Mutex::new(BTreeMap::new())),
             browser_tabs: Arc::new(RwLock::new(BTreeMap::new())),
             browser_profiles: Arc::new(RwLock::new(BTreeMap::new())),
+            browser_bridge: RwLock::new(None),
+            browser_host_facts: Arc::new(
+                fabushi_harness::browser_facts::HostFactsCollector::new(
+                    &config.host_id,
+                    "orca-ide-browser",
+                ),
+            ),
             secrets: secrets.clone(),
             closed_tab_tombstones: Arc::new(RwLock::new(BTreeMap::new())),
             bots,
@@ -377,6 +435,28 @@ impl OrcaIdeFacade {
 
     pub fn rpc_dispatcher(&self) -> &UnifiedRpcDispatcher {
         &self.rpc_dispatcher
+    }
+
+    /// Attaches a live [`BrowserRuntimeBridge`] (e.g. `bot-browser`) to handle
+    /// `browser.navigate` and `browser.snapshot` RPCs with real runtime state.
+    pub fn attach_browser_bridge(&self, bridge: Arc<dyn BrowserRuntimeBridge>) {
+        *self.handles.browser_bridge.write() = Some(bridge);
+    }
+
+    /// Detaches any installed [`BrowserRuntimeBridge`].
+    pub fn clear_browser_bridge(&self) {
+        *self.handles.browser_bridge.write() = None;
+    }
+
+    /// Returns whether a live [`BrowserRuntimeBridge`] is currently attached.
+    pub fn has_browser_bridge(&self) -> bool {
+        self.handles.browser_bridge.read().is_some()
+    }
+
+    /// Returns the host-authoritative [`fabushi_harness::browser_facts::HostFactsCollector`]
+    /// tracking verified browser navigations and blocked SSRF attempts.
+    pub fn browser_host_facts(&self) -> &Arc<fabushi_harness::browser_facts::HostFactsCollector> {
+        &self.handles.browser_host_facts
     }
 
     /// Dispatches a Unified Runtime RPC v3 request across all `orca_ide` and `orca_bots` namespaces.
@@ -1013,6 +1093,263 @@ mod tests {
         assert!(!serialized.contains("webhooks_spool"));
         assert!(!serialized.contains("BODY_SENTINEL"));
         assert!(!serialized.contains("HDR_SENTINEL"));
+
+        ide.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn isolated_facade_persists_secrets_across_restarts_with_0600_key_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ide_restart");
+
+        let ide_1 = OrcaIdeFacade::open_standalone(OrcaIdeConfig::isolated(&root)).unwrap();
+        ide_1
+            .secrets()
+            .store_secret(
+                "cred:prod-token",
+                "cred:prod-token",
+                &orca_core::orchestration_protocol::ProtectedSecret::from_string(
+                    "super-secret-value-across-restart".to_string(),
+                ),
+                10_000,
+            )
+            .unwrap();
+        ide_1.shutdown().await.unwrap();
+        drop(ide_1);
+
+        let key_file = root.join("ide_data").join(".isolated_master.key");
+        assert!(key_file.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let ide_2 = OrcaIdeFacade::open_standalone(OrcaIdeConfig::isolated(&root)).unwrap();
+        let opened = ide_2
+            .secrets()
+            .read_secret("cred:prod-token", "cred:prod-token")
+            .unwrap()
+            .expect("secret must remain decryptable after facade restart");
+        assert_eq!(opened.expose_bytes(), b"super-secret-value-across-restart");
+        ide_2.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn m3_real_kernel_browser_ax_and_brand_config_guardrails() {
+        use crate::rpc_dispatcher::{BrowserBridgeNavOutcome, BrowserBridgeSnapshot};
+
+        struct StubLiveBrowserBridge {
+            redirect_to_loopback: bool,
+        }
+
+        impl BrowserRuntimeBridge for StubLiveBrowserBridge {
+            fn navigate(&self, _tab_id: &str, url: &str) -> Result<BrowserBridgeNavOutcome> {
+                if self.redirect_to_loopback {
+                    return Ok(BrowserBridgeNavOutcome {
+                        final_url: "http://127.0.0.1:9999/internal".to_string(),
+                        origin: Some("http://127.0.0.1:9999".to_string()),
+                        title: Some("Internal".to_string()),
+                        navigated: true,
+                    });
+                }
+                Ok(BrowserBridgeNavOutcome {
+                    final_url: url.to_string(),
+                    origin: Some("https://example.com".to_string()),
+                    title: Some("Example Live Page".to_string()),
+                    navigated: true,
+                })
+            }
+
+            fn snapshot(
+                &self,
+                _tab_id: &str,
+                interactive_refs: bool,
+            ) -> Result<BrowserBridgeSnapshot> {
+                Ok(BrowserBridgeSnapshot {
+                    url: "https://example.com/dashboard?token=live_secret".to_string(),
+                    origin: Some("https://example.com".to_string()),
+                    title: Some("Dashboard".to_string()),
+                    interactive_refs: if interactive_refs {
+                        vec![json!({
+                            "ref": "@live-btn-1",
+                            "role": "button",
+                            "label": "Deploy"
+                        })]
+                    } else {
+                        Vec::new()
+                    },
+                })
+            }
+        }
+
+        // Brand default paths must live under `~/.fabushi/` when HOME is detected.
+        let brand_cfg = OrcaIdeConfig::default_for_brand();
+        assert!(
+            brand_cfg.data_dir.ends_with("ide_data"),
+            "unexpected brand data_dir: {}",
+            brand_cfg.data_dir.display()
+        );
+        assert!(
+            brand_cfg.workspaces_root.ends_with("workspaces"),
+            "unexpected brand workspaces_root: {}",
+            brand_cfg.workspaces_root.display()
+        );
+        if let Some(paths) = fabushi_harness::brand::BrandConfigPaths::detect() {
+            assert_eq!(brand_cfg.data_dir, paths.primary_file_for_write("ide_data"));
+            assert_eq!(
+                brand_cfg.workspaces_root,
+                paths.primary_file_for_write("workspaces")
+            );
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ide = OrcaIdeFacade::open_standalone(OrcaIdeConfig::isolated(tmp.path())).unwrap();
+        assert!(!ide.has_browser_bridge());
+
+        // 1. Unattached `browser.snapshot` MUST NOT fabricate hardcoded `@e1`/`@e2` fake refs.
+        let unattached_snap = ide
+            .dispatch_rpc(rpc_req(
+                "browser.snapshot",
+                json!({"tab_id": "tab-1", "interactive_refs": true}),
+                3,
+                CallerScope::Desktop,
+                None,
+            ))
+            .await;
+        assert!(unattached_snap.ok, "snapshot failed: {unattached_snap:?}");
+        let snap_res = unattached_snap.result.unwrap();
+        assert_eq!(snap_res["backend"], "unattached");
+        assert_eq!(snap_res["bridge_connected"], false);
+        assert_eq!(snap_res["live_runtime_available"], false);
+        assert_eq!(snap_res["interactive_refs"].as_array().unwrap().len(), 0);
+        assert!(!serde_json::to_string(&snap_res).unwrap().contains("Primary Action"));
+
+        // 2. `browser.navigate` MUST block loopback/IMDS/non-canonical IPv4/credentials/file URLs
+        // via `fabushi_harness::browser_policy::is_public_http_url` and record blocked origins.
+        for blocked_url in [
+            "http://127.0.0.1:8080/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.1/secret",
+            "http://user:pass@example.com/",
+            "file:///etc/passwd",
+        ] {
+            let resp = ide
+                .dispatch_rpc(rpc_req(
+                    "browser.navigate",
+                    json!({"tab_id": "tab-1", "url": blocked_url}),
+                    3,
+                    CallerScope::Desktop,
+                    None,
+                ))
+                .await;
+            assert!(!resp.ok, "SSRF/policy URL must be rejected: {blocked_url}");
+            assert_eq!(
+                resp.error.as_ref().map(|e| e.code.as_str()),
+                Some("permission_denied")
+            );
+        }
+        assert!(
+            ide.browser_host_facts().snapshot().blocked_origins.len() >= 5,
+            "blocked navigation attempts must be captured in BrowserHostFacts"
+        );
+
+        // 3. Unattached `browser.navigate` on a public URL MUST NOT silently report `navigated: true`.
+        let unattached_nav = ide
+            .dispatch_rpc(rpc_req(
+                "browser.navigate",
+                json!({"tab_id": "tab-1", "url": "https://example.com/docs?token=unattached_secret"}),
+                3,
+                CallerScope::Desktop,
+                None,
+            ))
+            .await;
+        assert!(unattached_nav.ok, "unattached navigate failed: {unattached_nav:?}");
+        let nav_res = unattached_nav.result.unwrap();
+        assert_eq!(nav_res["navigated"], false);
+        assert_eq!(nav_res["backend"], "unattached");
+        assert_eq!(nav_res["bridge_connected"], false);
+        assert_eq!(nav_res["state_recorded_only"], true);
+        assert!(!serde_json::to_string(&nav_res).unwrap().contains("unattached_secret"));
+
+        // 4. `computer.getAppState` MUST NOT fabricate hardcoded AX nodes when no bridge/snapshot exists.
+        let ax_resp = ide
+            .dispatch_rpc(rpc_req(
+                "computer.getAppState",
+                json!({"app": "Fabushi", "query": "Submit"}),
+                3,
+                CallerScope::Desktop,
+                None,
+            ))
+            .await;
+        assert!(ax_resp.ok, "computer.getAppState failed: {ax_resp:?}");
+        let ax_res = ax_resp.result.unwrap();
+        assert_eq!(ax_res["available"], false);
+        assert_eq!(ax_res["status"], "unavailable");
+        assert_eq!(ax_res["nodes"].as_array().unwrap().len(), 0);
+
+        // 5. Attaching a real `BrowserRuntimeBridge` executes live navigate/snapshot with
+        // redacted URLs and authoritative `[BROWSER_HOST_FACTS]`.
+        ide.attach_browser_bridge(Arc::new(StubLiveBrowserBridge {
+            redirect_to_loopback: false,
+        }));
+        assert!(ide.has_browser_bridge());
+
+        let live_nav = ide
+            .dispatch_rpc(rpc_req(
+                "browser.navigate",
+                json!({"tab_id": "tab-1", "url": "https://example.com/app?token=topsecret999"}),
+                3,
+                CallerScope::Desktop,
+                None,
+            ))
+            .await;
+        assert!(live_nav.ok, "live navigate failed: {live_nav:?}");
+        let live_nav_res = live_nav.result.unwrap();
+        assert_eq!(live_nav_res["navigated"], true);
+        assert_eq!(live_nav_res["backend"], "bot-browser");
+        assert_eq!(live_nav_res["bridge_connected"], true);
+        assert_eq!(live_nav_res["origin"], "https://example.com");
+        let live_nav_blob = serde_json::to_string(&live_nav_res).unwrap();
+        assert!(live_nav_blob.contains("[BROWSER_HOST_FACTS]"));
+        assert!(live_nav_blob.contains("token=[REDACTED]"));
+        assert!(!live_nav_blob.contains("topsecret999"));
+
+        let live_snap = ide
+            .dispatch_rpc(rpc_req(
+                "browser.snapshot",
+                json!({"tab_id": "tab-1", "interactive_refs": true}),
+                3,
+                CallerScope::Desktop,
+                None,
+            ))
+            .await;
+        assert!(live_snap.ok, "live snapshot failed: {live_snap:?}");
+        let live_snap_res = live_snap.result.unwrap();
+        assert_eq!(live_snap_res["backend"], "bot-browser");
+        assert_eq!(live_snap_res["bridge_connected"], true);
+        assert_eq!(live_snap_res["interactive_refs"][0]["ref"], "@live-btn-1");
+        assert!(!serde_json::to_string(&live_snap_res).unwrap().contains("live_secret"));
+
+        // 6. Redirect to loopback after live bridge navigation MUST still be rejected.
+        ide.attach_browser_bridge(Arc::new(StubLiveBrowserBridge {
+            redirect_to_loopback: true,
+        }));
+        let redir_err = ide
+            .dispatch_rpc(rpc_req(
+                "browser.navigate",
+                json!({"tab_id": "tab-1", "url": "https://example.com/start"}),
+                3,
+                CallerScope::Desktop,
+                None,
+            ))
+            .await;
+        assert!(!redir_err.ok, "redirect to loopback must be blocked");
+        assert_eq!(
+            redir_err.error.as_ref().map(|e| e.code.as_str()),
+            Some("permission_denied")
+        );
 
         ide.shutdown().await.unwrap();
     }

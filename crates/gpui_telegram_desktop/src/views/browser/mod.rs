@@ -64,7 +64,7 @@ impl BrowserEngineKind {
 
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::CefEngine => "OpenCode CEF 156",
+            Self::CefEngine => "Fabushi Browser Engine",
             Self::RustCdp => "Rust CDP",
             Self::WkWebView => "WKWebView",
         }

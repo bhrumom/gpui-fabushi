@@ -72,13 +72,13 @@ impl ExternalToolDelegate for PlatformToolDelegate {
 
             // --- Static Sites (OB-F12) ---
             "list_sites" | "publish_site" | "replace_site" | "delete_site" => {
-                Ok(Some(self.exec_site_tool(short, args)?))
+                Ok(Some(self.exec_site_tool(ctx, short, args)?))
             }
 
             // --- HTML Widgets, Backdrops & Credit Media (OB-F12) ---
             "html_preview" | "html_render" | "set_backdrop" | "list_media_models"
             | "generate_image" | "generate_video" => {
-                Ok(Some(self.exec_html_media_tool(short, args)?))
+                Ok(Some(self.exec_html_media_tool(ctx, short, args)?))
             }
 
             // --- Routines & Routine Flows (OB-F11) ---
@@ -125,7 +125,28 @@ impl ExternalToolDelegate for PlatformToolDelegate {
 }
 
 impl PlatformToolDelegate {
-    fn exec_site_tool(&self, short: &str, args: &Value) -> RuntimeResult<Value> {
+    /// Computes the host-controlled allowlist of root directories from which static sites may be
+    /// published or replaced. Tool-supplied `allowedRoots` are never trusted.
+    fn host_allowed_site_roots(&self, ctx: &ToolCallContext) -> Vec<PathBuf> {
+        let mut roots = self.platform.static_sites.default_allowed_roots();
+        if !ctx.agent_id.trim().is_empty()
+            && let Ok(Some(agent)) = self.database.agent_roster().get_agent(&ctx.agent_id)
+            && !agent.workspace_path.trim().is_empty()
+        {
+            let ws = PathBuf::from(agent.workspace_path);
+            if !roots.contains(&ws) {
+                roots.push(ws);
+            }
+        }
+        roots
+    }
+
+    fn exec_site_tool(
+        &self,
+        ctx: &ToolCallContext,
+        short: &str,
+        args: &Value,
+    ) -> RuntimeResult<Value> {
         match short {
             "list_sites" => {
                 let sites = self.platform.static_sites.list_sites()?;
@@ -148,16 +169,8 @@ impl PlatformToolDelegate {
                     .or_else(|| args.get("spa_fallback"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let allowed_roots = args
-                    .get("allowedRoots")
-                    .or_else(|| args.get("allowed_roots"))
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(PathBuf::from)
-                            .collect::<Vec<_>>()
-                    });
+                // Always enforce host-controlled allowlist roots; never trust tool-supplied `allowedRoots`.
+                let allowed_roots = Some(self.host_allowed_site_roots(ctx));
                 let rec = self.platform.static_sites.publish_site(StaticSitePublishRequest {
                     slug,
                     source_dir: PathBuf::from(source_path),
@@ -196,6 +209,8 @@ impl PlatformToolDelegate {
                     .or_else(|| args.get("spa_fallback"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                // Enforce the exact same host-controlled allowlist roots on `replace_site` (never `None`).
+                let allowed_roots = Some(self.host_allowed_site_roots(ctx));
                 let rec = self.platform.static_sites.publish_site(StaticSitePublishRequest {
                     slug,
                     source_dir: PathBuf::from(source_path),
@@ -203,7 +218,7 @@ impl PlatformToolDelegate {
                     description,
                     replace: true,
                     spa_fallback,
-                    allowed_roots: None,
+                    allowed_roots,
                 })?;
                 Ok(serde_json::to_value(rec)?)
             }
@@ -220,7 +235,12 @@ impl PlatformToolDelegate {
         }
     }
 
-    fn exec_html_media_tool(&self, short: &str, args: &Value) -> RuntimeResult<Value> {
+    fn exec_html_media_tool(
+        &self,
+        ctx: &ToolCallContext,
+        short: &str,
+        args: &Value,
+    ) -> RuntimeResult<Value> {
         match short {
             "list_media_models" => {
                 let kind = opt_str(args, &["kind"]);
@@ -305,38 +325,40 @@ impl PlatformToolDelegate {
                     "image"
                 };
                 let prompt = req_str(args, &["prompt", "mediaPrompt"], "prompt")?;
+                let requested_approve = args
+                    .get("approve")
+                    .or_else(|| args.get("approveMedia"))
+                    .or_else(|| args.get("approve_media"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !ctx.user_initiated && requested_approve {
+                    return Err(OpenBotRuntimeError::Forbidden(
+                        "Only user-initiated requests may approve credit media generation."
+                            .to_string(),
+                    ));
+                }
+                let approve_media = ctx.user_initiated && requested_approve;
+                let decline_media = ctx.user_initiated
+                    && args
+                        .get("decline")
+                        .or_else(|| args.get("declineMedia"))
+                        .or_else(|| args.get("decline_media"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                // Never trust tool-supplied `costCredits`, `walletBalance`, `approvalThreshold`,
+                // or `agentsCreditsAllowed`; always enforce host pricing and persisted policy.
                 let out = self.platform.html_media.render_or_generate(HtmlRenderRequest {
                     mode: Some("page".to_string()),
                     generate_media: true,
                     media_kind: Some(kind.to_string()),
                     media_model: opt_str(args, &["model", "mediaModel"]),
                     media_prompt: Some(prompt),
-                    cost_credits: args
-                        .get("costCredits")
-                        .or_else(|| args.get("cost_credits"))
-                        .and_then(Value::as_i64),
-                    wallet_balance: args
-                        .get("walletBalance")
-                        .or_else(|| args.get("wallet_balance"))
-                        .and_then(Value::as_i64),
-                    approval_threshold: args
-                        .get("approvalThreshold")
-                        .or_else(|| args.get("approval_threshold"))
-                        .and_then(Value::as_i64),
-                    agents_credits_allowed: args
-                        .get("agentsCreditsAllowed")
-                        .or_else(|| args.get("agents_credits_allowed"))
-                        .and_then(Value::as_bool),
-                    approve_media: args
-                        .get("approve")
-                        .or_else(|| args.get("approveMedia"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    decline_media: args
-                        .get("decline")
-                        .or_else(|| args.get("declineMedia"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
+                    cost_credits: None,
+                    wallet_balance: None,
+                    approval_threshold: None,
+                    agents_credits_allowed: None,
+                    approve_media,
+                    decline_media,
                     ..HtmlRenderRequest::default()
                 })?;
                 Ok(serde_json::to_value(out)?)
@@ -353,7 +375,22 @@ impl PlatformToolDelegate {
         short: &str,
         args: &Value,
     ) -> RuntimeResult<Value> {
-        let owner_id = opt_str(args, &["agentId", "agent_id"]).unwrap_or_else(|| ctx.agent_id.clone());
+        let requested_owner = opt_str(args, &["agentId", "agent_id"]);
+        if !ctx.user_initiated
+            && requested_owner
+                .as_deref()
+                .is_some_and(|id| id != ctx.agent_id)
+        {
+            return Err(OpenBotRuntimeError::Forbidden(
+                "An agent can only manage its own routines; operating on another agent's routines requires user confirmation."
+                    .to_string(),
+            ));
+        }
+        let owner_id = if ctx.user_initiated {
+            requested_owner.unwrap_or_else(|| ctx.agent_id.clone())
+        } else {
+            ctx.agent_id.clone()
+        };
         match short {
             "list_routines" => {
                 let mut routines = self.platform.routines.list_routines(&owner_id, false)?;
@@ -503,6 +540,12 @@ impl PlatformToolDelegate {
                 }))
             }
             "connect_routine_agents" => {
+                if !ctx.user_initiated {
+                    return Err(OpenBotRuntimeError::Forbidden(
+                        "connect_routine_agents requires explicit user confirmation (user_initiated) to prevent cross-agent instruction injection."
+                            .to_string(),
+                    ));
+                }
                 let routine_id = req_str(args, &["routineId", "routine_id"], "routineId")?;
                 let from_agent_id =
                     req_str(args, &["fromAgentId", "from_agent_id"], "fromAgentId")?;
@@ -527,6 +570,12 @@ impl PlatformToolDelegate {
                 Ok(serde_json::to_value(link)?)
             }
             "disconnect_routine_agents" => {
+                if !ctx.user_initiated {
+                    return Err(OpenBotRuntimeError::Forbidden(
+                        "disconnect_routine_agents requires explicit user confirmation (user_initiated)."
+                            .to_string(),
+                    ));
+                }
                 let link_id = req_str(args, &["linkId", "link_id"], "linkId")?;
                 let flows = self.platform.routines.flows();
                 let removed = flows.delete_link(&link_id, |rid| {
@@ -625,6 +674,15 @@ impl PlatformToolDelegate {
                         "Workflow execution is only allowed in person-started turns.".to_string(),
                     ));
                 }
+                let requested_approve = opt_str(args, &["approveNode", "approve_node"]);
+                let requested_reject = opt_str(args, &["rejectNode", "reject_node"]);
+                if !ctx.user_initiated && (requested_approve.is_some() || requested_reject.is_some())
+                {
+                    return Err(OpenBotRuntimeError::Forbidden(
+                        "Only user-initiated requests may approve or reject workflow approval nodes."
+                            .to_string(),
+                    ));
+                }
                 let workflow_id = req_str(args, &["workflowId", "workflow_id"], "workflowId")?;
                 let condition_mocks: BTreeMap<String, String> = args
                     .get("conditionMocks")
@@ -639,8 +697,16 @@ impl PlatformToolDelegate {
                     workflow_id,
                     run_id: opt_str(args, &["runId", "run_id"]),
                     payload: opt_str(args, &["input", "payload"]),
-                    approve_node: opt_str(args, &["approveNode", "approve_node"]),
-                    reject_node: opt_str(args, &["rejectNode", "reject_node"]),
+                    approve_node: if ctx.user_initiated {
+                        requested_approve
+                    } else {
+                        None
+                    },
+                    reject_node: if ctx.user_initiated {
+                        requested_reject
+                    } else {
+                        None
+                    },
                     condition_mocks,
                     idempotency_key: opt_str(args, &["idempotencyKey", "idempotency_key"]),
                 })?;

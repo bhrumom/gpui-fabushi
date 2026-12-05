@@ -110,16 +110,31 @@ pub struct OrcaBotsConfig {
 }
 
 impl OrcaBotsConfig {
-    /// Creates a production-safe config with `host_id = "local"` and `OAuthSecurityPolicy::strict()`.
+    /// Creates a production-safe config with `host_id = "local"` and `OAuthSecurityPolicy::strict()`,
+    /// resolving `FABUSHI_WEBHOOK_BASE_URL` (falling back read-only to `ORCA_WEBHOOK_BASE_URL`).
     pub fn new(data_dir: impl Into<PathBuf>, bots_root: impl Into<PathBuf>) -> Self {
+        let webhook_base_url = fabushi_harness::brand::BrandEnvResolver::resolve("WEBHOOK_BASE_URL")
+            .map(|v| v.value)
+            .unwrap_or_else(|| "https://hooks.fabushi.local".to_string());
         Self {
             data_dir: data_dir.into(),
             bots_root: bots_root.into(),
             host_id: LOCAL_EXECUTION_HOST_ID.to_string(),
             oauth_policy: OAuthSecurityPolicy::strict(),
-            webhook_base_url: "https://hooks.orca.local".to_string(),
+            webhook_base_url,
             import_roots: None,
         }
+    }
+
+    /// Creates a production configuration anchored under the canonical Fabushi brand directory
+    /// (`~/.fabushi/bots_data` and `~/.fabushi/bots` via `fabushi_harness::brand::BrandConfigPaths`).
+    pub fn default_for_brand() -> Self {
+        let paths = fabushi_harness::brand::BrandConfigPaths::detect()
+            .unwrap_or_else(|| fabushi_harness::brand::BrandConfigPaths::for_home(std::env::temp_dir().join("fabushi-home")));
+        Self::new(
+            paths.primary_file_for_write("bots_data"),
+            paths.primary_file_for_write("bots"),
+        )
     }
 
     /// Creates a self-contained config rooted under `root_dir` (allowing loopback OAuth for local tests).
@@ -130,7 +145,7 @@ impl OrcaBotsConfig {
             bots_root: root.join("bots"),
             host_id: LOCAL_EXECUTION_HOST_ID.to_string(),
             oauth_policy: OAuthSecurityPolicy::allow_loopback_for_tests(),
-            webhook_base_url: "https://hooks.orca.local".to_string(),
+            webhook_base_url: "https://hooks.fabushi.local".to_string(),
             import_roots: Some(BotImportDiscoveryRoots::default_for_home(&root.join("fake_home"))),
         }
     }
@@ -434,8 +449,20 @@ impl OrcaBotsFacade {
     }
 
     /// Issues (or refreshes) a CSPRNG loopback relay bearer grant for `bot`, syncing its
-    /// `allow_host_mcp_servers` bit directly from `bot.connectors.uses_host_mcp_servers()`.
+    /// `allow_host_mcp_servers` bit directly from `bot.connectors.uses_host_mcp_servers()`
+    /// and scoping admission-control `owner_id` to the real `bot.id` (never a hardcoded
+    /// shared bucket).
     pub async fn issue_bot_relay_grant(&self, bot: &OrcaBotRecord) -> Result<(Arc<BotToolRelay>, String)> {
+        self.issue_bot_relay_grant_for_owner(bot, &bot.id).await
+    }
+
+    /// Issues (or refreshes) a CSPRNG loopback relay bearer grant for `bot` scoped to an
+    /// explicit caller `owner_id` (falling back to `bot.id` when empty).
+    pub async fn issue_bot_relay_grant_for_owner(
+        &self,
+        bot: &OrcaBotRecord,
+        owner_id: &str,
+    ) -> Result<(Arc<BotToolRelay>, String)> {
         let relay = self.start_tool_relay().await?;
         let token = {
             let mut grants = self.bot_grants.lock().map_err(|_| {
@@ -453,11 +480,19 @@ impl OrcaBotsFacade {
                 tok
             }
         };
+        let resolved_owner = {
+            let trimmed = owner_id.trim();
+            if trimmed.is_empty() {
+                bot.id.clone()
+            } else {
+                trimmed.to_string()
+            }
+        };
         let mut allowed_folders = HashSet::new();
         allowed_folders.insert(bot.folder.as_str().to_string());
         relay.register_bot_grant(BotRelayGrant {
             bot_id: bot.id.clone(),
-            owner_id: "local-owner".to_string(),
+            owner_id: resolved_owner,
             token: token.clone(),
             folder: bot.folder.as_str().to_string(),
             allowed_folders,
@@ -926,5 +961,65 @@ mod tests {
         assert!(text.contains("CREDENTIAL_ENDED"));
 
         facade.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn issue_bot_relay_grant_uses_distinct_bot_owner_id_instead_of_shared_local_owner() {
+        let tmp = TempDir::new().expect("tempdir");
+        let facade = OrcaBotsFacade::open(OrcaBotsConfig::isolated(tmp.path())).expect("open");
+
+        let bot_a = facade
+            .create_bot(CreateBotRequest {
+                name: Some("RelayBotA".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("bot a");
+        let bot_b = facade
+            .create_bot(CreateBotRequest {
+                name: Some("RelayBotB".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("bot b");
+
+        let (relay_a, _tok_a) = facade.issue_bot_relay_grant(&bot_a).await.expect("grant a");
+        let (relay_b, _tok_b) = facade.issue_bot_relay_grant(&bot_b).await.expect("grant b");
+        assert!(Arc::ptr_eq(&relay_a, &relay_b));
+
+        let owner_a = relay_a.grant_owner_id(&bot_a.id).expect("owner a");
+        let owner_b = relay_a.grant_owner_id(&bot_b.id).expect("owner b");
+        assert_eq!(owner_a, bot_a.id);
+        assert_eq!(owner_b, bot_b.id);
+        assert_ne!(owner_a, "local-owner");
+        assert_ne!(owner_b, "local-owner");
+        assert_ne!(owner_a, owner_b);
+
+        // Explicit caller identity override is respected too.
+        let (_relay, _tok) = facade
+            .issue_bot_relay_grant_for_owner(&bot_a, "user:42")
+            .await
+            .expect("grant explicit owner");
+        assert_eq!(
+            relay_a.grant_owner_id(&bot_a.id).as_deref(),
+            Some("user:42")
+        );
+
+        facade.shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn brand_config_paths_default_under_fabushi_directory() {
+        let cfg = OrcaBotsConfig::default_for_brand();
+        assert!(
+            cfg.bots_root.ends_with("bots"),
+            "bots_root should end with 'bots': {:?}",
+            cfg.bots_root
+        );
+        assert!(
+            cfg.data_dir.ends_with("bots_data"),
+            "data_dir should end with 'bots_data': {:?}",
+            cfg.data_dir
+        );
     }
 }

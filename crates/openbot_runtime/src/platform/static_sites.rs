@@ -101,6 +101,7 @@ struct PreparedFile {
 }
 
 pub struct StaticSiteService {
+    data_dir: PathBuf,
     sites_root: PathBuf,
     deployments_dir: PathBuf,
     registry_path: PathBuf,
@@ -109,16 +110,27 @@ pub struct StaticSiteService {
 
 impl StaticSiteService {
     pub fn open(data_dir: impl AsRef<Path>) -> RuntimeResult<Arc<Self>> {
-        let sites_root = data_dir.as_ref().join("hosted-sites");
+        let data_dir = data_dir.as_ref().to_path_buf();
+        let sites_root = data_dir.join("hosted-sites");
         let deployments_dir = sites_root.join("deployments");
         let registry_path = sites_root.join("sites.json");
         let loaded = load_site_registry(&registry_path)?;
         Ok(Arc::new(Self {
+            data_dir,
             sites_root,
             deployments_dir,
             registry_path,
             registry: Mutex::new(loaded),
         }))
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Host-controlled default allowlist root(s) for static site publishing.
+    pub fn default_allowed_roots(&self) -> Vec<PathBuf> {
+        vec![self.data_dir.clone()]
     }
 
     pub fn validate_relative_path(path: &str) -> RuntimeResult<String> {
@@ -214,9 +226,7 @@ impl StaticSiteService {
         }
 
         let canonical_root = fs::canonicalize(&req.source_dir)?;
-        if let Some(roots) = req.allowed_roots.as_ref()
-            && !roots.is_empty()
-        {
+        if let Some(roots) = req.allowed_roots.as_ref() {
             let mut allowed_match = false;
             for candidate in roots {
                 if let Ok(canon_allowed) = fs::canonicalize(candidate)

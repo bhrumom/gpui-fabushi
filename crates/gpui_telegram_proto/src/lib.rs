@@ -59,6 +59,9 @@ pub use creations::*;
 pub mod automation_apps;
 pub use automation_apps::*;
 
+pub mod fabushi_harness_contracts;
+pub use fabushi_harness_contracts::*;
+
 pub mod orca_contracts;
 pub use orca_contracts::*;
 

@@ -11,14 +11,16 @@ mod schema;
 mod tests;
 mod workers_mailbox;
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use orca_core::OrcaIdeErrorCode;
 use orca_core::orchestration_protocol::{
     DispatchRecord, DispatchRegistry, DispatchStatus, GateStatus, MailboxMessageType,
     MailboxPriority, OrchestrationDag, OrchestrationTask, OrchestrationTaskStatus,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -34,9 +36,10 @@ pub use gates_federation::{
 pub use schema::ORCHESTRATION_SCHEMA_VERSION;
 pub use workers_mailbox::{
     CheckMailboxRequest, CompleteWorkerOutcome, CompleteWorkerRequest, DeliveryWithMessage,
-    DispatchContextRecord, FollowUpReopenOutcome, LivenessReportOutcome, ObservationFact,
-    OrchestrationQuestion, SendMessageOutcome, SendMessageRequest, StartWorkerRequest,
-    StartWorkerResult, WorkerTerminalArchive, WorkerTerminalResource, parse_mailbox_target,
+    DispatchContextRecord, FabushiHarnessWorkerExecutor, FollowUpReopenOutcome,
+    LivenessReportOutcome, ObservationFact, OrchestrationQuestion, SendMessageOutcome,
+    SendMessageRequest, StartWorkerRequest, StartWorkerResult, WorkerDispatchExecutionOutcome,
+    WorkerDispatchExecutor, WorkerTerminalArchive, WorkerTerminalResource, parse_mailbox_target,
 };
 
 use crate::{OrcaIdeRuntimeError, Result, canonical_json_sha256, now_epoch_ms};
@@ -215,10 +218,61 @@ pub enum OrchestrationWakeEvent {
     },
 }
 
+/// Per-`(caller_fingerprint, request_id)` in-flight mutex coordinator eliminating TOCTOU
+/// double-execution races in [`OrchestrationEngine::execute_idempotent`] without holding
+/// the SQLite connection mutex across `op(self)`.
+#[derive(Default)]
+struct IdempotencyGate {
+    in_flight: Mutex<HashMap<(String, String), Arc<Mutex<()>>>>,
+}
+
+struct IdempotencySlotGuard<'a> {
+    gate: &'a IdempotencyGate,
+    key: (String, String),
+    entry: Arc<Mutex<()>>,
+}
+
+impl IdempotencyGate {
+    fn enter(&self, key: (String, String)) -> IdempotencySlotGuard<'_> {
+        let entry = {
+            let mut map = self.in_flight.lock();
+            Arc::clone(
+                map.entry(key.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        IdempotencySlotGuard {
+            gate: self,
+            key,
+            entry,
+        }
+    }
+}
+
+impl IdempotencySlotGuard<'_> {
+    fn lock(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.entry.lock()
+    }
+}
+
+impl Drop for IdempotencySlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self.gate.in_flight.lock();
+        if let Some(current) = map.get(&self.key)
+            && Arc::ptr_eq(current, &self.entry)
+            && Arc::strong_count(current) == 2
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
 /// Thread-safe (`Send + Sync`), WAL-backed durable multi-agent orchestration engine.
 pub struct OrchestrationEngine {
     pub(crate) conn: Mutex<Connection>,
     pub(crate) wake_tx: broadcast::Sender<OrchestrationWakeEvent>,
+    idempotency_gate: IdempotencyGate,
+    pub(crate) worker_executor: RwLock<Option<Arc<dyn WorkerDispatchExecutor>>>,
 }
 
 impl std::fmt::Debug for OrchestrationEngine {
@@ -244,6 +298,8 @@ impl OrchestrationEngine {
         Ok(Self {
             conn: Mutex::new(conn),
             wake_tx,
+            idempotency_gate: IdempotencyGate::default(),
+            worker_executor: RwLock::new(None),
         })
     }
 
@@ -255,7 +311,26 @@ impl OrchestrationEngine {
         Ok(Self {
             conn: Mutex::new(conn),
             wake_tx,
+            idempotency_gate: IdempotencyGate::default(),
+            worker_executor: RwLock::new(None),
         })
+    }
+
+    /// Attaches a real [`WorkerDispatchExecutor`] (e.g. [`FabushiHarnessWorkerExecutor`])
+    /// invoked by [`OrchestrationEngine::start_worker`].
+    pub fn attach_worker_executor(&self, executor: Arc<dyn WorkerDispatchExecutor>) {
+        *self.worker_executor.write() = Some(executor);
+    }
+
+    /// Detaches any installed [`WorkerDispatchExecutor`], reverting `start_worker` to
+    /// pure SQLite state-machine transitions.
+    pub fn clear_worker_executor(&self) {
+        *self.worker_executor.write() = None;
+    }
+
+    /// Returns whether a real [`WorkerDispatchExecutor`] is currently attached.
+    pub fn has_worker_executor(&self) -> bool {
+        self.worker_executor.read().is_some()
     }
 
     /// Subscribes to wake-driven push notifications emitted on every state mutation.
@@ -305,6 +380,14 @@ impl OrchestrationEngine {
         }
         let payload_val = serde_json::to_value(payload)?;
         let payload_hash = canonical_json_sha256(&payload_val);
+
+        // Serialize concurrent callers sharing the same `(caller_fingerprint, request_id)`
+        // BEFORE checking `mutation_receipts`, preventing TOCTOU double execution of `op(self)`
+        // while keeping `self.conn` unlocked during `op(self)`.
+        let slot = self
+            .idempotency_gate
+            .enter((caller_fingerprint.to_string(), request_id.to_string()));
+        let _key_guard = slot.lock();
 
         {
             let conn = self.conn.lock();

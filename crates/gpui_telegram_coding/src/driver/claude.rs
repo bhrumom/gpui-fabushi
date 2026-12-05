@@ -2,8 +2,9 @@
 
 use super::{
     CodingProviderDriver, DriverContext, DriverTurnOutput, DriverTurnRequest,
-    GRACEFUL_CANCEL_TIMEOUT, ManagedChild, preview_str, read_bounded_line,
-    resolve_provider_executable, value_to_preview, write_ndjson_line,
+    GRACEFUL_CANCEL_TIMEOUT, ManagedChild, build_command_approval_rule_key,
+    build_json_approval_rule_key, preview_str, read_bounded_line, resolve_provider_executable,
+    value_to_preview, write_ndjson_line,
 };
 use async_trait::async_trait;
 use gpui_telegram_proto::{
@@ -50,6 +51,8 @@ pub fn build_claude_args(req: &DriverTurnRequest) -> Vec<String> {
         CodingPermissionMode::AutoEdit => {
             args.push("--permission-mode".to_string());
             args.push("acceptEdits".to_string());
+            args.push("--permission-prompt-tool".to_string());
+            args.push("stdio".to_string());
         }
         CodingPermissionMode::FullAccess => {
             args.push("--permission-mode".to_string());
@@ -132,6 +135,10 @@ impl CodingProviderDriver for ClaudeDriver {
         let mut result_error_text: Option<String> = None;
         let mut cancel_initiated = ctx.is_cancelled();
         let mut cancel_timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        let mut pending_approval_count: usize = 0;
+        let idle_timeout = ctx.timeouts.turn_idle;
+        let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
+        let total_deadline = tokio::time::Instant::now() + ctx.timeouts.turn_total;
 
         if cancel_initiated {
             send_claude_interrupt(&mut stdin, &child).await;
@@ -141,6 +148,7 @@ impl CodingProviderDriver for ClaudeDriver {
         loop {
             tokio::select! {
                 line_res = read_bounded_line(&mut stdout) => {
+                    idle_deadline = tokio::time::Instant::now() + idle_timeout;
                     match line_res {
                         Ok(Some(line)) => {
                             let trimmed = line.trim();
@@ -349,10 +357,10 @@ impl CodingProviderDriver for ClaudeDriver {
                                         let kind = classify_claude_tool_kind(&tool_name);
                                         let detail = value_to_preview(&input_val, 360)
                                             .unwrap_or_else(|| tool_name.clone());
-                                        let target = summarize_claude_rule_target(&input_val);
-                                        let rule_key = format!("claude:{tool_name}:{target}");
+                                        let rule_key = build_claude_rule_key(&tool_name, &input_val);
                                         let title = format!("Allow {tool_name}");
 
+                                        pending_approval_count += 1;
                                         let ctx_clone = ctx.clone();
                                         let tx_clone = apr_tx.clone();
                                         tokio::spawn(async move {
@@ -419,6 +427,8 @@ impl CodingProviderDriver for ClaudeDriver {
                     }
                 }
                 Some((proto_req_id, input_val, decision)) = apr_rx.recv() => {
+                    pending_approval_count = pending_approval_count.saturating_sub(1);
+                    idle_deadline = tokio::time::Instant::now() + idle_timeout;
                     let resp = build_claude_control_response(&proto_req_id, &input_val, decision);
                     if let Err(err) = write_ndjson_line(&mut stdin, &resp).await {
                         result_is_error = true;
@@ -437,6 +447,24 @@ impl CodingProviderDriver for ClaudeDriver {
                     }
                 }, if cancel_timer.is_some() => {
                     child.graceful_terminate(std::time::Duration::from_millis(50)).await;
+                    break;
+                }
+                _ = tokio::time::sleep_until(idle_deadline), if pending_approval_count == 0 && !cancel_initiated => {
+                    result_is_error = true;
+                    result_error_text = Some(format!(
+                        "Claude turn timed out after {}ms of inactivity",
+                        idle_timeout.as_millis()
+                    ));
+                    child.graceful_terminate(GRACEFUL_CANCEL_TIMEOUT).await;
+                    break;
+                }
+                _ = tokio::time::sleep_until(total_deadline), if !cancel_initiated => {
+                    result_is_error = true;
+                    result_error_text = Some(format!(
+                        "Claude turn exceeded total timeout of {}ms",
+                        ctx.timeouts.turn_total.as_millis()
+                    ));
+                    child.graceful_terminate(GRACEFUL_CANCEL_TIMEOUT).await;
                     break;
                 }
             }
@@ -558,20 +586,23 @@ fn classify_claude_tool_kind(tool_name: &str) -> &'static str {
     }
 }
 
-fn summarize_claude_rule_target(input: &Value) -> String {
+pub(crate) fn build_claude_rule_key(tool_name: &str, input: &Value) -> String {
     if let Some(cmd) = input.get("command").and_then(|v| v.as_str()) {
-        return cmd
-            .split_whitespace()
-            .next()
-            .unwrap_or("cmd")
-            .chars()
-            .take(40)
-            .collect();
+        let (key, _) = build_command_approval_rule_key(&format!("claude:{tool_name}"), cmd);
+        return key;
     }
-    if let Some(path) = input.get("file_path").and_then(|v| v.as_str()) {
-        return preview_str(path, 60);
+    if let Some(path) = input
+        .get("file_path")
+        .or_else(|| input.get("path"))
+        .and_then(|v| v.as_str())
+    {
+        return build_json_approval_rule_key(
+            &format!("claude:{tool_name}:file"),
+            &preview_str(path, 32),
+            &json!({ "path": path.trim() }),
+        );
     }
-    "any".to_string()
+    build_json_approval_rule_key(&format!("claude:{tool_name}"), "input", input)
 }
 
 fn format_claude_tool_title(tool_name: &str, input: &Value) -> Option<String> {
@@ -668,7 +699,14 @@ mod tests {
         assert!(ask_args.windows(2).any(|w| w == ["--model", "claude-sonnet-4-6"]));
 
         req.permission_mode = CodingPermissionMode::AutoEdit;
-        assert!(build_claude_args(&req).windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
+        let auto_edit_args = build_claude_args(&req);
+        assert!(auto_edit_args.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
+        assert!(
+            auto_edit_args
+                .windows(2)
+                .any(|w| w == ["--permission-prompt-tool", "stdio"]),
+            "AutoEdit mode must still pass --permission-prompt-tool stdio for non-edit tool approvals"
+        );
 
         req.permission_mode = CodingPermissionMode::FullAccess;
         assert!(build_claude_args(&req).windows(2).any(|w| w == ["--permission-mode", "bypassPermissions"]));
@@ -713,6 +751,7 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "se
             cancel_rx,
             pending_approvals: Arc::clone(&pending),
             session_allow_rules: rules,
+            timeouts: crate::driver::DriverTimeouts::default(),
         };
         let req = DriverTurnRequest {
             turn_id: "t_cl_1".into(),
@@ -787,6 +826,7 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
             cancel_rx,
             pending_approvals: Arc::clone(&pending),
             session_allow_rules: Arc::new(RwLock::new(HashSet::new())),
+            timeouts: crate::driver::DriverTimeouts::default(),
         };
         let req = DriverTurnRequest {
             turn_id: "t_cl_2".into(),
@@ -827,6 +867,7 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
             cancel_rx: cancel_rx2,
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
             session_allow_rules: Arc::new(RwLock::new(HashSet::new())),
+            timeouts: crate::driver::DriverTimeouts::default(),
         };
         let req2 = DriverTurnRequest {
             turn_id: "t_cl_3".into(),
@@ -846,5 +887,58 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
         assert!(!out2.ok);
         assert!(out2.cancelled);
         assert_eq!(out2.final_text, "half ");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn claude_driver_enforces_idle_timeout_and_exact_bash_rule_keys() {
+        let k1 = build_claude_rule_key("Bash", &json!({"command": "bash -c 'echo a'"}));
+        let k2 = build_claude_rule_key("Bash", &json!({"command": "bash -c 'rm -rf /tmp/b'"}));
+        assert_ne!(k1, k2);
+        assert_ne!(k1, "claude:Bash:bash");
+
+        let dir = TempDir::new().unwrap();
+        let script = write_mock_script(
+            dir.path(),
+            "mock_claude_idle.py",
+            "#!/usr/bin/env python3\nimport sys, time\nsys.stdin.readline()\ntime.sleep(10)\n",
+        );
+        let (emit_tx, _emit_rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let mut ctx = DriverContext {
+            turn_id: "t_cl_idle".into(),
+            turn_idx: 1,
+            permission_mode: CodingPermissionMode::Ask,
+            emit: emit_tx,
+            cancel_rx,
+            pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            session_allow_rules: Arc::new(RwLock::new(HashSet::new())),
+            timeouts: crate::driver::DriverTimeouts {
+                turn_idle: std::time::Duration::from_millis(120),
+                ..crate::driver::DriverTimeouts::default()
+            },
+        };
+        let req = DriverTurnRequest {
+            turn_id: "t_cl_idle".into(),
+            turn_idx: 1,
+            prompt: "idle".into(),
+            cwd: dir.path().to_path_buf(),
+            provider_kind: CodingProviderKind::ClaudeCode,
+            permission_mode: CodingPermissionMode::Ask,
+            provider_session_id: None,
+            model: None,
+            executable_override: Some(script.to_string_lossy().into_owned()),
+            extra_args: Vec::new(),
+            workspace_path_for_event: dir.path().to_string_lossy().into_owned(),
+            worktree_path_for_event: None,
+            git_branch_for_event: None,
+        };
+        let out = ClaudeDriver.run_turn(&req, &mut ctx).await;
+        assert!(!out.ok);
+        assert!(
+            out.error.as_deref().unwrap_or("").contains("timed out"),
+            "expected idle timeout error, got: {:?}",
+            out.error
+        );
     }
 }

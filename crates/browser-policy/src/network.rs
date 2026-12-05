@@ -3,7 +3,7 @@
 /// Parses an IPv4 literal permissively according to BSD `inet_aton` / WHATWG URL host rules
 /// (1–4 dot-separated parts in decimal, `0x` hex, or leading-`0` octal), so non-canonical forms
 /// like `127.1`, `2130706433`, `0x7f000001`, `0177.0.0.1`, or `0` are recognized cleanly.
-fn parse_ipv4_permissive(hostname: &str) -> Option<std::net::Ipv4Addr> {
+pub(crate) fn parse_ipv4_permissive(hostname: &str) -> Option<std::net::Ipv4Addr> {
     if hostname.is_empty() || hostname.ends_with('.') {
         return None;
     }
@@ -230,7 +230,7 @@ pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-fn looks_like_ipv4_number(s: &str) -> bool {
+pub(crate) fn looks_like_ipv4_number(s: &str) -> bool {
     if s.is_empty() {
         return false;
     }
@@ -264,7 +264,11 @@ pub fn is_public_http_url(input: &str) -> bool {
         {
             return false;
         }
-        return ipv6_str.parse::<std::net::Ipv6Addr>().is_ok_and(is_public_ipv6);
+        return ipv6_str.parse::<std::net::Ipv6Addr>().is_ok_and(|v6| {
+            v6.to_ipv4_mapped().is_none()
+                && v6.segments()[..6] != [0; 6]
+                && is_public_ipv6(v6)
+        });
     }
     let (host, tail) = match authority.split_once(':') {
         Some((h, p)) => (h, Some(p)),
@@ -292,7 +296,11 @@ pub fn is_public_http_url(input: &str) -> bool {
     if let Some(last) = labels.last()
         && looks_like_ipv4_number(last)
     {
-        return parse_ipv4_permissive(trimmed).is_some_and(is_public_ipv4);
+        return trimmed
+            .parse::<std::net::Ipv4Addr>()
+            .ok()
+            .filter(|v4| v4.to_string() == trimmed)
+            .is_some_and(is_public_ipv4);
     }
     if labels.len() < 2 {
         return false;

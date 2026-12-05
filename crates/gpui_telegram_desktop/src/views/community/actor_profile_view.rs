@@ -3349,7 +3349,11 @@ pub fn render_edit_profile_modal(
                             .child(field_box(
                                 "edit-prof-bot-model",
                                 &d.bot_model,
-                                tr_str(lang, "底层模型 (如 hermes-4)", "Model (e.g. hermes-4)"),
+                                tr_str(
+                                    lang,
+                                    "底层模型 (如 fabushi-agent / claude-sonnet-4)",
+                                    "Model (e.g. fabushi-agent / claude-sonnet-4)",
+                                ),
                                 ActiveCommunityInput::ProfileEditBotModel,
                                 32.0,
                                 cx,

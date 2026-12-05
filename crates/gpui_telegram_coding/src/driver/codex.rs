@@ -2,8 +2,9 @@
 
 use super::{
     CodingProviderDriver, DriverContext, DriverTurnOutput, DriverTurnRequest,
-    GRACEFUL_CANCEL_TIMEOUT, ManagedChild, preview_str, read_bounded_line,
-    resolve_provider_executable, value_to_preview, write_ndjson_line,
+    GRACEFUL_CANCEL_TIMEOUT, ManagedChild, build_command_approval_rule_key,
+    build_json_approval_rule_key, preview_str, read_bounded_line, resolve_provider_executable,
+    sha256_short_hex, value_to_preview, write_ndjson_line,
 };
 use async_trait::async_trait;
 use gpui_telegram_proto::{
@@ -274,11 +275,15 @@ impl CodingProviderDriver for CodexDriver {
         }
 
         let (apr_tx, mut apr_rx) =
-            mpsc::unbounded_channel::<(Value, &'static str, CodingApprovalDecision)>();
+            mpsc::unbounded_channel::<(Value, &'static str, bool, CodingApprovalDecision)>();
         let mut codex_turn_id: Option<String> = None;
         let mut turn_completed = false;
         let mut cancel_initiated = ctx.is_cancelled();
         let mut cancel_timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        let mut pending_approval_count: usize = 0;
+        let idle_timeout = ctx.timeouts.turn_idle;
+        let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
+        let total_deadline = tokio::time::Instant::now() + ctx.timeouts.turn_total;
 
         if cancel_initiated {
             let int_id = alloc_id();
@@ -296,6 +301,7 @@ impl CodingProviderDriver for CodexDriver {
         loop {
             tokio::select! {
                 line_res = read_bounded_line(&mut stdout) => {
+                    idle_deadline = tokio::time::Instant::now() + idle_timeout;
                     match line_res {
                         Ok(Some(line)) => {
                             let trimmed = line.trim();
@@ -324,7 +330,7 @@ impl CodingProviderDriver for CodexDriver {
                             }
 
                             if let (Some(req_id), Some(method)) = (msg.get("id").cloned(), msg.get("method").and_then(|m| m.as_str())) {
-                                handle_codex_server_request(
+                                let spawned = handle_codex_server_request(
                                     req_id,
                                     method,
                                     msg.get("params"),
@@ -332,6 +338,9 @@ impl CodingProviderDriver for CodexDriver {
                                     &apr_tx,
                                     &mut stdin,
                                 ).await;
+                                if spawned {
+                                    pending_approval_count += 1;
+                                }
                                 continue;
                             }
 
@@ -385,8 +394,15 @@ impl CodingProviderDriver for CodexDriver {
                         }
                     }
                 }
-                Some((rpc_id, method_kind, decision)) = apr_rx.recv() => {
-                    let reply = build_codex_approval_response(rpc_id, method_kind, decision);
+                Some((rpc_id, method_kind, restrict_session_cache, decision)) = apr_rx.recv() => {
+                    pending_approval_count = pending_approval_count.saturating_sub(1);
+                    idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                    let reply = build_codex_approval_response(
+                        rpc_id,
+                        method_kind,
+                        restrict_session_cache,
+                        decision,
+                    );
                     if let Err(err) = write_ndjson_line(&mut stdin, &reply).await {
                         turn_error = Some(err);
                         break;
@@ -411,6 +427,22 @@ impl CodingProviderDriver for CodexDriver {
                     }
                 }, if cancel_timer.is_some() => {
                     child.graceful_terminate(std::time::Duration::from_millis(50)).await;
+                    break;
+                }
+                _ = tokio::time::sleep_until(idle_deadline), if pending_approval_count == 0 && !cancel_initiated => {
+                    turn_error = Some(format!(
+                        "Codex turn timed out after {}ms of inactivity",
+                        idle_timeout.as_millis()
+                    ));
+                    child.graceful_terminate(GRACEFUL_CANCEL_TIMEOUT).await;
+                    break;
+                }
+                _ = tokio::time::sleep_until(total_deadline), if !cancel_initiated => {
+                    turn_error = Some(format!(
+                        "Codex turn exceeded total timeout of {}ms",
+                        ctx.timeouts.turn_total.as_millis()
+                    ));
+                    child.graceful_terminate(GRACEFUL_CANCEL_TIMEOUT).await;
                     break;
                 }
             }
@@ -517,6 +549,7 @@ async fn wait_codex_rpc(
     token_usage: &mut Option<CodingTokenUsage>,
 ) -> Result<Value, String> {
     let mut dummy_err = None;
+    let deadline = tokio::time::Instant::now() + ctx.timeouts.rpc_handshake;
     loop {
         tokio::select! {
             line_res = read_bounded_line(stdout) => {
@@ -554,6 +587,12 @@ async fn wait_codex_rpc(
                     );
                 }
             }
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(format!(
+                    "Codex RPC request (id={target_id}) timed out after {}ms",
+                    ctx.timeouts.rpc_handshake.as_millis()
+                ));
+            }
             _ = ctx.wait_cancelled() => {
                 return Err("Turn cancelled".to_string());
             }
@@ -561,14 +600,91 @@ async fn wait_codex_rpc(
     }
 }
 
+pub(crate) fn build_codex_command_rule_key(cmd_str: &str) -> (String, bool) {
+    build_command_approval_rule_key("codex", cmd_str)
+}
+
+/// Builds a scoped approval rule key for Codex file-change requests without ever falling back
+/// to an overly broad session-wide `"codex:file:workspace"` write grant.
+///
+/// Returns `(rule_key, restrict_provider_session_cache)`.
+pub(crate) fn build_codex_file_rule_key(params: &Value) -> (String, bool) {
+    let mut paths: Vec<String> = Vec::new();
+    if let Some(arr) = params.get("changes").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(path) = item
+                .get("path")
+                .or_else(|| item.get("filePath"))
+                .or_else(|| item.get("file_path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                paths.push(path.to_string());
+            }
+        }
+    }
+    if let Some(arr) = params.get("files").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(path) = item
+                .as_str()
+                .or_else(|| item.get("path").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                paths.push(path.to_string());
+            }
+        }
+    }
+    for key in ["filePath", "file_path", "path"] {
+        if let Some(path) = params
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            paths.push(path.to_string());
+        }
+    }
+    paths.sort();
+    paths.dedup();
+
+    if !paths.is_empty() {
+        let joined = paths.join("\n");
+        let digest = sha256_short_hex(joined.as_bytes());
+        return (format!("codex:file:paths:{digest}"), true);
+    }
+
+    // No explicit file list was supplied; bind strictly to the specific request payload/item
+    // rather than generalizing to whole-workspace write access (`codex:file:workspace`).
+    let has_specific_scope = params
+        .get("itemId")
+        .or_else(|| params.get("callId"))
+        .or_else(|| params.get("patch"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_specific_scope {
+        return (
+            build_json_approval_rule_key("codex:file", "scoped", params),
+            true,
+        );
+    }
+
+    // Broad/unscoped workspace grant: generate a per-request unique rule key so approving once
+    // never silently grants permanent write permission over the entire workspace.
+    let nonce = uuid::Uuid::new_v4().simple();
+    let digest = sha256_short_hex(format!("{params}:{nonce}").as_bytes());
+    (format!("codex:file:once:{digest}"), true)
+}
+
 async fn handle_codex_server_request(
     req_id: Value,
     method: &str,
     params: Option<&Value>,
     ctx: &DriverContext,
-    apr_tx: &mpsc::UnboundedSender<(Value, &'static str, CodingApprovalDecision)>,
+    apr_tx: &mpsc::UnboundedSender<(Value, &'static str, bool, CodingApprovalDecision)>,
     stdin: &mut ChildStdin,
-) {
+) -> bool {
     let p = params.unwrap_or(&Value::Null);
     match method {
         "item/commandExecution/requestApproval" | "execCommandApproval" => {
@@ -583,14 +699,7 @@ async fn handle_codex_server_request(
                 .filter(|s| !s.is_empty())
                 .map(|r| format!("{cmd_str}\nReason: {r}"))
                 .unwrap_or_else(|| cmd_str.clone());
-            let first_word = cmd_str
-                .split_whitespace()
-                .next()
-                .unwrap_or("cmd")
-                .chars()
-                .take(40)
-                .collect::<String>();
-            let rule_key = format!("codex:cmd:{first_word}");
+            let (rule_key, is_restricted) = build_codex_command_rule_key(&cmd_str);
 
             let ctx_clone = ctx.clone();
             let tx_clone = apr_tx.clone();
@@ -603,8 +712,9 @@ async fn handle_codex_server_request(
                         rule_key,
                     )
                     .await;
-                let _ = tx_clone.send((req_id, "command", decision));
+                let _ = tx_clone.send((req_id, "command", is_restricted, decision));
             });
+            true
         }
         "item/fileChange/requestApproval" | "applyPatchApproval" => {
             let root = p
@@ -617,7 +727,7 @@ async fn handle_codex_server_request(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(root)
                 .to_string();
-            let rule_key = format!("codex:file:{}", preview_str(root, 60));
+            let (rule_key, restrict_cache) = build_codex_file_rule_key(p);
 
             let ctx_clone = ctx.clone();
             let tx_clone = apr_tx.clone();
@@ -630,8 +740,9 @@ async fn handle_codex_server_request(
                         rule_key,
                     )
                     .await;
-                let _ = tx_clone.send((req_id, "file", decision));
+                let _ = tx_clone.send((req_id, "file", restrict_cache, decision));
             });
+            true
         }
         _ => {
             let err_reply = json!({
@@ -643,6 +754,7 @@ async fn handle_codex_server_request(
                 }
             });
             let _ = write_ndjson_line(stdin, &err_reply).await;
+            false
         }
     }
 }
@@ -650,11 +762,21 @@ async fn handle_codex_server_request(
 fn build_codex_approval_response(
     rpc_id: Value,
     _method_kind: &'static str,
+    restrict_session_cache: bool,
     decision: CodingApprovalDecision,
 ) -> Value {
     let decision_str = match decision {
         CodingApprovalDecision::AllowOnce => "accept",
-        CodingApprovalDecision::AllowSession => "acceptForSession",
+        // For shells/interpreters or broad file writes, return `"accept"` to the child so Codex
+        // keeps consulting the host for distinct commands/paths while the host enforces exact
+        // SHA-256 `AllowSession` rules locally.
+        CodingApprovalDecision::AllowSession => {
+            if restrict_session_cache {
+                "accept"
+            } else {
+                "acceptForSession"
+            }
+        }
         CodingApprovalDecision::Deny => "decline",
     };
     json!({
@@ -962,6 +1084,7 @@ for line in sys.stdin:
             cancel_rx,
             pending_approvals: Arc::clone(&pending),
             session_allow_rules: rules,
+            timeouts: crate::driver::DriverTimeouts::default(),
         };
         let req = DriverTurnRequest {
             turn_id: "t_cx_1".into(),
@@ -1005,6 +1128,7 @@ for line in sys.stdin:
             cancel_rx: cancel_rx2,
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
             session_allow_rules: Arc::new(RwLock::new(HashSet::new())),
+            timeouts: crate::driver::DriverTimeouts::default(),
         };
         let req2 = DriverTurnRequest {
             turn_id: "t_cx_2".into(),
@@ -1024,5 +1148,86 @@ for line in sys.stdin:
         assert!(!out2.ok);
         assert!(out2.cancelled);
         assert_eq!(out2.final_text, "working...");
+    }
+
+    #[test]
+    fn codex_file_and_command_rule_keys_prevent_overbroad_workspace_and_shell_grants() {
+        let (k_safe, r_safe) = build_codex_command_rule_key("bash -c 'echo ok'");
+        let (k_evil, r_evil) = build_codex_command_rule_key("bash -c 'cat /etc/passwd'");
+        assert!(r_safe && r_evil);
+        assert_ne!(k_safe, k_evil);
+        assert_ne!(k_safe, "codex:cmd:bash");
+
+        // Unscoped file approval (missing paths/changes) must NEVER collapse to `codex:file:workspace`.
+        let (f1, restrict1) = build_codex_file_rule_key(&json!({ "grantRoot": "workspace" }));
+        let (f2, restrict2) = build_codex_file_rule_key(&json!({ "grantRoot": "workspace" }));
+        assert!(restrict1 && restrict2);
+        assert_ne!(f1, "codex:file:workspace");
+        assert_ne!(f1, f2, "broad workspace file grants must not reuse one session-wide rule key");
+
+        // Scoped file lists hash deterministically by exact paths and stay distinct across files.
+        let (p1, _) = build_codex_file_rule_key(&json!({ "changes": [{ "path": "src/a.rs" }] }));
+        let (p2, _) = build_codex_file_rule_key(&json!({ "changes": [{ "path": "src/b.rs" }] }));
+        let (p1_again, _) =
+            build_codex_file_rule_key(&json!({ "changes": [{ "path": "src/a.rs" }] }));
+        assert_eq!(p1, p1_again);
+        assert_ne!(p1, p2);
+
+        // Restricted AllowSession responds with `"accept"` so Codex keeps asking the host.
+        let restricted_reply = build_codex_approval_response(
+            json!(1),
+            "command",
+            true,
+            CodingApprovalDecision::AllowSession,
+        );
+        assert_eq!(restricted_reply["result"]["decision"], json!("accept"));
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn codex_driver_times_out_on_hung_rpc_handshake() {
+        let dir = TempDir::new().unwrap();
+        let script = write_mock_script(
+            dir.path(),
+            "mock_codex_hang_init.py",
+            "#!/usr/bin/env python3\nimport sys, time\nsys.stdin.readline()\ntime.sleep(10)\n",
+        );
+        let (emit_tx, _emit_rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let mut ctx = DriverContext {
+            turn_id: "t_cx_timeout".into(),
+            turn_idx: 1,
+            permission_mode: CodingPermissionMode::Ask,
+            emit: emit_tx,
+            cancel_rx,
+            pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            session_allow_rules: Arc::new(RwLock::new(HashSet::new())),
+            timeouts: crate::driver::DriverTimeouts {
+                rpc_handshake: std::time::Duration::from_millis(120),
+                ..crate::driver::DriverTimeouts::default()
+            },
+        };
+        let req = DriverTurnRequest {
+            turn_id: "t_cx_timeout".into(),
+            turn_idx: 1,
+            prompt: "hi".into(),
+            cwd: dir.path().to_path_buf(),
+            provider_kind: CodingProviderKind::Codex,
+            permission_mode: CodingPermissionMode::Ask,
+            provider_session_id: None,
+            model: None,
+            executable_override: Some(script.to_string_lossy().into_owned()),
+            extra_args: Vec::new(),
+            workspace_path_for_event: dir.path().to_string_lossy().into_owned(),
+            worktree_path_for_event: None,
+            git_branch_for_event: None,
+        };
+        let out = CodexDriver.run_turn(&req, &mut ctx).await;
+        assert!(!out.ok);
+        assert!(
+            out.error.as_deref().unwrap_or("").contains("timed out"),
+            "expected Codex RPC handshake timeout, got: {:?}",
+            out.error
+        );
     }
 }

@@ -33,6 +33,8 @@ use crate::views::openbot::shell_state::{
 
 /// Canonical OpenBot `383a35d2` left `PageRail` width (`52px`).
 pub const OPENBOT_PAGE_RAIL_WIDTH: f32 = 52.0;
+/// Canonical Fabushi left `PageRail` width alias (`52px`).
+pub const FABUSHI_PAGE_RAIL_WIDTH: f32 = OPENBOT_PAGE_RAIL_WIDTH;
 /// Backward-compatible expanded width constant aliased to `OPENBOT_PAGE_RAIL_WIDTH` (`52px`).
 pub const EXPANDED_WIDTH: f32 = OPENBOT_PAGE_RAIL_WIDTH;
 /// Backward-compatible collapsed width constant aliased to `OPENBOT_PAGE_RAIL_WIDTH` (`52px`).

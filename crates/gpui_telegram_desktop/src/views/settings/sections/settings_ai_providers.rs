@@ -4265,8 +4265,8 @@ impl SettingsAiProvidersSections {
                         .display_email()
                         .map(str::to_string)
                         .or_else(|| {
-                            let lbl = acct.label.trim();
-                            (!lbl.is_empty()).then(|| lbl.to_string())
+                            let lbl = crate::views::app_shell::strip_legacy_gateway_brand(&acct.label);
+                            (!lbl.is_empty()).then_some(lbl)
                         })
                         .or_else(|| {
                             acct.account_id

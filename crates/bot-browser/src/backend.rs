@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -13,9 +14,14 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
-use crate::cdp::{CdpBridge, CdpTransport, WsCdpTransport, check_eval_exception};
+use crate::cdp::{
+    CdpBridge, CdpTransport, WsCdpTransport, check_eval_exception, verify_sandboxed_upload_paths,
+};
+use crate::host_facts::HostFactsCollector;
+use crate::sandbox::SessionSandbox;
 use crate::types::{
-    BotBrowserError, BrowserSnapshot, ElementRect, NormalizedOrigin,
+    BotBrowserError, BrowserSnapshot, BrowserTransientEvent, ElementRect, NormalizedOrigin,
+    PageProtectionSignals,
 };
 
 pub use crate::types::{
@@ -269,6 +275,22 @@ pub trait BrowserSessionBackend: Send + Sync {
     async fn snapshot_dom(&self) -> Result<BrowserSnapshot, BotBrowserError>;
     async fn eval_js(&self, script: &str) -> Result<Value, BotBrowserError>;
 
+    /// Evaluates an observer script inside the dedicated isolated world (`fabushi_isolated_observer`)
+    /// when supported by the backend, preventing webpage main-world script tampering.
+    async fn eval_observer_js(&self, script: &str) -> Result<Value, BotBrowserError> {
+        self.eval_js(script).await
+    }
+
+    /// Returns host-collected CDP `Network.*` / `Log.*` / `Runtime.exceptionThrown` transient
+    /// events newer than `since_seq`.
+    fn host_observer_events_since(
+        &self,
+        _since_seq: u64,
+        _limit: usize,
+    ) -> Vec<BrowserTransientEvent> {
+        Vec::new()
+    }
+
     async fn click_locator(&self, locator: &SemanticLocator)
     -> Result<ActionOutcome, BotBrowserError>;
 
@@ -333,6 +355,42 @@ pub trait BrowserSessionBackend: Send + Sync {
         locator: &SemanticLocator,
         timeout_ms: u64,
     ) -> Result<ActionOutcome, BotBrowserError>;
+
+    /// Uploads physically verified sandbox file paths into a `<input type="file">` matched by
+    /// `locator` using the backend's dedicated controlled upload channel.
+    async fn upload_sandboxed_files(
+        &self,
+        _locator: &SemanticLocator,
+        _verified_paths: &[PathBuf],
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        Err(BotBrowserError::Unsupported(format!(
+            "upload_sandboxed_files is not supported by {:?} backend",
+            self.backend_kind()
+        )))
+    }
+
+    /// Collects host-authoritative page signals (`has_password_input`, `has_otp_input`,
+    /// `has_card_input`, `iframe_origins`) for [`browser_policy::classify_protected_page`].
+    async fn inspect_page_protection_signals(
+        &self,
+    ) -> Result<PageProtectionSignals, BotBrowserError> {
+        if let Some(bridge) = self.cdp_bridge() {
+            if let Ok(signals) = bridge.inspect_page_protection_signals().await {
+                return Ok(signals);
+            }
+        }
+        let snapshot = self.snapshot_dom().await?;
+        Ok(PageProtectionSignals::from_snapshot(&snapshot))
+    }
+
+    /// Classifies whether the currently loaded page requires mandatory human takeover
+    /// (`PAYMENT_REQUIRED` / `AUTH_REQUIRED` / `CAPTCHA_CHALLENGE`).
+    async fn classify_protected_page(
+        &self,
+    ) -> Result<Option<browser_policy::ProtectedPageMatch>, BotBrowserError> {
+        let signals = self.inspect_page_protection_signals().await?;
+        Ok(signals.classify())
+    }
 
     async fn extract_text_locator(
         &self,
@@ -660,6 +718,11 @@ pub struct CdpBrowserBackend {
     telemetry: Arc<Mutex<TelemetryRecorder>>,
     lifecycle: tokio::sync::Mutex<Option<BackendLifecycle>>,
     navigate_settle_timeout: Duration,
+    origin_policy: Arc<parking_lot::RwLock<Option<browser_policy::OriginPolicyConfig>>>,
+    session_allowed_origins: Arc<parking_lot::RwLock<Vec<String>>>,
+    sandbox: Arc<parking_lot::RwLock<Option<Arc<SessionSandbox>>>>,
+    sandbox_download_configured: Arc<AtomicBool>,
+    host_facts: Arc<parking_lot::RwLock<Option<Arc<HostFactsCollector>>>>,
 }
 
 impl CdpBrowserBackend {
@@ -670,6 +733,11 @@ impl CdpBrowserBackend {
             telemetry: Arc::new(Mutex::new(TelemetryRecorder::new(kind))),
             lifecycle: tokio::sync::Mutex::new(None),
             navigate_settle_timeout: DEFAULT_NAVIGATE_SETTLE_TIMEOUT,
+            origin_policy: Arc::new(parking_lot::RwLock::new(None)),
+            session_allowed_origins: Arc::new(parking_lot::RwLock::new(Vec::new())),
+            sandbox: Arc::new(parking_lot::RwLock::new(None)),
+            sandbox_download_configured: Arc::new(AtomicBool::new(false)),
+            host_facts: Arc::new(parking_lot::RwLock::new(None)),
         }
     }
 
@@ -708,6 +776,297 @@ impl CdpBrowserBackend {
     pub fn with_navigate_settle_timeout(mut self, timeout: Duration) -> Self {
         self.navigate_settle_timeout = timeout;
         self
+    }
+
+    pub fn with_origin_policy(self, config: browser_policy::OriginPolicyConfig) -> Self {
+        *self.origin_policy.write() = Some(config);
+        self
+    }
+
+    pub fn set_origin_policy(&self, config: Option<browser_policy::OriginPolicyConfig>) {
+        *self.origin_policy.write() = config;
+    }
+
+    pub fn origin_policy(&self) -> Option<browser_policy::OriginPolicyConfig> {
+        self.origin_policy.read().clone()
+    }
+
+    pub fn allow_session_origin(&self, origin: impl Into<String>) {
+        let raw = origin.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = self.session_allowed_origins.write();
+        if !guard.iter().any(|existing| existing == trimmed) {
+            guard.push(trimmed.to_string());
+        }
+    }
+
+    pub fn session_allowed_origins(&self) -> Vec<String> {
+        self.session_allowed_origins.read().clone()
+    }
+
+    pub fn with_sandbox(self, sandbox: Arc<SessionSandbox>) -> Self {
+        self.set_sandbox(Some(sandbox));
+        self
+    }
+
+    pub fn set_sandbox(&self, sandbox: Option<Arc<SessionSandbox>>) {
+        if let Some((host, tab_id)) = self.bridge.transport().cef_surface_target() {
+            match sandbox.as_ref() {
+                Some(sb) => host.bind_tab_sandbox(tab_id, Arc::clone(sb)),
+                None => host.unbind_tab_sandbox(tab_id),
+            }
+        }
+        *self.sandbox.write() = sandbox;
+        self.sandbox_download_configured.store(false, Ordering::Release);
+    }
+
+    pub fn sandbox(&self) -> Option<Arc<SessionSandbox>> {
+        self.sandbox.read().clone()
+    }
+
+    pub fn with_host_facts(self, collector: Arc<HostFactsCollector>) -> Self {
+        *self.host_facts.write() = Some(collector);
+        self
+    }
+
+    pub fn set_host_facts(&self, collector: Option<Arc<HostFactsCollector>>) {
+        *self.host_facts.write() = collector;
+    }
+
+    pub fn host_facts(&self) -> Option<Arc<HostFactsCollector>> {
+        self.host_facts.read().clone()
+    }
+
+    /// Configures the underlying CDP transport (e.g. Chrome fallback `Browser.setDownloadBehavior`)
+    /// to write downloads into the bound [`SessionSandbox::downloads_dir`].
+    pub async fn configure_sandbox_download_dir(&self) -> Result<(), BotBrowserError> {
+        if let Some(sandbox) = self.sandbox() {
+            self.bridge
+                .transport()
+                .configure_sandbox_download_dir(&sandbox.downloads_dir())
+                .await?;
+            self.sandbox_download_configured.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_and_canonicalize_target_url(
+        &self,
+        url: &str,
+    ) -> Result<(String, Option<NormalizedOrigin>), BotBrowserError> {
+        let policy_opt = self.origin_policy.read().clone();
+        let allows = self.session_allowed_origins.read().clone();
+        validate_and_canonicalize_navigation_url(url, policy_opt.as_ref(), &allows)
+    }
+
+    pub(crate) fn record_blocked_if_facts(&self, attempted_url: &str, err: &BotBrowserError) {
+        if let BotBrowserError::OriginDenied { code, reason } = err {
+            if let Some(facts) = self.host_facts() {
+                let origin = browser_policy::destination_origin(attempted_url);
+                facts.record_blocked_origin(attempted_url, origin, code.clone(), reason.clone());
+            }
+        }
+    }
+
+    pub(crate) fn record_post_action_block_if_facts(
+        &self,
+        attempted_url: &str,
+        action: &str,
+        err: &BotBrowserError,
+    ) {
+        let Some(facts) = self.host_facts() else {
+            return;
+        };
+        match err {
+            BotBrowserError::OriginDenied { code, reason } => {
+                let origin = browser_policy::destination_origin(attempted_url);
+                facts.record_blocked_origin(attempted_url, origin, code.clone(), reason.clone());
+            }
+            BotBrowserError::OriginApprovalRequired { origin, host, .. } => {
+                facts.record_blocked_origin(
+                    attempted_url,
+                    Some(origin.clone()),
+                    "origin_approval_required",
+                    format!(
+                        "post-{action} transition to unapproved origin '{host}' reset to about:blank"
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn clear_sandbox_uploads_and_record(&self) {
+        if let Some(sandbox) = self.sandbox() {
+            if let Ok(report) = sandbox.clear_uploads() {
+                if report.removed_files > 0 {
+                    if let Some(facts) = self.host_facts() {
+                        facts.record_uploads_cleaned(report.removed_files);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn ingest_sandbox_downloads(&self, source_origin: Option<&str>) {
+        if let Some(sandbox) = self.sandbox() {
+            if let Ok(new_downloads) = sandbox.ingest_downloads_dir(source_origin) {
+                if let Some(facts) = self.host_facts() {
+                    for rec in new_downloads {
+                        facts.record_download(rec);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Synchronizes the bound [`SessionSandbox`] against the browser-process authoritative main-frame
+    /// origin (wiping `uploads/` on any cross-origin transition) and ingests any newly completed
+    /// sandbox downloads (deleting dangerous executables and recording SHA-256 for safe files).
+    pub(crate) async fn sync_origin_and_cleanup_uploads(
+        &self,
+    ) -> Result<(Option<String>, bool), BotBrowserError> {
+        let auth_url = self.bridge.authoritative_main_frame_url().await?;
+        let origin = if auth_url.trim().eq_ignore_ascii_case("about:blank") {
+            "about:blank".to_string()
+        } else {
+            NormalizedOrigin::parse(&auth_url)?.as_str().to_string()
+        };
+        let mut origin_changed = false;
+        if let Some(sandbox) = self.sandbox() {
+            let report = sandbox.on_origin_changed(&origin)?;
+            origin_changed = report.origin_changed;
+            if report.removed_files > 0 {
+                if let Some(facts) = self.host_facts() {
+                    facts.record_uploads_cleaned(report.removed_files);
+                }
+            }
+            self.ingest_sandbox_downloads(Some(&origin));
+        }
+        Ok((Some(origin), origin_changed))
+    }
+
+    /// Re-verifies the browser-process authoritative main-frame URL after any action capable of
+    /// triggering navigation or cross-origin transitions (`click_locator`, `go_back`, `go_forward`,
+    /// `reload`, `browser_click`, `human_assist_click`).
+    ///
+    /// If the landed URL violates `OriginPolicyConfig`, resolves to a non-public/SSRF IP on a real
+    /// transport, or lands on an unapproved origin, this immediately resets the tab to
+    /// `about:blank`, wipes sandbox `uploads/`, records the violation in [`HostFactsCollector`],
+    /// and returns the policy error (Fail-Closed).
+    pub(crate) async fn enforce_post_action_origin_policy(
+        &self,
+        action: &str,
+    ) -> Result<(Option<String>, bool), BotBrowserError> {
+        let is_real_transport = self.bridge.transport().is_real_browser_transport();
+        let auth_url = match self.bridge.authoritative_main_frame_url().await {
+            Ok(url) => url,
+            Err(origin_err) => {
+                if is_real_transport {
+                    let _ = self.bridge.navigate_about_blank().await;
+                    self.clear_sandbox_uploads_and_record();
+                    let deny = BotBrowserError::OriginDenied {
+                        code: "authoritative_origin_unavailable".to_string(),
+                        reason: format!(
+                            "unable to verify authoritative main-frame URL after {action}: {origin_err}"
+                        ),
+                    };
+                    self.record_post_action_block_if_facts("about:blank", action, &deny);
+                    if let Some(facts) = self.host_facts() {
+                        facts.update_current_page(
+                            "about:blank",
+                            Some("about:blank".to_string()),
+                            "",
+                        );
+                    }
+                    return Err(deny);
+                }
+                return Ok((None, false));
+            }
+        };
+
+        let trimmed = auth_url.trim();
+        if !trimmed.eq_ignore_ascii_case("about:blank") {
+            let policy_opt = self.origin_policy();
+            let check_res: Result<String, BotBrowserError> =
+                match self.validate_and_canonicalize_target_url(trimmed) {
+                    Ok((canon, _)) => {
+                        if is_real_transport {
+                            match validate_navigation_dns_ips(&canon, policy_opt.as_ref()).await {
+                                Ok(()) => Ok(canon),
+                                Err(dns_err) => Err(dns_err),
+                            }
+                        } else {
+                            Ok(canon)
+                        }
+                    }
+                    Err(err) => Err(err),
+                };
+
+            if let Err(err) = check_res {
+                let _ = self.bridge.navigate_about_blank().await;
+                self.clear_sandbox_uploads_and_record();
+                if let Some(sandbox) = self.sandbox() {
+                    let _ = sandbox.on_origin_changed("about:blank");
+                }
+                self.record_post_action_block_if_facts(trimmed, action, &err);
+                if let Some(facts) = self.host_facts() {
+                    facts.update_current_page("about:blank", Some("about:blank".to_string()), "");
+                }
+                return Err(err);
+            }
+        }
+
+        let origin = if trimmed.eq_ignore_ascii_case("about:blank") {
+            "about:blank".to_string()
+        } else {
+            match NormalizedOrigin::parse(trimmed) {
+                Ok(o) => o.as_str().to_string(),
+                Err(parse_err) => {
+                    let _ = self.bridge.navigate_about_blank().await;
+                    self.clear_sandbox_uploads_and_record();
+                    let deny = BotBrowserError::OriginDenied {
+                        code: "invalid_final_origin".to_string(),
+                        reason: format!(
+                            "unparseable authoritative URL '{trimmed}' after {action}: {parse_err}"
+                        ),
+                    };
+                    self.record_post_action_block_if_facts(trimmed, action, &deny);
+                    if let Some(facts) = self.host_facts() {
+                        facts.update_current_page(
+                            "about:blank",
+                            Some("about:blank".to_string()),
+                            "",
+                        );
+                    }
+                    return Err(deny);
+                }
+            }
+        };
+
+        let mut origin_changed = false;
+        if let Some(sandbox) = self.sandbox() {
+            let report = sandbox.on_origin_changed(&origin)?;
+            origin_changed = report.origin_changed;
+            if report.removed_files > 0 {
+                if let Some(facts) = self.host_facts() {
+                    facts.record_uploads_cleaned(report.removed_files);
+                }
+            }
+            self.ingest_sandbox_downloads(Some(&origin));
+        }
+
+        if let Some(facts) = self.host_facts() {
+            let previous_origin = facts.snapshot().current_origin;
+            if origin_changed || previous_origin.as_deref() != Some(origin.as_str()) {
+                facts.record_origin_observation(action, &origin, trimmed);
+            }
+        }
+
+        Ok((Some(origin), origin_changed))
     }
 
     pub fn bridge(&self) -> &Arc<CdpBridge> {
@@ -851,44 +1210,103 @@ impl BrowserSessionBackend for CdpBrowserBackend {
 
     async fn navigate(&self, url: &str) -> Result<NavigationResult, BotBrowserError> {
         let started = Instant::now();
-        let origin = match validate_navigation_url(url) {
-            Ok(o) => o,
+        let (canonical_url, origin_opt) = match self.validate_and_canonicalize_target_url(url) {
+            Ok(pair) => pair,
             Err(e) => {
+                self.record_blocked_if_facts(url, &e);
                 self.record_op("navigate", url, started, false, Some(e.to_string()));
                 return Err(e);
             }
         };
 
-        if let Err(e) = self.bridge.navigate(url).await {
-            self.record_op("navigate", url, started, false, Some(e.to_string()));
+        if self.bridge.transport().is_real_browser_transport()
+            && !canonical_url.eq_ignore_ascii_case("about:blank")
+        {
+            let policy_opt = self.origin_policy();
+            if let Err(e) =
+                validate_navigation_dns_ips(&canonical_url, policy_opt.as_ref()).await
+            {
+                self.record_blocked_if_facts(&canonical_url, &e);
+                self.record_op("navigate", &canonical_url, started, false, Some(e.to_string()));
+                return Err(e);
+            }
+        }
+
+        // Ensure Chrome CDP fallback transports direct downloads into the isolated sandbox
+        // directory before any navigation can trigger a download.
+        if self.sandbox().is_some() && !self.sandbox_download_configured.load(Ordering::Acquire) {
+            let _ = self.configure_sandbox_download_dir().await;
+        }
+
+        let nav_res = if canonical_url.eq_ignore_ascii_case("about:blank") {
+            self.bridge.navigate_about_blank().await
+        } else if let Some(policy) = self.origin_policy() {
+            let allows = self.session_allowed_origins();
+            self.bridge
+                .navigate_with_policy(&canonical_url, &policy, &allows)
+                .await
+        } else {
+            self.bridge.navigate(&canonical_url).await
+        };
+        if let Err(e) = nav_res {
+            if matches!(
+                e,
+                BotBrowserError::OriginDenied { .. } | BotBrowserError::OriginApprovalRequired { .. }
+            ) {
+                self.clear_sandbox_uploads_and_record();
+                self.record_blocked_if_facts(&canonical_url, &e);
+            }
+            self.record_op("navigate", &canonical_url, started, false, Some(e.to_string()));
             return Err(e);
         }
 
         self.wait_for_document_settled().await;
 
-        let info_res = self
-            .bridge
-            .evaluate_script(
-                "JSON.stringify({ url: String(window.location.href || ''), title: String(document.title || '') })",
-            )
-            .await;
-
-        let (final_url, title) = match info_res {
-            Ok(val) => match parse_eval_json::<PageUrlTitle>(&val, "navigate_info") {
-                Ok(parsed) => {
-                    let final_u = if parsed.url.trim().is_empty() {
-                        url.to_string()
-                    } else {
-                        parsed.url
-                    };
-                    (final_u, parsed.title)
+        // Fail-Closed authoritative main-frame URL inspection via browser-process `Page.getFrameTree`
+        // (never trusts spoofable webpage `JSON.stringify`, and never falls back to requested `url`).
+        let final_url = match self.bridge.authoritative_main_frame_url().await {
+            Ok(authoritative) => authoritative,
+            Err(origin_err) => {
+                let _ = self.bridge.navigate_about_blank().await;
+                if let Some(sandbox) = self.sandbox() {
+                    if let Ok(report) = sandbox.clear_uploads() {
+                        if let Some(facts) = self.host_facts() {
+                            facts.record_uploads_cleaned(report.removed_files);
+                        }
+                    }
                 }
-                Err(_) => (url.to_string(), String::new()),
-            },
-            Err(_) => (url.to_string(), String::new()),
+                let deny = BotBrowserError::OriginDenied {
+                    code: "authoritative_origin_unavailable".to_string(),
+                    reason: format!(
+                        "unable to verify authoritative main-frame URL after navigation: {origin_err}"
+                    ),
+                };
+                self.record_blocked_if_facts(&canonical_url, &deny);
+                self.record_op("navigate", &canonical_url, started, false, Some(deny.to_string()));
+                return Err(deny);
+            }
+        };
+
+        let title = match self
+            .bridge
+            .evaluate_script("String(document.title || '')")
+            .await
+        {
+            Ok(val) => extract_eval_value(&val)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            Err(_) => String::new(),
         };
 
         if final_url.starts_with("chrome-error://") {
+            if let Some(sandbox) = self.sandbox() {
+                if let Ok(report) = sandbox.clear_uploads() {
+                    if let Some(facts) = self.host_facts() {
+                        facts.record_uploads_cleaned(report.removed_files);
+                    }
+                }
+            }
             let err = BotBrowserError::Cdp(format!(
                 "navigation failed: landed on browser error page ({final_url})"
             ));
@@ -896,9 +1314,77 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             return Err(err);
         }
 
-        let final_origin = NormalizedOrigin::parse(&final_url)
-            .map(|o| o.as_str().to_string())
-            .unwrap_or_else(|_| origin.as_str().to_string());
+        // Secondary post-redirect origin verification prevents allowlisted open-redirect escapes
+        // and post-redirect DNS rebinding to private/loopback/metadata IPs.
+        if !final_url.trim().eq_ignore_ascii_case("about:blank") {
+            let post_check: Result<(), BotBrowserError> =
+                match self.validate_and_canonicalize_target_url(&final_url) {
+                    Ok((final_canon, _)) => {
+                        if self.bridge.transport().is_real_browser_transport() {
+                            let policy_opt = self.origin_policy();
+                            validate_navigation_dns_ips(&final_canon, policy_opt.as_ref()).await
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Err(err) => Err(err),
+                };
+            if let Err(err) = post_check {
+                let _ = self.bridge.navigate_about_blank().await;
+                self.clear_sandbox_uploads_and_record();
+                self.record_blocked_if_facts(&final_url, &err);
+                self.record_op("navigate", &final_url, started, false, Some(err.to_string()));
+                return Err(err);
+            }
+        }
+
+        let final_origin = if final_url.trim().eq_ignore_ascii_case("about:blank") {
+            "about:blank".to_string()
+        } else {
+            match NormalizedOrigin::parse(&final_url) {
+                Ok(o) => o.as_str().to_string(),
+                Err(parse_err) => {
+                    let _ = self.bridge.navigate_about_blank().await;
+                    if let Some(sandbox) = self.sandbox() {
+                        if let Ok(report) = sandbox.clear_uploads() {
+                            if let Some(facts) = self.host_facts() {
+                                facts.record_uploads_cleaned(report.removed_files);
+                            }
+                        }
+                    }
+                    let deny = BotBrowserError::OriginDenied {
+                        code: "invalid_final_origin".to_string(),
+                        reason: format!(
+                            "unparseable authoritative final URL '{final_url}': {parse_err}"
+                        ),
+                    };
+                    self.record_blocked_if_facts(&final_url, &deny);
+                    self.record_op("navigate", &final_url, started, false, Some(deny.to_string()));
+                    return Err(deny);
+                }
+            }
+        };
+        let _ = origin_opt;
+
+        if let Some(sandbox) = self.sandbox() {
+            if let Ok(report) = sandbox.on_origin_changed(&final_origin) {
+                if report.removed_files > 0 {
+                    if let Some(facts) = self.host_facts() {
+                        facts.record_uploads_cleaned(report.removed_files);
+                    }
+                }
+            }
+            self.ingest_sandbox_downloads(Some(&final_origin));
+        }
+        if let Some(facts) = self.host_facts() {
+            facts.record_navigation_observation(
+                "navigate",
+                &final_origin,
+                &final_url,
+                Some(&title),
+            );
+        }
+
         let duration_ms = self.record_op("navigate", &final_url, started, true, None);
         Ok(NavigationResult {
             url: final_url,
@@ -911,11 +1397,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
 
     async fn go_back(&self) -> Result<(), BotBrowserError> {
         let started = Instant::now();
-        let res = match self
-            .bridge
-            .send_guarded_command("Page.getNavigationHistory", json!({}))
-            .await
-        {
+        let res = match self.bridge.get_navigation_history().await {
             Ok(hist) => {
                 let current_idx = hist
                     .get("currentIndex")
@@ -930,10 +1412,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                         .and_then(|v| v.as_i64())
                     {
                         self.bridge
-                            .send_guarded_command(
-                                "Page.navigateToHistoryEntry",
-                                json!({ "entryId": entry_id }),
-                            )
+                            .navigate_to_history_entry(entry_id)
                             .await
                             .map(|_| ())
                     } else {
@@ -960,6 +1439,15 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                 .map(|_| ()),
             Err(e) => Err(e),
         };
+        let res = match res {
+            Ok(()) => {
+                self.wait_for_document_settled().await;
+                self.enforce_post_action_origin_policy("go_back")
+                    .await
+                    .map(|_| ())
+            }
+            Err(e) => Err(e),
+        };
         self.record_op(
             "go_back",
             "history.back",
@@ -972,11 +1460,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
 
     async fn go_forward(&self) -> Result<(), BotBrowserError> {
         let started = Instant::now();
-        let res = match self
-            .bridge
-            .send_guarded_command("Page.getNavigationHistory", json!({}))
-            .await
-        {
+        let res = match self.bridge.get_navigation_history().await {
             Ok(hist) => {
                 let current_idx = hist
                     .get("currentIndex")
@@ -991,10 +1475,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                         .and_then(|v| v.as_i64())
                     {
                         self.bridge
-                            .send_guarded_command(
-                                "Page.navigateToHistoryEntry",
-                                json!({ "entryId": entry_id }),
-                            )
+                            .navigate_to_history_entry(entry_id)
                             .await
                             .map(|_| ())
                     } else {
@@ -1016,6 +1497,15 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                 .map(|_| ()),
             Err(e) => Err(e),
         };
+        let res = match res {
+            Ok(()) => {
+                self.wait_for_document_settled().await;
+                self.enforce_post_action_origin_policy("go_forward")
+                    .await
+                    .map(|_| ())
+            }
+            Err(e) => Err(e),
+        };
         self.record_op(
             "go_forward",
             "history.forward",
@@ -1028,14 +1518,15 @@ impl BrowserSessionBackend for CdpBrowserBackend {
 
     async fn reload(&self) -> Result<(), BotBrowserError> {
         let started = Instant::now();
-        let res = self
-            .bridge
-            .send_guarded_command("Page.reload", json!({ "ignoreCache": false }))
-            .await
-            .map(|_| ());
-        if res.is_ok() {
-            self.wait_for_document_settled().await;
-        }
+        let res = match self.bridge.reload_page(false).await.map(|_| ()) {
+            Ok(()) => {
+                self.wait_for_document_settled().await;
+                self.enforce_post_action_origin_policy("reload")
+                    .await
+                    .map(|_| ())
+            }
+            Err(e) => Err(e),
+        };
         self.record_op(
             "reload",
             "reload",
@@ -1047,6 +1538,9 @@ impl BrowserSessionBackend for CdpBrowserBackend {
     }
 
     async fn current_url(&self) -> Result<String, BotBrowserError> {
+        if let Ok(auth_url) = self.bridge.authoritative_main_frame_url().await {
+            return Ok(auth_url);
+        }
         let res = self
             .bridge
             .evaluate_script("String(window.location.href || '')")
@@ -1072,7 +1566,15 @@ impl BrowserSessionBackend for CdpBrowserBackend {
 
     async fn snapshot_dom(&self) -> Result<BrowserSnapshot, BotBrowserError> {
         let started = Instant::now();
-        let res = self.bridge.capture_redacted_snapshot(None).await;
+        let mut res = self.bridge.capture_redacted_snapshot(None).await;
+        if let Ok(ref mut snapshot) = res {
+            if let Ok(auth_url) = self.bridge.authoritative_main_frame_url().await {
+                if !auth_url.trim().is_empty() {
+                    snapshot.url = auth_url;
+                }
+            }
+            let _ = self.sync_origin_and_cleanup_uploads().await;
+        }
         self.record_op(
             "snapshot_dom",
             "snapshot_dom",
@@ -1100,6 +1602,20 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                 Err(err)
             }
         }
+    }
+
+    async fn eval_observer_js(&self, script: &str) -> Result<Value, BotBrowserError> {
+        let raw = self.bridge.evaluate_in_observer_world(script).await?;
+        check_eval_exception(&raw, "eval_observer_js")?;
+        Ok(extract_eval_value(&raw).cloned().unwrap_or(Value::Null))
+    }
+
+    fn host_observer_events_since(
+        &self,
+        since_seq: u64,
+        limit: usize,
+    ) -> Vec<BrowserTransientEvent> {
+        self.bridge.host_observer_events_since(since_seq, limit)
     }
 
     async fn click_locator(
@@ -1191,6 +1707,14 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         };
 
         if let Err(e) = click_res {
+            self.record_op("click_locator", &label, started, false, Some(e.to_string()));
+            return Err(e);
+        }
+
+        // Clicks can trigger link/JS cross-origin navigation; re-check Origin Policy and
+        // synchronize authoritative origin so forbidden transitions reset to `about:blank`
+        // and staged `uploads/` files are wiped immediately on cross-origin transitions.
+        if let Err(e) = self.enforce_post_action_origin_policy("click_locator").await {
             self.record_op("click_locator", &label, started, false, Some(e.to_string()));
             return Err(e);
         }
@@ -1546,6 +2070,160 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         }
     }
 
+    async fn upload_sandboxed_files(
+        &self,
+        locator: &SemanticLocator,
+        verified_paths: &[PathBuf],
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let label = locator.display_label();
+
+        // Fail-Closed: refuse any file upload unless a SessionSandbox is bound to this backend.
+        let Some(sandbox) = self.sandbox() else {
+            let err = BotBrowserError::Sandbox(
+                "refusing file upload: no SessionSandbox is bound to this backend".to_string(),
+            );
+            self.record_op(
+                "upload_sandboxed_files",
+                &label,
+                started,
+                false,
+                Some(err.to_string()),
+            );
+            return Err(err);
+        };
+
+        // Fail-Closed pre-upload authoritative origin verification: detect any click/JS/history
+        // cross-origin transition and wipe `uploads/` immediately before sending files.
+        match self.sync_origin_and_cleanup_uploads().await {
+            Ok((_, true)) => {
+                let err = BotBrowserError::Sandbox(
+                    "refusing file upload: cross-origin transition detected before upload; sandbox uploads/ cleared"
+                        .to_string(),
+                );
+                self.record_op(
+                    "upload_sandboxed_files",
+                    &label,
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+            Ok((_, false)) => {}
+            Err(origin_err) => {
+                if let Ok(report) = sandbox.clear_uploads() {
+                    if let Some(facts) = self.host_facts() {
+                        facts.record_uploads_cleaned(report.removed_files);
+                    }
+                }
+                let err = BotBrowserError::Sandbox(format!(
+                    "refusing file upload: unable to verify authoritative page origin before upload ({origin_err})"
+                ));
+                self.record_op(
+                    "upload_sandboxed_files",
+                    &label,
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+        }
+
+        // Verify every path is physically contained inside `sandbox.uploads_dir()` (flat non-symlink leaf).
+        let canonical_paths = match verify_sandboxed_upload_paths(&sandbox, verified_paths) {
+            Ok(paths) => paths,
+            Err(err) => {
+                self.record_op(
+                    "upload_sandboxed_files",
+                    &label,
+                    started,
+                    false,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+        };
+
+        let (matched_strategy, selector) = match self.resolve_locator_internal(locator, true, false).await {
+            Ok(resolved) => {
+                if let Some(ref tag) = resolved.tag {
+                    if !tag.eq_ignore_ascii_case("input") {
+                        let err = BotBrowserError::PermissionDenied(format!(
+                            "upload target ({label}) resolved to <{tag}>, expected <input type=\"file\">"
+                        ));
+                        self.record_op(
+                            "upload_sandboxed_files",
+                            &label,
+                            started,
+                            false,
+                            Some(err.to_string()),
+                        );
+                        return Err(err);
+                    }
+                }
+                let sel = resolved
+                    .selector
+                    .or_else(|| locator.css_selector.clone())
+                    .ok_or_else(|| BotBrowserError::LocatorNotFound(label.clone()))?;
+                (resolved.strategy, sel)
+            }
+            Err(err) => {
+                if let Some(css) = locator
+                    .css_selector
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    (Some("css_selector".to_string()), css.to_string())
+                } else {
+                    self.record_op(
+                        "upload_sandboxed_files",
+                        &label,
+                        started,
+                        false,
+                        Some(err.to_string()),
+                    );
+                    return Err(err);
+                }
+            }
+        };
+
+        if let Err(err) = self
+            .bridge
+            .upload_sandboxed_files(&sandbox, &selector, &canonical_paths)
+            .await
+        {
+            self.record_op(
+                "upload_sandboxed_files",
+                &label,
+                started,
+                false,
+                Some(err.to_string()),
+            );
+            return Err(err);
+        }
+
+        let duration_ms = self.record_op(
+            "upload_sandboxed_files",
+            &label,
+            started,
+            true,
+            Some(format!("files={}", canonical_paths.len())),
+        );
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "upload_sandboxed_files".to_string(),
+            duration_ms,
+            matched_strategy,
+            matched_selector: Some(selector),
+            x: None,
+            y: None,
+            extracted_text: None,
+        })
+    }
+
     async fn extract_text_locator(
         &self,
         locator: &SemanticLocator,
@@ -1817,6 +2495,11 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         if let Some(ref mut lc) = lifecycle {
             match lc {
                 BackendLifecycle::Chrome { child } => {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        self.bridge.close_transport(),
+                    )
+                    .await;
                     if let Some(mut proc_child) = child.take() {
                         let _ = proc_child.start_kill();
                         let _ =
@@ -1830,19 +2513,13 @@ impl BrowserSessionBackend for CdpBrowserBackend {
 }
 
 #[derive(Deserialize)]
-struct PageUrlTitle {
-    #[serde(default)]
-    url: String,
-    #[serde(default)]
-    title: String,
-}
-
-#[derive(Deserialize)]
 struct ResolvedLocatorPayload {
     #[serde(default)]
     found: bool,
     #[serde(default)]
     strategy: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
     #[serde(default)]
     is_sensitive: bool,
     #[serde(default)]
@@ -2461,15 +3138,384 @@ pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<OffscreenFrameBuffer, BotB
     })
 }
 
-fn validate_navigation_url(url: &str) -> Result<NormalizedOrigin, BotBrowserError> {
-    let origin = NormalizedOrigin::parse(url)?;
-    let host = origin.host();
-    if host == "169.254.169.254" || host == "metadata.google.internal" {
+pub const fn origin_deny_code_str(code: browser_policy::OriginDenyCode) -> &'static str {
+    match code {
+        browser_policy::OriginDenyCode::InvalidSchemeOrCredentials => {
+            "invalid_scheme_or_credentials"
+        }
+        browser_policy::OriginDenyCode::PrivateOrMetadataNetwork => "private_or_metadata_network",
+        browser_policy::OriginDenyCode::ExtensionOrigin => "extension_origin",
+        browser_policy::OriginDenyCode::ExplicitBlocklist => "explicit_blocklist",
+        browser_policy::OriginDenyCode::LoopbackDisabled => "loopback_disabled",
+    }
+}
+
+/// Canonicalizes a navigation URL using WHATWG/UTS #46 parsing (`url::Url::parse`) to
+/// eliminate parser differentials between policy evaluation and Chromium/CEF navigation.
+///
+/// Rejects empty URLs, ASCII control characters, extension schemes, non-`http(s)` schemes (except
+/// `about:blank`), and embedded `user:pass@` credentials.
+pub fn canonicalize_navigation_url(raw_url: &str) -> Result<String, BotBrowserError> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err(BotBrowserError::OriginDenied {
+            code: origin_deny_code_str(browser_policy::OriginDenyCode::InvalidSchemeOrCredentials)
+                .to_string(),
+            reason: "empty navigation URL".to_string(),
+        });
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok("about:blank".to_string());
+    }
+    if browser_policy::extension_origin(trimmed) {
+        return Err(BotBrowserError::OriginDenied {
+            code: origin_deny_code_str(browser_policy::OriginDenyCode::ExtensionOrigin).to_string(),
+            reason: browser_policy::extension_page_refusal(trimmed),
+        });
+    }
+    if trimmed.chars().any(|c| c.is_ascii_control()) {
+        return Err(BotBrowserError::OriginDenied {
+            code: origin_deny_code_str(browser_policy::OriginDenyCode::InvalidSchemeOrCredentials)
+                .to_string(),
+            reason: "navigation URL must not contain ASCII control characters".to_string(),
+        });
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|err| BotBrowserError::OriginDenied {
+        code: origin_deny_code_str(browser_policy::OriginDenyCode::InvalidSchemeOrCredentials)
+            .to_string(),
+        reason: format!("invalid navigation URL: {err}"),
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(BotBrowserError::OriginDenied {
+            code: origin_deny_code_str(browser_policy::OriginDenyCode::InvalidSchemeOrCredentials)
+                .to_string(),
+            reason: format!("unsupported navigation scheme '{}'", parsed.scheme()),
+        });
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(BotBrowserError::OriginDenied {
+            code: origin_deny_code_str(browser_policy::OriginDenyCode::InvalidSchemeOrCredentials)
+                .to_string(),
+            reason: "embedded credentials in URL are prohibited".to_string(),
+        });
+    }
+    if parsed.host().is_none() {
+        return Err(BotBrowserError::OriginDenied {
+            code: origin_deny_code_str(browser_policy::OriginDenyCode::InvalidSchemeOrCredentials)
+                .to_string(),
+            reason: "navigation URL missing host".to_string(),
+        });
+    }
+    Ok(parsed.to_string())
+}
+
+fn evaluate_single_url_policy(
+    candidate: &str,
+    config: &browser_policy::OriginPolicyConfig,
+    session_allowed_origins: &[String],
+) -> Result<Option<NormalizedOrigin>, BotBrowserError> {
+    let trimmed = candidate.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok(None);
+    }
+
+    if browser_policy::extension_origin(trimmed) {
+        return Err(BotBrowserError::OriginDenied {
+            code: origin_deny_code_str(browser_policy::OriginDenyCode::ExtensionOrigin).to_string(),
+            reason: browser_policy::extension_page_refusal(trimmed),
+        });
+    }
+
+    if let Some(refusal) = browser_policy::frame_guard(trimmed, true, &[]) {
+        return Err(BotBrowserError::OriginDenied {
+            code: origin_deny_code_str(browser_policy::OriginDenyCode::InvalidSchemeOrCredentials)
+                .to_string(),
+            reason: refusal.agent_message(false).to_string(),
+        });
+    }
+
+    match browser_policy::evaluate_origin_policy(trimmed, config, session_allowed_origins) {
+        browser_policy::OriginDecision::Allow { .. } => {
+            let parsed = NormalizedOrigin::parse(trimmed)?;
+            Ok(Some(parsed))
+        }
+        browser_policy::OriginDecision::NeedsApproval {
+            origin,
+            host,
+            is_loopback,
+            display_warning,
+        } => Err(BotBrowserError::OriginApprovalRequired {
+            origin,
+            host,
+            is_loopback,
+            display_warning,
+        }),
+        browser_policy::OriginDecision::Deny { code, reason } => {
+            Err(BotBrowserError::OriginDenied {
+                code: origin_deny_code_str(code).to_string(),
+                reason,
+            })
+        }
+    }
+}
+
+/// Evaluates `url` (both raw input and WHATWG/UTS #46 canonical ASCII form) against
+/// `browser_policy::frame_guard` + `browser_policy::evaluate_origin_policy`, returning the
+/// stricter decision (`Deny > NeedsApproval > Allow`) to prevent parser-differential bypasses.
+///
+/// Returns `Ok(None)` for `about:blank`, `Ok(Some(origin))` for an explicitly allowed HTTP(S)
+/// target, `Err(BotBrowserError::OriginApprovalRequired { .. })` when user approval is required,
+/// or `Err(BotBrowserError::OriginDenied { .. })` when blocked by SSRF/policy/blocklist rules.
+pub fn evaluate_navigation_url_policy(
+    url: &str,
+    config: &browser_policy::OriginPolicyConfig,
+    session_allowed_origins: &[String],
+) -> Result<Option<NormalizedOrigin>, BotBrowserError> {
+    let trimmed = url.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok(None);
+    }
+
+    let raw_res = evaluate_single_url_policy(trimmed, config, session_allowed_origins);
+    let canonical_url = match canonicalize_navigation_url(trimmed) {
+        Ok(canon) => canon,
+        Err(canon_err) => {
+            // Prefer explicit raw policy deny (e.g., PrivateOrMetadataNetwork / ExplicitBlocklist)
+            // over generic URL parse rejection when both reject.
+            return match raw_res {
+                Err(raw_err @ BotBrowserError::OriginDenied { .. }) => Err(raw_err),
+                _ => Err(canon_err),
+            };
+        }
+    };
+    let canon_res = evaluate_single_url_policy(&canonical_url, config, session_allowed_origins);
+
+    // Combine raw and canonical decisions strictly: Deny > NeedsApproval > Allow.
+    match (raw_res, canon_res) {
+        (Err(e @ BotBrowserError::OriginDenied { .. }), _) => Err(e),
+        (_, Err(e @ BotBrowserError::OriginDenied { .. })) => Err(e),
+        (
+            Err(BotBrowserError::OriginApprovalRequired {
+                display_warning: raw_warn,
+                ..
+            }),
+            Err(BotBrowserError::OriginApprovalRequired {
+                origin,
+                host,
+                is_loopback,
+                display_warning: canon_warn,
+            }),
+        ) => Err(BotBrowserError::OriginApprovalRequired {
+            origin,
+            host,
+            is_loopback,
+            display_warning: raw_warn.or(canon_warn),
+        }),
+        (Err(e @ BotBrowserError::OriginApprovalRequired { .. }), Ok(_)) => Err(e),
+        (Ok(_), Err(e @ BotBrowserError::OriginApprovalRequired { .. })) => Err(e),
+        (Err(e), _) => Err(e),
+        (_, Err(e)) => Err(e),
+        (Ok(_), Ok(canon_origin)) => Ok(canon_origin),
+    }
+}
+
+/// Validates and canonicalizes `url` into the exact ASCII URL safe to dispatch to Chromium/CEF.
+///
+/// When `config` is `Some`, full origin policy (including `NeedsApproval` and allow/blocklists)
+/// is enforced. When `config` is `None`, default SSRF/private-network/loopback/fullwidth/extension
+/// hard blocks are still enforced while allowing public HTTP(S) destinations for backward
+/// compatibility.
+pub fn validate_and_canonicalize_navigation_url(
+    url: &str,
+    config: Option<&browser_policy::OriginPolicyConfig>,
+    session_allowed_origins: &[String],
+) -> Result<(String, Option<NormalizedOrigin>), BotBrowserError> {
+    let trimmed = url.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok(("about:blank".to_string(), None));
+    }
+
+    let policy_owned;
+    let (policy_ref, allows_ref, allow_approval_passthrough) = match config {
+        Some(cfg) => (cfg, session_allowed_origins, false),
+        None => {
+            policy_owned = browser_policy::OriginPolicyConfig::default();
+            (&policy_owned, &[][..], true)
+        }
+    };
+
+    let policy_outcome = evaluate_navigation_url_policy(trimmed, policy_ref, allows_ref);
+    let canonical_url = match canonicalize_navigation_url(trimmed) {
+        Ok(canon) => canon,
+        Err(canon_err) => {
+            return match policy_outcome {
+                Err(raw_err @ BotBrowserError::OriginDenied { .. }) => Err(raw_err),
+                _ => Err(canon_err),
+            };
+        }
+    };
+
+    match policy_outcome {
+        Ok(origin_opt) => Ok((canonical_url, origin_opt)),
+        Err(BotBrowserError::OriginApprovalRequired { origin, .. })
+            if allow_approval_passthrough =>
+        {
+            let parsed = NormalizedOrigin::parse(&origin)
+                .or_else(|_| NormalizedOrigin::parse(&canonical_url))?;
+            Ok((canonical_url, Some(parsed)))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Validates every IP address returned by DNS resolution for `host` against
+/// [`browser_policy::is_public_ip`] to block DNS rebinding and public-domain-to-private-IP SSRF
+/// (RFC 1918, CGNAT, cloud IMDS `169.254.169.254` / `fd00:ec2::254`, ULA, IPv4-mapped loopback,
+/// and unexpected loopback addresses).
+///
+/// Loopback IPs (`127.0.0.0/8` / `::1`) are permitted ONLY when BOTH:
+/// 1. `config` explicitly enables `allow_loopback_dev == true`, AND
+/// 2. `host` itself is a canonical loopback host (`localhost` / `*.localhost` / canonical loopback IP).
+/// Public hostnames (e.g. `127.0.0.1.nip.io` or rebinding attacker domains) resolving to loopback
+/// or private IPs are ALWAYS denied, even when `allow_loopback_dev == true` or allowlisted.
+pub fn validate_resolved_ips(
+    host: &str,
+    resolved_ips: &[std::net::IpAddr],
+    config: Option<&browser_policy::OriginPolicyConfig>,
+) -> Result<(), BotBrowserError> {
+    let trimmed_host = host.trim().trim_end_matches('.');
+    let allow_loopback_for_host = config.is_some_and(|c| c.allow_loopback_dev)
+        && is_canonical_loopback_hostname(trimmed_host);
+
+    for &ip in resolved_ips {
+        if browser_policy::is_public_ip(ip) {
+            continue;
+        }
+        let is_plain_loopback = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => v6.is_loopback(),
+        };
+        if allow_loopback_for_host && is_plain_loopback {
+            continue;
+        }
+        return Err(BotBrowserError::OriginDenied {
+            code: origin_deny_code_str(browser_policy::OriginDenyCode::PrivateOrMetadataNetwork)
+                .to_string(),
+            reason: format!(
+                "DNS resolution for host '{trimmed_host}' returned non-public IP '{ip}' (blocked against DNS rebinding / SSRF)."
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn is_canonical_loopback_hostname(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if host.len() > 10 && host.as_bytes()[host.len() - 10..].eq_ignore_ascii_case(b".localhost") {
+        return true;
+    }
+    browser_policy::is_strict_loopback_ip(host)
+}
+
+/// Asynchronously resolves non-literal DNS hostnames in `canonical_url` via
+/// [`tokio::net::lookup_host`] and verifies every resolved [`std::net::IpAddr`] with
+/// [`validate_resolved_ips`].
+///
+/// Offline / NXDOMAIN / DNS-timeout failures do not cause false denials (the browser engine will
+/// fail its own connection with `ERR_NAME_NOT_RESOLVED` and unit tests remain offline-safe);
+/// any host that *does* resolve to a private, loopback (for non-loopback domains), link-local/IMDS,
+/// or reserved IP is rejected immediately before navigation.
+pub async fn validate_navigation_dns_ips(
+    canonical_url: &str,
+    config: Option<&browser_policy::OriginPolicyConfig>,
+) -> Result<(), BotBrowserError> {
+    let trimmed = canonical_url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok(());
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return Ok(());
+    };
+    let domain = match parsed.host() {
+        Some(url::Host::Domain(d)) => d.to_string(),
+        _ => return Ok(()),
+    };
+    let port = parsed.port_or_known_default().unwrap_or(443);
+
+    let lookup = tokio::time::timeout(
+        Duration::from_millis(1500),
+        tokio::net::lookup_host((domain.as_str(), port)),
+    )
+    .await;
+
+    let Ok(Ok(addrs)) = lookup else {
+        return Ok(());
+    };
+    let ips: Vec<std::net::IpAddr> = addrs.map(|sa| sa.ip()).collect();
+    if ips.is_empty() {
+        return Ok(());
+    }
+    validate_resolved_ips(&domain, &ips, config)
+}
+
+/// Validates an HTTP(S) navigation URL against an explicit [`browser_policy::OriginPolicyConfig`]
+/// and session allowlist, returning its canonical [`NormalizedOrigin`].
+pub fn validate_navigation_url_with_policy(
+    url: &str,
+    config: &browser_policy::OriginPolicyConfig,
+    session_allowed_origins: &[String],
+) -> Result<NormalizedOrigin, BotBrowserError> {
+    match evaluate_navigation_url_policy(url, config, session_allowed_origins)? {
+        Some(origin) => Ok(origin),
+        None => Err(BotBrowserError::InvalidOrigin(
+            "about:blank does not have an HTTP(S) origin".to_string(),
+        )),
+    }
+}
+
+/// Backward-compatible navigation URL validator that unconditionally enforces
+/// [`browser_policy::allowed_destination`], [`browser_policy::frame_guard`], and
+/// [`browser_policy::is_public_http_url`] (via [`browser_policy::evaluate_origin_policy`]) to
+/// block SSRF, private networks, metadata services, obfuscated/fullwidth IPs, loopback (unless
+/// explicitly opted into via policy), extensions, and embedded credentials.
+pub fn validate_navigation_url(url: &str) -> Result<NormalizedOrigin, BotBrowserError> {
+    let trimmed = url.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
         return Err(BotBrowserError::InvalidOrigin(
-            "blocked cloud metadata endpoint URL".to_string(),
+            "about:blank does not have an HTTP(S) origin".to_string(),
         ));
     }
-    Ok(origin)
+    match validate_and_canonicalize_navigation_url(trimmed, None, &[])? {
+        (_, Some(origin)) => Ok(origin),
+        (_, None) => Err(BotBrowserError::InvalidOrigin(
+            "about:blank does not have an HTTP(S) origin".to_string(),
+        )),
+    }
+}
+
+fn build_chrome_launch_args(config: &ChromeLaunchConfig) -> Vec<String> {
+    let mut args = vec![
+        "--remote-debugging-port=0".to_string(),
+        format!("--user-data-dir={}", config.user_data_dir.display()),
+        "--window-size=1280,800".to_string(),
+        "--lang=zh-CN".to_string(),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+        "--disable-background-networking".to_string(),
+        "--disable-sync".to_string(),
+        "--mute-audio".to_string(),
+    ];
+    if config.headless {
+        args.push("--headless=new".to_string());
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::var("BOT_BROWSER_CHROME_NO_SANDBOX").as_deref() == Ok("1") {
+        args.push("--no-sandbox".to_string());
+    }
+    args.extend(config.extra_args.iter().cloned());
+    args
 }
 
 pub(crate) async fn spawn_chrome_cdp_process(
@@ -2495,26 +3541,7 @@ pub(crate) async fn spawn_chrome_cdp_process(
     let _ = std::fs::remove_file(&active_port_file);
 
     let mut cmd = Command::new(&binary);
-    cmd.arg("--remote-debugging-port=0")
-        .arg(format!("--user-data-dir={}", config.user_data_dir.display()))
-        .arg("--window-size=1280,800")
-        .arg("--lang=zh-CN")
-        .arg("--disable-blink-features=AutomationControlled")
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--disable-background-networking")
-        .arg("--disable-sync")
-        .arg("--mute-audio");
-    if config.headless {
-        cmd.arg("--headless=new");
-    }
-    #[cfg(target_os = "linux")]
-    if std::env::var("BOT_BROWSER_CHROME_NO_SANDBOX").as_deref() == Ok("1") {
-        cmd.arg("--no-sandbox");
-    }
-    for arg in &config.extra_args {
-        cmd.arg(arg);
-    }
+    cmd.args(build_chrome_launch_args(config));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -2987,11 +4014,18 @@ mod native_viewport_tests {
             .expect("Runtime.evaluate must succeed via HostMsg::CdpCall");
         assert!(eval.get("result").is_some());
 
-        // 3. DOM.getDocument with pierce: true has `pierce` stripped so browser_policy::check_cdp passes!
-        let dom = bridge
+        // 3. DOM.getDocument with pierce: true must be hard-rejected by browser_policy::check_cdp,
+        //    while non-piercing DOM.getDocument passes cleanly!
+        let pierce_err = bridge
             .send_guarded_command("DOM.getDocument", json!({ "depth": 1, "pierce": true }))
             .await
-            .expect("DOM.getDocument must strip pierce: true and pass browser_policy");
+            .expect_err("DOM.getDocument with pierce: true must be hard-rejected");
+        assert!(matches!(pierce_err, BotBrowserError::PermissionDenied(_)));
+
+        let dom = bridge
+            .send_guarded_command("DOM.getDocument", json!({ "depth": 1 }))
+            .await
+            .expect("non-piercing DOM.getDocument must pass browser_policy");
         assert_eq!(dom["root"]["nodeId"], 1);
 
         // 4. Page.captureScreenshot falls back to live BGRA surface when CDP returns transient error!
@@ -3168,16 +4202,22 @@ mod native_viewport_tests {
         assert_eq!(tab_b_state.viewport_pt, (440.0, 820.0));
         assert_eq!(tab_b_state.scale, 2.0);
 
-        // 3. `Emulation.setDeviceMetricsOverride(1280, 800)` on a UI-attached desktop tab must NOT
-        //    shrink/letterbox the pane back into a floating window.
+        // 3. Raw `Emulation.setDeviceMetricsOverride` via generic `send_command` is strictly
+        //    rejected by the 22-method policy allowlist, and the host-controlled `host_set_viewport`
+        //    on a UI-attached desktop tab must NOT shrink/letterbox the pane back to 1280x800.
         let transport_b = Arc::new(CefEngineCdpTransport::new(Arc::clone(&host), tab_b));
-        let _ = transport_b
+        let denied = transport_b
             .send_command(
                 "Emulation.setDeviceMetricsOverride",
                 json!({ "width": 1280, "height": 800, "deviceScaleFactor": 1.0, "mobile": false }),
             )
             .await
-            .expect("device metrics override should succeed as guarded no-op");
+            .expect_err("generic send_command must reject non-allowlisted Emulation.setDeviceMetricsOverride");
+        assert!(matches!(denied, BotBrowserError::PermissionDenied(_)));
+        transport_b
+            .host_set_viewport(1280, 800, 1.0)
+            .await
+            .expect("host_set_viewport should succeed as guarded no-op on UI-attached tab");
         assert_eq!(
             host.tab(tab_b).unwrap().viewport_pt,
             (440.0, 820.0),
@@ -3321,6 +4361,20 @@ mod native_viewport_tests {
         assert!(resolve_js.contains("window.__fabushiSnapshot"), "resolver must lookup ref_id map first");
         assert!(resolve_js.contains("isInActiveOverlay"), "resolver must prefer active overlay candidates");
         assert!(resolve_js.contains("isInViewport"), "resolver must avoid unnecessary scrollIntoView");
+    }
+
+    #[test]
+    fn chrome_launch_args_do_not_include_automation_stealth_flags() {
+        let cfg = ChromeLaunchConfig::new("/tmp/bot-browser-test-profile");
+        let args = build_chrome_launch_args(&cfg);
+        assert!(args.iter().any(|a| a == "--remote-debugging-port=0"));
+        assert!(args.iter().any(|a| a == "--headless=new"));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("AutomationControlled") || a.contains("disable-blink-features")),
+            "Chrome launch args must never include anti-detection stealth flags: {args:?}"
+        );
     }
 }
 

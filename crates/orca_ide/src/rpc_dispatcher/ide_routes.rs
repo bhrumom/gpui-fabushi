@@ -857,11 +857,21 @@ pub(super) async fn dispatch_computer_namespace(
         "getAppState" | "get_app_state" => {
             let app = req_str(params, "app")?;
             let query = opt_str(params, "query").or_else(|| opt_str(params, "q"));
-            let nodes = handles.computer_use.get_app_state(app, query);
+            if let Some(raw_nodes) = params.get("nodes") {
+                let injected = flatten_ax_tree_value(raw_nodes);
+                if !injected.is_empty() {
+                    handles.computer_use.update_app_state(app, injected);
+                }
+            }
+            let report = handles.computer_use.query_app_state(app, query);
             Ok(json!({
-                "app": app,
+                "app": report.app,
                 "query": query,
-                "nodes": nodes,
+                "available": report.available,
+                "status": if report.available { "available" } else { "unavailable" },
+                "bridge_attached": report.bridge_attached,
+                "unavailable_reason": report.unavailable_reason,
+                "nodes": report.nodes,
             }))
         }
         "diffAppState" | "diff_app_state" => {

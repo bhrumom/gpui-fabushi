@@ -103,7 +103,10 @@ impl AuthWizardView {
             .local_store
             .cache_dir()
             .map(|p| p.to_path_buf())
-            .or_else(|| std::env::var_os("GPUI_TELEGRAM_CONFIG_DIR").map(PathBuf::from))
+            .or_else(|| {
+                fabushi_harness::brand::BrandEnvResolver::resolve("CONFIG_DIR")
+                    .map(|v| PathBuf::from(v.value))
+            })
             .unwrap_or_else(std::env::temp_dir);
         Self {
             client,

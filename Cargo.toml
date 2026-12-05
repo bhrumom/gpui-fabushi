@@ -32,6 +32,8 @@ members = [
     "crates/openbot_storage",
     "crates/openbot_runtime",
     "crates/opencode_core",
+    "crates/fabushi_harness",
+    "crates/fabushi_ui_specs",
     "crates/orca_core",
     "crates/orca_bots",
     "crates/orca_ide",
@@ -95,6 +97,9 @@ browser-policy = { path = "crates/browser-policy" }
 openbot_contracts = { path = "crates/openbot_contracts" }
 openbot_storage = { path = "crates/openbot_storage" }
 openbot_runtime = { path = "crates/openbot_runtime" }
+opencode_core = { path = "crates/opencode_core" }
+fabushi_harness = { path = "crates/fabushi_harness" }
+fabushi_ui_specs = { path = "crates/fabushi_ui_specs" }
 orca_core = { path = "crates/orca_core" }
 orca_bots = { path = "crates/orca_bots" }
 orca_ide = { path = "crates/orca_ide" }

@@ -1274,7 +1274,7 @@ fn render_design_styles_pins_and_handoff(
             ))
             .child(panel_action_btn(
                 "design-send-orca-bot-btn",
-                tr_str(lang, "发送到 Orca 机器人", "Send to Orca Bot"),
+                tr_str(lang, "发送到 Fabushi 智能体", "Send to Fabushi Agent"),
                 pal.success,
                 0xFFFFFF,
                 |this, cx| {

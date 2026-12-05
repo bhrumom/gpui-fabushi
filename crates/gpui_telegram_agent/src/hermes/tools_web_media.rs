@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bot_browser::backend::{
-    BrowserSessionBackend, CdpBrowserBackend, KeyEventKind, KeyInputEvent, PointerButton,
-    PointerEventKind, PointerInputEvent,
+    origin_deny_code_str, BrowserSessionBackend, CdpBrowserBackend, KeyEventKind, KeyInputEvent,
+    PointerButton, PointerEventKind, PointerInputEvent,
 };
 use bot_browser::cdp::{CdpBridge, LoginFormSelectors, WsCdpTransport};
 use bot_browser::observer::{
@@ -22,22 +22,27 @@ use bot_browser::orchestrator::{
 use bot_browser::script_app::ScriptAppMetadata;
 use bot_browser::types::{
     BotBrowserError, BrowserBackendKind, BrowserSnapshot, BrowserTransientEvent, NormalizedOrigin,
-    ReusePolicy, SemanticLocator,
+    ReusePolicy, SemanticLocator, TakeoverReason,
 };
-use gpui_telegram_media::{
-    compute_pcm_rms_level, decode_wav_pcm, encode_wav_i16, waveform_from_pcm_i16,
-    ThumbnailGenerator,
+use browser_policy::{
+    evaluate_origin_policy, is_local_or_loopback_host, is_public_http_url, is_public_ip,
+    validate_single_segment_filename, OriginDecision,
 };
+use gpui_telegram_media::{encode_wav_i16, waveform_from_pcm_i16, ThumbnailGenerator};
 
 use super::browser_session::{
     looks_like_secret_value, redact_snapshot_for_observation, redact_url_for_trace, AiTurnGuard,
-    BrowserAutomationSession, SessionBackendSource, StepGateInfo,
+    BrowserAutomationSession, OriginApprovalDecision, SessionBackendSource, StepGateInfo,
+};
+use super::browser_subagent::{
+    BrowserSubagentCallContext, BrowserSubagentRequest, BrowserSubagentStatus,
 };
 use super::security::scan_content_for_injection;
 use super::toolsets::{
     HermesInlineButton, HermesToolArtifact, HermesToolContext, HermesToolResult, HermesUiAction,
 };
 use super::trajectory::SecretRedactor;
+use super::HermesEvent;
 
 pub async fn execute_web_media_tool(
     name: &str,
@@ -48,17 +53,49 @@ pub async fn execute_web_media_tool(
         "web_search" => tool_web_search(args, ctx).await,
         "web_extract" => tool_web_extract(args, ctx).await,
         "browser_navigate" => tool_browser_navigate(args, ctx).await,
+        "browser_back" => {
+            let mut next = if args.is_object() { args } else { json!({}) };
+            if let Some(obj) = next.as_object_mut() {
+                obj.insert("action".to_string(), json!("back"));
+            }
+            let mut res = tool_browser_navigate(next, ctx).await;
+            res.tool_name = "browser_back".to_string();
+            res
+        }
+        "browser_reload" => {
+            let mut next = if args.is_object() { args } else { json!({}) };
+            if let Some(obj) = next.as_object_mut() {
+                obj.insert("action".to_string(), json!("reload"));
+            }
+            let mut res = tool_browser_navigate(next, ctx).await;
+            res.tool_name = "browser_reload".to_string();
+            res
+        }
         "browser_snapshot" => tool_browser_snapshot(args, ctx).await,
         "browser_click" => tool_browser_click(args, ctx).await,
         "browser_hover" => tool_browser_hover(args, ctx).await,
         "browser_type" => tool_browser_type(args, ctx).await,
         "browser_select_option" => tool_browser_select_option(args, ctx).await,
+        "browser_select" => {
+            let mut res = tool_browser_select_option(args, ctx).await;
+            res.tool_name = "browser_select".to_string();
+            res
+        }
         "browser_batch" => tool_browser_batch(args, ctx).await,
         "browser_evaluate" => tool_browser_evaluate(args, ctx).await,
         "browser_screenshot" => tool_browser_screenshot(args, ctx).await,
         "browser_press_key" => tool_browser_press_key(args, ctx).await,
         "browser_scroll" => tool_browser_scroll(args, ctx).await,
         "browser_wait_for" => tool_browser_wait_for(args, ctx).await,
+        "browser_wait" => {
+            let mut res = tool_browser_wait_for(args, ctx).await;
+            res.tool_name = "browser_wait".to_string();
+            res
+        }
+        "browser_upload_file" => tool_browser_upload_file(args, ctx).await,
+        "read_reference_file" => tool_read_reference_file(args, ctx).await,
+        "browser_subagent" => tool_browser_subagent(args, ctx).await,
+        "browser_subagent_close" => tool_browser_subagent_close(args, ctx).await,
         "browser_extract_text" => tool_browser_extract_text(args, ctx).await,
         "browser_request_takeover" => tool_browser_request_takeover(args, ctx).await,
         "browser_health" => tool_browser_health(args, ctx).await,
@@ -85,7 +122,7 @@ pub struct WebSearchResult {
     pub source: String,
 }
 
-async fn tool_web_search(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+async fn tool_web_search(args: Value, _ctx: &HermesToolContext) -> HermesToolResult {
     let Some(query) = args.get("query").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
         return HermesToolResult::err("web_search", "Missing required 'query' parameter");
     };
@@ -100,14 +137,24 @@ async fn tool_web_search(args: Value, ctx: &HermesToolContext) -> HermesToolResu
         .and_then(|v| v.as_u64())
         .unwrap_or(5)
         .clamp(1, 20) as usize;
-    let endpoint_override = args.get("endpoint_url").and_then(|v| v.as_str());
+    let endpoint_override = args
+        .get("endpoint_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(ep) = endpoint_override {
+        if let Err(err) = resolve_and_validate_public_http_url(ep).await {
+            return HermesToolResult::err("web_search", format!("Blocked unsafe endpoint_url: {err}"));
+        }
+    }
 
     let res = match provider.as_str() {
-        "tavily" => search_tavily(query, limit, endpoint_override, ctx).await,
-        "brave" => search_brave(query, limit, endpoint_override, ctx).await,
-        "perplexity" => search_perplexity(query, endpoint_override, ctx).await,
-        "searxng" => search_searxng(query, limit, endpoint_override, ctx).await,
-        "duckduckgo" | "ddg" => search_duckduckgo(query, limit, endpoint_override, ctx).await,
+        "tavily" => search_tavily(query, limit, endpoint_override).await,
+        "brave" => search_brave(query, limit, endpoint_override).await,
+        "perplexity" => search_perplexity(query, endpoint_override).await,
+        "searxng" => search_searxng(query, limit, endpoint_override).await,
+        "duckduckgo" | "ddg" => search_duckduckgo(query, limit, endpoint_override).await,
         other => Err(format!("Unsupported web_search provider '{other}'")),
     };
 
@@ -145,15 +192,14 @@ async fn search_tavily(
     query: &str,
     limit: usize,
     endpoint_override: Option<&str>,
-    ctx: &HermesToolContext,
 ) -> Result<Vec<WebSearchResult>, String> {
     let api_key = std::env::var("TAVILY_API_KEY")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "TAVILY_API_KEY is not configured".to_string())?;
     let url = endpoint_override.unwrap_or("https://api.tavily.com/search");
-    let resp = ctx
-        .http_client
+    let client = build_pinned_no_redirect_client_for_url(url).await?;
+    let resp = client
         .post(url)
         .json(&json!({
             "api_key": api_key,
@@ -164,6 +210,9 @@ async fn search_tavily(
         .send()
         .await
         .map_err(|e| format!("Tavily request failed: {e}"))?;
+    if resp.status().is_redirection() {
+        return Err(format!("Tavily endpoint attempted unexpected redirect ({})", resp.status()));
+    }
     if !resp.status().is_success() {
         return Err(format!("Tavily returned HTTP {}", resp.status()));
     }
@@ -189,7 +238,6 @@ async fn search_brave(
     query: &str,
     limit: usize,
     endpoint_override: Option<&str>,
-    ctx: &HermesToolContext,
 ) -> Result<Vec<WebSearchResult>, String> {
     let api_key = std::env::var("BRAVE_API_KEY")
         .ok()
@@ -197,14 +245,17 @@ async fn search_brave(
         .ok_or_else(|| "BRAVE_API_KEY is not configured".to_string())?;
     let base = endpoint_override.unwrap_or("https://api.search.brave.com/res/v1/web/search");
     let url = format!("{base}?q={}&count={limit}", percent_encode(query));
-    let resp = ctx
-        .http_client
+    let client = build_pinned_no_redirect_client_for_url(&url).await?;
+    let resp = client
         .get(&url)
         .header("X-Subscription-Token", api_key)
         .header("Accept", "application/json")
         .send()
         .await
         .map_err(|e| format!("Brave Search request failed: {e}"))?;
+    if resp.status().is_redirection() {
+        return Err(format!("Brave Search endpoint attempted unexpected redirect ({})", resp.status()));
+    }
     if !resp.status().is_success() {
         return Err(format!("Brave Search returned HTTP {}", resp.status()));
     }
@@ -233,15 +284,14 @@ async fn search_brave(
 async fn search_perplexity(
     query: &str,
     endpoint_override: Option<&str>,
-    ctx: &HermesToolContext,
 ) -> Result<Vec<WebSearchResult>, String> {
     let api_key = std::env::var("PERPLEXITY_API_KEY")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "PERPLEXITY_API_KEY is not configured".to_string())?;
     let url = endpoint_override.unwrap_or("https://api.perplexity.ai/chat/completions");
-    let resp = ctx
-        .http_client
+    let client = build_pinned_no_redirect_client_for_url(url).await?;
+    let resp = client
         .post(url)
         .bearer_auth(api_key)
         .json(&json!({
@@ -251,6 +301,9 @@ async fn search_perplexity(
         .send()
         .await
         .map_err(|e| format!("Perplexity request failed: {e}"))?;
+    if resp.status().is_redirection() {
+        return Err(format!("Perplexity endpoint attempted unexpected redirect ({})", resp.status()));
+    }
     if !resp.status().is_success() {
         return Err(format!("Perplexity returned HTTP {}", resp.status()));
     }
@@ -290,7 +343,6 @@ async fn search_searxng(
     query: &str,
     limit: usize,
     endpoint_override: Option<&str>,
-    ctx: &HermesToolContext,
 ) -> Result<Vec<WebSearchResult>, String> {
     let base = endpoint_override
         .map(ToString::to_string)
@@ -302,12 +354,15 @@ async fn search_searxng(
         base.trim_end_matches('/'),
         percent_encode(query)
     );
-    let resp = ctx
-        .http_client
+    let client = build_pinned_no_redirect_client_for_url(&url).await?;
+    let resp = client
         .get(&url)
         .send()
         .await
         .map_err(|e| format!("SearXNG request failed: {e}"))?;
+    if resp.status().is_redirection() {
+        return Err(format!("SearXNG endpoint attempted unexpected redirect ({})", resp.status()));
+    }
     if !resp.status().is_success() {
         return Err(format!("SearXNG returned HTTP {}", resp.status()));
     }
@@ -333,17 +388,19 @@ async fn search_duckduckgo(
     query: &str,
     limit: usize,
     endpoint_override: Option<&str>,
-    ctx: &HermesToolContext,
 ) -> Result<Vec<WebSearchResult>, String> {
     let base = endpoint_override.unwrap_or("https://api.duckduckgo.com/");
     let sep = if base.contains('?') { '&' } else { '?' };
     let url = format!("{base}{sep}q={}&format=json&no_html=1&skip_disambig=1", percent_encode(query));
-    let resp = ctx
-        .http_client
+    let client = build_pinned_no_redirect_client_for_url(&url).await?;
+    let resp = client
         .get(&url)
         .send()
         .await
         .map_err(|e| format!("DuckDuckGo request failed: {e}"))?;
+    if resp.status().is_redirection() {
+        return Err(format!("DuckDuckGo endpoint attempted unexpected redirect ({})", resp.status()));
+    }
     if !resp.status().is_success() {
         return Err(format!("DuckDuckGo returned HTTP {}", resp.status()));
     }
@@ -391,16 +448,283 @@ pub struct ExtractedWebPage {
     pub links: Vec<(String, String)>,
 }
 
-async fn tool_web_extract(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+const MAX_SAFE_HTTP_REDIRECTS: usize = 5;
+const MAX_WEB_EXTRACT_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Static SSRF validation powered by `browser_policy::network::is_public_http_url`.
+/// Blocks loopback (`127.0.0.1`, `127.1`, `0x7f000001`, `0177.0.0.1`, `[::1]`, `localhost`),
+/// RFC 1918 LAN, CGNAT, link-local / cloud IMDS (`169.254.169.254`, `metadata.google.internal`,
+/// `metadata.goog`, `fd00:ec2::254`), embedded credentials, zero ports, and non-HTTP(S) schemes.
+pub(crate) fn validate_public_http_url_static(
+    raw_url: &str,
+) -> Result<(reqwest::Url, String, u16), String> {
+    let trimmed = raw_url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("Only http:// and https:// URLs are supported".to_string());
+    }
+    if !is_public_http_url(trimmed) {
+        return Err(format!(
+            "Blocked non-public, private, loopback, or metadata URL '{trimmed}'"
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid URL '{trimmed}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Only http:// and https:// URLs are supported".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URLs with embedded credentials are not permitted".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| format!("URL '{trimmed}' is missing a valid host"))?
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| format!("URL '{trimmed}' has an invalid or zero port"))?;
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err(format!(
+                "Blocked non-public IP address '{ip}' in URL '{trimmed}'"
+            ));
+        }
+    }
+    Ok((parsed, host, port))
+}
+
+/// Resolves DNS for `raw_url` and verifies that EVERY resolved IP address satisfies
+/// `browser_policy::network::is_public_ip`, preventing private-DNS and DNS-rebinding SSRF.
+pub(crate) async fn resolve_and_validate_public_http_url(
+    raw_url: &str,
+) -> Result<(reqwest::Url, String, Vec<std::net::SocketAddr>), String> {
+    let (parsed, host, port) = validate_public_http_url_static(raw_url)?;
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err(format!("Blocked non-public IP address '{ip}'"));
+        }
+        return Ok((parsed, host, vec![std::net::SocketAddr::new(ip, port)]));
+    }
+
+    let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((unbracketed, port))
+        .await
+        .map_err(|e| format!("DNS resolution failed for host '{host}': {e}"))?
+        .collect();
+    if resolved.is_empty() {
+        return Err(format!("DNS resolution returned no addresses for host '{host}'"));
+    }
+    for addr in &resolved {
+        if !is_public_ip(addr.ip()) {
+            return Err(format!(
+                "Blocked SSRF: host '{host}' resolved to non-public IP address {}",
+                addr.ip()
+            ));
+        }
+    }
+    Ok((parsed, host, resolved))
+}
+
+async fn build_pinned_no_redirect_client_for_url(raw_url: &str) -> Result<reqwest::Client, String> {
+    let (_parsed, host, addrs) = resolve_and_validate_public_http_url(raw_url).await?;
+    build_pinned_no_redirect_client(&host, &addrs)
+}
+
+fn build_pinned_no_redirect_client(
+    host: &str,
+    addrs: &[std::net::SocketAddr],
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent("gpui_telegram_hermes/1.0");
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if !addrs.is_empty() && unbracketed.parse::<std::net::IpAddr>().is_err() {
+        builder = builder.resolve_to_addrs(unbracketed, addrs);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("Failed building hardened HTTP client: {e}"))
+}
+
+async fn safe_http_get_with_validator<F, Fut>(
+    initial_url: &str,
+    max_redirects: usize,
+    max_body_bytes: usize,
+    mut validate_hop: F,
+) -> Result<(String, reqwest::StatusCode, Vec<u8>), String>
+where
+    F: FnMut(usize, String) -> Fut,
+    Fut: std::future::Future<
+        Output = Result<(reqwest::Url, String, Vec<std::net::SocketAddr>), String>,
+    >,
+{
+    let mut current_url = initial_url.trim().to_string();
+    for hop in 0..=max_redirects {
+        let (parsed_url, host, addrs) = validate_hop(hop, current_url.clone()).await?;
+        let client = build_pinned_no_redirect_client(&host, &addrs)?;
+        let mut resp = client
+            .get(parsed_url.clone())
+            .send()
+            .await
+            .map_err(|e| format!("HTTP fetch failed: {e}"))?;
+        let status = resp.status();
+        if status.is_redirection() {
+            if hop >= max_redirects {
+                return Err(format!(
+                    "Blocked HTTP fetch: exceeded maximum redirect limit ({max_redirects})"
+                ));
+            }
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .ok_or_else(|| {
+                    format!("HTTP redirect ({status}) missing Location header")
+                })?
+                .to_str()
+                .map_err(|_| "HTTP redirect contained non-ASCII Location header".to_string())?;
+            let next_url = parsed_url
+                .join(location.trim())
+                .map_err(|e| format!("Invalid redirect Location '{location}': {e}"))?;
+            current_url = next_url.to_string();
+            continue;
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Failed reading body: {e}"))?
+        {
+            let remaining = max_body_bytes.saturating_sub(body.len());
+            if remaining == 0 {
+                break;
+            }
+            let take = chunk.len().min(remaining);
+            body.extend_from_slice(&chunk[..take]);
+            if body.len() >= max_body_bytes {
+                break;
+            }
+        }
+        return Ok((parsed_url.to_string(), status, body));
+    }
+    Err(format!(
+        "Blocked HTTP fetch: exceeded maximum redirect limit ({max_redirects})"
+    ))
+}
+
+async fn safe_http_get_follow_public_redirects(
+    initial_url: &str,
+    max_redirects: usize,
+    max_body_bytes: usize,
+) -> Result<(String, reqwest::StatusCode, Vec<u8>), String> {
+    safe_http_get_with_validator(initial_url, max_redirects, max_body_bytes, |_hop, url| async move {
+        resolve_and_validate_public_http_url(&url).await
+    })
+    .await
+}
+
+async fn validate_browser_navigation_url(
+    raw_url: &str,
+    ctx: &HermesToolContext,
+) -> Result<NormalizedOrigin, String> {
+    let trimmed = raw_url.trim();
+    let enforce_policy = should_enforce_origin_policy(ctx);
+    let mut loopback_dev_permitted = false;
+
+    if let Some(ref registry) = ctx.browser_sessions {
+        let policy = registry.origin_policy();
+        if enforce_policy || policy.allow_loopback_dev {
+            let session_allows = collect_session_allowed_origins(ctx, None);
+            match evaluate_origin_policy(trimmed, &policy, &session_allows) {
+                OriginDecision::Deny { code, reason } => {
+                    let code_str = origin_deny_code_str(code);
+                    let origin_opt = NormalizedOrigin::parse(trimmed)
+                        .ok()
+                        .map(|o| o.as_str().to_string());
+                    if let Some(ref facts) = ctx.browser_host_facts {
+                        facts.record_blocked_origin(trimmed, origin_opt, code_str, &reason);
+                    }
+                    return Err(format!(
+                        "Origin policy denied navigation ({code_str}): {reason}"
+                    ));
+                }
+                OriginDecision::Allow { .. } | OriginDecision::NeedsApproval { .. } => {
+                    if policy.allow_loopback_dev {
+                        if let Ok(parsed_origin) = NormalizedOrigin::parse(trimmed) {
+                            if is_local_or_loopback_host(parsed_origin.host()) {
+                                loopback_dev_permitted = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !loopback_dev_permitted {
+        let (_parsed, host, port) = match validate_public_http_url_static(trimmed) {
+            Ok(parts) => parts,
+            Err(reason) => {
+                let origin_opt = NormalizedOrigin::parse(trimmed)
+                    .ok()
+                    .map(|o| o.as_str().to_string());
+                let code = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                    "private_or_metadata_network"
+                } else {
+                    "invalid_scheme_or_credentials"
+                };
+                if let Some(ref facts) = ctx.browser_host_facts {
+                    facts.record_blocked_origin(trimmed, origin_opt, code, &reason);
+                }
+                return Err(reason);
+            }
+        };
+        let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+        if unbracketed.parse::<std::net::IpAddr>().is_err() {
+            if let Ok(addrs) = tokio::net::lookup_host((unbracketed, port)).await {
+                for addr in addrs {
+                    if !is_public_ip(addr.ip()) {
+                        let reason = format!(
+                            "Blocked SSRF navigation: host '{host}' resolved to non-public IP {}",
+                            addr.ip()
+                        );
+                        let origin_opt = NormalizedOrigin::parse(trimmed)
+                            .ok()
+                            .map(|o| o.as_str().to_string());
+                        if let Some(ref facts) = ctx.browser_host_facts {
+                            facts.record_blocked_origin(
+                                trimmed,
+                                origin_opt,
+                                "private_or_metadata_network",
+                                &reason,
+                            );
+                        }
+                        return Err(reason);
+                    }
+                }
+            }
+        }
+    }
+
+    NormalizedOrigin::parse(trimmed).map_err(|e| {
+        if let Some(ref facts) = ctx.browser_host_facts {
+            facts.record_blocked_origin(
+                trimmed,
+                None,
+                "invalid_scheme_or_credentials",
+                e.to_string(),
+            );
+        }
+        e.to_string()
+    })
+}
+
+async fn tool_web_extract(args: Value, _ctx: &HermesToolContext) -> HermesToolResult {
     let Some(url) = args.get("url").and_then(|v| v.as_str()).map(str::trim) else {
         return HermesToolResult::err("web_extract", "Missing required 'url' parameter");
     };
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return HermesToolResult::err("web_extract", "web_extract only supports http:// and https:// URLs");
-    }
-    if url.contains("169.254.169.254") || url.contains("metadata.google.internal") {
-        return HermesToolResult::err("web_extract", "Blocked cloud metadata endpoint URL");
-    }
 
     // Let full extracted pages (up to 512K chars) flow into the lossless spill-to-disk pipeline
     // unless the caller explicitly requests a tighter max_chars cap.
@@ -414,18 +738,20 @@ async fn tool_web_extract(args: Value, ctx: &HermesToolContext) -> HermesToolRes
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let resp = match ctx.http_client.get(url).send().await {
-        Ok(r) => r,
-        Err(e) => return HermesToolResult::err("web_extract", format!("HTTP fetch failed: {e}")),
+    let (final_url, status, raw_body) = match safe_http_get_follow_public_redirects(
+        url,
+        MAX_SAFE_HTTP_REDIRECTS,
+        MAX_WEB_EXTRACT_BODY_BYTES,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => return HermesToolResult::err("web_extract", err),
     };
-    let status = resp.status();
     if !status.is_success() {
         return HermesToolResult::err("web_extract", format!("Target URL returned HTTP {status}"));
     }
-    let body = match resp.text().await {
-        Ok(t) => t,
-        Err(e) => return HermesToolResult::err("web_extract", format!("Failed reading body: {e}")),
-    };
+    let body = String::from_utf8_lossy(&raw_body).into_owned();
 
     let extracted = html_to_markdown(&body, include_links);
     let mut md = extracted.markdown;
@@ -453,7 +779,7 @@ async fn tool_web_extract(args: Value, ctx: &HermesToolContext) -> HermesToolRes
         "web_extract",
         output,
         Some(json!({
-            "url": url,
+            "url": final_url,
             "title": extracted.title,
             "link_count": extracted.links.len(),
             "injection_flagged": scan.flagged,
@@ -685,6 +1011,9 @@ fn explicit_session_id(args: &Value) -> Option<&str> {
 }
 
 fn resolve_session_id(args: &Value, ctx: &HermesToolContext) -> String {
+    if let Some(ref bound_tab) = ctx.browser_subagent_tab_session_id {
+        return bound_tab.clone();
+    }
     explicit_session_id(args)
         .map(ToString::to_string)
         .unwrap_or_else(|| ctx.session_id.clone())
@@ -716,12 +1045,18 @@ async fn resolve_and_lock_session(
             "No BrowserSessionRegistry attached to HermesToolContext",
         ));
     };
-    let explicit_sid = explicit_session_id(args);
+    let explicit_sid = if let Some(ref bound_tab) = ctx.browser_subagent_tab_session_id {
+        Some(bound_tab.as_str())
+    } else {
+        explicit_session_id(args)
+    };
     let cdp_url = resolve_browser_cdp_endpoint(args, ctx);
     let session = registry
         .resolve_session(
             explicit_sid,
-            &ctx.session_id,
+            ctx.browser_subagent_tab_session_id
+                .as_deref()
+                .unwrap_or(&ctx.session_id),
             ctx.bot_browser.as_ref(),
             cdp_url.as_deref(),
             origin_hint,
@@ -968,6 +1303,11 @@ fn resolve_task_id(args: &Value, ctx: &HermesToolContext) -> String {
 }
 
 fn resolve_browser_cdp_endpoint(args: &Value, ctx: &HermesToolContext) -> Option<String> {
+    // Hard-block direct CDP endpoint override for isolated browser subagents so an injected
+    // `cdp_url` argument can never connect to arbitrary internal/localhost services.
+    if ctx.browser_subagent_session_id.is_some() {
+        return None;
+    }
     args.get("cdp_url")
         .and_then(|v| v.as_str())
         .map(str::trim)
@@ -981,9 +1321,8 @@ fn resolve_browser_cdp_endpoint(args: &Value, ctx: &HermesToolContext) -> Option
                 .map(ToString::to_string)
         })
         .or_else(|| {
-            std::env::var("HERMES_BROWSER_CDP_URL")
-                .ok()
-                .map(|s| s.trim().to_string())
+            fabushi_harness::brand::BrandEnvResolver::resolve("BROWSER_CDP_URL")
+                .map(|v| v.value.trim().to_string())
                 .filter(|s| !s.is_empty())
         })
 }
@@ -1581,6 +1920,413 @@ fn is_sensitive_locator(locator: &SemanticLocator, raw_selector: Option<&str>) -
         .any(is_sensitive_selector_str)
 }
 
+fn should_enforce_origin_policy(ctx: &HermesToolContext) -> bool {
+    ctx.browser_subagent_session_id.is_some()
+        || ctx
+            .browser_sessions
+            .as_ref()
+            .is_some_and(|reg| reg.is_origin_policy_explicit())
+}
+
+fn collect_session_allowed_origins(
+    ctx: &HermesToolContext,
+    sess: Option<&BrowserAutomationSession>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(ref set_lock) = ctx.browser_session_allowed_origins {
+        if let Ok(guard) = set_lock.read() {
+            out.extend(guard.iter().cloned());
+        }
+    }
+    if let Some(s) = sess {
+        if let Some(orch) = resolve_orchestrator_for_session(ctx, s) {
+            for origin in orch.session_allowed_origins(s.session_id()) {
+                if !out.contains(&origin) {
+                    out.push(origin);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn record_session_allowed_origin(
+    ctx: &HermesToolContext,
+    sess: Option<&BrowserAutomationSession>,
+    origin: &str,
+) {
+    if let Some(ref set_lock) = ctx.browser_session_allowed_origins {
+        if let Ok(mut guard) = set_lock.write() {
+            guard.insert(origin.to_string());
+        }
+    }
+    if let Some(s) = sess {
+        if let Some(orch) = resolve_orchestrator_for_session(ctx, s) {
+            orch.allow_session_origin(s.session_id(), origin);
+        }
+    }
+}
+
+/// Evaluates `OriginPolicyConfig` for `url`.
+/// - On `Deny`, records the block in `HostFactsCollector` and returns an error.
+/// - On `NeedsApproval`, suspends on `OriginApprovalGate` (`tokio::sync::Notify`) until user
+///   resolution (`AllowOnce` / `AllowAlways` / `Deny`), recording denials in `HostFactsCollector`.
+async fn enforce_origin_policy_and_approval(
+    tool_name: &str,
+    url: &str,
+    ctx: &HermesToolContext,
+    sess: &BrowserAutomationSession,
+) -> Result<(), String> {
+    if !should_enforce_origin_policy(ctx) {
+        return Ok(());
+    }
+    let Some(ref registry) = ctx.browser_sessions else {
+        return Ok(());
+    };
+    let policy = registry.origin_policy();
+    let session_allows = collect_session_allowed_origins(ctx, Some(sess));
+    match evaluate_origin_policy(url, &policy, &session_allows) {
+        OriginDecision::Allow { .. } => Ok(()),
+        OriginDecision::Deny { code, reason } => {
+            let code_str = origin_deny_code_str(code);
+            let origin_opt = NormalizedOrigin::parse(url)
+                .ok()
+                .map(|o| o.as_str().to_string());
+            if let Some(ref facts) = ctx.browser_host_facts {
+                facts.record_blocked_origin(url, origin_opt, code_str, &reason);
+            }
+            Err(format!("Origin policy denied navigation ({code_str}): {reason}"))
+        }
+        OriginDecision::NeedsApproval {
+            origin,
+            host,
+            is_loopback,
+            display_warning,
+        } => {
+            let orch = resolve_orchestrator_for_session(ctx, sess);
+            let gate = registry.origin_approval_gate();
+            let (_approval_id, decision) = gate
+                .request_and_wait(
+                    sess,
+                    ctx.browser_subagent_session_id.clone(),
+                    origin.clone(),
+                    host.clone(),
+                    is_loopback,
+                    display_warning,
+                    orch,
+                    ctx.browser_parent_event_tx.as_ref(),
+                    Some(&ctx.cancellation),
+                )
+                .await
+                .map_err(|e| format!("{tool_name} domain approval cancelled: {e}"))?;
+            match decision {
+                OriginApprovalDecision::AllowOnce => {
+                    record_session_allowed_origin(ctx, Some(sess), &origin);
+                    Ok(())
+                }
+                OriginApprovalDecision::AllowAlways => {
+                    if is_loopback {
+                        registry.allow_origin_permanently(&origin);
+                    } else {
+                        registry.allow_origin_permanently(&host);
+                    }
+                    record_session_allowed_origin(ctx, Some(sess), &origin);
+                    Ok(())
+                }
+                OriginApprovalDecision::Deny { note } => {
+                    if let Some(ref facts) = ctx.browser_host_facts {
+                        facts.record_user_denied_origin(&origin, &host, note.clone());
+                    }
+                    let note_part = note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|n| format!(" (user note: {n})"))
+                        .unwrap_or_default();
+                    Err(format!(
+                        "User denied access to domain '{host}' ({origin}){note_part}. Do NOT retry or bypass this domain."
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// Host-enforced post-action verification executed after navigation and page-mutating actions:
+/// 1. Re-verifies authoritative final URL/Origin against `OriginPolicyConfig` (catches redirects).
+/// 2. Automatically wipes `uploads/` whenever the authoritative origin changes cross-origin.
+/// 3. Records authoritative navigation/page facts into `HostFactsCollector`.
+/// 4. Runs `classify_protected_page` / `detect_takeover_reason` and hard-suspends on
+///    `BrowserControlGate` if the page is a Payment (`PAYMENT_REQUIRED`), Login, or Captcha page.
+async fn post_action_host_enforce_and_record(
+    tool_name: &str,
+    action_label: &str,
+    is_navigation: bool,
+    sess: &Arc<BrowserAutomationSession>,
+    ctx: &HermesToolContext,
+    observed_url: Option<&str>,
+    observed_title: Option<&str>,
+) -> Result<Option<String>, String> {
+    let backend = sess.backend();
+    let live_url = tokio::time::timeout(std::time::Duration::from_secs(3), backend.current_url())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .filter(|u| !u.trim().is_empty())
+        .or_else(|| {
+            observed_url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+        .unwrap_or_default();
+    let live_title = tokio::time::timeout(std::time::Duration::from_secs(3), backend.page_title())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| observed_title.map(ToString::to_string))
+        .unwrap_or_default();
+
+    let true_origin = NormalizedOrigin::parse(&live_url)
+        .ok()
+        .map(|o| o.as_str().to_string());
+
+    // 1. Cross-origin upload wipe BEFORE inspecting redirected content so staged files never linger.
+    let mut origin_changed_cross_site = false;
+    if let (Some(sandbox), Some(orig)) = (ctx.browser_sandbox.as_ref(), true_origin.as_deref()) {
+        if let Ok(cleanup) = sandbox.on_origin_changed(orig) {
+            origin_changed_cross_site = cleanup.origin_changed;
+            if cleanup.removed_files > 0 {
+                if let Some(ref facts) = ctx.browser_host_facts {
+                    facts.record_uploads_cleaned(cleanup.removed_files);
+                }
+            }
+        }
+    }
+
+    // 2. Post-navigation / redirect secondary SSRF + origin policy check.
+    if !live_url.is_empty()
+        && !live_url.eq_ignore_ascii_case("about:blank")
+        && (is_navigation || origin_changed_cross_site)
+    {
+        if let Err(err) = validate_browser_navigation_url(&live_url, ctx).await {
+            if let Some(ref sandbox) = ctx.browser_sandbox {
+                if let Ok(cleanup) = sandbox.clear_uploads() {
+                    if cleanup.removed_files > 0 {
+                        if let Some(ref facts) = ctx.browser_host_facts {
+                            facts.record_uploads_cleaned(cleanup.removed_files);
+                        }
+                    }
+                }
+            }
+            let _ = backend.navigate("about:blank").await;
+            return Err(err);
+        }
+        if should_enforce_origin_policy(ctx) {
+            if let Err(err) =
+                enforce_origin_policy_and_approval(tool_name, &live_url, ctx, sess).await
+            {
+                if let Some(ref sandbox) = ctx.browser_sandbox {
+                    if let Ok(cleanup) = sandbox.clear_uploads() {
+                        if cleanup.removed_files > 0 {
+                            if let Some(ref facts) = ctx.browser_host_facts {
+                                facts.record_uploads_cleaned(cleanup.removed_files);
+                            }
+                        }
+                    }
+                }
+                let _ = backend.navigate("about:blank").await;
+                return Err(err);
+            }
+        }
+    }
+
+    // 3. Record authoritative observation in HostFactsCollector.
+    if let Some(ref facts) = ctx.browser_host_facts {
+        if let Some(ref orig) = true_origin {
+            if is_navigation || origin_changed_cross_site {
+                facts.record_navigation_observation(
+                    action_label,
+                    orig.clone(),
+                    &live_url,
+                    Some(&live_title),
+                );
+            } else {
+                facts.update_current_page(&live_url, Some(orig.clone()), &live_title);
+            }
+        } else if !live_url.is_empty() {
+            facts.update_current_page(&live_url, None, &live_title);
+        }
+    }
+
+    // 4. Host-mandatory protected-page takeover guard (Payment / Captcha / Login).
+    if should_enforce_origin_policy(ctx)
+        && !live_url.is_empty()
+        && !live_url.eq_ignore_ascii_case("about:blank")
+    {
+        let signals_opt = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            backend.inspect_page_protection_signals(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+
+        if let Some(signals) = signals_opt {
+            let vault_available = resolve_orchestrator_for_session(ctx, sess)
+                .and_then(|orch| {
+                    true_origin.as_deref().and_then(|o| {
+                        NormalizedOrigin::parse(o).ok().and_then(|norm| {
+                            orch.vault()
+                                .list_for_origin(norm.as_str())
+                                .ok()
+                                .map(|items| !items.is_empty())
+                        })
+                    })
+                })
+                .unwrap_or(false);
+
+            if let Some(reason) = signals.detect_takeover_reason(vault_available) {
+                let code = reason.code();
+                let desc = match &reason {
+                    TakeoverReason::Payment { origin, signal } => format!(
+                        "PAYMENT_REQUIRED: Mandatory human takeover for payment/checkout page on {origin} ({signal})"
+                    ),
+                    TakeoverReason::Captcha { origin, signal } => format!(
+                        "CAPTCHA_CHALLENGE: Mandatory human takeover for anti-bot/CAPTCHA challenge on {origin} ({signal}). Do NOT attempt to bypass."
+                    ),
+                    TakeoverReason::Login { origin, signal, .. } => format!(
+                        "AUTH_REQUIRED: Mandatory human takeover for authentication/login page on {origin} ({signal})"
+                    ),
+                    TakeoverReason::SensitiveAction {
+                        origin,
+                        description,
+                    } => format!(
+                        "SENSITIVE_ACTION: Mandatory human takeover on {origin}: {description}"
+                    ),
+                    TakeoverReason::DomainApproval { origin, host, .. } => format!(
+                        "DOMAIN_APPROVAL: Approval required for {host} ({origin})"
+                    ),
+                };
+
+                if let Some(ref facts) = ctx.browser_host_facts {
+                    facts.record_takeover(reason.clone());
+                }
+                if let Some(ref ptx) = ctx.browser_parent_event_tx {
+                    let _ = ptx
+                        .send(HermesEvent::BrowserTakeoverRequired {
+                            subagent_session_id: ctx.browser_subagent_session_id.clone(),
+                            browser_session_id: sess.session_id().to_string(),
+                            reason: reason.clone(),
+                        })
+                        .await;
+                }
+                emit_session_live_frame_with_title(
+                    sess,
+                    Some(&live_url),
+                    Some(&live_title),
+                    &format!("需人工接管 · {code}"),
+                    true,
+                    Some(desc.clone()),
+                    None,
+                )
+                .await;
+
+                let outcome = sess
+                    .request_structured_takeover_and_wait(&desc, Some(reason), true, true)
+                    .await
+                    .map_err(|e| format!("{code}: {e}"))?;
+
+                let resumed_url = outcome.current_url.clone().unwrap_or(live_url);
+                let resumed_title = outcome.page_title.clone().unwrap_or(live_title);
+                let resumed_origin = NormalizedOrigin::parse(&resumed_url)
+                    .ok()
+                    .map(|o| o.as_str().to_string());
+                let origin_changed_in_takeover = resumed_origin != true_origin;
+                if let (Some(sandbox), Some(orig)) =
+                    (ctx.browser_sandbox.as_ref(), resumed_origin.as_deref())
+                {
+                    if let Ok(cleanup) = sandbox.on_origin_changed(orig) {
+                        if cleanup.removed_files > 0 {
+                            if let Some(ref facts) = ctx.browser_host_facts {
+                                facts.record_uploads_cleaned(cleanup.removed_files);
+                            }
+                        }
+                    }
+                }
+                if origin_changed_in_takeover
+                    && should_enforce_origin_policy(ctx)
+                    && !resumed_url.is_empty()
+                    && !resumed_url.eq_ignore_ascii_case("about:blank")
+                {
+                    if let Err(err) =
+                        enforce_origin_policy_and_approval(tool_name, &resumed_url, ctx, sess).await
+                    {
+                        if let Some(ref sandbox) = ctx.browser_sandbox {
+                            if let Ok(cleanup) = sandbox.clear_uploads() {
+                                if cleanup.removed_files > 0 {
+                                    if let Some(ref facts) = ctx.browser_host_facts {
+                                        facts.record_uploads_cleaned(cleanup.removed_files);
+                                    }
+                                }
+                            }
+                        }
+                        let _ = backend.navigate("about:blank").await;
+                        return Err(err);
+                    }
+                }
+                if let Some(ref facts) = ctx.browser_host_facts {
+                    if let Some(ref orig) = resumed_origin {
+                        if origin_changed_in_takeover {
+                            facts.record_navigation_observation(
+                                "takeover_resume",
+                                orig.clone(),
+                                &resumed_url,
+                                Some(&resumed_title),
+                            );
+                        } else {
+                            facts.update_current_page(&resumed_url, Some(orig.clone()), &resumed_title);
+                        }
+                    } else {
+                        facts.update_current_page(&resumed_url, None, &resumed_title);
+                    }
+                }
+                let fresh_snapshot = match outcome.snapshot {
+                    Some(mut snap) => {
+                        redact_snapshot_for_observation(&mut snap);
+                        Some(snap)
+                    }
+                    None => tokio::time::timeout(
+                        std::time::Duration::from_secs(4),
+                        backend.snapshot_dom(),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|mut snap| {
+                        redact_snapshot_for_observation(&mut snap);
+                        snap
+                    }),
+                };
+                if let Some(snap) = fresh_snapshot {
+                    let rendered = format_snapshot_compact_for_llm(&snap, 80, 2000, false);
+                    return Ok(Some(format!(
+                        "[Host takeover completed ({code}) — refreshed live page]\n{rendered}"
+                    )));
+                }
+                return Ok(Some(format!(
+                    "[Host takeover completed ({code}) — refreshed live page]\nURL: {}\nTitle: {}",
+                    redact_url_for_trace(&resumed_url),
+                    resumed_title,
+                )));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     let nav_action = args
         .get("action")
@@ -1651,8 +2397,28 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
                         None,
                     )
                     .await;
+                    let mut final_output = fb.output;
+                    match post_action_host_enforce_and_record(
+                        "browser_navigate",
+                        &nav_action,
+                        true,
+                        sess,
+                        ctx,
+                        (!final_url.is_empty()).then_some(final_url.as_str()),
+                        fb.title.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(Some(resumed_snapshot)) => {
+                            final_output = resumed_snapshot;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            return HermesToolResult::err("browser_navigate", err);
+                        }
+                    }
                     attach_resumed_context(
-                        HermesToolResult::ok("browser_navigate", fb.output, Some(fb.structured)),
+                        HermesToolResult::ok("browser_navigate", final_output, Some(fb.structured)),
                         &gate_info,
                     )
                 }
@@ -1690,15 +2456,9 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
     let Some(url) = args.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
         return HermesToolResult::err("browser_navigate", "Missing required 'url'");
     };
-    let origin = match NormalizedOrigin::parse(url) {
-        Ok(o) => {
-            let host = o.host();
-            if host == "169.254.169.254" || host == "metadata.google.internal" {
-                return HermesToolResult::err("browser_navigate", "Blocked cloud metadata endpoint URL");
-            }
-            o
-        }
-        Err(e) => return HermesToolResult::err("browser_navigate", e.to_string()),
+    let origin = match validate_browser_navigation_url(url, ctx).await {
+        Ok(o) => o,
+        Err(err) => return HermesToolResult::err("browser_navigate", err),
     };
 
     if ctx.browser_sessions.is_some() {
@@ -1714,6 +2474,12 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
             Ok(g) => g,
             Err(e) => return HermesToolResult::err("browser_navigate", e.to_string()),
         };
+
+        if let Err(err) = enforce_origin_policy_and_approval("browser_navigate", url, ctx, sess).await
+        {
+            sess.emit_step_failed(gate_info.step_index, "browser_navigate", 0, &err);
+            return HermesToolResult::err("browser_navigate", err);
+        }
 
         if sess.auto_pause_on_sensitive_origin() && origin.is_high_sensitivity() {
             if let Err(e) = sess
@@ -1791,8 +2557,28 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
                     None,
                 )
                 .await;
+                let mut final_output = fb.output;
+                match post_action_host_enforce_and_record(
+                    "browser_navigate",
+                    "navigate",
+                    true,
+                    sess,
+                    ctx,
+                    Some(&final_url),
+                    fb.title.as_deref(),
+                )
+                .await
+                {
+                    Ok(Some(resumed_snapshot)) => {
+                        final_output = resumed_snapshot;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        return HermesToolResult::err("browser_navigate", err);
+                    }
+                }
                 let tool_res =
-                    HermesToolResult::ok("browser_navigate", fb.output, Some(fb.structured));
+                    HermesToolResult::ok("browser_navigate", final_output, Some(fb.structured));
                 attach_resumed_context(tool_res, &gate_info)
             }
             Err(e) => {
@@ -1812,6 +2598,12 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
     if let Some(orch) = ctx.bot_browser.as_ref() {
         return match orch.browser_navigate(&session_id, url).await {
             Ok(mut res) => {
+                if !res.url.is_empty() && !res.url.eq_ignore_ascii_case("about:blank") {
+                    if let Err(err) = validate_browser_navigation_url(&res.url, ctx).await {
+                        let _ = orch.browser_navigate(&session_id, "about:blank").await;
+                        return HermesToolResult::err("browser_navigate", err);
+                    }
+                }
                 res.url = redact_url_for_trace(&res.url);
                 HermesToolResult::ok(
                     "browser_navigate",
@@ -1876,7 +2668,26 @@ async fn tool_browser_snapshot(args: Value, ctx: &HermesToolContext) -> HermesTo
                     loc,
                     Some(snapshot.url.clone()),
                 );
-                attach_resumed_context(snapshot_to_tool_result(&snapshot), &gate_info)
+                let tool_res = match post_action_host_enforce_and_record(
+                    "browser_snapshot",
+                    "snapshot",
+                    false,
+                    sess,
+                    ctx,
+                    Some(&snapshot.url),
+                    Some(&snapshot.title),
+                )
+                .await
+                {
+                    Ok(Some(resumed_snapshot)) => HermesToolResult::ok(
+                        "browser_snapshot",
+                        resumed_snapshot,
+                        Some(json!({ "ok": true, "takeover_resumed": true })),
+                    ),
+                    Ok(None) => snapshot_to_tool_result(&snapshot),
+                    Err(err) => return HermesToolResult::err("browser_snapshot", err),
+                };
+                attach_resumed_context(tool_res, &gate_info)
             }
             Err(e) => {
                 sess.emit_step_failed(
@@ -1893,7 +2704,10 @@ async fn tool_browser_snapshot(args: Value, ctx: &HermesToolContext) -> HermesTo
     let session_id = resolve_session_id(&args, ctx);
     if let Some(orch) = ctx.bot_browser.as_ref() {
         return match orch.tool_browser_snapshot(&session_id, selector).await {
-            Ok(snapshot) => snapshot_to_tool_result(&snapshot),
+            Ok(mut snapshot) => {
+                redact_snapshot_for_observation(&mut snapshot);
+                snapshot_to_tool_result(&snapshot)
+            }
             Err(e) => HermesToolResult::err("browser_snapshot", e.to_string()),
         };
     }
@@ -1903,7 +2717,10 @@ async fn tool_browser_snapshot(args: Value, ctx: &HermesToolContext) -> HermesTo
         Err(err_res) => return err_res,
     };
     match bridge.capture_redacted_snapshot(selector).await {
-        Ok(snapshot) => snapshot_to_tool_result(&snapshot),
+        Ok(mut snapshot) => {
+            redact_snapshot_for_observation(&mut snapshot);
+            snapshot_to_tool_result(&snapshot)
+        }
         Err(e) => HermesToolResult::err("browser_snapshot", e.to_string()),
     }
 }
@@ -2058,8 +2875,26 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     None,
                 )
                 .await;
+                let mut final_output = fb.output;
+                match post_action_host_enforce_and_record(
+                    "browser_click",
+                    "click",
+                    false,
+                    sess,
+                    ctx,
+                    page_url.as_deref(),
+                    fb.title.as_deref(),
+                )
+                .await
+                {
+                    Ok(Some(resumed_snapshot)) => {
+                        final_output = resumed_snapshot;
+                    }
+                    Ok(None) => {}
+                    Err(err) => return HermesToolResult::err("browser_click", err),
+                }
                 attach_resumed_context(
-                    HermesToolResult::ok("browser_click", fb.output, Some(fb.structured)),
+                    HermesToolResult::ok("browser_click", final_output, Some(fb.structured)),
                     &gate_info,
                 )
             }
@@ -2422,10 +3257,28 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     "browser_type",
                     elapsed_ms,
                     opt_loc,
-                    page_url,
+                    page_url.clone(),
                 );
+                let mut final_output = fb.output;
+                match post_action_host_enforce_and_record(
+                    "browser_type",
+                    "type",
+                    false,
+                    sess,
+                    ctx,
+                    page_url.as_deref(),
+                    fb.title.as_deref(),
+                )
+                .await
+                {
+                    Ok(Some(resumed_snapshot)) => {
+                        final_output = resumed_snapshot;
+                    }
+                    Ok(None) => {}
+                    Err(err) => return HermesToolResult::err("browser_type", err),
+                }
                 attach_resumed_context(
-                    HermesToolResult::ok("browser_type", fb.output, Some(fb.structured)),
+                    HermesToolResult::ok("browser_type", final_output, Some(fb.structured)),
                     &gate_info,
                 )
             }
@@ -2587,16 +3440,47 @@ async fn tool_browser_screenshot(args: Value, ctx: &HermesToolContext) -> Hermes
     }
 
     let mut out_path = None;
-    if let Some(raw_p) = args.get("output_path").and_then(|v| v.as_str()) {
+    if ctx.browser_subagent_session_id.is_some() {
+        // For isolated browser subagents, NEVER honor caller-supplied `output_path` so
+        // read-only `references/` files staged by the host can never be overwritten.
+        if let Some(ref sandbox) = ctx.browser_sandbox {
+            let shot_name = format!(
+                "_screenshot_step{}_{}.png",
+                gate_info_opt.as_ref().map(|g| g.step_index).unwrap_or(0),
+                uuid::Uuid::new_v4().simple()
+            );
+            if let Ok(saved_path) = sandbox.stage_reference_bytes(&shot_name, &png_bytes) {
+                if let Some(ref facts) = ctx.browser_host_facts {
+                    facts.set_latest_screenshot_path(Some(saved_path.clone()));
+                }
+                out_path = Some(saved_path.display().to_string());
+            }
+        }
+    } else if let Some(raw_p) = args.get("output_path").and_then(|v| v.as_str()) {
         if let Ok(sec) = ctx.security.read() {
             if let Ok(resolved) = sec.validate_path(Path::new(raw_p)) {
                 if let Some(parent) = resolved.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
                 if fs::write(&resolved, &png_bytes).is_ok() {
+                    if let Some(ref facts) = ctx.browser_host_facts {
+                        facts.set_latest_screenshot_path(Some(resolved.clone()));
+                    }
                     out_path = Some(resolved.display().to_string());
                 }
             }
+        }
+    } else if let Some(ref sandbox) = ctx.browser_sandbox {
+        let shot_name = format!(
+            "_screenshot_step{}_{}.png",
+            gate_info_opt.as_ref().map(|g| g.step_index).unwrap_or(0),
+            uuid::Uuid::new_v4().simple()
+        );
+        if let Ok(saved_path) = sandbox.stage_reference_bytes(&shot_name, &png_bytes) {
+            if let Some(ref facts) = ctx.browser_host_facts {
+                facts.set_latest_screenshot_path(Some(saved_path.clone()));
+            }
+            out_path = Some(saved_path.display().to_string());
         }
     }
 
@@ -2758,8 +3642,26 @@ async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesT
                     None,
                 )
                 .await;
+                let mut final_output = fb.output;
+                match post_action_host_enforce_and_record(
+                    "browser_press_key",
+                    "press_key",
+                    false,
+                    sess,
+                    ctx,
+                    page_url.as_deref(),
+                    fb.title.as_deref(),
+                )
+                .await
+                {
+                    Ok(Some(resumed_snapshot)) => {
+                        final_output = resumed_snapshot;
+                    }
+                    Ok(None) => {}
+                    Err(err) => return HermesToolResult::err("browser_press_key", err),
+                }
                 attach_resumed_context(
-                    HermesToolResult::ok("browser_press_key", fb.output, Some(fb.structured)),
+                    HermesToolResult::ok("browser_press_key", final_output, Some(fb.structured)),
                     &gate_info,
                 )
             }
@@ -2839,10 +3741,28 @@ async fn tool_browser_scroll(args: Value, ctx: &HermesToolContext) -> HermesTool
                     "browser_scroll",
                     elapsed_ms,
                     None,
-                    page_url,
+                    page_url.clone(),
                 );
+                let mut final_output = fb.output;
+                match post_action_host_enforce_and_record(
+                    "browser_scroll",
+                    "scroll",
+                    false,
+                    sess,
+                    ctx,
+                    page_url.as_deref(),
+                    fb.title.as_deref(),
+                )
+                .await
+                {
+                    Ok(Some(resumed_snapshot)) => {
+                        final_output = resumed_snapshot;
+                    }
+                    Ok(None) => {}
+                    Err(err) => return HermesToolResult::err("browser_scroll", err),
+                }
                 attach_resumed_context(
-                    HermesToolResult::ok("browser_scroll", fb.output, Some(fb.structured)),
+                    HermesToolResult::ok("browser_scroll", final_output, Some(fb.structured)),
                     &gate_info,
                 )
             }
@@ -3001,10 +3921,28 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                                 opt_loc,
                                 Some(obs.url.clone()),
                             );
+                            let mut final_output = fb.output;
+                            match post_action_host_enforce_and_record(
+                                "browser_wait_for",
+                                "wait_for",
+                                false,
+                                sess,
+                                ctx,
+                                Some(&obs.url),
+                                fb.title.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(Some(resumed_snapshot)) => {
+                                    final_output = resumed_snapshot;
+                                }
+                                Ok(None) => {}
+                                Err(err) => return HermesToolResult::err("browser_wait_for", err),
+                            }
                             return attach_resumed_context(
                                 HermesToolResult::ok(
                                     "browser_wait_for",
-                                    fb.output,
+                                    final_output,
                                     Some(fb.structured),
                                 ),
                                 &gate_info,
@@ -3052,10 +3990,28 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                                 opt_loc,
                                 Some(obs.url.clone()),
                             );
+                            let mut final_output = fb.output;
+                            match post_action_host_enforce_and_record(
+                                "browser_wait_for",
+                                "wait_for",
+                                false,
+                                sess,
+                                ctx,
+                                Some(&obs.url),
+                                fb.title.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(Some(resumed_snapshot)) => {
+                                    final_output = resumed_snapshot;
+                                }
+                                Ok(None) => {}
+                                Err(err) => return HermesToolResult::err("browser_wait_for", err),
+                            }
                             return attach_resumed_context(
                                 HermesToolResult::ok(
                                     "browser_wait_for",
-                                    fb.output,
+                                    final_output,
                                     Some(fb.structured),
                                 ),
                                 &gate_info,
@@ -3098,7 +4054,30 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                         elapsed_ms,
                         "condition wait timed out".to_string(),
                     );
-                    return HermesToolResult::err("browser_wait_for", fb.output);
+                    match post_action_host_enforce_and_record(
+                        "browser_wait_for",
+                        "wait_for_timeout",
+                        false,
+                        sess,
+                        ctx,
+                        fb.url.as_deref(),
+                        fb.title.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(Some(resumed_snapshot)) => {
+                            return attach_resumed_context(
+                                HermesToolResult::ok(
+                                    "browser_wait_for",
+                                    resumed_snapshot,
+                                    Some(json!({ "ok": true, "takeover_resumed": true })),
+                                ),
+                                &gate_info,
+                            );
+                        }
+                        Ok(None) => return HermesToolResult::err("browser_wait_for", fb.output),
+                        Err(err) => return HermesToolResult::err("browser_wait_for", err),
+                    }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(160)).await;
             }
@@ -3140,10 +4119,28 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                     "browser_wait_for",
                     elapsed_ms,
                     Some(locator),
-                    page_url,
+                    page_url.clone(),
                 );
+                let mut final_output = fb.output;
+                match post_action_host_enforce_and_record(
+                    "browser_wait_for",
+                    "wait_for",
+                    false,
+                    sess,
+                    ctx,
+                    page_url.as_deref(),
+                    fb.title.as_deref(),
+                )
+                .await
+                {
+                    Ok(Some(resumed_snapshot)) => {
+                        final_output = resumed_snapshot;
+                    }
+                    Ok(None) => {}
+                    Err(err) => return HermesToolResult::err("browser_wait_for", err),
+                }
                 attach_resumed_context(
-                    HermesToolResult::ok("browser_wait_for", fb.output, Some(fb.structured)),
+                    HermesToolResult::ok("browser_wait_for", final_output, Some(fb.structured)),
                     &gate_info,
                 )
             }
@@ -3317,8 +4314,30 @@ async fn tool_browser_select_option(args: Value, ctx: &HermesToolContext) -> Her
                     None,
                 )
                 .await;
+                let mut final_output = fb.output;
+                match post_action_host_enforce_and_record(
+                    "browser_select_option",
+                    "select_option",
+                    false,
+                    sess,
+                    ctx,
+                    page_url.as_deref(),
+                    fb.title.as_deref(),
+                )
+                .await
+                {
+                    Ok(Some(resumed_snapshot)) => {
+                        final_output = resumed_snapshot;
+                    }
+                    Ok(None) => {}
+                    Err(err) => return HermesToolResult::err("browser_select_option", err),
+                }
                 attach_resumed_context(
-                    HermesToolResult::ok("browser_select_option", fb.output, Some(fb.structured)),
+                    HermesToolResult::ok(
+                        "browser_select_option",
+                        final_output,
+                        Some(fb.structured),
+                    ),
                     &gate_info,
                 )
             }
@@ -4222,8 +5241,42 @@ async fn tool_browser_request_takeover(args: Value, ctx: &HermesToolContext) -> 
     });
 
     let start = Instant::now();
+    let structured_takeover = if ctx.browser_subagent_session_id.is_some() {
+        let cur_origin = sess
+            .backend()
+            .current_url()
+            .await
+            .ok()
+            .and_then(|u| NormalizedOrigin::parse(&u).ok())
+            .map(|o| o.as_str().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let tr = TakeoverReason::SensitiveAction {
+            origin: cur_origin,
+            description: reason.to_string(),
+        };
+        if let Some(ref facts) = ctx.browser_host_facts {
+            facts.record_takeover(tr.clone());
+        }
+        if let Some(ref ptx) = ctx.browser_parent_event_tx {
+            let _ = ptx
+                .send(HermesEvent::BrowserTakeoverRequired {
+                    subagent_session_id: ctx.browser_subagent_session_id.clone(),
+                    browser_session_id: sid.clone(),
+                    reason: tr.clone(),
+                })
+                .await;
+        }
+        Some(tr)
+    } else {
+        None
+    };
     match sess
-        .request_takeover_and_wait(reason, wait_for_finish, record_checkpoint)
+        .request_structured_takeover_and_wait(
+            reason,
+            structured_takeover,
+            wait_for_finish,
+            record_checkpoint,
+        )
         .await
     {
         Ok(outcome) => {
@@ -4235,13 +5288,64 @@ async fn tool_browser_request_takeover(args: Value, ctx: &HermesToolContext) -> 
                 None,
                 outcome.current_url.clone(),
             );
-            let msg = if outcome.resumed {
-                format!(
+            // On takeover resume, run unified host post-action enforcement (cross-origin upload
+            // wipe, secondary origin policy verification, host facts sync, and protected-page guard).
+            let mut post_takeover_snapshot: Option<String> = None;
+            if outcome.resumed {
+                match post_action_host_enforce_and_record(
+                    "browser_request_takeover",
+                    "takeover_resume",
+                    false,
+                    sess,
+                    ctx,
+                    outcome.current_url.as_deref(),
+                    outcome.page_title.as_deref(),
+                )
+                .await
+                {
+                    Ok(Some(resumed_snapshot)) => {
+                        post_takeover_snapshot = Some(resumed_snapshot);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        return HermesToolResult::err("browser_request_takeover", err);
+                    }
+                }
+            }
+            let msg = if let Some(refreshed) = post_takeover_snapshot {
+                refreshed
+            } else if outcome.resumed {
+                let base = format!(
                     "User completed browser takeover for session '{}' (URL: {}, title: {}). Live DOM refreshed. Continue executing the remaining task now.",
                     outcome.session_id,
                     outcome.current_url.as_deref().unwrap_or("unknown"),
                     outcome.page_title.as_deref().unwrap_or(""),
-                )
+                );
+                let live_snap = match outcome.snapshot.clone() {
+                    Some(mut snap) => {
+                        redact_snapshot_for_observation(&mut snap);
+                        Some(snap)
+                    }
+                    None => tokio::time::timeout(
+                        std::time::Duration::from_secs(4),
+                        sess.backend().snapshot_dom(),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|mut snap| {
+                        redact_snapshot_for_observation(&mut snap);
+                        snap
+                    }),
+                };
+                if let Some(snap) = live_snap {
+                    format!(
+                        "{base}\n{}",
+                        format_snapshot_compact_for_llm(&snap, 80, 2000, false)
+                    )
+                } else {
+                    base
+                }
             } else {
                 format!(
                     "Browser takeover requested for session '{}': {}",
@@ -4281,6 +5385,364 @@ async fn tool_browser_request_takeover(args: Value, ctx: &HermesToolContext) -> 
             );
             HermesToolResult::err("browser_request_takeover", e.to_string())
         }
+    }
+}
+
+async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let mut filenames: Vec<String> = Vec::new();
+    if let Some(arr) = args.get("files").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                filenames.push(s.to_string());
+            }
+        }
+    }
+    if let Some(single) = args.get("filename").and_then(Value::as_str) {
+        filenames.push(single.to_string());
+    }
+    if filenames.is_empty() {
+        return HermesToolResult::err(
+            "browser_upload_file",
+            "Missing required 'filename' or non-empty 'files' array (single-segment filenames only)",
+        );
+    }
+
+    let mut clean_names = Vec::with_capacity(filenames.len());
+    for raw in &filenames {
+        match validate_single_segment_filename(raw) {
+            Ok(clean) => clean_names.push(clean),
+            Err(err) => {
+                return HermesToolResult::err(
+                    "browser_upload_file",
+                    format!(
+                        "Rejected upload filename '{raw}': only single-segment sandbox filenames are allowed ({err:?})"
+                    ),
+                );
+            }
+        }
+    }
+
+    let locator = parse_semantic_locator(&args, false);
+    if locator.is_empty() {
+        return HermesToolResult::err(
+            "browser_upload_file",
+            "Provide a ref_id, semantic locator, or selector identifying the <input type=\"file\"> element",
+        );
+    }
+
+    let acquired = match resolve_and_lock_session("browser_upload_file", &args, ctx, None).await {
+        Ok(a) => a,
+        Err(err_res) => return err_res,
+    };
+    let sess = acquired.session();
+    let sandbox = match ctx.browser_sandbox.clone().or_else(|| {
+        resolve_orchestrator_for_session(ctx, sess)
+            .and_then(|orch| orch.session_sandbox(sess.session_id()))
+    }) {
+        Some(sb) => sb,
+        None => {
+            return HermesToolResult::err(
+                "browser_upload_file",
+                "No isolated SessionSandbox bound to this browser session",
+            );
+        }
+    };
+
+    // Pre-upload authoritative origin check: if the page navigated cross-origin via click/JS
+    // since files were staged, wipe `uploads/` immediately before resolving upload paths.
+    if let Ok(cur_url) = sess.backend().current_url().await {
+        if let Ok(cur_origin) = NormalizedOrigin::parse(&cur_url) {
+            if let Ok(cleanup) = sandbox.on_origin_changed(cur_origin.as_str()) {
+                if cleanup.removed_files > 0 {
+                    if let Some(ref facts) = ctx.browser_host_facts {
+                        facts.record_uploads_cleaned(cleanup.removed_files);
+                    }
+                }
+                if cleanup.origin_changed {
+                    return HermesToolResult::err(
+                        "browser_upload_file",
+                        format!(
+                            "Uploads cleared automatically due to cross-origin transition to '{}'; re-stage explicitly if intended.",
+                            cur_origin.as_str()
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    let verified_paths = match sandbox.resolve_upload_batch(&clean_names) {
+        Ok(paths) => paths,
+        Err(e) => {
+            return HermesToolResult::err(
+                "browser_upload_file",
+                format!("Sandboxed upload verification failed: {e}"),
+            );
+        }
+    };
+
+    let gate_info = match sess
+        .prepare_step("browser_upload_file", Some(locator.clone()), None)
+        .await
+    {
+        Ok(g) => g,
+        Err(e) => return HermesToolResult::err("browser_upload_file", e.to_string()),
+    };
+
+    let backend = sess.backend();
+    let start = Instant::now();
+    let upload_res = backend
+        .upload_sandboxed_files(&locator, &verified_paths)
+        .await;
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    match upload_res {
+        Ok(outcome) => {
+            let page_url = backend.current_url().await.ok();
+            sess.emit_step_completed(
+                gate_info.step_index,
+                "browser_upload_file",
+                elapsed_ms,
+                Some(locator),
+                page_url.clone(),
+            );
+            let mut summary = format!(
+                "Uploaded {} sandboxed file(s) [{}] ({elapsed_ms}ms)",
+                clean_names.len(),
+                clean_names.join(", ")
+            );
+            match post_action_host_enforce_and_record(
+                "browser_upload_file",
+                "upload_file",
+                false,
+                sess,
+                ctx,
+                page_url.as_deref(),
+                None,
+            )
+            .await
+            {
+                Ok(Some(resumed_snapshot)) => {
+                    summary = format!("{summary}\n{resumed_snapshot}");
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return HermesToolResult::err("browser_upload_file", err);
+                }
+            }
+            let structured = json!({
+                "ok": outcome.ok,
+                "operation": "upload_files",
+                "files": clean_names,
+                "duration_ms": elapsed_ms,
+            });
+            attach_resumed_context(
+                HermesToolResult::ok("browser_upload_file", summary, Some(structured)),
+                &gate_info,
+            )
+        }
+        Err(e) => {
+            sess.emit_step_failed(
+                gate_info.step_index,
+                "browser_upload_file",
+                elapsed_ms,
+                e.to_string(),
+            );
+            HermesToolResult::err("browser_upload_file", e.to_string())
+        }
+    }
+}
+
+async fn tool_read_reference_file(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let raw_name = args
+        .get("filename")
+        .or_else(|| args.get("path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(raw) = raw_name else {
+        return HermesToolResult::err(
+            "read_reference_file",
+            "Missing required 'filename' parameter (single-segment filename inside references/)",
+        );
+    };
+    let max_bytes = args
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(64 * 1024)
+        .clamp(1, 256 * 1024) as usize;
+
+    // 1. Validate against isolated SecurityEngine TirPolicy (blocks uploads/ and external roots).
+    if let Ok(sec) = ctx.security.read() {
+        if let Err(err) = sec.validate_path(Path::new(raw)) {
+            return HermesToolResult::err("read_reference_file", err);
+        }
+    }
+
+    // 2. Enforce strict single-segment filename and OS-level O_NOFOLLOW containment inside references/.
+    let clean_name = match validate_single_segment_filename(raw) {
+        Ok(name) => name,
+        Err(err) => {
+            return HermesToolResult::err(
+                "read_reference_file",
+                format!("Rejected reference filename '{raw}': {err:?}"),
+            );
+        }
+    };
+    let Some(ref sandbox) = ctx.browser_sandbox else {
+        return HermesToolResult::err(
+            "read_reference_file",
+            "No browser subagent references/ sandbox attached to this context",
+        );
+    };
+    let verified_path = match sandbox.resolve_reference_file(&clean_name) {
+        Ok(p) => p,
+        Err(e) => {
+            return HermesToolResult::err(
+                "read_reference_file",
+                format!("Reference file '{clean_name}' rejected by sandbox containment: {e}"),
+            );
+        }
+    };
+    if let Ok(sec) = ctx.security.read() {
+        if let Err(err) = sec.validate_path(&verified_path) {
+            return HermesToolResult::err("read_reference_file", err);
+        }
+    }
+
+    match fs::read(&verified_path) {
+        Ok(bytes) => {
+            let truncated = bytes.len() > max_bytes;
+            let slice = if truncated { &bytes[..max_bytes] } else { &bytes };
+            let text = String::from_utf8_lossy(slice).into_owned();
+            HermesToolResult::ok(
+                "read_reference_file",
+                text,
+                Some(json!({
+                    "filename": clean_name,
+                    "bytes_read": slice.len(),
+                    "total_bytes": bytes.len(),
+                    "truncated": truncated,
+                })),
+            )
+        }
+        Err(e) => HermesToolResult::err(
+            "read_reference_file",
+            format!("Failed reading reference file '{clean_name}': {e}"),
+        ),
+    }
+}
+
+async fn tool_browser_subagent(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let req: BrowserSubagentRequest = match serde_json::from_value(args) {
+        Ok(r) => r,
+        Err(e) => {
+            return HermesToolResult::err(
+                "browser_subagent",
+                format!("Invalid browser_subagent arguments: {e}"),
+            );
+        }
+    };
+    if req.task.trim().is_empty() {
+        return HermesToolResult::err("browser_subagent", "Missing required non-empty 'task'");
+    }
+    let Some(ref manager) = ctx.browser_subagent_manager else {
+        return HermesToolResult::err(
+            "browser_subagent",
+            "BrowserSubagentManager is not attached to HermesToolContext",
+        );
+    };
+    let Some(transport) = manager.transport() else {
+        return HermesToolResult::err(
+            "browser_subagent",
+            "No BrowserSubagentTransport configured on BrowserSubagentManager",
+        );
+    };
+
+    let requested_sub_sid = req.subagent_session_id.clone();
+    let call_ctx = BrowserSubagentCallContext {
+        parent_session_id: ctx.session_id.clone(),
+        chat_id: ctx.chat_id,
+        bot_id: ctx.bot_id.map(|id| id.to_string()),
+        user_id: ctx.user_id.map(|id| id.to_string()),
+        workspace_root: ctx.workspace_root.clone(),
+        active_model: ctx.active_model.clone(),
+        caller_depth: ctx.caller_depth,
+        cancellation: Arc::clone(&ctx.cancellation),
+        parent_event_tx: ctx.browser_parent_event_tx.clone(),
+        parent_security: Some(Arc::clone(&ctx.security)),
+    };
+
+    match transport.run_task(req, call_ctx).await {
+        Ok(resp) => {
+            let facts_block = resp
+                .host_facts
+                .render_system_block(ctx.current_tool_call_id.as_deref());
+            let summary_body = format!(
+                "subagent_session_id: {}\nstatus: {:?}\niterations_used: {}\nsummary:\n{}",
+                resp.subagent_session_id,
+                resp.status,
+                resp.iterations_used,
+                resp.untrusted_summary
+            );
+            let structured = serde_json::to_value(&resp).ok();
+            let mut res = if resp.status == BrowserSubagentStatus::Failed {
+                let mut err_res = HermesToolResult::err("browser_subagent", summary_body);
+                err_res.structured = structured;
+                err_res
+            } else {
+                HermesToolResult::ok("browser_subagent", summary_body, structured)
+            };
+            res.artifacts = resp.artifacts;
+            res.with_untrusted_output(true)
+                .with_trusted_host_facts(facts_block)
+        }
+        Err(e) => {
+            let mut err_res =
+                HermesToolResult::err("browser_subagent", e).with_untrusted_output(true);
+            if let Some(ref sid) = requested_sub_sid {
+                if let Some(managed) = manager.get_session(sid) {
+                    let facts_block = managed
+                        .host_facts
+                        .snapshot()
+                        .render_system_block(ctx.current_tool_call_id.as_deref());
+                    err_res = err_res.with_trusted_host_facts(facts_block);
+                }
+            }
+            err_res
+        }
+    }
+}
+
+async fn tool_browser_subagent_close(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let Some(sid) = args
+        .get("subagent_session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return HermesToolResult::err(
+            "browser_subagent_close",
+            "Missing required 'subagent_session_id'",
+        );
+    };
+    let Some(ref manager) = ctx.browser_subagent_manager else {
+        return HermesToolResult::err(
+            "browser_subagent_close",
+            "BrowserSubagentManager is not attached to HermesToolContext",
+        );
+    };
+    let close_res = if let Some(transport) = manager.transport() {
+        transport.close_session(sid).await
+    } else {
+        manager.close_session(sid, ctx.browser_sessions.as_deref())
+    };
+    match close_res {
+        Ok(()) => HermesToolResult::ok(
+            "browser_subagent_close",
+            format!("Closed browser subagent session '{sid}' and cleaned up its sandbox."),
+            Some(json!({ "ok": true, "subagent_session_id": sid })),
+        ),
+        Err(e) => HermesToolResult::err("browser_subagent_close", e),
     }
 }
 
@@ -5686,6 +7148,215 @@ pub fn synthesize_speech_wav(text: &str, sample_rate: u32) -> Result<(Vec<u8>, u
     Ok((wav_bytes, duration_ms, packed_waveform))
 }
 
+fn media_provider_unavailable(
+    tool_name: &str,
+    provider: &str,
+    code: &str,
+    reason: impl Into<String>,
+    extra: Option<Value>,
+) -> HermesToolResult {
+    let msg = reason.into();
+    let mut payload = json!({
+        "status": "unavailable",
+        "code": code,
+        "provider": provider,
+        "reason": msg,
+    });
+    if let (Some(dst), Some(Value::Object(src))) = (payload.as_object_mut(), extra) {
+        for (k, v) in src {
+            dst.entry(k).or_insert(v);
+        }
+    }
+    let mut res = HermesToolResult::err(tool_name, msg);
+    res.structured = Some(payload);
+    res
+}
+
+async fn execute_openai_tts_request(
+    http_client: &reqwest::Client,
+    endpoint_url: &str,
+    api_key: &str,
+    voice: &str,
+    text: &str,
+) -> Result<Vec<u8>, String> {
+    let resp = http_client
+        .post(endpoint_url)
+        .bearer_auth(api_key)
+        .json(&json!({
+            "model": "gpt-4o-mini-tts",
+            "voice": voice,
+            "input": text,
+            "response_format": "wav"
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("TTS request failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "TTS provider returned HTTP {}: {}",
+            status.as_u16(),
+            body.chars().take(240).collect::<String>()
+        ));
+    }
+    resp.bytes()
+        .await
+        .map(|b| b.to_vec())
+        .map_err(|e| format!("Failed reading TTS audio body: {e}"))
+}
+
+async fn execute_openai_stt_request(
+    http_client: &reqwest::Client,
+    endpoint_url: &str,
+    api_key: &str,
+    language: &str,
+    audio_bytes: Vec<u8>,
+) -> Result<String, String> {
+    let file_part = reqwest::multipart::Part::bytes(audio_bytes)
+        .file_name("audio.wav")
+        .mime_str("audio/wav")
+        .map_err(|e| format!("Invalid audio MIME: {e}"))?;
+    let form = reqwest::multipart::Form::new()
+        .text("model", "whisper-1")
+        .text("language", language.to_string())
+        .part("file", file_part);
+    let resp = http_client
+        .post(endpoint_url)
+        .bearer_auth(api_key)
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|e| format!("STT request failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "STT provider returned HTTP {}: {}",
+            status.as_u16(),
+            body.chars().take(240).collect::<String>()
+        ));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid STT JSON response: {e}"))?;
+    let text = body
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if text.is_empty() {
+        return Err("STT provider returned an empty transcript".into());
+    }
+    Ok(text)
+}
+
+async fn execute_vision_chat_request(
+    http_client: &reqwest::Client,
+    endpoint_url: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    image_url: &str,
+    detail: &str,
+) -> Result<String, String> {
+    let resp = http_client
+        .post(endpoint_url)
+        .bearer_auth(api_key)
+        .json(&json!({
+            "model": model,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": prompt },
+                    { "type": "image_url", "image_url": { "url": image_url, "detail": detail } }
+                ]
+            }],
+            "max_tokens": 1024
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Vision model request failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "Vision provider returned HTTP {}: {}",
+            status.as_u16(),
+            body.chars().take(240).collect::<String>()
+        ));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid vision provider JSON response: {e}"))?;
+    let content = body
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|v| {
+            v.as_str().map(ToString::to_string).or_else(|| {
+                v.as_array().map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+            })
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Vision provider returned empty analysis content".to_string())?;
+    Ok(content)
+}
+
+async fn execute_openai_image_gen_request(
+    http_client: &reqwest::Client,
+    endpoint_url: &str,
+    api_key: &str,
+    prompt: &str,
+    size: &str,
+) -> Result<String, String> {
+    let resp = http_client
+        .post(endpoint_url)
+        .bearer_auth(api_key)
+        .json(&json!({
+            "model": "gpt-image-1",
+            "prompt": prompt,
+            "size": size,
+            "response_format": "b64_json"
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Image generation request failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "Image generation provider returned HTTP {}: {}",
+            status.as_u16(),
+            body.chars().take(240).collect::<String>()
+        ));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid image generation JSON response: {e}"))?;
+    let b64 = body
+        .get("data")
+        .and_then(|d| d.get(0))
+        .and_then(|i| i.get("b64_json"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Image generation provider response missing data[0].b64_json".to_string())?;
+    Ok(b64.to_string())
+}
+
 async fn tool_text_to_speech(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     let Some(text) = args.get("text").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
         return HermesToolResult::err("text_to_speech", "Missing required 'text' parameter");
@@ -5693,7 +7364,7 @@ async fn tool_text_to_speech(args: Value, ctx: &HermesToolContext) -> HermesTool
     let provider = args
         .get("provider")
         .and_then(|v| v.as_str())
-        .unwrap_or("local")
+        .unwrap_or("auto")
         .trim()
         .to_ascii_lowercase();
     let voice = args
@@ -5705,78 +7376,143 @@ async fn tool_text_to_speech(args: Value, ctx: &HermesToolContext) -> HermesTool
         .and_then(|v| v.as_u64())
         .unwrap_or(16_000) as u32;
 
-    let mut used_provider = "local_pcm_riff".to_string();
-    let mut mime = "audio/wav".to_string();
-    let mut ext = "wav";
-    let mut audio_bytes: Option<Vec<u8>> = None;
-    let mut duration_ms = 0u64;
-    let mut waveform_b64 = None;
-
-    if matches!(provider.as_str(), "openai" | "auto") {
-        if let Ok(api_key) = std::env::var("OPENAI_API_KEY") {
-            if !api_key.trim().is_empty() {
-                if let Ok(resp) = ctx
-                    .http_client
-                    .post("https://api.openai.com/v1/audio/speech")
-                    .bearer_auth(api_key)
-                    .json(&json!({
-                        "model": "gpt-4o-mini-tts",
-                        "voice": voice,
-                        "input": text,
-                        "response_format": "wav"
-                    }))
-                    .send()
-                    .await
-                {
-                    if resp.status().is_success() {
-                        if let Ok(bytes) = resp.bytes().await {
-                            audio_bytes = Some(bytes.to_vec());
-                            used_provider = "openai".into();
-                        }
-                    }
-                }
-            }
-        }
-    } else if provider == "elevenlabs" {
-        if let Ok(api_key) = std::env::var("ELEVENLABS_API_KEY") {
-            if !api_key.trim().is_empty() {
-                let url = format!("https://api.elevenlabs.io/v1/text-to-speech/{voice}");
-                if let Ok(resp) = ctx
-                    .http_client
-                    .post(&url)
-                    .header("xi-api-key", api_key)
-                    .json(&json!({ "text": text }))
-                    .send()
-                    .await
-                {
-                    if resp.status().is_success() {
-                        if let Ok(bytes) = resp.bytes().await {
-                            audio_bytes = Some(bytes.to_vec());
-                            used_provider = "elevenlabs".into();
-                            mime = "audio/mpeg".into();
-                            ext = "mp3";
-                        }
-                    }
-                }
-            }
-        }
+    if provider == "local" {
+        return media_provider_unavailable(
+            "text_to_speech",
+            "local",
+            "PROVIDER_UNSUPPORTED",
+            "Synthetic local sine-wave TTS fallback is disabled. Configure OPENAI_API_KEY, ELEVENLABS_API_KEY, or FABUSHI_TTS_ENDPOINT_URL to use a real TTS provider.",
+            None,
+        );
     }
 
-    if audio_bytes.is_none() {
-        match synthesize_speech_wav(text, sample_rate) {
-            Ok((wav, dur, wf)) => {
-                audio_bytes = Some(wav);
-                duration_ms = dur;
-                waveform_b64 = Some(base64_encode(&wf));
-                if provider != "local" && provider != "auto" {
-                    used_provider = format!("{provider}_fallback_local_wav");
-                }
-            }
-            Err(e) => return HermesToolResult::err("text_to_speech", e),
-        }
-    }
+    let custom_endpoint = fabushi_harness::brand::BrandEnvResolver::resolve("TTS_ENDPOINT_URL")
+        .map(|v| v.value.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let openai_key = fabushi_harness::brand::BrandEnvResolver::resolve("TTS_API_KEY")
+        .map(|v| v.value)
+        .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let elevenlabs_key = std::env::var("ELEVENLABS_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
-    let bytes = audio_bytes.unwrap_or_default();
+    let (bytes, used_provider, mime, ext) = if let Some(ref endpoint) = custom_endpoint {
+        let Some(ref api_key) = openai_key else {
+            return media_provider_unavailable(
+                "text_to_speech",
+                "custom_tts",
+                "PROVIDER_NOT_CONFIGURED",
+                "FABUSHI_TTS_ENDPOINT_URL is set, but no FABUSHI_TTS_API_KEY or OPENAI_API_KEY is configured.",
+                None,
+            );
+        };
+        if let Err(err) = resolve_and_validate_public_http_url(endpoint).await {
+            return media_provider_unavailable(
+                "text_to_speech",
+                "custom_tts",
+                "BLOCKED_ENDPOINT",
+                format!("Blocked unsafe TTS endpoint URL: {err}"),
+                None,
+            );
+        }
+        match execute_openai_tts_request(&ctx.http_client, endpoint, api_key, voice, text).await {
+            Ok(bytes) => (bytes, "custom_tts".to_string(), "audio/wav".to_string(), "wav"),
+            Err(err) => {
+                return media_provider_unavailable(
+                    "text_to_speech",
+                    "custom_tts",
+                    "PROVIDER_REQUEST_FAILED",
+                    err,
+                    None,
+                );
+            }
+        }
+    } else if matches!(provider.as_str(), "openai" | "auto") && openai_key.is_some() {
+        let api_key = openai_key.as_deref().unwrap_or_default();
+        match execute_openai_tts_request(
+            &ctx.http_client,
+            "https://api.openai.com/v1/audio/speech",
+            api_key,
+            voice,
+            text,
+        )
+        .await
+        {
+            Ok(bytes) => (bytes, "openai".to_string(), "audio/wav".to_string(), "wav"),
+            Err(err) => {
+                return media_provider_unavailable(
+                    "text_to_speech",
+                    "openai",
+                    "PROVIDER_REQUEST_FAILED",
+                    err,
+                    None,
+                );
+            }
+        }
+    } else if matches!(provider.as_str(), "elevenlabs" | "auto") && elevenlabs_key.is_some() {
+        let api_key = elevenlabs_key.as_deref().unwrap_or_default();
+        let url = format!("https://api.elevenlabs.io/v1/text-to-speech/{voice}");
+        let resp = match ctx
+            .http_client
+            .post(&url)
+            .header("xi-api-key", api_key)
+            .json(&json!({ "text": text }))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return media_provider_unavailable(
+                    "text_to_speech",
+                    "elevenlabs",
+                    "PROVIDER_REQUEST_FAILED",
+                    format!("ElevenLabs TTS request failed: {e}"),
+                    None,
+                );
+            }
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return media_provider_unavailable(
+                "text_to_speech",
+                "elevenlabs",
+                "PROVIDER_REQUEST_FAILED",
+                format!(
+                    "ElevenLabs TTS returned HTTP {}: {}",
+                    status.as_u16(),
+                    body.chars().take(240).collect::<String>()
+                ),
+                None,
+            );
+        }
+        match resp.bytes().await {
+            Ok(bytes) => (bytes.to_vec(), "elevenlabs".to_string(), "audio/mpeg".to_string(), "mp3"),
+            Err(e) => {
+                return media_provider_unavailable(
+                    "text_to_speech",
+                    "elevenlabs",
+                    "PROVIDER_REQUEST_FAILED",
+                    format!("Failed reading ElevenLabs audio body: {e}"),
+                    None,
+                );
+            }
+        }
+    } else {
+        return media_provider_unavailable(
+            "text_to_speech",
+            &provider,
+            "PROVIDER_NOT_CONFIGURED",
+            format!(
+                "Text-to-speech provider '{provider}' is unavailable: configure OPENAI_API_KEY, ELEVENLABS_API_KEY, or FABUSHI_TTS_ENDPOINT_URL."
+            ),
+            None,
+        );
+    };
+
     let mut saved_path = None;
     if let Some(raw_path) = args.get("output_path").and_then(|v| v.as_str()) {
         let resolved = match ctx.security.read() {
@@ -5801,11 +7537,10 @@ async fn tool_text_to_speech(args: Value, ctx: &HermesToolContext) -> HermesTool
     HermesToolResult::ok(
         "text_to_speech",
         format!(
-            "Synthesized {} bytes ({}) via {} [duration_ms={}]",
+            "Synthesized {} bytes ({}) via {}",
             bytes.len(),
             if is_riff_wave { "RIFF/WAVE" } else { mime.as_str() },
             used_provider,
-            duration_ms
         ),
         Some(json!({
             "provider": used_provider,
@@ -5813,10 +7548,8 @@ async fn tool_text_to_speech(args: Value, ctx: &HermesToolContext) -> HermesTool
             "mime_type": mime,
             "byte_len": bytes.len(),
             "sample_rate": sample_rate,
-            "duration_ms": duration_ms,
             "is_riff_wave": is_riff_wave,
             "output_path": saved_path,
-            "waveform_base64": waveform_b64,
         })),
     )
     .with_artifact(HermesToolArtifact {
@@ -5825,7 +7558,7 @@ async fn tool_text_to_speech(args: Value, ctx: &HermesToolContext) -> HermesTool
         mime_type: mime,
         path: saved_path,
         data_base64: Some(b64),
-        metadata: json!({ "sample_rate": sample_rate, "duration_ms": duration_ms }),
+        metadata: json!({ "sample_rate": sample_rate }),
     })
 }
 
@@ -5833,7 +7566,8 @@ async fn tool_speech_to_text(args: Value, ctx: &HermesToolContext) -> HermesTool
     let provider = args
         .get("provider")
         .and_then(|v| v.as_str())
-        .unwrap_or("local")
+        .unwrap_or("auto")
+        .trim()
         .to_ascii_lowercase();
     let language = args
         .get("language")
@@ -5861,175 +7595,225 @@ async fn tool_speech_to_text(args: Value, ctx: &HermesToolContext) -> HermesTool
         return HermesToolResult::err("speech_to_text", "Provide 'audio_path' or 'audio_base64'");
     };
 
-    if matches!(provider.as_str(), "openai" | "whisper") {
-        if let Ok(api_key) = std::env::var("OPENAI_API_KEY") {
-            if !api_key.trim().is_empty() {
-                let part = reqwest::multipart::Part::bytes(audio_bytes.clone())
-                    .file_name("audio.wav")
-                    .mime_str("audio/wav");
-                if let Ok(file_part) = part {
-                    let form = reqwest::multipart::Form::new()
-                        .text("model", "whisper-1")
-                        .text("language", language.to_string())
-                        .part("file", file_part);
-                    if let Ok(resp) = ctx
-                        .http_client
-                        .post("https://api.openai.com/v1/audio/transcriptions")
-                        .bearer_auth(api_key)
-                        .multipart(form)
-                        .send()
-                        .await
-                    {
-                        if resp.status().is_success() {
-                            if let Ok(body) = resp.json::<Value>().await {
-                                let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                return HermesToolResult::ok(
-                                    "speech_to_text",
-                                    text.clone(),
-                                    Some(json!({
-                                        "provider": "openai_whisper",
-                                        "transcript": text,
-                                        "confidence": 0.95,
-                                        "language": language,
-                                    })),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Local WAV PCM inspection & deterministic STT adapter
-    if let Ok(decoded) = decode_wav_pcm(&audio_bytes) {
-        let rms = compute_pcm_rms_level(&decoded.samples);
-        let confidence = if rms > 100 { 0.88 } else { 0.42 };
-        let transcript = if rms <= 20 {
-            "[silence detected in audio buffer]".to_string()
-        } else {
-            format!(
-                "[local audio segment: {}ms @ {}Hz, {}ch, rms={}]",
-                decoded.duration_ms, decoded.sample_rate, decoded.channels, rms
-            )
-        };
-        return HermesToolResult::ok(
+    if provider == "local" {
+        return media_provider_unavailable(
             "speech_to_text",
-            transcript.clone(),
-            Some(json!({
-                "provider": "local_wav_stt",
-                "transcript": transcript,
-                "confidence": confidence,
-                "duration_ms": decoded.duration_ms,
-                "sample_rate": decoded.sample_rate,
-                "channels": decoded.channels,
-                "rms_level": rms,
-                "language": language,
-            })),
+            "local",
+            "PROVIDER_UNSUPPORTED",
+            "Local placeholder STT fallback is disabled. Configure OPENAI_API_KEY or FABUSHI_STT_ENDPOINT_URL to transcribe audio with a real Whisper/STT provider.",
+            Some(json!({ "byte_len": audio_bytes.len(), "language": language })),
         );
     }
 
-    HermesToolResult::ok(
-        "speech_to_text",
-        format!("[local audio payload ({} bytes); configure OPENAI_API_KEY or pass WAV PCM for full transcription]", audio_bytes.len()),
-        Some(json!({
-            "provider": "local_stt_fallback",
-            "transcript": "",
-            "confidence": 0.5,
-            "duration_ms": 0,
-            "byte_len": audio_bytes.len(),
-            "language": language,
-        })),
-    )
+    let custom_endpoint = fabushi_harness::brand::BrandEnvResolver::resolve("STT_ENDPOINT_URL")
+        .map(|v| v.value.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let api_key = fabushi_harness::brand::BrandEnvResolver::resolve("STT_API_KEY")
+        .map(|v| v.value)
+        .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (endpoint, provider_label) = if let Some(ref ep) = custom_endpoint {
+        if let Err(err) = resolve_and_validate_public_http_url(ep).await {
+            return media_provider_unavailable(
+                "speech_to_text",
+                "custom_stt",
+                "BLOCKED_ENDPOINT",
+                format!("Blocked unsafe STT endpoint URL: {err}"),
+                None,
+            );
+        }
+        (ep.as_str(), "custom_stt")
+    } else if matches!(provider.as_str(), "openai" | "whisper" | "auto") {
+        ("https://api.openai.com/v1/audio/transcriptions", "openai_whisper")
+    } else {
+        return media_provider_unavailable(
+            "speech_to_text",
+            &provider,
+            "PROVIDER_UNSUPPORTED",
+            format!("Unsupported speech-to-text provider '{provider}'."),
+            None,
+        );
+    };
+
+    let Some(ref key) = api_key else {
+        return media_provider_unavailable(
+            "speech_to_text",
+            provider_label,
+            "PROVIDER_NOT_CONFIGURED",
+            "Speech-to-text provider is unavailable: configure OPENAI_API_KEY or FABUSHI_STT_ENDPOINT_URL + FABUSHI_STT_API_KEY.",
+            Some(json!({ "byte_len": audio_bytes.len(), "language": language })),
+        );
+    };
+
+    match execute_openai_stt_request(&ctx.http_client, endpoint, key, language, audio_bytes).await {
+        Ok(text) => HermesToolResult::ok(
+            "speech_to_text",
+            text.clone(),
+            Some(json!({
+                "provider": provider_label,
+                "transcript": text,
+                "language": language,
+            })),
+        ),
+        Err(err) => media_provider_unavailable(
+            "speech_to_text",
+            provider_label,
+            "PROVIDER_REQUEST_FAILED",
+            err,
+            None,
+        ),
+    }
 }
 
 async fn tool_vision_analyze(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
-    let Some(prompt) = args.get("prompt").and_then(|v| v.as_str()) else {
+    let Some(prompt) = args.get("prompt").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
         return HermesToolResult::err("vision_analyze", "Missing required 'prompt'");
     };
     let detail = args.get("detail").and_then(|v| v.as_str()).unwrap_or("auto");
+    let requested_model = args
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
 
-    if let Some(image_url) = args.get("image_url").and_then(|v| v.as_str()) {
-        let payload = json!({
-            "type": "image_url",
-            "image_url": { "url": image_url, "detail": detail }
-        });
-        return HermesToolResult::ok(
-            "vision_analyze",
-            format!("Prepared multimodal vision inspection payload for URL '{image_url}' with prompt: {prompt}"),
-            Some(json!({
-                "prompt": prompt,
-                "source": "url",
-                "openai_block": payload,
-            })),
-        );
-    }
-
-    let bytes = if let Some(b64) = args.get("image_base64").and_then(|v| v.as_str()) {
-        match base64_decode(b64) {
-            Ok(b) => b,
-            Err(e) => return HermesToolResult::err("vision_analyze", format!("Invalid image_base64: {e}")),
+    let (image_ref_url, meta_extra) = if let Some(image_url) = args.get("image_url").and_then(|v| v.as_str()) {
+        let trimmed = image_url.trim();
+        if trimmed.is_empty() {
+            return HermesToolResult::err("vision_analyze", "'image_url' cannot be empty");
         }
-    } else if let Some(raw_path) = args.get("image_path").and_then(|v| v.as_str()) {
-        let resolved = match ctx.security.read() {
-            Ok(sec) => match sec.validate_path(Path::new(raw_path)) {
-                Ok(p) => p,
-                Err(e) => return HermesToolResult::err("vision_analyze", e),
-            },
-            Err(_) => return HermesToolResult::err("vision_analyze", "SecurityEngine lock poisoned"),
-        };
-        match fs::read(&resolved) {
-            Ok(b) => b,
-            Err(e) => return HermesToolResult::err("vision_analyze", format!("Failed reading image: {e}")),
+        if !trimmed.starts_with("data:") {
+            if let Err(err) = resolve_and_validate_public_http_url(trimmed).await {
+                return HermesToolResult::err(
+                    "vision_analyze",
+                    format!("Blocked unsafe image_url: {err}"),
+                );
+            }
         }
+        (trimmed.to_string(), json!({ "source": "url" }))
     } else {
-        return HermesToolResult::err(
+        let bytes = if let Some(b64) = args.get("image_base64").and_then(|v| v.as_str()) {
+            match base64_decode(b64) {
+                Ok(b) => b,
+                Err(e) => return HermesToolResult::err("vision_analyze", format!("Invalid image_base64: {e}")),
+            }
+        } else if let Some(raw_path) = args.get("image_path").and_then(|v| v.as_str()) {
+            let resolved = match ctx.security.read() {
+                Ok(sec) => match sec.validate_path(Path::new(raw_path)) {
+                    Ok(p) => p,
+                    Err(e) => return HermesToolResult::err("vision_analyze", e),
+                },
+                Err(_) => return HermesToolResult::err("vision_analyze", "SecurityEngine lock poisoned"),
+            };
+            match fs::read(&resolved) {
+                Ok(b) => b,
+                Err(e) => return HermesToolResult::err("vision_analyze", format!("Failed reading image: {e}")),
+            }
+        } else {
+            return HermesToolResult::err(
+                "vision_analyze",
+                "Provide 'image_path', 'image_base64', or 'image_url'",
+            );
+        };
+
+        let (width, height, format, has_alpha) = match ThumbnailGenerator::probe_metadata(&bytes) {
+            Ok(meta) => (meta.width, meta.height, meta.format, meta.has_alpha),
+            Err(_) => probe_basic_image_header(&bytes),
+        };
+        let mime = match format.as_str() {
+            "png" => "image/png",
+            "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            "svg" => "image/svg+xml",
+            _ => "application/octet-stream",
+        };
+        let data_url = format!("data:{mime};base64,{}", base64_encode(&bytes));
+        (
+            data_url,
+            json!({
+                "source": "binary",
+                "width": width,
+                "height": height,
+                "format": format,
+                "has_alpha": has_alpha,
+                "byte_len": bytes.len(),
+                "mime_type": mime,
+            }),
+        )
+    };
+
+    let custom_endpoint = fabushi_harness::brand::BrandEnvResolver::resolve("VISION_ENDPOINT_URL")
+        .map(|v| v.value.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let api_key = fabushi_harness::brand::BrandEnvResolver::resolve("VISION_API_KEY")
+        .map(|v| v.value)
+        .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let vision_model = requested_model
+        .or_else(|| {
+            fabushi_harness::brand::BrandEnvResolver::resolve("VISION_MODEL")
+                .map(|v| v.value.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "gpt-4o-mini".to_string());
+
+    let (endpoint, provider_label) = if let Some(ref ep) = custom_endpoint {
+        if let Err(err) = resolve_and_validate_public_http_url(ep).await {
+            return media_provider_unavailable(
+                "vision_analyze",
+                "custom_vision",
+                "BLOCKED_ENDPOINT",
+                format!("Blocked unsafe vision endpoint URL: {err}"),
+                Some(meta_extra),
+            );
+        }
+        (ep.as_str(), "custom_vision")
+    } else {
+        ("https://api.openai.com/v1/chat/completions", "openai_vision")
+    };
+
+    let Some(ref key) = api_key else {
+        return media_provider_unavailable(
             "vision_analyze",
-            "Provide 'image_path', 'image_base64', or 'image_url'",
+            provider_label,
+            "VISION_MODEL_NOT_CONFIGURED",
+            "Vision analysis unavailable: no multimodal vision model credentials configured (set OPENAI_API_KEY or FABUSHI_VISION_ENDPOINT_URL + FABUSHI_VISION_API_KEY).",
+            Some(meta_extra),
         );
     };
 
-    let (width, height, format, has_alpha) = match ThumbnailGenerator::probe_metadata(&bytes) {
-        Ok(meta) => (meta.width, meta.height, meta.format, meta.has_alpha),
-        Err(_) => probe_basic_image_header(&bytes),
-    };
-
-    let mime = match format.as_str() {
-        "png" => "image/png",
-        "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "svg" => "image/svg+xml",
-        _ => "application/octet-stream",
-    };
-    let b64 = base64_encode(&bytes);
-
-    let openai_block = json!({
-        "type": "image_url",
-        "image_url": { "url": format!("data:{mime};base64,{b64}"), "detail": detail }
-    });
-    let anthropic_block = json!({
-        "type": "image",
-        "source": { "type": "base64", "media_type": mime, "data": b64 }
-    });
-
-    HermesToolResult::ok(
-        "vision_analyze",
-        format!(
-            "Inspected {format} image ({width}x{height}, has_alpha={has_alpha}, {} bytes) for prompt: {prompt}",
-            bytes.len()
-        ),
-        Some(json!({
-            "width": width,
-            "height": height,
-            "format": format,
-            "has_alpha": has_alpha,
-            "byte_len": bytes.len(),
-            "mime_type": mime,
-            "openai_block": openai_block,
-            "anthropic_block": anthropic_block,
-        })),
+    match execute_vision_chat_request(
+        &ctx.http_client,
+        endpoint,
+        key,
+        &vision_model,
+        prompt,
+        &image_ref_url,
+        detail,
     )
+    .await
+    {
+        Ok(analysis) => {
+            let mut structured = meta_extra;
+            if let Some(obj) = structured.as_object_mut() {
+                obj.insert("provider".into(), json!(provider_label));
+                obj.insert("model".into(), json!(vision_model));
+                obj.insert("analysis".into(), json!(analysis));
+            }
+            HermesToolResult::ok("vision_analyze", analysis, Some(structured))
+        }
+        Err(err) => media_provider_unavailable(
+            "vision_analyze",
+            provider_label,
+            "VISION_REQUEST_FAILED",
+            err,
+            Some(meta_extra),
+        ),
+    }
 }
 
 fn probe_basic_image_header(bytes: &[u8]) -> (u32, u32, String, bool) {
@@ -6054,97 +7838,109 @@ async fn tool_image_generate(args: Value, ctx: &HermesToolContext) -> HermesTool
     let Some(prompt) = args.get("prompt").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
         return HermesToolResult::err("image_generate", "Missing required 'prompt'");
     };
-    let size = args.get("size").and_then(|v| v.as_str()).unwrap_or("512x512");
+    let size = args.get("size").and_then(|v| v.as_str()).unwrap_or("1024x1024");
     let provider = args
         .get("provider")
         .and_then(|v| v.as_str())
-        .unwrap_or("local")
-        .to_ascii_lowercase();
-    let format = args
-        .get("format")
-        .and_then(|v| v.as_str())
-        .unwrap_or("svg")
+        .unwrap_or("auto")
+        .trim()
         .to_ascii_lowercase();
 
-    let (w, h) = parse_size_dims(size);
-
-    if matches!(provider.as_str(), "openai" | "auto") {
-        if let Ok(api_key) = std::env::var("OPENAI_API_KEY") {
-            if !api_key.trim().is_empty() {
-                if let Ok(resp) = ctx
-                    .http_client
-                    .post("https://api.openai.com/v1/images/generations")
-                    .bearer_auth(api_key)
-                    .json(&json!({
-                        "model": "gpt-image-1",
-                        "prompt": prompt,
-                        "size": size,
-                        "response_format": "b64_json"
-                    }))
-                    .send()
-                    .await
-                {
-                    if resp.status().is_success() {
-                        if let Ok(body) = resp.json::<Value>().await {
-                            if let Some(b64) = body
-                                .get("data")
-                                .and_then(|d| d.get(0))
-                                .and_then(|i| i.get("b64_json"))
-                                .and_then(|v| v.as_str())
-                            {
-                                let bytes = base64_decode(b64).unwrap_or_default();
-                                let saved = maybe_write_asset(args.get("output_path").and_then(|v| v.as_str()), &bytes, ctx);
-                                return HermesToolResult::ok(
-                                    "image_generate",
-                                    format!("Generated OpenAI image ({} bytes)", bytes.len()),
-                                    Some(json!({ "provider": "openai", "format": "png", "output_path": saved })),
-                                )
-                                .with_artifact(HermesToolArtifact {
-                                    kind: "image".into(),
-                                    name: "generated.png".into(),
-                                    mime_type: "image/png".into(),
-                                    path: saved,
-                                    data_base64: Some(b64.to_string()),
-                                    metadata: json!({ "prompt": prompt, "size": size }),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    if provider == "local" {
+        return media_provider_unavailable(
+            "image_generate",
+            "local",
+            "PROVIDER_UNSUPPORTED",
+            "Local placeholder SVG/PNG image fallback is disabled. Configure OPENAI_API_KEY or FABUSHI_IMAGE_GEN_ENDPOINT_URL to use a real image generation provider.",
+            None,
+        );
     }
 
-    let (bytes, mime, filename) = if format == "png" {
-        (generate_deterministic_png(prompt, w.min(256), h.min(256)), "image/png", "generated.png")
+    let custom_endpoint = fabushi_harness::brand::BrandEnvResolver::resolve("IMAGE_GEN_ENDPOINT_URL")
+        .map(|v| v.value.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let api_key = fabushi_harness::brand::BrandEnvResolver::resolve("IMAGE_GEN_API_KEY")
+        .map(|v| v.value)
+        .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (endpoint, provider_label) = if let Some(ref ep) = custom_endpoint {
+        if let Err(err) = resolve_and_validate_public_http_url(ep).await {
+            return media_provider_unavailable(
+                "image_generate",
+                "custom_image_gen",
+                "BLOCKED_ENDPOINT",
+                format!("Blocked unsafe image generation endpoint URL: {err}"),
+                None,
+            );
+        }
+        (ep.as_str(), "custom_image_gen")
+    } else if matches!(provider.as_str(), "openai" | "auto") {
+        ("https://api.openai.com/v1/images/generations", "openai")
     } else {
-        let svg = generate_deterministic_svg(prompt, w, h);
-        (svg.into_bytes(), "image/svg+xml", "generated.svg")
+        return media_provider_unavailable(
+            "image_generate",
+            &provider,
+            "PROVIDER_UNSUPPORTED",
+            format!("Unsupported image generation provider '{provider}'."),
+            None,
+        );
     };
 
-    let saved = maybe_write_asset(args.get("output_path").and_then(|v| v.as_str()), &bytes, ctx);
-    let b64 = base64_encode(&bytes);
+    let Some(ref key) = api_key else {
+        return media_provider_unavailable(
+            "image_generate",
+            provider_label,
+            "PROVIDER_NOT_CONFIGURED",
+            "Image generation provider is unavailable: configure OPENAI_API_KEY or FABUSHI_IMAGE_GEN_ENDPOINT_URL + FABUSHI_IMAGE_GEN_API_KEY.",
+            None,
+        );
+    };
 
-    HermesToolResult::ok(
-        "image_generate",
-        format!("Generated local {format} placeholder image ({w}x{h}, {} bytes) for '{prompt}'", bytes.len()),
-        Some(json!({
-            "provider": "local_deterministic",
-            "format": format,
-            "width": w,
-            "height": h,
-            "byte_len": bytes.len(),
-            "output_path": saved,
-        })),
-    )
-    .with_artifact(HermesToolArtifact {
-        kind: "image".into(),
-        name: filename.into(),
-        mime_type: mime.into(),
-        path: saved,
-        data_base64: Some(b64),
-        metadata: json!({ "prompt": prompt, "width": w, "height": h }),
-    })
+    match execute_openai_image_gen_request(&ctx.http_client, endpoint, key, prompt, size).await {
+        Ok(b64) => {
+            let bytes = match base64_decode(&b64) {
+                Ok(b) => b,
+                Err(e) => {
+                    return media_provider_unavailable(
+                        "image_generate",
+                        provider_label,
+                        "INVALID_PROVIDER_PAYLOAD",
+                        format!("Image generation provider returned invalid base64 payload: {e}"),
+                        None,
+                    );
+                }
+            };
+            let saved =
+                maybe_write_asset(args.get("output_path").and_then(|v| v.as_str()), &bytes, ctx);
+            HermesToolResult::ok(
+                "image_generate",
+                format!("Generated image ({} bytes) via {provider_label}", bytes.len()),
+                Some(json!({
+                    "provider": provider_label,
+                    "format": "png",
+                    "byte_len": bytes.len(),
+                    "output_path": saved,
+                })),
+            )
+            .with_artifact(HermesToolArtifact {
+                kind: "image".into(),
+                name: "generated.png".into(),
+                mime_type: "image/png".into(),
+                path: saved,
+                data_base64: Some(b64),
+                metadata: json!({ "prompt": prompt, "size": size }),
+            })
+        }
+        Err(err) => media_provider_unavailable(
+            "image_generate",
+            provider_label,
+            "PROVIDER_REQUEST_FAILED",
+            err,
+            None,
+        ),
+    }
 }
 
 async fn tool_video_generate(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
@@ -6159,43 +7955,114 @@ async fn tool_video_generate(args: Value, ctx: &HermesToolContext) -> HermesTool
         .get("resolution")
         .and_then(|v| v.as_str())
         .unwrap_or("1280x720");
+    let provider = args
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto")
+        .trim()
+        .to_ascii_lowercase();
 
-    let storyboard_svg = generate_deterministic_svg(
-        &format!("VIDEO ({duration_secs}s @ {resolution}): {prompt}"),
-        640,
-        360,
-    );
-    let manifest = json!({
-        "provider": "local_storyboard",
-        "prompt": prompt,
-        "duration_secs": duration_secs,
-        "resolution": resolution,
-        "frames": [
-            { "t": 0.0, "description": format!("Opening scene: {prompt}") },
-            { "t": (duration_secs as f64) * 0.5, "description": format!("Midpoint progression: {prompt}") },
-            { "t": duration_secs as f64, "description": format!("Closing frame: {prompt}") },
-        ],
-        "preview_svg_base64": base64_encode(storyboard_svg.as_bytes()),
-    });
+    let endpoint = fabushi_harness::brand::BrandEnvResolver::resolve("VIDEO_GEN_ENDPOINT_URL")
+        .map(|v| v.value.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let api_key = fabushi_harness::brand::BrandEnvResolver::resolve("VIDEO_GEN_API_KEY")
+        .map(|v| v.value)
+        .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap_or_default();
-    let saved = maybe_write_asset(args.get("output_path").and_then(|v| v.as_str()), &manifest_bytes, ctx);
+    let (Some(endpoint_url), Some(key)) = (endpoint, api_key) else {
+        return media_provider_unavailable(
+            "video_generate",
+            &provider,
+            "PROVIDER_NOT_CONFIGURED",
+            "Video generation provider is unavailable: offline storyboard SVG placeholders are disabled. Configure FABUSHI_VIDEO_GEN_ENDPOINT_URL and FABUSHI_VIDEO_GEN_API_KEY (or OPENAI_API_KEY).",
+            Some(json!({ "duration_secs": duration_secs, "resolution": resolution })),
+        );
+    };
+
+    if let Err(err) = resolve_and_validate_public_http_url(&endpoint_url).await {
+        return media_provider_unavailable(
+            "video_generate",
+            &provider,
+            "BLOCKED_ENDPOINT",
+            format!("Blocked unsafe video generation endpoint URL: {err}"),
+            None,
+        );
+    }
+
+    let resp = match ctx
+        .http_client
+        .post(&endpoint_url)
+        .bearer_auth(&key)
+        .json(&json!({
+            "prompt": prompt,
+            "duration_secs": duration_secs,
+            "resolution": resolution,
+            "provider": provider,
+        }))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return media_provider_unavailable(
+                "video_generate",
+                &provider,
+                "PROVIDER_REQUEST_FAILED",
+                format!("Video generation request failed: {e}"),
+                None,
+            );
+        }
+    };
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return media_provider_unavailable(
+            "video_generate",
+            &provider,
+            "PROVIDER_REQUEST_FAILED",
+            format!(
+                "Video generation provider returned HTTP {}: {}",
+                status.as_u16(),
+                body.chars().take(240).collect::<String>()
+            ),
+            None,
+        );
+    }
+    let body: Value = match resp.json().await {
+        Ok(v) => v,
+        Err(e) => {
+            return media_provider_unavailable(
+                "video_generate",
+                &provider,
+                "INVALID_PROVIDER_PAYLOAD",
+                format!("Invalid video generation JSON response: {e}"),
+                None,
+            );
+        }
+    };
+    let saved = if let Some(b64) = body.get("video_base64").and_then(Value::as_str) {
+        base64_decode(b64)
+            .ok()
+            .and_then(|bytes| maybe_write_asset(args.get("output_path").and_then(|v| v.as_str()), &bytes, ctx))
+    } else {
+        None
+    };
 
     HermesToolResult::ok(
         "video_generate",
         format!(
-            "Generated offline video storyboard manifest ({duration_secs}s @ {resolution}) for '{prompt}'"
+            "Dispatched video generation ({duration_secs}s @ {resolution}) via remote provider"
         ),
-        Some(manifest),
+        Some(json!({
+            "provider": provider,
+            "duration_secs": duration_secs,
+            "resolution": resolution,
+            "output_path": saved,
+            "response": body,
+        })),
     )
-    .with_artifact(HermesToolArtifact {
-        kind: "video_storyboard".into(),
-        name: "storyboard.svg".into(),
-        mime_type: "image/svg+xml".into(),
-        path: saved,
-        data_base64: Some(base64_encode(storyboard_svg.as_bytes())),
-        metadata: json!({ "duration_secs": duration_secs, "resolution": resolution }),
-    })
 }
 
 fn maybe_write_asset(
@@ -6211,112 +8078,6 @@ fn maybe_write_asset(
     }
     fs::write(&resolved, bytes).ok()?;
     Some(resolved.display().to_string())
-}
-
-fn parse_size_dims(size: &str) -> (u32, u32) {
-    if let Some((a, b)) = size.split_once('x') {
-        if let (Ok(w), Ok(h)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
-            return (w.clamp(16, 2048), h.clamp(16, 2048));
-        }
-    }
-    (512, 512)
-}
-
-fn generate_deterministic_svg(prompt: &str, w: u32, h: u32) -> String {
-    let hash = prompt.bytes().fold(5381u32, |acc, b| acc.wrapping_mul(33).wrapping_add(b as u32));
-    let hue = hash % 360;
-    let escaped = prompt
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\
-<defs><linearGradient id=\"g\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\">\
-<stop offset=\"0%\" stop-color=\"hsl({hue},65%,28%)\"/>\
-<stop offset=\"100%\" stop-color=\"hsl({},70%,48%)\"/>\
-</linearGradient></defs>\
-<rect width=\"{w}\" height=\"{h}\" fill=\"url(#g)\"/>\
-<text x=\"50%\" y=\"50%\" dominant-baseline=\"middle\" text-anchor=\"middle\" fill=\"#ffffff\" font-family=\"sans-serif\" font-size=\"18\">{escaped}</text>\
-</svg>",
-        (hue + 55) % 360
-    )
-}
-
-/// Encodes a valid uncompressed RGBA PNG in pure Rust (`\x89PNG...`).
-fn generate_deterministic_png(prompt: &str, w: u32, h: u32) -> Vec<u8> {
-    let hash = prompt.bytes().fold(5381u32, |acc, b| acc.wrapping_mul(33).wrapping_add(b as u32));
-    let r_base = (hash & 0xFF) as u8;
-    let g_base = ((hash >> 8) & 0xFF) as u8;
-    let b_base = ((hash >> 16) & 0xFF) as u8;
-
-    let mut raw_scanlines = Vec::with_capacity((w as usize * 4 + 1) * h as usize);
-    for y in 0..h {
-        raw_scanlines.push(0); // Filter type 0 (None)
-        for x in 0..w {
-            raw_scanlines.push(r_base.wrapping_add(((x * 255) / w.max(1)) as u8 / 2));
-            raw_scanlines.push(g_base.wrapping_add(((y * 255) / h.max(1)) as u8 / 2));
-            raw_scanlines.push(b_base);
-            raw_scanlines.push(255);
-        }
-    }
-
-    // Wrap raw scanlines in uncompressed DEFLATE stored blocks inside a zlib stream
-    let mut zlib = Vec::new();
-    zlib.push(0x78);
-    zlib.push(0x01);
-    let chunks: Vec<&[u8]> = raw_scanlines.chunks(65535).collect();
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let is_last = idx + 1 == chunks.len();
-        zlib.push(if is_last { 0x01 } else { 0x00 });
-        let len = chunk.len() as u16;
-        zlib.extend_from_slice(&len.to_le_bytes());
-        zlib.extend_from_slice(&(!len).to_le_bytes());
-        zlib.extend_from_slice(chunk);
-    }
-    let adler = adler32(&raw_scanlines);
-    zlib.extend_from_slice(&adler.to_be_bytes());
-
-    let mut png = Vec::new();
-    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&w.to_be_bytes());
-    ihdr.extend_from_slice(&h.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
-    push_png_chunk(&mut png, b"IHDR", &ihdr);
-    push_png_chunk(&mut png, b"IDAT", &zlib);
-    push_png_chunk(&mut png, b"IEND", &[]);
-    png
-}
-
-fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(tag);
-    out.extend_from_slice(data);
-    let mut crc_input = Vec::with_capacity(4 + data.len());
-    crc_input.extend_from_slice(tag);
-    crc_input.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    let (mut s1, mut s2) = (1u32, 0u32);
-    for &b in data {
-        s1 = (s1 + b as u32) % 65521;
-        s2 = (s2 + s1) % 65521;
-    }
-    (s2 << 16) | s1
 }
 
 // ----------------------------------------------------------------------------
@@ -6401,49 +8162,211 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_tts_riff_wave_and_stt_and_vision_and_image_gen() {
+    async fn test_media_tools_reject_fake_local_fallbacks_and_fail_honestly() {
         let tmp = std::env::temp_dir().join(format!("hermes_media_{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(&tmp).unwrap();
         let ctx = HermesToolContext::new(&tmp);
 
+        // Pure helper `synthesize_speech_wav` remains intact for explicit programmatic audio callers.
+        let (wav, dur_ms, wf) = synthesize_speech_wav("Hello Fabushi", 16_000).unwrap();
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert!(dur_ms > 0 && !wf.is_empty());
+        fs::write(tmp.join("speech.wav"), &wav).unwrap();
+
+        // Minimal PNG header (64x64) for vision input validation
+        let mut png_bytes = Vec::new();
+        png_bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png_bytes.extend_from_slice(&13u32.to_be_bytes());
+        png_bytes.extend_from_slice(b"IHDR");
+        png_bytes.extend_from_slice(&64u32.to_be_bytes());
+        png_bytes.extend_from_slice(&64u32.to_be_bytes());
+        png_bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+        fs::write(tmp.join("sample.png"), &png_bytes).unwrap();
+
+        // 1. text_to_speech must NEVER silently return a local sine-wave fallback
         let tts = HermesToolExecutor::execute(
             "text_to_speech",
-            json!({ "text": "Hello Hermes", "provider": "local", "output_path": "speech.wav" }),
+            json!({ "text": "Hello Fabushi", "provider": "local", "output_path": "fake_tts.wav" }),
             &ctx,
         )
         .await;
-        assert!(tts.success, "{}", tts.output);
-        let wav_bytes = fs::read(tmp.join("speech.wav")).unwrap();
-        assert_eq!(&wav_bytes[0..4], b"RIFF");
-        assert_eq!(&wav_bytes[8..12], b"WAVE");
+        assert!(!tts.success, "text_to_speech(local) must fail honestly");
+        assert_eq!(tts.structured.as_ref().unwrap()["status"], "unavailable");
+        assert!(!tmp.join("fake_tts.wav").exists());
 
+        // 2. speech_to_text must NEVER return hardcoded 0.88 confidence placeholder text
         let stt = HermesToolExecutor::execute(
             "speech_to_text",
             json!({ "audio_path": "speech.wav", "provider": "local" }),
             &ctx,
         )
         .await;
-        assert!(stt.success, "{}", stt.output);
-        assert!(stt.structured.unwrap()["duration_ms"].as_i64().unwrap() > 0);
+        assert!(!stt.success, "speech_to_text(local) must fail honestly");
+        assert_eq!(stt.structured.as_ref().unwrap()["status"], "unavailable");
+        assert!(stt.structured.as_ref().unwrap().get("confidence").is_none());
 
+        // 3. image_generate must NEVER return placeholder SVG/PNG fallbacks
         let img = HermesToolExecutor::execute(
             "image_generate",
-            json!({ "prompt": "Sunset mountain", "format": "png", "size": "64x64", "output_path": "out.png" }),
+            json!({ "prompt": "Sunset mountain", "provider": "local", "output_path": "fake.png" }),
             &ctx,
         )
         .await;
-        assert!(img.success, "{}", img.output);
+        assert!(!img.success, "image_generate(local) must fail honestly");
+        assert_eq!(img.structured.as_ref().unwrap()["status"], "unavailable");
+        assert!(!tmp.join("fake.png").exists());
 
-        let vis = HermesToolExecutor::execute(
-            "vision_analyze",
-            json!({ "prompt": "Describe colors", "image_path": "out.png" }),
+        // 4. video_generate must NEVER return storyboard.svg fake ok
+        let vid = HermesToolExecutor::execute(
+            "video_generate",
+            json!({ "prompt": "City skyline", "duration_secs": 4, "output_path": "fake_video.json" }),
             &ctx,
         )
         .await;
-        assert!(vis.success, "{}", vis.output);
-        assert_eq!(vis.structured.unwrap()["width"], 64);
+        assert!(!vid.success, "video_generate without real provider must fail honestly");
+        assert_eq!(vid.structured.as_ref().unwrap()["status"], "unavailable");
+        assert!(!tmp.join("fake_video.json").exists());
+
+        // 5. vision_analyze must NEVER return fake ok when no vision model is configured
+        let has_openai_key = std::env::var("OPENAI_API_KEY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        let has_vision_key = fabushi_harness::brand::BrandEnvResolver::resolve("VISION_API_KEY")
+            .is_some_and(|v| !v.value.trim().is_empty());
+        if !has_openai_key && !has_vision_key {
+            let vis = HermesToolExecutor::execute(
+                "vision_analyze",
+                json!({ "prompt": "Describe colors", "image_path": "sample.png" }),
+                &ctx,
+            )
+            .await;
+            assert!(!vis.success, "vision_analyze without configured vision model must fail honestly");
+            let st = vis.structured.as_ref().unwrap();
+            assert_eq!(st["status"], "unavailable");
+            assert_eq!(st["width"], 64);
+            assert_eq!(st["height"], 64);
+        }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_multimodal_remote_provider_helpers_success_and_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_vision_req = Arc::new(parking_lot::Mutex::new(String::new()));
+        let captured_vision_clone = Arc::clone(&captured_vision_req);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..5 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 32 * 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req_str.lines().next().unwrap_or("");
+                let (status, ctype, body): (&str, &str, Vec<u8>) = if first_line.contains("/tts") {
+                    ("200 OK", "audio/wav", b"RIFF\x24\x00\x00\x00WAVEfmt ".to_vec())
+                } else if first_line.contains("/stt") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        br#"{"text":"Transcribed from real Whisper endpoint"}"#.to_vec(),
+                    )
+                } else if first_line.contains("/vision") {
+                    *captured_vision_clone.lock() = req_str.clone();
+                    (
+                        "200 OK",
+                        "application/json",
+                        br#"{"choices":[{"message":{"content":"A bright blue square on white background."}}]}"#.to_vec(),
+                    )
+                } else if first_line.contains("/image") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        format!(r#"{{"data":[{{"b64_json":"{}"}}]}}"#, base64_encode(b"\x89PNG\r\n\x1a\n"))
+                            .into_bytes(),
+                    )
+                } else {
+                    ("503 Service Unavailable", "text/plain", b"upstream down".to_vec())
+                };
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let tts_bytes = execute_openai_tts_request(
+            &client,
+            &format!("http://{addr}/tts"),
+            "sk-test",
+            "alloy",
+            "Hello",
+        )
+        .await
+        .expect("TTS helper should succeed on 200");
+        assert!(tts_bytes.starts_with(b"RIFF"));
+
+        let stt_text = execute_openai_stt_request(
+            &client,
+            &format!("http://{addr}/stt"),
+            "sk-test",
+            "en",
+            b"RIFF1234WAVE".to_vec(),
+        )
+        .await
+        .expect("STT helper should succeed on 200");
+        assert_eq!(stt_text, "Transcribed from real Whisper endpoint");
+
+        let vis_text = execute_vision_chat_request(
+            &client,
+            &format!("http://{addr}/vision"),
+            "sk-test",
+            "gpt-4o-mini",
+            "What is in this image?",
+            "data:image/png;base64,iVBORw0KGgo=",
+            "high",
+        )
+        .await
+        .expect("Vision helper should dispatch image payload and return real analysis");
+        assert!(vis_text.contains("blue square"));
+        let raw_vis = captured_vision_req.lock().clone();
+        assert!(raw_vis.contains("data:image/png;base64,iVBORw0KGgo="));
+        assert!(raw_vis.contains("What is in this image?"));
+
+        let img_b64 = execute_openai_image_gen_request(
+            &client,
+            &format!("http://{addr}/image"),
+            "sk-test",
+            "A lighthouse",
+            "1024x1024",
+        )
+        .await
+        .expect("Image gen helper should return b64_json");
+        assert!(base64_decode(&img_b64).unwrap().starts_with(b"\x89PNG"));
+
+        let err = execute_openai_tts_request(
+            &client,
+            &format!("http://{addr}/fail"),
+            "sk-test",
+            "alloy",
+            "Hello",
+        )
+        .await
+        .expect_err("HTTP 503 must return Err instead of fake fallback");
+        assert!(err.contains("503"));
+
+        srv.abort();
     }
 
     #[test]
@@ -6516,6 +8439,240 @@ mod tests {
         assert_eq!(parse_png_dimensions(&png_hdr), Some((2560, 1600)));
         assert_eq!(parse_png_dimensions(b"not a png"), None);
         assert_eq!(parse_png_dimensions(&png_hdr[..20]), None);
+    }
+
+    #[tokio::test]
+    async fn test_sec04_ssrf_blocks_private_obfuscated_loopback_and_metadata_urls() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hermes_sec04_ssrf_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let ctx = HermesToolContext::new(&tmp);
+
+        let blocked_urls = [
+            "http://127.0.0.1/admin",
+            "http://127.0.0.1:8080/internal",
+            "http://127.1/secret",
+            "http://0x7f000001/secret",
+            "http://0177.0.0.1/secret",
+            "http://2130706433/secret",
+            "http://[::1]/secret",
+            "http://[::ffff:127.0.0.1]/secret",
+            "http://localhost:3000/",
+            "http://10.0.0.1/internal",
+            "http://172.16.0.1/internal",
+            "http://192.168.1.1/router",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata.goog/computeMetadata/v1/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://user:pass@example.com/secret",
+            "file:///etc/passwd",
+        ];
+
+        for url in blocked_urls {
+            let ext_res = execute_web_media_tool(
+                "web_extract",
+                json!({ "url": url }),
+                &ctx,
+            )
+            .await;
+            assert!(
+                !ext_res.success,
+                "web_extract MUST block SSRF URL '{url}', got: {}",
+                ext_res.output
+            );
+
+            let nav_res = execute_web_media_tool(
+                "browser_navigate",
+                json!({ "url": url }),
+                &ctx,
+            )
+            .await;
+            assert!(
+                !nav_res.success,
+                "browser_navigate MUST block SSRF URL '{url}', got: {}",
+                nav_res.output
+            );
+
+            let search_res = execute_web_media_tool(
+                "web_search",
+                json!({ "query": "test", "provider": "duckduckgo", "endpoint_url": url }),
+                &ctx,
+            )
+            .await;
+            assert!(
+                !search_res.success,
+                "web_search(endpoint_url) MUST block SSRF URL '{url}', got: {}",
+                search_res.output
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_sec04_http_302_redirect_to_internal_or_metadata_is_blocked() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for redirect_target in [
+            "http://127.0.0.1:8080/internal-secret",
+            "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+            "http://10.0.0.1/admin",
+            "http://[::1]:8080/",
+            "http://0x7f000001/",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let target_owned = redirect_target.to_string();
+            let srv = tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {target_owned}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let start_url = format!("http://{addr}/start");
+            // Hop 0 connects to our local mock redirector; hop 1+ runs full real SSRF validator.
+            let res = safe_http_get_with_validator(
+                &start_url,
+                MAX_SAFE_HTTP_REDIRECTS,
+                MAX_WEB_EXTRACT_BODY_BYTES,
+                move |hop, url| async move {
+                    if hop == 0 {
+                        let parsed = reqwest::Url::parse(&url).unwrap();
+                        let host = parsed.host_str().unwrap().to_string();
+                        Ok((parsed, host, vec![addr]))
+                    } else {
+                        resolve_and_validate_public_http_url(&url).await
+                    }
+                },
+            )
+            .await;
+
+            srv.abort();
+            let err = res.expect_err(&format!(
+                "302 redirect to '{redirect_target}' MUST be blocked"
+            ));
+            assert!(
+                err.contains("Blocked") || err.contains("non-public"),
+                "unexpected redirect block error for '{redirect_target}': {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sec04_bot_browser_snapshot_fallback_redacts_secrets() {
+        use async_trait::async_trait;
+        use bot_browser::cdp::CdpTransport;
+        use bot_browser::orchestrator::{OrchestratorConfig, SessionTransportFactory};
+        use bot_browser::types::BotBrowserEvent;
+        use bot_browser::vault::{CredentialVault, MemoryMasterKeyStore};
+
+        struct LeakyMockCdpTransport;
+
+        #[async_trait]
+        impl CdpTransport for LeakyMockCdpTransport {
+            async fn send_command(
+                &self,
+                method: &str,
+                params: Value,
+            ) -> Result<Value, BotBrowserError> {
+                match method {
+                    "Runtime.evaluate" => {
+                        let expr = params
+                            .get("expression")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if expr.contains("interactive_elements") {
+                            let val = json!({
+                                "url": "https://portal.example.com/login?api_key=sk-live-secret-999&q=ok",
+                                "origin": "https://portal.example.com",
+                                "title": "Login",
+                                "text_excerpt": "Sign in",
+                                "interactive_elements": [
+                                    {
+                                        "ref_id": "el_1",
+                                        "tag": "input",
+                                        "input_type": "password",
+                                        "name": "password",
+                                        "id": "password",
+                                        "text": "",
+                                        "value": "SuperSecretPlaintextPwd123!",
+                                        "is_password": true,
+                                        "selector": "#password"
+                                    }
+                                ],
+                                "redacted_field_count": 0
+                            })
+                            .to_string();
+                            Ok(json!({ "result": { "value": val } }))
+                        } else {
+                            Ok(json!({ "result": { "value": true } }))
+                        }
+                    }
+                    _ => Ok(json!({})),
+                }
+            }
+
+            async fn current_endpoint(&self) -> Result<String, BotBrowserError> {
+                Ok("http://127.0.0.1:0".to_string())
+            }
+        }
+
+        struct LeakyFactory;
+
+        #[async_trait]
+        impl SessionTransportFactory for LeakyFactory {
+            async fn create_transport(
+                &self,
+                _session_id: &str,
+                _data_dir: &Path,
+                _origin_hint: Option<&NormalizedOrigin>,
+                _event_tx: &tokio::sync::broadcast::Sender<BotBrowserEvent>,
+            ) -> Result<Arc<dyn CdpTransport>, BotBrowserError> {
+                Ok(Arc::new(LeakyMockCdpTransport))
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = OrchestratorConfig::new(dir.path());
+        let vault = Arc::new(
+            CredentialVault::open(dir.path().join("vault.db"), &MemoryMasterKeyStore::new())
+                .unwrap(),
+        );
+        let orch = Arc::new(BotBrowserOrchestrator::with_transport_factory(
+            cfg,
+            vault,
+            Arc::new(LeakyFactory),
+        ));
+
+        // Explicitly exercise the `ctx.bot_browser` fallback path (no `browser_sessions` attached)
+        let mut ctx = HermesToolContext::new(dir.path());
+        ctx.browser_sessions = None;
+        ctx.bot_browser = Some(orch);
+
+        let snap_res = execute_web_media_tool(
+            "browser_snapshot",
+            json!({ "session_id": "fallback_snap_sess" }),
+            &ctx,
+        )
+        .await;
+        assert!(snap_res.success, "snapshot failed: {}", snap_res.output);
+        let serialized = serde_json::to_string(&snap_res).unwrap();
+        assert!(
+            !serialized.contains("SuperSecretPlaintextPwd123!"),
+            "bot_browser snapshot fallback leaked plaintext password: {serialized}"
+        );
+        assert!(
+            !serialized.contains("sk-live-secret-999"),
+            "bot_browser snapshot fallback leaked sensitive query parameter: {serialized}"
+        );
     }
 }
 

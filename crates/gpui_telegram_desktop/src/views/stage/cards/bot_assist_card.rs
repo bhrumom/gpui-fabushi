@@ -6,14 +6,18 @@
 
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
+use bot_browser::engine::prompts::{InputGuard, ACTIVATION_DELAY_MS};
 use bot_browser::{
     AssistCardPayload, AssistCardStatus, ConnectorIssueKind, ElementRect, LocalLoginSubmission,
-    NormalizedClickPoint, ReusePolicy,
+    NormalizedClickPoint, ReusePolicy, SandboxDownloadRecord, TakeoverReason,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use gpui_telegram_agent::hermes::browser_session::OriginApprovalDecision;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
@@ -32,6 +36,1031 @@ const CARD_ACCENT: u32 = 0x3B82F6;
 const CARD_SUCCESS: u32 = 0x10B981;
 const CARD_AMBER: u32 = 0xF59E0B;
 const CARD_DANGER: u32 = 0xEF4444;
+const CARD_PURPLE: u32 = 0x8B5CF6;
+const CARD_ORANGE: u32 = 0xF97316;
+
+fn default_awaiting_user_status() -> AssistCardStatus {
+    AssistCardStatus::AwaitingUser
+}
+
+/// Single step item rendered inside the collapsible `BotAssistCard::BrowserSubagentActivity`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserSubagentStepItem {
+    pub step_index: usize,
+    pub operation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_path: Option<String>,
+}
+
+/// Isolated sandbox download entry rendered inside `BotAssistCard::BrowserSubagentActivity`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserSubagentDownloadItem {
+    pub file_name: String,
+    pub sandbox_path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_origin: Option<String>,
+    #[serde(default)]
+    pub exported_to_user_dir: bool,
+}
+
+impl BrowserSubagentDownloadItem {
+    pub fn from_sandbox_record(rec: &SandboxDownloadRecord) -> Self {
+        Self {
+            file_name: rec.file_name.clone(),
+            sandbox_path: rec.sandbox_path.to_string_lossy().to_string(),
+            size_bytes: rec.size_bytes,
+            sha256: rec.sha256.clone(),
+            source_origin: rec.source_origin.clone(),
+            exported_to_user_dir: false,
+        }
+    }
+}
+
+/// Formats a SHA-256 hex digest into a compact truncated string (e.g. `a1b2c3d4e5f6…`).
+pub fn format_sha256_short(sha256: &str) -> String {
+    let trimmed = sha256.trim();
+    if trimmed.len() <= 12 {
+        trimmed.to_string()
+    } else {
+        format!("{}…", &trimmed[..12])
+    }
+}
+
+/// Formats a byte count into a compact human-readable file size label.
+pub fn format_download_size(size_bytes: u64) -> String {
+    if size_bytes >= 1_048_576 {
+        format!("{:.1} MB", size_bytes as f64 / 1_048_576.0)
+    } else if size_bytes >= 1024 {
+        format!("{:.1} KB", size_bytes as f64 / 1024.0)
+    } else {
+        format!("{size_bytes} B")
+    }
+}
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "s390x"
+        )
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        0x10000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "s390x",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        )
+    )))]
+    {
+        0
+    }
+}
+
+/// Opens an existing regular file without following symlinks (`O_NOFOLLOW` on Unix) and verifies
+/// `(dev, ino)` identity against `symlink_metadata` to eliminate check-then-open TOCTOU races.
+fn open_regular_file_no_follow(path: &Path) -> Result<std::fs::File, String> {
+    let pre_meta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("无法访问源文件（{e}）"))?;
+    if pre_meta.file_type().is_symlink() {
+        return Err("安全拦截：拒绝读取符号链接文件".to_string());
+    }
+    if !pre_meta.is_file() {
+        return Err("源文件不是普通文件".to_string());
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flag = unix_o_nofollow_flag();
+        if flag != 0 {
+            opts.custom_flags(flag);
+        }
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("打开源文件失败（已禁用符号链接跟随）：{e}"))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| format!("读取源文件元数据失败：{e}"))?;
+    if !fd_meta.is_file() {
+        return Err("源文件不是普通文件".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fd_meta.dev() != pre_meta.dev() || fd_meta.ino() != pre_meta.ino() {
+            return Err("安全拦截：检测到源文件并发切换，已中止读取".to_string());
+        }
+    }
+    Ok(file)
+}
+
+/// Maximum byte size accepted when reading a browser subagent step screenshot preview (4 MiB).
+const MAX_SUBAGENT_SCREENSHOT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Safely reads a browser subagent screenshot file after verifying that:
+/// 1. It is a non-symlink regular file within at least one trusted `allowed_roots` directory
+///    (`browser_policy::verify_within_root`);
+/// 2. It is opened with `O_NOFOLLOW` and bounded to [`MAX_SUBAGENT_SCREENSHOT_BYTES`].
+pub fn read_verified_subagent_screenshot(
+    screenshot_path: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+
+    if allowed_roots.is_empty() {
+        return Err("未配置受控截图根目录，已拒绝读取截图".to_string());
+    }
+    let sp_str = screenshot_path
+        .to_str()
+        .ok_or_else(|| "非法截图文件路径".to_string())?;
+    let pre_meta = std::fs::symlink_metadata(screenshot_path)
+        .map_err(|e| format!("无法访问截图文件：{e}"))?;
+    if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {
+        return Err("安全拦截：截图路径必须是普通文件且禁止为符号链接".to_string());
+    }
+    if pre_meta.len() == 0 || pre_meta.len() > MAX_SUBAGENT_SCREENSHOT_BYTES {
+        return Err("截图文件为空或超过 4 MiB 上限".to_string());
+    }
+
+    let mut verified_canonical: Option<String> = None;
+    for root in allowed_roots {
+        let Some(root_str) = root.to_str() else {
+            continue;
+        };
+        let Ok(verified_root) = browser_policy::verify_local_path(root_str) else {
+            continue;
+        };
+        if !verified_root.is_dir {
+            continue;
+        }
+        if let Some(canonical) =
+            browser_policy::verify_within_root(sp_str, &verified_root.path, true)
+        {
+            verified_canonical = Some(canonical);
+            break;
+        }
+    }
+    let canonical = verified_canonical
+        .ok_or_else(|| "安全拦截：截图路径超出受控沙盒目录或包含符号链接".to_string())?;
+
+    let file = open_regular_file_no_follow(Path::new(&canonical))?;
+    let mut buf = Vec::new();
+    file.take(MAX_SUBAGENT_SCREENSHOT_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取截图文件失败：{e}"))?;
+    if buf.is_empty() || (buf.len() as u64) > MAX_SUBAGENT_SCREENSHOT_BYTES {
+        return Err("截图内容为空或超过 4 MiB 上限".to_string());
+    }
+    Ok(buf)
+}
+
+/// Explicitly exports an isolated sandbox download file to `target_dir` with full containment,
+/// dangerous-extension blocking, `O_NOFOLLOW`, and atomic `create_new(true)` anti-overwrite
+/// protection.
+///
+/// When `sandbox_downloads_dir` is `Some(root)`, `item.sandbox_path` is strictly required to
+/// resolve inside `root` via `browser_policy::verify_within_root`.
+pub fn export_sandbox_download_to_dir_checked(
+    item: &BrowserSubagentDownloadItem,
+    sandbox_downloads_dir: Option<&Path>,
+    target_dir: &Path,
+) -> Result<PathBuf, String> {
+    let sanitized = browser_policy::sanitize_download_name(&item.file_name);
+    let safe_name = if sanitized.trim().is_empty() {
+        "download.bin".to_string()
+    } else {
+        sanitized
+    };
+    let safe_name = browser_policy::validate_single_segment_filename(&safe_name)
+        .map_err(|e| format!("非法导出文件名：{e}"))?;
+    if browser_policy::is_dangerous_download(&safe_name, "") {
+        return Err(format!("安全拦截：已阻止导出危险可执行或脚本文件（{safe_name}）"));
+    }
+
+    let src = Path::new(&item.sandbox_path);
+    if let Some(src_leaf) = src.file_name().and_then(|s| s.to_str()) {
+        if browser_policy::is_dangerous_download_extension(src_leaf) {
+            return Err(format!(
+                "安全拦截：源文件扩展名属于受限可执行类型（{src_leaf}）"
+            ));
+        }
+    }
+    let src_str = src
+        .to_str()
+        .ok_or_else(|| "非法隔离下载源路径".to_string())?;
+    let canonical_src = if let Some(root) = sandbox_downloads_dir {
+        let root_str = root
+            .to_str()
+            .ok_or_else(|| "非法隔离下载目录路径".to_string())?;
+        let verified_root = browser_policy::verify_local_path(root_str)
+            .map_err(|e| format!("隔离下载根目录校验失败：{e:?}"))?;
+        if !verified_root.is_dir {
+            return Err("隔离下载根目录不是有效目录".to_string());
+        }
+        browser_policy::verify_within_root(src_str, &verified_root.path, true)
+            .ok_or_else(|| "安全拦截：源文件路径超出受控隔离下载目录或包含符号链接".to_string())?
+    } else {
+        let verified = browser_policy::verify_local_path(src_str)
+            .map_err(|e| format!("安全拦截：源文件不存在或包含符号链接（{e:?}）"))?;
+        if !verified.is_file {
+            return Err(format!("隔离下载源文件不是普通文件：{}", item.sandbox_path));
+        }
+        verified.path
+    };
+    let mut src_file = open_regular_file_no_follow(Path::new(&canonical_src))?;
+
+    match std::fs::symlink_metadata(target_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("安全拦截：目标下载目录不可为符号链接或非目录".to_string());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(target_dir)
+                .map_err(|e| format!("无法创建目标下载目录：{e}"))?;
+        }
+        Err(err) => {
+            return Err(format!("无法访问目标下载目录：{err}"));
+        }
+    }
+    let target_dir_str = target_dir
+        .to_str()
+        .ok_or_else(|| "非法目标下载目录路径".to_string())?;
+    let verified_target_dir = browser_policy::verify_local_path(target_dir_str)
+        .map_err(|e| format!("安全拦截：目标下载目录包含符号链接或不可访问（{e:?}）"))?;
+    if !verified_target_dir.is_dir {
+        return Err("目标下载路径不是有效目录".to_string());
+    }
+    let verified_target_root = Path::new(&verified_target_dir.path);
+
+    let stem = Path::new(&safe_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+    let ext = Path::new(&safe_name).extension().and_then(|s| s.to_str());
+
+    for idx in 0..=999usize {
+        let candidate_name = if idx == 0 {
+            safe_name.clone()
+        } else {
+            match ext {
+                Some(e) if !e.is_empty() => format!("{stem} ({idx}).{e}"),
+                _ => format!("{stem} ({idx})"),
+            }
+        };
+        let candidate_name = browser_policy::validate_single_segment_filename(&candidate_name)
+            .map_err(|e| format!("非法目标文件名：{e}"))?;
+        let candidate_path = verified_target_root.join(&candidate_name);
+
+        let mut dst_opts = std::fs::OpenOptions::new();
+        dst_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let flag = unix_o_nofollow_flag();
+            if flag != 0 {
+                dst_opts.custom_flags(flag);
+            }
+        }
+
+        match dst_opts.open(&candidate_path) {
+            Ok(mut dst_file) => {
+                if let Err(err) =
+                    std::io::copy(&mut src_file, &mut dst_file).and_then(|_| dst_file.sync_all())
+                {
+                    drop(dst_file);
+                    let _ = std::fs::remove_file(&candidate_path);
+                    return Err(format!("导出下载文件写入失败：{err}"));
+                }
+                return Ok(candidate_path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                continue;
+            }
+            Err(err) => {
+                return Err(format!("安全拦截：无法原子创建导出目标文件：{err}"));
+            }
+        }
+    }
+
+    Err("目标下载目录存在过多同名文件（0..=999 均已占用），已拒绝覆写既有文件".to_string())
+}
+
+/// Explicitly exports an isolated sandbox download file to the user's download directory.
+/// Delegates to [`export_sandbox_download_to_dir_checked`] with full symlink/TOCTOU/overwrite
+/// protection.
+pub fn export_sandbox_download_to_dir(
+    item: &BrowserSubagentDownloadItem,
+    target_dir: &Path,
+) -> Result<PathBuf, String> {
+    export_sandbox_download_to_dir_checked(item, None, target_dir)
+}
+
+/// Collapsible browser subagent timeline card (`BotAssistCard::BrowserSubagentActivity`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrowserSubagentActivityCard {
+    pub card_id: String,
+    pub subagent_session_id: String,
+    pub browser_session_id: String,
+    #[serde(default)]
+    pub current_origin: String,
+    #[serde(default = "default_awaiting_user_status")]
+    pub status: AssistCardStatus,
+    #[serde(default)]
+    pub status_label: String,
+    /// Defaults to collapsed (`false`) so the conversation timeline stays uncluttered.
+    #[serde(default)]
+    pub expanded: bool,
+    #[serde(default)]
+    pub steps: Vec<BrowserSubagentStepItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_screenshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub latest_screenshot_png: Vec<u8>,
+    #[serde(default)]
+    pub screenshot_count: usize,
+    #[serde(default)]
+    pub downloads: Vec<BrowserSubagentDownloadItem>,
+    #[serde(default)]
+    pub created_at_ms: i64,
+}
+
+impl BrowserSubagentActivityCard {
+    pub fn new(
+        subagent_session_id: impl Into<String>,
+        browser_session_id: impl Into<String>,
+    ) -> Self {
+        let sub_id = subagent_session_id.into();
+        let br_id = browser_session_id.into();
+        Self {
+            card_id: format!("browser_subagent_{sub_id}"),
+            subagent_session_id: sub_id,
+            browser_session_id: br_id,
+            current_origin: String::new(),
+            status: AssistCardStatus::AwaitingUser,
+            status_label: "运行中".to_string(),
+            expanded: false,
+            steps: Vec::new(),
+            latest_screenshot_path: None,
+            latest_screenshot_png: Vec::new(),
+            screenshot_count: 0,
+            downloads: Vec::new(),
+            created_at_ms: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+
+    pub fn toggle_expanded(&mut self) -> bool {
+        self.expanded = !self.expanded;
+        self.expanded
+    }
+
+    /// Appends or updates a step entry, tracking origin, screenshot count, and status label.
+    pub fn push_step(&mut self, step: BrowserSubagentStepItem) {
+        if let Some(ref target) = step.target {
+            if let Some(origin) = browser_policy::destination_origin(target.trim()) {
+                self.current_origin = origin;
+            }
+        }
+        if let Some(ref shot) = step.screenshot_path {
+            let trimmed = shot.trim();
+            if !trimmed.is_empty() && self.latest_screenshot_path.as_deref() != Some(trimmed) {
+                self.latest_screenshot_path = Some(trimmed.to_string());
+                self.screenshot_count = self.screenshot_count.saturating_add(1);
+            }
+        }
+        if let Some(existing) = self
+            .steps
+            .iter_mut()
+            .find(|s| s.step_index == step.step_index && s.operation == step.operation)
+        {
+            *existing = step.clone();
+        } else {
+            self.steps.push(step.clone());
+        }
+        let st_lower = step.status.to_ascii_lowercase();
+        if st_lower.contains("done") || st_lower.contains("completed") || st_lower == "ok" {
+            self.status_label = "执行中".to_string();
+        } else if st_lower.contains("takeover") || st_lower.contains("approval") {
+            self.status = AssistCardStatus::AwaitingUser;
+            self.status_label = "等待确认".to_string();
+        } else if st_lower.contains("blocked") || st_lower.contains("denied") {
+            self.status_label = "已拦截".to_string();
+        } else {
+            self.status_label = "执行中".to_string();
+        }
+    }
+
+    pub fn mark_completed(&mut self) {
+        self.status = AssistCardStatus::Completed;
+        self.status_label = "已完成".to_string();
+    }
+
+    /// Synchronizes isolated sandbox download records while preserving export flags.
+    pub fn sync_downloads(&mut self, records: &[SandboxDownloadRecord]) {
+        let exported_paths: std::collections::HashSet<String> = self
+            .downloads
+            .iter()
+            .filter(|d| d.exported_to_user_dir)
+            .map(|d| d.sandbox_path.clone())
+            .collect();
+        self.downloads = records
+            .iter()
+            .map(|rec| {
+                let mut item = BrowserSubagentDownloadItem::from_sandbox_record(rec);
+                if exported_paths.contains(&item.sandbox_path) {
+                    item.exported_to_user_dir = true;
+                }
+                item
+            })
+            .collect();
+    }
+
+    pub fn mark_download_exported(&mut self, sandbox_path: &str) -> bool {
+        if let Some(item) = self
+            .downloads
+            .iter_mut()
+            .find(|d| d.sandbox_path == sandbox_path)
+        {
+            item.exported_to_user_dir = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Concise collapsed summary row (steps / current host / screenshots / downloads).
+    pub fn summary_line(&self, is_zh: bool) -> String {
+        let host = extract_short_host(&self.current_origin);
+        let mut parts: Vec<String> = Vec::new();
+        if is_zh {
+            parts.push("Fabushi 浏览器子代理".to_string());
+            parts.push(format!("{} 步", self.steps.len()));
+            if !host.is_empty() {
+                parts.push(host);
+            }
+            if self.screenshot_count > 0 {
+                parts.push(format!("{} 截图", self.screenshot_count));
+            }
+            if !self.downloads.is_empty() {
+                parts.push(format!("{} 下载", self.downloads.len()));
+            }
+        } else {
+            parts.push("Fabushi Browser Subagent".to_string());
+            parts.push(format!("{} step(s)", self.steps.len()));
+            if !host.is_empty() {
+                parts.push(host);
+            }
+            if self.screenshot_count > 0 {
+                parts.push(format!("{} screenshot(s)", self.screenshot_count));
+            }
+            if !self.downloads.is_empty() {
+                parts.push(format!("{} download(s)", self.downloads.len()));
+            }
+        }
+        parts.join(" · ")
+    }
+}
+
+fn extract_short_host(origin_or_url: &str) -> String {
+    let trimmed = origin_or_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let display = browser_policy::format_osc8_target(trimmed);
+    let combined = format!(
+        "{}{}{}",
+        display.host_prefix, display.registrable, display.host_suffix
+    );
+    if !combined.is_empty() {
+        combined
+    } else {
+        trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+            .unwrap_or(trimmed)
+            .split('/')
+            .next()
+            .unwrap_or(trimmed)
+            .to_string()
+    }
+}
+
+/// First-visit unknown domain approval card (`BotAssistCard::BrowserDomainApproval`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserDomainApprovalCard {
+    pub card_id: String,
+    pub approval_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_session_id: Option<String>,
+    pub browser_session_id: String,
+    pub origin: String,
+    pub host: String,
+    #[serde(default)]
+    pub is_loopback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_warning: Option<String>,
+    #[serde(default = "default_awaiting_user_status")]
+    pub status: AssistCardStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_note: Option<String>,
+    #[serde(default)]
+    pub created_at_ms: i64,
+}
+
+impl BrowserDomainApprovalCard {
+    pub fn new(
+        approval_id: impl Into<String>,
+        subagent_session_id: Option<String>,
+        browser_session_id: impl Into<String>,
+        origin: impl Into<String>,
+        host: impl Into<String>,
+        is_loopback: bool,
+        display_warning: Option<String>,
+    ) -> Self {
+        let aid = approval_id.into();
+        Self {
+            card_id: format!("browser_domain_approval_{aid}"),
+            approval_id: aid,
+            subagent_session_id,
+            browser_session_id: browser_session_id.into(),
+            origin: origin.into(),
+            host: host.into(),
+            is_loopback,
+            display_warning,
+            status: AssistCardStatus::AwaitingUser,
+            status_note: None,
+            created_at_ms: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+
+    pub fn display_info(&self) -> DomainApprovalDisplayInfo {
+        build_domain_approval_display(
+            &self.origin,
+            &self.host,
+            self.display_warning.as_deref(),
+        )
+    }
+
+    pub fn apply_decision(&mut self, decision: &OriginApprovalDecision) {
+        match decision {
+            OriginApprovalDecision::AllowOnce => {
+                self.status = AssistCardStatus::Completed;
+                self.status_note = Some("已允许本次会话访问".to_string());
+            }
+            OriginApprovalDecision::AllowAlways => {
+                self.status = AssistCardStatus::Completed;
+                self.status_note = Some("已永久加入域名白名单".to_string());
+            }
+            OriginApprovalDecision::Deny { note } => {
+                self.status = AssistCardStatus::Denied;
+                self.status_note = match note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(n) => Some(format!("已拒绝：{n}")),
+                    None => Some("已拒绝访问此域名".to_string()),
+                };
+            }
+        }
+    }
+}
+
+/// Anti-spoofing domain presentation computed via `browser_policy::format_osc8_target`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainApprovalDisplayInfo {
+    pub host_prefix: String,
+    pub registrable: String,
+    pub host_suffix: String,
+    pub punycode_host: String,
+    pub url_display: String,
+    pub has_idn: bool,
+    pub had_unsafe_chars: bool,
+    pub has_spoof_warning: bool,
+    pub warning_text: Option<String>,
+}
+
+/// Builds highlighted registrable domain presentation and IDN/bidi spoofing warnings.
+pub fn build_domain_approval_display(
+    origin: &str,
+    host: &str,
+    display_warning: Option<&str>,
+) -> DomainApprovalDisplayInfo {
+    let target = if origin.contains("://") {
+        origin.to_string()
+    } else if !host.trim().is_empty() {
+        format!("https://{}", host.trim())
+    } else {
+        origin.to_string()
+    };
+    let osc8 = browser_policy::format_osc8_target(&target);
+    let punycode_host = {
+        let joined = format!("{}{}{}", osc8.host_prefix, osc8.registrable, osc8.host_suffix);
+        if joined.is_empty() {
+            host.trim().to_string()
+        } else {
+            joined
+        }
+    };
+    let explicit_warning = display_warning
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let has_spoof_warning =
+        explicit_warning.is_some() || osc8.has_idn || osc8.had_unsafe_chars || osc8.has_userinfo;
+    let warning_text = if has_spoof_warning {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(w) = explicit_warning {
+            parts.push(w);
+        }
+        if osc8.has_idn {
+            parts.push(format!(
+                "检测到国际化域名（IDN / 同形字欺骗风险），Punycode 原文：{punycode_host}"
+            ));
+        }
+        if osc8.had_unsafe_chars {
+            parts.push("检测到隐藏双向控制符（Bidi / 零宽字符）欺骗风险".to_string());
+        }
+        if osc8.has_userinfo {
+            parts.push("检测到 URL 内嵌凭据段（userinfo@）伪装风险".to_string());
+        }
+        Some(parts.join("；"))
+    } else {
+        None
+    };
+    let registrable = if osc8.registrable.is_empty() {
+        host.trim().to_string()
+    } else {
+        osc8.registrable
+    };
+    DomainApprovalDisplayInfo {
+        host_prefix: osc8.host_prefix,
+        registrable,
+        host_suffix: osc8.host_suffix,
+        punycode_host,
+        url_display: osc8.url_display,
+        has_idn: osc8.has_idn,
+        had_unsafe_chars: osc8.had_unsafe_chars,
+        has_spoof_warning,
+        warning_text,
+    }
+}
+
+/// Interactive runtime state for a pending domain approval prompt with 500ms `InputGuard`
+/// clickjacking protection and optional user denial note.
+#[derive(Debug, Clone)]
+pub struct DomainApprovalPromptState {
+    pub approval_id: String,
+    pub input_guard: InputGuard,
+    pub deny_note: String,
+}
+
+impl DomainApprovalPromptState {
+    /// Arms a new 500ms anti-misclick `InputGuard` starting at `now`.
+    pub fn arm(approval_id: impl Into<String>, now: Instant) -> Self {
+        Self {
+            approval_id: approval_id.into(),
+            input_guard: InputGuard::arm(now),
+            deny_note: String::new(),
+        }
+    }
+
+    pub fn is_unlocked(&self, now: Instant) -> bool {
+        self.input_guard.is_live_at(now)
+    }
+
+    pub fn tick(&mut self, now: Instant) -> bool {
+        self.input_guard.tick(now)
+    }
+
+    pub fn remaining_guard_ms(&self, now: Instant) -> u64 {
+        match self.input_guard.wake_at() {
+            Some(until) if until > now => until
+                .saturating_duration_since(now)
+                .as_millis()
+                .min(ACTIVATION_DELAY_MS as u128) as u64,
+            _ => 0,
+        }
+    }
+
+    pub fn set_deny_note(&mut self, note: Option<String>) {
+        self.deny_note = note.unwrap_or_default().trim().to_string();
+    }
+
+    /// Resolves a user click only after the 500ms `InputGuard` has elapsed.
+    /// Automatically attaches `self.deny_note` when denying without an explicit note.
+    pub fn try_resolve(
+        &mut self,
+        decision: OriginApprovalDecision,
+        now: Instant,
+    ) -> Result<OriginApprovalDecision, String> {
+        self.input_guard.tick(now);
+        if !self.input_guard.is_live_at(now) {
+            let rem = self.remaining_guard_ms(now).max(1);
+            return Err(format!(
+                "防误点安全保护中（剩余 {rem}ms），请稍候再确认"
+            ));
+        }
+        Ok(match decision {
+            OriginApprovalDecision::Deny { note: None } => {
+                let trimmed = self.deny_note.trim();
+                OriginApprovalDecision::Deny {
+                    note: (!trimmed.is_empty()).then(|| trimmed.to_string()),
+                }
+            }
+            other => other,
+        })
+    }
+}
+
+/// Fail-closed check for whether a domain approval `InputGuard` is currently unlocked.
+/// Returns `false` whenever the prompt guard is absent (`None`).
+pub fn is_domain_approval_prompt_unlocked(
+    prompt: Option<&DomainApprovalPromptState>,
+    now: Instant,
+) -> bool {
+    prompt.map(|p| p.is_unlocked(now)).unwrap_or(false)
+}
+
+/// Fail-closed domain-approval click resolver over a `card_id -> DomainApprovalPromptState` map.
+/// If `card_id` has no armed guard yet, arms a fresh 500ms guard on the spot and rejects the click.
+pub fn try_resolve_domain_approval_guard_in_map(
+    prompts: &mut std::collections::HashMap<String, DomainApprovalPromptState>,
+    card_id: &str,
+    decision: OriginApprovalDecision,
+    now: Instant,
+) -> Result<OriginApprovalDecision, String> {
+    let prompt = prompts
+        .entry(card_id.to_string())
+        .or_insert_with(|| DomainApprovalPromptState::arm(card_id, now));
+    prompt.try_resolve(decision, now)
+}
+
+/// Visual and behavioral specification for structured HIL takeover banners across chat cards
+/// and the right-side live browser header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakeoverBannerSpec {
+    pub code: &'static str,
+    pub accent_rgb: u32,
+    pub badge_label: String,
+    pub title: String,
+    pub guidance: String,
+    pub show_vault_fill_button: bool,
+    pub is_high_risk: bool,
+}
+
+/// Computes differentiated color, badge, guidance, and vault-assist visibility for each `TakeoverReason`.
+pub fn takeover_banner_spec(reason: &TakeoverReason, is_zh: bool) -> TakeoverBannerSpec {
+    match reason {
+        TakeoverReason::DomainApproval {
+            origin,
+            host,
+            is_loopback,
+            display_warning,
+        } => {
+            let target = if !host.trim().is_empty() {
+                host.as_str()
+            } else {
+                origin.as_str()
+            };
+            let warn = display_warning
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let guidance = if let Some(w) = warn {
+                if is_zh {
+                    format!("安全告警：{w}。请核实目标域名 {target} 后再决定是否放行。")
+                } else {
+                    format!("Security warning: {w}. Verify {target} before granting access.")
+                }
+            } else if *is_loopback {
+                if is_zh {
+                    format!("本机回环开发服务 {target} 需你确认放行（私网与云元数据仍严格禁止）。")
+                } else {
+                    format!("Localhost dev service {target} requires confirmation.")
+                }
+            } else if is_zh {
+                format!("Fabushi 浏览器子代理首次请求访问 {target}，请选择本次允许、永久加入白名单或拒绝。")
+            } else {
+                format!("First-time navigation to {target}. Choose Allow Once, Allow Always, or Deny.")
+            };
+            TakeoverBannerSpec {
+                code: reason.code(),
+                accent_rgb: if warn.is_some() { CARD_DANGER } else { CARD_ACCENT },
+                badge_label: if is_zh { "域名授权" } else { "Domain Approval" }.to_string(),
+                title: if is_zh {
+                    format!("请求访问域名 {target}")
+                } else {
+                    format!("Allow access to {target}")
+                },
+                guidance,
+                show_vault_fill_button: false,
+                is_high_risk: warn.is_some(),
+            }
+        }
+        TakeoverReason::Payment { origin, signal } => {
+            let host = extract_short_host(origin);
+            TakeoverBannerSpec {
+                code: reason.code(),
+                accent_rgb: CARD_DANGER,
+                badge_label: if is_zh {
+                    "高危支付确认 · PAYMENT_REQUIRED"
+                } else {
+                    "Payment Confirmation · PAYMENT_REQUIRED"
+                }
+                .to_string(),
+                title: if is_zh {
+                    format!("检测到支付/结账页（{host}），已强制交由你接管")
+                } else {
+                    format!("Payment page detected on {host} — human confirmation required")
+                },
+                guidance: if is_zh {
+                    format!("命中安全信号（{signal}）。Fabushi 绝不代为支付或填写银行卡，请在右侧实时浏览器亲自核对金额并完成操作，完成后点击「我已完成 / 继续执行」。")
+                } else {
+                    format!("Signal: {signal}. Complete checkout yourself in the live browser, then click Resume.")
+                },
+                show_vault_fill_button: false,
+                is_high_risk: true,
+            }
+        }
+        TakeoverReason::Login {
+            origin,
+            signal,
+            vault_available,
+        } => {
+            let host = extract_short_host(origin);
+            TakeoverBannerSpec {
+                code: reason.code(),
+                accent_rgb: CARD_AMBER,
+                badge_label: if is_zh { "登录接管" } else { "Login Takeover" }.to_string(),
+                title: if is_zh {
+                    format!("请在 {host} 完成登录验证")
+                } else {
+                    format!("Sign in on {host} to continue")
+                },
+                guidance: if is_zh {
+                    if *vault_available {
+                        format!("检测到认证页面（{signal}）。请在右侧实时浏览器亲自登录，或点击「从密码库填入」主动使用本地零知识凭据，完成后点击「我已完成 / 继续执行」。")
+                    } else {
+                        format!("检测到认证页面（{signal}）。请在右侧实时浏览器亲自完成登录或 2FA，完成后点击「我已完成 / 继续执行」。")
+                    }
+                } else if *vault_available {
+                    format!("Auth page detected ({signal}). Sign in via the live browser or click Fill from Vault, then click Resume.")
+                } else {
+                    format!("Auth page detected ({signal}). Sign in via the live browser, then click Resume.")
+                },
+                show_vault_fill_button: *vault_available,
+                is_high_risk: false,
+            }
+        }
+        TakeoverReason::Captcha { origin, signal } => {
+            let host = extract_short_host(origin);
+            TakeoverBannerSpec {
+                code: reason.code(),
+                accent_rgb: CARD_PURPLE,
+                badge_label: if is_zh {
+                    "人机验证 CAPTCHA"
+                } else {
+                    "CAPTCHA Challenge"
+                }
+                .to_string(),
+                title: if is_zh {
+                    format!("请在实时浏览器亲自完成 {host} 的人机验证")
+                } else {
+                    format!("Complete the CAPTCHA on {host} in the live browser")
+                },
+                guidance: if is_zh {
+                    format!("检测到反机器人验证（{signal}）。Fabushi 严禁绕过验证码，请由你亲自在右侧实时浏览器完成验证，完成后点击「我已完成 / 继续执行」。")
+                } else {
+                    format!("Anti-bot challenge detected ({signal}). Complete it directly in the live browser, then click Resume.")
+                },
+                show_vault_fill_button: false,
+                is_high_risk: false,
+            }
+        }
+        TakeoverReason::SensitiveAction {
+            origin,
+            description,
+        } => {
+            let host = extract_short_host(origin);
+            TakeoverBannerSpec {
+                code: reason.code(),
+                accent_rgb: CARD_ORANGE,
+                badge_label: if is_zh {
+                    "敏感操作接管"
+                } else {
+                    "Sensitive Action"
+                }
+                .to_string(),
+                title: if is_zh {
+                    format!("请确认 {host} 上的敏感操作")
+                } else {
+                    format!("Confirm sensitive action on {host}")
+                },
+                guidance: if is_zh {
+                    format!("{description}。请在右侧实时浏览器核对并操作，完成后点击「我已完成 / 继续执行」。")
+                } else {
+                    format!("{description}. Verify in the live browser, then click Resume.")
+                },
+                show_vault_fill_button: false,
+                is_high_risk: true,
+            }
+        }
+    }
+}
+
+/// Returns `true` when a legacy fragmented card (`ClickCaptcha` or `QrLogin`) should be
+/// suppressed inside a browser subagent session so login/CAPTCHA converges cleanly into
+/// the right-side live browser takeover panel.
+pub fn should_suppress_legacy_card_in_subagent_session(
+    payload: &AssistCardPayload,
+    is_browser_subagent_session: bool,
+) -> bool {
+    is_browser_subagent_session
+        && matches!(
+            payload,
+            AssistCardPayload::ClickCaptcha { .. } | AssistCardPayload::QrLogin { .. }
+        )
+}
+
+/// Desktop-native browser subagent timeline cards.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BotAssistCard {
+    /// Collapsible step/artifact summary card for a browser subagent session.
+    BrowserSubagentActivity(BrowserSubagentActivityCard),
+    /// First-visit domain approval prompt card with IDN anti-spoofing and 500ms InputGuard.
+    BrowserDomainApproval(BrowserDomainApprovalCard),
+}
+
+impl BotAssistCard {
+    pub fn card_id(&self) -> &str {
+        match self {
+            Self::BrowserSubagentActivity(c) => &c.card_id,
+            Self::BrowserDomainApproval(c) => &c.card_id,
+        }
+    }
+
+    pub fn status(&self) -> AssistCardStatus {
+        match self {
+            Self::BrowserSubagentActivity(c) => c.status,
+            Self::BrowserDomainApproval(c) => c.status,
+        }
+    }
+
+    pub fn origin(&self) -> &str {
+        match self {
+            Self::BrowserSubagentActivity(c) => &c.current_origin,
+            Self::BrowserDomainApproval(c) => &c.origin,
+        }
+    }
+
+    pub fn browser_session_id(&self) -> &str {
+        match self {
+            Self::BrowserSubagentActivity(c) => &c.browser_session_id,
+            Self::BrowserDomainApproval(c) => &c.browser_session_id,
+        }
+    }
+}
 
 type CachedAssistImageEntry = (u64, usize, Arc<gpui::RenderImage>);
 
@@ -114,26 +1143,93 @@ pub(crate) fn drain_evicted_assist_card_images() -> Vec<Arc<gpui::RenderImage>> 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BotAssistCardModel {
     pub payload: AssistCardPayload,
+    /// Optional desktop-native browser subagent card (`BrowserSubagentActivity` / `BrowserDomainApproval`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_card: Option<BotAssistCard>,
+    /// Optional structured takeover reason attached to `BrowserLivePreview` takeover cards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover_reason: Option<TakeoverReason>,
 }
 
 impl BotAssistCardModel {
     pub fn new(payload: AssistCardPayload) -> Self {
-        Self { payload }
+        Self {
+            payload,
+            subagent_card: None,
+            takeover_reason: None,
+        }
     }
 
     pub fn from_payload(payload: AssistCardPayload) -> Self {
-        Self { payload }
+        Self::new(payload)
+    }
+
+    pub fn with_takeover_reason(mut self, reason: Option<TakeoverReason>) -> Self {
+        self.takeover_reason = reason;
+        self
+    }
+
+    pub fn from_subagent_card(card: BotAssistCard) -> Self {
+        let (card_id, session_id, origin, status, status_label, created_at_ms) = match &card {
+            BotAssistCard::BrowserSubagentActivity(c) => (
+                c.card_id.clone(),
+                c.browser_session_id.clone(),
+                c.current_origin.clone(),
+                c.status,
+                c.status_label.clone(),
+                c.created_at_ms,
+            ),
+            BotAssistCard::BrowserDomainApproval(c) => (
+                c.card_id.clone(),
+                c.browser_session_id.clone(),
+                c.origin.clone(),
+                c.status,
+                "等待域名授权".to_string(),
+                c.created_at_ms,
+            ),
+        };
+        let payload = AssistCardPayload::BrowserLivePreview {
+            card_id,
+            task_id: session_id.clone(),
+            session_id,
+            chat_id: None,
+            origin: origin.clone(),
+            target_url: origin,
+            page_title: String::new(),
+            status_label,
+            reason: None,
+            png_bytes: Vec::new(),
+            status,
+            status_note: None,
+            created_at_ms,
+        };
+        Self {
+            payload,
+            subagent_card: Some(card),
+            takeover_reason: None,
+        }
     }
 
     pub fn card_id(&self) -> &str {
-        self.payload.card_id()
+        if let Some(ref sc) = self.subagent_card {
+            sc.card_id()
+        } else {
+            self.payload.card_id()
+        }
     }
 
     pub fn status(&self) -> AssistCardStatus {
-        self.payload.status()
+        if let Some(ref sc) = self.subagent_card {
+            sc.status()
+        } else {
+            self.payload.status()
+        }
     }
 
     pub fn origin(&self) -> &str {
+        if let Some(ref sc) = self.subagent_card {
+            return sc.origin();
+        }
         match &self.payload {
             AssistCardPayload::VaultLogin { origin, .. }
             | AssistCardPayload::ReuseConfirm { origin, .. }
@@ -145,13 +1241,14 @@ impl BotAssistCardModel {
     }
 
     pub fn is_login_editable(&self) -> bool {
-        matches!(
-            self.payload,
-            AssistCardPayload::VaultLogin {
-                status: AssistCardStatus::AwaitingUser | AssistCardStatus::TimedOutResumable,
-                ..
-            }
-        )
+        self.subagent_card.is_none()
+            && matches!(
+                self.payload,
+                AssistCardPayload::VaultLogin {
+                    status: AssistCardStatus::AwaitingUser | AssistCardStatus::TimedOutResumable,
+                    ..
+                }
+            )
     }
 
     pub fn apply_status_update(
@@ -162,6 +1259,22 @@ impl BotAssistCardModel {
         new_account_hint: Option<String>,
         new_redirected_url: Option<String>,
     ) {
+        if let Some(ref mut sc) = self.subagent_card {
+            match sc {
+                BotAssistCard::BrowserSubagentActivity(act) => {
+                    act.status = new_status;
+                    if let Some(ref note) = status_note {
+                        act.status_label = note.clone();
+                    }
+                }
+                BotAssistCard::BrowserDomainApproval(apr) => {
+                    apr.status = new_status;
+                    if status_note.is_some() {
+                        apr.status_note = status_note.clone();
+                    }
+                }
+            }
+        }
         self.payload.set_status(new_status, status_note);
         match &mut self.payload {
             AssistCardPayload::VaultLogin {
@@ -590,6 +1703,33 @@ pub enum BotAssistCardAction {
         card_id: String,
         app_id: String,
     },
+    /// Toggles collapsed/expanded detail view of `BotAssistCard::BrowserSubagentActivity`.
+    ToggleSubagentActivityExpanded {
+        card_id: String,
+    },
+    /// Explicitly exports an isolated sandbox download file to the user's Downloads directory.
+    ExportSubagentDownload {
+        card_id: String,
+        sandbox_path: String,
+        file_name: String,
+    },
+    /// Updates optional denial note on a pending `BotAssistCard::BrowserDomainApproval` prompt.
+    SetDomainApprovalDenyNote {
+        card_id: String,
+        note: Option<String>,
+    },
+    /// Submits AllowOnce / AllowAlways / Deny decision for a pending domain approval prompt.
+    ResolveDomainApproval {
+        card_id: String,
+        approval_id: String,
+        decision: OriginApprovalDecision,
+    },
+    /// User-initiated credential vault fill assist button during a Login takeover (`vault_available == true`).
+    FillFromCredentialVault {
+        card_id: String,
+        session_id: String,
+        origin: String,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -599,12 +1739,28 @@ pub fn render_bot_assist_card<V: 'static>(
     active_login_field: Option<BotAssistLoginField>,
     ime_preedit: Option<&str>,
     click_draft: Option<&BotAssistClickDraft>,
+    domain_prompt: Option<&DomainApprovalPromptState>,
     agent_name: Option<&str>,
     palette: &TdesktopThemePalette,
     lang_id: &str,
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, InteractiveCardAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
+    if let Some(ref subagent_card) = card.subagent_card {
+        return match subagent_card {
+            BotAssistCard::BrowserSubagentActivity(act) => {
+                render_browser_subagent_activity_card(act, palette, lang_id, cx, on_action)
+            }
+            BotAssistCard::BrowserDomainApproval(apr) => render_browser_domain_approval_card(
+                apr,
+                domain_prompt,
+                palette,
+                lang_id,
+                cx,
+                on_action,
+            ),
+        };
+    }
     match &card.payload {
         AssistCardPayload::VaultLogin {
             card_id,
@@ -721,6 +1877,7 @@ pub fn render_bot_assist_card<V: 'static>(
             page_title,
             status_label,
             reason.as_deref(),
+            card.takeover_reason.as_ref(),
             png_bytes,
             *status,
             status_note.as_deref(),
@@ -1810,6 +2967,7 @@ fn render_browser_live_preview_card<V: 'static>(
     page_title: &str,
     _status_label: &str,
     reason: Option<&str>,
+    takeover_reason: Option<&TakeoverReason>,
     png_bytes: &[u8],
     status: AssistCardStatus,
     status_note: Option<&str>,
@@ -1844,8 +3002,8 @@ fn render_browser_live_preview_card<V: 'static>(
         AssistCardStatus::Cancelled | AssistCardStatus::Denied | AssistCardStatus::Expired
     );
     let is_pending = !is_completed && !is_cancelled;
+    let banner_spec = takeover_reason.map(|r| takeover_banner_spec(r, is_zh));
 
-    // Exact OpenBot i18n copy (`packages/i18n/src/messages/{zh,en}/prompt.ts`)
     let title = if is_completed {
         if is_zh {
             format!("已在 {host} 上完成该步骤")
@@ -1858,6 +3016,8 @@ fn render_browser_live_preview_card<V: 'static>(
         } else {
             format!("Step cancelled on {host}")
         }
+    } else if let Some(ref spec) = banner_spec {
+        spec.title.clone()
     } else if is_zh {
         format!("请在 {host} 上完成该步骤")
     } else {
@@ -1882,6 +3042,8 @@ fn render_browser_live_preview_card<V: 'static>(
                     "The browser step was cancelled.".to_string()
                 }
             })
+    } else if let Some(ref spec) = banner_spec {
+        spec.guidance.clone()
     } else if let Some(custom_reason) = reason.map(str::trim).filter(|r| !r.is_empty()) {
         custom_reason.to_string()
     } else if is_zh {
@@ -1921,24 +3083,42 @@ fn render_browser_live_preview_card<V: 'static>(
     let sid_done = session_id.to_string();
     let cid_cancel = card_id.to_string();
     let sid_cancel = session_id.to_string();
+    let cid_vault = card_id.to_string();
+    let sid_vault = session_id.to_string();
+    let origin_vault = takeover_reason
+        .map(|r| r.origin().to_string())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| origin.to_string());
+    let show_vault_fill = is_pending && banner_spec.as_ref().is_some_and(|s| s.show_vault_fill_button);
+    let pending_badge_color = banner_spec
+        .as_ref()
+        .map(|s| s.accent_rgb)
+        .unwrap_or(CARD_AMBER);
+    let pending_badge_text = banner_spec
+        .as_ref()
+        .map(|s| s.badge_label.clone())
+        .unwrap_or_else(|| if is_zh { "等待你操作" } else { "Waiting for you" }.to_string());
+    let border_color_override = (is_pending && banner_spec.is_some())
+        .then(|| TdesktopThemePalette::rgba_with_alpha(pending_badge_color, 0.55));
     let act_thumb = on_action.clone();
     let act_open = on_action.clone();
     let act_done = on_action.clone();
+    let act_vault = on_action.clone();
     let act_cancel = on_action;
 
     let mut card = div()
-        .id(SharedString::from(format!("openbot-browser-takeover-{}", card_id)))
+        .id(SharedString::from(format!("fabushi-browser-takeover-{}", card_id)))
         .w_full()
         .max_w(px(540.0))
         .p(px(14.0))
         .rounded(px(16.0))
         .bg(ob.bg_surface_raised())
         .border_1()
-        .border_color(ob.border_hairline())
+        .border_color(border_color_override.unwrap_or_else(|| ob.border_hairline()))
         .flex()
         .flex_col()
         .gap(px(10.0))
-        // Header row: title + outcome badge (or waiting pulse dot)
+        // Header row: title + outcome badge (or structured takeover badge)
         .child(
             div()
                 .flex()
@@ -1981,17 +3161,25 @@ fn render_browser_live_preview_card<V: 'static>(
                     )
                 })
                 .when(is_pending, |el| {
-                    let pending_fg = if is_dark { 0xFBBF24 } else { 0xB45309 };
-                    let pending_bg = 0xF59E0B;
+                    let pending_fg = if is_dark {
+                        pending_badge_color
+                    } else if pending_badge_color == CARD_AMBER {
+                        0xB45309
+                    } else {
+                        pending_badge_color
+                    };
                     el.child(
                         div()
                             .flex_shrink_0()
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded_full()
-                            .bg(TdesktopThemePalette::rgba_with_alpha(pending_bg, 0.14))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(pending_badge_color, 0.15))
                             .border_1()
-                            .border_color(TdesktopThemePalette::rgba_with_alpha(pending_bg, 0.28))
+                            .border_color(TdesktopThemePalette::rgba_with_alpha(
+                                pending_badge_color,
+                                0.35,
+                            ))
                             .flex()
                             .items_center()
                             .gap(px(5.0))
@@ -2007,7 +3195,7 @@ fn render_browser_live_preview_card<V: 'static>(
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(pending_fg))
-                                    .child(if is_zh { "等待你操作" } else { "Waiting for you" }),
+                                    .child(pending_badge_text),
                             ),
                     )
                 }),
@@ -2129,16 +3317,60 @@ fn render_browser_live_preview_card<V: 'static>(
                 ),
         );
 
-    // OpenBot action footer (`取消` / `打开` / `我已完成`) shown while pending
+    // Action footer (`取消` / optional `从密码库填入` / `打开` / `我已完成`) shown while pending
     if is_pending {
         card = card.child(
             div()
                 .w_full()
                 .pt(px(2.0))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_end()
                 .gap(px(8.0))
+                .when(show_vault_fill, |row| {
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!("bot-browser-vault-fill-{}", card_id)))
+                            .h(px(32.0))
+                            .px(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(CARD_AMBER, 0.14))
+                            .border_1()
+                            .border_color(TdesktopThemePalette::rgba_with_alpha(CARD_AMBER, 0.42))
+                            .hover(|s| s.opacity(0.88))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.0))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if is_dark { 0xFBBF24 } else { 0xB45309 }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    act_vault(
+                                        this,
+                                        InteractiveCardAction::BotAssist(
+                                            BotAssistCardAction::FillFromCredentialVault {
+                                                card_id: cid_vault.clone(),
+                                                session_id: sid_vault.clone(),
+                                                origin: origin_vault.clone(),
+                                            },
+                                        ),
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(if is_zh {
+                                "从密码库填入"
+                            } else {
+                                "Fill from Vault"
+                            }),
+                    )
+                })
                 .child(
                     div()
                         .id(SharedString::from(format!("bot-browser-cancel-{}", card_id)))
@@ -3001,4 +4233,811 @@ fn render_connector_action_card<V: 'static>(
     }
 
     card.into_any_element()
+}
+
+/// Renders collapsible `BotAssistCard::BrowserSubagentActivity` in the chat timeline.
+fn render_browser_subagent_activity_card<V: 'static>(
+    card: &BrowserSubagentActivityCard,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, InteractiveCardAction, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
+    let ob = palette.openbot_palette();
+    let is_zh = lang_id.starts_with("zh");
+    let summary = card.summary_line(is_zh);
+    let badge_color = match card.status {
+        AssistCardStatus::Completed | AssistCardStatus::SavedAndLoggedIn => CARD_SUCCESS,
+        AssistCardStatus::Denied | AssistCardStatus::Cancelled | AssistCardStatus::Expired => {
+            CARD_DANGER
+        }
+        _ => CARD_ACCENT,
+    };
+    let badge_label = if !card.status_label.trim().is_empty() {
+        card.status_label.clone()
+    } else if card.status == AssistCardStatus::Completed {
+        if is_zh { "已完成" } else { "Done" }.to_string()
+    } else if is_zh {
+        "运行中".to_string()
+    } else {
+        "Running".to_string()
+    };
+
+    let cid_toggle = card.card_id.clone();
+    let cid_open = card.card_id.clone();
+    let sid_open = card.browser_session_id.clone();
+    let origin_open = card.current_origin.clone();
+    let act_toggle = on_action.clone();
+    let act_open = on_action.clone();
+
+    let mut root = div()
+        .id(SharedString::from(format!(
+            "fabushi-subagent-activity-{}",
+            card.card_id
+        )))
+        .w_full()
+        .max_w(px(540.0))
+        .p(px(12.0))
+        .rounded(px(14.0))
+        .bg(ob.bg_surface_raised())
+        .border_1()
+        .border_color(ob.border_hairline())
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .id(SharedString::from(format!(
+                    "fabushi-subagent-toggle-{}",
+                    card.card_id
+                )))
+                .cursor_pointer()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        act_toggle(
+                            this,
+                            InteractiveCardAction::BotAssist(
+                                BotAssistCardAction::ToggleSubagentActivityExpanded {
+                                    card_id: cid_toggle.clone(),
+                                },
+                            ),
+                            cx,
+                        );
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(tg_icon(
+                            if card.expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            },
+                            12.0,
+                            palette.text_secondary,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ob.text_primary())
+                                .child(summary),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(TdesktopThemePalette::rgba_with_alpha(badge_color, 0.16))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(badge_color))
+                        .child(badge_label),
+                ),
+        );
+
+    if card.expanded {
+        let mut details = div().w_full().flex().flex_col().gap(px(8.0));
+
+        // Step list
+        let mut step_list = div()
+            .w_full()
+            .p(px(8.0))
+            .rounded(px(10.0))
+            .bg(ob.bg_control())
+            .border_1()
+            .border_color(ob.border_hairline())
+            .flex()
+            .flex_col()
+            .gap(px(5.0));
+        if card.steps.is_empty() {
+            step_list = step_list.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(ob.text_muted())
+                    .child(if is_zh {
+                        "等待浏览器子代理执行步骤…"
+                    } else {
+                        "Waiting for browser subagent steps…"
+                    }),
+            );
+        } else {
+            for step in &card.steps {
+                let target_suffix = step
+                    .target
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|t| format!(" · {t}"))
+                    .unwrap_or_default();
+                let line = format!("#{} {}{}", step.step_index + 1, step.operation, target_suffix);
+                step_list = step_list.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(ob.text_primary())
+                                .child(line),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .text_color(ob.text_muted())
+                                .child(step.status.clone()),
+                        ),
+                );
+            }
+        }
+        details = details.child(step_list);
+
+        // Latest screenshot preview
+        if let Some(shot_img) = cached_png_render_image(&card.latest_screenshot_png) {
+            details = details.child(
+                div()
+                    .w_full()
+                    .h(px(156.0))
+                    .rounded(px(10.0))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(ob.border_hairline())
+                    .bg(ob.bg_control())
+                    .child(img(shot_img).size_full().object_fit(ObjectFit::Cover)),
+            );
+        }
+
+        // Isolated sandbox downloads list with explicit Save to Downloads export button
+        if !card.downloads.is_empty() {
+            let mut dl_box = div()
+                .w_full()
+                .p(px(8.0))
+                .rounded(px(10.0))
+                .bg(ob.bg_control())
+                .border_1()
+                .border_color(ob.border_hairline())
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ob.text_secondary())
+                        .child(if is_zh {
+                            "隔离下载清单（未自动写入系统下载目录）"
+                        } else {
+                            "Isolated Sandbox Downloads"
+                        }),
+                );
+            for (idx, dl) in card.downloads.iter().enumerate() {
+                let cid_exp = card.card_id.clone();
+                let spath = dl.sandbox_path.clone();
+                let fname = dl.file_name.clone();
+                let act_exp = on_action.clone();
+                let meta_line = format!(
+                    "{} · SHA-256 {}",
+                    format_download_size(dl.size_bytes),
+                    format_sha256_short(&dl.sha256)
+                );
+                dl_box = dl_box.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ob.text_primary())
+                                        .child(dl.file_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .text_color(ob.text_muted())
+                                        .child(meta_line),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "fabushi-subagent-dl-export-{}-{idx}",
+                                    card.card_id
+                                )))
+                                .flex_shrink_0()
+                                .h(px(26.0))
+                                .px(px(9.0))
+                                .rounded(px(7.0))
+                                .bg(if dl.exported_to_user_dir {
+                                    TdesktopThemePalette::rgba_with_alpha(CARD_SUCCESS, 0.16)
+                                } else {
+                                    ob.bg_surface()
+                                })
+                                .border_1()
+                                .border_color(ob.border_strong_hairline())
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if dl.exported_to_user_dir {
+                                    rgb(CARD_SUCCESS).into()
+                                } else {
+                                    ob.text_primary()
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        act_exp(
+                                            this,
+                                            InteractiveCardAction::BotAssist(
+                                                BotAssistCardAction::ExportSubagentDownload {
+                                                    card_id: cid_exp.clone(),
+                                                    sandbox_path: spath.clone(),
+                                                    file_name: fname.clone(),
+                                                },
+                                            ),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(if dl.exported_to_user_dir {
+                                    if is_zh { "已保存" } else { "Saved" }
+                                } else if is_zh {
+                                    "保存到下载目录"
+                                } else {
+                                    "Save to Downloads"
+                                }),
+                        ),
+                );
+            }
+            details = details.child(dl_box);
+        }
+
+        // Open Live Browser footer button
+        details = details.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_end()
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "fabushi-subagent-open-live-{}",
+                            card.card_id
+                        )))
+                        .h(px(28.0))
+                        .px(px(11.0))
+                        .rounded(px(8.0))
+                        .bg(ob.accent())
+                        .hover(|s| s.bg(ob.accent_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xFFFFFF))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                act_open(
+                                    this,
+                                    InteractiveCardAction::BotAssist(
+                                        BotAssistCardAction::OpenBrowserPreview {
+                                            card_id: cid_open.clone(),
+                                            session_id: sid_open.clone(),
+                                            target_url: origin_open.clone(),
+                                        },
+                                    ),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(if is_zh {
+                            "打开实时浏览器"
+                        } else {
+                            "Open Live Browser"
+                        }),
+                ),
+        );
+
+        root = root.child(details);
+    }
+
+    root.into_any_element()
+}
+
+/// Renders `BotAssistCard::BrowserDomainApproval` with `format_osc8_target` anti-spoofing
+/// registrable-domain highlight, IDN/bidi warning banner, 500ms `InputGuard` lock, and
+/// AllowOnce / AllowAlways / Deny (with optional note) controls.
+fn render_browser_domain_approval_card<V: 'static>(
+    card: &BrowserDomainApprovalCard,
+    domain_prompt: Option<&DomainApprovalPromptState>,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, InteractiveCardAction, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
+    let ob = palette.openbot_palette();
+    let is_zh = lang_id.starts_with("zh");
+    let display = card.display_info();
+    let is_pending = matches!(
+        card.status,
+        AssistCardStatus::AwaitingUser | AssistCardStatus::TimedOutResumable
+    );
+    let now = Instant::now();
+    // Fail-closed: if the 500ms InputGuard has not been armed yet, keep buttons disabled.
+    let unlocked = is_domain_approval_prompt_unlocked(domain_prompt, now);
+    let active_deny_note = domain_prompt
+        .map(|p| p.deny_note.as_str())
+        .unwrap_or("");
+    let accent = if display.has_spoof_warning {
+        CARD_DANGER
+    } else {
+        CARD_ACCENT
+    };
+
+    let mut root = div()
+        .id(SharedString::from(format!(
+            "fabushi-domain-approval-{}",
+            card.approval_id
+        )))
+        .w_full()
+        .max_w(px(540.0))
+        .p(px(14.0))
+        .rounded(px(14.0))
+        .bg(ob.bg_surface_raised())
+        .border_1()
+        .border_color(TdesktopThemePalette::rgba_with_alpha(accent, 0.5))
+        .flex()
+        .flex_col()
+        .gap(px(9.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ob.text_primary())
+                        .child(if is_zh {
+                            "Fabushi 浏览器域名访问授权"
+                        } else {
+                            "Fabushi Browser Domain Approval"
+                        }),
+                )
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(TdesktopThemePalette::rgba_with_alpha(accent, 0.16))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(accent))
+                        .child(if card.is_loopback {
+                            if is_zh { "本机回环开发" } else { "Localhost Dev" }
+                        } else if display.has_spoof_warning {
+                            if is_zh { "高危域名告警" } else { "Spoofing Warning" }
+                        } else if is_zh {
+                            "首次访问确认"
+                        } else {
+                            "First Visit"
+                        }),
+                ),
+        )
+        // Highlighted registrable domain block
+        .child(
+            div()
+                .w_full()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(9.0))
+                .bg(ob.bg_control())
+                .border_1()
+                .border_color(ob.border_hairline())
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_baseline()
+                        .when(!display.host_prefix.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(ob.text_muted())
+                                    .child(display.host_prefix.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(14.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(accent))
+                                .child(display.registrable.clone()),
+                        )
+                        .when(!display.host_suffix.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(ob.text_secondary())
+                                    .child(display.host_suffix.clone()),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(ob.text_muted())
+                        .truncate()
+                        .child(display.url_display.clone()),
+                ),
+        );
+
+    if let Some(warning) = display.warning_text {
+        root = root.child(
+            div()
+                .w_full()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .bg(TdesktopThemePalette::rgba_with_alpha(CARD_DANGER, 0.14))
+                .border_1()
+                .border_color(TdesktopThemePalette::rgba_with_alpha(CARD_DANGER, 0.45))
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(CARD_DANGER))
+                        .child(warning),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(ob.text_secondary())
+                        .child(format!("Punycode: {}", display.punycode_host)),
+                ),
+        );
+    }
+
+    if !is_pending {
+        let resolved_ok = matches!(
+            card.status,
+            AssistCardStatus::Completed | AssistCardStatus::SavedAndLoggedIn
+        );
+        let note = card
+            .status_note
+            .clone()
+            .unwrap_or_else(|| {
+                if resolved_ok {
+                    if is_zh { "已授权继续" } else { "Approved" }.to_string()
+                } else if is_zh {
+                    "已拒绝访问".to_string()
+                } else {
+                    "Denied".to_string()
+                }
+            });
+        return root
+            .child(render_collapsed_status_badge(resolved_ok, &note, None))
+            .into_any_element();
+    }
+
+    if !unlocked {
+        let rem = domain_prompt
+            .map(|p| p.remaining_guard_ms(now))
+            .unwrap_or(ACTIVATION_DELAY_MS);
+        root = root.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(ob.text_muted())
+                .child(if is_zh {
+                    format!("安全防误点保护中（{rem}ms 后解锁确认按钮）…")
+                } else {
+                    format!("Anti-misclick guard active ({rem}ms)…")
+                }),
+        );
+    }
+
+    // Optional quick denial note chips
+    let quick_notes: &[&str] = if is_zh {
+        &["不要访问第三方站点", "请改用官方网站", "暂不需要打开此页"]
+    } else {
+        &[
+            "Do not visit third-party sites",
+            "Use the official site instead",
+            "Not needed for this task",
+        ]
+    };
+    let mut note_row = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(ob.text_muted())
+                .child(if is_zh {
+                    "可选拒绝备注："
+                } else {
+                    "Optional deny note:"
+                }),
+        );
+    for (idx, preset) in quick_notes.iter().enumerate() {
+        let selected = active_deny_note == *preset;
+        let cid_note = card.card_id.clone();
+        let next_note = (!selected).then(|| (*preset).to_string());
+        let act_note = on_action.clone();
+        note_row = note_row.child(
+            div()
+                .id(SharedString::from(format!(
+                    "fabushi-domain-deny-note-{}-{idx}",
+                    card.approval_id
+                )))
+                .cursor_pointer()
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded_full()
+                .bg(if selected {
+                    TdesktopThemePalette::rgba_with_alpha(CARD_DANGER, 0.16)
+                } else {
+                    ob.bg_control()
+                })
+                .border_1()
+                .border_color(if selected {
+                    TdesktopThemePalette::rgba_with_alpha(CARD_DANGER, 0.45)
+                } else {
+                    ob.border_hairline()
+                })
+                .text_size(px(10.5))
+                .text_color(if selected {
+                    rgb(CARD_DANGER).into()
+                } else {
+                    ob.text_secondary()
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        act_note(
+                            this,
+                            InteractiveCardAction::BotAssist(
+                                BotAssistCardAction::SetDomainApprovalDenyNote {
+                                    card_id: cid_note.clone(),
+                                    note: next_note.clone(),
+                                },
+                            ),
+                            cx,
+                        );
+                    }),
+                )
+                .child(*preset),
+        );
+    }
+    root = root.child(note_row);
+
+    let cid_once = card.card_id.clone();
+    let aid_once = card.approval_id.clone();
+    let cid_always = card.card_id.clone();
+    let aid_always = card.approval_id.clone();
+    let cid_deny = card.card_id.clone();
+    let aid_deny = card.approval_id.clone();
+    let deny_note_payload = (!active_deny_note.trim().is_empty()).then(|| active_deny_note.to_string());
+    let act_once = on_action.clone();
+    let act_always = on_action.clone();
+    let act_deny = on_action;
+
+    let mut deny_btn = div()
+        .id(SharedString::from(format!(
+            "fabushi-domain-deny-{}",
+            card.approval_id
+        )))
+        .h(px(30.0))
+        .px(px(11.0))
+        .rounded(px(8.0))
+        .bg(TdesktopThemePalette::rgba_with_alpha(CARD_DANGER, 0.14))
+        .border_1()
+        .border_color(TdesktopThemePalette::rgba_with_alpha(CARD_DANGER, 0.4))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(CARD_DANGER))
+        .child(if is_zh { "拒绝" } else { "Deny" });
+
+    let mut once_btn = div()
+        .id(SharedString::from(format!(
+            "fabushi-domain-allow-once-{}",
+            card.approval_id
+        )))
+        .h(px(30.0))
+        .px(px(11.0))
+        .rounded(px(8.0))
+        .bg(ob.bg_control())
+        .border_1()
+        .border_color(ob.border_strong_hairline())
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(ob.text_primary())
+        .child(if is_zh { "本次允许" } else { "Allow Once" });
+
+    let mut always_btn = div()
+        .id(SharedString::from(format!(
+            "fabushi-domain-allow-always-{}",
+            card.approval_id
+        )))
+        .h(px(30.0))
+        .px(px(11.0))
+        .rounded(px(8.0))
+        .bg(ob.accent())
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(0xFFFFFF))
+        .child(if is_zh {
+            "永久加入白名单"
+        } else {
+            "Allow Always"
+        });
+
+    if unlocked {
+        deny_btn = deny_btn.cursor_pointer().hover(|s| s.opacity(0.85)).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                act_deny(
+                    this,
+                    InteractiveCardAction::BotAssist(
+                        BotAssistCardAction::ResolveDomainApproval {
+                            card_id: cid_deny.clone(),
+                            approval_id: aid_deny.clone(),
+                            decision: OriginApprovalDecision::Deny {
+                                note: deny_note_payload.clone(),
+                            },
+                        },
+                    ),
+                    cx,
+                );
+            }),
+        );
+        once_btn = once_btn
+            .cursor_pointer()
+            .hover(|s| s.bg(ob.bg_control_hover()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    act_once(
+                        this,
+                        InteractiveCardAction::BotAssist(
+                            BotAssistCardAction::ResolveDomainApproval {
+                                card_id: cid_once.clone(),
+                                approval_id: aid_once.clone(),
+                                decision: OriginApprovalDecision::AllowOnce,
+                            },
+                        ),
+                        cx,
+                    );
+                }),
+            );
+        always_btn = always_btn
+            .cursor_pointer()
+            .hover(|s| s.bg(ob.accent_hover()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    act_always(
+                        this,
+                        InteractiveCardAction::BotAssist(
+                            BotAssistCardAction::ResolveDomainApproval {
+                                card_id: cid_always.clone(),
+                                approval_id: aid_always.clone(),
+                                decision: OriginApprovalDecision::AllowAlways,
+                            },
+                        ),
+                        cx,
+                    );
+                }),
+            );
+    } else {
+        deny_btn = deny_btn.opacity(0.45);
+        once_btn = once_btn.opacity(0.45);
+        always_btn = always_btn.opacity(0.45);
+    }
+
+    root = root.child(
+        div()
+            .w_full()
+            .pt(px(2.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(deny_btn)
+            .child(once_btn)
+            .child(always_btn),
+    );
+
+    root.into_any_element()
 }

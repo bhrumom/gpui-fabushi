@@ -2,6 +2,7 @@
 
 pub mod account_isolation;
 pub mod desktop_ipc_host;
+pub mod fabushi_local_harness;
 pub mod gift_resale_filter;
 pub mod local_subscription_bridge;
 pub mod main_window;
@@ -103,6 +104,12 @@ pub mod window_text_drop;
 pub mod window_top_bar_wrap;
 pub mod window_unlock_passcode_box;
 
+pub use fabushi_local_harness::{
+    is_supported_workflow_export_format, is_supported_workflow_filename,
+    strip_legacy_gateway_brand, FabushiLocalHarness, FABUSHI_STATE_DB_FILE,
+    FABUSHI_WORKFLOW_EXPORT_FORMAT, FABUSHI_WORKFLOW_FILE_EXTENSION,
+    LEGACY_WORKFLOW_EXPORT_FORMAT, LEGACY_WORKFLOW_FILE_EXTENSION,
+};
 pub use gift_resale_filter::GiftResaleFilter;
 pub use main_window::MainWindow;
 pub use menu_action_with_thumbnail::MenuActionWithThumbnail;

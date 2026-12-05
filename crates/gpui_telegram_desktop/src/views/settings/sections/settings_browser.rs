@@ -29,6 +29,16 @@ use crate::views::settings::settings_theme_ui::{
     SETTINGS_CARD_RADIUS_PX,
 };
 
+/// Active text input field inside `Settings > Browser` subagent policy card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsBrowserInputField {
+    #[default]
+    None,
+    SubagentModel,
+    Allowlist,
+    Blocklist,
+}
+
 /// Live browser snapshot pushed from `AppShell` into `SettingsBrowserSections`.
 #[derive(Clone, Debug, Default)]
 pub struct BrowserSettingsSnapshot {
@@ -38,6 +48,8 @@ pub struct BrowserSettingsSnapshot {
     pub cookie_count: Option<usize>,
     pub status_notice: Option<(bool, String)>,
     pub busy_label: Option<String>,
+    /// Candidate lightweight / multimodal models discovered from configured providers.
+    pub available_models: Vec<String>,
 }
 
 /// Typed user actions emitted by `SettingsBrowserSections` up through `SettingsRouter` to `AppShell`.
@@ -77,6 +89,13 @@ pub struct SettingsBrowserSections {
     pub advanced_expanded: bool,
     pub confirm_clear_all: bool,
     pub confirm_uninstall: bool,
+    pub active_input: SettingsBrowserInputField,
+    pub subagent_model_draft: String,
+    pub allowlist_draft: String,
+    pub blocklist_draft: String,
+    pub allowlist_error: Option<String>,
+    pub blocklist_error: Option<String>,
+    pub ime_preedit: Option<String>,
     pub palette: TdesktopThemePalette,
     pub language_id: String,
     pub pending_event: Option<SettingsBrowserEvent>,
@@ -90,6 +109,13 @@ impl SettingsBrowserSections {
             advanced_expanded: false,
             confirm_clear_all: false,
             confirm_uninstall: false,
+            active_input: SettingsBrowserInputField::None,
+            subagent_model_draft: String::new(),
+            allowlist_draft: String::new(),
+            blocklist_draft: String::new(),
+            allowlist_error: None,
+            blocklist_error: None,
+            ime_preedit: None,
             palette: TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x3390ec, 14, 12),
             language_id: "zh-CN".to_string(),
             pending_event: None,
@@ -113,6 +139,9 @@ impl SettingsBrowserSections {
 
     pub fn sync_preferences(&mut self, prefs: &BrowserPreferences) {
         self.prefs = prefs.clone();
+        if self.active_input != SettingsBrowserInputField::SubagentModel {
+            self.subagent_model_draft = prefs.browser_subagent_model.clone().unwrap_or_default();
+        }
     }
 
     pub fn sync_snapshot(&mut self, snapshot: BrowserSettingsSnapshot) {
@@ -133,6 +162,232 @@ impl SettingsBrowserSections {
 
     fn emit_prefs_changed(&mut self) {
         self.pending_event = Some(SettingsBrowserEvent::UpdatePrefs(self.prefs.clone()));
+    }
+
+    pub fn focus_input(&mut self, field: SettingsBrowserInputField) {
+        self.active_input = field;
+        self.ime_preedit = None;
+        if field == SettingsBrowserInputField::SubagentModel && self.subagent_model_draft.is_empty()
+        {
+            self.subagent_model_draft = self
+                .prefs
+                .browser_subagent_model
+                .clone()
+                .unwrap_or_default();
+        }
+    }
+
+    pub fn active_input_text(&self) -> &str {
+        match self.active_input {
+            SettingsBrowserInputField::SubagentModel => self.subagent_model_draft.as_str(),
+            SettingsBrowserInputField::Allowlist => self.allowlist_draft.as_str(),
+            SettingsBrowserInputField::Blocklist => self.blocklist_draft.as_str(),
+            SettingsBrowserInputField::None => "",
+        }
+    }
+
+    pub fn push_input_text(&mut self, text: &str) -> bool {
+        let clean = crate::components::ui::sanitize_paste_text(text, false);
+        if clean.is_empty() {
+            return false;
+        }
+        match self.active_input {
+            SettingsBrowserInputField::SubagentModel => {
+                self.subagent_model_draft.push_str(&clean);
+                true
+            }
+            SettingsBrowserInputField::Allowlist => {
+                self.allowlist_draft.push_str(&clean);
+                self.allowlist_error = None;
+                true
+            }
+            SettingsBrowserInputField::Blocklist => {
+                self.blocklist_draft.push_str(&clean);
+                self.blocklist_error = None;
+                true
+            }
+            SettingsBrowserInputField::None => false,
+        }
+    }
+
+    pub fn backspace_active_input(&mut self) -> bool {
+        match self.active_input {
+            SettingsBrowserInputField::SubagentModel => {
+                crate::components::ui::pop_last_char(&mut self.subagent_model_draft)
+            }
+            SettingsBrowserInputField::Allowlist => {
+                self.allowlist_error = None;
+                crate::components::ui::pop_last_char(&mut self.allowlist_draft)
+            }
+            SettingsBrowserInputField::Blocklist => {
+                self.blocklist_error = None;
+                crate::components::ui::pop_last_char(&mut self.blocklist_draft)
+            }
+            SettingsBrowserInputField::None => false,
+        }
+    }
+
+    pub fn clear_active_input(&mut self) -> bool {
+        match self.active_input {
+            SettingsBrowserInputField::SubagentModel => {
+                self.subagent_model_draft.clear();
+                true
+            }
+            SettingsBrowserInputField::Allowlist => {
+                self.allowlist_draft.clear();
+                self.allowlist_error = None;
+                true
+            }
+            SettingsBrowserInputField::Blocklist => {
+                self.blocklist_draft.clear();
+                self.blocklist_error = None;
+                true
+            }
+            SettingsBrowserInputField::None => false,
+        }
+    }
+
+    pub fn handle_non_char_key(&mut self, key: &str) -> bool {
+        if self.active_input == SettingsBrowserInputField::None {
+            return false;
+        }
+        match key {
+            "backspace" => {
+                self.backspace_active_input();
+                true
+            }
+            "escape" => {
+                self.active_input = SettingsBrowserInputField::None;
+                self.ime_preedit = None;
+                true
+            }
+            "enter" => {
+                match self.active_input {
+                    SettingsBrowserInputField::SubagentModel => {
+                        self.commit_subagent_model_draft();
+                    }
+                    SettingsBrowserInputField::Allowlist => {
+                        let _ = self.submit_allowlist_draft();
+                    }
+                    SettingsBrowserInputField::Blocklist => {
+                        let _ = self.submit_blocklist_draft();
+                    }
+                    SettingsBrowserInputField::None => return false,
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Selects a browser subagent model (`None` / blank restores inheriting the primary model).
+    pub fn select_subagent_model(&mut self, model: Option<String>) {
+        self.prefs.set_browser_subagent_model(model);
+        self.subagent_model_draft = self
+            .prefs
+            .browser_subagent_model
+            .clone()
+            .unwrap_or_default();
+        self.emit_prefs_changed();
+    }
+
+    /// Commits the current custom model input draft into preferences and emits `UpdatePrefs`.
+    pub fn commit_subagent_model_draft(&mut self) {
+        let draft = self.subagent_model_draft.trim().to_string();
+        self.select_subagent_model((!draft.is_empty()).then_some(draft));
+    }
+
+    /// Toggles `agent_allow_loopback_dev` and emits `UpdatePrefs`.
+    pub fn toggle_loopback_dev(&mut self) {
+        self.prefs.agent_allow_loopback_dev = !self.prefs.agent_allow_loopback_dev;
+        self.emit_prefs_changed();
+    }
+
+    /// Validates, normalizes, and adds `allowlist_draft` into `prefs.agent_allowed_origins`.
+    pub fn submit_allowlist_draft(&mut self) -> Result<String, String> {
+        let raw = self.allowlist_draft.trim().to_string();
+        if raw.is_empty() {
+            let msg = if self.language_id.starts_with("zh") {
+                "请输入域名规则（例如 docs.rs、*.github.com 或 http://127.0.0.1:3000）".to_string()
+            } else {
+                "Enter a domain rule (e.g. docs.rs, *.github.com, or http://127.0.0.1:3000)"
+                    .to_string()
+            };
+            self.allowlist_error = Some(msg.clone());
+            return Err(msg);
+        }
+        match self.prefs.add_allowed_origin(&raw) {
+            Ok(normalized) => {
+                self.allowlist_draft.clear();
+                self.allowlist_error = None;
+                self.emit_prefs_changed();
+                Ok(normalized)
+            }
+            Err(err) => {
+                let msg = if self.language_id.starts_with("zh") {
+                    format!("域名白名单规则格式无效：{err}")
+                } else {
+                    format!("Invalid allowlist rule: {err}")
+                };
+                self.allowlist_error = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    /// Removes a rule from `prefs.agent_allowed_origins` and emits `UpdatePrefs` when changed.
+    pub fn remove_allowlist_rule(&mut self, rule: &str) -> bool {
+        if self.prefs.remove_allowed_origin(rule) {
+            self.allowlist_error = None;
+            self.emit_prefs_changed();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Validates, normalizes, and adds `blocklist_draft` into `prefs.agent_blocked_origins`.
+    pub fn submit_blocklist_draft(&mut self) -> Result<String, String> {
+        let raw = self.blocklist_draft.trim().to_string();
+        if raw.is_empty() {
+            let msg = if self.language_id.starts_with("zh") {
+                "请输入需要永久禁止的域名规则（例如 ads.example.com 或 *.tracker.example）"
+                    .to_string()
+            } else {
+                "Enter a domain rule to block (e.g. ads.example.com or *.tracker.example)"
+                    .to_string()
+            };
+            self.blocklist_error = Some(msg.clone());
+            return Err(msg);
+        }
+        match self.prefs.add_blocked_origin(&raw) {
+            Ok(normalized) => {
+                self.blocklist_draft.clear();
+                self.blocklist_error = None;
+                self.emit_prefs_changed();
+                Ok(normalized)
+            }
+            Err(err) => {
+                let msg = if self.language_id.starts_with("zh") {
+                    format!("域名黑名单规则格式无效：{err}")
+                } else {
+                    format!("Invalid blocklist rule: {err}")
+                };
+                self.blocklist_error = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    /// Removes a rule from `prefs.agent_blocked_origins` and emits `UpdatePrefs` when changed.
+    pub fn remove_blocklist_rule(&mut self, rule: &str) -> bool {
+        if self.prefs.remove_blocked_origin(rule) {
+            self.blocklist_error = None;
+            self.emit_prefs_changed();
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -1250,6 +1505,616 @@ impl Render for SettingsBrowserSections {
             .overflow_hidden()
             .child(advanced_header);
 
+        // Section 2b: AI Browser Subagent & Domain Policy
+        let active_model_label = self
+            .prefs
+            .browser_subagent_model
+            .clone()
+            .unwrap_or_else(|| {
+                tr_str(&lang, "继承主模型（默认）", "Inherit primary model (default)").to_string()
+            });
+        let mut model_candidates: Vec<String> = Vec::new();
+        for m in &self.snapshot.available_models {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() && !model_candidates.iter().any(|x| x == trimmed) {
+                model_candidates.push(trimmed.to_string());
+            }
+        }
+        if let Some(ref cur) = self.prefs.browser_subagent_model {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() && !model_candidates.iter().any(|x| x == trimmed) {
+                model_candidates.insert(0, trimmed.to_string());
+            }
+        }
+
+        let inherit_selected = self.prefs.browser_subagent_model.is_none();
+        let mut model_pills: Vec<AnyElement> = Vec::with_capacity(model_candidates.len() + 1);
+        model_pills.push(
+            div()
+                .id("settings-browser-subagent-model-inherit")
+                .cursor_pointer()
+                .h(px(pal.scaled_px(27.0)))
+                .px(px(pal.scaled_px(10.0)))
+                .rounded(px(pal.scaled_px(7.0)))
+                .bg(if inherit_selected {
+                    ob.surface_light()
+                } else {
+                    ob.bg_control()
+                })
+                .border_1()
+                .border_color(if inherit_selected {
+                    ob.surface_light()
+                } else {
+                    ob.border_hairline()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(pal.scaled_px(12.0)))
+                .font_weight(if inherit_selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if inherit_selected {
+                    ob.text_on_light()
+                } else {
+                    ob.text_primary()
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.select_subagent_model(None);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(tr_str(
+                    &lang,
+                    "继承主模型（默认）",
+                    "Inherit primary model (default)",
+                ))
+                .into_any_element(),
+        );
+        for (idx, model_id) in model_candidates.iter().take(8).enumerate() {
+            let selected = self
+                .prefs
+                .browser_subagent_model
+                .as_deref()
+                .is_some_and(|cur| cur == model_id);
+            let m_clone = model_id.clone();
+            let hover_bg = ob.bg_control_hover();
+            model_pills.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "settings-browser-subagent-model-{idx}"
+                    )))
+                    .cursor_pointer()
+                    .h(px(pal.scaled_px(27.0)))
+                    .px(px(pal.scaled_px(10.0)))
+                    .rounded(px(pal.scaled_px(7.0)))
+                    .bg(if selected {
+                        ob.surface_light()
+                    } else {
+                        ob.bg_control()
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        ob.surface_light()
+                    } else {
+                        ob.border_hairline()
+                    })
+                    .hover(move |s| if selected { s } else { s.bg(hover_bg) })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(pal.scaled_px(12.0)))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if selected {
+                        ob.text_on_light()
+                    } else {
+                        ob.text_primary()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.select_subagent_model(Some(m_clone.clone()));
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(model_id.clone())
+                    .into_any_element(),
+            );
+        }
+
+        let render_policy_input = |id: &'static str,
+                                   field: SettingsBrowserInputField,
+                                   draft: &str,
+                                   placeholder: &str,
+                                   focused: bool,
+                                   preedit: Option<&str>,
+                                   cx: &mut Context<Self>|
+         -> AnyElement {
+            let display_text = if focused {
+                if let Some(pe) = preedit {
+                    format!("{draft}{pe}")
+                } else {
+                    draft.to_string()
+                }
+            } else {
+                draft.to_string()
+            };
+            let is_empty = display_text.is_empty();
+            div()
+                .id(id)
+                .flex_1()
+                .min_w(px(pal.scaled_px(160.0)))
+                .h(px(pal.scaled_px(30.0)))
+                .px(px(pal.scaled_px(10.0)))
+                .rounded(px(pal.scaled_px(7.0)))
+                .bg(ob.bg_control())
+                .border_1()
+                .border_color(if focused {
+                    ob.accent()
+                } else {
+                    ob.border_strong_hairline()
+                })
+                .cursor_text()
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.focus_input(field);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_size(px(pal.scaled_px(12.0)))
+                        .text_color(if is_empty {
+                            ob.text_muted()
+                        } else {
+                            ob.text_primary()
+                        })
+                        .child(if is_empty {
+                            placeholder.to_string()
+                        } else if focused {
+                            format!("{display_text}|")
+                        } else {
+                            display_text
+                        }),
+                )
+                .into_any_element()
+        };
+
+        let subagent_model_row = div()
+            .w_full()
+            .px(px(pal.scaled_px(16.0)))
+            .py(px(pal.scaled_px(12.0)))
+            .flex()
+            .flex_col()
+            .gap(px(pal.scaled_px(8.0)))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(pal.scaled_px(8.0)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(pal.scaled_px(13.5)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ob.text_primary())
+                                    .child(tr_str(
+                                        &lang,
+                                        "浏览器子代理模型",
+                                        "Browser subagent model",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(pal.scaled_px(12.0)))
+                                    .text_color(ob.text_muted())
+                                    .child(if is_zh {
+                                        format!(
+                                            "当前：{active_model_label} · 可指定轻量或视觉模型独立驱动 Fabushi 网页子代理"
+                                        )
+                                    } else {
+                                        format!(
+                                            "Active: {active_model_label} · Choose a fast or vision model for the Fabushi browser subagent"
+                                        )
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(pal.scaled_px(6.0)))
+                    .children(model_pills),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(pal.scaled_px(6.0)))
+                    .child(render_policy_input(
+                        "settings-browser-subagent-model-input",
+                        SettingsBrowserInputField::SubagentModel,
+                        &self.subagent_model_draft,
+                        tr_str(
+                            &lang,
+                            "输入自定义模型 ID（留空则继承主模型）",
+                            "Custom model ID (leave blank to inherit primary)",
+                        ),
+                        self.active_input == SettingsBrowserInputField::SubagentModel,
+                        self.ime_preedit.as_deref(),
+                        cx,
+                    ))
+                    .child(pill_button(
+                        "settings-browser-subagent-model-apply",
+                        tr_str(&lang, "应用模型", "Apply"),
+                        true,
+                        false,
+                        false,
+                        pal,
+                        |this: &mut Self, _| {
+                            this.commit_subagent_model_draft();
+                        },
+                        cx,
+                    ))
+                    .child(pill_button(
+                        "settings-browser-subagent-model-reset",
+                        tr_str(&lang, "恢复继承", "Inherit"),
+                        false,
+                        false,
+                        self.prefs.browser_subagent_model.is_none(),
+                        pal,
+                        |this: &mut Self, _| {
+                            this.select_subagent_model(None);
+                        },
+                        cx,
+                    )),
+            )
+            .into_any_element();
+
+        let allowlist_items: Vec<AnyElement> = if self.prefs.agent_allowed_origins.is_empty() {
+            vec![
+                div()
+                    .text_size(px(pal.scaled_px(11.5)))
+                    .text_color(ob.text_muted())
+                    .child(tr_str(
+                        &lang,
+                        "暂无永久白名单域名。首次访问未知网站时会弹窗向你确认授权。",
+                        "No permanent allowed domains yet. First-time visits will ask for approval.",
+                    ))
+                    .into_any_element(),
+            ]
+        } else {
+            self.prefs
+                .agent_allowed_origins
+                .iter()
+                .enumerate()
+                .map(|(idx, rule)| {
+                    let rule_remove = rule.clone();
+                    div()
+                        .w_full()
+                        .px(px(pal.scaled_px(10.0)))
+                        .py(px(pal.scaled_px(6.0)))
+                        .rounded(px(pal.scaled_px(7.0)))
+                        .bg(ob.bg_control())
+                        .border_1()
+                        .border_color(ob.border_hairline())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(pal.scaled_px(8.0)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(pal.scaled_px(12.0)))
+                                .text_color(ob.text_primary())
+                                .child(rule.clone()),
+                        )
+                        .child(pill_button(
+                            SharedString::from(format!("settings-browser-allow-rm-{idx}")),
+                            tr_str(&lang, "移除", "Remove"),
+                            false,
+                            true,
+                            false,
+                            pal,
+                            move |this: &mut Self, _| {
+                                this.remove_allowlist_rule(&rule_remove);
+                            },
+                            cx,
+                        ))
+                        .into_any_element()
+                })
+                .collect()
+        };
+
+        let allowlist_row = div()
+            .w_full()
+            .px(px(pal.scaled_px(16.0)))
+            .py(px(pal.scaled_px(12.0)))
+            .flex()
+            .flex_col()
+            .gap(px(pal.scaled_px(8.0)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(pal.scaled_px(13.5)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_primary())
+                            .child(tr_str(&lang, "域名白名单", "Allowed domains")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(pal.scaled_px(12.0)))
+                            .text_color(ob.text_muted())
+                            .child(tr_str(
+                                &lang,
+                                "支持精确域名（docs.rs）、子域通配（*.github.com）或完整 Origin（https://app.example.com:8443）。",
+                                "Supports exact host (docs.rs), subdomain wildcard (*.github.com), or explicit origin.",
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(pal.scaled_px(6.0)))
+                    .child(render_policy_input(
+                        "settings-browser-allowlist-input",
+                        SettingsBrowserInputField::Allowlist,
+                        &self.allowlist_draft,
+                        tr_str(
+                            &lang,
+                            "添加白名单，例如 docs.rs 或 *.github.com",
+                            "Add allowed domain, e.g. docs.rs or *.github.com",
+                        ),
+                        self.active_input == SettingsBrowserInputField::Allowlist,
+                        self.ime_preedit.as_deref(),
+                        cx,
+                    ))
+                    .child(pill_button(
+                        "settings-browser-allowlist-add",
+                        tr_str(&lang, "添加", "Add"),
+                        true,
+                        false,
+                        false,
+                        pal,
+                        |this: &mut Self, _| {
+                            let _ = this.submit_allowlist_draft();
+                        },
+                        cx,
+                    )),
+            )
+            .when_some(self.allowlist_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .text_size(px(pal.scaled_px(11.5)))
+                        .text_color(ob.danger())
+                        .child(err),
+                )
+            })
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(pal.scaled_px(6.0)))
+                    .children(allowlist_items),
+            )
+            .into_any_element();
+
+        let blocklist_items: Vec<AnyElement> = if self.prefs.agent_blocked_origins.is_empty() {
+            vec![
+                div()
+                    .text_size(px(pal.scaled_px(11.5)))
+                    .text_color(ob.text_muted())
+                    .child(tr_str(
+                        &lang,
+                        "暂无永久黑名单域名。命中黑名单的站点将被直接拒绝，优先级高于白名单。",
+                        "No blocked domains yet. Blocked rules always override allowlist entries.",
+                    ))
+                    .into_any_element(),
+            ]
+        } else {
+            self.prefs
+                .agent_blocked_origins
+                .iter()
+                .enumerate()
+                .map(|(idx, rule)| {
+                    let rule_remove = rule.clone();
+                    div()
+                        .w_full()
+                        .px(px(pal.scaled_px(10.0)))
+                        .py(px(pal.scaled_px(6.0)))
+                        .rounded(px(pal.scaled_px(7.0)))
+                        .bg(ob.bg_control())
+                        .border_1()
+                        .border_color(ob.border_hairline())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(pal.scaled_px(8.0)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(pal.scaled_px(12.0)))
+                                .text_color(ob.text_primary())
+                                .child(rule.clone()),
+                        )
+                        .child(pill_button(
+                            SharedString::from(format!("settings-browser-block-rm-{idx}")),
+                            tr_str(&lang, "移除", "Remove"),
+                            false,
+                            true,
+                            false,
+                            pal,
+                            move |this: &mut Self, _| {
+                                this.remove_blocklist_rule(&rule_remove);
+                            },
+                            cx,
+                        ))
+                        .into_any_element()
+                })
+                .collect()
+        };
+
+        let blocklist_row = div()
+            .w_full()
+            .px(px(pal.scaled_px(16.0)))
+            .py(px(pal.scaled_px(12.0)))
+            .flex()
+            .flex_col()
+            .gap(px(pal.scaled_px(8.0)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(pal.scaled_px(13.5)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_primary())
+                            .child(tr_str(&lang, "域名黑名单", "Blocked domains")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(pal.scaled_px(12.0)))
+                            .text_color(ob.text_muted())
+                            .child(tr_str(
+                                &lang,
+                                "永久禁止 Fabushi 浏览器子代理访问的域名（优先级永远高于白名单与本次会话允许）。",
+                                "Domains permanently blocked for the Fabushi browser subagent (always overrides allowlist).",
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(pal.scaled_px(6.0)))
+                    .child(render_policy_input(
+                        "settings-browser-blocklist-input",
+                        SettingsBrowserInputField::Blocklist,
+                        &self.blocklist_draft,
+                        tr_str(
+                            &lang,
+                            "添加黑名单，例如 tracker.example 或 *.ads.example",
+                            "Add blocked domain, e.g. tracker.example or *.ads.example",
+                        ),
+                        self.active_input == SettingsBrowserInputField::Blocklist,
+                        self.ime_preedit.as_deref(),
+                        cx,
+                    ))
+                    .child(pill_button(
+                        "settings-browser-blocklist-add",
+                        tr_str(&lang, "添加", "Add"),
+                        false,
+                        true,
+                        false,
+                        pal,
+                        |this: &mut Self, _| {
+                            let _ = this.submit_blocklist_draft();
+                        },
+                        cx,
+                    )),
+            )
+            .when_some(self.blocklist_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .text_size(px(pal.scaled_px(11.5)))
+                        .text_color(ob.danger())
+                        .child(err),
+                )
+            })
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(pal.scaled_px(6.0)))
+                    .children(blocklist_items),
+            )
+            .into_any_element();
+
+        let subagent_policy_section = settings_section_block(
+            tr_str(
+                &lang,
+                "AI 浏览器子代理与域名策略",
+                "AI Browser Subagent & Domain Policy",
+            ),
+            Some(tr_str(
+                &lang,
+                "配置 Fabushi 浏览器子代理的模型分层、本机回环开发模式以及域名访问白名单与黑名单。",
+                "Configure the Fabushi browser subagent model, localhost dev mode, and domain allowlist/blocklist.",
+            )),
+            pal,
+            settings_group_card(
+                pal,
+                vec![
+                    subagent_model_row,
+                    settings_toggle_row(
+                        IconName::Lock,
+                        tr_str(
+                            &lang,
+                            "本机回环开发模式（localhost）",
+                            "Localhost loopback development mode",
+                        ),
+                        Some(tr_str(
+                            &lang,
+                            "开启后允许在首次确认后访问 localhost / 127.0.0.1 / [::1]；仍严格禁止非回环私网（RFC 1918）与云元数据（IMDS）。",
+                            "Allows first-visit approval for localhost / 127.0.0.1 / [::1] dev servers; private networks and cloud IMDS remain strictly blocked.",
+                        )),
+                        self.prefs.agent_allow_loopback_dev,
+                        pal,
+                        |this| {
+                            this.toggle_loopback_dev();
+                        },
+                        cx,
+                    ),
+                    allowlist_row,
+                    blocklist_row,
+                ],
+            ),
+        );
+
         settings_container(pal)
             .when_some(notice_banner, |col, banner| col.child(banner))
             .child(settings_section_block(
@@ -1351,6 +2216,7 @@ impl Render for SettingsBrowserSections {
                     ],
                 ),
             ))
+            .child(subagent_policy_section)
             .child(settings_section_block(
                 tr_str(&lang, "从其他浏览器导入", "Import from another browser"),
                 Some(tr_str(
@@ -1393,6 +2259,7 @@ mod tests {
             background_prefetch_engine: true,
             share_signins_with_remote: true,
             default_search_engine: "baidu".to_string(),
+            ..Default::default()
         };
         view.sync_preferences(&custom);
         assert_eq!(view.prefs, custom);

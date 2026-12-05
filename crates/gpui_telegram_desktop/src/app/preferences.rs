@@ -7,8 +7,14 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+static PREFERENCES_FILE_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn preferences_file_io_lock() -> &'static Mutex<()> {
+    PREFERENCES_FILE_IO_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -171,8 +177,8 @@ fn default_search_engine() -> String {
     "google".to_string()
 }
 
-/// Built-in browser behavior, search engine, remote sign-in sharing, and engine prefetch preferences
-/// modeled after OpenCode's `Settings > Browser` design.
+/// Built-in browser behavior, search engine, remote sign-in sharing, engine prefetch,
+/// and AI browser subagent domain-policy preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserPreferences {
     /// Open links clicked in Fabushi inside the built-in browser (hold Shift to use system browser).
@@ -190,6 +196,21 @@ pub struct BrowserPreferences {
     /// Default address-bar search engine (`"google"`, `"bing"`, `"duckduckgo"`, `"baidu"`).
     #[serde(default = "default_search_engine")]
     pub default_search_engine: String,
+    /// Permanently allowed domains/origins for the Fabushi browser subagent
+    /// (e.g. `"docs.rs"`, `"*.github.com"`, `"http://127.0.0.1:3000"`).
+    #[serde(default)]
+    pub agent_allowed_origins: Vec<String>,
+    /// Permanently blocked domains/origins for the Fabushi browser subagent
+    /// (always takes precedence over allowlist and session approvals).
+    #[serde(default)]
+    pub agent_blocked_origins: Vec<String>,
+    /// Allow controlled access to `localhost` / `127.0.0.1` / `[::1]` dev servers after approval
+    /// (never overrides non-loopback private network or cloud metadata SSRF blocks).
+    #[serde(default)]
+    pub agent_allow_loopback_dev: bool,
+    /// Optional dedicated model ID for the browser subagent (`None` inherits the primary model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_subagent_model: Option<String>,
 }
 
 impl Default for BrowserPreferences {
@@ -200,7 +221,114 @@ impl Default for BrowserPreferences {
             background_prefetch_engine: true,
             share_signins_with_remote: false,
             default_search_engine: default_search_engine(),
+            agent_allowed_origins: Vec::new(),
+            agent_blocked_origins: Vec::new(),
+            agent_allow_loopback_dev: false,
+            browser_subagent_model: None,
         }
+    }
+}
+
+impl BrowserPreferences {
+    /// Builds a normalized [`browser_policy::OriginPolicyConfig`] from persisted preferences.
+    pub fn to_origin_policy_config(&self) -> browser_policy::OriginPolicyConfig {
+        let mut allowlist = Vec::with_capacity(self.agent_allowed_origins.len());
+        for raw in &self.agent_allowed_origins {
+            if let Ok(norm) = browser_policy::normalize_origin_rule(raw) {
+                if !allowlist.contains(&norm) {
+                    allowlist.push(norm);
+                }
+            }
+        }
+        let mut blocklist = Vec::with_capacity(self.agent_blocked_origins.len());
+        for raw in &self.agent_blocked_origins {
+            if let Ok(norm) = browser_policy::normalize_origin_rule(raw) {
+                if !blocklist.contains(&norm) {
+                    blocklist.push(norm);
+                }
+            }
+        }
+        browser_policy::OriginPolicyConfig {
+            allowlist,
+            blocklist,
+            allow_loopback_dev: self.agent_allow_loopback_dev,
+            loopback_allowed_ports: Vec::new(),
+        }
+    }
+
+    /// Validates, normalizes, deduplicates, and appends a rule to `agent_allowed_origins`.
+    pub fn add_allowed_origin(&mut self, raw: &str) -> Result<String, String> {
+        let normalized = browser_policy::normalize_origin_rule(raw)?;
+        if !self.agent_allowed_origins.iter().any(|existing| {
+            browser_policy::normalize_origin_rule(existing)
+                .map(|n| n == normalized)
+                .unwrap_or_else(|_| existing == &normalized)
+        }) {
+            self.agent_allowed_origins.push(normalized.clone());
+        }
+        Ok(normalized)
+    }
+
+    /// Removes a rule (matching exact or normalized form) from `agent_allowed_origins`.
+    pub fn remove_allowed_origin(&mut self, rule: &str) -> bool {
+        let normalized = browser_policy::normalize_origin_rule(rule).ok();
+        let before = self.agent_allowed_origins.len();
+        self.agent_allowed_origins.retain(|existing| {
+            if existing == rule {
+                return false;
+            }
+            if let Some(ref norm) = normalized {
+                if browser_policy::normalize_origin_rule(existing)
+                    .map(|n| n == *norm)
+                    .unwrap_or(false)
+                {
+                    return false;
+                }
+            }
+            true
+        });
+        self.agent_allowed_origins.len() != before
+    }
+
+    /// Validates, normalizes, deduplicates, and appends a rule to `agent_blocked_origins`.
+    pub fn add_blocked_origin(&mut self, raw: &str) -> Result<String, String> {
+        let normalized = browser_policy::normalize_origin_rule(raw)?;
+        if !self.agent_blocked_origins.iter().any(|existing| {
+            browser_policy::normalize_origin_rule(existing)
+                .map(|n| n == normalized)
+                .unwrap_or_else(|_| existing == &normalized)
+        }) {
+            self.agent_blocked_origins.push(normalized.clone());
+        }
+        Ok(normalized)
+    }
+
+    /// Removes a rule (matching exact or normalized form) from `agent_blocked_origins`.
+    pub fn remove_blocked_origin(&mut self, rule: &str) -> bool {
+        let normalized = browser_policy::normalize_origin_rule(rule).ok();
+        let before = self.agent_blocked_origins.len();
+        self.agent_blocked_origins.retain(|existing| {
+            if existing == rule {
+                return false;
+            }
+            if let Some(ref norm) = normalized {
+                if browser_policy::normalize_origin_rule(existing)
+                    .map(|n| n == *norm)
+                    .unwrap_or(false)
+                {
+                    return false;
+                }
+            }
+            true
+        });
+        self.agent_blocked_origins.len() != before
+    }
+
+    /// Sets or clears the dedicated browser subagent model (`None` / blank inherits primary model).
+    pub fn set_browser_subagent_model(&mut self, model: Option<String>) {
+        self.browser_subagent_model = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
     }
 }
 
@@ -308,7 +436,7 @@ impl Default for AppPreferences {
 }
 
 impl AppPreferences {
-    pub fn save_to_dir(&self, dir: &Path) -> Result<(), std::io::Error> {
+    fn save_to_dir_unlocked(&self, dir: &Path) -> Result<(), std::io::Error> {
         fs::create_dir_all(dir)?;
 
         #[cfg(unix)]
@@ -358,6 +486,13 @@ impl AppPreferences {
         Ok(())
     }
 
+    pub fn save_to_dir(&self, dir: &Path) -> Result<(), std::io::Error> {
+        let _guard = preferences_file_io_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.save_to_dir_unlocked(dir)
+    }
+
     pub fn migrate_openbot_typography(&mut self) {
         if !self.appearance.openbot_typography_migrated {
             if self.appearance.font_size == 13 {
@@ -367,12 +502,53 @@ impl AppPreferences {
         }
     }
 
-    pub fn load_from_dir(dir: &Path) -> Option<Self> {
+    /// Strictly loads `preferences.json` from `dir`:
+    /// - Returns `Ok(None)` **only** when the file does not exist (`ErrorKind::NotFound`).
+    /// - Returns `Err(_)` (fail-closed) if an existing file cannot be read or contains invalid JSON,
+    ///   so callers never silently overwrite existing preferences/passcode/allowlists with defaults.
+    pub fn load_from_dir_strict(dir: &Path) -> Result<Option<Self>, String> {
         let path = dir.join("preferences.json");
-        let content = fs::read_to_string(&path).ok()?;
-        let mut prefs: Self = serde_json::from_str(&content).ok()?;
+        let content = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(format!(
+                    "读取 preferences.json 失败，已拒绝覆写以保护现有配置：{err}"
+                ));
+            }
+        };
+        let mut prefs: Self = serde_json::from_str(&content).map_err(|err| {
+            format!("解析 preferences.json 失败，已拒绝覆写以保护现有配置：{err}")
+        })?;
         prefs.migrate_openbot_typography();
-        Some(prefs)
+        Ok(Some(prefs))
+    }
+
+    /// Serialized, fail-closed read-modify-write helper for `preferences.json`.
+    /// Holds the in-process I/O mutex across load + mutate + atomic save; skips disk write when
+    /// `mutate` returns `(_, false)`.
+    pub fn update_file_in_dir<F, T>(dir: &Path, mutate: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut Self) -> Result<(T, bool), String>,
+    {
+        let _guard = preferences_file_io_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut prefs = match Self::load_from_dir_strict(dir)? {
+            Some(existing) => existing,
+            None => Self::default(),
+        };
+        let (value, dirty) = mutate(&mut prefs)?;
+        if dirty {
+            prefs
+                .save_to_dir_unlocked(dir)
+                .map_err(|e| format!("保存 preferences.json 失败：{e}"))?;
+        }
+        Ok(value)
+    }
+
+    pub fn load_from_dir(dir: &Path) -> Option<Self> {
+        Self::load_from_dir_strict(dir).ok().flatten()
     }
 
     pub fn load(dir: &Path, local_storage: &Localstorage) -> Self {

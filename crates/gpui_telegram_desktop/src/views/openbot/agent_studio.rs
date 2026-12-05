@@ -2702,7 +2702,7 @@ fn render_agent_settings_main(
                 ),
                 render_settings_nav_row(
                     "openbot-as-link-export",
-                    "导出 .openbot",
+                    "导出 .fabushi",
                     "",
                     palette,
                     false,

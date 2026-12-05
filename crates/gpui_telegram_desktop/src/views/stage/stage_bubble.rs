@@ -20,6 +20,7 @@ use crate::views::openbot::steps_and_trace::{
 };
 use super::cards::bot_assist_card::{
     render_bot_assist_card, BotAssistClickDraft, BotAssistLoginDraft, BotAssistLoginField,
+    DomainApprovalPromptState,
 };
 use super::cards::models::{
     AgentPlanCardModel, AgentPlanStepStatus, DeliveryStatus, MessageContent, MessageDirection,
@@ -824,6 +825,7 @@ fn compute_definite_bubble_width_uncached(
 pub struct BotAssistRenderContext<'a> {
     pub login_drafts: &'a HashMap<String, BotAssistLoginDraft>,
     pub click_drafts: &'a HashMap<String, BotAssistClickDraft>,
+    pub domain_prompts: &'a HashMap<String, DomainApprovalPromptState>,
     pub active_field: Option<&'a (String, BotAssistLoginField)>,
     pub ime_preedit: Option<&'a str>,
     pub agent_name: Option<&'a str>,
@@ -1171,11 +1173,12 @@ pub fn render_message_row_openbot<V: 'static>(
     let is_browser_takeover_card = matches!(
         &msg.content,
         MessageContent::LocalBotAssistCard(c)
-            if matches!(
-                c.payload,
-                bot_browser::AssistCardPayload::BrowserLivePreview { .. }
-                    | bot_browser::AssistCardPayload::ConnectorAction { .. }
-            )
+            if c.subagent_card.is_some()
+                || matches!(
+                    c.payload,
+                    bot_browser::AssistCardPayload::BrowserLivePreview { .. }
+                        | bot_browser::AssistCardPayload::ConnectorAction { .. }
+                )
     );
     let is_agent_plan_card = matches!(msg.content, MessageContent::AgentPlanCard(_));
     let is_sticker_card = matches!(msg.content, MessageContent::Sticker { .. });
@@ -2917,6 +2920,9 @@ fn render_bubble_inner_content_ext<V: 'static>(
             let cid = card.card_id();
             let login_draft = bot_assist.as_ref().and_then(|ba| ba.login_drafts.get(cid));
             let click_draft = bot_assist.as_ref().and_then(|ba| ba.click_drafts.get(cid));
+            let domain_prompt = bot_assist
+                .as_ref()
+                .and_then(|ba| ba.domain_prompts.get(cid));
             let active_field = bot_assist
                 .as_ref()
                 .and_then(|ba| ba.active_field)
@@ -2933,6 +2939,7 @@ fn render_bubble_inner_content_ext<V: 'static>(
                 active_field,
                 ime_preedit,
                 click_draft,
+                domain_prompt,
                 agent_name,
                 palette,
                 lang_id,

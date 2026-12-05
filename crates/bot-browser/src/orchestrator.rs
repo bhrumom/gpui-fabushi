@@ -14,13 +14,16 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::backend::{
-    BrowserBackendKind, BrowserSessionBackend, CdpBrowserBackend, ChromeLaunchConfig,
-    discover_chrome_binary, spawn_chrome_cdp_process,
+    ActionOutcome, BrowserBackendKind, BrowserSessionBackend, CdpBrowserBackend, ChromeLaunchConfig,
+    discover_chrome_binary, spawn_chrome_cdp_process, validate_and_canonicalize_navigation_url,
+    validate_navigation_dns_ips,
 };
 use crate::cdp::{
     CdpBridge, CdpTransport, FillSubmitResult, LoginFormSelectors, WsCdpTransport,
 };
 use crate::engine::CefEngineSessionFactory;
+use crate::host_facts::{HostFactsCollector, redact_sensitive_url};
+use crate::sandbox::SessionSandbox;
 use crate::script_app::{
     AutomationScriptApp, BrowserControlGate, CredentialVaultSecretResolver,
     DeterministicScriptRunner, ScriptReplayReport,
@@ -30,13 +33,17 @@ use crate::sidecar::ProfileNamespace;
 use crate::totp::generate_totp_now;
 use crate::types::{
     AssistCardPayload, AssistCardStatus, BotBrowserError, BotBrowserEvent, BrowserSnapshot,
-    CredentialMeta, LocalLoginSubmission, NormalizedClickPoint, NormalizedOrigin, ReusePolicy,
-    TaskWakeup,
+    CredentialMeta, LocalLoginSubmission, NormalizedClickPoint, NormalizedOrigin,
+    PageProtectionSignals, ReusePolicy, SemanticLocator, TakeoverReason, TaskWakeup,
 };
 use crate::vault::CredentialVault;
 
 const TIMED_OUT_RESUMABLE_NOTE: &str = "上轮已超时，补填后将自动保存并续跑";
 const REUSE_TIMED_OUT_NOTE: &str = "上轮已超时，确认后将自动登录并续跑";
+const MAX_CACHED_CARDS: usize = 256;
+const TERMINAL_CARD_TTL_MS: i64 = 30 * 60 * 1000;
+const RESUMABLE_CARD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+const MAX_CONSECUTIVE_QR_ORIGIN_ERRORS: u32 = 3;
 
 /// Configuration governing `BotBrowserOrchestrator` timeouts and storage paths.
 #[derive(Debug, Clone)]
@@ -203,11 +210,7 @@ impl SessionTransportFactory for PreferredBrowserSessionFactory {
             guard.remove(session_id)
         };
         if let Some(mut child) = removed_chrome {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(250),
-                transport.send_command("Browser.close", json!({})),
-            )
-            .await;
+            let _ = tokio::time::timeout(Duration::from_millis(250), transport.host_close()).await;
             let _ = child.start_kill();
             let _ = child.wait().await;
             return Ok(());
@@ -359,9 +362,17 @@ pub struct BotBrowserOrchestrator {
     vault: Arc<CredentialVault>,
     transport_factory: Arc<dyn SessionTransportFactory>,
     sessions: Arc<Mutex<HashMap<String, SessionState>>>,
+    /// Synchronous mirror of live session backends so late calls to `bind_session_sandbox`,
+    /// `ensure_session_sandbox`, `set_origin_policy`, `allow_session_origin`, and
+    /// `ensure_host_facts` propagate immediately to already-open CEF tabs and backends.
+    session_backends: Arc<RwLock<HashMap<String, Arc<CdpBrowserBackend>>>>,
     cards: Arc<RwLock<HashMap<String, ActiveCardEntry>>>,
     /// Ref-counted session pins (e.g. active human takeover waits) exempt from idle reaping.
     pinned_sessions: Arc<RwLock<HashMap<String, usize>>>,
+    origin_policy: Arc<RwLock<Option<browser_policy::OriginPolicyConfig>>>,
+    session_allowed_origins: Arc<RwLock<HashMap<String, Vec<String>>>>,
+    sandboxes: Arc<RwLock<HashMap<String, Arc<SessionSandbox>>>>,
+    host_facts: Arc<RwLock<HashMap<String, Arc<HostFactsCollector>>>>,
     reaper_running: Arc<std::sync::atomic::AtomicBool>,
     event_tx: broadcast::Sender<BotBrowserEvent>,
     wakeup_tx: broadcast::Sender<TaskWakeup>,
@@ -405,11 +416,133 @@ impl BotBrowserOrchestrator {
             vault,
             transport_factory,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            session_backends: Arc::new(RwLock::new(HashMap::new())),
             cards: Arc::new(RwLock::new(HashMap::new())),
             pinned_sessions: Arc::new(RwLock::new(HashMap::new())),
+            origin_policy: Arc::new(RwLock::new(None)),
+            session_allowed_origins: Arc::new(RwLock::new(HashMap::new())),
+            sandboxes: Arc::new(RwLock::new(HashMap::new())),
+            host_facts: Arc::new(RwLock::new(HashMap::new())),
             reaper_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             event_tx,
             wakeup_tx,
+        }
+    }
+
+    /// Sets or clears the orchestrator-wide origin access policy enforced during navigation and
+    /// post-redirect verification.
+    pub fn set_origin_policy(&self, policy: Option<browser_policy::OriginPolicyConfig>) {
+        *self.origin_policy.write() = policy.clone();
+        let active: Vec<Arc<CdpBrowserBackend>> =
+            self.session_backends.read().values().cloned().collect();
+        for backend in active {
+            backend.set_origin_policy(policy.clone());
+        }
+    }
+
+    pub fn origin_policy(&self) -> Option<browser_policy::OriginPolicyConfig> {
+        self.origin_policy.read().clone()
+    }
+
+    /// Grants a one-session temporary origin allowance for `session_id`.
+    pub fn allow_session_origin(&self, session_id: &str, origin: impl Into<String>) {
+        let raw = origin.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        {
+            let mut guard = self.session_allowed_origins.write();
+            let list = guard.entry(session_id.to_string()).or_default();
+            if !list.iter().any(|existing| existing == trimmed) {
+                list.push(trimmed.to_string());
+            }
+        }
+        if let Some(backend) = self.session_backends.read().get(session_id).cloned() {
+            backend.allow_session_origin(trimmed);
+        }
+    }
+
+    pub fn session_allowed_origins(&self, session_id: &str) -> Vec<String> {
+        self.session_allowed_origins
+            .read()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Creates (or returns the existing) per-session [`SessionSandbox`] under `config.data_dir`.
+    pub fn ensure_session_sandbox(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<SessionSandbox>, BotBrowserError> {
+        let sandbox = if let Some(existing) = self.sandboxes.read().get(session_id).cloned() {
+            existing
+        } else {
+            let created = Arc::new(SessionSandbox::new(&self.config.data_dir, session_id)?);
+            self.sandboxes
+                .write()
+                .insert(session_id.to_string(), Arc::clone(&created));
+            created
+        };
+        if let Some(backend) = self.session_backends.read().get(session_id).cloned() {
+            backend.set_sandbox(Some(Arc::clone(&sandbox)));
+        }
+        Ok(sandbox)
+    }
+
+    /// Explicitly binds a pre-constructed [`SessionSandbox`] to `session_id` and immediately
+    /// propagates the binding to any already-open session backend / CEF tab.
+    pub fn bind_session_sandbox(&self, session_id: &str, sandbox: Arc<SessionSandbox>) {
+        self.sandboxes
+            .write()
+            .insert(session_id.to_string(), Arc::clone(&sandbox));
+        if let Some(backend) = self.session_backends.read().get(session_id).cloned() {
+            backend.set_sandbox(Some(sandbox));
+        }
+    }
+
+    /// Returns the bound [`SessionSandbox`] for `session_id`, if any.
+    pub fn session_sandbox(&self, session_id: &str) -> Option<Arc<SessionSandbox>> {
+        self.sandboxes.read().get(session_id).cloned()
+    }
+
+    /// Creates (or returns the existing) [`HostFactsCollector`] bound to `session_id`.
+    pub fn ensure_host_facts(
+        &self,
+        session_id: &str,
+        subagent_session_id: impl Into<String>,
+    ) -> Arc<HostFactsCollector> {
+        let collector = if let Some(existing) = self.host_facts.read().get(session_id).cloned() {
+            existing
+        } else {
+            let created = Arc::new(HostFactsCollector::new(subagent_session_id, session_id));
+            self.host_facts
+                .write()
+                .insert(session_id.to_string(), Arc::clone(&created));
+            created
+        };
+        if let Some(backend) = self.session_backends.read().get(session_id).cloned() {
+            backend.set_host_facts(Some(Arc::clone(&collector)));
+        }
+        collector
+    }
+
+    /// Returns the bound [`HostFactsCollector`] for `session_id`, if any.
+    pub fn host_facts(&self, session_id: &str) -> Option<Arc<HostFactsCollector>> {
+        self.host_facts.read().get(session_id).cloned()
+    }
+
+    fn sync_backend_security_bindings(&self, session_id: &str, backend: &CdpBrowserBackend) {
+        backend.set_origin_policy(self.origin_policy());
+        for allowed in self.session_allowed_origins(session_id) {
+            backend.allow_session_origin(allowed);
+        }
+        if let Some(sandbox) = self.session_sandbox(session_id) {
+            backend.set_sandbox(Some(sandbox));
+        }
+        if let Some(facts) = self.host_facts(session_id) {
+            backend.set_host_facts(Some(facts));
         }
     }
 
@@ -470,6 +603,18 @@ impl BotBrowserOrchestrator {
         out
     }
 
+    /// Prunes expired terminal/resumable cards and enforces the bounded `MAX_CACHED_CARDS` cap
+    /// while preserving cards that still have an active blocking waiter.
+    pub fn prune_expired_cards(&self) -> usize {
+        let mut cards = self.cards.write();
+        prune_cards_locked(&mut cards, Utc::now().timestamp_millis(), MAX_CACHED_CARDS)
+    }
+
+    /// Returns the number of currently retained assist cards in memory.
+    pub fn cached_card_count(&self) -> usize {
+        self.cards.read().len()
+    }
+
     /// Lazily spawns an idle-session reaper while at least one browser session is open.
     /// Automatically exits as soon as all sessions are closed (zero idle wakeups).
     fn maybe_spawn_idle_reaper(&self) {
@@ -493,8 +638,11 @@ impl BotBrowserOrchestrator {
             return;
         }
         let sessions_weak = Arc::downgrade(&self.sessions);
+        let session_backends_weak = Arc::downgrade(&self.session_backends);
         let cards_weak = Arc::downgrade(&self.cards);
         let pinned_weak = Arc::downgrade(&self.pinned_sessions);
+        let sandboxes_weak = Arc::downgrade(&self.sandboxes);
+        let allows_weak = Arc::downgrade(&self.session_allowed_origins);
         let factory = Arc::clone(&self.transport_factory);
         let running = Arc::clone(&self.reaper_running);
         let check_interval = (idle_ttl / 4).clamp(Duration::from_millis(50), Duration::from_secs(30));
@@ -502,18 +650,31 @@ impl BotBrowserOrchestrator {
         handle.spawn(async move {
             loop {
                 tokio::time::sleep(check_interval).await;
-                let (Some(sessions_arc), Some(cards_arc), Some(pinned_arc)) = (
+                let (
+                    Some(sessions_arc),
+                    Some(session_backends_arc),
+                    Some(cards_arc),
+                    Some(pinned_arc),
+                    Some(sandboxes_arc),
+                    Some(allows_arc),
+                ) = (
                     sessions_weak.upgrade(),
+                    session_backends_weak.upgrade(),
                     cards_weak.upgrade(),
                     pinned_weak.upgrade(),
+                    sandboxes_weak.upgrade(),
+                    allows_weak.upgrade(),
                 ) else {
                     running.store(false, std::sync::atomic::Ordering::Release);
                     break;
                 };
                 let _ = Self::reap_idle_sessions_inner(
                     &sessions_arc,
+                    &session_backends_arc,
                     &cards_arc,
                     &pinned_arc,
+                    &sandboxes_arc,
+                    &allows_arc,
                     &factory,
                     idle_ttl,
                 )
@@ -540,15 +701,23 @@ impl BotBrowserOrchestrator {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn reap_idle_sessions_inner(
         sessions_arc: &Mutex<HashMap<String, SessionState>>,
+        session_backends_arc: &RwLock<HashMap<String, Arc<CdpBrowserBackend>>>,
         cards_arc: &RwLock<HashMap<String, ActiveCardEntry>>,
         pinned_arc: &RwLock<HashMap<String, usize>>,
+        sandboxes_arc: &RwLock<HashMap<String, Arc<SessionSandbox>>>,
+        allows_arc: &RwLock<HashMap<String, Vec<String>>>,
         factory: &Arc<dyn SessionTransportFactory>,
         idle_ttl: Duration,
     ) -> Vec<String> {
         let ttl_ms = idle_ttl.as_millis().min(i64::MAX as u128) as i64;
         let now_ms = Utc::now().timestamp_millis();
+        {
+            let mut cards_guard = cards_arc.write();
+            prune_cards_locked(&mut cards_guard, now_ms, MAX_CACHED_CARDS);
+        }
         let active_awaiting: std::collections::HashSet<String> = cards_arc
             .read()
             .values()
@@ -578,6 +747,7 @@ impl BotBrowserOrchestrator {
             let mut removed = Vec::with_capacity(stale_ids.len());
             for sid in stale_ids {
                 if let Some(st) = guard.remove(&sid) {
+                    session_backends_arc.write().remove(&sid);
                     removed.push((sid, st));
                 }
             }
@@ -586,6 +756,13 @@ impl BotBrowserOrchestrator {
 
         let mut closed_ids = Vec::with_capacity(expired.len());
         for (sid, state) in expired {
+            if let Some((host, tab_id)) = state.bridge.transport().cef_surface_target() {
+                host.unbind_tab_sandbox(tab_id);
+            }
+            if let Some(sandbox) = sandboxes_arc.write().remove(&sid) {
+                let _ = sandbox.cleanup_all();
+            }
+            allows_arc.write().remove(&sid);
             let _ = factory
                 .close_transport(&sid, Arc::clone(state.bridge.transport()))
                 .await;
@@ -599,8 +776,11 @@ impl BotBrowserOrchestrator {
     pub async fn reap_idle_sessions(&self, idle_ttl: Duration) -> Vec<String> {
         Self::reap_idle_sessions_inner(
             &self.sessions,
+            &self.session_backends,
             &self.cards,
             &self.pinned_sessions,
+            &self.sandboxes,
+            &self.session_allowed_origins,
             &self.transport_factory,
             idle_ttl,
         )
@@ -618,10 +798,18 @@ impl BotBrowserOrchestrator {
     pub async fn close_all_sessions(&self) -> usize {
         let all: Vec<(String, SessionState)> = {
             let mut guard = self.sessions.lock().await;
+            self.session_backends.write().clear();
             guard.drain().collect()
         };
         let count = all.len();
         for (sid, state) in all {
+            if let Some((host, tab_id)) = state.bridge.transport().cef_surface_target() {
+                host.unbind_tab_sandbox(tab_id);
+            }
+            if let Some(sandbox) = self.sandboxes.write().remove(&sid) {
+                let _ = sandbox.cleanup_all();
+            }
+            self.session_allowed_origins.write().remove(&sid);
             let _ = self
                 .transport_factory
                 .close_transport(&sid, Arc::clone(state.bridge.transport()))
@@ -639,6 +827,7 @@ impl BotBrowserOrchestrator {
         let mut sessions = self.sessions.lock().await;
         if let Some(existing) = sessions.get(session_id) {
             existing.bridge.touch_activity();
+            self.sync_backend_security_bindings(session_id, &existing.backend);
             return Ok(Arc::clone(&existing.bridge));
         }
 
@@ -651,6 +840,11 @@ impl BotBrowserOrchestrator {
             BrowserBackendKind::CefEngine,
             Arc::clone(&bridge),
         ));
+        self.sync_backend_security_bindings(session_id, &backend);
+        let _ = backend.configure_sandbox_download_dir().await;
+        self.session_backends
+            .write()
+            .insert(session_id.to_string(), Arc::clone(&backend));
         sessions.insert(
             session_id.to_string(),
             SessionState {
@@ -672,6 +866,7 @@ impl BotBrowserOrchestrator {
         let mut sessions = self.sessions.lock().await;
         if let Some(existing) = sessions.get(session_id) {
             existing.bridge.touch_activity();
+            self.sync_backend_security_bindings(session_id, &existing.backend);
             return Ok(Arc::clone(&existing.backend));
         }
 
@@ -684,6 +879,11 @@ impl BotBrowserOrchestrator {
             BrowserBackendKind::CefEngine,
             Arc::clone(&bridge),
         ));
+        self.sync_backend_security_bindings(session_id, &backend);
+        let _ = backend.configure_sandbox_download_dir().await;
+        self.session_backends
+            .write()
+            .insert(session_id.to_string(), Arc::clone(&backend));
         sessions.insert(
             session_id.to_string(),
             SessionState {
@@ -754,13 +954,22 @@ impl BotBrowserOrchestrator {
         .await
     }
 
-    /// Closes and removes a browser session, invoking `close_transport` on the factory.
+    /// Closes and removes a browser session, invoking `close_transport` on the factory and
+    /// cleaning up any bound [`SessionSandbox`].
     pub async fn close_session(&self, session_id: &str) -> Result<(), BotBrowserError> {
         let removed = {
             let mut sessions = self.sessions.lock().await;
+            self.session_backends.write().remove(session_id);
             sessions.remove(session_id)
         };
+        if let Some(sandbox) = self.sandboxes.write().remove(session_id) {
+            let _ = sandbox.cleanup_all();
+        }
+        self.session_allowed_origins.write().remove(session_id);
         if let Some(state) = removed {
+            if let Some((host, tab_id)) = state.bridge.transport().cef_surface_target() {
+                host.unbind_tab_sandbox(tab_id);
+            }
             self.transport_factory
                 .close_transport(session_id, Arc::clone(state.bridge.transport()))
                 .await?;
@@ -768,21 +977,309 @@ impl BotBrowserOrchestrator {
         Ok(())
     }
 
-    /// Navigates the session's browser tab to an `http://` or `https://` URL and waits briefly for settle.
+    /// Navigates the session's browser tab to an `http://` or `https://` URL, enforcing
+    /// `browser_policy` SSRF/origin rules before navigation and again after redirects, and
+    /// automatically wiping `uploads/` on cross-origin transitions.
     pub async fn browser_navigate(
         &self,
         session_id: &str,
         url: &str,
     ) -> Result<BrowserNavigateResult, BotBrowserError> {
-        let origin = validate_navigation_url(url)?;
-        let bridge = self.ensure_session_bridge(session_id, Some(&origin)).await?;
-        bridge.navigate(url).await?;
+        let policy_opt = self.origin_policy();
+        let session_allows = self.session_allowed_origins(session_id);
+        self.browser_navigate_internal(session_id, url, policy_opt.as_ref(), &session_allows)
+            .await
+    }
+
+    /// Navigates the session's browser tab with an explicit [`browser_policy::OriginPolicyConfig`]
+    /// and additional session-level allowed origins.
+    pub async fn browser_navigate_with_policy(
+        &self,
+        session_id: &str,
+        url: &str,
+        policy: &browser_policy::OriginPolicyConfig,
+        extra_session_allows: &[String],
+    ) -> Result<BrowserNavigateResult, BotBrowserError> {
+        let mut combined = self.session_allowed_origins(session_id);
+        for extra in extra_session_allows {
+            if !combined.iter().any(|existing| existing == extra) {
+                combined.push(extra.clone());
+            }
+        }
+        self.browser_navigate_internal(session_id, url, Some(policy), &combined)
+            .await
+    }
+
+    async fn browser_navigate_internal(
+        &self,
+        session_id: &str,
+        url: &str,
+        policy_opt: Option<&browser_policy::OriginPolicyConfig>,
+        session_allows: &[String],
+    ) -> Result<BrowserNavigateResult, BotBrowserError> {
+        let (canonical_url, origin_opt) =
+            match validate_and_canonicalize_navigation_url(url, policy_opt, session_allows) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if let BotBrowserError::OriginDenied { ref code, ref reason } = err {
+                        if let Some(facts) = self.host_facts(session_id) {
+                            facts.record_blocked_origin(
+                                url,
+                                browser_policy::destination_origin(url),
+                                code.clone(),
+                                reason.clone(),
+                            );
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+
+        let backend = self
+            .ensure_session_backend(session_id, origin_opt.as_ref())
+            .await?;
+        if backend.sandbox().is_some() {
+            let _ = backend.configure_sandbox_download_dir().await;
+        }
+        let bridge = Arc::clone(backend.bridge());
+
+        let is_real_transport = bridge.transport().is_real_browser_transport();
+        if is_real_transport && !canonical_url.eq_ignore_ascii_case("about:blank") {
+            if let Err(err) = validate_navigation_dns_ips(&canonical_url, policy_opt).await {
+                if let BotBrowserError::OriginDenied { ref code, ref reason } = err {
+                    if let Some(facts) = self.host_facts(session_id) {
+                        facts.record_blocked_origin(
+                            &canonical_url,
+                            origin_opt.as_ref().map(|o| o.as_str().to_string()),
+                            code.clone(),
+                            reason.clone(),
+                        );
+                    }
+                }
+                return Err(err);
+            }
+        }
+
+        let nav_res = if canonical_url.eq_ignore_ascii_case("about:blank") {
+            bridge.navigate_about_blank().await
+        } else if let Some(policy) = policy_opt {
+            bridge
+                .navigate_with_policy(&canonical_url, policy, session_allows)
+                .await
+        } else {
+            bridge.navigate(&canonical_url).await
+        };
+        if let Err(err) = nav_res {
+            if matches!(
+                err,
+                BotBrowserError::OriginDenied { .. } | BotBrowserError::OriginApprovalRequired { .. }
+            ) {
+                if let Some(sandbox) = self.session_sandbox(session_id) {
+                    if let Ok(report) = sandbox.clear_uploads() {
+                        if let Some(facts) = self.host_facts(session_id) {
+                            facts.record_uploads_cleaned(report.removed_files);
+                        }
+                    }
+                }
+                if let BotBrowserError::OriginDenied { ref code, ref reason } = err {
+                    if let Some(facts) = self.host_facts(session_id) {
+                        facts.record_blocked_origin(
+                            &canonical_url,
+                            origin_opt.as_ref().map(|o| o.as_str().to_string()),
+                            code.clone(),
+                            reason.clone(),
+                        );
+                    }
+                }
+            }
+            return Err(err);
+        }
         bridge.wait_for_page_settled(Duration::from_secs(3)).await;
+
+        // Fail-Closed authoritative main-frame URL inspection via browser-process `Page.getFrameTree`
+        // (never trusts spoofable webpage `JSON.stringify` or falls back to requested `url`).
+        let final_url = match bridge.authoritative_main_frame_url().await {
+            Ok(authoritative) => authoritative,
+            Err(origin_err) => {
+                let _ = bridge.navigate_about_blank().await;
+                if let Some(sandbox) = self.session_sandbox(session_id) {
+                    if let Ok(report) = sandbox.clear_uploads() {
+                        if let Some(facts) = self.host_facts(session_id) {
+                            facts.record_uploads_cleaned(report.removed_files);
+                        }
+                    }
+                }
+                let deny = BotBrowserError::OriginDenied {
+                    code: "authoritative_origin_unavailable".to_string(),
+                    reason: format!(
+                        "unable to verify authoritative main-frame URL after navigation: {origin_err}"
+                    ),
+                };
+                if let BotBrowserError::OriginDenied { ref code, ref reason } = deny {
+                    if let Some(facts) = self.host_facts(session_id) {
+                        facts.record_blocked_origin(
+                            &canonical_url,
+                            origin_opt.as_ref().map(|o| o.as_str().to_string()),
+                            code.clone(),
+                            reason.clone(),
+                        );
+                    }
+                }
+                return Err(deny);
+            }
+        };
+
+        // Secondary post-redirect verification to stop open-redirect escapes off allowlisted hosts
+        // and post-redirect DNS rebinding to private/loopback/metadata IPs.
+        if !final_url.trim().eq_ignore_ascii_case("about:blank") {
+            let post_check: Result<(), BotBrowserError> =
+                match validate_and_canonicalize_navigation_url(&final_url, policy_opt, session_allows) {
+                    Ok((final_canon, _)) => {
+                        if is_real_transport {
+                            validate_navigation_dns_ips(&final_canon, policy_opt).await
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Err(err) => Err(err),
+                };
+            if let Err(err) = post_check {
+                let _ = bridge.navigate_about_blank().await;
+                if let Some(sandbox) = self.session_sandbox(session_id) {
+                    if let Ok(report) = sandbox.clear_uploads() {
+                        if let Some(facts) = self.host_facts(session_id) {
+                            facts.record_uploads_cleaned(report.removed_files);
+                        }
+                    }
+                }
+                if let BotBrowserError::OriginDenied { ref code, ref reason } = err {
+                    if let Some(facts) = self.host_facts(session_id) {
+                        facts.record_blocked_origin(
+                            &final_url,
+                            browser_policy::destination_origin(&final_url),
+                            code.clone(),
+                            reason.clone(),
+                        );
+                    }
+                }
+                return Err(err);
+            }
+        }
+
+        let final_origin = if final_url.trim().eq_ignore_ascii_case("about:blank") {
+            "about:blank".to_string()
+        } else {
+            match NormalizedOrigin::parse(&final_url) {
+                Ok(o) => o.as_str().to_string(),
+                Err(parse_err) => {
+                    let _ = bridge.navigate_about_blank().await;
+                    if let Some(sandbox) = self.session_sandbox(session_id) {
+                        if let Ok(report) = sandbox.clear_uploads() {
+                            if let Some(facts) = self.host_facts(session_id) {
+                                facts.record_uploads_cleaned(report.removed_files);
+                            }
+                        }
+                    }
+                    let deny = BotBrowserError::OriginDenied {
+                        code: "invalid_final_origin".to_string(),
+                        reason: format!(
+                            "unparseable authoritative final URL '{final_url}': {parse_err}"
+                        ),
+                    };
+                    if let BotBrowserError::OriginDenied { ref code, ref reason } = deny {
+                        if let Some(facts) = self.host_facts(session_id) {
+                            facts.record_blocked_origin(
+                                &final_url,
+                                browser_policy::destination_origin(&final_url),
+                                code.clone(),
+                                reason.clone(),
+                            );
+                        }
+                    }
+                    return Err(deny);
+                }
+            }
+        };
+
+        if let Some(sandbox) = self.session_sandbox(session_id) {
+            if let Ok(report) = sandbox.on_origin_changed(&final_origin) {
+                if report.removed_files > 0 {
+                    if let Some(facts) = self.host_facts(session_id) {
+                        facts.record_uploads_cleaned(report.removed_files);
+                    }
+                }
+            }
+            backend.ingest_sandbox_downloads(Some(&final_origin));
+        }
+        if let Some(facts) = self.host_facts(session_id) {
+            facts.record_origin_observation("navigate", &final_origin, &final_url);
+        }
+
         Ok(BrowserNavigateResult {
             session_id: session_id.to_string(),
-            url: url.to_string(),
-            origin: origin.as_str().to_string(),
+            url: final_url,
+            origin: final_origin,
         })
+    }
+
+    /// Uploads one or more single-segment filenames staged inside `session_id`'s `uploads/`
+    /// sandbox directory into the `<input type="file">` matched by `locator`.
+    pub async fn browser_upload_sandboxed_files(
+        &self,
+        session_id: &str,
+        locator: &SemanticLocator,
+        filenames: &[String],
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let sandbox = self.session_sandbox(session_id).ok_or_else(|| {
+            BotBrowserError::Sandbox(format!(
+                "session '{session_id}' has no bound SessionSandbox for file upload"
+            ))
+        })?;
+        let verified_paths = sandbox.resolve_upload_batch(filenames)?;
+        let backend = self.ensure_session_backend(session_id, None).await?;
+        backend
+            .upload_sandboxed_files(locator, &verified_paths)
+            .await
+    }
+
+    /// Collects live DOM & iframe protection signals for `session_id`.
+    pub async fn inspect_page_protection_signals(
+        &self,
+        session_id: &str,
+    ) -> Result<PageProtectionSignals, BotBrowserError> {
+        let backend = self.ensure_session_backend(session_id, None).await?;
+        backend.inspect_page_protection_signals().await
+    }
+
+    /// Classifies whether `session_id`'s current page triggers a mandatory human takeover
+    /// (`Payment` / `Captcha` / `Login`, with `vault_available` populated from `CredentialVault`).
+    pub async fn detect_protected_page(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<TakeoverReason>, BotBrowserError> {
+        let signals = self.inspect_page_protection_signals(session_id).await?;
+        let Some(matched) = signals.classify() else {
+            return Ok(None);
+        };
+        let vault_available = if matched.kind == browser_policy::ProtectedPageKind::AuthRequired {
+            NormalizedOrigin::parse(&signals.origin)
+                .or_else(|_| NormalizedOrigin::parse(&signals.url))
+                .ok()
+                .and_then(|norm| self.vault.list_for_origin(norm.as_str()).ok())
+                .is_some_and(|creds| !creds.is_empty())
+        } else {
+            false
+        };
+        let origin = if !signals.origin.trim().is_empty() {
+            signals.origin
+        } else {
+            signals.url
+        };
+        Ok(Some(TakeoverReason::from_protected_page(
+            origin,
+            &matched,
+            vault_available,
+        )))
     }
 
     /// Clicks an element by CSS selector or page coordinates `(x, y)`.
@@ -793,9 +1290,11 @@ impl BotBrowserOrchestrator {
         x: Option<f64>,
         y: Option<f64>,
     ) -> Result<BrowserClickResult, BotBrowserError> {
-        let bridge = self.ensure_session_bridge(session_id, None).await?;
+        let backend = self.ensure_session_backend(session_id, None).await?;
+        let bridge = backend.bridge();
         if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
             bridge.click_selector(sel).await?;
+            backend.enforce_post_action_origin_policy("click").await?;
             return Ok(BrowserClickResult {
                 session_id: session_id.to_string(),
                 clicked_selector: Some(sel.to_string()),
@@ -805,6 +1304,7 @@ impl BotBrowserOrchestrator {
         }
         if let (Some(px), Some(py)) = (x, y) {
             bridge.click_coords(px, py).await?;
+            backend.enforce_post_action_origin_policy("click").await?;
             return Ok(BrowserClickResult {
                 session_id: session_id.to_string(),
                 clicked_selector: None,
@@ -873,8 +1373,18 @@ impl BotBrowserOrchestrator {
         session_id: &str,
         selector: Option<&str>,
     ) -> Result<BrowserSnapshot, BotBrowserError> {
-        let bridge = self.ensure_session_bridge(session_id, None).await?;
-        bridge.capture_redacted_snapshot(selector).await
+        let backend = self.ensure_session_backend(session_id, None).await?;
+        let mut snap = backend
+            .bridge()
+            .capture_redacted_snapshot(selector)
+            .await?;
+        if let Ok(auth_url) = backend.bridge().authoritative_main_frame_url().await {
+            if !auth_url.trim().is_empty() {
+                snap.url = auth_url;
+            }
+        }
+        let _ = backend.sync_origin_and_cleanup_uploads().await;
+        Ok(snap)
     }
 
     /// Lists non-secret `CredentialMeta` records bound to the active page's true `origin`.
@@ -932,6 +1442,7 @@ impl BotBrowserOrchestrator {
         let (tx, rx) = oneshot::channel();
         {
             let mut cards = self.cards.write();
+            prune_cards_locked(&mut cards, created_at_ms, MAX_CACHED_CARDS);
             cards.insert(
                 card_id.clone(),
                 ActiveCardEntry {
@@ -1244,6 +1755,7 @@ impl BotBrowserOrchestrator {
             let (tx, rx) = oneshot::channel();
             {
                 let mut cards = self.cards.write();
+                prune_cards_locked(&mut cards, created_at_ms, MAX_CACHED_CARDS);
                 cards.insert(
                     card_id.clone(),
                     ActiveCardEntry {
@@ -1498,6 +2010,11 @@ impl BotBrowserOrchestrator {
 
     /// Crops a login QR code element, emits a GPUI `QrLogin` card, silently refreshes it at
     /// `qr_refresh_interval` (default 3s), and resolves immediately when URL redirects or auth cookies appear.
+    ///
+    /// Hardened against OAuth `?code=`/`token=` leakage (redacted before emitting events or results),
+    /// post-login open-redirect/SSRF escapes (origin policy + DNS re-check + `about:blank` reset),
+    /// cross-origin upload leakage (`sandbox.on_origin_changed`), and silent `inspect_true_origin`
+    /// fallback masking.
     pub async fn tool_human_assist_qr(
         &self,
         session_id: &str,
@@ -1507,7 +2024,8 @@ impl BotBrowserOrchestrator {
         success_url_contains: Option<&str>,
         auth_cookie_names: Vec<String>,
     ) -> Result<QrAssistResult, BotBrowserError> {
-        let bridge = self.ensure_session_bridge(session_id, None).await?;
+        let backend = self.ensure_session_backend(session_id, None).await?;
+        let bridge = Arc::clone(backend.bridge());
         let (origin, _, initial_url) = bridge.inspect_true_origin(None).await?;
         let initial_cookies = extract_cookie_map(&bridge.get_cookies().await.unwrap_or_default());
         let initial_png = capture_qr_png_with_fallback(&bridge, qr_selector).await?;
@@ -1528,7 +2046,7 @@ impl BotBrowserOrchestrator {
             session_id: session_id.to_string(),
             chat_id,
             origin: origin.as_str().to_string(),
-            target_url: initial_url.clone(),
+            target_url: redact_sensitive_url(&initial_url),
             png_bytes: initial_png,
             countdown_secs: total_secs,
             refresh_interval_secs: refresh_secs,
@@ -1541,6 +2059,7 @@ impl BotBrowserOrchestrator {
 
         {
             let mut cards = self.cards.write();
+            prune_cards_locked(&mut cards, created_at_ms, MAX_CACHED_CARDS);
             cards.insert(
                 card_id.clone(),
                 ActiveCardEntry {
@@ -1556,6 +2075,7 @@ impl BotBrowserOrchestrator {
 
         let started = tokio::time::Instant::now();
         let mut poll_attempt = 0u32;
+        let mut consecutive_origin_errors = 0u32;
 
         loop {
             tokio::select! {
@@ -1593,37 +2113,146 @@ impl BotBrowserOrchestrator {
 
             poll_attempt += 1;
 
-            let current_url = match bridge.inspect_true_origin(None).await {
-                Ok((_, _, url)) => url,
-                Err(_) => initial_url.clone(),
-            };
             let current_cookies =
                 extract_cookie_map(&bridge.get_cookies().await.unwrap_or_default());
-
-            let url_matched = success_url_contains
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_some_and(|needle| current_url.contains(needle));
-            let url_redirected =
-                url_matched || url_host_or_path_changed(&initial_url, &current_url);
             let matched_cookie =
                 detect_new_auth_cookie(&initial_cookies, &current_cookies, &auth_cookie_names);
 
-            if url_redirected || matched_cookie.is_some() {
-                self.update_card_status(
-                    &card_id,
-                    chat_id,
-                    AssistCardStatus::Completed,
-                    None,
-                    Some(current_url.clone()),
-                );
-                return Ok(QrAssistResult {
-                    status: "qr_login_succeeded".to_string(),
-                    card_id,
-                    redirected_url: Some(current_url),
-                    matched_cookie,
-                    poll_attempts: poll_attempt,
-                });
+            // Never silently fall back to `initial_url` when authoritative origin inspection fails.
+            let current_url_opt = match bridge.inspect_true_origin(None).await {
+                Ok((_, _, url)) => {
+                    consecutive_origin_errors = 0;
+                    Some(url)
+                }
+                Err(origin_err) => {
+                    consecutive_origin_errors = consecutive_origin_errors.saturating_add(1);
+                    if matched_cookie.is_some()
+                        || consecutive_origin_errors >= MAX_CONSECUTIVE_QR_ORIGIN_ERRORS
+                    {
+                        let _ = bridge.navigate_about_blank().await;
+                        backend.clear_sandbox_uploads_and_record();
+                        let deny = BotBrowserError::OriginDenied {
+                            code: "authoritative_origin_unavailable".to_string(),
+                            reason: format!(
+                                "unable to verify authoritative origin during QR login polling: {origin_err}"
+                            ),
+                        };
+                        backend.record_post_action_block_if_facts(
+                            &initial_url,
+                            "human_assist_qr",
+                            &deny,
+                        );
+                        self.update_card_status(
+                            &card_id,
+                            chat_id,
+                            AssistCardStatus::Cancelled,
+                            Some("无法校验扫码跳转后的页面来源，已中止并重置空白页".to_string()),
+                            None,
+                        );
+                        return Err(deny);
+                    }
+                    None
+                }
+            };
+
+            if let Some(current_url) = current_url_opt {
+                let url_matched = success_url_contains
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|needle| current_url.contains(needle));
+                let url_redirected =
+                    url_matched || url_host_or_path_changed(&initial_url, &current_url);
+
+                if url_redirected || matched_cookie.is_some() {
+                    let policy_opt = self.origin_policy();
+                    let session_allows = self.session_allowed_origins(session_id);
+                    let is_real_transport = bridge.transport().is_real_browser_transport();
+
+                    if !current_url.trim().eq_ignore_ascii_case("about:blank") {
+                        let policy_check: Result<(), BotBrowserError> =
+                            match validate_and_canonicalize_navigation_url(
+                                &current_url,
+                                policy_opt.as_ref(),
+                                &session_allows,
+                            ) {
+                                Ok((canon, _)) => {
+                                    if is_real_transport {
+                                        validate_navigation_dns_ips(&canon, policy_opt.as_ref())
+                                            .await
+                                    } else {
+                                        Ok(())
+                                    }
+                                }
+                                Err(err) => Err(err),
+                            };
+                        if let Err(err) = policy_check {
+                            let _ = bridge.navigate_about_blank().await;
+                            backend.clear_sandbox_uploads_and_record();
+                            if let Some(sandbox) = self.session_sandbox(session_id) {
+                                let _ = sandbox.on_origin_changed("about:blank");
+                            }
+                            backend.record_post_action_block_if_facts(
+                                &current_url,
+                                "human_assist_qr",
+                                &err,
+                            );
+                            if let Some(facts) = self.host_facts(session_id) {
+                                facts.update_current_page(
+                                    "about:blank",
+                                    Some("about:blank".to_string()),
+                                    "",
+                                );
+                            }
+                            self.update_card_status(
+                                &card_id,
+                                chat_id,
+                                AssistCardStatus::Cancelled,
+                                Some("扫码登录后落点违反源访问策略，已重置为空白页".to_string()),
+                                None,
+                            );
+                            return Err(err);
+                        }
+                    }
+
+                    let final_origin = if current_url.trim().eq_ignore_ascii_case("about:blank") {
+                        "about:blank".to_string()
+                    } else {
+                        NormalizedOrigin::parse(&current_url)?.as_str().to_string()
+                    };
+                    if let Some(sandbox) = self.session_sandbox(session_id) {
+                        if let Ok(report) = sandbox.on_origin_changed(&final_origin) {
+                            if report.removed_files > 0 {
+                                if let Some(facts) = self.host_facts(session_id) {
+                                    facts.record_uploads_cleaned(report.removed_files);
+                                }
+                            }
+                        }
+                        backend.ingest_sandbox_downloads(Some(&final_origin));
+                    }
+                    if let Some(facts) = self.host_facts(session_id) {
+                        facts.record_origin_observation(
+                            "human_assist_qr",
+                            &final_origin,
+                            &current_url,
+                        );
+                    }
+
+                    let redacted_url = redact_sensitive_url(&current_url);
+                    self.update_card_status(
+                        &card_id,
+                        chat_id,
+                        AssistCardStatus::Completed,
+                        None,
+                        Some(redacted_url.clone()),
+                    );
+                    return Ok(QrAssistResult {
+                        status: "qr_login_succeeded".to_string(),
+                        card_id,
+                        redirected_url: Some(redacted_url),
+                        matched_cookie,
+                        poll_attempts: poll_attempt,
+                    });
+                }
             }
 
             let refreshed_png = match capture_qr_png_with_fallback(&bridge, qr_selector).await {
@@ -1661,7 +2290,9 @@ impl BotBrowserOrchestrator {
     }
 
     /// Crops a verification/captcha target element, displays a GPUI `ClickCaptcha` card, awaits
-    /// normalized `[0.0, 1.0]` clicks from `submit_click_captcha`, and dispatches scaled CDP clicks.
+    /// normalized `[0.0, 1.0]` clicks from `submit_click_captcha`, re-verifies the authoritative
+    /// page origin/path right before dispatching clicks (TOCTOU / clickjacking guard), and enforces
+    /// post-click origin policy + sandbox upload cleanup.
     pub async fn tool_human_assist_click(
         &self,
         session_id: &str,
@@ -1671,8 +2302,9 @@ impl BotBrowserOrchestrator {
         instruction: &str,
         max_clicks: u8,
     ) -> Result<ClickAssistResult, BotBrowserError> {
-        let bridge = self.ensure_session_bridge(session_id, None).await?;
-        let (origin, _, target_url) = bridge.inspect_true_origin(None).await?;
+        let backend = self.ensure_session_backend(session_id, None).await?;
+        let bridge = Arc::clone(backend.bridge());
+        let (initial_origin, _, initial_url) = bridge.inspect_true_origin(None).await?;
         let (png_bytes, element_rect) = bridge.capture_element_png(target_selector).await?;
         let max_clicks = max_clicks.max(1);
 
@@ -1683,8 +2315,8 @@ impl BotBrowserOrchestrator {
             task_id: task_id.to_string(),
             session_id: session_id.to_string(),
             chat_id,
-            origin: origin.as_str().to_string(),
-            target_url,
+            origin: initial_origin.as_str().to_string(),
+            target_url: redact_sensitive_url(&initial_url),
             png_bytes,
             element_rect: element_rect.clone(),
             instruction: instruction.to_string(),
@@ -1697,6 +2329,7 @@ impl BotBrowserOrchestrator {
         let (tx, rx) = oneshot::channel();
         {
             let mut cards = self.cards.write();
+            prune_cards_locked(&mut cards, created_at_ms, MAX_CACHED_CARDS);
             cards.insert(
                 card_id.clone(),
                 ActiveCardEntry {
@@ -1733,12 +2366,70 @@ impl BotBrowserOrchestrator {
             }
         };
 
+        // Pre-dispatch TOCTOU / Clickjacking guard: re-verify authoritative origin and URL path
+        // immediately before dispatching any mouse clicks.
+        let (current_origin, _, current_url) = match bridge.inspect_true_origin(None).await {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                self.update_card_status(
+                    &card_id,
+                    chat_id,
+                    AssistCardStatus::Cancelled,
+                    Some("点击前无法校验页面来源，已中止点击".to_string()),
+                    None,
+                );
+                return Err(err);
+            }
+        };
+
+        if current_origin != initial_origin || url_host_or_path_changed(&initial_url, &current_url)
+        {
+            self.update_card_status(
+                &card_id,
+                chat_id,
+                AssistCardStatus::Cancelled,
+                Some("页面在等待点选期间发生跳转，已中止点击以防点击劫持".to_string()),
+                None,
+            );
+            let _ = backend
+                .enforce_post_action_origin_policy("human_assist_click_precheck")
+                .await;
+            let (expected, actual) = if current_origin != initial_origin {
+                (
+                    initial_origin.as_str().to_string(),
+                    current_origin.as_str().to_string(),
+                )
+            } else {
+                (
+                    redact_sensitive_url(&initial_url),
+                    redact_sensitive_url(&current_url),
+                )
+            };
+            return Err(BotBrowserError::OriginMismatch { expected, actual });
+        }
+
         let mut dispatched = Vec::with_capacity(points.len().min(max_clicks as usize));
         for pt in points.into_iter().take(max_clicks as usize) {
             let coords = bridge
                 .dispatch_element_relative_click(&element_rect, pt)
                 .await?;
             dispatched.push(coords);
+        }
+
+        // Re-verify post-click navigation landing against Origin Policy and wipe `uploads/` on
+        // cross-origin transitions.
+        if let Err(err) = backend
+            .enforce_post_action_origin_policy("human_assist_click")
+            .await
+        {
+            self.update_card_status(
+                &card_id,
+                chat_id,
+                AssistCardStatus::Cancelled,
+                Some("点选后页面跳转到受限来源，已重置为空白页".to_string()),
+                None,
+            );
+            return Err(err);
         }
 
         self.update_card_status(&card_id, chat_id, AssistCardStatus::Completed, None, None);
@@ -1955,6 +2646,7 @@ impl BotBrowserOrchestrator {
         let cancel_notify = Arc::new(Notify::new());
         {
             let mut cards = self.cards.write();
+            prune_cards_locked(&mut cards, Utc::now().timestamp_millis(), MAX_CACHED_CARDS);
             cards.insert(
                 card_id,
                 ActiveCardEntry {
@@ -2169,17 +2861,6 @@ async fn capture_qr_png_with_fallback(
     bridge.capture_screenshot_png(false).await
 }
 
-fn validate_navigation_url(url: &str) -> Result<NormalizedOrigin, BotBrowserError> {
-    let origin = NormalizedOrigin::parse(url)?;
-    let host = origin.host();
-    if host == "169.254.169.254" || host == "metadata.google.internal" {
-        return Err(BotBrowserError::InvalidOrigin(
-            "blocked cloud metadata endpoint URL".to_string(),
-        ));
-    }
-    Ok(origin)
-}
-
 fn enforce_same_origin_frame(
     page_origin: &NormalizedOrigin,
     frame_origin: Option<&NormalizedOrigin>,
@@ -2248,6 +2929,67 @@ fn card_created_at_ms(payload: &AssistCardPayload) -> i64 {
         | AssistCardPayload::BrowserLivePreview { created_at_ms, .. }
         | AssistCardPayload::ConnectorAction { created_at_ms, .. } => *created_at_ms,
     }
+}
+
+fn is_terminal_card_status(status: AssistCardStatus) -> bool {
+    matches!(
+        status,
+        AssistCardStatus::Completed
+            | AssistCardStatus::Cancelled
+            | AssistCardStatus::Expired
+            | AssistCardStatus::SavedAndLoggedIn
+    )
+}
+
+fn prune_cards_locked(
+    cards: &mut HashMap<String, ActiveCardEntry>,
+    now_ms: i64,
+    max_cards: usize,
+) -> usize {
+    let before = cards.len();
+    cards.retain(|_, entry| {
+        if entry.waiter.is_some() {
+            return true;
+        }
+        let age_ms = now_ms.saturating_sub(card_created_at_ms(&entry.payload));
+        let status = entry.payload.status();
+        if is_terminal_card_status(status) && age_ms > TERMINAL_CARD_TTL_MS {
+            return false;
+        }
+        if status == AssistCardStatus::TimedOutResumable && age_ms > RESUMABLE_CARD_TTL_MS {
+            return false;
+        }
+        true
+    });
+
+    if cards.len() > max_cards {
+        let mut excess = cards.len() - max_cards;
+        let mut candidates: Vec<(u8, i64, String)> = cards
+            .iter()
+            .filter(|(_, entry)| entry.waiter.is_none())
+            .map(|(id, entry)| {
+                let tier = if is_terminal_card_status(entry.payload.status()) {
+                    0
+                } else if entry.payload.status() == AssistCardStatus::TimedOutResumable {
+                    1
+                } else {
+                    2
+                };
+                (tier, card_created_at_ms(&entry.payload), id.clone())
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, _, id) in candidates {
+            if excess == 0 {
+                break;
+            }
+            if cards.remove(&id).is_some() {
+                excess -= 1;
+            }
+        }
+    }
+
+    before.saturating_sub(cards.len())
 }
 
 fn is_sensitive_selector_hint(selector: &str) -> bool {

@@ -8,15 +8,16 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use bot_browser::cdp::check_eval_exception;
+use bot_browser::orchestrator::BotBrowserOrchestrator;
+use bot_browser::types::{BotBrowserError, BrowserSnapshot as BotBrowserSnapshot};
 use chrono::{SecondsFormat, Utc};
-use flate2::Compression;
-use flate2::write::ZlibEncoder;
+use fabushi_harness::browser_policy;
 use openbot_contracts::limits::{ATTACHMENT_LIMITS, INPUT_LIMITS, utf16_len};
 use openbot_storage::{
     BrowserProfileStore, BrowserProxyStore, OpenBotDatabase, contains_secret, is_secret_label,
@@ -644,7 +645,20 @@ pub fn normalize_browser_url(raw: &str, allow_blank: bool) -> RuntimeResult<Stri
             "browser URL '{trimmed}' must include a host"
         )));
     }
-    Ok(parsed.to_string())
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(OpenBotRuntimeError::Forbidden(format!(
+            "browser URL '{trimmed}' blocked: embedded credentials in URL are forbidden"
+        )));
+    }
+    let canonical = parsed.to_string();
+    if !browser_policy::is_public_http_url(&candidate)
+        || !browser_policy::is_public_http_url(&canonical)
+    {
+        return Err(OpenBotRuntimeError::Forbidden(format!(
+            "browser URL '{trimmed}' blocked by network policy (loopback, private/RFC1918, IMDS, non-canonical IP, or non-public host)"
+        )));
+    }
+    Ok(canonical)
 }
 
 fn sanitize_diagnostic_url(raw: &str) -> String {
@@ -795,61 +809,212 @@ pub fn detect_secret_field_violation(
     None
 }
 
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xedb8_8320;
-            } else {
-                crc >>= 1;
+/// Real navigation/snapshot data returned by a [`BrowserBackendBridge`] (e.g. `bot-browser`).
+#[derive(Debug, Clone)]
+pub struct RealBrowserNavigationData {
+    pub final_url: String,
+    pub title: String,
+    pub page_text: String,
+    pub dom_elements: Vec<DomElementSnapshot>,
+    pub links: Vec<BrowserLink>,
+}
+
+/// Real rendered PNG screenshot returned by a [`BrowserBackendBridge`].
+#[derive(Debug, Clone)]
+pub struct RealBrowserScreenshot {
+    pub png_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Pluggable bridge connecting [`BrowserService`] to the real `bot-browser` engine
+/// (`BotBrowserOrchestrator` / CEF 156 / Chromium CDP) or a test double.
+///
+/// Without an attached bridge, [`BrowserService::screenshot`] and [`BrowserService::evaluate`]
+/// refuse to fabricate placeholder images or fake JavaScript outputs and return
+/// [`OpenBotRuntimeError::ProviderUnavailable`].
+pub trait BrowserBackendBridge: Send + Sync {
+    fn navigate(&self, tab_id: &str, url: &str) -> RuntimeResult<RealBrowserNavigationData>;
+    fn snapshot(&self, tab_id: &str) -> RuntimeResult<RealBrowserNavigationData>;
+    fn screenshot(&self, tab_id: &str, full_page: bool) -> RuntimeResult<RealBrowserScreenshot>;
+    fn evaluate(&self, tab_id: &str, expression: &str) -> RuntimeResult<Value>;
+    fn close_tab(&self, _tab_id: &str) -> RuntimeResult<()> {
+        Ok(())
+    }
+}
+
+/// Production [`BrowserBackendBridge`] backed by [`bot_browser::orchestrator::BotBrowserOrchestrator`].
+pub struct BotBrowserOrchestratorBridge {
+    orchestrator: Arc<BotBrowserOrchestrator>,
+}
+
+impl BotBrowserOrchestratorBridge {
+    pub fn new(orchestrator: Arc<BotBrowserOrchestrator>) -> Arc<Self> {
+        Arc::new(Self { orchestrator })
+    }
+
+    pub fn orchestrator(&self) -> &Arc<BotBrowserOrchestrator> {
+        &self.orchestrator
+    }
+
+    fn run_async<F, T>(&self, fut_factory: impl FnOnce(Arc<BotBrowserOrchestrator>) -> F + Send + 'static) -> RuntimeResult<T>
+    where
+        F: std::future::Future<Output = Result<T, BotBrowserError>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let orch = Arc::clone(&self.orchestrator);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| handle.block_on(fut_factory(orch)))
+                    .map_err(map_bot_browser_error)
+            }
+            Ok(_) => std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| {
+                        OpenBotRuntimeError::Execution(format!(
+                            "Failed to build bot-browser bridge runtime: {e}"
+                        ))
+                    })?;
+                rt.block_on(fut_factory(orch))
+                    .map_err(map_bot_browser_error)
+            })
+            .join()
+            .map_err(|_| {
+                OpenBotRuntimeError::Execution("bot-browser bridge worker thread panicked".to_string())
+            })?,
+            Err(_) => {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| {
+                        OpenBotRuntimeError::Execution(format!(
+                            "Failed to build bot-browser bridge runtime: {e}"
+                        ))
+                    })?;
+                rt.block_on(fut_factory(orch))
+                    .map_err(map_bot_browser_error)
             }
         }
     }
-    !crc
 }
 
-fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(chunk_type);
-    out.extend_from_slice(data);
-    let mut crc_input = Vec::with_capacity(4 + data.len());
-    crc_input.extend_from_slice(chunk_type);
-    crc_input.extend_from_slice(data);
-    out.extend_from_slice(&crc32_ieee(&crc_input).to_be_bytes());
-}
-
-/// Encodes a genuine, spec-compliant RGBA PNG image (used by `screenshot`).
-fn encode_minimal_png(width: u32, height: u32, rgba: [u8; 4]) -> RuntimeResult<Vec<u8>> {
-    let w = width.clamp(1, 256);
-    let h = height.clamp(1, 256);
-    let mut out = Vec::with_capacity(128 + (w as usize * h as usize * 4));
-    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&w.to_be_bytes());
-    ihdr.extend_from_slice(&h.to_be_bytes());
-    ihdr.push(8); // bit depth
-    ihdr.push(6); // RGBA color type
-    ihdr.push(0); // deflate compression
-    ihdr.push(0); // default filter
-    ihdr.push(0); // non-interlaced
-    push_png_chunk(&mut out, b"IHDR", &ihdr);
-
-    let mut raw_scanlines = Vec::with_capacity((h as usize) * (1 + (w as usize) * 4));
-    for _ in 0..h {
-        raw_scanlines.push(0u8); // filter type None
-        for _ in 0..w {
-            raw_scanlines.extend_from_slice(&rgba);
+fn map_bot_browser_error(err: BotBrowserError) -> OpenBotRuntimeError {
+    match err {
+        BotBrowserError::SidecarStartFailed(msg) | BotBrowserError::Unsupported(msg) => {
+            OpenBotRuntimeError::ProviderUnavailable {
+                provider: "bot-browser".to_string(),
+                message: msg,
+            }
         }
+        BotBrowserError::OriginDenied { code, reason } => {
+            OpenBotRuntimeError::Forbidden(format!("origin denied ({code}): {reason}"))
+        }
+        BotBrowserError::PermissionDenied(_) | BotBrowserError::SessionLockedForSecretFill => {
+            OpenBotRuntimeError::Forbidden(err.to_string())
+        }
+        other => OpenBotRuntimeError::Execution(other.to_string()),
     }
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-    encoder.write_all(&raw_scanlines)?;
-    let idat = encoder.finish()?;
-    push_png_chunk(&mut out, b"IDAT", &idat);
-    push_png_chunk(&mut out, b"IEND", &[]);
-    Ok(out)
+}
+
+fn convert_bot_browser_snapshot(snap: BotBrowserSnapshot) -> RealBrowserNavigationData {
+    let dom_elements = snap
+        .interactive_elements
+        .into_iter()
+        .map(|node| {
+            let label = node
+                .aria_label
+                .or(node.name)
+                .or(node.placeholder)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| node.text.clone());
+            let role = node.role.unwrap_or_else(|| node.tag.clone());
+            DomElementSnapshot {
+                r#ref: node.ref_id,
+                tag: node.tag,
+                role,
+                name: label,
+                selector: node.selector,
+                input_type: node.input_type,
+                autocomplete: None,
+                value: node.value.unwrap_or_default(),
+                checked: false,
+                selected_options: Vec::new(),
+                uploaded_files: Vec::new(),
+                is_secret: node.is_password,
+                focused: false,
+            }
+        })
+        .collect();
+    RealBrowserNavigationData {
+        final_url: snap.url,
+        title: snap.title,
+        page_text: snap.text_excerpt,
+        dom_elements,
+        links: Vec::new(),
+    }
+}
+
+impl BrowserBackendBridge for BotBrowserOrchestratorBridge {
+    fn navigate(&self, tab_id: &str, url: &str) -> RuntimeResult<RealBrowserNavigationData> {
+        let sid = tab_id.to_string();
+        let target = url.to_string();
+        let snap = self.run_async(move |orch| async move {
+            let nav = orch.browser_navigate(&sid, &target).await?;
+            let mut snap = orch.tool_browser_snapshot(&sid, None).await?;
+            if snap.url.trim().is_empty() {
+                snap.url = nav.url;
+            }
+            Ok(snap)
+        })?;
+        Ok(convert_bot_browser_snapshot(snap))
+    }
+
+    fn snapshot(&self, tab_id: &str) -> RuntimeResult<RealBrowserNavigationData> {
+        let sid = tab_id.to_string();
+        let snap = self.run_async(move |orch| async move {
+            orch.tool_browser_snapshot(&sid, None).await
+        })?;
+        Ok(convert_bot_browser_snapshot(snap))
+    }
+
+    fn screenshot(&self, tab_id: &str, full_page: bool) -> RuntimeResult<RealBrowserScreenshot> {
+        let sid = tab_id.to_string();
+        let png_bytes = self.run_async(move |orch| async move {
+            orch.browser_screenshot(&sid, full_page).await
+        })?;
+        let (width, height) = match image::load_from_memory(&png_bytes) {
+            Ok(img) => (img.width(), img.height()),
+            Err(_) => (0, 0),
+        };
+        Ok(RealBrowserScreenshot {
+            png_bytes,
+            width,
+            height,
+        })
+    }
+
+    fn evaluate(&self, tab_id: &str, expression: &str) -> RuntimeResult<Value> {
+        let sid = tab_id.to_string();
+        let expr = expression.to_string();
+        let raw = self.run_async(move |orch| async move {
+            let bridge = orch.ensure_session_bridge(&sid, None).await?;
+            let res = bridge.evaluate_script(&expr).await?;
+            check_eval_exception(&res, "Runtime.evaluate")?;
+            Ok(res)
+        })?;
+        Ok(raw
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .cloned()
+            .unwrap_or(Value::Null))
+    }
+
+    fn close_tab(&self, tab_id: &str) -> RuntimeResult<()> {
+        let sid = tab_id.to_string();
+        self.run_async(move |orch| async move { orch.close_session(&sid).await })
+    }
 }
 
 fn synthesize_page_for_url(
@@ -1163,71 +1328,6 @@ fn resolve_or_upsert_element(
     }
 }
 
-fn evaluate_page_expression(tab: &BrowserTabState, cookies: &[BrowserCookie], expr: &str) -> RuntimeResult<Value> {
-    let trimmed = expr.trim();
-    if trimmed.is_empty() || utf16_len(trimmed) > BROWSER_EVALUATE_MAX_CHARS {
-        return Err(OpenBotRuntimeError::Validation(format!(
-            "evaluate expression must be 1..={BROWSER_EVALUATE_MAX_CHARS} characters"
-        )));
-    }
-    let cleaned = trimmed.trim_end_matches(';').trim();
-    let result = match cleaned {
-        "document.title" => Value::String(tab.title.clone()),
-        "location.href" | "window.location.href" | "document.URL" => Value::String(tab.url.clone()),
-        "location.origin" | "window.location.origin" => {
-            let origin = Url::parse(&tab.url)
-                .map(|u| u.origin().ascii_serialization())
-                .unwrap_or_default();
-            Value::String(origin)
-        }
-        "location.pathname" | "window.location.pathname" => {
-            let path = Url::parse(&tab.url)
-                .map(|u| u.path().to_string())
-                .unwrap_or_else(|_| "/".to_string());
-            Value::String(path)
-        }
-        "document.body.innerText" | "document.body.textContent" => {
-            Value::String(redact_text(&tab.page_text))
-        }
-        "document.links.length" => json!(tab.links.len()),
-        "window.scrollX" => json!(tab.scroll_x),
-        "window.scrollY" => json!(tab.scroll_y),
-        "document.cookie" => {
-            let host = Url::parse(&tab.url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-                .unwrap_or_default();
-            let pairs: Vec<String> = cookies
-                .iter()
-                .filter(|c| !c.http_only && (host == c.domain || host.ends_with(&format!(".{}", c.domain))))
-                .map(|c| format!("{}={}", c.name, c.value))
-                .collect();
-            Value::String(pairs.join("; "))
-        }
-        other => {
-            if let Ok(parsed_json) = serde_json::from_str::<Value>(other) {
-                parsed_json
-            } else if let Some(inner) = other.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-                Value::String(inner.to_string())
-            } else {
-                json!({
-                    "evaluated": true,
-                    "expression": redact_text(other),
-                    "url": tab.url,
-                    "title": tab.title,
-                })
-            }
-        }
-    };
-    let encoded_len = serde_json::to_vec(&result)?.len();
-    if encoded_len > BROWSER_EVALUATE_MAX_RESULT_BYTES {
-        return Err(OpenBotRuntimeError::LimitExceeded(format!(
-            "evaluate result ({encoded_len} bytes) exceeds {BROWSER_EVALUATE_MAX_RESULT_BYTES} byte limit"
-        )));
-    }
-    Ok(result)
-}
-
 fn parse_sandboxed_script_steps(script: &str) -> RuntimeResult<Vec<Value>> {
     let trimmed = script.trim();
     if trimmed.is_empty() || utf16_len(trimmed) > BROWSER_SCRIPT_MAX_CHARS {
@@ -1348,6 +1448,144 @@ fn ensure_dir_700(dir: &Path) -> RuntimeResult<()> {
     Ok(())
 }
 
+fn verify_upload_path_in_roots(
+    raw: &str,
+    allowed_roots: &[PathBuf],
+) -> RuntimeResult<(PathBuf, u64)> {
+    if raw.trim().is_empty() || utf16_len(raw) > INPUT_LIMITS.path || raw.contains('\0') {
+        return Err(OpenBotRuntimeError::Validation(
+            "upload file path is empty, invalid, or too long".to_string(),
+        ));
+    }
+    let raw_path = Path::new(raw);
+    if raw_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(OpenBotRuntimeError::Forbidden(format!(
+            "upload path '{raw}' cannot contain '..' traversal segments"
+        )));
+    }
+
+    // Collect existing canonicalized roots alongside their original lexical prefixes so we can
+    // accept both canonical and non-canonical (e.g. macOS `/var` -> `/private/var`) forms of
+    // paths inside a controlled staging/workspace root while strictly rejecting arbitrary
+    // absolute paths and any symlink segment below the root.
+    let mut root_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for root in allowed_roots {
+        if let Ok(canon) = fs::canonicalize(root) {
+            root_pairs.push((root.clone(), canon));
+        }
+    }
+    if root_pairs.is_empty() {
+        return Err(OpenBotRuntimeError::Forbidden(format!(
+            "upload path '{raw}' is outside controlled staging/workspace directories"
+        )));
+    }
+
+    let matched: Option<(PathBuf, PathBuf)> = if raw_path.is_absolute() {
+        root_pairs.iter().find_map(|(orig_root, canon_root)| {
+            if let Ok(rel) = raw_path.strip_prefix(canon_root) {
+                Some((canon_root.clone(), rel.to_path_buf()))
+            } else if let Ok(rel) = raw_path.strip_prefix(orig_root) {
+                Some((canon_root.clone(), rel.to_path_buf()))
+            } else {
+                None
+            }
+        })
+    } else {
+        // Resolve relative paths against the first controlled root containing the target
+        // (checked via `symlink_metadata` so dangling or escaping symlinks are still caught).
+        root_pairs.iter().find_map(|(_, canon_root)| {
+            let candidate = canon_root.join(raw_path);
+            if fs::symlink_metadata(&candidate).is_ok() {
+                Some((canon_root.clone(), raw_path.to_path_buf()))
+            } else {
+                None
+            }
+        })
+    };
+
+    let (canon_root, rel_path) = match matched {
+        Some(pair) => pair,
+        None => {
+            if raw_path.is_absolute() {
+                return Err(OpenBotRuntimeError::Forbidden(format!(
+                    "upload path '{raw}' is outside controlled staging/workspace directories"
+                )));
+            }
+            return Err(OpenBotRuntimeError::NotFound(format!(
+                "upload file '{raw}' does not exist in controlled staging/workspace directories"
+            )));
+        }
+    };
+
+    // Walk every component beneath `canon_root` using `symlink_metadata` to forbid symlink
+    // traversal or symlink targets from escaping the controlled root.
+    let mut cur = canon_root.clone();
+    let mut saw_component = false;
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => {
+                saw_component = true;
+                cur.push(seg);
+                let lmeta = fs::symlink_metadata(&cur).map_err(|_| {
+                    OpenBotRuntimeError::NotFound(format!("upload file '{raw}' does not exist"))
+                })?;
+                if lmeta.file_type().is_symlink() {
+                    return Err(OpenBotRuntimeError::Forbidden(format!(
+                        "upload path '{raw}' contains or points to a symlink, which is forbidden"
+                    )));
+                }
+            }
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(OpenBotRuntimeError::Forbidden(format!(
+                    "upload path '{raw}' contains disallowed path components"
+                )));
+            }
+        }
+    }
+
+    if !saw_component {
+        return Err(OpenBotRuntimeError::Validation(format!(
+            "upload path '{raw}' must point to a regular file"
+        )));
+    }
+
+    let meta = fs::symlink_metadata(&cur).map_err(|_| {
+        OpenBotRuntimeError::NotFound(format!("upload file '{raw}' does not exist"))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(OpenBotRuntimeError::Forbidden(format!(
+            "upload path '{raw}' is a symlink, which is forbidden"
+        )));
+    }
+    if !meta.is_file() {
+        return Err(OpenBotRuntimeError::Validation(format!(
+            "upload path '{raw}' is not a regular file"
+        )));
+    }
+    let canon_file = fs::canonicalize(&cur).map_err(|_| {
+        OpenBotRuntimeError::NotFound(format!("upload file '{raw}' does not exist"))
+    })?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err(OpenBotRuntimeError::Forbidden(format!(
+            "upload path '{raw}' escapes controlled staging/workspace root"
+        )));
+    }
+    if meta.len() > ATTACHMENT_LIMITS.file_bytes as u64 {
+        return Err(OpenBotRuntimeError::LimitExceeded(format!(
+            "upload file '{raw}' exceeds maximum attachment size of {} bytes",
+            ATTACHMENT_LIMITS.file_bytes
+        )));
+    }
+
+    Ok((canon_file, meta.len()))
+}
+
 /// Persistent private-browser runtime backing all `openbot_browser.*` tools.
 pub struct BrowserService {
     database: OpenBotDatabase,
@@ -1355,6 +1593,7 @@ pub struct BrowserService {
     state_path: PathBuf,
     vault: Arc<VaultService>,
     state: RwLock<StoredBrowserState>,
+    backend_bridge: RwLock<Option<Arc<dyn BrowserBackendBridge>>>,
 }
 
 impl BrowserService {
@@ -1388,7 +1627,27 @@ impl BrowserService {
             state_path,
             vault,
             state: RwLock::new(normalized),
+            backend_bridge: RwLock::new(None),
         }))
+    }
+
+    /// Attaches a real [`BrowserBackendBridge`] (or clears it when `None`).
+    pub fn attach_browser_bridge(&self, bridge: Option<Arc<dyn BrowserBackendBridge>>) {
+        *self.backend_bridge.write() = bridge;
+    }
+
+    /// Attaches a real [`BotBrowserOrchestrator`] as the underlying browser engine.
+    pub fn attach_bot_browser(&self, orchestrator: Arc<BotBrowserOrchestrator>) {
+        self.attach_browser_bridge(Some(BotBrowserOrchestratorBridge::new(orchestrator)));
+    }
+
+    /// Returns `true` when a real [`BrowserBackendBridge`] is attached.
+    pub fn has_browser_bridge(&self) -> bool {
+        self.backend_bridge.read().is_some()
+    }
+
+    fn current_bridge(&self) -> Option<Arc<dyn BrowserBackendBridge>> {
+        self.backend_bridge.read().clone()
     }
 
     pub fn database(&self) -> &OpenBotDatabase {
@@ -1447,6 +1706,39 @@ impl BrowserService {
         Ok(())
     }
 
+    fn apply_real_navigation_data_to_tab(
+        tab: &mut BrowserTabState,
+        data: RealBrowserNavigationData,
+        push_history: bool,
+    ) {
+        let url = data.final_url;
+        if push_history {
+            if tab.history_index + 1 < tab.history.len() {
+                tab.history.truncate(tab.history_index + 1);
+            }
+            tab.history.push(url.clone());
+            tab.history_index = tab.history.len().saturating_sub(1);
+        }
+        tab.url = url.clone();
+        tab.title = data.title;
+        tab.page_text = data.page_text;
+        tab.dom_elements = data.dom_elements;
+        tab.links = data.links;
+        tab.scroll_x = 0.0;
+        tab.scroll_y = 0.0;
+        tab.revision += 1;
+        tab.filled_card = false;
+        tab.screenshots_blocked = false;
+        tab.secret_document = false;
+        tab.network_logs.push(BrowserNetworkEntry {
+            method: "GET".to_string(),
+            url: sanitize_diagnostic_url(&url),
+            status: 200,
+            resource_type: "document".to_string(),
+            timestamp: now_rfc3339_millis(),
+        });
+    }
+
     fn apply_url_load_to_tab(tab: &mut BrowserTabState, url: String, push_history: bool) {
         let (title, page_text, dom_elements, links) = synthesize_page_for_url(&url);
         if push_history {
@@ -1503,6 +1795,26 @@ impl BrowserService {
         allow_blank: bool,
     ) -> RuntimeResult<BrowserSnapshotView> {
         let normalized = normalize_browser_url(url, allow_blank)?;
+        {
+            let guard = self.state.read();
+            if guard.tabs.len() >= MAX_BROWSER_TABS {
+                return Err(OpenBotRuntimeError::LimitExceeded(format!(
+                    "browser tab limit ({MAX_BROWSER_TABS}) exceeded; close an existing tab before opening a new one"
+                )));
+            }
+        }
+
+        let tab_id = format!("tab-{}", Uuid::new_v4());
+        let bridged = if normalized != "about:blank" {
+            if let Some(bridge) = self.current_bridge() {
+                Some(bridge.navigate(&tab_id, &normalized)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut guard = self.state.write();
         if guard.tabs.len() >= MAX_BROWSER_TABS {
             return Err(OpenBotRuntimeError::LimitExceeded(format!(
@@ -1514,19 +1826,30 @@ impl BrowserService {
             .first()
             .map(|w| w.window_id.clone())
             .unwrap_or_else(|| "win-1".to_string());
-        let tab_id = format!("tab-{}", Uuid::new_v4());
-        let (title, page_text, dom_elements, links) = synthesize_page_for_url(&normalized);
+        let (final_url, title, page_text, dom_elements, links) = match bridged {
+            Some(real) => (
+                real.final_url,
+                real.title,
+                real.page_text,
+                real.dom_elements,
+                real.links,
+            ),
+            None => {
+                let (t, txt, els, lnks) = synthesize_page_for_url(&normalized);
+                (normalized.clone(), t, txt, els, lnks)
+            }
+        };
         let tab = BrowserTabState {
             id: tab_id.clone(),
             window_id: window_id.clone(),
-            url: normalized.clone(),
+            url: final_url.clone(),
             title,
             owner_agent_id: owner_agent_id.map(ToOwned::to_owned),
             owner_thread_id: owner_thread_id.map(ToOwned::to_owned),
             opener_tab_id: opener_tab_id.map(ToOwned::to_owned),
             profile_id: None,
             revision: 1,
-            history: vec![normalized.clone()],
+            history: vec![final_url.clone()],
             history_index: 0,
             dom_elements,
             page_text,
@@ -1534,7 +1857,7 @@ impl BrowserService {
             console_logs: Vec::new(),
             network_logs: vec![BrowserNetworkEntry {
                 method: "GET".to_string(),
-                url: sanitize_diagnostic_url(&normalized),
+                url: sanitize_diagnostic_url(&final_url),
                 status: 200,
                 resource_type: "document".to_string(),
                 timestamp: now_rfc3339_millis(),
@@ -1574,19 +1897,25 @@ impl BrowserService {
 
 impl BrowserService {
     pub fn close_tab(&self, tab_id: &str) -> RuntimeResult<bool> {
-        let mut guard = self.state.write();
-        let idx = Self::find_tab_index(&guard, tab_id)?;
-        let removed = guard.tabs.remove(idx);
-        for win in &mut guard.windows {
-            win.tab_ids.retain(|id| id != &removed.id);
-            if win.active_tab_id.as_deref() == Some(removed.id.as_str()) {
-                win.active_tab_id = win.tab_ids.last().cloned();
+        let removed_id = {
+            let mut guard = self.state.write();
+            let idx = Self::find_tab_index(&guard, tab_id)?;
+            let removed = guard.tabs.remove(idx);
+            for win in &mut guard.windows {
+                win.tab_ids.retain(|id| id != &removed.id);
+                if win.active_tab_id.as_deref() == Some(removed.id.as_str()) {
+                    win.active_tab_id = win.tab_ids.last().cloned();
+                }
             }
+            if guard.active_tab_id.as_deref() == Some(removed.id.as_str()) {
+                guard.active_tab_id = guard.tabs.last().map(|t| t.id.clone());
+            }
+            self.persist_locked(&guard)?;
+            removed.id
+        };
+        if let Some(bridge) = self.current_bridge() {
+            let _ = bridge.close_tab(&removed_id);
         }
-        if guard.active_tab_id.as_deref() == Some(removed.id.as_str()) {
-            guard.active_tab_id = guard.tabs.last().map(|t| t.id.clone());
-        }
-        self.persist_locked(&guard)?;
         Ok(true)
     }
 
@@ -1715,63 +2044,142 @@ impl BrowserService {
             OpenBotRuntimeError::Validation("navigate requires url or direction".to_string())
         })?;
         let normalized = normalize_browser_url(raw_url, false)?;
+        {
+            let guard = self.state.read();
+            let idx = Self::find_tab_index(&guard, tab_id)?;
+            Self::require_not_takeover_paused(&guard.tabs[idx])?;
+        }
+        let bridged = match self.current_bridge() {
+            Some(bridge) => Some(bridge.navigate(tab_id, &normalized)?),
+            None => None,
+        };
         let mut guard = self.state.write();
         let idx = Self::find_tab_index(&guard, tab_id)?;
         Self::require_not_takeover_paused(&guard.tabs[idx])?;
-        Self::apply_url_load_to_tab(&mut guard.tabs[idx], normalized, true);
+        match bridged {
+            Some(real) => Self::apply_real_navigation_data_to_tab(&mut guard.tabs[idx], real, true),
+            None => Self::apply_url_load_to_tab(&mut guard.tabs[idx], normalized, true),
+        }
         let snapshot = build_snapshot_view(&guard.tabs[idx]);
         self.persist_locked(&guard)?;
         Ok(snapshot)
     }
 
     pub fn back(&self, tab_id: &str) -> RuntimeResult<BrowserSnapshotView> {
+        let (target_idx, target_url) = {
+            let guard = self.state.read();
+            let idx = Self::find_tab_index(&guard, tab_id)?;
+            Self::require_not_takeover_paused(&guard.tabs[idx])?;
+            if guard.tabs[idx].history_index == 0 {
+                return Err(OpenBotRuntimeError::Conflict(
+                    "cannot navigate back: already at the start of tab history".to_string(),
+                ));
+            }
+            let target_idx = guard.tabs[idx].history_index - 1;
+            (target_idx, guard.tabs[idx].history[target_idx].clone())
+        };
+        let bridged = if target_url != "about:blank" {
+            self.current_bridge()
+                .map(|b| b.navigate(tab_id, &target_url))
+                .transpose()?
+        } else {
+            None
+        };
         let mut guard = self.state.write();
         let idx = Self::find_tab_index(&guard, tab_id)?;
         Self::require_not_takeover_paused(&guard.tabs[idx])?;
-        if guard.tabs[idx].history_index == 0 {
-            return Err(OpenBotRuntimeError::Conflict(
-                "cannot navigate back: already at the start of tab history".to_string(),
-            ));
+        guard.tabs[idx].history_index = target_idx.min(guard.tabs[idx].history.len().saturating_sub(1));
+        match bridged {
+            Some(real) => Self::apply_real_navigation_data_to_tab(&mut guard.tabs[idx], real, false),
+            None => Self::apply_url_load_to_tab(&mut guard.tabs[idx], target_url, false),
         }
-        let target_idx = guard.tabs[idx].history_index - 1;
-        let target_url = guard.tabs[idx].history[target_idx].clone();
-        guard.tabs[idx].history_index = target_idx;
-        Self::apply_url_load_to_tab(&mut guard.tabs[idx], target_url, false);
         let snapshot = build_snapshot_view(&guard.tabs[idx]);
         self.persist_locked(&guard)?;
         Ok(snapshot)
     }
 
     pub fn forward(&self, tab_id: &str) -> RuntimeResult<BrowserSnapshotView> {
+        let (target_idx, target_url) = {
+            let guard = self.state.read();
+            let idx = Self::find_tab_index(&guard, tab_id)?;
+            Self::require_not_takeover_paused(&guard.tabs[idx])?;
+            if guard.tabs[idx].history_index + 1 >= guard.tabs[idx].history.len() {
+                return Err(OpenBotRuntimeError::Conflict(
+                    "cannot navigate forward: already at the newest history entry".to_string(),
+                ));
+            }
+            let target_idx = guard.tabs[idx].history_index + 1;
+            (target_idx, guard.tabs[idx].history[target_idx].clone())
+        };
+        let bridged = if target_url != "about:blank" {
+            self.current_bridge()
+                .map(|b| b.navigate(tab_id, &target_url))
+                .transpose()?
+        } else {
+            None
+        };
         let mut guard = self.state.write();
         let idx = Self::find_tab_index(&guard, tab_id)?;
         Self::require_not_takeover_paused(&guard.tabs[idx])?;
-        if guard.tabs[idx].history_index + 1 >= guard.tabs[idx].history.len() {
-            return Err(OpenBotRuntimeError::Conflict(
-                "cannot navigate forward: already at the newest history entry".to_string(),
-            ));
+        guard.tabs[idx].history_index = target_idx.min(guard.tabs[idx].history.len().saturating_sub(1));
+        match bridged {
+            Some(real) => Self::apply_real_navigation_data_to_tab(&mut guard.tabs[idx], real, false),
+            None => Self::apply_url_load_to_tab(&mut guard.tabs[idx], target_url, false),
         }
-        let target_idx = guard.tabs[idx].history_index + 1;
-        let target_url = guard.tabs[idx].history[target_idx].clone();
-        guard.tabs[idx].history_index = target_idx;
-        Self::apply_url_load_to_tab(&mut guard.tabs[idx], target_url, false);
         let snapshot = build_snapshot_view(&guard.tabs[idx]);
         self.persist_locked(&guard)?;
         Ok(snapshot)
     }
 
     pub fn reload(&self, tab_id: &str) -> RuntimeResult<BrowserSnapshotView> {
+        let current_url = {
+            let guard = self.state.read();
+            let idx = Self::find_tab_index(&guard, tab_id)?;
+            Self::require_not_takeover_paused(&guard.tabs[idx])?;
+            guard.tabs[idx].url.clone()
+        };
+        let bridged = if current_url != "about:blank" {
+            self.current_bridge()
+                .map(|b| b.navigate(tab_id, &current_url))
+                .transpose()?
+        } else {
+            None
+        };
         let mut guard = self.state.write();
         let idx = Self::find_tab_index(&guard, tab_id)?;
         Self::require_not_takeover_paused(&guard.tabs[idx])?;
-        let current_url = guard.tabs[idx].url.clone();
-        Self::apply_url_load_to_tab(&mut guard.tabs[idx], current_url, false);
+        match bridged {
+            Some(real) => Self::apply_real_navigation_data_to_tab(&mut guard.tabs[idx], real, false),
+            None => Self::apply_url_load_to_tab(&mut guard.tabs[idx], current_url, false),
+        }
         let snapshot = build_snapshot_view(&guard.tabs[idx]);
         self.persist_locked(&guard)?;
         Ok(snapshot)
     }
 
     pub fn snapshot(&self, tab_id: &str) -> RuntimeResult<BrowserSnapshotView> {
+        {
+            let guard = self.state.read();
+            let _ = Self::find_tab_index(&guard, tab_id)?;
+        }
+        if let Some(bridge) = self.current_bridge() {
+            let real = bridge.snapshot(tab_id)?;
+            let mut guard = self.state.write();
+            let idx = Self::find_tab_index(&guard, tab_id)?;
+            let tab = &mut guard.tabs[idx];
+            if !real.final_url.trim().is_empty() {
+                tab.url = real.final_url;
+            }
+            tab.title = real.title;
+            tab.page_text = real.page_text;
+            tab.dom_elements = real.dom_elements;
+            if !real.links.is_empty() {
+                tab.links = real.links;
+            }
+            let view = build_snapshot_view(tab);
+            self.persist_locked(&guard)?;
+            return Ok(view);
+        }
         let guard = self.state.read();
         let idx = Self::find_tab_index(&guard, tab_id)?;
         Ok(build_snapshot_view(&guard.tabs[idx]))
@@ -1782,29 +2190,38 @@ impl BrowserService {
         tab_id: &str,
         save: bool,
     ) -> RuntimeResult<BrowserScreenshotResult> {
-        let guard = self.state.read();
-        let idx = Self::find_tab_index(&guard, tab_id)?;
-        let tab = &guard.tabs[idx];
-        Self::require_not_takeover_paused(tab)?;
-        Self::require_not_card_locked(tab, "screenshot")?;
+        let (resolved_tab_id, revision) = {
+            let guard = self.state.read();
+            let idx = Self::find_tab_index(&guard, tab_id)?;
+            let tab = &guard.tabs[idx];
+            Self::require_not_takeover_paused(tab)?;
+            Self::require_not_card_locked(tab, "screenshot")?;
+            (tab.id.clone(), tab.revision)
+        };
 
-        let png = encode_minimal_png(32, 24, [26, 26, 26, 255])?;
+        let bridge = self.current_bridge().ok_or_else(|| {
+            OpenBotRuntimeError::ProviderUnavailable {
+                provider: "bot-browser".to_string(),
+                message: "Real browser engine (bot-browser) is not attached; refusing to fabricate a placeholder screenshot.".to_string(),
+            }
+        })?;
+        let shot = bridge.screenshot(&resolved_tab_id, false)?;
         let saved_path = if save {
             let dir = self.data_dir.join("browser-screenshots");
             ensure_dir_700(&dir)?;
-            let out_path = dir.join(format!("{}-r{}.png", tab.id, tab.revision));
-            fs::write(&out_path, &png)?;
+            let out_path = dir.join(format!("{resolved_tab_id}-r{revision}.png"));
+            fs::write(&out_path, &shot.png_bytes)?;
             Some(out_path.to_string_lossy().to_string())
         } else {
             None
         };
         Ok(BrowserScreenshotResult {
-            tab_id: tab.id.clone(),
+            tab_id: resolved_tab_id,
             mime: "image/png".to_string(),
-            width: 32,
-            height: 24,
-            byte_length: png.len(),
-            base64: BASE64_STANDARD.encode(&png),
+            width: shot.width,
+            height: shot.height,
+            byte_length: shot.png_bytes.len(),
+            base64: BASE64_STANDARD.encode(&shot.png_bytes),
             path: saved_path,
         })
     }
@@ -2261,18 +2678,40 @@ impl BrowserService {
     }
 
     pub fn evaluate(&self, tab_id: &str, expression: &str) -> RuntimeResult<Value> {
-        let guard = self.state.read();
-        let idx = Self::find_tab_index(&guard, tab_id)?;
-        let tab = &guard.tabs[idx];
-        Self::require_not_takeover_paused(tab)?;
-        Self::require_not_card_locked(tab, "evaluate")?;
-        if tab.secret_document {
-            return Err(OpenBotRuntimeError::Forbidden(
-                "evaluate is unavailable while a page that received a secret is open. Use snapshots and actions until it navigates."
-                    .to_string(),
-            ));
+        let trimmed = expression.trim();
+        if trimmed.is_empty() || utf16_len(trimmed) > BROWSER_EVALUATE_MAX_CHARS {
+            return Err(OpenBotRuntimeError::Validation(format!(
+                "evaluate expression must be 1..={BROWSER_EVALUATE_MAX_CHARS} characters"
+            )));
         }
-        evaluate_page_expression(tab, &guard.cookies, expression)
+        let resolved_tab_id = {
+            let guard = self.state.read();
+            let idx = Self::find_tab_index(&guard, tab_id)?;
+            let tab = &guard.tabs[idx];
+            Self::require_not_takeover_paused(tab)?;
+            Self::require_not_card_locked(tab, "evaluate")?;
+            if tab.secret_document {
+                return Err(OpenBotRuntimeError::Forbidden(
+                    "evaluate is unavailable while a page that received a secret is open. Use snapshots and actions until it navigates."
+                        .to_string(),
+                ));
+            }
+            tab.id.clone()
+        };
+        let bridge = self.current_bridge().ok_or_else(|| {
+            OpenBotRuntimeError::ProviderUnavailable {
+                provider: "bot-browser".to_string(),
+                message: "Real browser engine (bot-browser) is not attached; refusing to fabricate JavaScript evaluation results.".to_string(),
+            }
+        })?;
+        let result = bridge.evaluate(&resolved_tab_id, trimmed)?;
+        let encoded_len = serde_json::to_vec(&result)?.len();
+        if encoded_len > BROWSER_EVALUATE_MAX_RESULT_BYTES {
+            return Err(OpenBotRuntimeError::LimitExceeded(format!(
+                "evaluate result ({encoded_len} bytes) exceeds {BROWSER_EVALUATE_MAX_RESULT_BYTES} byte limit"
+            )));
+        }
+        Ok(result)
     }
 }
 
@@ -2340,43 +2779,32 @@ impl BrowserService {
         target: &BrowserTarget,
         paths: Vec<String>,
     ) -> RuntimeResult<BrowserSnapshotView> {
+        self.upload_files_for_agent(None, tab_id, target, paths)
+    }
+
+    /// Uploads one or more files constrained strictly to host-controlled staging/download
+    /// directories or the calling agent's own workspace directory, rejecting arbitrary
+    /// absolute paths and any symlink traversal via `symlink_metadata`.
+    pub fn upload_files_for_agent(
+        &self,
+        agent_id: Option<&str>,
+        tab_id: &str,
+        target: &BrowserTarget,
+        paths: Vec<String>,
+    ) -> RuntimeResult<BrowserSnapshotView> {
         if paths.is_empty() || paths.len() > INPUT_LIMITS.attachments {
             return Err(OpenBotRuntimeError::Validation(format!(
                 "upload_files requires 1..={} paths",
                 INPUT_LIMITS.attachments
             )));
         }
+        let allowed_roots = self.allowed_upload_roots(agent_id);
         let mut total_bytes: u64 = 0;
         let mut verified_names = Vec::with_capacity(paths.len());
         for raw in &paths {
-            if raw.trim().is_empty() || utf16_len(raw) > INPUT_LIMITS.path {
-                return Err(OpenBotRuntimeError::Validation(
-                    "upload file path is empty or too long".to_string(),
-                ));
-            }
-            let p = Path::new(raw);
-            if p.components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                return Err(OpenBotRuntimeError::Forbidden(format!(
-                    "upload path '{raw}' cannot contain '..' traversal segments"
-                )));
-            }
-            let meta = fs::metadata(p).map_err(|_| {
-                OpenBotRuntimeError::NotFound(format!("upload file '{raw}' does not exist"))
-            })?;
-            if !meta.is_file() {
-                return Err(OpenBotRuntimeError::Validation(format!(
-                    "upload path '{raw}' is not a regular file"
-                )));
-            }
-            if meta.len() > ATTACHMENT_LIMITS.file_bytes as u64 {
-                return Err(OpenBotRuntimeError::LimitExceeded(format!(
-                    "upload file '{raw}' exceeds maximum attachment size of {} bytes",
-                    ATTACHMENT_LIMITS.file_bytes
-                )));
-            }
-            total_bytes = total_bytes.saturating_add(meta.len());
+            let (resolved_path, file_size) =
+                verify_upload_path_in_roots(raw, &allowed_roots)?;
+            total_bytes = total_bytes.saturating_add(file_size);
             if total_bytes > ATTACHMENT_LIMITS.total_bytes as u64 {
                 return Err(OpenBotRuntimeError::LimitExceeded(format!(
                     "combined upload files exceed {} bytes",
@@ -2384,7 +2812,8 @@ impl BrowserService {
                 )));
             }
             verified_names.push(
-                p.file_name()
+                resolved_path
+                    .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("file")
                     .to_string(),
@@ -2401,6 +2830,20 @@ impl BrowserService {
         let snapshot = build_snapshot_view(&guard.tabs[idx]);
         self.persist_locked(&guard)?;
         Ok(snapshot)
+    }
+
+    fn allowed_upload_roots(&self, agent_id: Option<&str>) -> Vec<PathBuf> {
+        let mut roots = Vec::with_capacity(4);
+        if let Some(aid) = agent_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(Some(agent)) = self.database.agent_roster().get_agent(aid)
+            && !agent.workspace_path.trim().is_empty()
+        {
+            roots.push(PathBuf::from(agent.workspace_path));
+        }
+        roots.push(self.data_dir.join("uploads"));
+        roots.push(self.data_dir.join("staging"));
+        roots.push(self.data_dir.join("browser-downloads"));
+        roots
     }
 
     pub fn manage_cookies(
@@ -3658,7 +4101,9 @@ impl BrowserService {
                         args.get("paths").cloned().unwrap_or_else(|| json!([])),
                     )?
                 };
-                Ok(serde_json::to_value(self.upload_files(tab_id, &target, paths)?)?)
+                Ok(serde_json::to_value(
+                    self.upload_files_for_agent(opt_agent, tab_id, &target, paths)?,
+                )?)
             }
             "cookies" => {
                 let action = arg_str(&args, &["action"]).unwrap_or("list");
@@ -3999,11 +4444,45 @@ mod tests {
         ));
 
         // Navigating away clears the exfiltration lock.
+        // Without a real browser bridge attached, screenshot must refuse to fabricate a placeholder PNG.
         browser
             .navigate(&https_tab.tab_id, Some("https://pay.acme.test/receipt"), None)
             .expect("navigate receipt");
-        let shot = browser.screenshot(&https_tab.tab_id, false).expect("screenshot unlocked");
+        assert!(matches!(
+            browser.screenshot(&https_tab.tab_id, false),
+            Err(OpenBotRuntimeError::ProviderUnavailable { .. })
+        ));
+
+        struct MockBridge;
+        impl BrowserBackendBridge for MockBridge {
+            fn navigate(&self, _tab_id: &str, url: &str) -> RuntimeResult<RealBrowserNavigationData> {
+                Ok(RealBrowserNavigationData {
+                    final_url: url.to_string(),
+                    title: "Receipt".to_string(),
+                    page_text: "Payment confirmed".to_string(),
+                    dom_elements: Vec::new(),
+                    links: Vec::new(),
+                })
+            }
+            fn snapshot(&self, _tab_id: &str) -> RuntimeResult<RealBrowserNavigationData> {
+                self.navigate("", "https://pay.acme.test/receipt")
+            }
+            fn screenshot(&self, _tab_id: &str, _full_page: bool) -> RuntimeResult<RealBrowserScreenshot> {
+                Ok(RealBrowserScreenshot {
+                    png_bytes: vec![137, 80, 78, 71, 13, 10, 26, 10],
+                    width: 640,
+                    height: 480,
+                })
+            }
+            fn evaluate(&self, _tab_id: &str, expr: &str) -> RuntimeResult<Value> {
+                Ok(json!({ "expr": expr }))
+            }
+        }
+        browser.attach_browser_bridge(Some(Arc::new(MockBridge)));
+        let shot = browser.screenshot(&https_tab.tab_id, false).expect("screenshot unlocked with bridge");
         assert_eq!(shot.mime, "image/png");
+        assert_eq!(shot.width, 640);
+        assert_eq!(shot.height, 480);
     }
 
     #[test]

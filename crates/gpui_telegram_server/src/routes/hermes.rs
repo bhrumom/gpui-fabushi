@@ -2107,6 +2107,9 @@ impl StreamConsumerState {
                 }
                 true
             }
+            HermesEvent::BrowserSubagentStep { .. }
+            | HermesEvent::BrowserDomainApprovalRequired { .. }
+            | HermesEvent::BrowserTakeoverRequired { .. } => false,
             HermesEvent::Error { code, message } => {
                 self.saw_terminal_event = true;
                 self.terminal_error = Some(format!("⚠️ **执行失败 ({code})**：{message}"));
@@ -3779,6 +3782,7 @@ pub async fn hermes_turns_create(
         caller_is_admin: caller_scope.is_admin,
         caller_owns_bot: Some(owns_bot),
         images: Vec::new(),
+        ..Default::default()
     };
 
     match engine.run_turn(req).await {
@@ -8216,6 +8220,7 @@ pub async fn openai_chat_completions(
         caller_is_admin: caller_scope.is_admin,
         caller_owns_bot: Some(owns_bot),
         images: Vec::new(),
+        ..Default::default()
     };
 
     if stream_flag {

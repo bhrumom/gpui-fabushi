@@ -74,7 +74,8 @@ impl AppShell {
         }
         let user_id = self.session_sync.user_id.filter(|&uid| uid != 0)?;
         let device_id = self.client.device_id();
-        let host_dir = user_coding_host_dir(&self.preferences_dir, user_id);
+        let harness = self.ensure_fabushi_harness();
+        let host_dir = harness.coding_host_dir(user_id);
         let db_path = host_dir.join("coding_host_state.db");
         let worktrees_root = host_dir.join("coding-worktrees");
         if let Some(existing) = self.coding_host.runtime.as_ref() {
@@ -99,6 +100,7 @@ impl AppShell {
         };
         match LocalCodingHostRuntime::new(cfg) {
             Ok(rt) => {
+                harness.record_runtime_component("coding_host", &host_dir);
                 let arc = Arc::new(rt);
                 self.coding_host.runtime = Some(Arc::clone(&arc));
                 Some(arc)

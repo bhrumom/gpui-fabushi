@@ -573,6 +573,19 @@ fn canonicalize_namespace_and_sub(
             let subcmd = sub.unwrap_or_else(|| "list".to_string());
             Ok(("worktree".to_string(), subcmd, None))
         }
+        "workspace" | "workspaces" => match sub.as_deref() {
+            None => Ok(("worktree".to_string(), "list".to_string(), None)),
+            Some(
+                s @ ("list" | "ls" | "create" | "open" | "close" | "remove" | "rm" | "delete"
+                | "status" | "prune" | "sync" | "diff" | "merge" | "exec" | "run" | "setup"
+                | "archive" | "cleanup"),
+            ) => Ok(("worktree".to_string(), s.to_string(), None)),
+            Some("worktree" | "worktrees") => {
+                Ok(("workspace-worktree".to_string(), String::new(), None))
+            }
+            Some("ide") => Ok(("workspace-ide".to_string(), String::new(), None)),
+            Some(other) => Ok(("ide".to_string(), other.to_string(), None)),
+        },
         "ide" => {
             let subcmd = sub.ok_or_else(|| {
                 orca_usage("Subcommand 'ide' requires a subcommand (e.g., diff-annotate, usage)")
@@ -629,7 +642,7 @@ fn canonicalize_namespace_and_sub(
             Ok(("ide".to_string(), mapped, None))
         }
         other => Err(CliError::UnknownCommand(format!(
-            "Unknown Orca namespace '{other}'"
+            "Unknown Fabushi namespace '{other}'"
         ))),
     }
 }
@@ -793,9 +806,25 @@ pub fn parse_orca_command(
         return Ok(UnifiedParseOutcome::Help(head.to_string()));
     }
 
-    let (namespace, subcommand, extra_pos) = canonicalize_namespace_and_sub(head, sub_token)?;
+    let (mut namespace, mut subcommand, extra_pos) = canonicalize_namespace_and_sub(head, sub_token)?;
     if let Some(p) = extra_pos {
         bag.positionals.insert(0, p);
+    }
+    if namespace == "workspace-worktree" {
+        namespace = "worktree".to_string();
+        subcommand = if bag.positionals.is_empty() {
+            "list".to_string()
+        } else {
+            bag.positionals.remove(0)
+        };
+    } else if namespace == "workspace-ide" {
+        namespace = "ide".to_string();
+        if bag.positionals.is_empty() {
+            return Err(orca_usage(
+                "Subcommand 'workspace ide' requires a subcommand (e.g., diff-annotate, usage)",
+            ));
+        }
+        subcommand = bag.positionals.remove(0);
     }
 
     Ok(UnifiedParseOutcome::Command(UnifiedCommand::Orca(

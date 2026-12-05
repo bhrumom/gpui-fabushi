@@ -739,6 +739,8 @@ pub fn parse_unified_command(
             }
         }
         "orchestration"
+        | "workspace"
+        | "workspaces"
         | "webhooks"
         | "webhook"
         | "automations"

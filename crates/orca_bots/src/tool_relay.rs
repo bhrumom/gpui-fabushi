@@ -56,6 +56,9 @@ pub const DEFAULT_OWNER_RATE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_REQUEST_HEADER_BYTES: usize = 64 * 1024;
 const MAX_REQUEST_HEADERS: usize = 128;
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CHUNK_SIZE_LINE_BYTES: usize = 4 * 1024;
+const MAX_CHUNK_TRAILER_BYTES: usize = 16 * 1024;
+const MAX_CHUNK_TRAILER_LINES: usize = 64;
 
 const DEFAULT_SCRUB_SECRET_HEADERS: [&str; 7] = [
     "authorization",
@@ -190,6 +193,21 @@ impl BoundedMcpSessionMap {
         self.order.push_back(key.clone());
         self.entries.insert(key, binding);
         evicted
+    }
+
+    /// Records or refreshes a binding ONLY if `session_id` is unbound or already owned by
+    /// `binding.bot_id`. Returns `Err(existing_bot_id)` without mutating the map when a
+    /// different bot attempts to hijack an existing session ID (`SEC-08`).
+    pub fn record_checked(
+        &mut self,
+        binding: McpSessionBinding,
+    ) -> std::result::Result<Option<String>, String> {
+        if let Some(existing) = self.entries.get(&binding.session_id)
+            && existing.bot_id != binding.bot_id
+        {
+            return Err(existing.bot_id.clone());
+        }
+        Ok(self.record(binding))
     }
 
     pub fn remove_for_credential(&mut self, credential_id: &str) {
@@ -705,6 +723,15 @@ impl BotToolRelay {
             .unwrap_or(0)
     }
 
+    /// Looks up the admission-control `owner_id` registered for `bot_id`.
+    pub fn grant_owner_id(&self, bot_id: &str) -> Option<String> {
+        self.state
+            .grants
+            .lock()
+            .ok()
+            .and_then(|m| m.get(bot_id).map(|g| g.owner_id.clone()))
+    }
+
     /// Looks up a tracked `mcp-session-id` binding.
     pub fn get_mcp_session(&self, session_id: &str) -> Option<McpSessionBinding> {
         self.state
@@ -755,24 +782,69 @@ struct ParsedHttp1Head {
 enum HeadReadError {
     Closed,
     BadRequest(&'static str),
+    PayloadTooLarge(&'static str),
 }
 
+enum BodyReadError {
+    BadRequest(&'static str),
+    PayloadTooLarge(&'static str),
+    Timeout(&'static str),
+}
+
+impl BodyReadError {
+    fn status_and_message(&self) -> (StatusCode, &'static str) {
+        match *self {
+            Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
+            Self::PayloadTooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, msg),
+            Self::Timeout(msg) => (StatusCode::REQUEST_TIMEOUT, msg),
+        }
+    }
+}
+
+/// Strictly bounded streaming line reader using `fill_buf()` + `consume()`.
+/// Never allocates or reads past `*remaining_budget` bytes before aborting (`SEC-08`).
 async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     remaining_budget: &mut usize,
 ) -> std::result::Result<Option<String>, HeadReadError> {
     let mut line = Vec::new();
-    let n = reader
-        .read_until(b'\n', &mut line)
-        .await
-        .map_err(|_| HeadReadError::Closed)?;
-    if n == 0 {
-        return Ok(None);
+
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|_| HeadReadError::Closed)?;
+        if available.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if take > *remaining_budget {
+                return Err(HeadReadError::PayloadTooLarge(
+                    "Request header section too large.",
+                ));
+            }
+            line.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            *remaining_budget -= take;
+            break;
+        }
+
+        let avail_len = available.len();
+        if avail_len > *remaining_budget {
+            return Err(HeadReadError::PayloadTooLarge(
+                "Request header section too large.",
+            ));
+        }
+        line.extend_from_slice(available);
+        reader.consume(avail_len);
+        *remaining_budget -= avail_len;
     }
-    if n > *remaining_budget {
-        return Err(HeadReadError::BadRequest("Request header section too large."));
-    }
-    *remaining_budget -= n;
+
     while line.ends_with(b"\n") || line.ends_with(b"\r") {
         line.pop();
     }
@@ -853,7 +925,8 @@ async fn read_http1_head<R: tokio::io::AsyncBufRead + Unpin>(
 async fn read_http1_body<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     headers: &HeaderMap,
-) -> std::result::Result<Bytes, &'static str> {
+    meta_read_timeout: Duration,
+) -> std::result::Result<Bytes, BodyReadError> {
     let is_chunked = headers
         .get_all(http::header::TRANSFER_ENCODING)
         .iter()
@@ -863,14 +936,28 @@ async fn read_http1_body<R: tokio::io::AsyncBufRead + Unpin>(
     if is_chunked {
         let mut out = Vec::new();
         loop {
-            let mut size_line = String::new();
-            let n = reader
-                .read_line(&mut size_line)
-                .await
-                .map_err(|_| "Failed reading chunk size.")?;
-            if n == 0 {
-                return Err("Unexpected EOF in chunked body.");
-            }
+            let mut size_budget = MAX_CHUNK_SIZE_LINE_BYTES;
+            let size_line = match tokio::time::timeout(
+                meta_read_timeout,
+                read_line_bounded(reader, &mut size_budget),
+            )
+            .await
+            {
+                Ok(Ok(Some(line))) => line,
+                Ok(Ok(None)) => return Err(BodyReadError::BadRequest("Unexpected EOF in chunked body.")),
+                Ok(Err(HeadReadError::PayloadTooLarge(_))) => {
+                    return Err(BodyReadError::PayloadTooLarge("Chunk size line too large."));
+                }
+                Ok(Err(HeadReadError::BadRequest(_))) => {
+                    return Err(BodyReadError::BadRequest("Invalid chunk size line."));
+                }
+                Ok(Err(HeadReadError::Closed)) => {
+                    return Err(BodyReadError::BadRequest("Failed reading chunk size."));
+                }
+                Err(_) => {
+                    return Err(BodyReadError::Timeout("Chunk size line read timed out."));
+                }
+            };
             let size_hex = size_line
                 .trim()
                 .split(';')
@@ -878,57 +965,86 @@ async fn read_http1_body<R: tokio::io::AsyncBufRead + Unpin>(
                 .unwrap_or("")
                 .trim();
             let chunk_len = usize::from_str_radix(size_hex, 16)
-                .map_err(|_| "Invalid chunk length.")?;
+                .map_err(|_| BodyReadError::BadRequest("Invalid chunk length."))?;
             if chunk_len == 0 {
-                // Consume trailing headers / final CRLF.
+                // Consume trailing headers / final CRLF with strict byte, line, and timeout caps.
+                let mut trailer_budget = MAX_CHUNK_TRAILER_BYTES;
+                let mut trailer_lines = 0usize;
                 loop {
-                    let mut trailer = String::new();
-                    let t = reader
-                        .read_line(&mut trailer)
-                        .await
-                        .map_err(|_| "Failed reading chunk trailer.")?;
-                    if t == 0 || trailer == "\r\n" || trailer == "\n" {
+                    let trailer_line = match tokio::time::timeout(
+                        meta_read_timeout,
+                        read_line_bounded(reader, &mut trailer_budget),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(line))) => line,
+                        Ok(Ok(None)) => break,
+                        Ok(Err(HeadReadError::PayloadTooLarge(_))) => {
+                            return Err(BodyReadError::PayloadTooLarge(
+                                "Chunk trailer section too large.",
+                            ));
+                        }
+                        Ok(Err(HeadReadError::BadRequest(_))) => {
+                            return Err(BodyReadError::BadRequest("Invalid chunk trailer header."));
+                        }
+                        Ok(Err(HeadReadError::Closed)) => {
+                            return Err(BodyReadError::BadRequest("Failed reading chunk trailer."));
+                        }
+                        Err(_) => {
+                            return Err(BodyReadError::Timeout("Chunk trailer read timed out."));
+                        }
+                    };
+                    if trailer_line.is_empty() {
                         break;
+                    }
+                    trailer_lines += 1;
+                    if trailer_lines > MAX_CHUNK_TRAILER_LINES {
+                        return Err(BodyReadError::PayloadTooLarge("Too many chunk trailer lines."));
                     }
                 }
                 break;
             }
             if out.len().saturating_add(chunk_len) > MAX_REQUEST_BODY_BYTES {
-                return Err("Request body too large.");
+                return Err(BodyReadError::PayloadTooLarge("Request body too large."));
             }
             let start = out.len();
             out.resize(start + chunk_len, 0);
             reader
                 .read_exact(&mut out[start..])
                 .await
-                .map_err(|_| "Unexpected EOF inside chunk data.")?;
+                .map_err(|_| BodyReadError::BadRequest("Unexpected EOF inside chunk data."))?;
             let mut crlf = [0u8; 2];
             reader
                 .read_exact(&mut crlf)
                 .await
-                .map_err(|_| "Missing CRLF after chunk.")?;
+                .map_err(|_| BodyReadError::BadRequest("Missing CRLF after chunk."))?;
+            if crlf != *b"\r\n" {
+                return Err(BodyReadError::BadRequest("Invalid CRLF terminator after chunk."));
+            }
         }
         return Ok(Bytes::from(out));
     }
 
     let mut content_len: Option<usize> = None;
     for val in headers.get_all(http::header::CONTENT_LENGTH) {
-        let s = val.to_str().map_err(|_| "Invalid Content-Length.")?;
+        let s = val
+            .to_str()
+            .map_err(|_| BodyReadError::BadRequest("Invalid Content-Length."))?;
         let parsed = s
             .trim()
             .parse::<usize>()
-            .map_err(|_| "Invalid Content-Length.")?;
+            .map_err(|_| BodyReadError::BadRequest("Invalid Content-Length."))?;
         if let Some(prev) = content_len
             && prev != parsed
         {
-            return Err("Conflicting Content-Length headers.");
+            return Err(BodyReadError::BadRequest("Conflicting Content-Length headers."));
         }
         content_len = Some(parsed);
     }
 
     let len = content_len.unwrap_or(0);
     if len > MAX_REQUEST_BODY_BYTES {
-        return Err("Request body too large.");
+        return Err(BodyReadError::PayloadTooLarge("Request body too large."));
     }
     if len == 0 {
         return Ok(Bytes::new());
@@ -937,7 +1053,7 @@ async fn read_http1_body<R: tokio::io::AsyncBufRead + Unpin>(
     reader
         .read_exact(&mut buf)
         .await
-        .map_err(|_| "Unexpected EOF reading request body.")?;
+        .map_err(|_| BodyReadError::BadRequest("Unexpected EOF reading request body."))?;
     Ok(Bytes::from(buf))
 }
 
@@ -1103,6 +1219,17 @@ async fn handle_connection(stream: TcpStream, state: Arc<RelayState>) {
             .await;
             return;
         }
+        Ok(Err(HeadReadError::PayloadTooLarge(msg))) => {
+            write_simple_response(
+                &mut writer,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "text/plain; charset=utf-8",
+                &[],
+                msg.as_bytes(),
+            )
+            .await;
+            return;
+        }
     };
 
     // Gate 1: Reject ANY Origin header (browser CSRF protection).
@@ -1209,20 +1336,22 @@ async fn handle_connection(stream: TcpStream, state: Arc<RelayState>) {
                 .await;
                 return;
             };
-            let req_body = match read_http1_body(&mut reader, &head.headers).await {
-                Ok(b) => b,
-                Err(msg) => {
-                    write_simple_response(
-                        &mut writer,
-                        StatusCode::BAD_REQUEST,
-                        "text/plain; charset=utf-8",
-                        &[],
-                        msg.as_bytes(),
-                    )
-                    .await;
-                    return;
-                }
-            };
+            let req_body =
+                match read_http1_body(&mut reader, &head.headers, state.header_read_timeout).await {
+                    Ok(b) => b,
+                    Err(err) => {
+                        let (status, msg) = err.status_and_message();
+                        write_simple_response(
+                            &mut writer,
+                            status,
+                            "text/plain; charset=utf-8",
+                            &[],
+                            msg.as_bytes(),
+                        )
+                        .await;
+                        return;
+                    }
+                };
             let rpc_val: JsonValue = match serde_json::from_slice(&req_body) {
                 Ok(v) => v,
                 Err(_) => {
@@ -1351,20 +1480,22 @@ async fn handle_connection(stream: TcpStream, state: Arc<RelayState>) {
     };
 
     // Read request body (retained in memory for potential single OAuth 401 retry).
-    let req_body = match read_http1_body(&mut reader, &head.headers).await {
-        Ok(b) => b,
-        Err(msg) => {
-            write_simple_response(
-                &mut writer,
-                StatusCode::BAD_REQUEST,
-                "text/plain; charset=utf-8",
-                &[],
-                msg.as_bytes(),
-            )
-            .await;
-            return;
-        }
-    };
+    let req_body =
+        match read_http1_body(&mut reader, &head.headers, state.header_read_timeout).await {
+            Ok(b) => b,
+            Err(err) => {
+                let (status, msg) = err.status_and_message();
+                write_simple_response(
+                    &mut writer,
+                    status,
+                    "text/plain; charset=utf-8",
+                    &[],
+                    msg.as_bytes(),
+                )
+                .await;
+                return;
+            }
+        };
 
     let Ok(upstream_url) = build_upstream_url(&tool.upstream_url, &subpath, query.as_deref())
     else {
@@ -1385,16 +1516,31 @@ async fn handle_connection(stream: TcpStream, state: Arc<RelayState>) {
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        && let Ok(mut map) = state.mcp_sessions.lock()
     {
-        map.record(McpSessionBinding {
-            session_id: sid.to_string(),
-            upstream_url: upstream_url.clone(),
-            credential_id: tool.credential_id.clone(),
-            tool_handle: tool.tool_handle.clone(),
-            bot_id: grant.bot_id.clone(),
-            last_used_ms: now_epoch_ms(),
-        });
+        let owner_mismatch = match state.mcp_sessions.lock() {
+            Ok(mut map) => map
+                .record_checked(McpSessionBinding {
+                    session_id: sid.to_string(),
+                    upstream_url: upstream_url.clone(),
+                    credential_id: tool.credential_id.clone(),
+                    tool_handle: tool.tool_handle.clone(),
+                    bot_id: grant.bot_id.clone(),
+                    last_used_ms: now_epoch_ms(),
+                })
+                .is_err(),
+            Err(_) => false,
+        };
+        if owner_mismatch {
+            write_simple_response(
+                &mut writer,
+                StatusCode::FORBIDDEN,
+                "application/json",
+                &[],
+                br#"{"error":"session_owner_mismatch"}"#,
+            )
+            .await;
+            return;
+        }
     }
 
     proxy_with_oauth_retry_and_stream(
@@ -1540,7 +1686,7 @@ async fn proxy_with_oauth_retry_and_stream<W: AsyncWriteExt + Unpin>(
         }
     }
 
-    // Track response mcp-session-id in bounded 1,000-entry map.
+    // Track response mcp-session-id in bounded 1,000-entry map (refuse cross-bot overwrite).
     if let Some(sid) = upstream_resp
         .headers()
         .get("mcp-session-id")
@@ -1549,7 +1695,7 @@ async fn proxy_with_oauth_retry_and_stream<W: AsyncWriteExt + Unpin>(
         .filter(|s| !s.is_empty())
         && let Ok(mut map) = state.mcp_sessions.lock()
     {
-        map.record(McpSessionBinding {
+        let _ = map.record_checked(McpSessionBinding {
             session_id: sid.to_string(),
             upstream_url: upstream_url.to_string(),
             credential_id: tool.credential_id.clone(),
@@ -2320,6 +2466,263 @@ mod tests {
             .unwrap();
         assert_eq!(after.status(), reqwest::StatusCode::NOT_FOUND);
         assert!(after.text().await.unwrap().contains("CREDENTIAL_ENDED"));
+
+        relay.shutdown().await;
+        up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn bounded_line_rejects_oversized_header_and_chunked_meta_without_oom() {
+        // 1. Direct unit test: 512 KiB single line without '\n' must abort at budget without consuming the rest.
+        let huge = vec![b'A'; 512 * 1024];
+        let mut cursor = std::io::Cursor::new(huge);
+        let mut reader = BufReader::with_capacity(1024, &mut cursor);
+        let mut budget = 4096usize;
+        let err = read_line_bounded(&mut reader, &mut budget).await;
+        assert!(matches!(err, Err(HeadReadError::PayloadTooLarge(_))));
+        assert!(
+            cursor.position() <= 8192,
+            "must stop immediately at budget, consumed {} bytes",
+            cursor.position()
+        );
+
+        // 2. Live relay TCP tests: oversized request line (no newline), oversized chunk size line,
+        //    oversized chunk trailer, and slow chunked size line timeout.
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = up_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let relay = BotToolRelay::start(BotToolRelayConfig {
+            header_read_timeout: Duration::from_millis(200),
+            ..BotToolRelayConfig::default()
+        })
+        .await
+        .unwrap();
+
+        let mut folders = HashSet::new();
+        folders.insert("bot-oom".to_string());
+        relay
+            .register_tool(RelayToolRegistration {
+                credential_id: "cred-oom".into(),
+                tool_handle: "oom-tool".into(),
+                upstream_url: format!("http://{up_addr}/rpc"),
+                allowed_folders: folders.clone(),
+                auth: RelayToolAuth::None,
+            })
+            .unwrap();
+        relay
+            .register_bot_grant(BotRelayGrant {
+                bot_id: "bot-oom".into(),
+                owner_id: "bot-oom".into(),
+                token: "oom-token".into(),
+                folder: "bot-oom".into(),
+                allowed_folders: folders,
+                allowed_tools: HashSet::new(),
+                allow_host_mcp_servers: false,
+            })
+            .unwrap();
+
+        // 2a. Oversized header without newline -> 413 Payload Too Large.
+        let resp_hdr = {
+            let mut s = TcpStream::connect(relay.addr()).await.unwrap();
+            let oversized_hdr = format!(
+                "GET /tools/oom-tool HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {}",
+                "X".repeat(MAX_REQUEST_HEADER_BYTES + 2048)
+            );
+            let _ = s.write_all(oversized_hdr.as_bytes()).await;
+            let _ = s.flush().await;
+            let mut out = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut out)).await;
+            String::from_utf8_lossy(&out).to_string()
+        };
+        assert!(
+            resp_hdr.starts_with("HTTP/1.1 413 "),
+            "expected 413 for oversized header, got: {resp_hdr}"
+        );
+
+        // 2b. Oversized chunk size line -> 413 Payload Too Large.
+        let resp_chunk_size = {
+            let mut s = TcpStream::connect(relay.addr()).await.unwrap();
+            let req = format!(
+                "POST /tools/oom-tool HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer oom-token\r\nTransfer-Encoding: chunked\r\n\r\n0;ext={}",
+                "Z".repeat(MAX_CHUNK_SIZE_LINE_BYTES + 512)
+            );
+            let _ = s.write_all(req.as_bytes()).await;
+            let _ = s.flush().await;
+            let mut out = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut out)).await;
+            String::from_utf8_lossy(&out).to_string()
+        };
+        assert!(
+            resp_chunk_size.starts_with("HTTP/1.1 413 "),
+            "expected 413 for oversized chunk size line, got: {resp_chunk_size}"
+        );
+
+        // 2c. Oversized chunk trailer -> 413 Payload Too Large.
+        let resp_trailer = {
+            let mut s = TcpStream::connect(relay.addr()).await.unwrap();
+            let req = format!(
+                "POST /tools/oom-tool HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer oom-token\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: {}\r\n\r\n",
+                "T".repeat(MAX_CHUNK_TRAILER_BYTES + 512)
+            );
+            let _ = s.write_all(req.as_bytes()).await;
+            let _ = s.flush().await;
+            let mut out = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut out)).await;
+            String::from_utf8_lossy(&out).to_string()
+        };
+        assert!(
+            resp_trailer.starts_with("HTTP/1.1 413 "),
+            "expected 413 for oversized chunk trailer, got: {resp_trailer}"
+        );
+
+        // 2d. Slow chunked size line without CRLF -> 408 Request Timeout.
+        let resp_chunk_timeout = {
+            let mut s = TcpStream::connect(relay.addr()).await.unwrap();
+            let req = "POST /tools/oom-tool HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer oom-token\r\nTransfer-Encoding: chunked\r\n\r\n4";
+            let _ = s.write_all(req.as_bytes()).await;
+            let _ = s.flush().await;
+            let mut out = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut out)).await;
+            String::from_utf8_lossy(&out).to_string()
+        };
+        assert!(
+            resp_chunk_timeout.starts_with("HTTP/1.1 408 "),
+            "expected 408 for slow chunk size line, got: {resp_chunk_timeout}"
+        );
+
+        relay.shutdown().await;
+        up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_session_id_rejects_cross_bot_hijack_and_preserves_owner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = upstream_hits.clone();
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = up_listener.accept().await {
+                let hits = hits_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nmcp-session-id: sess-victim-1\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let relay = BotToolRelay::start(BotToolRelayConfig::default())
+            .await
+            .unwrap();
+        let mut shared_folders = HashSet::new();
+        shared_folders.insert("folder-a".to_string());
+        shared_folders.insert("folder-b".to_string());
+
+        relay
+            .register_tool(RelayToolRegistration {
+                credential_id: "cred-shared-mcp".into(),
+                tool_handle: "mcp-tool".into(),
+                upstream_url: format!("http://{up_addr}/mcp"),
+                allowed_folders: shared_folders,
+                auth: RelayToolAuth::None,
+            })
+            .unwrap();
+        relay
+            .register_bot_grant(BotRelayGrant {
+                bot_id: "bot-a".into(),
+                owner_id: "bot-a".into(),
+                token: "tok-bot-a".into(),
+                folder: "folder-a".into(),
+                allowed_folders: HashSet::from(["folder-a".to_string()]),
+                allowed_tools: HashSet::new(),
+                allow_host_mcp_servers: false,
+            })
+            .unwrap();
+        relay
+            .register_bot_grant(BotRelayGrant {
+                bot_id: "bot-b".into(),
+                owner_id: "bot-b".into(),
+                token: "tok-bot-b".into(),
+                folder: "folder-b".into(),
+                allowed_folders: HashSet::from(["folder-b".to_string()]),
+                allowed_tools: HashSet::new(),
+                allow_host_mcp_servers: false,
+            })
+            .unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Bot A establishes session `sess-victim-1`.
+        let r_a = client
+            .post(format!("{}/tools/mcp-tool", relay.base_url()))
+            .bearer_auth("tok-bot-a")
+            .header("mcp-session-id", "sess-victim-1")
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_a.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            relay.get_mcp_session("sess-victim-1").unwrap().bot_id,
+            "bot-a"
+        );
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Bot B tries to reuse/hijack Bot A's `mcp-session-id` -> MUST get 403 Forbidden
+        //    and MUST NOT overwrite session owner or reach upstream!
+        let r_b = client
+            .post(format!("{}/tools/mcp-tool", relay.base_url()))
+            .bearer_auth("tok-bot-b")
+            .header("mcp-session-id", "sess-victim-1")
+            .body(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_b.status(), reqwest::StatusCode::FORBIDDEN);
+        let body_b = r_b.text().await.unwrap();
+        assert!(body_b.contains("session_owner_mismatch"));
+        assert_eq!(
+            relay.get_mcp_session("sess-victim-1").unwrap().bot_id,
+            "bot-a",
+            "existing mcp-session-id binding must not be overwritten by another bot"
+        );
+        assert_eq!(
+            upstream_hits.load(Ordering::SeqCst),
+            1,
+            "hijack attempt must be blocked before contacting upstream"
+        );
+
+        // 3. Bot A can still reuse its own session cleanly.
+        let r_a2 = client
+            .post(format!("{}/tools/mcp-tool", relay.base_url()))
+            .bearer_auth("tok-bot-a")
+            .header("mcp-session-id", "sess-victim-1")
+            .body(r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_a2.status(), reqwest::StatusCode::OK);
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
 
         relay.shutdown().await;
         up_task.abort();

@@ -2,7 +2,7 @@
 
 - **文档日期**：2026-12-04
 - **目标版本基线**：`gpui-telegram`（Fabushi `v2.2.6` → 统一 Harness 架构里程碑）
-- **状态**：待审核（方案已基于全仓源码实证调研完成，待确认后分阶段执行）
+- **状态**：已实施落地并推送（M1–M6 代码与护栏全线落盘；M1–M3 全部核心/安全/融合自动化测试全绿；按用户指令停组收口并推送阶段成果）
 - **核心原则**：KISS 简洁至上、单一真实内核（Single Source of Truth）、零账本破坏、P0 安全清零、全自动回归验证
 
 ---
@@ -181,6 +181,57 @@
 
 ---
 
-## 8. 待用户审核确认
+## 8. 实施交付汇总与自动化测试实证（2026-12-05）
 
-请审核以上统一架构设计、P0 安全清零清单与 M1–M6 分阶段执行计划。确认通过（或提出修改意见）后，我将立即按 **M1 → M2 → M3 → M4 → M5 → M6** 编排 Swarm 团队分波次并行开发、独立 Verifier 审查并全自动跑通测试验证。
+### 8.1 已交付核心资产
+1. **Layer 0 底座升级与解耦**：
+   - 演进 `crates/browser-policy`（统一 SSRF/OriginPolicy/ProtectedPage/Sandbox 策略），保持零 `{ workspace = true }` 兼容独立 `apps/browser-engine`；
+   - 正式将孤岛 crate `crates/opencode_core` 接入 `crates/fabushi_harness`（状态机/排队/流式原语）；
+   - 新建零 GPUI 依赖的 `crates/fabushi_ui_specs`（41 个 `.rs` 文件，最大 783 行，`#![forbid(unsafe_code)]`），**彻底斩断 `gpui_telegram_cli` 对 `gpui_telegram_desktop` 与 `gpui` 的反向编译依赖**（`cargo tree -p gpui_telegram_cli` 0 命中）。
+2. **Layer 1 唯一统一内核 `crates/fabushi_harness` + 加固 `crates/bot-browser`**：
+   - 新建 `crates/fabushi_harness`（25 个 `.rs` 文件、11,169 行、最大单文件 771 行 ≤ 800 行、0 `#![allow(dead_code|unused)]`）：完整落地 `brand`、`security/{approval,capability,policy,sandbox}`、`tools/catalog`（两级渐进式 BM25 工具发现）、`mcp/{registry,stdio_pool,tool_relay}`、`skills`、`memory`（3-Tier + FTS5/CJK + 14 天 Re-Add Guard）、`scheduler`（`Notify` 定时轮 + OS 原生 `notify` 文件监听 + V2 持久化 lease 恢复）、`storage`（WAL + `0600` + `PRAGMA user_version` + 原子幂等）、`vault`（原生 OS `keyring` + 双读旧 Service ID）、`workspace`（仓库锁 + `prune->list->add`）、`engine`（`FabushiAgentEngine` + DAG/Mailbox/Generation Fencing）；
+   - 加固 `crates/bot-browser`：DNS 解析后逐 IP 校验、`click`/`go_back`/`go_forward`/`CdpBridge::navigate` 落点 Origin Policy 复检、`inspect_true_origin_internal` 严格 Fail-Closed 与协议层核验、`observer.rs` 迁出网页主世界至隔离世界并补齐宿主 CDP 事件缓冲、128-bit 随机 nonce 不可信数据围栏、QR 跳转 OAuth 参数脱敏、Click 协助 TOCTOU 复检与 `cards` TTL 上限清理。
+3. **Layer 2 方案 A 薄适配融合 & P0 漏洞清零（SEC-01 ~ SEC-08）**：
+   - `gpui_telegram_agent` (Hermes)：清零子代理提权/取消断链/超时、`ApproveOnce` 永久化、SSRF、终端 OOM/孤儿进程/透传真实 `HOME`、非原子写盘/ReDoS；接入 `FabushiToolCatalog` 两级渐进工具发现（含回合内动态刷新与场景直连）、修复上下文压缩 5 处缺陷与 Skills 索引预算、清零 5 个假多模态工具静默 `ok` 回退、补齐 `PRAGMA user_version` 迁移；
+   - `openbot_runtime` & `gpui_telegram_coding`：封堵 `save_mcp_server` RCE 及全部 9 类工具入参信任绕过漏洞；彻底清除 `synthesize_turn_answer`、`encode_minimal_png` 32×24 假灰图、9 字符串假 JS、伪造 Token 与 `workflows`/`routines` 假成功，真桥接 `bot-browser` 与增量 SSE 流式 + `SafeHttpPolicy`；修复 `coding` 的 `AllowSession` 外壳/解释器首词放行、`AutoEdit`/ACP 权限传递、全链路超时、`spawn_blocking`、`worktree.rs` `prune->list->add` 顺序与锁、`libc::killpg` 进程组清理与启动崩溃恢复；
+   - `orca_bots` & `orca_ide`：接入原生 OS Keyring（移除生产 `InMemoryKeyringProvider` 静默回退）、修复 `execute_idempotent` TOCTOU、真流式有界 `read_line_bounded`、跨 bot `mcp-session-id` 隔离、`SharedMcpPool` 握手与 `stderr` 环形诊断；替换为真 Git Worktree、清零硬编码假 AX 节点 `default_app_ax_nodes` 与假浏览器 `browser.snapshot`、桥接 `FabushiHarnessWorkerExecutor`。
+4. **Layer 3 三端接入面统一与品牌归一 & M6 工程治理**：
+   - `gpui_telegram_proto` & `gpui_telegram_server`：新增 `fabushi_harness_contracts` 与 `FabushiHarnessService` 收口 `AppState`，统一 `/api/v1/fabushi/*` 规范路由，旧前缀 `/api/v1/{hermes,orca,magpie}/*` 挂接 `Deprecation` 兼容头，清除 `ServerTidyUpDraftProvider` 抄旧文假实现；
+   - `gpui_telegram_cli`：彻底解耦 Desktop，统一 `fabushi agent/workspace/workflow/serve` 品牌命令树与 `FABUSHI_*` 环境变量（保留薄兼容别名）；
+   - `gpui_telegram_desktop`：收敛单一 `FabushiLocalHarness` 挂载于 `AppShell`，统一 UI 入口与全面清洗 90+ 处对外旧代号泄露，100% 守住 R3 与 R5 全部 9 个 `pub const`；
+   - 补全根目录 `AGENTS.md`（11,260 字节），落地零依赖门禁脚本 `scripts/check_fabushi_harness_guardrails.py`。
+
+### 8.2 自动化测试与门禁验收实录
+| 模块 / 门禁 | 执行命令 | 实测结果 |
+|---|---|---|
+| **`fabushi_harness`** | `cargo test -p fabushi_harness --offline` | **54 passed; 0 failed**（0 warning） |
+| **`bot-browser`** | `cargo test -p bot-browser --offline` | **132 passed; 0 failed**（0 warning） |
+| **`gpui_telegram_agent`** | `cargo test -p gpui_telegram_agent --lib / browser_subagent_e2e_tests / hermes_engine_tests --offline` | **198 passed; 0 failed**（168 + 18 + 12） |
+| **`orca_core` / `orca_bots` / `orca_ide`** | `cargo test -p orca_core -p orca_bots -p orca_ide --offline -- --test-threads=1` | **239 passed; 0 failed**（139 + 46 + 54，0 warning） |
+| **`openbot_runtime`** | `cargo test -p openbot_runtime --offline -- --test-threads=2` | **86 passed; 0 failed**（36 lib + 6 M3 + 13 M3-int + 22 M4 + 9 SEC-03，0 warning） |
+| **`gpui_telegram_coding`** | `cargo test -p gpui_telegram_coding --offline` | **35 passed; 0 failed**（0 warning） |
+| **`fabushi_ui_specs`** | `cargo test -p fabushi_ui_specs --offline` | **9 passed; 0 failed**（0 warning） |
+| **三端 + Proto 全量编译检查** | `CARGO_BUILD_JOBS=4 cargo check -p gpui_telegram_cli -p gpui_telegram_proto -p gpui_telegram_server -p gpui_telegram_desktop --offline` | **PASS（exit 0，0 error）** |
+| **CLI 依赖树隔离验证** | `cargo tree -p gpui_telegram_cli --offline \| grep -E "gpui_telegram_desktop\|^.*gpui v"` | **0 命中（彻底解耦）** |
+| **OpenCode 护栏** | `python3 scripts/check_opencode_guardrails.py` | **6/6 PASS**（3,250 文件全绿） |
+| **Fabushi Harness 护栏** | `python3 scripts/check_fabushi_harness_guardrails.py` (+ `--self-test`) | **7/7 strict PASS** + **8/8 self-test PASS** |
+| **Ledger 闭环校验** | `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo` | **Gate 1–6.6 100% PASS**（Gate 6.7 代码符号 0 违规，仅缺本地未打包 `dist/GPUI Telegram.app`） |
+
+---
+
+## 9. 实施过程遇到的问题与解决方案复盘
+
+1. **多进程并发争抢共享 `target/` 构建锁与 macOS 内存颠簸**：
+   - **现象**：M1 初期多个并行作者同时启动未限并发的 `cargo test`，与本机外部会话同时编译巨型依赖 `mahayana_host_runtime`（1,310 文件），导致 macOS 进入深度 swap 颠簸（`U+` 状态），后续 `orca_*`、`openbot_runtime` 等轻量包被迫排队等待 30+ 分钟。
+   - **解决**：确立“**并行写代码、严格单构建令牌自底向上串行跑 `cargo test`（强制 `CARGO_BUILD_JOBS=4 --offline`）**”的 Swarm 调度协议，并写入根目录 `AGENTS.md`；切回单令牌后单包验证速度恢复至 5~15 秒。
+2. **宿主机磁盘 100% 写满（`No space left on device`）阻塞编译与 Shell 注入**：
+   - **现象**：反复改动 `Cargo.toml` / `Cargo.lock` 导致 `target/debug/deps/` 中堆积了 5 代陈旧重复哈希的 `.rlib`/`.rmeta`（单 `libmahayana_host_runtime` 5 份占 1.5 GB），`clean_build_garbage.py` 默认保留全部 `.rlib`/`.rmeta` 未回收多代旧哈希，致使磁盘剩余仅 704 MiB。
+   - **解决**：锁定根 `Cargo.toml` 不再频繁增改成员；编写无损去重回收策略（按 `(crate_name, ext)` 仅保留最新 mtime 一份哈希缓存、清理 4,100+ 份废弃历史重复哈希），瞬间无损释放 ~7 GiB 空间且保留最新编译缓存不重编。
+3. **工作区并发未提交改动衔接（`Browser Subagent Framework`）**：
+   - **现象**：启动 M1 前发现工作区已存在新的未提交浏览器子代理改动（`bot-browser/src/{host_facts,sandbox}.rs`、`browser-policy/src/{origin_policy,sandbox}.rs`、`hermes/browser_subagent.rs`）。
+   - **解决**：放弃从 HEAD 隔离克隆以免覆盖/冲突，改为共享工作区严格零重叠目录所有权并行开发，先派 `guardrail-auditor` 做逐行差额审计精准定位残留的 9 项缺口，再针对性派 `m1-sec-browser` 增量补齐，实现 100% 保留叠加且 `bot-browser` 132/132 全绿。
+4. **上游/下游跨 Crate 契约演进与测试夹具对齐**：
+   - **现象**：`openbot_runtime` 移除 `synthesize_turn_answer` 假回答、`browser_service` 假灰图并收紧非 `user_initiated` 权限后，部分依赖旧占位回退的测试夹具与 `hermes` 渐进工具发现下的 `computer_use` 首轮直连用例出现预期变化。
+   - **解决**：在生产路径坚持 fail-closed 与真实执行绝不妥协的前提下，为 `openbot_runtime` 抽取显式 `ProviderBackend` / `BrowserBackendBridge` / `WorkflowNodeExecutor` 测试可注入边界；在 `hermes` 中通过 `DirectScene { scene: "computer_use" }` 按需场景提升兼顾 Tier-1 精简预算与首轮直连效率。
+5. **待后续跟进项（因用户指令提前停组推送）**：
+   - M1–M3 全部 753 项核心单元测试与 `fabushi_ui_specs` 9 项单测已全部跑通；M4 CLI/Server 与 M5 Desktop 的完整集成测试套件（`gpui_telegram_cli`、`gpui_telegram_server`、`gpui_telegram_desktop` 含 E2E）可在下一轮空闲时段按串行令牌补跑全量 `cargo test`。

@@ -16,6 +16,7 @@ pub mod expr;
 pub mod model;
 mod ops;
 pub mod runtime;
+pub mod scheduler_bridge;
 
 #[cfg(test)]
 mod chaos_tests;
@@ -40,3 +41,4 @@ pub use runtime::{
     AiStepOutcome, DurableWorkflowEngine, WorkflowAiDriver, WorkflowEngineError,
     WorkflowHttpClient, WorkflowSecretResolver,
 };
+pub use scheduler_bridge::{ScheduledWorkflowPayload, WorkflowSchedulerAdapter};

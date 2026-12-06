@@ -150,6 +150,23 @@ pub enum RunOp {
     Sleep {
         duration_ms: u64,
     },
+    /// Direct zero-token execution of a local Python / Shell / binary script inside
+    /// `fabushi_harness::security::sandbox::SupervisedChild` (0 LLM tokens).
+    ShellScript {
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        allow_workspace_write: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_key: Option<String>,
+    },
     /// Durable external event wait (e.g., webhook callback or Telegram button press).
     WaitEvent {
         event_key: String,
@@ -288,4 +305,55 @@ pub struct WorkflowRunReport {
     pub resume_after_ms: Option<i64>,
     pub error: Option<String>,
     pub self_heal_proposal: Option<SelfHealPatchProposal>,
+}
+
+impl DurableWorkflow {
+    /// Convenience builder creating a 2-node zero-token workflow (`Trigger -> Run(ShellScript)`)
+    /// for running a local Python/Shell script directly without invoking any LLM.
+    pub fn single_script(
+        workflow_id: impl Into<String>,
+        name: impl Into<String>,
+        source: impl Into<String>,
+        program: impl Into<String>,
+        args: Vec<String>,
+        cwd: Option<String>,
+        env: BTreeMap<String, String>,
+        timeout_secs: Option<u64>,
+    ) -> Self {
+        let name_str = name.into();
+        Self {
+            workflow_id: workflow_id.into(),
+            name: name_str.clone(),
+            version: 1,
+            description: format!("Zero-token script workflow: {name_str}"),
+            nodes: vec![
+                FlowNode {
+                    id: "trigger".to_string(),
+                    title: "Trigger".to_string(),
+                    kind: FlowNodeKind::Trigger {
+                        source: source.into(),
+                    },
+                    when: None,
+                },
+                FlowNode {
+                    id: "run_script".to_string(),
+                    title: name_str,
+                    kind: FlowNodeKind::Run {
+                        ops: vec![RunOp::ShellScript {
+                            program: program.into(),
+                            args,
+                            cwd,
+                            env,
+                            timeout_secs,
+                            allow_workspace_write: true,
+                            output_key: Some("script".to_string()),
+                        }],
+                        max_loop_items: 64,
+                    },
+                    when: None,
+                },
+            ],
+            self_heal: SelfHealPolicy::default(),
+        }
+    }
 }

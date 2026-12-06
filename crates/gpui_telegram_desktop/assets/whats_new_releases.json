@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.6.0",
+    "date": "2026-12-06",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.6.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面完成自托管即时通讯（IM）全功能 Rust 融合与零外部官方服务依赖净化：覆盖 2FA/手机 OTP/扫码配对/WebAuthn Passkeys 认证、论坛话题、广播频道与关联讨论组、20 项群管权限与 18 项限制/慢速模式/邀请审批/管理日志、定时消息、拼图相册、投票测验、待办清单、8 语言自托管翻译、即时预览、跨平台音视频/画中画/全局音频条/断点下载、真实 WebRTC 1:1 与群组 SFU 通话（自托管 TURN）、Stories 与可分享文件夹。",
+            "全面升级人类与 Bot 一等公民平权体验：自托管完整 Bot API 与 Bot WebSocket 网关、真实回调按钮、`ReplyKeyboardMarkup`/`ForceReply`、`/` 命令菜单、实时 `@bot` 内联选择器、Bot 开发者管理控制台、沙箱 HTML 卡片与流式草稿。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "完成全栈白盒安全与端到端加密（E2EE）深度加固：全量封堵多租户 SSRF（OAuth/well-known/模型凭证同步/轮次执行）、宿主机凭证回退与工作树路径逃逸、未鉴权 Webhook 注入与计费 API Key 越权；桌面端与服务端全面封堵私密聊天/加密群明文编辑、发送、草稿与销毁后残留路径，启用本地 E2EE 缓存 AEAD 静态加密与严格 `NoForwards` 防护。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Completed full self-hosted Rust IM parity with zero external third-party messaging backend dependencies: 2FA/Phone OTP/Device QR Pairing/WebAuthn Passkeys auth, Forum Topics, Broadcast Channels & linked discussions, 20 admin/18 restriction flags, slow mode, invite approvals, admin log, scheduled messages, mosaic albums, polls/quizzes, checklists, self-hosted 8-language translation, Instant View, cross-platform video/PiP/global audio bar/resumable downloads, live WebRTC 1:1 & Group SFU calls (self-hosted TURN), Stories, and shareable folders.",
+            "Completed first-class human & bot parity: full self-hosted Bot API and Bot WebSocket gateway, live callback buttons, `ReplyKeyboardMarkup`/`ForceReply`, `/` command menus, live `@bot` inline picker, Bot Developer Console, sandboxed HTML widgets, and streaming bot drafts."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Completed comprehensive white-box security and E2EE confidentiality hardening: closed multi-tenant SSRF vectors across OAuth/well-known/provider-credential sync and turn execution, blocked host credential fallbacks and confined git worktree escapes, enforced webhook ingest and billing API-key authorization, closed all desktop and server E2EE cleartext edit/send/draft/post-destroy paths with AEAD-at-rest local cache encryption, and tightened `NoForwards` protection."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.5.0",
     "date": "2026-12-06",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.5.0",

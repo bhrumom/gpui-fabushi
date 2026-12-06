@@ -158,6 +158,7 @@ pub const TELEGRAM_WEBVIEW_PROXY_BOOT_JS: &str = r#"
       var d = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
       if (!d || typeof d !== 'object') return;
       if (d.type && String(d.type).indexOf('gpui_webmcp_') === 0) return;
+      if (d.direction === 'host_to_app') return;
       if (d.type === 'telegram_web_app_event' && hasTgAppFrame()) return;
       if (d.eventType) {
         postBridgeEvent(d.eventType, d.eventData);
@@ -4216,6 +4217,7 @@ pub struct EmbeddedWkWebView {
     parent_ns_view: *mut Object,
     webview: *mut Object,
     loaded_url: String,
+    is_miniapp: bool,
     is_hidden: bool,
     last_frame: Option<(f64, f64, f64, f64)>,
     last_zoom: Option<f64>,
@@ -4655,6 +4657,7 @@ impl EmbeddedWkWebView {
                     parent_ns_view,
                     webview,
                     loaded_url: String::new(),
+                    is_miniapp: config.inject_telegram_proxy,
                     is_hidden: true,
                     last_frame: None,
                     last_zoom: None,
@@ -4702,7 +4705,7 @@ impl EmbeddedWkWebView {
         }
     }
 
-    pub fn load_url(&mut self, url: &str) {
+    fn load_url_internal(&mut self, url: &str, force_reload: bool) {
         let trimmed = url.trim();
         if trimmed.is_empty() || self.webview.is_null() {
             return;
@@ -4721,19 +4724,57 @@ impl EmbeddedWkWebView {
         };
         *self.shared.pinned_fapp_id.write() = next_pinned;
         unsafe {
+            let cur_ns_url: *mut Object = msg_send![self.webview, URL];
+            let cur_live_url = nsurl_to_rust(cur_ns_url);
+            let same_doc_fragment = self.is_miniapp
+                && !cur_live_url.is_empty()
+                && super::bot_attach_web_view::is_same_document_fragment_change(
+                    &cur_live_url,
+                    trimmed,
+                );
+            if same_doc_fragment {
+                if let Ok(url_lit) = serde_json::to_string(trimmed) {
+                    let js = format!(
+                        "(function(){{try{{window.location.replace({url_lit});window.location.reload();}}catch(_){{}}}})();"
+                    );
+                    self.evaluate_js(&js);
+                    self.loaded_url = trimmed.to_string();
+                    *self.shared.current_url.write() = trimmed.to_string();
+                    return;
+                }
+            }
             let ns_url_str = alloc_nsstring(trimmed);
             let ns_url: *mut Object = msg_send![class!(NSURL), URLWithString: ns_url_str];
             let _: () = msg_send![ns_url_str, release];
             if ns_url.is_null() {
                 return;
             }
-            let req: *mut Object = msg_send![class!(NSURLRequest), requestWithURL: ns_url];
+            let req: *mut Object = if force_reload {
+                let cache_policy: usize = 1; // NSURLRequestReloadIgnoringLocalCacheData
+                let timeout: f64 = 60.0;
+                msg_send![
+                    class!(NSURLRequest),
+                    requestWithURL: ns_url
+                    cachePolicy: cache_policy
+                    timeoutInterval: timeout
+                ]
+            } else {
+                msg_send![class!(NSURLRequest), requestWithURL: ns_url]
+            };
             if !req.is_null() {
                 let _: *mut Object = msg_send![self.webview, loadRequest: req];
                 self.loaded_url = trimmed.to_string();
                 *self.shared.current_url.write() = trimmed.to_string();
             }
         }
+    }
+
+    pub fn load_url(&mut self, url: &str) {
+        self.load_url_internal(url, false);
+    }
+
+    pub fn load_url_force(&mut self, url: &str) {
+        self.load_url_internal(url, true);
     }
 
     pub fn load_url_if_changed(&mut self, url: &str) {
@@ -5015,8 +5056,29 @@ impl EmbeddedWkWebView {
             self.set_hidden(true);
             return;
         }
+        let was_hidden_or_parked = self.is_hidden
+            || self.last_frame == Some((0.0, 0.0, 1.0, 1.0))
+            || self.shared.ignore_hit_test.load(Ordering::Acquire);
         self.shared.ignore_hit_test.store(false, Ordering::Release);
         unsafe {
+            if self.is_miniapp && was_hidden_or_parked {
+                let subviews: *mut Object = msg_send![self.parent_ns_view, subviews];
+                let is_topmost = if !subviews.is_null() {
+                    let last: *mut Object = msg_send![subviews, lastObject];
+                    last == self.webview
+                } else {
+                    true
+                };
+                if !is_topmost {
+                    let above: isize = 1; // NSWindowAbove
+                    let _: () = msg_send![
+                        self.parent_ns_view,
+                        addSubview: self.webview
+                        positioned: above
+                        relativeTo: ptr::null_mut::<Object>()
+                    ];
+                }
+            }
             let parent_bounds: CgRect = msg_send![self.parent_ns_view, bounds];
             let x = parent_bounds.origin.x + f64::from(f32::from(bounds.origin.x));
             let y = (parent_bounds.origin.y + parent_bounds.size.height
@@ -5024,7 +5086,8 @@ impl EmbeddedWkWebView {
                 - h)
                 .max(0.0);
             let next_tuple = (x, y, w, h);
-            if self.last_frame != Some(next_tuple) {
+            let frame_changed = self.last_frame != Some(next_tuple);
+            if frame_changed {
                 let rect = CgRect {
                     origin: CgPoint { x, y },
                     size: CgSize {
@@ -5037,6 +5100,10 @@ impl EmbeddedWkWebView {
             }
             let alpha: f64 = 1.0;
             let _: () = msg_send![self.webview, setAlphaValue: alpha];
+            if frame_changed || was_hidden_or_parked {
+                let _: () = msg_send![self.webview, setNeedsLayout: YES];
+                let _: () = msg_send![self.webview, setNeedsDisplay: YES];
+            }
         }
         self.set_hidden(false);
     }
@@ -5305,6 +5372,18 @@ impl MacOsWkWebView {
         self.inner.reload();
     }
 
+    /// Forces a cache-bypassing reload of `url` (handling both initial provisional load failures
+    /// where `WKWebView.URL` is `nil` and same-document `#tgWebAppData` fragment refreshes).
+    pub fn reload_or_load_url(&mut self, url: &str) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            self.inner.reload();
+            return;
+        }
+        self.inner.load_url_force(trimmed);
+        self.legacy_loaded_url = trimmed.to_string();
+    }
+
     pub fn is_hidden(&self) -> bool {
         self.inner.is_hidden()
     }
@@ -5366,6 +5445,11 @@ impl MacOsWkWebView {
 
     pub fn evaluate_js(&self, js: &str) {
         self.inner.evaluate_js(js);
+    }
+
+    /// Drains all `WkWebViewEvent` entries (including `BridgeMessage` and `NavigationFailed`).
+    pub fn drain_miniapp_events(&self) -> Vec<WkWebViewEvent> {
+        self.inner.drain_webview_events()
     }
 
     pub fn drain_events(&self) -> Vec<(String, String)> {

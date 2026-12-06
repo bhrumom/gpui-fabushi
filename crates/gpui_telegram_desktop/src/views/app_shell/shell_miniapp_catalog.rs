@@ -1898,6 +1898,9 @@ impl AppShell {
             w.is_floating_pip = false;
             w.menu_open = false;
             w.confirm_close_open = false;
+            if w.last_load_error.is_some() {
+                w.reload_webview();
+            }
             for cmd in queued_cmds.drain(..) {
                 w.dispatch_webmcp_command(cmd);
             }

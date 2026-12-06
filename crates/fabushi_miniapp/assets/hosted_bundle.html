@@ -47,7 +47,7 @@
 </head>
 <body>
 <div id="app">
-  <canvas id="scene"></canvas><div id="hud"></div><nav id="tabs"></nav><div id="sheet"></div><div id="toast"></div>
+  <canvas id="scene"></canvas><div id="hud"><div id="boot-loader" style="pointer-events:auto;margin:auto;text-align:center;padding:18px 20px;border-radius:16px;background:rgba(16,20,30,.92);border:1px solid rgba(255,255,255,.12);color:#E2E8F0;font-size:13px;max-width:280px">正在启动全球法布施...</div></div><nav id="tabs"></nav><div id="sheet"></div><div id="toast"></div>
   <input id="file-picker" type="file" style="display:none" />
 </div>
 <script>
@@ -65,15 +65,6 @@
     !!window.__FABUSHI_APP_ASSETS__ ||
     typeof window.__FABUSHI_ASSET_URL__ === 'function';
 
-  // Dynamically load Telegram WebApp shim ONLY in online hosted mode when not already injected
-  if (!isOfflineFappMode() && !(window.Telegram && window.Telegram.WebApp)) {
-    const s = document.createElement('script');
-    s.src = '/js/telegram-web-app.js';
-    s.async = false;
-    s.onerror = () => {};
-    document.head.appendChild(s);
-  }
-
   const getTg = () => (window.Telegram && window.Telegram.WebApp) || null;
   const tgInit = () => {
     const tg = getTg();
@@ -81,10 +72,23 @@
       try { tg.ready(); tg.expand(); tg.setHeaderColor('#0B0E14'); tg.setBackgroundColor('#0B0E14'); } catch (_) {}
     }
   };
+  // Dynamically load Telegram WebApp shim ONLY in online hosted mode when not already injected
+  if (!isOfflineFappMode() && !(window.Telegram && window.Telegram.WebApp)) {
+    const s = document.createElement('script');
+    s.src = '/js/telegram-web-app.js';
+    s.async = false;
+    s.onload = () => tgInit();
+    s.onerror = () => {};
+    document.head.appendChild(s);
+  }
   tgInit();
 
-  const _q = new URLSearchParams(window.location.search), _h = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
-  const getInitData = () => (getTg() && getTg().initData) || window.__TG_INIT_DATA__ || _h.get('tgWebAppData') || _q.get('tgWebAppData') || _h.get('init_data') || _q.get('init_data') || '';
+  const getInitData = () => {
+    const q = new URLSearchParams(window.location.search);
+    const h = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
+    return (getTg() && getTg().initData) || window.__TG_INIT_DATA__ || h.get('tgWebAppData') || q.get('tgWebAppData') || h.get('init_data') || q.get('init_data') || '';
+  };
+  let lastInitData = getInitData();
 
   // --- Canonical `fabushi.host.v1` JSON-RPC Bridge Client ---
   function createFabushiHostBridge() {
@@ -1028,6 +1032,16 @@
     throw lastErr || new Error('无法加载 fabushi_miniapp.wasm');
   }
 
+  function safeCanvasWidth() { return canvas.clientWidth > 16 ? canvas.clientWidth : 420; }
+  function safeCanvasHeight() { return canvas.clientHeight > 16 ? canvas.clientHeight : 780; }
+  window.addEventListener('hashchange', () => {
+    const nextInit = getInitData();
+    if (nextInit && nextInit !== lastInitData && wasm) {
+      lastInitData = nextInit;
+      runEffects([{ kind: 'http', method: 'GET', url: '/api/v1/fabushi-miniapp/bootstrap', response_type: 'bootstrap' }]);
+    }
+  });
+
   async function boot() {
     await hostBridge.negotiate();
     if (hostBridge.isAvailable()) {
@@ -1039,7 +1053,7 @@
     const mod = await WebAssembly.instantiate(buf, {});
     wasm = mod.instance.exports;
     const tab = new URLSearchParams(window.location.search).get('tab');
-    let res = readResult(wasm.fabushi_wasm_init(Date.now(), -new Date().getTimezoneOffset(), canvas.clientWidth || 420, canvas.clientHeight || 780));
+    let res = readResult(wasm.fabushi_wasm_init(Date.now(), -new Date().getTimezoneOffset(), safeCanvasWidth(), safeCanvasHeight()));
     if (tab) res = callStr('fabushi_wasm_set_initial_tab', tab);
     applyResult(res);
     resolveBootReady();
@@ -1048,7 +1062,7 @@
       if (now - lastTick >= 33) {
         const dt = now - lastTick;
         lastTick = now;
-        applyResult(readResult(wasm.fabushi_wasm_tick(dt, Date.now(), canvas.clientWidth || 420, canvas.clientHeight || 780)));
+        applyResult(readResult(wasm.fabushi_wasm_tick(dt, Date.now(), safeCanvasWidth(), safeCanvasHeight())));
       }
       requestAnimationFrame(frame);
     };
@@ -1060,6 +1074,15 @@
     resolveBootReady();
     toastEl.textContent = 'WASM 加载失败: ' + bootError;
     toastEl.style.display = 'block';
+    const loader = document.getElementById('boot-loader');
+    if (loader) {
+      loader.innerHTML = '';
+      loader.append(
+        h('div', { style: 'font-weight:700;color:#F87171;margin-bottom:6px', text: '全球法布施加载失败' }),
+        h('div', { style: 'font-size:12px;opacity:.85;margin-bottom:10px', text: bootError }),
+        h('button', { class: 'btn btn-gold', text: '重新加载', onClick: () => window.location.reload() })
+      );
+    }
     if (navigator.modelContext && typeof navigator.modelContext.reportStatus === 'function') {
       navigator.modelContext.reportStatus(snapshotSummary());
     }

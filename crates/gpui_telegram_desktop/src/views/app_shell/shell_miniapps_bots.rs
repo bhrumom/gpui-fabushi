@@ -1587,7 +1587,28 @@ impl AppShell {
                     }
                 }
                 BotWebViewPendingAction::WebMcpResponseReady(resp) => {
+                    if let Some(ref mut ps) = self.miniapps.floating_pip_status {
+                        ps.active_tool = None;
+                        if let Some(ref err) = resp.error {
+                            let clean = err.trim();
+                            if !clean.is_empty() {
+                                ps.status_text = format!("操作提示: {clean}");
+                            }
+                        } else if let Some(st) = resp
+                            .state_summary
+                            .as_ref()
+                            .and_then(|v| v.get("status_text"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            ps.status_text = st.to_string();
+                        } else if resp.ok {
+                            ps.status_text = "AI 操作已完成，等待下一步指令".to_string();
+                        }
+                    }
                     self.client.send_webmcp_result(resp);
+                    cx.notify();
                 }
                 BotWebViewPendingAction::FappShellAction(action) => {
                     self.handle_fapp_shell_action(action, cx);

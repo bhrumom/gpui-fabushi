@@ -4333,9 +4333,22 @@ const TELEGRAM_WEB_APP_JS: &str = r#"(function () {
 
   function postToHost(eventType, eventData) {
     var payload = eventData === undefined ? {} : eventData;
+    var payloadJson = typeof payload === 'string' ? payload : JSON.stringify(payload);
     try {
       if (window.TelegramWebviewProxy && typeof window.TelegramWebviewProxy.postEvent === 'function') {
-        window.TelegramWebviewProxy.postEvent(eventType, JSON.stringify(payload));
+        window.TelegramWebviewProxy.postEvent(eventType, payloadJson);
+        return;
+      }
+    } catch (_) {}
+    try {
+      if (
+        window.webkit &&
+        window.webkit.messageHandlers &&
+        window.webkit.messageHandlers.telegramWebviewProxy &&
+        typeof window.webkit.messageHandlers.telegramWebviewProxy.postMessage === 'function'
+      ) {
+        window.webkit.messageHandlers.telegramWebviewProxy.postMessage({ eventType: eventType, eventData: payloadJson });
+        return;
       }
     } catch (_) {}
     try {
@@ -4346,6 +4359,7 @@ const TELEGRAM_WEB_APP_JS: &str = r#"(function () {
         typeof window.webkit.messageHandlers.TelegramWebviewProxy.postMessage === 'function'
       ) {
         window.webkit.messageHandlers.TelegramWebviewProxy.postMessage({ eventType: eventType, eventData: payload });
+        return;
       }
     } catch (_) {}
     try {
@@ -4364,34 +4378,49 @@ const TELEGRAM_WEB_APP_JS: &str = r#"(function () {
     for (var i = 0; i < list.length; i++) { try { list[i](eventData); } catch (_) {} }
   }
 
+  function handleHostEvent(eventType, rawEventData) {
+    if (!eventType) return;
+    var eventData = rawEventData;
+    if (typeof eventData === 'string') {
+      try { eventData = JSON.parse(eventData); } catch (_) {}
+    }
+    if (eventType === 'main_button_pressed') {
+      mainButton._fireClick();
+    } else if (eventType === 'secondary_button_pressed') {
+      secondaryButton._fireClick();
+    } else if (eventType === 'back_button_pressed') {
+      backButton._fireClick();
+    } else if (eventType === 'settings_button_pressed') {
+      settingsButton._fireClick();
+    } else if (eventType === 'write_access_requested') {
+      var allowed = !!(eventData && eventData.status === 'allowed');
+      if (allowed && webApp.initDataUnsafe && webApp.initDataUnsafe.user) {
+        webApp.initDataUnsafe.user.allows_write_to_pm = true;
+      }
+      while (pendingWriteCallbacks.length) {
+        var cb = pendingWriteCallbacks.shift();
+        try { cb(allowed); } catch (_) {}
+      }
+    } else if (eventType === 'popup_closed') {
+      while (pendingPopupCallbacks.length) {
+        var pcb = pendingPopupCallbacks.shift();
+        try { pcb(eventData ? eventData.button_id : null); } catch (_) {}
+      }
+    } else if (eventType === 'theme_changed' && eventData && eventData.theme_params && typeof eventData.theme_params === 'object') {
+      webApp.themeParams = Object.assign({}, webApp.themeParams || {}, eventData.theme_params);
+    }
+    emitEvent(eventType, eventData);
+  }
+
   window.addEventListener('message', function (ev) {
     var data = ev && ev.data;
+    if (typeof data === 'string') {
+      try { data = JSON.parse(data); } catch (_) { return; }
+    }
     if (!data || typeof data !== 'object') return;
+    if (data.type === 'telegram_web_app_event') return;
     if (data.eventType) {
-      if (data.eventType === 'main_button_pressed') {
-        mainButton._fireClick();
-      } else if (data.eventType === 'secondary_button_pressed') {
-        secondaryButton._fireClick();
-      } else if (data.eventType === 'back_button_pressed') {
-        backButton._fireClick();
-      } else if (data.eventType === 'settings_button_pressed') {
-        settingsButton._fireClick();
-      } else if (data.eventType === 'write_access_requested') {
-        var allowed = !!(data.eventData && data.eventData.status === 'allowed');
-        if (allowed && webApp.initDataUnsafe && webApp.initDataUnsafe.user) {
-          webApp.initDataUnsafe.user.allows_write_to_pm = true;
-        }
-        while (pendingWriteCallbacks.length) {
-          var cb = pendingWriteCallbacks.shift();
-          try { cb(allowed); } catch (_) {}
-        }
-      } else if (data.eventType === 'popup_closed') {
-        while (pendingPopupCallbacks.length) {
-          var pcb = pendingPopupCallbacks.shift();
-          try { pcb(data.eventData ? data.eventData.button_id : null); } catch (_) {}
-        }
-      }
-      emitEvent(data.eventType, data.eventData);
+      handleHostEvent(data.eventType, data.eventData);
     }
   });
 
@@ -4772,12 +4801,21 @@ const TELEGRAM_WEB_APP_JS: &str = r#"(function () {
 
   window.Telegram = window.Telegram || {};
   window.Telegram.WebApp = webApp;
+  window.Telegram.WebView = window.Telegram.WebView || {};
+  window.Telegram.WebView.receiveEvent = handleHostEvent;
+  window.Telegram.WebView.postEvent = postToHost;
 
   (function installUniversalWebMcp() {
     var existing = window.__GPUI_WEBMCP__ || {};
+    if (existing._isHostWrapper || existing._isEarlyShim) {
+      return;
+    }
+    var isTopFrame = (window === window.top);
     var toolsMap = existing._tools || {};
     var stateProvider = typeof existing._stateProvider === 'function' ? existing._stateProvider : null;
     var pageErrors = Array.isArray(existing._pageErrors) ? existing._pageErrors : [];
+    var pendingToolWaiters = [];
+    var toolsChangedTimer = null;
     function pushPageError(msg) {
       var clean = String(msg || '').replace(/\s+/g, ' ').trim().slice(0, 240);
       if (!clean) return;
@@ -4969,9 +5007,78 @@ const TELEGRAM_WEB_APP_JS: &str = r#"(function () {
         };
       });
     }
+    function wakeToolWaiters(toolName) {
+      if (!pendingToolWaiters.length) return;
+      var remaining = [];
+      for (var i = 0; i < pendingToolWaiters.length; i++) {
+        var w = pendingToolWaiters[i];
+        var found = toolsMap[w.toolName] || builtinTools()[w.toolName];
+        if ((w.toolName === toolName || found) && found && typeof found.execute === 'function') {
+          if (w.timer) clearTimeout(w.timer);
+          try { w.resolve(found); } catch (_) {}
+        } else {
+          remaining.push(w);
+        }
+      }
+      pendingToolWaiters = remaining;
+    }
+    function waitForTool(toolName, maxWaitMs) {
+      var existingTool = toolsMap[toolName] || builtinTools()[toolName];
+      if (existingTool && typeof existingTool.execute === 'function') {
+        return Promise.resolve(existingTool);
+      }
+      var budget = Number(maxWaitMs || 2500);
+      return new Promise(function (resolve) {
+        var entry = { toolName: String(toolName || ''), resolve: resolve, timer: null };
+        entry.timer = setTimeout(function () {
+          pendingToolWaiters = pendingToolWaiters.filter(function (item) { return item !== entry; });
+          resolve(toolsMap[entry.toolName] || builtinTools()[entry.toolName] || null);
+        }, budget);
+        pendingToolWaiters.push(entry);
+      });
+    }
+    function scheduleToolsChanged() {
+      if (toolsChangedTimer) clearTimeout(toolsChangedTimer);
+      toolsChangedTimer = setTimeout(function () {
+        toolsChangedTimer = null;
+        var descriptors = listDescriptors();
+        var curUrl = String(window.location && window.location.href || '');
+        if (!isTopFrame && window.parent && window.parent !== window) {
+          try {
+            window.parent.postMessage({ type: 'gpui_webmcp_tools_changed', url: curUrl, tools: descriptors }, '*');
+          } catch (_) {}
+        } else {
+          postToHost('gpui_webmcp_tools_changed', { url: curUrl, in_iframe: false, tools: descriptors });
+        }
+      }, 0);
+    }
+    function emitReadySignal() {
+      var curUrl = String(window.location && window.location.href || '');
+      if (!isTopFrame && window.parent && window.parent !== window) {
+        try {
+          window.parent.postMessage({
+            type: 'gpui_webmcp_ready',
+            url: curUrl,
+            tools: listDescriptors(),
+            state_summary: readAppStateSummary()
+          }, '*');
+        } catch (_) {}
+        return true;
+      }
+      postToHost('__gpui_webmcp_page_ready', {
+        url: curUrl,
+        in_iframe: false,
+        tools: listDescriptors(),
+        state_summary: readAppStateSummary()
+      });
+      return true;
+    }
     function registerTool(def) {
       if (!def || !def.name || typeof def.execute !== 'function') return;
-      toolsMap[String(def.name)] = def;
+      var name = String(def.name);
+      toolsMap[name] = def;
+      wakeToolWaiters(name);
+      scheduleToolsChanged();
     }
     function setStateProvider(fn) {
       stateProvider = typeof fn === 'function' ? fn : null;
@@ -4984,18 +5091,25 @@ const TELEGRAM_WEB_APP_JS: &str = r#"(function () {
       } else if (statusOrSummary && typeof statusOrSummary === 'object') {
         payload = Object.assign({}, statusOrSummary);
       }
-      postToHost('webmcp_state_update', payload);
+      if (!isTopFrame && window.parent && window.parent !== window) {
+        try {
+          window.parent.postMessage({ type: 'gpui_webmcp_state_update', payload: payload }, '*');
+        } catch (_) {}
+      } else {
+        postToHost('webmcp_state_update', payload);
+      }
     }
     var modelContext = {
       registerTool: registerTool,
-      unregisterTool: function (name) { delete toolsMap[String(name || '')]; },
+      unregisterTool: function (name) { delete toolsMap[String(name || '')]; scheduleToolsChanged(); },
       provideContext: function (ctx) {
         toolsMap = {};
         var arr = (ctx && Array.isArray(ctx.tools)) ? ctx.tools : [];
         for (var i = 0; i < arr.length; i++) registerTool(arr[i]);
         if (ctx && typeof ctx.getState === 'function') setStateProvider(ctx.getState);
+        scheduleToolsChanged();
       },
-      clearContext: function () { toolsMap = {}; setStateProvider(null); },
+      clearContext: function () { toolsMap = {}; setStateProvider(null); scheduleToolsChanged(); },
       setStateProvider: setStateProvider,
       reportStatus: reportStatus
     };
@@ -5017,17 +5131,29 @@ const TELEGRAM_WEB_APP_JS: &str = r#"(function () {
       _pageErrors: pageErrors,
       discover: listDescriptors,
       readState: readAppStateSummary,
-      invoke: function (requestId, operation, toolName, args) {
+      checkReady: emitReadySignal,
+      invoke: function (requestId, operation, toolName, args, replyTarget) {
         function reply(ok, result, err) {
-          postToHost('webmcp_response', {
+          var respPayload = {
             request_id: String(requestId || ''),
             ok: !!ok,
             result: result == null ? {} : result,
             error: err ? String(err) : null,
-            tools: operation === 'discover' ? listDescriptors() : [],
+            tools: (operation === 'discover' || !ok) ? listDescriptors() : [],
             state_summary: readAppStateSummary(),
             control_mode: 'ai_controlling'
-          });
+          };
+          if (replyTarget && typeof replyTarget.postMessage === 'function') {
+            try {
+              replyTarget.postMessage({
+                type: 'gpui_webmcp_response',
+                request_id: respPayload.request_id,
+                payload: respPayload
+              }, '*');
+              return;
+            } catch (_) {}
+          }
+          postToHost('webmcp_response', respPayload);
         }
         try {
           if (operation === 'discover') { reply(true, { count: listDescriptors().length }, null); return; }
@@ -5035,6 +5161,21 @@ const TELEGRAM_WEB_APP_JS: &str = r#"(function () {
           var builtins = builtinTools();
           var t = toolsMap[toolName] || builtins[toolName];
           if (!t || typeof t.execute !== 'function') {
+            if (toolName) {
+              waitForTool(String(toolName), 2500).then(function (found) {
+                if (!found || typeof found.execute !== 'function') {
+                  reply(false, {}, '未注册的 WebMCP 工具: ' + String(toolName || ''));
+                  return;
+                }
+                try {
+                  Promise.resolve(found.execute(args || {})).then(function (res) { reply(true, res, null); })
+                    .catch(function (e) { reply(false, {}, e && e.message ? e.message : String(e)); });
+                } catch (e) {
+                  reply(false, {}, e && e.message ? e.message : String(e));
+                }
+              });
+              return;
+            }
             reply(false, {}, '未注册的 WebMCP 工具: ' + String(toolName || ''));
             return;
           }
@@ -5045,6 +5186,27 @@ const TELEGRAM_WEB_APP_JS: &str = r#"(function () {
         }
       }
     };
+    if (!isTopFrame) {
+      window.addEventListener('message', function (ev) {
+        try {
+          var d = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
+          if (!d || typeof d !== 'object') return;
+          if (d.type === 'gpui_webmcp_invoke') {
+            var target = ev.source || window.parent;
+            if (window.__GPUI_WEBMCP__ && typeof window.__GPUI_WEBMCP__.invoke === 'function') {
+              window.__GPUI_WEBMCP__.invoke(d.request_id, d.operation, d.tool_name, d.arguments, target);
+            }
+          } else if (d.type === 'gpui_webmcp_ping_ready') {
+            emitReadySignal();
+          }
+        } catch (_) {}
+      });
+    }
+    if (document.readyState === 'interactive' || document.readyState === 'complete') {
+      emitReadySignal();
+    } else {
+      window.addEventListener('DOMContentLoaded', emitReadySignal);
+    }
   })();
 })();
 "#;

@@ -5,7 +5,7 @@ use gpui::*;
 use gpui_telegram_proto::computer_contracts::{PendingComputerCommandDto, RemoteComputerOp};
 use gpui_telegram_proto::contracts::chats::CreateChatRequest;
 use gpui_telegram_proto::miniapp_contracts::{
-    GROK_AVATAR_SHAPES, MiniAppControlMode, MiniAppTakeoverEvent,
+    GROK_AVATAR_SHAPES, MiniAppControlMode, MiniAppLaunchMode, MiniAppTakeoverEvent,
 };
 
 use crate::components::bots::bot_attach_web_view::MiniAppPresentationMode;
@@ -555,6 +555,8 @@ impl AppShell {
 
             let b_un_take = raw_bot_un.clone();
             let s_name_take = short_name.clone();
+            let b_un_expand = raw_bot_un.clone();
+            let s_name_expand = short_name.clone();
             let snap_finish = state_snap.clone();
             let b_un_fin = raw_bot_un.clone();
             let s_name_fin = short_name.clone();
@@ -754,6 +756,8 @@ impl AppShell {
                         card.child(
                             div()
                                 .id("miniapp-pip-live-viewport")
+                                .flex()
+                                .flex_col()
                                 .w_full()
                                 .h(px(360.0))
                                 .rounded(px(12.0))
@@ -797,17 +801,45 @@ impl AppShell {
                                                 this.occlude_browser_for_overlay(cx);
                                                 this.prepare_for_miniapp_overlay_open(cx);
                                                 this.miniapps.is_miniapp_minimized = false;
-                                                if let Some(ref ov) = this.miniapps.miniapp_overlay
-                                                {
-                                                    ov.update(cx, |w, wcx| {
-                                                        w.is_open = true;
-                                                        w.is_floating_pip = false;
-                                                        w.control_mode =
-                                                            MiniAppControlMode::UserTakeover;
-                                                        w.control_status_text =
-                                                            "手动接管中".to_string();
-                                                        wcx.notify();
+                                                let has_live_ov = this
+                                                    .miniapps
+                                                    .miniapp_overlay
+                                                    .as_ref()
+                                                    .is_some_and(|ov| {
+                                                        let w = ov.read(cx);
+                                                        w.active_bot.is_some()
+                                                            || w.launch_context.is_some()
+                                                            || w.is_loading
                                                     });
+                                                if has_live_ov {
+                                                    if let Some(ref ov) =
+                                                        this.miniapps.miniapp_overlay
+                                                    {
+                                                        ov.update(cx, |w, wcx| {
+                                                            w.is_open = true;
+                                                            w.is_floating_pip = false;
+                                                            w.disclaimer_accepted = true;
+                                                            w.control_mode =
+                                                                MiniAppControlMode::UserTakeover;
+                                                            w.control_status_text =
+                                                                "手动接管中".to_string();
+                                                            if w.last_load_error.is_some() {
+                                                                w.reload_webview();
+                                                            }
+                                                            wcx.notify();
+                                                        });
+                                                    }
+                                                } else if !b_un_take.is_empty()
+                                                    && !s_name_take.is_empty()
+                                                {
+                                                    this.launch_miniapp(
+                                                        &b_un_take,
+                                                        &s_name_take,
+                                                        (chat_id > 0).then_some(chat_id as u64),
+                                                        MiniAppLaunchMode::CompactSheet,
+                                                        None,
+                                                        cx,
+                                                    );
                                                 }
                                                 this.reconcile_chat_scoped_toasts(cx);
                                                 if let Some(ref mut ps) =
@@ -912,17 +944,43 @@ impl AppShell {
                                     .text_color(rgb(0xFFFFFF))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
+                                        cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.occlude_browser_for_overlay(cx);
                                             this.prepare_for_miniapp_overlay_open(cx);
                                             this.miniapps.is_miniapp_minimized = false;
-                                            if let Some(ref ov) = this.miniapps.miniapp_overlay {
-                                                ov.update(cx, |w, wcx| {
-                                                    w.is_open = true;
-                                                    w.is_floating_pip = false;
-                                                    wcx.notify();
+                                            let has_live_ov = this
+                                                .miniapps
+                                                .miniapp_overlay
+                                                .as_ref()
+                                                .is_some_and(|ov| {
+                                                    let w = ov.read(cx);
+                                                    w.active_bot.is_some()
+                                                        || w.launch_context.is_some()
+                                                        || w.is_loading
                                                 });
+                                            if has_live_ov {
+                                                if let Some(ref ov) = this.miniapps.miniapp_overlay {
+                                                    ov.update(cx, |w, wcx| {
+                                                        w.is_open = true;
+                                                        w.is_floating_pip = false;
+                                                        if w.last_load_error.is_some() {
+                                                            w.reload_webview();
+                                                        }
+                                                        wcx.notify();
+                                                    });
+                                                }
+                                            } else if !b_un_expand.is_empty()
+                                                && !s_name_expand.is_empty()
+                                            {
+                                                this.launch_miniapp(
+                                                    &b_un_expand,
+                                                    &s_name_expand,
+                                                    (chat_id > 0).then_some(chat_id as u64),
+                                                    MiniAppLaunchMode::CompactSheet,
+                                                    None,
+                                                    cx,
+                                                );
                                             }
                                             this.reconcile_chat_scoped_toasts(cx);
                                             cx.notify();
@@ -943,6 +1001,8 @@ impl AppShell {
             layers.push(
                 div()
                     .id("miniapp-overlay-host")
+                    .flex()
+                    .flex_col()
                     .absolute()
                     .top_0()
                     .left_0()

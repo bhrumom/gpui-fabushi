@@ -22,8 +22,23 @@ use super::fapp_host::{
 #[cfg(target_os = "macos")]
 use gpui::{AsyncApp, WeakEntity};
 #[cfg(target_os = "macos")]
-use super::macos_wkwebview::MacOsWkWebView;
+use super::macos_wkwebview::{MacOsWkWebView, WkWebViewEvent};
 use crate::theme::TdesktopThemePalette;
+
+/// Returns `true` when `next_url` points to the same base document as `current_url` and only
+/// differs in its `#fragment` (e.g. `#tgWebAppData=` refreshing after `/launch`). WebKit treats
+/// same-document fragment navigations as in-page hash jumps without reloading the page unless
+/// explicitly forced.
+pub fn is_same_document_fragment_change(current_url: &str, next_url: &str) -> bool {
+    let cur = current_url.trim();
+    let next = next_url.trim();
+    if cur.is_empty() || next.is_empty() || cur == next {
+        return false;
+    }
+    let cur_base = cur.split('#').next().unwrap_or(cur);
+    let next_base = next.split('#').next().unwrap_or(next);
+    cur_base == next_base && (cur.contains('#') || next.contains('#'))
+}
 
 /// Timeout before prolonging active bot webview session (60 seconds).
 pub const K_PROLONG_TIMEOUT_SECS: u64 = 60;
@@ -250,6 +265,7 @@ pub struct BotAttachWebView {
     pub(crate) webmcp_internal_seq: u64,
     pub launching_short_name: String,
     pub account_scope_slug: Option<String>,
+    pub last_load_error: Option<String>,
     pub presentation_mode: MiniAppPresentationMode,
     pub drag_passthrough: bool,
     pub cached_page_text_snapshot: Option<String>,
@@ -328,6 +344,7 @@ impl BotAttachWebView {
             webmcp_internal_seq: 0,
             launching_short_name: String::new(),
             account_scope_slug: None,
+            last_load_error: None,
             presentation_mode: MiniAppPresentationMode::ModalSheet,
             drag_passthrough: false,
             cached_page_text_snapshot: None,
@@ -794,6 +811,7 @@ impl BotAttachWebView {
         self.confirm_close_open = false;
         self.write_access_prompt_open = false;
         self.custom_popup = None;
+        self.last_load_error = None;
         self.last_active_ts = ts;
         self.updated_at = ts;
     }
@@ -841,6 +859,7 @@ impl BotAttachWebView {
         self.is_dirty = false;
         self.is_loading = false;
         self.status_toast = None;
+        self.last_load_error = None;
         self.webmcp_page_ready = false;
         self.webmcp_iframe_ready = false;
         self.webmcp_needs_rediscover = false;
@@ -872,6 +891,7 @@ impl BotAttachWebView {
         self.fapp_offline_mode = false;
         self.last_fapp_rpc_response = None;
         self.launching_short_name.clear();
+        self.last_load_error = None;
         self.menu_open = false;
         self.confirm_close_open = false;
         self.write_access_prompt_open = false;
@@ -914,6 +934,7 @@ impl BotAttachWebView {
         self.background_color_override = None;
         self.is_dirty = false;
         self.status_toast = None;
+        self.last_load_error = None;
         self.copilot_prompt.clear();
         self.copilot_last_reply = None;
         self.focused_input = None;
@@ -961,6 +982,11 @@ impl BotAttachWebView {
 
     pub fn apply_action_response(&mut self, resp: MiniAppActionResponse) {
         self.is_loading = false;
+        let js_payload = serde_json::json!({
+            "ui_schema": &resp.ui_schema,
+            "state_json": &resp.state_json,
+        })
+        .to_string();
         self.ui_schema = resp.ui_schema;
         if let Some(cid) = resp.companion_chat_id {
             self.companion_chat_id = Some(cid);
@@ -975,6 +1001,8 @@ impl BotAttachWebView {
         if resp.close_app {
             self.close();
             self.pending_actions.push_back(BotWebViewPendingAction::Close);
+        } else {
+            self.dispatch_js_event("miniapp_action_result", &js_payload);
         }
     }
 
@@ -1290,6 +1318,7 @@ impl BotAttachWebView {
             && !self.is_floating_pip
             && self.disclaimer_accepted
             && !self.is_loading
+            && self.last_load_error.is_none()
             && !self.external_modal_occluding
             && !self.drag_passthrough
             && !self.write_access_prompt_open
@@ -1297,6 +1326,56 @@ impl BotAttachWebView {
             && !self.confirm_close_open
             && self.custom_popup.is_none()
             && self.focused_input.is_none()
+    }
+
+    /// Returns `true` only once `/launch` has finished and launch metadata is ready so the
+    /// native `WKWebView` never performs a premature load with empty `tgWebAppData` while
+    /// parked at `1x1` during an in-flight `/launch` request.
+    pub fn should_load_native_webview_url(&self) -> bool {
+        !self.is_loading
+            && (self.launch_context.is_some()
+                || self.active_bot.is_some()
+                || self.fapp_host.is_some())
+    }
+
+    /// Surfaces a native `WKWebView` navigation/process error in the viewport and fails any
+    /// queued WebMCP commands immediately so AI orchestration never hangs waiting on a broken WebView.
+    pub fn handle_native_navigation_failed(&mut self, url: &str, error: &str) {
+        let clean_err = error.trim();
+        let msg = if clean_err.is_empty() {
+            "Mini App page failed to load".to_string()
+        } else {
+            clean_err.to_string()
+        };
+        let detail = if url.trim().is_empty() {
+            msg.clone()
+        } else {
+            format!("{msg} ({})", url.trim())
+        };
+        self.is_loading = false;
+        self.webmcp_page_ready = false;
+        self.webmcp_iframe_ready = false;
+        self.webmcp_ready_probe_sent = false;
+        self.last_load_error = Some(detail.clone());
+        self.active_webmcp_tool = None;
+        self.control_status_text = format!("小程序加载失败: {msg}");
+        while let Some(cmd) = self.pending_webmcp_queue.pop_front() {
+            self.pending_actions
+                .push_back(BotWebViewPendingAction::WebMcpResponseReady(
+                    MiniAppWebMcpResponse {
+                        request_id: cmd.request_id,
+                        ok: false,
+                        result: serde_json::json!({}),
+                        error: Some(format!("Mini App 加载失败: {detail}")),
+                        tools: Vec::new(),
+                        state_summary: Some(serde_json::json!({
+                            "load_error": detail,
+                            "status_text": self.control_status_text,
+                        })),
+                        control_mode: self.control_mode,
+                    },
+                ));
+        }
     }
 
     /// Updates whether the attached native `WKWebView` may claim macOS `firstResponder`.
@@ -1590,14 +1669,26 @@ impl BotAttachWebView {
 
     /// Reloads the live `WKWebView` when attached, or queues an HTTP reload action in headless mode.
     pub fn reload_webview(&mut self) {
+        self.last_load_error = None;
         self.webmcp_page_ready = false;
         self.webmcp_iframe_ready = false;
         self.webmcp_needs_rediscover = true;
         self.webmcp_ready_probe_sent = false;
         self.webmcp_discovered_tools.clear();
         #[cfg(target_os = "macos")]
-        if let Some(ref mut wv) = self.macos_webview {
-            wv.reload();
+        if self.macos_webview.is_some() {
+            let resolved_url = self.resolved_webview_url();
+            let can_load_url = self.should_load_native_webview_url()
+                && (resolved_url.starts_with("http://")
+                    || resolved_url.starts_with("https://")
+                    || is_fabushi_app_uri(&resolved_url));
+            if let Some(ref mut wv) = self.macos_webview {
+                if can_load_url {
+                    wv.reload_or_load_url(&resolved_url);
+                } else {
+                    wv.reload();
+                }
+            }
             self.is_loading = false;
             return;
         }
@@ -1610,21 +1701,45 @@ impl BotAttachWebView {
         });
     }
 
-    /// Drains queued JS->Rust bridge events from the native `WKWebView` and dispatches them.
+    /// Drains queued JS->Rust bridge & lifecycle events from the native `WKWebView` and dispatches them.
     pub fn drain_native_bridge_events(&mut self) -> bool {
         #[cfg(target_os = "macos")]
         {
             let events = match self.macos_webview.as_ref() {
-                Some(wv) => wv.drain_events(),
+                Some(wv) => wv.drain_miniapp_events(),
                 None => return false,
             };
             if events.is_empty() {
                 return false;
             }
-            for (event_type, event_data) in events {
-                self.handle_bridge_event(&event_type, &event_data);
+            let mut changed = false;
+            for ev in events {
+                match ev {
+                    WkWebViewEvent::BridgeMessage {
+                        event_type,
+                        event_data,
+                    } => {
+                        self.handle_bridge_event(&event_type, &event_data);
+                        changed = true;
+                    }
+                    WkWebViewEvent::NavigationFailed { url, error } => {
+                        self.handle_native_navigation_failed(&url, &error);
+                        changed = true;
+                    }
+                    WkWebViewEvent::NavigationChanged { url, .. } => {
+                        if (url.starts_with("http://")
+                            || url.starts_with("https://")
+                            || is_fabushi_app_uri(&url))
+                            && self.last_load_error.is_some()
+                        {
+                            self.last_load_error = None;
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
             }
-            true
+            changed
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -1685,13 +1800,17 @@ impl BotAttachWebView {
             }
             let had_events = self.drain_native_bridge_events();
             let resolved_url = self.resolved_webview_url();
-            let allow_focus = self.allows_native_webview_keyboard_focus() && visible;
+            let can_load = self.should_load_native_webview_url();
+            let has_load_error = self.last_load_error.is_some();
+            let effective_visible = visible && !has_load_error;
+            let allow_focus = self.allows_native_webview_keyboard_focus() && effective_visible;
             if let Some(ref mut wv) = self.macos_webview {
                 wv.set_drag_passthrough(self.drag_passthrough);
                 wv.set_allow_first_responder(allow_focus);
-                if resolved_url.starts_with("http://")
-                    || resolved_url.starts_with("https://")
-                    || is_fabushi_app_uri(&resolved_url)
+                if can_load
+                    && (resolved_url.starts_with("http://")
+                        || resolved_url.starts_with("https://")
+                        || is_fabushi_app_uri(&resolved_url))
                 {
                     if is_fabushi_app_uri(&resolved_url) {
                         if let Some(ref host) = self.fapp_host {
@@ -1701,16 +1820,21 @@ impl BotAttachWebView {
                     let same_url = wv.loaded_url() == resolved_url;
                     if !same_url {
                         self.webmcp_ready_probe_sent = false;
+                        self.last_load_error = None;
                     }
                     wv.load_url(&resolved_url);
-                    if same_url && !self.webmcp_page_ready && !self.webmcp_ready_probe_sent {
+                    if same_url
+                        && !has_load_error
+                        && !self.webmcp_page_ready
+                        && !self.webmcp_ready_probe_sent
+                    {
                         self.webmcp_ready_probe_sent = true;
                         wv.evaluate_js(
                             "try{window.__GPUI_WEBMCP__&&typeof window.__GPUI_WEBMCP__.checkReady==='function'&&window.__GPUI_WEBMCP__.checkReady();}catch(_){}",
                         );
                     }
                 }
-                if visible {
+                if effective_visible {
                     let zoom = if self.is_floating_pip && !self.is_open {
                         0.78
                     } else {
@@ -1718,7 +1842,7 @@ impl BotAttachWebView {
                     };
                     wv.set_page_zoom(zoom);
                     wv.sync_bounds(bounds, true);
-                } else if self.is_floating_pip {
+                } else if self.is_floating_pip && !has_load_error {
                     wv.park_for_pip();
                 } else {
                     wv.sync_bounds(bounds, false);
@@ -1917,7 +2041,35 @@ impl BotAttachWebView {
                 }
             }
             "web_app_ready" => {
+                self.last_load_error = None;
                 self.request_page_text_snapshot();
+            }
+            "web_app_action" => {
+                let action_type = parsed
+                    .get("action_type")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("widget_event")
+                    .to_string();
+                let widget_id = parsed
+                    .get("widget_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                let value = parsed.get("value").cloned();
+                self.is_dirty = true;
+                self.pending_actions
+                    .push_back(BotWebViewPendingAction::SendAppAction {
+                        bot_username: self.bot_username.clone(),
+                        short_name: self.current_short_name(),
+                        req: MiniAppActionRequest {
+                            action_type,
+                            widget_id,
+                            value,
+                            chat_id: self.target_chat_i64(),
+                            ..Default::default()
+                        },
+                    });
             }
             "gpui_page_text_snapshot" => {
                 if let Some(title) = parsed
@@ -1953,6 +2105,7 @@ impl BotAttachWebView {
                 {
                     return;
                 }
+                self.last_load_error = None;
                 self.webmcp_page_ready = true;
                 self.webmcp_iframe_ready = true;
                 self.webmcp_ready_probe_sent = false;

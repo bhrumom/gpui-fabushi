@@ -51,8 +51,10 @@ impl Render for BotAttachWebView {
                 #[cfg(not(target_os = "macos"))]
                 let use_headless = true;
 
-                let live_visible =
-                    self.pip_live_preview && !self.external_modal_occluding && !self.is_loading;
+                let live_visible = self.pip_live_preview
+                    && !self.external_modal_occluding
+                    && !self.is_loading
+                    && self.last_load_error.is_none();
 
                 if !use_headless {
                     let entity = cx.entity().clone();
@@ -79,13 +81,18 @@ impl Render for BotAttachWebView {
                     if self.pip_live_preview {
                         let pal = self.palette;
                         let lang = self.language_id.as_str();
+                        let load_err = self.last_load_error.clone();
                         return div()
                             .id("miniapp-pip-live-canvas-wrap")
                             .relative()
-                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .w_full()
+                            .h_full()
                             .bg(rgb(0x0B0E14))
                             .child(pip_sync_canvas.absolute().inset_0())
-                            .when(self.is_loading, |el| {
+                            .when(self.is_loading && load_err.is_none(), |el| {
                                 el.child(
                                     div()
                                         .absolute()
@@ -100,6 +107,58 @@ impl Render for BotAttachWebView {
                                             "正在连接小程序实时画面...",
                                             "Connecting Mini App live view...",
                                         )),
+                                )
+                            })
+                            .when_some(load_err, |el, err_msg| {
+                                el.child(
+                                    div()
+                                        .id("miniapp-pip-load-error")
+                                        .absolute()
+                                        .inset_0()
+                                        .p(px(14.0))
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xF87171))
+                                                .child(tr_str(
+                                                    lang,
+                                                    "小程序画面加载失败",
+                                                    "Mini App failed to load",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(0xCBD5E1))
+                                                .child(err_msg),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("miniapp-pip-reload-btn")
+                                                .cursor_pointer()
+                                                .px(px(12.0))
+                                                .py(px(5.0))
+                                                .rounded(px(8.0))
+                                                .bg(rgb(pal.accent))
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xFFFFFF))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.reload_webview();
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(tr_str(lang, "重新加载", "Reload")),
+                                        ),
                                 )
                             })
                             .into_any_element();
@@ -202,6 +261,7 @@ impl Render for BotAttachWebView {
 
         let overlay_covering_webview = !self.disclaimer_accepted
             || self.is_loading
+            || self.last_load_error.is_some()
             || self.external_modal_occluding
             || self.write_access_prompt_open
             || self.menu_open
@@ -246,16 +306,98 @@ impl Render for BotAttachWebView {
             } else {
                 None
             };
+            let sheet_load_err = if !use_headless_fallback {
+                self.last_load_error.clone()
+            } else {
+                None
+            };
+            let show_native_loading =
+                !use_headless_fallback && self.is_loading && sheet_load_err.is_none();
 
             div()
                 .id("miniapp-webview-viewport")
                 .relative()
+                .flex()
+                .flex_col()
                 .flex_1()
                 .w_full()
+                .min_h(px(0.0))
                 .overflow_hidden()
                 .bg(rgb(body_bg))
                 .when_some(fallback_content, |el, panel| el.child(panel))
                 .child(bounds_canvas)
+                .when(show_native_loading, |el| {
+                    el.child(
+                        div()
+                            .id("miniapp-sheet-loading")
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.0))
+                            .text_size(px(13.0))
+                            .text_color(rgb(pal.text_secondary))
+                            .child(tr_str(
+                                lang,
+                                "正在加载小程序...",
+                                "Loading Mini App...",
+                            )),
+                    )
+                })
+                .when_some(sheet_load_err, |el, err_msg| {
+                    el.child(
+                        div()
+                            .id("miniapp-sheet-load-error")
+                            .absolute()
+                            .inset_0()
+                            .p(px(24.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xEF4444))
+                                    .child(tr_str(
+                                        lang,
+                                        "小程序页面加载失败",
+                                        "Failed to load Mini App",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(pal.text_secondary))
+                                    .child(err_msg),
+                            )
+                            .child(
+                                div()
+                                    .id("miniapp-sheet-reload-btn")
+                                    .cursor_pointer()
+                                    .px(px(16.0))
+                                    .py(px(7.0))
+                                    .rounded(px(10.0))
+                                    .bg(rgb(pal.accent))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.reload_webview();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "重新加载", "Reload")),
+                            ),
+                    )
+                })
                 .when(self.write_access_prompt_open, |el| {
                     el.child(self.render_write_access_modal(&app_title, cx))
                 })
@@ -295,7 +437,9 @@ impl Render for BotAttachWebView {
 
         let sheet = div()
             .id("bot-attach-webview-sheet")
-            .when(is_full || is_embedded, |el| el.w_full().h_full())
+            .when(is_full || is_embedded, |el| {
+                el.flex_1().min_h(px(0.0)).w_full().h_full()
+            })
             .when(!is_full && !is_embedded, |el| {
                 el.w(px(500.0))
                     .h(px(680.0))

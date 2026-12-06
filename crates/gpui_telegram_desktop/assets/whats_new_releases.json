@@ -1,5 +1,38 @@
 [
   {
+    "version": "2.6.1",
+    "date": "2026-12-06",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.6.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复小程序打开后空白或点击无响应的根因：延迟原生 WKWebView 导航直至 `/launch` 返回签名 `tgWebAppData`（同时完整兼容 `.fapp` 的 `fabushi-app://` 本地应用），解决 WebKit 同文档 `#fragment` 变更不重载与初始失败后 `reload()` 无效的问题，并在首次显示/解除停靠时正确提升小程序视图层级并触发重绘。",
+            "修复 `/js/telegram-web-app.js` 缺失 `Telegram.WebView.receiveEvent` 导致原生 MainButton / SecondaryButton / BackButton / SettingsButton / 弹窗回调失效的问题，消除 `webkit.messageHandlers.telegramWebviewProxy` 大小写不一致、重复事件上报以及覆盖早期 `__GPUI_WEBMCP__` 与 `navigator.modelContext` 导致 AI WebMCP 失联的问题。",
+            "增强原生 WKWebView 加载错误与进程异常可见性：实时捕获 `NavigationFailed` 并在右侧边栏、悬浮窗、弹窗与画中画模式中展示可读错误提示与「重新加载」按钮，同时立即释放排队中的 WebMCP 请求并同步更新画中画状态栏与「展开 / 接管」恢复流程。",
+            "完善托管小程序壳页（`hosted_bundle.html` / `host_shell.html`）初始加载提示、异步 SDK `onload` 初始化、错误重载与动态 `initData` 监听，并在 `deploy/Caddyfile` CSP 中补充 `'wasm-unsafe-eval'` 以避免 Safari/WebKit 拦截 WebAssembly 运行。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed blank or unresponsive Mini Apps by deferring native WKWebView navigation until `/launch` returns signed `tgWebAppData` (with full `fabushi-app://` `.fapp` parity), forcing reload on WebKit same-document `#fragment` refreshes and provisional load failures, and promoting/repainting Mini App views when transitioning from hidden or parked states.",
+            "Fixed `/js/telegram-web-app.js` missing `Telegram.WebView.receiveEvent` (breaking native MainButton, SecondaryButton, BackButton, SettingsButton, and popup callbacks), corrected `telegramWebviewProxy` handler casing and duplicate event sends, and preserved the early `__GPUI_WEBMCP__` / `navigator.modelContext` shim.",
+            "Surfaced native WKWebView `NavigationFailed` errors across right-sidebar, floating-window, modal sheet, and PiP views with visible Reload actions, immediate WebMCP queue settlement, live PiP footer status updates, and reliable Expand/Take Over recovery.",
+            "Hardened the hosted Mini App shell (`hosted_bundle.html` / `host_shell.html`) with initial loading & error recovery UI, async SDK `onload` initialization, and dynamic `initData` updates, and added `'wasm-unsafe-eval'` to `deploy/Caddyfile` CSP so WebKit/Safari permits WebAssembly execution."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.6.0",
     "date": "2026-12-06",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.6.0",

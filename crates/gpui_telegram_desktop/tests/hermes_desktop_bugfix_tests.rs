@@ -712,3 +712,158 @@ fn test_markdown_heading_divider_list_blockquote_and_link_parsing() {
         other => panic!("expected Paragraph block with link, got {other:?}"),
     }
 }
+
+#[test]
+fn test_miniapp_defers_native_load_handles_nav_failure_fragment_reload_and_web_app_action() {
+    use gpui_telegram_desktop::components::bots::bot_attach_web_view::{
+        BotAttachWebView, BotWebViewPendingAction, is_same_document_fragment_change,
+    };
+    use gpui_telegram_proto::miniapp_contracts::{
+        BotRegistryEntry, MiniAppEntry, MiniAppInitDataDto, MiniAppLaunchContext,
+        MiniAppUiSchema, MiniAppWebMcpCommand,
+    };
+
+    let mut view = BotAttachWebView::new();
+    view.set_server_base_url("https://connect.ombhrum.com");
+    view.bot_username = "fabushi_bot".to_string();
+    view.launching_short_name = "fabushi".to_string();
+    view.is_loading = true;
+    view.is_floating_pip = true;
+    view.disclaimer_accepted = true;
+
+    // 1. Must NOT load native WKWebView prematurely while /launch is still in flight (empty tgWebAppData).
+    assert!(
+        !view.should_load_native_webview_url(),
+        "must defer native WKWebView load while /launch is in flight"
+    );
+
+    // 2. Fragment-only URL changes on the same document must be detected so macOS forces reload.
+    assert!(is_same_document_fragment_change(
+        "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi#tgWebAppData=&tgWebAppVersion=8.0",
+        "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi#tgWebAppData=signed_123&tgWebAppVersion=8.0"
+    ));
+    assert!(!is_same_document_fragment_change(
+        "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi#tgWebAppData=signed_123",
+        "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi#tgWebAppData=signed_123"
+    ));
+    assert!(!is_same_document_fragment_change(
+        "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi",
+        "https://miniapps.example/fabushi"
+    ));
+
+    // 3. Loading real launch_context unlocks native WebView loading with signed initData.
+    let ctx = MiniAppLaunchContext {
+        app: MiniAppEntry {
+            app_id: "app_fabushi".to_string(),
+            bot_user_id: 9001,
+            bot_username: "fabushi_bot".to_string(),
+            short_name: "fabushi".to_string(),
+            title: "全球法布施".to_string(),
+            web_url: "https://miniapps.example/".to_string(),
+            app_tos_accepted: true,
+            is_installed: true,
+            ui_schema: MiniAppUiSchema::default(),
+            ..Default::default()
+        },
+        companion_bot: BotRegistryEntry {
+            bot_user_id: 9001,
+            username: "fabushi_bot".to_string(),
+            display_name: "全球法布施".to_string(),
+            ..Default::default()
+        },
+        companion_chat_id: 42,
+        source_chat_id: Some(42),
+        launch_mode: Default::default(),
+        start_param: None,
+        init_data: MiniAppInitDataDto {
+            raw_query_string: "user=%7B%22id%22%3A1%7D&hash=deadbeef".to_string(),
+            ..Default::default()
+        },
+        cloud_storage: Vec::new(),
+        state_json: serde_json::json!({}),
+    };
+    view.load_context(ctx);
+    assert!(view.should_load_native_webview_url());
+    let resolved = view.resolved_webview_url();
+    assert!(
+        resolved.contains("tgWebAppData=user%3D") && resolved.contains("hash%3Ddeadbeef"),
+        "expected signed tgWebAppData fragment, got: {resolved}"
+    );
+
+    // 4. Native navigation failure records last_load_error, disables focus, and immediately fails queued WebMCP commands.
+    view.pending_webmcp_queue.push_back(MiniAppWebMcpCommand {
+        request_id: "req_nav_fail_1".to_string(),
+        bot_username: "fabushi_bot".to_string(),
+        short_name: "fabushi".to_string(),
+        chat_id: 42,
+        bot_user_id: 9001,
+        app_title: "全球法布施".to_string(),
+        operation: "call_tool".to_string(),
+        tool_name: Some("fabushi_send_dharma".to_string()),
+        arguments: serde_json::json!({ "sutra": "金刚经" }),
+        status_message: None,
+    });
+    view.handle_native_navigation_failed(
+        "https://miniapps.example/",
+        "The Internet connection appears to be offline.",
+    );
+    assert!(view.last_load_error.as_deref().is_some_and(|e| e.contains("offline")));
+    assert!(!view.allows_native_webview_keyboard_focus());
+    assert!(view.pending_webmcp_queue.is_empty());
+    let actions = view.take_pending_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        BotWebViewPendingAction::WebMcpResponseReady(resp)
+            if resp.request_id == "req_nav_fail_1"
+                && !resp.ok
+                && resp.error.as_deref().is_some_and(|e| e.contains("offline"))
+    )));
+
+    // 5. web_app_ready clears last_load_error, and web_app_action queues SendAppAction for schema Mini Apps.
+    view.handle_bridge_event("web_app_ready", "{}");
+    assert!(view.last_load_error.is_none());
+    view.handle_bridge_event(
+        "web_app_action",
+        r#"{"action_type":"main_button_click","widget_id":"w1","value":"ok"}"#,
+    );
+    let actions2 = view.take_pending_actions();
+    assert!(actions2.iter().any(|a| matches!(
+        a,
+        BotWebViewPendingAction::SendAppAction { bot_username, short_name, req }
+            if bot_username == "fabushi_bot"
+                && short_name == "fabushi"
+                && req.action_type == "main_button_click"
+                && req.widget_id.as_deref() == Some("w1")
+    )));
+
+    // 6. Source invariants across macOS WKWebView host, chrome overlays, PiP status sync, and Caddy CSP.
+    let root = desktop_src_root();
+    let wk_src = std::fs::read_to_string(root.join("components/bots/macos_wkwebview.rs")).unwrap();
+    assert!(wk_src.contains("pub fn reload_or_load_url"));
+    assert!(wk_src.contains("pub fn drain_miniapp_events"));
+    assert!(wk_src.contains("is_same_document_fragment_change"));
+    assert!(wk_src.contains("NSWindowAbove"));
+    assert!(wk_src.contains("d.direction === 'host_to_app'"));
+
+    let chrome_src =
+        std::fs::read_to_string(root.join("components/bots/webview_chrome_render.rs")).unwrap();
+    assert!(chrome_src.contains("miniapp-pip-reload-btn"));
+    assert!(chrome_src.contains("miniapp-sheet-reload-btn"));
+
+    let overlays_src =
+        std::fs::read_to_string(root.join("views/app_shell/shell_overlays_render.rs")).unwrap();
+    assert!(overlays_src.contains("b_un_expand"));
+    assert!(overlays_src.contains("w.last_load_error.is_some()"));
+
+    let bots_src =
+        std::fs::read_to_string(root.join("views/app_shell/shell_miniapps_bots.rs")).unwrap();
+    assert!(bots_src.contains("ps.active_tool = None;"));
+
+    let repo_root = root.parent().unwrap().parent().unwrap().parent().unwrap();
+    let caddy = std::fs::read_to_string(repo_root.join("deploy/Caddyfile")).unwrap();
+    assert!(
+        caddy.contains("'wasm-unsafe-eval'"),
+        "deploy/Caddyfile CSP must permit WebAssembly in WebKit/Safari"
+    );
+}
+

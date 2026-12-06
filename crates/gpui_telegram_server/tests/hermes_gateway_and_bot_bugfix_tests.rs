@@ -1307,3 +1307,157 @@ async fn test_hermes_usage_endpoint_real_billing_user_isolation_and_date_windows
     assert!(provs_30d.iter().all(|p| p["provider_id"] != "grok"));
     let _ = alice_tok;
 }
+
+#[tokio::test]
+async fn test_miniapp_sdk_preserves_early_webmcp_shim_and_bridges_webview_events() {
+    let dir = TempDirGuard::new("miniapp_sdk_bridge");
+    let (state, app) = open_durable(&dir);
+
+    // 1. /js/telegram-web-app.js must expose Telegram.WebView.receiveEvent, preserve native WKWebView
+    //    _isEarlyShim/_isHostWrapper without clobbering, and use lowercase telegramWebviewProxy.
+    let (st_sdk, sdk_js) = api_raw(
+        &app,
+        Method::GET,
+        "/js/telegram-web-app.js",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_sdk, StatusCode::OK);
+    assert!(
+        sdk_js.contains("window.Telegram.WebView.receiveEvent = handleHostEvent;"),
+        "SDK must expose window.Telegram.WebView.receiveEvent for native MainButton/BackButton/theme events"
+    );
+    assert!(
+        sdk_js.contains("if (existing._isHostWrapper || existing._isEarlyShim)"),
+        "SDK must never clobber native WKWebView early WebMCP shim or host wrapper"
+    );
+    assert!(
+        sdk_js.contains("window.webkit.messageHandlers.telegramWebviewProxy"),
+        "SDK postToHost must target lowercase telegramWebviewProxy WKScriptMessageHandler"
+    );
+    assert!(
+        sdk_js.contains("checkReady: emitReadySignal")
+            && sdk_js.contains("gpui_webmcp_response")
+            && sdk_js.contains("waitForTool(String(toolName), 2500)"),
+        "Standalone WebMCP fallback must preserve checkReady, waitForTool, and iframe replyTarget"
+    );
+
+    // 2. Seed an external Mini App and a schema Mini App and verify both HTML shells.
+    let (uid, _) = reg(&app, "miniapp_bridge_owner").await;
+    let ext_bot = state
+        .db
+        .create_registered_bot(
+            uid as i64,
+            "ext_bridge_bot",
+            "External Bridge Bot",
+            "desc",
+            "about",
+            "persona",
+            "",
+            "https://ext-miniapp.example/",
+            "[]",
+            false,
+            true,
+        )
+        .expect("create external bot");
+    state
+        .db
+        .create_or_upsert_mini_app_with_options(
+            ext_bot.bot_user_id,
+            "ext_bridge_bot",
+            "fabushi",
+            "全球法布施",
+            "External Mini App",
+            "tools",
+            "🪷",
+            Some("https://ext-miniapp.example/"),
+            "{}",
+            true,
+            true,
+            false,
+            "",
+            "",
+            None,
+            false,
+        )
+        .expect("seed external miniapp");
+    let (st_ext, ext_html) = api_raw(
+        &app,
+        Method::GET,
+        "/miniapps/ext_bridge_bot/fabushi",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_ext, StatusCode::OK);
+    assert!(
+        ext_html.contains("window.addEventListener('hashchange', syncHashToFrame)"),
+        "External iframe wrapper must forward hashchange tgWebAppData updates"
+    );
+    assert!(
+        ext_html.contains("direction: 'host_to_app'"),
+        "External iframe wrapper must forward Telegram.WebView.receiveEvent to inner frame"
+    );
+    assert!(
+        ext_html.contains("d.eventType === 'webmcp_response'"),
+        "External iframe wrapper must settle pending WebMCP promises on telegram_web_app_event fallback"
+    );
+
+    let schema_bot = state
+        .db
+        .create_registered_bot(
+            uid as i64,
+            "schema_bridge_bot",
+            "Schema Bridge Bot",
+            "desc",
+            "about",
+            "persona",
+            "",
+            "",
+            "[]",
+            false,
+            true,
+        )
+        .expect("create schema bot");
+    state
+        .db
+        .create_or_upsert_mini_app_with_options(
+            schema_bot.bot_user_id,
+            "schema_bridge_bot",
+            "app",
+            "Schema App",
+            "Schema Mini App",
+            "tools",
+            "⚙️",
+            None,
+            "{}",
+            true,
+            true,
+            false,
+            "",
+            "",
+            None,
+            false,
+        )
+        .expect("seed schema miniapp");
+    let (st_schema, schema_html) = api_raw(
+        &app,
+        Method::GET,
+        "/miniapps/schema_bridge_bot/app",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_schema, StatusCode::OK);
+    assert!(
+        schema_html.contains("if (!buttonsBound)")
+            && schema_html.contains("web_app_action")
+            && schema_html.contains("miniapp_action_result"),
+        "Schema Mini App HTML must bind MainButton once and bridge actions via TelegramWebviewProxy"
+    );
+}
+

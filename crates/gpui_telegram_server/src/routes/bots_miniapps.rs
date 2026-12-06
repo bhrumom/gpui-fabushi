@@ -5800,18 +5800,41 @@ pub fn render_miniapp_html(
     let SCHEMA = {schema_json};
     let STATE = {state_json};
     const API_BASE = '/api/v1/miniapps/{bot_un}/{short}';
+    let buttonsBound = false;
+    function applySchemaUpdate(data) {{
+      if (!data || typeof data !== 'object') return;
+      if (data.ui_schema) SCHEMA = data.ui_schema;
+      if (data.state_json) STATE = data.state_json;
+      renderApp();
+    }}
     async function dispatchAction(actionType, widgetId, value) {{
-      const res = await fetch(API_BASE + '/action', {{
-        method: 'POST',
-        headers: {{ 'Content-Type': 'application/json' }},
-        body: JSON.stringify({{ action_type: actionType, widget_id: widgetId, value }})
-      }});
-      if (res.ok) {{
-        const data = await res.json();
-        if (data.ui_schema) SCHEMA = data.ui_schema;
-        if (data.state_json) STATE = data.state_json;
-        renderApp();
-      }}
+      const tg = window.Telegram && window.Telegram.WebApp;
+      const headers = {{ 'Content-Type': 'application/json' }};
+      if (window.__TG_AUTH_TOKEN__) headers['Authorization'] = 'Bearer ' + window.__TG_AUTH_TOKEN__;
+      if (tg && tg.initData) headers['X-Telegram-Init-Data'] = tg.initData;
+      try {{
+        const res = await fetch(API_BASE + '/action', {{
+          method: 'POST',
+          headers,
+          body: JSON.stringify({{ action_type: actionType, widget_id: widgetId, value }})
+        }});
+        if (res.ok) {{
+          applySchemaUpdate(await res.json());
+          return;
+        }}
+      }} catch (_) {{}}
+      try {{
+        if (window.TelegramWebviewProxy && typeof window.TelegramWebviewProxy.postEvent === 'function') {{
+          window.TelegramWebviewProxy.postEvent('web_app_action', JSON.stringify({{
+            action_type: actionType,
+            widget_id: widgetId,
+            value: value
+          }}));
+        }}
+      }} catch (_) {{}}
+    }}
+    if (window.Telegram && window.Telegram.WebApp && typeof window.Telegram.WebApp.onEvent === 'function') {{
+      window.Telegram.WebApp.onEvent('miniapp_action_result', applySchemaUpdate);
     }}
     function renderApp() {{
       const root = document.getElementById('app');
@@ -5869,11 +5892,20 @@ pub fn render_miniapp_html(
         }}
         root.appendChild(card);
       }});
+      if (!buttonsBound) {{
+        buttonsBound = true;
+        window.Telegram.WebApp.MainButton.onClick(() => dispatchAction('main_button_click', null, null));
+        window.Telegram.WebApp.SecondaryButton.onClick(() => dispatchAction('secondary_button_click', null, null));
+      }}
       if (SCHEMA.main_button && SCHEMA.main_button.is_visible !== false) {{
-        window.Telegram.WebApp.MainButton.setText(SCHEMA.main_button.text || 'Submit').show().onClick(() => dispatchAction('main_button_click', null, null));
+        window.Telegram.WebApp.MainButton.setText(SCHEMA.main_button.text || 'Submit').show();
+      }} else {{
+        window.Telegram.WebApp.MainButton.hide();
       }}
       if (SCHEMA.secondary_button && SCHEMA.secondary_button.is_visible !== false) {{
-        window.Telegram.WebApp.SecondaryButton.setText(SCHEMA.secondary_button.text || 'Send').show().onClick(() => dispatchAction('secondary_button_click', null, null));
+        window.Telegram.WebApp.SecondaryButton.setText(SCHEMA.secondary_button.text || 'Send').show();
+      }} else {{
+        window.Telegram.WebApp.SecondaryButton.hide();
       }}
       window.Telegram.WebApp.ready();
       window.Telegram.WebApp.expand();
@@ -7811,15 +7843,35 @@ pub async fn serve_miniapp_html(
     (function() {{
       var frame = document.getElementById('tg-app-frame');
       if (!frame) return;
-      try {{
-        var rawHash = String(window.location.hash || '');
-        var curSrc = String(frame.getAttribute('src') || frame.src || '');
-        if (rawHash && (rawHash.indexOf('tgWebAppData=') !== -1 || rawHash.indexOf('init_data=') !== -1) && curSrc.indexOf('tgWebAppData=') === -1) {{
+      var baseFrameSrc = String(frame.getAttribute('src') || frame.src || '').split('#')[0];
+      function syncHashToFrame() {{
+        try {{
+          var rawHash = String(window.location.hash || '');
+          if (!rawHash || (rawHash.indexOf('tgWebAppData=') === -1 && rawHash.indexOf('init_data=') === -1)) return;
           var hashBody = rawHash.charAt(0) === '#' ? rawHash.slice(1) : rawHash;
-          var sep = curSrc.indexOf('#') !== -1 ? '&' : '#';
-          frame.src = curSrc + sep + hashBody;
+          var curSrc = String(frame.getAttribute('src') || frame.src || '');
+          var nextSrc = baseFrameSrc + '#' + hashBody;
+          if (curSrc !== nextSrc) {{
+            frame.src = nextSrc;
+          }}
+        }} catch (_) {{}}
+      }}
+      syncHashToFrame();
+      window.addEventListener('hashchange', syncHashToFrame);
+
+      window.Telegram = window.Telegram || {{}};
+      var prevRecv = window.Telegram.WebView && typeof window.Telegram.WebView.receiveEvent === 'function'
+        ? window.Telegram.WebView.receiveEvent
+        : null;
+      window.Telegram.WebView = window.Telegram.WebView || {{}};
+      window.Telegram.WebView.receiveEvent = function(eventType, eventData) {{
+        if (prevRecv) {{ try {{ prevRecv(eventType, eventData); }} catch (_) {{}} }}
+        if (frame.contentWindow) {{
+          try {{
+            frame.contentWindow.postMessage({{ eventType: eventType, eventData: eventData, direction: 'host_to_app' }}, '*');
+          }} catch (_) {{}}
         }}
-      }} catch (_) {{}}
+      }};
 
       var iframeReady = false;
       var iframeUrl = String(frame.src || '');
@@ -7952,6 +8004,13 @@ pub async fn serve_miniapp_html(
         if (!d || typeof d !== 'object') return;
         if (frame.contentWindow && ev.source === frame.contentWindow) {{
           if (d.type === 'telegram_web_app_event') {{
+            if (d.eventType === 'webmcp_response' && d.eventData) {{
+              var evPayload = d.eventData;
+              if (typeof evPayload === 'string') {{ try {{ evPayload = JSON.parse(evPayload); }} catch (_) {{}} }}
+              if (evPayload && typeof evPayload === 'object' && evPayload.request_id) {{
+                settlePending(String(evPayload.request_id), evPayload);
+              }}
+            }}
             postBridge(d.eventType, d.eventData || {{}});
             postToParent(d);
           }} else if (d.type === 'gpui_webmcp_ready' || d.type === 'webmcp_ready') {{

@@ -2,9 +2,8 @@
 //! firehose sequencing, crawl notifications, and programmatic Rust APIs.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -264,7 +263,11 @@ impl PdsService {
     }
 
     fn repo_lock(&self, did: &Did) -> Arc<Mutex<()>> {
-        let mut map = self.inner.repo_locks.lock();
+        let mut map = self
+            .inner
+            .repo_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         map.entry(did.as_str().to_owned())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
@@ -561,7 +564,7 @@ impl PdsService {
         scope: &str,
         app_password_name: Option<&str>,
     ) -> PdsResult<(String, String)> {
-        let pair_id = uuid::Uuid::new_v4().to_string();
+        let pair_id = atproto_core::encoding::uuid_v4_string()?;
         let (access_jwt, access_jti, access_exp) = issue_access_jwt_with_jti(
             did,
             &self.inner.config.service_did,
@@ -813,8 +816,9 @@ impl PdsService {
         let (claims, _) = self.authenticate_refresh_token(refresh_token)?;
         self.inner.store.revoke_session(&claims.jti)?;
         if let Some(pair_id) = claims.jti.strip_prefix("ref-") {
-            let _ = self.inner.store.revoke_session(&format!("acc-{pair_id}"));
+            self.inner.store.revoke_session(&format!("acc-{pair_id}"))?;
         }
+        tracing::debug!(did = %claims.sub, "revoked PDS session pair");
         Ok(())
     }
 
@@ -1315,7 +1319,7 @@ impl PdsService {
         swap_commit: Option<CidV1>,
     ) -> PdsResult<(CommitMeta, Vec<ApplyWriteResult>)> {
         let lock = self.repo_lock(did);
-        let _guard = lock.lock();
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let acct = self
             .inner
             .store
@@ -1710,7 +1714,7 @@ impl PdsService {
             ));
         }
         let lock = self.repo_lock(&auth.did);
-        let _guard = lock.lock();
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let acct = self
             .inner
             .store

@@ -27,7 +27,7 @@ impl RelayStore {
         limits: HostRateLimits,
     ) -> RelayResult<HostRecord> {
         let now = Datetime::now().as_str().to_owned();
-        let conn = self.conn.lock();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO hosts (
                 hostname, status, trusted, last_seq, per_sec_limit, per_hour_limit, per_day_limit,
@@ -116,7 +116,7 @@ impl RelayStore {
     /// Updates host status (`active`, `idle`, `offline`, `throttled`, `banned`).
     pub fn update_host_status(&self, hostname: &str, status: HostStatus) -> RelayResult<bool> {
         let now = Datetime::now().as_str().to_owned();
-        let conn = self.conn.lock();
+        let conn = self.lock_conn();
         let changed = conn.execute(
             "UPDATE hosts SET status = ?1, updated_at = ?2 WHERE hostname = ?3",
             params![host_status_to_str(status), now, hostname],
@@ -132,7 +132,7 @@ impl RelayStore {
         limits: HostRateLimits,
     ) -> RelayResult<bool> {
         let now = Datetime::now().as_str().to_owned();
-        let conn = self.conn.lock();
+        let conn = self.lock_conn();
         let changed = conn.execute(
             "UPDATE hosts
              SET trusted = ?1, per_sec_limit = ?2, per_hour_limit = ?3, per_day_limit = ?4, updated_at = ?5
@@ -152,7 +152,7 @@ impl RelayStore {
     /// Persists the latest upstream firehose sequence cursor processed for `hostname`.
     pub fn update_host_last_seq(&self, hostname: &str, last_seq: i64) -> RelayResult<()> {
         let now = Datetime::now().as_str().to_owned();
-        let conn = self.conn.lock();
+        let conn = self.lock_conn();
         conn.execute(
             "UPDATE hosts SET last_seq = ?1, updated_at = ?2 WHERE hostname = ?3",
             params![last_seq, now, hostname],
@@ -195,7 +195,7 @@ impl RelayStore {
         did_doc_json: Option<&str>,
     ) -> RelayResult<()> {
         let now = Datetime::now().as_str().to_owned();
-        let conn = self.conn.lock();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO repos (did, host, handle, active, status, rev, commit_cid, data_cid, did_doc_json, updated_at)
              VALUES (?1, ?2, ?3, 1, NULL, ?4, ?5, ?6, ?7, ?8)
@@ -231,7 +231,7 @@ impl RelayStore {
         did_doc_json: Option<&str>,
     ) -> RelayResult<()> {
         let now = Datetime::now().as_str().to_owned();
-        let conn = self.conn.lock();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO repos (did, host, handle, active, status, updated_at, did_doc_json)
              VALUES (?1, ?2, ?3, 1, NULL, ?4, ?5)
@@ -262,7 +262,7 @@ impl RelayStore {
     ) -> RelayResult<()> {
         let now = Datetime::now().as_str().to_owned();
         let status_str = status.map(account_status_to_str);
-        let conn = self.conn.lock();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO repos (did, host, active, status, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -323,7 +323,7 @@ impl RelayStore {
     /// Persists a cached DID document JSON string on an existing repo row if present.
     pub fn save_cached_did_doc(&self, did: &Did, did_doc_json: &str) -> RelayResult<()> {
         let now = Datetime::now().as_str().to_owned();
-        let conn = self.conn.lock();
+        let conn = self.lock_conn();
         conn.execute(
             "UPDATE repos SET did_doc_json = ?1, updated_at = ?2 WHERE did = ?3",
             params![did_doc_json, now, did.as_str()],

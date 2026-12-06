@@ -3,7 +3,7 @@ use gpui_telegram_proto::remote_control_contracts::{
     RemoteControlMode, RemoteControllerKind, RemoteSessionDto,
 };
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{broadcast, watch};
@@ -18,6 +18,19 @@ pub enum ControlHubEvent {
     SessionUpdated(RemoteSessionDto),
     SessionDisconnected { session_id: String },
     AllDisconnected { count: usize, override_epoch: u64 },
+}
+
+#[derive(Debug, Clone)]
+struct TrackedSession {
+    dto: RemoteSessionDto,
+    acquired_epoch: u64,
+}
+
+fn is_exclusive_mode(mode: RemoteControlMode) -> bool {
+    matches!(
+        mode,
+        RemoteControlMode::Desktop | RemoteControlMode::AiControl
+    )
 }
 
 /// Cancellation/preemption token checked by in-flight remote or AI MCP operations.
@@ -42,9 +55,10 @@ impl PreemptionToken {
 
     pub fn check(&self) -> EngineResult<()> {
         if self.is_cancelled() {
-            Err(RemoteEngineError::Preempted(
-                "user kill switch or override epoch bumped".to_string(),
-            ))
+            Err(RemoteEngineError::Preempted(format!(
+                "user kill switch or override epoch bumped (token_epoch={})",
+                self.epoch
+            )))
         } else {
             Ok(())
         }
@@ -65,7 +79,7 @@ impl PreemptionToken {
 /// Coordinates active remote-control / AI MCP / assist sessions and instant kill-switch preemption.
 #[derive(Debug)]
 pub struct RemoteControlHub {
-    sessions: RwLock<HashMap<String, RemoteSessionDto>>,
+    sessions: RwLock<BTreeMap<String, TrackedSession>>,
     override_epoch: AtomicU64,
     global_epoch: Option<&'static AtomicU64>,
     epoch_lock: Mutex<()>,
@@ -85,7 +99,7 @@ impl RemoteControlHub {
         let (epoch_tx, _) = watch::channel(initial_epoch);
         let (event_tx, _) = broadcast::channel(128);
         Self {
-            sessions: RwLock::new(HashMap::new()),
+            sessions: RwLock::new(BTreeMap::new()),
             override_epoch: AtomicU64::new(initial_epoch),
             global_epoch,
             epoch_lock: Mutex::new(()),
@@ -106,7 +120,11 @@ impl RemoteControlHub {
     }
 
     pub fn override_epoch(&self) -> u64 {
-        self.override_epoch.load(Ordering::SeqCst)
+        let local = self.override_epoch.load(Ordering::SeqCst);
+        match self.global_epoch {
+            Some(g) => local.max(g.load(Ordering::SeqCst)),
+            None => local,
+        }
     }
 
     pub fn bump_user_override(&self) -> u64 {
@@ -127,7 +145,11 @@ impl RemoteControlHub {
     pub fn preemption_token(&self) -> PreemptionToken {
         let _guard = self.epoch_lock.lock();
         let rx = self.epoch_tx.subscribe();
-        let epoch = *rx.borrow();
+        let local = *rx.borrow();
+        let epoch = match self.global_epoch {
+            Some(g) => local.max(g.load(Ordering::SeqCst)),
+            None => local,
+        };
         PreemptionToken {
             epoch,
             rx,
@@ -148,44 +170,117 @@ impl RemoteControlHub {
             session.last_activity_ms = now;
         }
         let mut guard = self.sessions.write();
-        guard.insert(session.session_id.clone(), session.clone());
+        let acquired_epoch = self.override_epoch();
+        guard.insert(
+            session.session_id.clone(),
+            TrackedSession {
+                dto: session.clone(),
+                acquired_epoch,
+            },
+        );
+        tracing::info!(
+            session_id = %session.session_id,
+            controller_kind = session.controller_kind.as_str(),
+            mode = session.mode.as_str(),
+            acquired_epoch,
+            active_sessions = guard.len(),
+            "registered remote control session"
+        );
         let _ = self
             .event_tx
             .send(ControlHubEvent::SessionStarted(session.clone()));
         session
     }
 
+    /// Acquires an exclusive desktop/AI control lease with deterministic conflict checking.
+    ///
+    /// Inspects *all* existing sessions before performing any preemption or mutation so
+    /// co-existing `Terminal`, `FileTransfer`, or `AiMcp` sessions can never mask an active
+    /// exclusive human `Desktop` (or non-preemptable `AiControl`) lease.
     pub fn acquire_exclusive_lease(
         &self,
         session: RemoteSessionDto,
         allow_preempt_ai: bool,
     ) -> EngineResult<RemoteSessionDto> {
+        if session.session_id.trim().is_empty() {
+            return Err(RemoteEngineError::InvalidArgument(
+                "session_id must not be empty when acquiring an exclusive remote lease".to_string(),
+            ));
+        }
+
         let mut guard = self.sessions.write();
-        if let Some(existing) = guard.values().find(|s| s.session_id != session.session_id) {
-            let can_preempt = allow_preempt_ai
-                && existing.controller_kind == RemoteControllerKind::AiMcp
-                && session.controller_kind != RemoteControllerKind::AiMcp;
-            if !can_preempt && existing.mode == RemoteControlMode::Desktop {
-                return Err(RemoteEngineError::SessionRejected(format!(
-                    "device already controlled by {} ({})",
-                    existing.controller_name, existing.session_id
-                )));
-            }
-            if can_preempt {
-                let evicted: Vec<String> = guard
-                    .iter()
-                    .filter(|(_, s)| s.controller_kind == RemoteControllerKind::AiMcp)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for id in evicted {
-                    guard.remove(&id);
-                    let _ = self
-                        .event_tx
-                        .send(ControlHubEvent::SessionDisconnected { session_id: id });
+
+        // Phase 1: Deterministically inspect ALL other sessions for un-preemptable exclusive conflicts.
+        let blocking = guard
+            .values()
+            .map(|entry| &entry.dto)
+            .filter(|existing| {
+                existing.session_id != session.session_id && is_exclusive_mode(existing.mode)
+            })
+            .filter(|existing| {
+                let can_preempt = allow_preempt_ai
+                    && existing.controller_kind == RemoteControllerKind::AiMcp
+                    && session.controller_kind != RemoteControllerKind::AiMcp;
+                !can_preempt
+            })
+            .min_by(|a, b| {
+                a.started_at_ms
+                    .cmp(&b.started_at_ms)
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            });
+
+        if let Some(existing) = blocking {
+            tracing::warn!(
+                requested_session_id = %session.session_id,
+                requested_controller = session.controller_kind.as_str(),
+                requested_mode = session.mode.as_str(),
+                blocking_session_id = %existing.session_id,
+                blocking_controller = existing.controller_kind.as_str(),
+                blocking_mode = existing.mode.as_str(),
+                allow_preempt_ai,
+                "rejected exclusive remote lease: active exclusive controller holds device"
+            );
+            return Err(RemoteEngineError::SessionRejected(format!(
+                "device already exclusively controlled by '{}' (session_id={}, kind={}, mode={}); disconnect the existing session before acquiring '{}'",
+                existing.controller_name,
+                existing.session_id,
+                existing.controller_kind.as_str(),
+                existing.mode.as_str(),
+                session.session_id,
+            )));
+        }
+
+        // Phase 2: Only after confirming zero blocking conflicts, preempt AI sessions if authorized.
+        if allow_preempt_ai && session.controller_kind != RemoteControllerKind::AiMcp {
+            let mut evicted: Vec<(i64, String)> = guard
+                .values()
+                .filter(|entry| {
+                    entry.dto.session_id != session.session_id
+                        && entry.dto.controller_kind == RemoteControllerKind::AiMcp
+                })
+                .map(|entry| (entry.dto.started_at_ms, entry.dto.session_id.clone()))
+                .collect();
+            evicted.sort();
+            if !evicted.is_empty() {
+                let evicted_ids: Vec<String> = evicted.into_iter().map(|(_, id)| id).collect();
+                for id in &evicted_ids {
+                    guard.remove(id);
+                    let _ = self.event_tx.send(ControlHubEvent::SessionDisconnected {
+                        session_id: id.clone(),
+                    });
                 }
-                self.bump_user_override();
+                let next_epoch = self.bump_user_override();
+                tracing::info!(
+                    preempting_session_id = %session.session_id,
+                    preempting_controller = session.controller_kind.as_str(),
+                    evicted_count = evicted_ids.len(),
+                    evicted_sessions = ?evicted_ids,
+                    override_epoch = next_epoch,
+                    "human controller preempted active AI MCP session(s)"
+                );
             }
         }
+
         let mut session = session;
         let now = chrono::Utc::now().timestamp_millis();
         if session.started_at_ms == 0 {
@@ -194,11 +289,110 @@ impl RemoteControlHub {
         if session.last_activity_ms == 0 {
             session.last_activity_ms = now;
         }
-        guard.insert(session.session_id.clone(), session.clone());
+        let acquired_epoch = self.override_epoch();
+        guard.insert(
+            session.session_id.clone(),
+            TrackedSession {
+                dto: session.clone(),
+                acquired_epoch,
+            },
+        );
+        tracing::info!(
+            session_id = %session.session_id,
+            controller_kind = session.controller_kind.as_str(),
+            mode = session.mode.as_str(),
+            acquired_epoch,
+            active_sessions = guard.len(),
+            "acquired exclusive remote control lease"
+        );
         let _ = self
             .event_tx
             .send(ControlHubEvent::SessionStarted(session.clone()));
         Ok(session)
+    }
+
+    /// Verifies that a privileged remote-control action is authorized by an active, non-preempted
+    /// session lease and matches the current `override_epoch` when supplied.
+    pub fn verify_control_lease(
+        &self,
+        session_id: Option<&str>,
+        expected_epoch: Option<u64>,
+    ) -> EngineResult<u64> {
+        let current_epoch = self.override_epoch();
+        if let Some(expected) = expected_epoch {
+            if expected != current_epoch {
+                tracing::warn!(
+                    session_id = session_id.unwrap_or("<unspecified>"),
+                    caller_epoch = expected,
+                    current_epoch,
+                    "blocked privileged remote action: stale override_epoch"
+                );
+                return Err(RemoteEngineError::Preempted(format!(
+                    "caller override_epoch ({expected}) does not match current override_epoch ({current_epoch}); re-register session after user override or kill switch"
+                )));
+            }
+        }
+
+        let guard = self.sessions.read();
+        if let Some(sid) = session_id {
+            let trimmed = sid.trim();
+            if trimmed.is_empty() {
+                return Err(RemoteEngineError::InvalidArgument(
+                    "session_id must not be empty".to_string(),
+                ));
+            }
+            let Some(entry) = guard.get(trimmed) else {
+                tracing::warn!(
+                    session_id = trimmed,
+                    current_epoch,
+                    active_sessions = guard.len(),
+                    "blocked privileged remote action: session not active"
+                );
+                return Err(RemoteEngineError::Preempted(format!(
+                    "session '{trimmed}' is not active (disconnected or preempted at override_epoch={current_epoch}); acquire a fresh lease before sending control actions"
+                )));
+            };
+            if entry.acquired_epoch != current_epoch {
+                tracing::warn!(
+                    session_id = trimmed,
+                    session_epoch = entry.acquired_epoch,
+                    current_epoch,
+                    "blocked privileged remote action: session preempted by user override"
+                );
+                return Err(RemoteEngineError::Preempted(format!(
+                    "session '{trimmed}' (epoch={}) was preempted by user override (current override_epoch={current_epoch}); re-acquire lease to resume",
+                    entry.acquired_epoch
+                )));
+            }
+            return Ok(current_epoch);
+        }
+
+        if guard.is_empty() {
+            tracing::warn!(
+                current_epoch,
+                "blocked privileged remote action: no active remote control session"
+            );
+            return Err(RemoteEngineError::Preempted(format!(
+                "no active remote control lease (override_epoch={current_epoch}); register or acquire a session via sessions.register / sessions.acquire_lease first"
+            )));
+        }
+
+        if !guard
+            .values()
+            .any(|entry| entry.acquired_epoch == current_epoch)
+        {
+            tracing::warn!(
+                current_epoch,
+                stale_sessions = guard.len(),
+                "blocked privileged remote action: all active sessions preempted by override_epoch bump"
+            );
+            return Err(RemoteEngineError::Preempted(format!(
+                "all {} active session(s) were preempted by user override (current override_epoch={current_epoch}); re-register or re-acquire lease to resume",
+                guard.len()
+            )));
+        }
+
+        Ok(current_epoch)
     }
 
     pub fn touch_session(
@@ -209,9 +403,10 @@ impl RemoteControlHub {
         fps: Option<u32>,
     ) -> bool {
         let mut guard = self.sessions.write();
-        let Some(sess) = guard.get_mut(session_id) else {
+        let Some(entry) = guard.get_mut(session_id) else {
             return false;
         };
+        let sess = &mut entry.dto;
         sess.last_activity_ms = chrono::Utc::now().timestamp_millis();
         if active_tool.is_some() {
             sess.active_tool = active_tool;
@@ -229,13 +424,22 @@ impl RemoteControlHub {
     }
 
     pub fn list_sessions(&self) -> Vec<RemoteSessionDto> {
-        let mut list: Vec<_> = self.sessions.read().values().cloned().collect();
-        list.sort_by_key(|s| s.started_at_ms);
+        let mut list: Vec<_> = self
+            .sessions
+            .read()
+            .values()
+            .map(|e| e.dto.clone())
+            .collect();
+        list.sort_by(|a, b| {
+            a.started_at_ms
+                .cmp(&b.started_at_ms)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
         list
     }
 
     pub fn get_session(&self, session_id: &str) -> Option<RemoteSessionDto> {
-        self.sessions.read().get(session_id).cloned()
+        self.sessions.read().get(session_id).map(|e| e.dto.clone())
     }
 
     pub fn active_count(&self) -> usize {
@@ -245,7 +449,12 @@ impl RemoteControlHub {
     pub fn disconnect_session(&self, session_id: &str) -> bool {
         let removed = self.sessions.write().remove(session_id).is_some();
         if removed {
-            self.bump_user_override();
+            let epoch = self.bump_user_override();
+            tracing::info!(
+                session_id,
+                override_epoch = epoch,
+                "disconnected remote control session and bumped override_epoch"
+            );
             let _ = self.event_tx.send(ControlHubEvent::SessionDisconnected {
                 session_id: session_id.to_string(),
             });
@@ -273,6 +482,11 @@ impl RemoteControlHub {
             n
         };
         let epoch = self.bump_user_override();
+        tracing::warn!(
+            disconnected_count = count,
+            override_epoch = epoch,
+            "kill switch invoked: disconnected all remote control sessions"
+        );
         let _ = self.event_tx.send(ControlHubEvent::AllDisconnected {
             count,
             override_epoch: epoch,

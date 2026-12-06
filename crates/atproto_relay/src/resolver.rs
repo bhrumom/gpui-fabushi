@@ -1,11 +1,9 @@
-//! Cached DID Document resolver supporting `did:plc`, `did:web`, SSRF validation,
-//! local registration, and one-time force-refresh on signature mismatch.
+//! DID Document resolver (`did:plc` & `did:web`) with local registry, SQLite cache, SSRF guard,
+//! and bounded streaming HTTP response reads.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
-
-use parking_lot::RwLock;
 
 use atproto_core::syntax::{Did, DidDocument};
 
@@ -13,7 +11,10 @@ use crate::error::{RelayError, RelayResult};
 use crate::security::validate_outbound_url_with_dns;
 use crate::store::RelayStore;
 
-/// Resolves and caches W3C/ATProto [`DidDocument`]s across memory, SQLite, local registry, and HTTP.
+/// Hard upper bound on DID document response bodies (`1 MiB`) to prevent OOM DoS from untrusted hosts.
+pub const MAX_DID_DOC_BYTES: usize = 1024 * 1024;
+
+/// Cached DID document resolver with strict SSRF protection and key-rotation refresh support.
 #[derive(Clone)]
 pub struct DidResolver {
     store: RelayStore,
@@ -25,7 +26,7 @@ pub struct DidResolver {
 }
 
 impl DidResolver {
-    /// Creates a new resolver backed by `store` and `plc_url`.
+    /// Creates a new `DidResolver` backed by `store` and outbound `plc_url`.
     pub fn new(store: RelayStore, plc_url: String, dev_mode: bool) -> RelayResult<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
@@ -45,11 +46,32 @@ impl DidResolver {
     /// Registers a local/in-process DID Document (used by co-located PDS services and offline tests).
     pub fn register_did_document(&self, doc: DidDocument) {
         let did = doc.id.clone();
-        if let Ok(json) = serde_json::to_string(&doc) {
-            let _ = self.store.save_cached_did_doc(&did, &json);
+        match serde_json::to_string(&doc) {
+            Ok(json) => {
+                if let Err(err) = self.store.save_cached_did_doc(&did, &json) {
+                    tracing::warn!(
+                        did = %did,
+                        error = %err,
+                        "failed to persist registered DID document to relay cache"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    did = %did,
+                    error = %err,
+                    "failed to serialize registered DID document"
+                );
+            }
         }
-        self.registered.write().insert(did.clone(), doc.clone());
-        self.cache.write().insert(did, doc);
+        self.registered
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(did.clone(), doc.clone());
+        self.cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(did, doc);
     }
 
     /// Resolves the [`DidDocument`] for `did`.
@@ -60,22 +82,49 @@ impl DidResolver {
     /// (falling back to any locally registered DID document when present).
     pub async fn resolve(&self, did: &Did, force_refresh: bool) -> RelayResult<DidDocument> {
         if !force_refresh {
-            if let Some(doc) = self.cache.read().get(did).cloned() {
+            if let Some(doc) = self
+                .cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(did)
+                .cloned()
+            {
                 return Ok(doc);
             }
-            if let Some(doc) = self.registered.read().get(did).cloned() {
-                self.cache.write().insert(did.clone(), doc.clone());
+            if let Some(doc) = self
+                .registered
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(did)
+                .cloned()
+            {
+                self.cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(did.clone(), doc.clone());
                 return Ok(doc);
             }
             if let Some(json) = self.store.get_cached_did_doc(did)?
                 && let Ok(doc) = serde_json::from_str::<DidDocument>(&json)
                 && doc.validate_id(did).is_ok()
             {
-                self.cache.write().insert(did.clone(), doc.clone());
+                self.cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(did.clone(), doc.clone());
                 return Ok(doc);
             }
-        } else if let Some(doc) = self.registered.read().get(did).cloned() {
-            self.cache.write().insert(did.clone(), doc.clone());
+        } else if let Some(doc) = self
+            .registered
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(did)
+            .cloned()
+        {
+            self.cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(did.clone(), doc.clone());
             return Ok(doc);
         }
 
@@ -94,13 +143,18 @@ impl DidResolver {
         };
 
         let validated_url = validate_outbound_url_with_dns(&target_url, self.dev_mode).await?;
-        let resp = self
+        let mut resp = self
             .http
             .get(validated_url)
-            .header(reqwest::header::ACCEPT, "application/did+ld+json, application/json")
+            .header(
+                reqwest::header::ACCEPT,
+                "application/did+ld+json, application/json",
+            )
             .send()
             .await
-            .map_err(|e| RelayError::Upstream(format!("DID resolution request failed for '{did}': {e}")))?;
+            .map_err(|e| {
+                RelayError::Upstream(format!("DID resolution request failed for '{did}': {e}"))
+            })?;
 
         if !resp.status().is_success() {
             return Err(RelayError::Upstream(format!(
@@ -109,22 +163,53 @@ impl DidResolver {
             )));
         }
 
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| RelayError::Upstream(format!("failed reading DID document body for '{did}': {e}")))?;
+        if let Some(cl) = resp.content_length()
+            && cl > MAX_DID_DOC_BYTES as u64
+        {
+            return Err(RelayError::Upstream(format!(
+                "DID document for '{did}' exceeds maximum allowed size of {MAX_DID_DOC_BYTES} bytes (content-length {cl})"
+            )));
+        }
+
+        let mut raw = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            RelayError::Upstream(format!("failed reading DID document body for '{did}': {e}"))
+        })? {
+            if raw.len().saturating_add(chunk.len()) > MAX_DID_DOC_BYTES {
+                return Err(RelayError::Upstream(format!(
+                    "DID document for '{did}' exceeds maximum allowed size of {MAX_DID_DOC_BYTES} bytes"
+                )));
+            }
+            raw.extend_from_slice(&chunk);
+        }
+
+        let body = String::from_utf8(raw).map_err(|e| {
+            RelayError::InvalidCommit(format!("DID document for '{did}' is not valid UTF-8: {e}"))
+        })?;
         let doc: DidDocument = serde_json::from_str(&body).map_err(|e| {
             RelayError::InvalidCommit(format!("invalid DID document JSON for '{did}': {e}"))
         })?;
         doc.validate_id(did)?;
 
-        let _ = self.store.save_cached_did_doc(did, &body);
-        self.cache.write().insert(did.clone(), doc.clone());
+        if let Err(err) = self.store.save_cached_did_doc(did, &body) {
+            tracing::warn!(
+                did = %did,
+                error = %err,
+                "failed to persist resolved DID document to relay SQLite cache"
+            );
+        }
+        self.cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(did.clone(), doc.clone());
         Ok(doc)
     }
 
     /// Evicts `did` from the in-memory cache so the next lookup refreshes it.
     pub fn invalidate(&self, did: &Did) {
-        self.cache.write().remove(did);
+        self.cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(did);
     }
 }

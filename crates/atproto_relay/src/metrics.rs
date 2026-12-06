@@ -1,10 +1,9 @@
 //! Atomic Prometheus metrics counters and active firehose/Jetstream consumer registry.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
-use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
 use atproto_core::syntax::Datetime;
@@ -114,17 +113,21 @@ impl RelayMetrics {
     ) -> ConsumerGuard {
         let id = self.inner.next_consumer_id.fetch_add(1, Ordering::Relaxed);
         let events_sent = Arc::new(AtomicU64::new(0));
-        self.inner.consumers.write().insert(
-            id,
-            ConsumerEntry {
+        self.inner
+            .consumers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
                 id,
-                kind,
-                remote_addr,
-                cursor,
-                connected_at: Datetime::now(),
-                events_sent: Arc::clone(&events_sent),
-            },
-        );
+                ConsumerEntry {
+                    id,
+                    kind,
+                    remote_addr,
+                    cursor,
+                    connected_at: Datetime::now(),
+                    events_sent: Arc::clone(&events_sent),
+                },
+            );
         ConsumerGuard {
             inner: Arc::clone(&self.inner),
             id,
@@ -134,7 +137,11 @@ impl RelayMetrics {
 
     /// Returns a snapshot of all currently connected firehose and Jetstream consumers.
     pub fn list_consumers(&self) -> Vec<ConsumerView> {
-        let guard = self.inner.consumers.read();
+        let guard = self
+            .inner
+            .consumers
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<ConsumerView> = guard
             .values()
             .map(|c| ConsumerView {
@@ -152,7 +159,11 @@ impl RelayMetrics {
 
     /// Returns `(active_firehose_consumers, active_jetstream_consumers)`.
     pub fn active_consumer_counts(&self) -> (u64, u64) {
-        let guard = self.inner.consumers.read();
+        let guard = self
+            .inner
+            .consumers
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let mut firehose = 0u64;
         let mut jetstream = 0u64;
         for c in guard.values() {
@@ -222,6 +233,10 @@ impl ConsumerGuard {
 
 impl Drop for ConsumerGuard {
     fn drop(&mut self) {
-        self.inner.consumers.write().remove(&self.id);
+        self.inner
+            .consumers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
     }
 }

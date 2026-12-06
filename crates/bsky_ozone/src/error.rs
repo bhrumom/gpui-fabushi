@@ -1,9 +1,10 @@
 //! XRPC error types and HTTP status mappings for `bsky_ozone`.
 
+use std::fmt;
+
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use thiserror::Error;
 
 use atproto_core::error::AtprotoError;
 use atproto_core::lexicon::XrpcErrorBody;
@@ -12,59 +13,52 @@ use atproto_core::lexicon::XrpcErrorBody;
 pub type OzoneResult<T> = std::result::Result<T, OzoneError>;
 
 /// Canonical Ozone moderation & labeler service errors mapped to ATProto XRPC JSON responses.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum OzoneError {
-    #[error("invalid request: {0}")]
     InvalidRequest(String),
-
-    #[error("invalid label: {0}")]
     InvalidLabel(String),
-
-    #[error("cannot delete self: {0}")]
     CannotDeleteSelf(String),
-
-    #[error("team member already exists: {0}")]
     MemberAlreadyExists(String),
-
-    #[error("team member not found: {0}")]
     MemberNotFound(String),
-
-    #[error("duplicate external id: {0}")]
     DuplicateExternalId(String),
-
-    #[error("subject has conflicting action: {0}")]
     SubjectHasAction(String),
-
-    #[error("repo not found: {0}")]
     RepoNotFound(String),
-
-    #[error("record not found: {0}")]
     RecordNotFound(String),
-
-    #[error("not found: {0}")]
     NotFound(String),
-
-    #[error("authentication required: {0}")]
     AuthRequired(String),
-
-    #[error("invalid token: {0}")]
     InvalidToken(String),
-
-    #[error("expired token: {0}")]
     ExpiredToken(String),
-
-    #[error("forbidden: {0}")]
     Forbidden(String),
-
-    #[error("method not allowed: {0}")]
     MethodNotAllowed(String),
-
-    #[error("upgrade required: {0}")]
     UpgradeRequired(String),
-
-    #[error("internal server error: {0}")]
     Internal(String),
 }
+
+impl fmt::Display for OzoneError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRequest(m) => write!(f, "invalid request: {m}"),
+            Self::InvalidLabel(m) => write!(f, "invalid label: {m}"),
+            Self::CannotDeleteSelf(m) => write!(f, "cannot delete self: {m}"),
+            Self::MemberAlreadyExists(m) => write!(f, "team member already exists: {m}"),
+            Self::MemberNotFound(m) => write!(f, "team member not found: {m}"),
+            Self::DuplicateExternalId(m) => write!(f, "duplicate external id: {m}"),
+            Self::SubjectHasAction(m) => write!(f, "subject has conflicting action: {m}"),
+            Self::RepoNotFound(m) => write!(f, "repo not found: {m}"),
+            Self::RecordNotFound(m) => write!(f, "record not found: {m}"),
+            Self::NotFound(m) => write!(f, "not found: {m}"),
+            Self::AuthRequired(m) => write!(f, "authentication required: {m}"),
+            Self::InvalidToken(m) => write!(f, "invalid token: {m}"),
+            Self::ExpiredToken(m) => write!(f, "expired token: {m}"),
+            Self::Forbidden(m) => write!(f, "forbidden: {m}"),
+            Self::MethodNotAllowed(m) => write!(f, "method not allowed: {m}"),
+            Self::UpgradeRequired(m) => write!(f, "upgrade required: {m}"),
+            Self::Internal(m) => write!(f, "internal server error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for OzoneError {}
 
 impl OzoneError {
     /// Returns the `(HTTP StatusCode, XRPC PascalCase error code, detail message)` triple.

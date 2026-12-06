@@ -1,5 +1,5 @@
+use crate::sync_lock::RwLock;
 use chrono::{DateTime, Utc};
-use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;

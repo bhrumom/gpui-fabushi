@@ -7,9 +7,8 @@ pub mod well_known;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::routing::{any, get, post};
-use tower_http::cors::{Any, CorsLayer};
 
 use crate::error::{PdsError, PdsResult};
 use crate::jwt::{extract_bearer_token, verify_admin_basic_auth};
@@ -227,13 +226,37 @@ pub fn build_router(pds: PdsService) -> Router {
         .route("/xrpc/{nsid}", any(well_known::proxy_catchall))
         .layer(axum::middleware::from_fn(reject_proxied_protected_middleware))
         .layer(DefaultBodyLimit::max(max_body))
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(Any),
-        )
+        .layer(axum::middleware::from_fn(permissive_cors_middleware))
         .with_state(pds)
+}
+
+async fn permissive_cors_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if req.method() == Method::OPTIONS {
+        let mut resp = axum::response::IntoResponse::into_response(StatusCode::NO_CONTENT);
+        apply_permissive_cors_headers(resp.headers_mut());
+        return resp;
+    }
+    let mut resp = next.run(req).await;
+    apply_permissive_cors_headers(resp.headers_mut());
+    resp
+}
+
+fn apply_permissive_cors_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("*"),
+    );
 }
 
 async fn reject_proxied_protected_middleware(

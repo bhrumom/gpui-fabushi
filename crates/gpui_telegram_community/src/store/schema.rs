@@ -445,4 +445,96 @@ CREATE TABLE IF NOT EXISTS community_bot_cooldowns (
     hourly_count INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (bot_actor_id, scope_key)
 ) STRICT;
+
+-- Partial B-tree indexes for O(log N) public media reference checks on actors and communities
+CREATE INDEX IF NOT EXISTS idx_community_actors_avatar_media
+    ON community_actors(avatar_media_id) WHERE avatar_media_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_community_actors_banner_media
+    ON community_actors(banner_media_id) WHERE banner_media_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_communities_icon_media
+    ON communities(icon_media_id) WHERE icon_media_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_communities_banner_media
+    ON communities(banner_media_id) WHERE banner_media_id IS NOT NULL;
+
+-- Inverted index for O(log N) media attachment lookups across posts & comments (no FK so
+-- reverse-FK wipes clean up seamlessly via AFTER DELETE triggers without violating constraints)
+CREATE TABLE IF NOT EXISTS comm_media_ref_index (
+    media_id TEXT NOT NULL,
+    source_kind TEXT NOT NULL CHECK (source_kind IN ('post', 'comment')),
+    source_id TEXT NOT NULL,
+    PRIMARY KEY (media_id, source_kind, source_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_comm_media_ref_index_source
+    ON comm_media_ref_index(source_kind, source_id);
+
+CREATE TRIGGER IF NOT EXISTS trg_community_posts_media_ai
+AFTER INSERT ON community_posts
+WHEN NEW.media_json != '[]' AND json_valid(NEW.media_json)
+BEGIN
+    INSERT OR IGNORE INTO comm_media_ref_index(media_id, source_kind, source_id)
+    SELECT CAST(json_extract(je.value, '$.media_id') AS TEXT), 'post', NEW.post_id
+    FROM json_each(NEW.media_json) AS je
+    WHERE json_extract(je.value, '$.media_id') IS NOT NULL
+      AND CAST(json_extract(je.value, '$.media_id') AS TEXT) != '';
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_community_posts_media_au
+AFTER UPDATE OF media_json ON community_posts
+BEGIN
+    DELETE FROM comm_media_ref_index WHERE source_kind = 'post' AND source_id = OLD.post_id;
+    INSERT OR IGNORE INTO comm_media_ref_index(media_id, source_kind, source_id)
+    SELECT CAST(json_extract(je.value, '$.media_id') AS TEXT), 'post', NEW.post_id
+    FROM json_each(CASE WHEN NEW.media_json != '[]' AND json_valid(NEW.media_json) THEN NEW.media_json ELSE '[]' END) AS je
+    WHERE json_extract(je.value, '$.media_id') IS NOT NULL
+      AND CAST(json_extract(je.value, '$.media_id') AS TEXT) != '';
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_community_posts_media_ad
+AFTER DELETE ON community_posts
+BEGIN
+    DELETE FROM comm_media_ref_index WHERE source_kind = 'post' AND source_id = OLD.post_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_community_comments_media_ai
+AFTER INSERT ON community_comments
+WHEN NEW.media_json != '[]' AND json_valid(NEW.media_json)
+BEGIN
+    INSERT OR IGNORE INTO comm_media_ref_index(media_id, source_kind, source_id)
+    SELECT CAST(json_extract(je.value, '$.media_id') AS TEXT), 'comment', NEW.comment_id
+    FROM json_each(NEW.media_json) AS je
+    WHERE json_extract(je.value, '$.media_id') IS NOT NULL
+      AND CAST(json_extract(je.value, '$.media_id') AS TEXT) != '';
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_community_comments_media_au
+AFTER UPDATE OF media_json ON community_comments
+BEGIN
+    DELETE FROM comm_media_ref_index WHERE source_kind = 'comment' AND source_id = OLD.comment_id;
+    INSERT OR IGNORE INTO comm_media_ref_index(media_id, source_kind, source_id)
+    SELECT CAST(json_extract(je.value, '$.media_id') AS TEXT), 'comment', NEW.comment_id
+    FROM json_each(CASE WHEN NEW.media_json != '[]' AND json_valid(NEW.media_json) THEN NEW.media_json ELSE '[]' END) AS je
+    WHERE json_extract(je.value, '$.media_id') IS NOT NULL
+      AND CAST(json_extract(je.value, '$.media_id') AS TEXT) != '';
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_community_comments_media_ad
+AFTER DELETE ON community_comments
+BEGIN
+    DELETE FROM comm_media_ref_index WHERE source_kind = 'comment' AND source_id = OLD.comment_id;
+END;
+
+-- Idempotent backfill for databases upgraded from pre-index schema
+INSERT OR IGNORE INTO comm_media_ref_index(media_id, source_kind, source_id)
+SELECT CAST(json_extract(je.value, '$.media_id') AS TEXT), 'post', p.post_id
+FROM community_posts p, json_each(p.media_json) AS je
+WHERE p.media_json != '[]' AND json_valid(p.media_json)
+  AND json_extract(je.value, '$.media_id') IS NOT NULL
+  AND CAST(json_extract(je.value, '$.media_id') AS TEXT) != '';
+
+INSERT OR IGNORE INTO comm_media_ref_index(media_id, source_kind, source_id)
+SELECT CAST(json_extract(je.value, '$.media_id') AS TEXT), 'comment', c.comment_id
+FROM community_comments c, json_each(c.media_json) AS je
+WHERE c.media_json != '[]' AND json_valid(c.media_json)
+  AND json_extract(je.value, '$.media_id') IS NOT NULL
+  AND CAST(json_extract(je.value, '$.media_id') AS TEXT) != '';
 "#;

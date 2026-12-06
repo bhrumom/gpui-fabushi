@@ -137,14 +137,7 @@ impl SecretRedactor {
         // 2. PEM private key blocks
         text = redact_pem_blocks(&text, &mut report);
 
-        // 3. Bearer / Basic auth headers
-        text = redact_auth_scheme(
-            &text,
-            "Bearer ",
-            "[REDACTED:BEARER_TOKEN]",
-            "bearer_token",
-            &mut report,
-        );
+        // 3. Bearer / Basic auth headers (case-insensitive)
         text = redact_auth_scheme(
             &text,
             "bearer ",
@@ -154,19 +147,19 @@ impl SecretRedactor {
         );
         text = redact_auth_scheme(
             &text,
-            "Basic ",
+            "basic ",
             "[REDACTED:BASIC_AUTH]",
             "basic_auth",
             &mut report,
         );
 
-        // 4. Prefixed secret tokens (`sk-`, `ghp_`, `xoxb-`, `AIza`, `AKIA`)
+        // 4. Prefixed secret tokens (`fb_sk_`, `sk-`, `ghp_`, `xoxb-`, `AIza`, `AKIA`, etc.)
         text = redact_prefixed_tokens(&text, &mut report);
 
         // 5. Raw JWT tokens (`eyJ<header>.<payload>.<sig>`)
         text = redact_jwt_tokens(&text, &mut report);
 
-        // 6. Key-value credential assignments (`api_key=...`, `ct0=...`, `auth_token=...`, etc.)
+        // 6. Key-value credential assignments (`api_key=...`, `export FOO_TOKEN=...`, `ct0=...`, etc.)
         text = redact_key_value_secrets(&text, &mut report);
 
         (text, report)
@@ -232,54 +225,63 @@ fn redact_pem_blocks(input: &str, report: &mut RedactionReport) -> String {
 
 fn redact_auth_scheme(
     input: &str,
-    prefix: &str,
+    scheme_lower: &str,
     replacement: &str,
     category: &str,
     report: &mut RedactionReport,
 ) -> String {
+    let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(prefix) {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + prefix.len()..];
+    let mut idx = 0usize;
+    while idx < input.len() {
+        let Some(rel) = lower[idx..].find(scheme_lower) else {
+            out.push_str(&input[idx..]);
+            break;
+        };
+        let start = idx + rel;
+        let tok_start = start + scheme_lower.len();
+        let after = &input[tok_start..];
         let tok_len = after
             .char_indices()
             .take_while(|(_, c)| is_token_char(*c))
-            .map(|(idx, c)| idx + c.len_utf8())
+            .map(|(i, c)| i + c.len_utf8())
             .last()
             .unwrap_or(0);
         let token = &after[..tok_len];
-        if tok_len >= 8 && !token.starts_with("[REDACTED") {
-            out.push_str(prefix);
+        if tok_len >= 8 && !token.contains("[REDACTED") {
+            out.push_str(&input[idx..tok_start]);
             out.push_str(replacement);
             report.record(category);
-            rest = &after[tok_len..];
+            idx = tok_start + tok_len;
         } else {
-            out.push_str(prefix);
-            rest = after;
+            out.push_str(&input[idx..tok_start]);
+            idx = tok_start;
         }
     }
-    out.push_str(rest);
     out
 }
 
 fn redact_prefixed_tokens(input: &str, report: &mut RedactionReport) -> String {
     const PREFIXES: &[(&str, usize, &str, &str)] = &[
-        ("sk-ant-", 16, "[REDACTED:ANTHROPIC_KEY]", "anthropic_key"),
-        ("sk-proj-", 16, "[REDACTED:OPENAI_KEY]", "openai_key"),
-        ("sk-", 18, "[REDACTED:API_KEY]", "api_key"),
-        ("github_pat_", 18, "[REDACTED:GITHUB_TOKEN]", "github_token"),
-        ("ghp_", 16, "[REDACTED:GITHUB_TOKEN]", "github_token"),
-        ("gho_", 16, "[REDACTED:GITHUB_TOKEN]", "github_token"),
-        ("ghs_", 16, "[REDACTED:GITHUB_TOKEN]", "github_token"),
-        ("ghu_", 16, "[REDACTED:GITHUB_TOKEN]", "github_token"),
-        ("xoxb-", 14, "[REDACTED:SLACK_TOKEN]", "slack_token"),
-        ("xoxp-", 14, "[REDACTED:SLACK_TOKEN]", "slack_token"),
-        ("xoxa-", 14, "[REDACTED:SLACK_TOKEN]", "slack_token"),
-        ("xoxr-", 14, "[REDACTED:SLACK_TOKEN]", "slack_token"),
-        ("AIza", 24, "[REDACTED:GOOGLE_API_KEY]", "google_api_key"),
-        ("AKIA", 18, "[REDACTED:AWS_ACCESS_KEY]", "aws_access_key"),
-        ("ASIA", 18, "[REDACTED:AWS_ACCESS_KEY]", "aws_access_key"),
+        ("fb_sk_", 12, "[REDACTED:FABUSHI_KEY]", "fabushi_key"),
+        ("sk-ant-", 14, "[REDACTED:ANTHROPIC_KEY]", "anthropic_key"),
+        ("sk-proj-", 14, "[REDACTED:OPENAI_KEY]", "openai_key"),
+        ("sk-", 12, "[REDACTED:API_KEY]", "api_key"),
+        ("github_pat_", 16, "[REDACTED:GITHUB_TOKEN]", "github_token"),
+        ("ghp_", 12, "[REDACTED:GITHUB_TOKEN]", "github_token"),
+        ("gho_", 12, "[REDACTED:GITHUB_TOKEN]", "github_token"),
+        ("ghs_", 12, "[REDACTED:GITHUB_TOKEN]", "github_token"),
+        ("ghu_", 12, "[REDACTED:GITHUB_TOKEN]", "github_token"),
+        ("xoxb-", 12, "[REDACTED:SLACK_TOKEN]", "slack_token"),
+        ("xoxp-", 12, "[REDACTED:SLACK_TOKEN]", "slack_token"),
+        ("xoxa-", 12, "[REDACTED:SLACK_TOKEN]", "slack_token"),
+        ("xoxr-", 12, "[REDACTED:SLACK_TOKEN]", "slack_token"),
+        ("AIza", 12, "[REDACTED:GOOGLE_API_KEY]", "google_api_key"),
+        ("AKIA", 16, "[REDACTED:AWS_ACCESS_KEY]", "aws_access_key"),
+        ("ASIA", 16, "[REDACTED:AWS_ACCESS_KEY]", "aws_access_key"),
+        ("tvly-", 12, "[REDACTED:API_KEY]", "api_key"),
+        ("pplx-", 12, "[REDACTED:API_KEY]", "api_key"),
+        ("BSA", 12, "[REDACTED:API_KEY]", "api_key"),
     ];
 
     let mut out = String::with_capacity(input.len());
@@ -354,7 +356,7 @@ fn redact_jwt_tokens(input: &str, report: &mut RedactionReport) -> String {
             let p2 = parts.next().unwrap_or("");
             let p3 = parts.next().unwrap_or("");
             let extra = parts.next();
-            if tok.len() >= 24 && extra.is_none() && p1.len() >= 4 && p2.len() >= 4 && p3.len() >= 4
+            if tok.len() >= 20 && extra.is_none() && p1.len() >= 4 && p2.len() >= 4 && p3.len() >= 4
             {
                 out.push_str("[REDACTED:JWT]");
                 report.record("jwt");
@@ -406,6 +408,32 @@ fn redact_key_value_secrets(input: &str, report: &mut RedactionReport) -> String
     let mut lines_out = Vec::new();
     for line in input.split('\n') {
         let mut modified = line.to_string();
+        // Catch generic `.env` / `export FOO_KEY=...` assignments whose prefix isn't in `KEYS`.
+        if let Some((lhs, rhs)) = modified.split_once('=') {
+            let key_clean = lhs.trim().trim_start_matches("export ").trim();
+            let key_upper = key_clean.to_ascii_uppercase();
+            let is_sensitive_env_key = !key_upper.is_empty()
+                && key_upper
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && (key_upper.ends_with("_KEY")
+                    || key_upper.ends_with("_SECRET")
+                    || key_upper.ends_with("_TOKEN")
+                    || key_upper.ends_with("_PASSWORD")
+                    || key_upper.contains("API_KEY")
+                    || key_upper.contains("PRIVATE_KEY")
+                    || key_upper.contains("ACCESS_KEY")
+                    || key_upper == "PASSWORD"
+                    || key_upper == "SECRET");
+            let rhs_trimmed = rhs.trim().trim_matches(|c| c == '"' || c == '\'');
+            if is_sensitive_env_key && rhs_trimmed.len() >= 6 && !rhs_trimmed.contains("[REDACTED")
+            {
+                modified = format!("{lhs}=[REDACTED:SECRET]");
+                report.record("key_value_secret");
+                lines_out.push(modified);
+                continue;
+            }
+        }
         for key in KEYS {
             let mut search_from = 0usize;
             loop {

@@ -1,9 +1,10 @@
 //! Error types and ATProto XRPC JSON error response mapping for `atproto_relay`.
 
+use std::fmt;
+
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use thiserror::Error;
 
 use atproto_core::error::AtprotoError;
 use atproto_core::lexicon::XrpcErrorBody;
@@ -12,64 +13,75 @@ use atproto_core::lexicon::XrpcErrorBody;
 pub type RelayResult<T> = std::result::Result<T, RelayError>;
 
 /// Structured Relay error mapped directly to ATProto XRPC HTTP status codes and error identifiers.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum RelayError {
-    #[error("InvalidRequest: {0}")]
     InvalidRequest(String),
-
-    #[error("HostBanned: {0}")]
     HostBanned(String),
-
-    #[error("HostNotFound: {0}")]
     HostNotFound(String),
-
-    #[error("RepoNotFound: {0}")]
     RepoNotFound(String),
-
-    #[error("RepoTakendown: {0}")]
     RepoTakendown(String),
-
-    #[error("FutureRev: {0}")]
     FutureRev(String),
-
-    #[error("NonMonotonicRev: {0}")]
     NonMonotonicRev(String),
-
-    #[error("InvalidCommit: {0}")]
     InvalidCommit(String),
-
-    #[error("AuthRequired: {0}")]
     Unauthorized(String),
-
-    #[error("Forbidden: {0}")]
     Forbidden(String),
-
-    #[error("NotFound: {0}")]
     NotFound(String),
-
-    #[error("MethodNotAllowed: {0}")]
     MethodNotAllowed(String),
-
-    #[error("UpgradeRequired: {0}")]
     UpgradeRequired(String),
-
-    #[error("RateLimitExceeded: {0}")]
     RateLimitExceeded(String),
-
-    #[error("UpstreamFailure: {0}")]
     Upstream(String),
-
-    #[error("ServiceUnavailable: {0}")]
     ServiceUnavailable(String),
-
-    #[error("Database error: {0}")]
-    Database(#[from] rusqlite::Error),
-
-    #[error("ATProto protocol error: {0}")]
-    Atproto(#[from] AtprotoError),
-
-    #[error("Internal error: {0}")]
+    Database(rusqlite::Error),
+    Atproto(AtprotoError),
     Internal(String),
+}
+
+impl fmt::Display for RelayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRequest(m) => write!(f, "InvalidRequest: {m}"),
+            Self::HostBanned(m) => write!(f, "HostBanned: {m}"),
+            Self::HostNotFound(m) => write!(f, "HostNotFound: {m}"),
+            Self::RepoNotFound(m) => write!(f, "RepoNotFound: {m}"),
+            Self::RepoTakendown(m) => write!(f, "RepoTakendown: {m}"),
+            Self::FutureRev(m) => write!(f, "FutureRev: {m}"),
+            Self::NonMonotonicRev(m) => write!(f, "NonMonotonicRev: {m}"),
+            Self::InvalidCommit(m) => write!(f, "InvalidCommit: {m}"),
+            Self::Unauthorized(m) => write!(f, "AuthRequired: {m}"),
+            Self::Forbidden(m) => write!(f, "Forbidden: {m}"),
+            Self::NotFound(m) => write!(f, "NotFound: {m}"),
+            Self::MethodNotAllowed(m) => write!(f, "MethodNotAllowed: {m}"),
+            Self::UpgradeRequired(m) => write!(f, "UpgradeRequired: {m}"),
+            Self::RateLimitExceeded(m) => write!(f, "RateLimitExceeded: {m}"),
+            Self::Upstream(m) => write!(f, "UpstreamFailure: {m}"),
+            Self::ServiceUnavailable(m) => write!(f, "ServiceUnavailable: {m}"),
+            Self::Database(e) => write!(f, "Database error: {e}"),
+            Self::Atproto(e) => write!(f, "ATProto protocol error: {e}"),
+            Self::Internal(m) => write!(f, "Internal error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for RelayError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Database(e) => Some(e),
+            Self::Atproto(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for RelayError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Database(err)
+    }
+}
+
+impl From<AtprotoError> for RelayError {
+    fn from(err: AtprotoError) -> Self {
+        Self::Atproto(err)
+    }
 }
 
 impl RelayError {

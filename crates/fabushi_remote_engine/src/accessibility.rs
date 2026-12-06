@@ -1,4 +1,6 @@
-use crate::error::{EngineResult, RemoteEngineError};
+use crate::error::EngineResult;
+#[cfg(target_os = "macos")]
+use crate::error::RemoteEngineError;
 use crate::is_headless_test_env;
 use gpui_telegram_proto::remote_control_contracts::AccessibilityNodeDto;
 

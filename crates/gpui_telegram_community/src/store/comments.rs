@@ -15,7 +15,6 @@ use gpui_telegram_proto::community_contracts::{
     ToggleActionResponse, VerifiedTier, VoteResponse,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use uuid::Uuid;
 
 fn hydrate_comment_conn(
     conn: &Connection,
@@ -162,7 +161,7 @@ pub fn create_comment_tx(
         None
     };
 
-    let comment_id = format!("cmt_{}", Uuid::new_v4().simple());
+    let comment_id = format!("cmt_{}", crate::new_simple_id());
     let (depth, path, root_comment_id, parent_author_id, bot_hop_count) =
         if let Some(pid) = req.parent_comment_id.as_deref().filter(|s| !s.trim().is_empty()) {
             let (p_post_id, p_depth, p_path, p_root, p_author, p_hops): (String, i64, String, Option<String>, String, i64) = tx

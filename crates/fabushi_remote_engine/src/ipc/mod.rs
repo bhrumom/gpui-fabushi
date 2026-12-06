@@ -1,12 +1,15 @@
 use crate::error::{EngineResult, RemoteEngineError};
-pub use futures::future::BoxFuture;
 use gpui_telegram_proto::remote_control_contracts::{
     LocalIpcEnvelope, LocalIpcRequest, LocalIpcResponse,
 };
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub const IPC_SOCKET_ENV: &str = "FABUSHI_IPC_SOCKET";
 const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -23,7 +26,8 @@ pub fn default_ipc_endpoint() -> PathBuf {
         if let Some(home) = std::env::var_os("HOME") {
             return PathBuf::from(home).join("Library/Application Support/Fabushi/run/ipc.sock");
         }
-        PathBuf::from("/tmp/fabushi-ipc.sock")
+        let uid = unsafe { libc::geteuid() };
+        PathBuf::from(format!("/tmp/fabushi-{uid}/ipc.sock"))
     }
     #[cfg(target_os = "linux")]
     {
@@ -39,7 +43,7 @@ pub fn default_ipc_endpoint() -> PathBuf {
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        PathBuf::from("/tmp/fabushi-ipc.sock")
+        PathBuf::from("/tmp/fabushi-ipc/ipc.sock")
     }
 }
 
@@ -204,18 +208,88 @@ impl LocalIpcServer {
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
             use std::os::unix::io::AsRawFd;
             use tokio::net::{UnixListener, UnixStream};
 
-            if let Some(parent) = endpoint.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-                }
+            let expected_uid = unsafe { libc::geteuid() };
+            let parent = endpoint
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .ok_or_else(|| {
+                    RemoteEngineError::InvalidArgument(format!(
+                        "IPC socket endpoint '{}' must reside inside a private parent directory",
+                        endpoint.display()
+                    ))
+                })?;
+
+            if !parent.exists() {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .map_err(|err| {
+                        RemoteEngineError::PermissionDenied(format!(
+                            "failed to create private 0700 parent directory '{}' for IPC socket '{}': {err}",
+                            parent.display(),
+                            endpoint.display()
+                        ))
+                    })?;
             }
 
-            if endpoint.exists() {
+            let parent_meta_pre = std::fs::symlink_metadata(parent).map_err(|err| {
+                RemoteEngineError::PermissionDenied(format!(
+                    "failed to stat parent directory '{}' for IPC socket '{}': {err}",
+                    parent.display(),
+                    endpoint.display()
+                ))
+            })?;
+            if parent_meta_pre.file_type().is_symlink() || !parent_meta_pre.is_dir() {
+                return Err(RemoteEngineError::PermissionDenied(format!(
+                    "refusing to bind IPC socket '{}': parent '{}' is not a real directory",
+                    endpoint.display(),
+                    parent.display()
+                )));
+            }
+            if parent_meta_pre.uid() != expected_uid {
+                return Err(RemoteEngineError::PermissionDenied(format!(
+                    "refusing to bind IPC socket '{}': parent directory '{}' is owned by UID {} instead of current UID {expected_uid}",
+                    endpoint.display(),
+                    parent.display(),
+                    parent_meta_pre.uid()
+                )));
+            }
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
+                |err| {
+                    RemoteEngineError::PermissionDenied(format!(
+                        "refusing to bind IPC socket '{}': failed to set 0700 permissions on parent directory '{}': {err}",
+                        endpoint.display(),
+                        parent.display()
+                    ))
+                },
+            )?;
+            let parent_meta = std::fs::symlink_metadata(parent)?;
+            let parent_mode = parent_meta.permissions().mode() & 0o777;
+            if parent_meta.file_type().is_symlink()
+                || !parent_meta.is_dir()
+                || parent_meta.uid() != expected_uid
+                || (parent_mode & 0o077) != 0
+            {
+                return Err(RemoteEngineError::PermissionDenied(format!(
+                    "refusing to bind IPC socket '{}': parent directory '{}' failed 0700 ownership check (uid={}, mode={parent_mode:04o})",
+                    endpoint.display(),
+                    parent.display(),
+                    parent_meta.uid()
+                )));
+            }
+
+            if let Ok(sock_meta) = std::fs::symlink_metadata(&endpoint) {
+                if sock_meta.file_type().is_symlink() {
+                    return Err(RemoteEngineError::PermissionDenied(format!(
+                        "refusing to bind IPC socket '{}': target path is a symlink",
+                        endpoint.display()
+                    )));
+                }
                 match UnixStream::connect(&endpoint).await {
                     Ok(_) => {
                         return Err(RemoteEngineError::Ipc(format!(
@@ -224,14 +298,32 @@ impl LocalIpcServer {
                         )));
                     }
                     Err(_) => {
-                        let _ = std::fs::remove_file(&endpoint);
+                        std::fs::remove_file(&endpoint).map_err(|err| {
+                            RemoteEngineError::Ipc(format!(
+                                "failed to remove stale IPC socket '{}': {err}",
+                                endpoint.display()
+                            ))
+                        })?;
                     }
                 }
             }
 
             let listener = UnixListener::bind(&endpoint)?;
-            std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))?;
-            let expected_uid = unsafe { libc::geteuid() };
+            if let Err(err) =
+                std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))
+            {
+                let _ = std::fs::remove_file(&endpoint);
+                return Err(RemoteEngineError::PermissionDenied(format!(
+                    "failed to set 0600 permissions on IPC socket '{}': {err}",
+                    endpoint.display()
+                )));
+            }
+            tracing::info!(
+                endpoint = %endpoint.display(),
+                uid = expected_uid,
+                parent_mode = format_args!("{parent_mode:04o}"),
+                "bound hardened local IPC Unix socket"
+            );
 
             let socket_path = endpoint.clone();
 

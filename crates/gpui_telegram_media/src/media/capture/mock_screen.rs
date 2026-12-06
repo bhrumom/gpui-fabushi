@@ -6,9 +6,8 @@ use super::device_source::{
 };
 use super::frames::ScreenFrame;
 use super::mock_video::MockVideoSource;
-use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub struct MockScreenSource {
     info: MediaDeviceInfo,
@@ -118,7 +117,10 @@ impl MediaDeviceSource for MockScreenSource {
                 }
                 let frame = screen_mock.next_frame();
                 if !stop.load(Ordering::Acquire) && !paused.load(Ordering::Acquire) {
-                    let cb_opt = cb_arc.lock().clone();
+                    let cb_opt = cb_arc
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     if let Some(cb) = cb_opt {
                         cb(frame);
                     }
@@ -161,7 +163,7 @@ impl MediaDeviceSource for MockScreenSource {
     }
 
     fn set_screen_callback(&mut self, cb: ScreenFrameCallback) -> Result<(), MediaCaptureError> {
-        *self.callback.lock() = Some(cb);
+        *self.callback.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
         Ok(())
     }
 }

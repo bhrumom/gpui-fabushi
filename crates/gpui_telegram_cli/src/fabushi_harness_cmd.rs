@@ -35,6 +35,7 @@ pub fn peek_subcommand<'a>(args: &'a [String], mut idx: usize) -> Option<&'a str
                     | "-t"
                     | "--token"
                     | "--socket"
+                    | "--socket-path"
                     | "--user-id"
                     | "--approval-token"
                     | "--format"

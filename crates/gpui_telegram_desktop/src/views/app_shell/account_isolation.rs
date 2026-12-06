@@ -288,9 +288,27 @@ impl AccountStorageLayout {
 
     pub fn load_registry(&self) -> AccountsRegistryFile {
         let path = self.registry_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(reg) = serde_json::from_str::<AccountsRegistryFile>(&raw) {
-                return reg;
+        match fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<AccountsRegistryFile>(&raw) {
+                Ok(reg) => return reg,
+                Err(parse_err) => {
+                    let ts_ms = chrono::Utc::now().timestamp_millis();
+                    let backup = path.with_extension(format!("json.corrupt.{ts_ms}"));
+                    let quarantined = fs::rename(&path, &backup);
+                    eprintln!(
+                        "[FabushiDesktop][ERROR][account_isolation] P0: corrupt accounts_registry.json quarantined={} path={} backup={} error={parse_err}",
+                        quarantined.is_ok(),
+                        path.display(),
+                        backup.display()
+                    );
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                eprintln!(
+                    "[FabushiDesktop][ERROR][account_isolation] P0: failed to read accounts_registry.json path={} error={err}",
+                    path.display()
+                );
             }
         }
         AccountsRegistryFile {
@@ -347,7 +365,13 @@ impl AccountStorageLayout {
     ) -> AccountScopeKey {
         let scope = AccountScopeKey::new(&session.server_url, session.user_id);
         let acct_dir = self.prepare_account_dir(&scope);
-        let _ = ClientConfig::save_session_in_dir(&acct_dir, session);
+        if let Err(err) = ClientConfig::save_session_in_dir(&acct_dir, session) {
+            eprintln!(
+                "[FabushiDesktop][ERROR][account_isolation] P0: failed to persist isolated account session.json scope={} dir={} error={err}",
+                scope.slug,
+                acct_dir.display()
+            );
+        }
         ClientConfig::clear_session_in_dir(&self.app_root_dir);
 
         let entry = PersistedAccountEntry::from_stored(session, display_name);
@@ -363,7 +387,13 @@ impl AccountStorageLayout {
             reg.accounts.push(entry);
         }
         reg.active_scope_slug = Some(scope.slug.clone());
-        let _ = self.save_registry(&reg);
+        if let Err(err) = self.save_registry(&reg) {
+            eprintln!(
+                "[FabushiDesktop][ERROR][account_isolation] P0: failed to persist accounts_registry.json on save_active_session scope={} path={} error={err}",
+                scope.slug,
+                self.registry_path().display()
+            );
+        }
         scope
     }
 
@@ -379,7 +409,13 @@ impl AccountStorageLayout {
         if reg.active_scope_slug.as_deref() == Some(scope.slug.as_str()) {
             reg.active_scope_slug = None;
         }
-        let _ = self.save_registry(&reg);
+        if let Err(err) = self.save_registry(&reg) {
+            eprintln!(
+                "[FabushiDesktop][ERROR][account_isolation] P0: failed to persist accounts_registry.json on remove_account_session scope={} path={} error={err}",
+                scope.slug,
+                self.registry_path().display()
+            );
+        }
     }
 
     /// Clears only the active account pointer (used when clicking "Add Account") so the outgoing
@@ -388,7 +424,12 @@ impl AccountStorageLayout {
         ClientConfig::clear_session_in_dir(&self.app_root_dir);
         let mut reg = self.load_registry();
         reg.active_scope_slug = None;
-        let _ = self.save_registry(&reg);
+        if let Err(err) = self.save_registry(&reg) {
+            eprintln!(
+                "[FabushiDesktop][ERROR][account_isolation] P0: failed to persist accounts_registry.json on deactivate_active_account path={} error={err}",
+                self.registry_path().display()
+            );
+        }
     }
 
     pub fn list_saved_accounts_for_server(&self, server_url: &str) -> Vec<PersistedAccountEntry> {
@@ -452,13 +493,17 @@ fn write_atomic_file(target: &Path, bytes: &[u8], secret_0600: bool) -> std::io:
         #[cfg(unix)]
         if secret_0600 {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
         }
         fs::rename(&tmp_path, target)?;
         Ok(())
     })();
 
     if let Err(err) = write_res {
+        eprintln!(
+            "[FabushiDesktop][ERROR][account_isolation] P0: atomic file write failed target={} secret_0600={secret_0600} error={err}",
+            target.display()
+        );
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -471,13 +516,25 @@ fn move_or_copy_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
     if src.is_dir() {
         copy_dir_recursive(src, dst)?;
-        let _ = fs::remove_dir_all(src);
+        if let Err(err) = fs::remove_dir_all(src) {
+            eprintln!(
+                "[FabushiDesktop][WARN][account_isolation] legacy directory copied but failed to remove original src={} dst={} error={err}",
+                src.display(),
+                dst.display()
+            );
+        }
     } else if src.is_file() {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
         fs::copy(src, dst)?;
-        let _ = fs::remove_file(src);
+        if let Err(err) = fs::remove_file(src) {
+            eprintln!(
+                "[FabushiDesktop][WARN][account_isolation] legacy file copied but failed to remove original src={} dst={} error={err}",
+                src.display(),
+                dst.display()
+            );
+        }
     }
     Ok(())
 }
@@ -491,8 +548,59 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         if s.is_dir() {
             copy_dir_recursive(&s, &d)?;
         } else if s.is_file() {
-            let _ = fs::copy(&s, &d);
+            fs::copy(&s, &d)?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod persistence_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_accounts_registry_is_quarantined_instead_of_silently_lost() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = AccountStorageLayout::new(dir.path());
+        layout.ensure_global_dir();
+        let reg_path = layout.registry_path();
+        let corrupt = b"{ invalid accounts registry json";
+        fs::write(&reg_path, corrupt).expect("write corrupt registry");
+
+        let loaded = layout.load_registry();
+        assert!(loaded.accounts.is_empty());
+        assert!(
+            !reg_path.exists(),
+            "corrupt registry should be atomically moved to a .corrupt backup"
+        );
+        let backups: Vec<PathBuf> = fs::read_dir(layout.global_dir())
+            .expect("read global dir")
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("accounts_registry.json.corrupt."))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(&backups[0]).expect("read backup"), corrupt);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_registry_enforces_0600_mode_atomically() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = AccountStorageLayout::new(dir.path());
+        layout
+            .save_registry(&AccountsRegistryFile::default())
+            .expect("save registry");
+        let mode = fs::metadata(layout.registry_path())
+            .expect("stat registry")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 }

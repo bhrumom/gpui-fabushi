@@ -2,11 +2,10 @@
 //! global sequencing, Jetstream fanout, and public/admin XRPC operations.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -145,12 +144,18 @@ impl RelayService {
     pub fn register_in_process_pds_host(&self, hostname: &str) {
         let trimmed = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
         if !trimmed.is_empty() {
-            self.in_process_pds_hosts.write().insert(trimmed);
+            self.in_process_pds_hosts
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(trimmed);
         }
     }
 
     fn is_in_process_pds_host(&self, normalized_host: &str) -> bool {
-        self.in_process_pds_hosts.read().contains(normalized_host)
+        self.in_process_pds_hosts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(normalized_host)
     }
 
     /// Subscribes programmatically to verified live [`JetstreamEvent`]s (zero-hop for M3/M4).
@@ -503,7 +508,10 @@ impl RelayService {
             }
             let now = Instant::now();
             let window = Duration::from_secs(60);
-            let mut guard = self.public_crawl_window.lock();
+            let mut guard = self
+                .public_crawl_window
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             while let Some(&front) = guard.front() {
                 if now.saturating_duration_since(front) >= window {
                     guard.pop_front();

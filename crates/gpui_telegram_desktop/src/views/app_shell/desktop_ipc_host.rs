@@ -82,6 +82,23 @@ impl DesktopLocalIpcHandler {
         !node_id.is_empty() && node_id != "local" && local.as_deref() != Some(node_id)
     }
 
+    fn ipc_ok_serialized<T: serde::Serialize>(id: impl Into<String>, value: &T) -> LocalIpcResponse {
+        let req_id = id.into();
+        match serde_json::to_value(value) {
+            Ok(json_val) => LocalIpcResponse::ok(req_id, json_val),
+            Err(err) => {
+                eprintln!(
+                    "[FabushiDesktop][ERROR][ipc_host] P0: failed to serialize LocalIpcResponse payload request_id={req_id} error={err}"
+                );
+                LocalIpcResponse::err(
+                    req_id,
+                    "serialization_failed",
+                    format!("failed to serialize IPC response payload: {err}"),
+                )
+            }
+        }
+    }
+
     async fn exec_computer_op(
         &self,
         id: &str,
@@ -107,9 +124,7 @@ impl DesktopLocalIpcHandler {
                     .execute_remote_computer_op_with_token(&token, epoch, &req)
                     .await
                 {
-                    Ok(res) => {
-                        LocalIpcResponse::ok(id, serde_json::to_value(res).unwrap_or_default())
-                    }
+                    Ok(res) => Self::ipc_ok_serialized(id, &res),
                     Err(e) => LocalIpcResponse::err(id, "remote_exec_failed", e.to_string()),
                 };
             }
@@ -161,7 +176,7 @@ impl DesktopLocalIpcHandler {
             session_id: registered.session_id,
         };
         let result = execute_local_computer_op(&local_nid, &cmd_id, &operation).await;
-        LocalIpcResponse::ok(id, serde_json::to_value(result).unwrap_or_default())
+        Self::ipc_ok_serialized(id, &result)
     }
 
     async fn dispatch(&self, req: LocalIpcRequest) -> LocalIpcResponse {
@@ -291,9 +306,7 @@ impl DesktopLocalIpcHandler {
                         Err(resp) => return resp,
                     };
                     match client.http_client.get_me(&token).await {
-                        Ok(me) => {
-                            LocalIpcResponse::ok(id, serde_json::to_value(me).unwrap_or_default())
-                        }
+                        Ok(me) => Self::ipc_ok_serialized(id, &me),
                         Err(e) => LocalIpcResponse::err(id, "user_me_failed", e.to_string()),
                     }
                 }
@@ -322,9 +335,7 @@ impl DesktopLocalIpcHandler {
         if method.starts_with("device.") {
             return match method {
                 "device.list" => match client.list_computers_async().await {
-                    Ok(list) => {
-                        LocalIpcResponse::ok(id, serde_json::to_value(list).unwrap_or_default())
-                    }
+                    Ok(list) => Self::ipc_ok_serialized(id, &list),
                     Err(e) => LocalIpcResponse::err(id, "device_list_failed", e.to_string()),
                 },
                 "device.current" => {
@@ -355,7 +366,7 @@ impl DesktopLocalIpcHandler {
                                 );
                             }
                             self.set_local_node_id(Some(node.node_id.clone()));
-                            LocalIpcResponse::ok(id, serde_json::to_value(node).unwrap_or_default())
+                            Self::ipc_ok_serialized(id, &node)
                         }
                         Err(e) => LocalIpcResponse::err(id, "device_current_failed", e.to_string()),
                     }
@@ -400,7 +411,16 @@ impl DesktopLocalIpcHandler {
                                 .and_then(|v| v.as_str())
                                 .map(str::to_string),
                         },
-                        _ => PowerActionKind::Lock,
+                        "lock" => PowerActionKind::Lock,
+                        other => {
+                            return LocalIpcResponse::err(
+                                id,
+                                "invalid_params",
+                                format!(
+                                    "unknown device.power action '{other}' (expected: lock, sleep, reboot, shutdown, wol)"
+                                ),
+                            );
+                        }
                     };
                     self.exec_computer_op(&id, p, RemoteComputerOp::PowerAction { action })
                         .await
@@ -421,17 +441,14 @@ impl DesktopLocalIpcHandler {
                         list.computers.retain(|c| {
                             c.kind != gpui_telegram_proto::ComputerNodeKind::LocalDevice
                         });
-                        LocalIpcResponse::ok(id, serde_json::to_value(list).unwrap_or_default())
+                        Self::ipc_ok_serialized(id, &list)
                     }
                     Err(e) => LocalIpcResponse::err(id, "cloudpc_list_failed", e.to_string()),
                 },
                 "cloudpc.upsert" => {
                     match serde_json::from_value::<UpsertCloudComputerRequest>(p.clone()) {
                         Ok(req_dto) => match client.upsert_cloud_computer_async(&req_dto).await {
-                            Ok(node) => LocalIpcResponse::ok(
-                                id,
-                                serde_json::to_value(node).unwrap_or_default(),
-                            ),
+                            Ok(node) => Self::ipc_ok_serialized(id, &node),
                             Err(e) => {
                                 LocalIpcResponse::err(id, "cloudpc_upsert_failed", e.to_string())
                             }
@@ -465,45 +482,38 @@ impl DesktopLocalIpcHandler {
         if method.starts_with("assist.") {
             return match method {
                 "assist.info" | "assist.id" => match client.get_remote_assist_info_async().await {
-                    Ok(info) => {
-                        LocalIpcResponse::ok(id, serde_json::to_value(info).unwrap_or_default())
-                    }
+                    Ok(info) => Self::ipc_ok_serialized(id, &info),
                     Err(e) => LocalIpcResponse::err(id, "assist_info_failed", e.to_string()),
                 },
                 "assist.reset_code" => match client.reset_remote_assist_code_async().await {
-                    Ok(info) => {
-                        LocalIpcResponse::ok(id, serde_json::to_value(info).unwrap_or_default())
-                    }
+                    Ok(info) => Self::ipc_ok_serialized(id, &info),
                     Err(e) => LocalIpcResponse::err(id, "assist_reset_failed", e.to_string()),
                 },
                 "assist.set_code" => {
                     let code = p.get("code").and_then(|v| v.as_str()).unwrap_or("");
                     match client.set_remote_assist_code_async(code).await {
-                        Ok(info) => {
-                            LocalIpcResponse::ok(id, serde_json::to_value(info).unwrap_or_default())
-                        }
+                        Ok(info) => Self::ipc_ok_serialized(id, &info),
                         Err(e) => {
                             LocalIpcResponse::err(id, "assist_set_code_failed", e.to_string())
                         }
                     }
                 }
                 "assist.allow" => {
-                    let allow = p
-                        .get("allow_assist")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
+                    let Some(allow) = p.get("allow_assist").and_then(|v| v.as_bool()) else {
+                        return LocalIpcResponse::err(
+                            id,
+                            "invalid_params",
+                            "assist.allow requires explicit boolean field 'allow_assist'",
+                        );
+                    };
                     match client.set_remote_assist_allow_async(allow).await {
-                        Ok(info) => {
-                            LocalIpcResponse::ok(id, serde_json::to_value(info).unwrap_or_default())
-                        }
+                        Ok(info) => Self::ipc_ok_serialized(id, &info),
                         Err(e) => LocalIpcResponse::err(id, "assist_allow_failed", e.to_string()),
                     }
                 }
                 "assist.start" => match serde_json::from_value::<AssistStartRequest>(p.clone()) {
                     Ok(start_req) => match client.start_remote_assist_async(&start_req).await {
-                        Ok(res) => {
-                            LocalIpcResponse::ok(id, serde_json::to_value(res).unwrap_or_default())
-                        }
+                        Ok(res) => Self::ipc_ok_serialized(id, &res),
                         Err(e) => LocalIpcResponse::err(id, "assist_start_failed", e.to_string()),
                     },
                     Err(e) => LocalIpcResponse::err(
@@ -1023,9 +1033,7 @@ impl DesktopLocalIpcHandler {
                         reply_to,
                     };
                     match client.http_client.send_message(&token, &http_req).await {
-                        Ok(sent) => {
-                            LocalIpcResponse::ok(id, serde_json::to_value(sent).unwrap_or_default())
-                        }
+                        Ok(sent) => Self::ipc_ok_serialized(id, &sent),
                         Err(e) => LocalIpcResponse::err(id, "msg_send_failed", e.to_string()),
                     }
                 }
@@ -1041,9 +1049,7 @@ impl DesktopLocalIpcHandler {
         if method.starts_with("mcp.") {
             return match method {
                 "mcp.grants" => match client.list_mcp_grants_async().await {
-                    Ok(resp) => {
-                        LocalIpcResponse::ok(id, serde_json::to_value(resp).unwrap_or_default())
-                    }
+                    Ok(resp) => Self::ipc_ok_serialized(id, &resp),
                     Err(e) => LocalIpcResponse::err(id, "mcp_grants_failed", e.to_string()),
                 },
                 "mcp.revoke" => {

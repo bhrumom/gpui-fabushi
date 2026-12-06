@@ -34,11 +34,23 @@ impl Tde2ePublicKey {
     }
 
     pub fn from_bytes(bytes: &[u8; 32]) -> Self {
+        let le_u64 = |off: usize| {
+            u64::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ])
+        };
         Self {
-            a: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
-            b: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
-            c: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
-            d: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+            a: le_u64(0),
+            b: le_u64(8),
+            c: le_u64(16),
+            d: le_u64(24),
         }
     }
 }

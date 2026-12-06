@@ -6,7 +6,8 @@ use fabushi_remote_engine::codec::{AbrController, NetworkMetricsSample, VideoCod
 use fabushi_remote_engine::control_lease::{RemoteControlHub, USER_OVERRIDE_EPOCH};
 use fabushi_remote_engine::display_privacy::DisplayPrivacyManager;
 use fabushi_remote_engine::file_transfer::{
-    enumerate_directory_files, sha256_file_hex, FileTransferManager, DEFAULT_CHUNK_SIZE,
+    enumerate_directory_files, sha256_file_hex, FileChunkFrame, FileTransferManager,
+    DEFAULT_CHUNK_SIZE, MAX_TRANSFER_BYTES, MAX_TRANSFER_CHUNKS,
 };
 use fabushi_remote_engine::input::NativeInputEngine;
 use fabushi_remote_engine::ipc::{LocalIpcClient, LocalIpcHandler, LocalIpcServer};
@@ -703,4 +704,819 @@ async fn isolated_control_hub_does_not_mutate_or_observe_global_override_epoch()
     assert_eq!(hub_b.active_count(), 1);
     assert_eq!(shared.active_count(), 1);
     let _ = shared.disconnect_all();
+}
+
+#[test]
+fn test_control_lease_deterministic_no_hashmap_bypass_with_coexisting_sessions() {
+    let hub = RemoteControlHub::new();
+
+    let make = |id: &str, kind: RemoteControllerKind, mode: RemoteControlMode, ts: i64| {
+        RemoteSessionDto {
+            session_id: id.into(),
+            controller_kind: kind,
+            controller_name: format!("ctrl-{id}"),
+            controller_platform: "linux".into(),
+            controller_id: format!("dev-{id}"),
+            target_node_id: "local:1".into(),
+            target_device_id: "host-1".into(),
+            mode,
+            started_at_ms: ts,
+            last_activity_ms: ts,
+            active_tool: None,
+            relay_mode: TailnetRelayMode::DirectUdp,
+            rtt_ms: Some(2),
+            fps: Some(60),
+        }
+    };
+
+    // Empty session_id fails fast.
+    let empty_err = hub
+        .acquire_exclusive_lease(
+            make("   ", RemoteControllerKind::OwnDevice, RemoteControlMode::Desktop, 100),
+            true,
+        )
+        .unwrap_err();
+    assert!(matches!(empty_err, RemoteEngineError::InvalidArgument(_)));
+
+    // Populate many non-Desktop sessions + an AI session + ONE human Desktop session.
+    // Previously, HashMap::values().find() could inspect a Terminal or AiMcp session first
+    // and completely bypass the human Desktop exclusivity check!
+    for i in 0..24 {
+        let mode = if i % 2 == 0 {
+            RemoteControlMode::Terminal
+        } else {
+            RemoteControlMode::FileTransfer
+        };
+        hub.register_session(make(
+            &format!("bg-{i:02}"),
+            RemoteControllerKind::Cli,
+            mode,
+            1_000 + i,
+        ));
+    }
+    hub.register_session(make(
+        "ai-mcp-0",
+        RemoteControllerKind::AiMcp,
+        RemoteControlMode::AiControl,
+        1_100,
+    ));
+    hub.acquire_exclusive_lease(
+        make(
+            "human-desktop-owner",
+            RemoteControllerKind::OwnDevice,
+            RemoteControlMode::Desktop,
+            1_200,
+        ),
+        false,
+    )
+    .expect_err("allow_preempt_ai=false must reject when AiControl session is active");
+
+    // Remove the AI session first so human-desktop-owner acquires cleanly, then register an AI
+    // Terminal helper alongside the human Desktop lease.
+    assert!(hub.disconnect_session("ai-mcp-0"));
+    hub.acquire_exclusive_lease(
+        make(
+            "human-desktop-owner",
+            RemoteControllerKind::OwnDevice,
+            RemoteControlMode::Desktop,
+            1_200,
+        ),
+        true,
+    )
+    .expect("human acquires exclusive desktop lease");
+    hub.register_session(make(
+        "ai-helper-1",
+        RemoteControllerKind::AiMcp,
+        RemoteControlMode::Terminal,
+        1_300,
+    ));
+
+    // Across 50 attempts with varied IDs, another Desktop or AI controller MUST ALWAYS be rejected
+    // and MUST NOT evict existing sessions on rejected acquisition.
+    for round in 0..50 {
+        let intruder = make(
+            &format!("intruder-human-{round:03}"),
+            RemoteControllerKind::AssistGuest,
+            RemoteControlMode::Desktop,
+            2_000 + round,
+        );
+        let err = hub.acquire_exclusive_lease(intruder, true).unwrap_err();
+        assert!(
+            matches!(err, RemoteEngineError::SessionRejected(_)),
+            "round {round}: human desktop lease was bypassed!"
+        );
+        assert!(
+            err.to_string().contains("human-desktop-owner"),
+            "deterministic error must name blocking owner: {err}"
+        );
+        assert!(
+            hub.get_session("ai-helper-1").is_some(),
+            "rejected lease must not evict co-existing sessions"
+        );
+
+        let ai_intruder = make(
+            &format!("intruder-ai-{round:03}"),
+            RemoteControllerKind::AiMcp,
+            RemoteControlMode::AiControl,
+            3_000 + round,
+        );
+        let ai_err = hub.acquire_exclusive_lease(ai_intruder, true).unwrap_err();
+        assert!(matches!(ai_err, RemoteEngineError::SessionRejected(_)));
+    }
+
+    // Once the human owner disconnects, a new human controller with allow_preempt_ai=true
+    // preempts remaining AI sessions, bumps override_epoch, and preserves non-AI background sessions.
+    assert!(hub.disconnect_session("human-desktop-owner"));
+    let epoch_before_preempt = hub.override_epoch();
+    let new_owner = hub
+        .acquire_exclusive_lease(
+            make(
+                "human-desktop-next",
+                RemoteControllerKind::OwnDevice,
+                RemoteControlMode::Desktop,
+                4_000,
+            ),
+            true,
+        )
+        .expect("new human controller preempts AI helper cleanly");
+    assert_eq!(new_owner.session_id, "human-desktop-next");
+    assert!(hub.get_session("ai-helper-1").is_none());
+    assert!(hub.get_session("bg-00").is_some());
+    assert!(hub.override_epoch() > epoch_before_preempt);
+
+    // verify_control_lease enforces active session + current override_epoch.
+    let current_epoch = hub.override_epoch();
+    assert_eq!(
+        hub.verify_control_lease(Some("human-desktop-next"), Some(current_epoch))
+            .unwrap(),
+        current_epoch
+    );
+    assert!(matches!(
+        hub.verify_control_lease(Some("human-desktop-next"), Some(current_epoch + 1)),
+        Err(RemoteEngineError::Preempted(_))
+    ));
+    hub.bump_user_override();
+    assert!(matches!(
+        hub.verify_control_lease(Some("human-desktop-next"), None),
+        Err(RemoteEngineError::Preempted(_))
+    ));
+}
+
+#[test]
+fn test_file_transfer_bounds_chunk_len_crash_zeroing_and_corrupt_quarantine() {
+    use sha2::{Digest, Sha256};
+
+    let sha_hex = |data: &[u8]| -> String {
+        let d = Sha256::digest(data);
+        d.iter().map(|b| format!("{b:02x}")).collect()
+    };
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let dst_dir = tmp.path().join("dst");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    let mgr = FileTransferManager::new(state_dir.clone()).expect("mgr");
+
+    // 1. OOM DoS & chunk_size==0 fail-fast bounds checks.
+    assert!(matches!(
+        mgr.create_download(
+            "/remote/huge.bin",
+            &dst_dir.join("huge.bin"),
+            u64::MAX,
+            None,
+            FileConflictPolicy::Overwrite,
+        ),
+        Err(RemoteEngineError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        mgr.create_download(
+            "/remote/over-cap.bin",
+            &dst_dir.join("over-cap.bin"),
+            MAX_TRANSFER_BYTES + 1,
+            None,
+            FileConflictPolicy::Overwrite,
+        ),
+        Err(RemoteEngineError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        mgr.create_download_with_chunk_size(
+            "/remote/zero-chunk.bin",
+            &dst_dir.join("zero-chunk.bin"),
+            1024,
+            0,
+            None,
+            FileConflictPolicy::Overwrite,
+        ),
+        Err(RemoteEngineError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        mgr.create_download_with_chunk_size(
+            "/remote/too-many-chunks.bin",
+            &dst_dir.join("too-many-chunks.bin"),
+            (MAX_TRANSFER_CHUNKS as u64 + 1) * 64,
+            64,
+            None,
+            FileConflictPolicy::Overwrite,
+        ),
+        Err(RemoteEngineError::InvalidArgument(_))
+    ));
+
+    // 2. Chunk length validation prevents silent overwrite of adjacent chunks (even with sha256=None!).
+    let chunk_size = 64usize;
+    let total_bytes = (chunk_size * 2 + 17) as u64;
+    let dst_file = dst_dir.join("bounded.bin");
+    let dl = mgr
+        .create_download_with_chunk_size(
+            "/remote/bounded.bin",
+            &dst_file,
+            total_bytes,
+            chunk_size,
+            None,
+            FileConflictPolicy::Overwrite,
+        )
+        .expect("create bounded download");
+
+    let chunk1_data = vec![0xAAu8; chunk_size];
+    mgr.write_chunk(&FileChunkFrame {
+        transfer_id: dl.transfer_id.clone(),
+        offset: chunk_size as u64,
+        data: chunk1_data.clone(),
+        sha256_hex: sha_hex(&chunk1_data),
+        is_last: false,
+    })
+    .expect("valid chunk 1");
+
+    // Oversized chunk 0 would previously overwrite chunk 1 bytes!
+    let oversized_chunk0 = vec![0xFFu8; chunk_size + 32];
+    let err = mgr
+        .write_chunk(&FileChunkFrame {
+            transfer_id: dl.transfer_id.clone(),
+            offset: 0,
+            data: oversized_chunk0.clone(),
+            sha256_hex: sha_hex(&oversized_chunk0),
+            is_last: false,
+        })
+        .unwrap_err();
+    assert!(matches!(err, RemoteEngineError::InvalidArgument(_)));
+
+    // Truncated chunk 0 must also fail.
+    let short_chunk0 = vec![0x11u8; chunk_size - 1];
+    assert!(matches!(
+        mgr.write_chunk(&FileChunkFrame {
+            transfer_id: dl.transfer_id.clone(),
+            offset: 0,
+            data: short_chunk0.clone(),
+            sha256_hex: sha_hex(&short_chunk0),
+            is_last: false,
+        }),
+        Err(RemoteEngineError::InvalidArgument(_))
+    ));
+
+    // Oversized final chunk 2 (32 bytes instead of 17) must fail and not extend file.
+    let oversized_last = vec![0xBBu8; 32];
+    assert!(matches!(
+        mgr.write_chunk(&FileChunkFrame {
+            transfer_id: dl.transfer_id.clone(),
+            offset: (chunk_size * 2) as u64,
+            data: oversized_last.clone(),
+            sha256_hex: sha_hex(&oversized_last),
+            is_last: true,
+        }),
+        Err(RemoteEngineError::InvalidArgument(_))
+    ));
+
+    // Verify chunk 1 on disk was NOT overwritten and file length is exact.
+    let on_disk = std::fs::read(&dst_file).unwrap();
+    assert_eq!(on_disk.len() as u64, total_bytes);
+    assert_eq!(&on_disk[chunk_size..chunk_size * 2], chunk1_data.as_slice());
+
+    // 3. Simulate power-loss crash zeroing of un-synced WAL tail: overwrite dst_file with zeroes
+    //    while .wal still claims chunk 1 was written -> recovery MUST detect mismatch and mark chunk 1 missing!
+    std::fs::write(&dst_file, vec![0u8; total_bytes as usize]).unwrap();
+
+    // 4. Drop a corrupted state JSON alongside valid tasks -> recovery MUST quarantine it instead of silently dropping!
+    let corrupt_json = state_dir.join("corrupt-task.json");
+    std::fs::write(&corrupt_json, b"{not valid json").unwrap();
+
+    let recovered = FileTransferManager::new(state_dir.clone()).expect("recovered mgr");
+    assert!(
+        !corrupt_json.exists(),
+        "corrupt JSON must be moved out of active state path"
+    );
+    let quarantined = recovered.quarantined_state_files();
+    assert_eq!(quarantined.len(), 1);
+    assert!(quarantined[0].exists());
+    assert!(quarantined[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("corrupt-task.json.corrupt."));
+
+    let missing_after_zeroing = recovered.missing_offsets(&dl.transfer_id).unwrap();
+    assert_eq!(
+        missing_after_zeroing,
+        vec![0, chunk_size as u64, (chunk_size * 2) as u64],
+        "crash-zeroed un-synced WAL chunk must NOT be trusted on recovery"
+    );
+}
+
+#[test]
+fn test_file_transfer_algorithmic_speedup_proof_over_100x() {
+    use gpui_telegram_proto::remote_control_contracts::{
+        FileTransferDirection, FileTransferTaskDto,
+    };
+    use serde::Serialize;
+    use sha2::{Digest, Sha256};
+    use std::io::{Seek, SeekFrom, Write};
+
+    // Exact replica of the pre-hardening O(C^2) file_transfer.rs state-accounting & persistence loop:
+    // on EVERY chunk, opens dest file, calls set_len, writes chunk, scans Vec<bool> twice for
+    // transferred_bytes + completion, pretty-serializes the full Vec<bool> bitmap, writes tmp +
+    // sync_all + rename.
+    #[derive(Serialize)]
+    struct LegacyPersistedState {
+        dto: FileTransferTaskDto,
+        source_size: u64,
+        source_mtime_ms: i64,
+        chunk_bitmap: Vec<bool>,
+        resolved_dest_path: Option<String>,
+    }
+
+    let chunk_size: usize = 64;
+    // Total chunk count matching an ~11 GiB file at 256 KiB/chunk (well within MAX_TRANSFER_CHUNKS),
+    // exercising the O(C) per-chunk bitmap scan & pretty-JSON rewrite bottleneck on both slow-fsync
+    // disks and fast tmpfs/NVMe CI runners while keeping total test runtime around ~3s.
+    let total_chunks: usize = 45_000;
+    let batch_chunks: usize = 140;
+    let total_bytes: u64 = (chunk_size * total_chunks) as u64;
+    let batch_bytes: usize = chunk_size * batch_chunks;
+
+    // Pre-build identical chunk frames (deterministic payload + SHA-256) so both paths perform
+    // the exact same chunk verification and produce byte-for-byte identical destination prefixes.
+    let mut batch_payload = Vec::with_capacity(batch_bytes);
+    let mut chunk_shas = Vec::with_capacity(batch_chunks);
+    for idx in 0..batch_chunks {
+        let mut data = vec![0u8; chunk_size];
+        for (j, b) in data.iter_mut().enumerate() {
+            *b = ((idx * 31 + j * 17) & 0xff) as u8;
+        }
+        let digest = Sha256::digest(&data);
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        batch_payload.extend_from_slice(&data);
+        chunk_shas.push((data, hex));
+    }
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+
+    // --- Baseline: Legacy O(C) per-chunk bitmap rescan + pretty-JSON + temp-file + sync_all + rename ---
+    let legacy_state_dir = tmp.path().join("legacy_state");
+    let legacy_dst = tmp.path().join("legacy_out.bin");
+    std::fs::create_dir_all(&legacy_state_dir).unwrap();
+    let legacy_tid = "legacy-bench-transfer".to_string();
+    let mut legacy_state = LegacyPersistedState {
+        dto: FileTransferTaskDto {
+            transfer_id: legacy_tid.clone(),
+            direction: FileTransferDirection::Download,
+            local_path: legacy_dst.to_string_lossy().to_string(),
+            remote_path: "/remote/bench.bin".into(),
+            total_bytes,
+            transferred_bytes: 0,
+            chunk_size: chunk_size as u32,
+            sha256: None,
+            status: FileTransferStatus::Queued,
+            conflict_policy: FileConflictPolicy::Overwrite,
+            error: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        },
+        source_size: total_bytes,
+        source_mtime_ms: 0,
+        chunk_bitmap: vec![false; total_chunks],
+        resolved_dest_path: Some(legacy_dst.to_string_lossy().to_string()),
+    };
+
+    let mut legacy_meta_bytes: u64 = 0;
+    let t_legacy = Instant::now();
+    for (chunk_idx, (data, expected_sha)) in chunk_shas.iter().enumerate() {
+        let actual_sha: String = Sha256::digest(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(&actual_sha, expected_sha);
+
+        let offset = (chunk_idx as u64) * (chunk_size as u64);
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&legacy_dst)
+            .unwrap();
+        f.set_len(total_bytes).unwrap();
+        f.seek(SeekFrom::Start(offset)).unwrap();
+        f.write_all(data).unwrap();
+        f.flush().unwrap();
+
+        legacy_state.chunk_bitmap[chunk_idx] = true;
+        let completed_bytes: u64 = legacy_state
+            .chunk_bitmap
+            .iter()
+            .enumerate()
+            .filter(|(_, done)| **done)
+            .map(|(idx, _)| {
+                let start = (idx as u64) * (chunk_size as u64);
+                total_bytes.saturating_sub(start).min(chunk_size as u64)
+            })
+            .sum();
+        legacy_state.dto.transferred_bytes = completed_bytes;
+        legacy_state.dto.status = if legacy_state.chunk_bitmap.iter().all(|b| *b) {
+            FileTransferStatus::Completed
+        } else {
+            FileTransferStatus::Running
+        };
+
+        let bytes = serde_json::to_vec_pretty(&legacy_state).unwrap();
+        legacy_meta_bytes += bytes.len() as u64;
+        let final_path = legacy_state_dir.join(format!("{legacy_tid}.json"));
+        let tmp_path = legacy_state_dir.join(format!(".{legacy_tid}.{chunk_idx}.tmp"));
+        {
+            let mut tf = std::fs::File::create(&tmp_path).unwrap();
+            tf.write_all(&bytes).unwrap();
+            tf.sync_all().unwrap();
+        }
+        std::fs::rename(&tmp_path, &final_path).unwrap();
+    }
+    let legacy_elapsed = t_legacy.elapsed();
+    assert_eq!(legacy_state.dto.transferred_bytes, batch_bytes as u64);
+
+    // --- Optimized: Real FileTransferManager with O(1) ChunkBitset + 44-byte binary WAL + durable checkpoint ---
+    let opt_state_dir = tmp.path().join("opt_state");
+    let opt_dst = tmp.path().join("opt_out.bin");
+    let mgr = FileTransferManager::new(opt_state_dir.clone()).expect("opt mgr");
+    let dl = mgr
+        .create_download_with_chunk_size(
+            "/remote/bench.bin",
+            &opt_dst,
+            total_bytes,
+            chunk_size,
+            None,
+            FileConflictPolicy::Overwrite,
+        )
+        .expect("create opt download");
+
+    let frames: Vec<FileChunkFrame> = chunk_shas
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (data, sha256_hex))| FileChunkFrame {
+            transfer_id: dl.transfer_id.clone(),
+            offset: (idx as u64) * (chunk_size as u64),
+            data,
+            sha256_hex,
+            is_last: false,
+        })
+        .collect();
+
+    let t_opt = Instant::now();
+    for frame in &frames {
+        mgr.write_chunk(frame).expect("opt write_chunk");
+    }
+    // Issue a real durability barrier (dest_file.sync_data() + atomic snapshot sync_all + WAL compaction).
+    let paused_dto = mgr.pause_task(&dl.transfer_id).expect("opt pause checkpoint");
+    let opt_elapsed = t_opt.elapsed();
+    assert_eq!(paused_dto.status, FileTransferStatus::Paused);
+    assert_eq!(paused_dto.transferred_bytes, batch_bytes as u64);
+
+    // Verify exact byte-for-byte prefix equivalence and crash-recovery persistence.
+    let mut legacy_prefix = vec![0u8; batch_bytes];
+    let mut opt_prefix = vec![0u8; batch_bytes];
+    std::io::Read::read_exact(&mut std::fs::File::open(&legacy_dst).unwrap(), &mut legacy_prefix)
+        .unwrap();
+    std::io::Read::read_exact(&mut std::fs::File::open(&opt_dst).unwrap(), &mut opt_prefix)
+        .unwrap();
+    assert_eq!(legacy_prefix, batch_payload);
+    assert_eq!(opt_prefix, batch_payload);
+    let reloaded = FileTransferManager::new(opt_state_dir.clone()).expect("reload opt mgr");
+    let recovered = reloaded.get_task(&dl.transfer_id).expect("recovered task");
+    assert_eq!(recovered.transferred_bytes, batch_bytes as u64);
+    assert_eq!(
+        reloaded.missing_offsets(&dl.transfer_id).unwrap().first().copied(),
+        Some(batch_bytes as u64)
+    );
+
+    let final_snap_bytes = std::fs::metadata(opt_state_dir.join(format!("{}.json", dl.transfer_id)))
+        .unwrap()
+        .len();
+    let opt_meta_bytes = (batch_chunks as u64) * 44 + final_snap_bytes * 2;
+    let speedup_x = legacy_elapsed.as_secs_f64() / opt_elapsed.as_secs_f64().max(1e-9);
+    let meta_reduction_x = legacy_meta_bytes as f64 / opt_meta_bytes as f64;
+
+    eprintln!(
+        "[perf-proof] file_transfer C={total_chunks} batch={batch_chunks}: legacy={:?} ({legacy_meta_bytes} B meta) vs optimized={:?} ({opt_meta_bytes} B meta) => {speedup_x:.1}x faster, {meta_reduction_x:.1}x less metadata I/O",
+        legacy_elapsed, opt_elapsed
+    );
+
+    assert!(
+        speedup_x >= 100.0,
+        "expected >=100x algorithmic speedup on file_transfer, got {speedup_x:.1}x (legacy={legacy_elapsed:?}, opt={opt_elapsed:?})"
+    );
+    assert!(
+        meta_reduction_x >= 100.0,
+        "expected >=100x metadata I/O reduction, got {meta_reduction_x:.1}x"
+    );
+}
+
+#[tokio::test]
+async fn test_pty_mux_concurrent_new_session_no_toctou_orphan_and_drop_cleanup() {
+    use std::sync::Barrier;
+
+    let mux = Arc::new(PtyMuxServer::new());
+    let threads = 8usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+
+    for _ in 0..threads {
+        let mux_c = Arc::clone(&mux);
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            mux_c.new_session(Some("race-build"), None, 100, 30, None)
+        }));
+    }
+
+    let mut ok_count = 0usize;
+    let mut err_count = 0usize;
+    for h in handles {
+        match h.join().expect("join thread") {
+            Ok(_) => ok_count += 1,
+            Err(RemoteEngineError::InvalidArgument(_)) => err_count += 1,
+            Err(other) => panic!("unexpected error in concurrent new_session race: {other}"),
+        }
+    }
+    assert_eq!(ok_count, 1, "exactly one caller may win session creation");
+    assert_eq!(err_count, threads - 1);
+    assert_eq!(mux.list_sessions().len(), 1);
+
+    // Concurrent kill_session must wake in-flight exec_command immediately (not hang for 15s timeout).
+    let mux_for_kill = Arc::clone(&mux);
+    let kill_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(mux_for_kill.kill_session("race-build").expect("kill_session"));
+    });
+    let t0 = Instant::now();
+    let exec_res = mux
+        .exec_command("race-build", "sleep 30", 15_000)
+        .await
+        .expect("exec returns cleanly on concurrent kill");
+    kill_task.await.expect("join kill task");
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "exec_command hung after kill_session ({:?})",
+        t0.elapsed()
+    );
+    assert!(!exec_res.timed_out);
+    assert!(!mux.has_session("race-build"));
+
+    // Verify dropping PtyMuxServer terminates & reaps child PTYs (no Arc reference cycle leak!).
+    #[cfg(unix)]
+    {
+        let child_pid = {
+            let scoped_mux = PtyMuxServer::new();
+            scoped_mux
+                .new_session(Some("drop-check"), None, 80, 24, None)
+                .expect("spawn scoped pty");
+            let pid = scoped_mux.session_pid("drop-check").expect("child pid");
+            assert!(pid > 0);
+            pid
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            let alive = unsafe { libc::kill(child_pid, 0) == 0 };
+            if !alive {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            exited,
+            "child PTY pid={child_pid} leaked as orphan after PtyMuxServer drop!"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_ipc_server_fail_closed_on_shared_or_symlink_parent() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let mux = Arc::new(PtyMuxServer::new());
+
+    // 1. Binding directly in /tmp (owned by root, mode 1777) MUST fail closed.
+    let shared_sock = std::path::PathBuf::from(format!(
+        "/tmp/fabushi-unsafe-direct-{}.sock",
+        uuid::Uuid::new_v4()
+    ));
+    let err = LocalIpcServer::bind(
+        shared_sock.clone(),
+        Arc::new(TestIpcHandler {
+            mux: Arc::clone(&mux),
+        }),
+    )
+    .await
+    .err()
+    .expect("binding directly in shared /tmp must fail closed");
+    assert!(
+        matches!(err, RemoteEngineError::PermissionDenied(_)),
+        "expected PermissionDenied for shared parent /tmp, got {err:?}"
+    );
+    assert!(!shared_sock.exists());
+
+    // 2. Symlinked parent directory and symlinked socket path MUST fail closed.
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let real_dir = tmp.path().join("real");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    let link_dir = tmp.path().join("link_dir");
+    symlink(&real_dir, &link_dir).unwrap();
+
+    let symlink_parent_err = LocalIpcServer::bind(
+        link_dir.join("ipc.sock"),
+        Arc::new(TestIpcHandler {
+            mux: Arc::clone(&mux),
+        }),
+    )
+    .await
+    .err()
+    .expect("symlink parent must fail closed");
+    assert!(matches!(
+        symlink_parent_err,
+        RemoteEngineError::PermissionDenied(_)
+    ));
+
+    let sock_symlink = real_dir.join("sym.sock");
+    symlink(tmp.path().join("target.sock"), &sock_symlink).unwrap();
+    let symlink_sock_err = LocalIpcServer::bind(
+        sock_symlink,
+        Arc::new(TestIpcHandler {
+            mux: Arc::clone(&mux),
+        }),
+    )
+    .await
+    .err()
+    .expect("symlink socket path must fail closed");
+    assert!(matches!(
+        symlink_sock_err,
+        RemoteEngineError::PermissionDenied(_)
+    ));
+
+    // 3. Valid private directory gets strictly hardened to 0700 and socket to 0600.
+    let priv_dir = tmp.path().join("private-run");
+    std::fs::create_dir_all(&priv_dir).unwrap();
+    std::fs::set_permissions(&priv_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ok_sock = priv_dir.join("ipc.sock");
+    let server = LocalIpcServer::bind(ok_sock.clone(), Arc::new(TestIpcHandler { mux }))
+        .await
+        .expect("private dir should be hardened and bind cleanly");
+    let parent_mode = std::fs::metadata(&priv_dir).unwrap().permissions().mode() & 0o777;
+    let sock_mode = std::fs::metadata(&ok_sock).unwrap().permissions().mode() & 0o777;
+    assert_eq!(parent_mode, 0o700);
+    assert_eq!(sock_mode, 0o600);
+    server.shutdown();
+    server.wait_stopped().await;
+}
+
+#[test]
+fn test_file_transfer_skip_completed_and_failed_never_overwrite_disk() {
+    use sha2::{Digest, Sha256};
+
+    let sha_hex = |data: &[u8]| -> String {
+        Sha256::digest(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let dst_dir = tmp.path().join("dst");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    let mgr = FileTransferManager::new(state_dir).expect("mgr");
+
+    // 1. FileConflictPolicy::Skip: existing file MUST remain untouched byte-for-byte even if a
+    //    spurious/retried write_chunk arrives with a different payload & declared total_bytes.
+    let existing_file = dst_dir.join("keep_me.bin");
+    let original_bytes = b"ORIGINAL-PROTECTED-EXISTING-FILE-DO-NOT-OVERWRITE".to_vec();
+    std::fs::write(&existing_file, &original_bytes).unwrap();
+
+    let skipped = mgr
+        .create_download_with_chunk_size(
+            "/remote/keep_me.bin",
+            &existing_file,
+            128,
+            128,
+            None,
+            FileConflictPolicy::Skip,
+        )
+        .expect("create skipped download");
+    assert_eq!(skipped.status, FileTransferStatus::Completed);
+
+    let overwrite_attempt = vec![0xDEu8; 128];
+    let after_skip_write = mgr
+        .write_chunk(&FileChunkFrame {
+            transfer_id: skipped.transfer_id.clone(),
+            offset: 0,
+            data: overwrite_attempt.clone(),
+            sha256_hex: sha_hex(&overwrite_attempt),
+            is_last: true,
+        })
+        .expect("write_chunk on Completed/Skip transfer should return Ok no-op");
+    assert_eq!(after_skip_write.status, FileTransferStatus::Completed);
+    assert_eq!(
+        std::fs::read(&existing_file).unwrap(),
+        original_bytes,
+        "FileConflictPolicy::Skip target MUST NOT be truncated or overwritten!"
+    );
+
+    // 2. Normally Completed transfer: retried write_chunk with different bytes MUST NOT overwrite disk.
+    let completed_file = dst_dir.join("done.bin");
+    let legit_bytes = vec![0x42u8; 64];
+    let dl_ok = mgr
+        .create_download_with_chunk_size(
+            "/remote/done.bin",
+            &completed_file,
+            64,
+            64,
+            Some(sha_hex(&legit_bytes)),
+            FileConflictPolicy::Overwrite,
+        )
+        .expect("create normal download");
+    let done_dto = mgr
+        .write_chunk(&FileChunkFrame {
+            transfer_id: dl_ok.transfer_id.clone(),
+            offset: 0,
+            data: legit_bytes.clone(),
+            sha256_hex: sha_hex(&legit_bytes),
+            is_last: true,
+        })
+        .expect("complete normal download");
+    assert_eq!(done_dto.status, FileTransferStatus::Completed);
+
+    let spurious_bytes = vec![0x99u8; 64];
+    let retry_dto = mgr
+        .write_chunk(&FileChunkFrame {
+            transfer_id: dl_ok.transfer_id.clone(),
+            offset: 0,
+            data: spurious_bytes.clone(),
+            sha256_hex: sha_hex(&spurious_bytes),
+            is_last: true,
+        })
+        .expect("retried write_chunk on Completed transfer must be zero-IO no-op");
+    assert_eq!(retry_dto.status, FileTransferStatus::Completed);
+    assert_eq!(std::fs::read(&completed_file).unwrap(), legit_bytes);
+
+    // 3. Terminal Failed transfer: subsequent write_chunk MUST fail fast and NOT mutate state or disk.
+    let failed_file = dst_dir.join("failed.bin");
+    let dl_fail = mgr
+        .create_download_with_chunk_size(
+            "/remote/failed.bin",
+            &failed_file,
+            64,
+            64,
+            Some("0".repeat(64)),
+            FileConflictPolicy::Overwrite,
+        )
+        .expect("create failing download");
+    let bad_chunk = vec![0x11u8; 64];
+    let mismatch_err = mgr
+        .write_chunk(&FileChunkFrame {
+            transfer_id: dl_fail.transfer_id.clone(),
+            offset: 0,
+            data: bad_chunk.clone(),
+            sha256_hex: sha_hex(&bad_chunk),
+            is_last: true,
+        })
+        .unwrap_err();
+    assert!(matches!(mismatch_err, RemoteEngineError::ChecksumMismatch { .. }));
+    assert_eq!(
+        mgr.get_task(&dl_fail.transfer_id).unwrap().status,
+        FileTransferStatus::Failed
+    );
+
+    let after_fail_bytes = vec![0x77u8; 64];
+    let fail_reject = mgr
+        .write_chunk(&FileChunkFrame {
+            transfer_id: dl_fail.transfer_id.clone(),
+            offset: 0,
+            data: after_fail_bytes.clone(),
+            sha256_hex: sha_hex(&after_fail_bytes),
+            is_last: true,
+        })
+        .unwrap_err();
+    assert!(matches!(fail_reject, RemoteEngineError::InvalidArgument(_)));
+    assert_eq!(
+        mgr.get_task(&dl_fail.transfer_id).unwrap().status,
+        FileTransferStatus::Failed
+    );
+    assert_eq!(std::fs::read(&failed_file).unwrap(), bad_chunk);
 }

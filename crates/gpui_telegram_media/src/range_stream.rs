@@ -1,18 +1,27 @@
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
+use std::fmt;
 
 /// Error returned when parsing or validating RFC 7233 HTTP Range requests.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RangeError {
-    #[error("Missing bytes= prefix")]
     MissingPrefix,
-
-    #[error("Invalid range header format: {0}")]
     InvalidHeader(String),
-
-    #[error("416 Range Not Satisfiable: total_size={0}")]
     NotSatisfiable(u64),
 }
+
+impl fmt::Display for RangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingPrefix => write!(f, "Missing bytes= prefix"),
+            Self::InvalidHeader(hdr) => write!(f, "Invalid range header format: {hdr}"),
+            Self::NotSatisfiable(total) => {
+                write!(f, "416 Range Not Satisfiable: total_size={total}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RangeError {}
 
 /// Represents an inclusive byte range [start, end] for HTTP 206 Partial Content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

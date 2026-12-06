@@ -4,9 +4,8 @@ mod moderation;
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use atproto_core::cbor::AtBytes;
@@ -193,8 +192,8 @@ impl OzoneStore {
         })
     }
 
-    pub(crate) fn conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
-        self.conn.lock()
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn with_reader<T>(
@@ -202,17 +201,17 @@ impl OzoneStore {
         f: impl FnOnce(&Connection) -> OzoneResult<T>,
     ) -> OzoneResult<T> {
         let (Some(pool), Some(db_path)) = (&self.readers, &self.db_path) else {
-            let conn = self.conn.lock();
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             return f(&conn);
         };
-        let reader = pool.lock().pop();
+        let reader = pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let conn = match reader {
             Some(c) => c,
             None => open_readonly_wal_connection(db_path)?,
         };
         let res = f(&conn);
         {
-            let mut guard = pool.lock();
+            let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
             if guard.len() < MAX_WAL_READERS {
                 guard.push(conn);
             }

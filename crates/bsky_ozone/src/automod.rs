@@ -1,9 +1,9 @@
 //! Pure-Rust ReDoS-safe AutoMod engine (`fabushi.automod.bot`) for `bsky_ozone`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
 use regex::{Regex, RegexBuilder};
 
 use atproto_core::lexicon::fabushi_bot::CREATION_ITEM_COLLECTION;
@@ -316,7 +316,7 @@ impl AutoModEngine {
         text: &str,
         now: Instant,
     ) -> (bool, f32, bool) {
-        let mut st = self.state.lock();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
 
         // Memory-bounded flood bucket pruning.
         if st.flood_buckets.len() > FLOOD_MAX_BUCKETS {

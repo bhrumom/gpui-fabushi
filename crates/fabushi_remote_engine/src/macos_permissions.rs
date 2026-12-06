@@ -4,6 +4,7 @@
 
 use crate::capture::{CaptureFormat, CapturedFrame};
 use crate::error::{EngineResult, RemoteEngineError};
+#[cfg(target_os = "macos")]
 use crate::is_headless_test_env;
 use std::sync::atomic::{AtomicBool, Ordering};
 

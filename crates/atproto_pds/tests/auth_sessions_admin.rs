@@ -3,8 +3,6 @@
 
 use std::net::SocketAddr;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use chrono::Utc;
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -12,6 +10,7 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 
 use atproto_core::crypto::VerifyingKey;
+use atproto_core::encoding::base64_std_encode;
 use atproto_core::syntax::{Did, DidDocument};
 use atproto_pds::{PdsConfig, PdsService, verify_service_auth_jwt};
 
@@ -28,7 +27,10 @@ async fn spawn_pds(mut config: PdsConfig) -> (String, PdsService, tokio::task::J
 }
 
 fn basic_admin_header(password: &str) -> String {
-    format!("Basic {}", BASE64_STD.encode(format!("admin:{password}")))
+    format!(
+        "Basic {}",
+        base64_std_encode(format!("admin:{password}").as_bytes())
+    )
 }
 
 #[tokio::test]

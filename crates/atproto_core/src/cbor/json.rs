@@ -3,33 +3,23 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
-use base64::engine::general_purpose::{STANDARD_NO_PAD, GeneralPurpose, GeneralPurposeConfig};
-use base64::engine::DecodePaddingMode;
-use base64::{Engine, alphabet};
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 
 use crate::cbor::{DrislValue, MAX_CBOR_DEPTH};
 use crate::cid::CidV1;
+use crate::encoding::{base64_std_indifferent_decode, base64_std_nopad_encode};
 use crate::error::{AtprotoError, Result};
 
 const MAX_SAFE_INT_F64: f64 = 9_007_199_254_740_991.0; // 2^53 - 1
 
-const ATPROTO_BASE64_DECODER: GeneralPurpose = GeneralPurpose::new(
-    &alphabet::STANDARD,
-    GeneralPurposeConfig::new()
-        .with_decode_padding_mode(DecodePaddingMode::Indifferent)
-        .with_decode_allow_trailing_bits(false),
-);
-
 /// Encodes bytes as standard unpadded RFC 4648 base64 for ATProto JSON `$bytes`.
 pub fn encode_atproto_base64(bytes: &[u8]) -> String {
-    STANDARD_NO_PAD.encode(bytes)
+    base64_std_nopad_encode(bytes)
 }
 
 /// Decodes ATProto JSON `$bytes` standard RFC 4648 base64 (indifferent padding, forbids URL-safe chars).
 pub fn decode_atproto_base64(input: &str) -> Result<Vec<u8>> {
-    ATPROTO_BASE64_DECODER
-        .decode(input.as_bytes())
+    base64_std_indifferent_decode(input.as_bytes())
         .map_err(|e| AtprotoError::Json(format!("invalid ATProto $bytes base64: {e}")))
 }
 

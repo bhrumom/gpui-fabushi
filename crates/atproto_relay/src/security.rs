@@ -3,9 +3,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use subtle::ConstantTimeEq;
+use atproto_core::encoding::{base64_std_decode, ct_eq};
 use url::{Host, Url};
 
 use crate::error::{RelayError, RelayResult};
@@ -233,12 +231,10 @@ pub fn verify_admin_basic_auth(
         .ok_or_else(|| RelayError::Unauthorized("expected HTTP Basic auth".to_owned()))?
         .trim();
 
-    let decoded = BASE64_STD
-        .decode(encoded)
+    let decoded = base64_std_decode(encoded.as_bytes())
         .map_err(|_| RelayError::Unauthorized("invalid base64 in Basic auth header".to_owned()))?;
     let expected = format!("admin:{expected_password}");
-    if decoded.len() == expected.len() && bool::from(decoded.as_slice().ct_eq(expected.as_bytes()))
-    {
+    if ct_eq(decoded.as_slice(), expected.as_bytes()) {
         Ok(())
     } else {
         Err(RelayError::Unauthorized("invalid admin credentials".to_owned()))

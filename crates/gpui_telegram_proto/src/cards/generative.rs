@@ -71,7 +71,9 @@ impl GenerativeCard {
                 out.push_str("&amp;");
                 i += 1;
             } else {
-                let ch = rest.chars().next().unwrap();
+                let Some(ch) = rest.chars().next() else {
+                    break;
+                };
                 match ch {
                     '<' => out.push_str("&lt;"),
                     '>' => out.push_str("&gt;"),

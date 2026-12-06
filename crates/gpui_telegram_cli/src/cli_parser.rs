@@ -34,6 +34,7 @@ pub struct GlobalOptions {
     pub server_explicit: bool,
     pub token: Option<String>,
     pub socket_path: Option<PathBuf>,
+    pub socket_explicit_flag: bool,
     pub local: bool,
     pub remote: bool,
     pub user_id: Option<u64>,
@@ -44,41 +45,48 @@ pub struct GlobalOptions {
     pub pretty: bool,
 }
 
+fn first_non_empty_env(vars: &[&str]) -> Option<String> {
+    vars.iter().find_map(|name| {
+        std::env::var(name)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+}
+
 impl GlobalOptions {
     pub fn from_env() -> Self {
-        let env_server = std::env::var("FABUSHI_SERVER_URL")
-            .ok()
-            .or_else(|| std::env::var("GPUI_TELEGRAM_SERVER_URL").ok())
-            .or_else(|| std::env::var("OPENBOT_SERVER_URL").ok())
-            .or_else(|| std::env::var("ORCA_SERVER_URL").ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let env_server = first_non_empty_env(&[
+            "FABUSHI_SERVER_URL",
+            "GPUI_TELEGRAM_SERVER_URL",
+            "OPENBOT_SERVER_URL",
+            "ORCA_SERVER_URL",
+        ]);
         let server_explicit = env_server.is_some();
         let server_url = env_server.unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
 
-        let token = std::env::var("FABUSHI_TOKEN")
-            .ok()
-            .or_else(|| std::env::var("GPUI_TELEGRAM_TOKEN").ok())
-            .or_else(|| std::env::var("GPUI_TG_TOKEN").ok())
-            .or_else(|| std::env::var("OPENBOT_TOKEN").ok())
-            .or_else(|| std::env::var("ORCA_AUTH_TOKEN").ok())
-            .or_else(|| std::env::var("ORCA_TOKEN").ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let token = first_non_empty_env(&[
+            "FABUSHI_TOKEN",
+            "GPUI_TELEGRAM_TOKEN",
+            "GPUI_TG_TOKEN",
+            "OPENBOT_TOKEN",
+            "ORCA_AUTH_TOKEN",
+            "ORCA_TOKEN",
+        ]);
 
-        let socket_path = std::env::var("FABUSHI_IPC_SOCKET")
-            .ok()
-            .or_else(|| std::env::var("GPUI_TELEGRAM_IPC_SOCKET").ok())
-            .or_else(|| std::env::var("ORCA_IPC_SOCKET").ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+        let socket_path = first_non_empty_env(&[
+            "FABUSHI_IPC_SOCKET",
+            "GPUI_TELEGRAM_IPC_SOCKET",
+            "ORCA_IPC_SOCKET",
+        ])
+        .map(PathBuf::from);
 
         Self {
             server_url,
             server_explicit,
             token,
             socket_path,
+            socket_explicit_flag: false,
             local: false,
             remote: false,
             user_id: None,
@@ -142,10 +150,33 @@ pub(crate) fn next_arg_value(
     flag: &str,
 ) -> Result<String, CliError> {
     if *idx + 1 >= args.len() {
-        return Err(CliError::Usage(format!("Option '{flag}' requires a value")));
+        return Err(CliError::Usage(format!(
+            "Option '{flag}' requires a value (e.g. '{flag} <VALUE>'). Run 'fabushi --help' for usage."
+        )));
     }
     *idx += 1;
     Ok(args[*idx].clone())
+}
+
+pub(crate) fn take_flag_val(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+    eq_val: Option<&str>,
+) -> Result<String, CliError> {
+    match eq_val {
+        Some(v) => Ok(v.to_string()),
+        None => next_arg_value(args, idx, flag),
+    }
+}
+
+fn require_no_value(flag: &str, eq_val: Option<&str>) -> Result<(), CliError> {
+    if eq_val.is_some() {
+        return Err(CliError::Usage(format!(
+            "Flag '{flag}' is a boolean switch and does not accept '=VALUE'."
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn split_flag_eq(arg: &str) -> (&str, Option<&str>) {
@@ -167,106 +198,89 @@ pub(crate) fn try_consume_global(
         "-h" | "--help" => Ok(GlobalConsumeResult::HelpFlag),
         "-V" | "--version" => Ok(GlobalConsumeResult::VersionFlag),
         "-s" | "--server" | "--server-url" => {
-            let val = match eq_val {
-                Some(v) => v.to_string(),
-                None => next_arg_value(args, idx, flag)?,
-            };
+            let val = take_flag_val(args, idx, flag, eq_val)?;
             let trimmed = val.trim().trim_end_matches('/').to_string();
             if trimmed.is_empty() {
-                return Err(CliError::Usage(format!("'{flag}' cannot be empty")));
+                return Err(CliError::Usage(format!(
+                    "'{flag}' cannot be empty (expected http(s)://host:port, or set FABUSHI_SERVER_URL)."
+                )));
             }
             opts.server_url = trimmed;
             opts.server_explicit = true;
             Ok(GlobalConsumeResult::Consumed)
         }
         "-t" | "--token" => {
-            let val = match eq_val {
-                Some(v) => v.to_string(),
-                None => next_arg_value(args, idx, flag)?,
-            };
+            let val = take_flag_val(args, idx, flag, eq_val)?;
             let trimmed = val.trim().to_string();
             if trimmed.is_empty() {
-                return Err(CliError::Usage(format!("'{flag}' cannot be empty")));
+                return Err(CliError::Usage(format!(
+                    "'{flag}' cannot be empty (pass a Bearer token or set FABUSHI_TOKEN)."
+                )));
             }
             opts.token = Some(trimmed);
             Ok(GlobalConsumeResult::Consumed)
         }
-        "--socket" => {
-            let val = match eq_val {
-                Some(v) => v.to_string(),
-                None => next_arg_value(args, idx, flag)?,
-            };
+        "--socket" | "--socket-path" => {
+            let val = take_flag_val(args, idx, flag, eq_val)?;
             let trimmed = val.trim().to_string();
             if trimmed.is_empty() {
-                return Err(CliError::Usage("'--socket' cannot be empty".into()));
+                return Err(CliError::Usage(format!(
+                    "'{flag}' cannot be empty (expected path to a Fabushi IPC socket/pipe)."
+                )));
             }
             opts.socket_path = Some(PathBuf::from(trimmed));
+            opts.socket_explicit_flag = true;
             Ok(GlobalConsumeResult::Consumed)
         }
         "--local" => {
-            if eq_val.is_some() {
-                return Err(CliError::Usage("'--local' does not take a value".into()));
-            }
+            require_no_value(flag, eq_val)?;
             opts.local = true;
             Ok(GlobalConsumeResult::Consumed)
         }
         "--remote" => {
-            if eq_val.is_some() {
-                return Err(CliError::Usage("'--remote' does not take a value".into()));
-            }
+            require_no_value(flag, eq_val)?;
             opts.remote = true;
             Ok(GlobalConsumeResult::Consumed)
         }
         "--user-id" => {
-            let val = match eq_val {
-                Some(v) => v.to_string(),
-                None => next_arg_value(args, idx, flag)?,
-            };
-            let uid = val.parse::<u64>().map_err(|_| {
-                CliError::Validation(format!("Invalid integer for '--user-id': '{val}'"))
+            let val = take_flag_val(args, idx, flag, eq_val)?;
+            let uid = val.trim().parse::<u64>().map_err(|_| {
+                CliError::Validation(format!(
+                    "Invalid integer for '--user-id': '{val}' (expected unsigned 64-bit integer, e.g. --user-id 42)."
+                ))
             })?;
             opts.user_id = Some(uid);
             Ok(GlobalConsumeResult::Consumed)
         }
         "-y" | "--yes" | "--approve" => {
-            if eq_val.is_some() {
-                return Err(CliError::Usage(format!("'{flag}' does not take a value")));
-            }
+            require_no_value(flag, eq_val)?;
             opts.approve = true;
             Ok(GlobalConsumeResult::Consumed)
         }
         "--approval-token" => {
-            let val = match eq_val {
-                Some(v) => v.to_string(),
-                None => next_arg_value(args, idx, flag)?,
-            };
+            let val = take_flag_val(args, idx, flag, eq_val)?;
             let trimmed = val.trim().to_string();
             if trimmed.is_empty() {
-                return Err(CliError::Usage("'--approval-token' cannot be empty".into()));
+                return Err(CliError::Usage(
+                    "'--approval-token' cannot be empty (pass the token returned by 'fabushi approve <gate_id>').".into(),
+                ));
             }
             opts.approval_token = Some(trimmed);
             Ok(GlobalConsumeResult::Consumed)
         }
         "--non-interactive" => {
-            if eq_val.is_some() {
-                return Err(CliError::Usage(
-                    "'--non-interactive' does not take a value".into(),
-                ));
-            }
+            require_no_value(flag, eq_val)?;
             opts.non_interactive = true;
             Ok(GlobalConsumeResult::Consumed)
         }
         "--output" => {
-            let val = match eq_val {
-                Some(v) => v.to_string(),
-                None => next_arg_value(args, idx, flag)?,
-            };
+            let val = take_flag_val(args, idx, flag, eq_val)?;
             let fmt = match val.trim().to_ascii_lowercase().as_str() {
                 "json" => OutputFormat::Json,
                 "text" => OutputFormat::Text,
                 other => {
                     return Err(CliError::Usage(format!(
-                        "Unsupported --output format '{other}' (expected 'json' or 'text')"
+                        "Unsupported --output format '{other}' (expected 'json' or 'text')."
                     )));
                 }
             };
@@ -286,19 +300,17 @@ pub(crate) fn try_consume_global(
             }
         }
         "--json-output" => {
-            if eq_val.is_some() {
-                return Err(CliError::Usage(
-                    "'--json-output' does not take a value".into(),
-                ));
-            }
+            require_no_value(flag, eq_val)?;
             opts.output_format = Some(OutputFormat::Json);
             Ok(GlobalConsumeResult::Consumed)
         }
         "--pretty" => {
+            require_no_value(flag, eq_val)?;
             opts.pretty = true;
             Ok(GlobalConsumeResult::Consumed)
         }
         "--compact" => {
+            require_no_value(flag, eq_val)?;
             opts.pretty = false;
             Ok(GlobalConsumeResult::Consumed)
         }
@@ -306,7 +318,29 @@ pub(crate) fn try_consume_global(
     }
 }
 
+pub(crate) fn validate_global_options(opts: &GlobalOptions) -> Result<(), CliError> {
+    if opts.remote && opts.socket_explicit_flag {
+        return Err(CliError::Usage(
+            "Conflicting flags: cannot pass both '--remote' and '--socket'/'--socket-path'. Remediation: pass '--remote' for HTTP server calls or '--socket-path <PATH>' for local Fabushi IPC.".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn parse_args(
+    args: &[String],
+    registry: &ActionRegistry,
+    schema: &CliSchemaExport,
+    stdin_override: Option<&str>,
+) -> Result<ParsedCli, CliError> {
+    let parsed = parse_args_inner(args, registry, schema, stdin_override)?;
+    if !matches!(parsed.command, CliCommand::Help { .. } | CliCommand::Version { .. }) {
+        validate_global_options(&parsed.options)?;
+    }
+    Ok(parsed)
+}
+
+fn parse_args_inner(
     args: &[String],
     registry: &ActionRegistry,
     schema: &CliSchemaExport,
@@ -537,6 +571,39 @@ pub fn parse_args(
     }
 }
 
+fn consume_global_for_subcommand(
+    args: &[String],
+    idx: &mut usize,
+    opts: &mut GlobalOptions,
+    help_requested: &mut bool,
+    subcmd: &str,
+) -> Result<(), CliError> {
+    let raw = &args[*idx];
+    match try_consume_global(args, idx, opts)? {
+        GlobalConsumeResult::Consumed | GlobalConsumeResult::VersionFlag => {
+            *idx += 1;
+            Ok(())
+        }
+        GlobalConsumeResult::HelpFlag => {
+            *help_requested = true;
+            *idx += 1;
+            Ok(())
+        }
+        GlobalConsumeResult::NotGlobal => Err(CliError::Usage(format!(
+            "Unknown argument '{raw}' for '{subcmd}'. Run 'fabushi {subcmd} --help' for usage."
+        ))),
+    }
+}
+
+fn help_parsed(opts: GlobalOptions, topic: &str) -> ParsedCli {
+    ParsedCli {
+        options: opts,
+        command: CliCommand::Help {
+            topic: Some(topic.into()),
+        },
+    }
+}
+
 fn parse_list_args(
     args: &[String],
     mut idx: usize,
@@ -547,61 +614,35 @@ fn parse_list_args(
     let mut remote = false;
 
     while idx < args.len() {
-        let raw = &args[idx];
-        let (flag, eq_val) = split_flag_eq(raw);
+        let (flag, eq_val) = split_flag_eq(&args[idx]);
         match flag {
             "--category" | "-c" => {
-                let val = match eq_val {
-                    Some(v) => v.to_string(),
-                    None => next_arg_value(args, &mut idx, flag)?,
-                };
+                let val = take_flag_val(args, &mut idx, flag, eq_val)?;
                 if resolve_category(&val).is_none() {
-                    return Err(CliError::Validation(format!("Unknown category '{val}'")));
+                    return Err(CliError::Validation(format!(
+                        "Unknown category '{val}'. Run 'fabushi list --help' to inspect valid categories."
+                    )));
                 }
                 category = Some(val);
                 idx += 1;
             }
             "--remote" => {
-                if eq_val.is_some() {
-                    return Err(CliError::Usage("'--remote' does not take a value".into()));
-                }
+                require_no_value(flag, eq_val)?;
                 remote = true;
                 idx += 1;
             }
             "--json" => {
-                if eq_val.is_some() {
-                    return Err(CliError::Usage(
-                        "'--json' on 'list' is a flag; use --output json".into(),
-                    ));
-                }
+                require_no_value(flag, eq_val)?;
                 opts.output_format = Some(OutputFormat::Json);
                 idx += 1;
             }
-            _ => match try_consume_global(args, &mut idx, &mut opts)? {
-                GlobalConsumeResult::Consumed => idx += 1,
-                GlobalConsumeResult::HelpFlag => {
-                    help_requested = true;
-                    idx += 1;
-                }
-                GlobalConsumeResult::VersionFlag => idx += 1,
-                GlobalConsumeResult::NotGlobal => {
-                    return Err(CliError::Usage(format!(
-                        "Unknown argument '{raw}' for 'list'"
-                    )));
-                }
-            },
+            _ => consume_global_for_subcommand(args, &mut idx, &mut opts, &mut help_requested, "list")?,
         }
     }
 
     if help_requested {
-        return Ok(ParsedCli {
-            options: opts,
-            command: CliCommand::Help {
-                topic: Some("list".into()),
-            },
-        });
+        return Ok(help_parsed(opts, "list"));
     }
-
     if opts.local && remote {
         return Err(CliError::Usage(
             "Cannot pass both '--local' and '--remote' to 'list'".into(),
@@ -627,14 +668,10 @@ fn parse_export_schema_args(
     let mut format = ExportFormat::Cli;
 
     while idx < args.len() {
-        let raw = &args[idx];
-        let (flag, eq_val) = split_flag_eq(raw);
+        let (flag, eq_val) = split_flag_eq(&args[idx]);
         match flag {
             "--format" | "-f" => {
-                let val = match eq_val {
-                    Some(v) => v.to_string(),
-                    None => next_arg_value(args, &mut idx, flag)?,
-                };
+                let val = take_flag_val(args, &mut idx, flag, eq_val)?;
                 format = match val.trim().to_ascii_lowercase().as_str() {
                     "cli" => ExportFormat::Cli,
                     "openapi" => ExportFormat::OpenApi,
@@ -648,29 +685,18 @@ fn parse_export_schema_args(
                 };
                 idx += 1;
             }
-            _ => match try_consume_global(args, &mut idx, &mut opts)? {
-                GlobalConsumeResult::Consumed => idx += 1,
-                GlobalConsumeResult::HelpFlag => {
-                    help_requested = true;
-                    idx += 1;
-                }
-                GlobalConsumeResult::VersionFlag => idx += 1,
-                GlobalConsumeResult::NotGlobal => {
-                    return Err(CliError::Usage(format!(
-                        "Unknown argument '{raw}' for 'export-schema'"
-                    )));
-                }
-            },
+            _ => consume_global_for_subcommand(
+                args,
+                &mut idx,
+                &mut opts,
+                &mut help_requested,
+                "export-schema",
+            )?,
         }
     }
 
     if help_requested {
-        return Ok(ParsedCli {
-            options: opts,
-            command: CliCommand::Help {
-                topic: Some("export-schema".into()),
-            },
-        });
+        return Ok(help_parsed(opts, "export-schema"));
     }
 
     Ok(ParsedCli {
@@ -693,9 +719,7 @@ fn parse_schema_args(
         let (flag, eq_val) = split_flag_eq(raw);
         match flag {
             "--remote" => {
-                if eq_val.is_some() {
-                    return Err(CliError::Usage("'--remote' does not take a value".into()));
-                }
+                require_no_value(flag, eq_val)?;
                 remote = true;
                 idx += 1;
             }
@@ -703,43 +727,27 @@ fn parse_schema_args(
                 opts.output_format = Some(OutputFormat::Json);
                 idx += 1;
             }
-            _ if raw.starts_with('-') => match try_consume_global(args, &mut idx, &mut opts)? {
-                GlobalConsumeResult::Consumed => idx += 1,
-                GlobalConsumeResult::HelpFlag => {
-                    help_requested = true;
-                    idx += 1;
-                }
-                GlobalConsumeResult::VersionFlag => idx += 1,
-                GlobalConsumeResult::NotGlobal => {
-                    return Err(CliError::Usage(format!(
-                        "Unknown argument '{raw}' for 'schema'"
-                    )));
-                }
-            },
+            _ if raw.starts_with('-') => {
+                consume_global_for_subcommand(args, &mut idx, &mut opts, &mut help_requested, "schema")?;
+            }
+            _ if action.is_none() => {
+                action = Some(raw.clone());
+                idx += 1;
+            }
             _ => {
-                if action.is_none() {
-                    action = Some(raw.clone());
-                    idx += 1;
-                } else {
-                    return Err(CliError::Usage(format!(
-                        "Unexpected extra positional argument '{raw}' for 'schema'"
-                    )));
-                }
+                return Err(CliError::Usage(format!(
+                    "Unexpected extra positional argument '{raw}' for 'schema' (expected: fabushi schema <action>)"
+                )));
             }
         }
     }
 
     if help_requested {
-        return Ok(ParsedCli {
-            options: opts,
-            command: CliCommand::Help {
-                topic: Some("schema".into()),
-            },
-        });
+        return Ok(help_parsed(opts, "schema"));
     }
 
     let action = action.ok_or_else(|| {
-        CliError::Usage("Subcommand 'schema' requires an <action> argument".into())
+        CliError::Usage("Subcommand 'schema' requires an <action> argument (e.g. 'fabushi schema send-message')".into())
     })?;
 
     if opts.local && remote {
@@ -773,10 +781,7 @@ fn parse_approve_args(
         let (flag, eq_val) = split_flag_eq(raw);
         match flag {
             "--decision" => {
-                let val = match eq_val {
-                    Some(v) => v.to_string(),
-                    None => next_arg_value(args, &mut idx, flag)?,
-                };
+                let val = take_flag_val(args, &mut idx, flag, eq_val)?;
                 let normalized = val.trim().to_ascii_lowercase();
                 if normalized != "approve_once" && normalized != "deny" && normalized != "approve" {
                     return Err(CliError::Validation(format!(
@@ -791,50 +796,30 @@ fn parse_approve_args(
                 idx += 1;
             }
             "--reason" => {
-                let val = match eq_val {
-                    Some(v) => v.to_string(),
-                    None => next_arg_value(args, &mut idx, flag)?,
-                };
-                reason = Some(val);
+                reason = Some(take_flag_val(args, &mut idx, flag, eq_val)?);
                 idx += 1;
             }
-            _ if raw.starts_with('-') => match try_consume_global(args, &mut idx, &mut opts)? {
-                GlobalConsumeResult::Consumed => idx += 1,
-                GlobalConsumeResult::HelpFlag => {
-                    help_requested = true;
-                    idx += 1;
-                }
-                GlobalConsumeResult::VersionFlag => idx += 1,
-                GlobalConsumeResult::NotGlobal => {
-                    return Err(CliError::Usage(format!(
-                        "Unknown argument '{raw}' for 'approve'"
-                    )));
-                }
-            },
+            _ if raw.starts_with('-') => {
+                consume_global_for_subcommand(args, &mut idx, &mut opts, &mut help_requested, "approve")?;
+            }
+            _ if gate_id.is_none() => {
+                gate_id = Some(raw.clone());
+                idx += 1;
+            }
             _ => {
-                if gate_id.is_none() {
-                    gate_id = Some(raw.clone());
-                    idx += 1;
-                } else {
-                    return Err(CliError::Usage(format!(
-                        "Unexpected extra positional argument '{raw}' for 'approve'"
-                    )));
-                }
+                return Err(CliError::Usage(format!(
+                    "Unexpected extra positional argument '{raw}' for 'approve' (expected: fabushi approve <gate_id>)"
+                )));
             }
         }
     }
 
     if help_requested {
-        return Ok(ParsedCli {
-            options: opts,
-            command: CliCommand::Help {
-                topic: Some("approve".into()),
-            },
-        });
+        return Ok(help_parsed(opts, "approve"));
     }
 
     let gate_id = gate_id.ok_or_else(|| {
-        CliError::Usage("Subcommand 'approve' requires a <gate_id> argument".into())
+        CliError::Usage("Subcommand 'approve' requires a <gate_id> argument (e.g. 'fabushi approve <gate_id> --decision approve_once')".into())
     })?;
 
     Ok(ParsedCli {
@@ -864,10 +849,7 @@ fn parse_action_args(
         let (flag, eq_val) = split_flag_eq(raw);
 
         if flag == "--json" {
-            let raw_json = match eq_val {
-                Some(v) => v.to_string(),
-                None => next_arg_value(args, &mut idx, flag)?,
-            };
+            let raw_json = take_flag_val(args, &mut idx, flag, eq_val)?;
             let json_str = if raw_json == "-" {
                 if let Some(s) = stdin_override {
                     s.to_string()

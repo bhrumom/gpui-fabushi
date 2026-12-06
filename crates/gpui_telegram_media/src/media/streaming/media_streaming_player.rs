@@ -83,7 +83,7 @@ impl MediaStreamingPlayerStreaming {
     pub fn play(&mut self, options: PlaybackOptions) {
         self.options = options.sanitized();
         self.state = PlayerState::Buffering;
-        self.playback_start_ms = chrono::Utc::now().timestamp_millis();
+        self.playback_start_ms = crate::unix_now_ms();
     }
 
     pub fn pause(&mut self) {

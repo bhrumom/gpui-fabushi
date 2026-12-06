@@ -1,9 +1,8 @@
 //! Persistent label sequencer and 3-phase `Outbox` stream (`com.atproto.label.subscribeLabels`).
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use parking_lot::Mutex;
 use tokio::sync::broadcast;
 
 use atproto_core::label::SignedLabel;
@@ -57,7 +56,7 @@ impl LabelSequencer {
     /// Persists signed labels atomically in SQLite, encodes the 2-item DRISL-CBOR `#labels` frame,
     /// and broadcasts the batch to all connected subscribers.
     pub fn publish_signed_labels(&self, signed: &[SignedLabel]) -> OzoneResult<SequencedLabelBatch> {
-        let _guard = self.emit_lock.lock();
+        let _guard = self.emit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let inserted = self.store.insert_signed_labels(signed)?;
         let seq = inserted.last().map(|(s, _)| *s).unwrap_or(0);
         let labels: Vec<Label> = inserted.into_iter().map(|(_, lbl)| lbl).collect();

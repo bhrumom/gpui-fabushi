@@ -182,9 +182,14 @@ impl PowerManager {
                 }
                 #[cfg(target_os = "linux")]
                 {
-                    let _ = std::process::Command::new("loginctl")
+                    let status = std::process::Command::new("loginctl")
                         .arg("lock-session")
                         .status()?;
+                    if !status.success() {
+                        return Err(RemoteEngineError::Other(format!(
+                            "loginctl lock-session exited with {status}"
+                        )));
+                    }
                 }
                 Ok("lock dispatched".to_string())
             }
@@ -195,9 +200,14 @@ impl PowerManager {
                 win_power::sleep_system()?;
                 #[cfg(target_os = "linux")]
                 {
-                    let _ = std::process::Command::new("systemctl")
+                    let status = std::process::Command::new("systemctl")
                         .arg("suspend")
                         .status()?;
+                    if !status.success() {
+                        return Err(RemoteEngineError::Other(format!(
+                            "systemctl suspend exited with {status}"
+                        )));
+                    }
                 }
                 Ok("sleep dispatched".to_string())
             }
@@ -208,9 +218,14 @@ impl PowerManager {
                 win_power::reboot_system()?;
                 #[cfg(target_os = "linux")]
                 {
-                    let _ = std::process::Command::new("systemctl")
+                    let status = std::process::Command::new("systemctl")
                         .arg("reboot")
                         .status()?;
+                    if !status.success() {
+                        return Err(RemoteEngineError::PermissionDenied(format!(
+                            "systemctl reboot exited with {status}"
+                        )));
+                    }
                 }
                 Ok("reboot dispatched".to_string())
             }
@@ -221,9 +236,14 @@ impl PowerManager {
                 win_power::shutdown_system(None)?;
                 #[cfg(target_os = "linux")]
                 {
-                    let _ = std::process::Command::new("systemctl")
+                    let status = std::process::Command::new("systemctl")
                         .arg("poweroff")
                         .status()?;
+                    if !status.success() {
+                        return Err(RemoteEngineError::PermissionDenied(format!(
+                            "systemctl poweroff exited with {status}"
+                        )));
+                    }
                 }
                 Ok("shutdown dispatched".to_string())
             }
@@ -235,9 +255,14 @@ impl PowerManager {
                 #[cfg(target_os = "linux")]
                 {
                     let arg = format!("+{delay_minutes}");
-                    let _ = std::process::Command::new("shutdown")
+                    let status = std::process::Command::new("shutdown")
                         .args(["-h", &arg])
                         .status()?;
+                    if !status.success() {
+                        return Err(RemoteEngineError::PermissionDenied(format!(
+                            "shutdown -h {arg} exited with {status}"
+                        )));
+                    }
                 }
                 Ok(format!("scheduled shutdown in {delay_minutes}m"))
             }

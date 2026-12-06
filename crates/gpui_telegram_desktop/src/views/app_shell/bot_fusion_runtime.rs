@@ -179,7 +179,6 @@ pub struct WorkflowRunRequest {
     pub payload: Option<String>,
     pub approve_node: Option<String>,
     pub reject_node: Option<String>,
-    pub condition_mocks: BTreeMap<String, bool>,
     pub idempotency_key: Option<String>,
 }
 
@@ -279,13 +278,51 @@ pub struct BranchThreadInput {
     pub request_id: String,
     pub source_task_id: Option<String>,
     pub title: Option<String>,
-    pub simulate_source_busy: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct BranchThreadOutcome {
     pub thread_id: String,
     pub cloned_messages: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredFusionThreadBranch {
+    thread_id: String,
+    agent_id: String,
+    source_message_id: String,
+    request_id: String,
+    source_task_id: Option<String>,
+    title: Option<String>,
+    created_at: String,
+}
+
+/// Pluggable execution backend for non-deterministic workflow nodes (`Agent`, `Llm`, `Image`,
+/// `Run`, `Asset`, or custom `Condition` evaluation).
+///
+/// When absent, [`FabushiBotFusionRuntime`] MUST fail honestly with `"unavailable"` rather than
+/// echoing prompt text as `"done"`.
+pub trait WorkflowStepExecutor: Send + Sync {
+    fn execute_node(
+        &self,
+        node: &WorkflowNode,
+        upstream_output: Option<&str>,
+        payload: Option<&str>,
+    ) -> Result<String, String>;
+}
+
+/// Pluggable execution backend for manual/scheduled routine runs.
+pub trait RoutineStepExecutor: Send + Sync {
+    fn run_routine(
+        &self,
+        routine: &FusionRoutineRecord,
+        req: &RoutineRunRequest,
+    ) -> Result<RoutineRunOutcome, String>;
+}
+
+/// Pluggable execution backend for ephemeral side-questions (`$side`).
+pub trait SideQuestionExecutor: Send + Sync {
+    fn answer_side_question(&self, input: &SideQuestionInput) -> Result<SideQuestionOutcome, String>;
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -299,36 +336,200 @@ struct PersistedFusionState {
     #[serde(default)]
     workflow_runs: BTreeMap<String, StoredFusionWorkflowRun>,
     queues: BTreeMap<String, FusionQueueList>,
+    #[serde(default)]
+    branches: Vec<StoredFusionThreadBranch>,
 }
+
+static FUSION_ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct FabushiBotFusionRuntime {
     state_path: PathBuf,
     state: Arc<RwLock<PersistedFusionState>>,
+    workflow_executor: Option<Arc<dyn WorkflowStepExecutor>>,
+    routine_executor: Option<Arc<dyn RoutineStepExecutor>>,
+    side_question_executor: Option<Arc<dyn SideQuestionExecutor>>,
 }
 
 impl FabushiBotFusionRuntime {
     pub fn open(data_dir: &Path) -> Result<Arc<Self>, String> {
-        std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(data_dir)
+                .map_err(|e| {
+                    eprintln!(
+                        "[FabushiDesktop][ERROR][bot_fusion_runtime] P0: failed to create data directory dir={} error={e}",
+                        data_dir.display()
+                    );
+                    format!("failed to create Fabushi Bot Fusion directory '{}': {e}", data_dir.display())
+                })?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(data_dir).map_err(|e| {
+                eprintln!(
+                    "[FabushiDesktop][ERROR][bot_fusion_runtime] P0: failed to create data directory dir={} error={e}",
+                    data_dir.display()
+                );
+                format!("failed to create Fabushi Bot Fusion directory '{}': {e}", data_dir.display())
+            })?;
+        }
+
         let state_path = data_dir.join("fabushi-fusion-state.json");
-        let loaded = std::fs::read(&state_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<PersistedFusionState>(&bytes).ok())
-            .unwrap_or_default();
+        let loaded = match std::fs::read(&state_path) {
+            Ok(bytes) => match serde_json::from_slice::<PersistedFusionState>(&bytes) {
+                Ok(parsed) => parsed,
+                Err(parse_err) => {
+                    let backup_path = quarantine_corrupt_state_file(&state_path)?;
+                    eprintln!(
+                        "[FabushiDesktop][ERROR][bot_fusion_runtime] P0: corrupt Fabushi Bot Fusion state JSON quarantined (refusing silent reset) path={} backup_path={} corrupt_bytes={} error={parse_err}",
+                        state_path.display(),
+                        backup_path.display(),
+                        bytes.len()
+                    );
+                    return Err(format!(
+                        "corrupt Fabushi Bot Fusion state at '{}': {parse_err}; preserved corrupt file at '{}' instead of resetting user data",
+                        state_path.display(),
+                        backup_path.display()
+                    ));
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                PersistedFusionState::default()
+            }
+            Err(err) => {
+                eprintln!(
+                    "[FabushiDesktop][ERROR][bot_fusion_runtime] P0: failed to read state file path={} error={err}",
+                    state_path.display()
+                );
+                return Err(format!(
+                    "failed to read Fabushi Bot Fusion state '{}': {err}",
+                    state_path.display()
+                ));
+            }
+        };
+
         Ok(Arc::new(Self {
             state_path,
             state: Arc::new(RwLock::new(loaded)),
+            workflow_executor: None,
+            routine_executor: None,
+            side_question_executor: None,
         }))
     }
 
-    fn persist(&self) {
+    pub fn with_workflow_executor(
+        &self,
+        executor: Arc<dyn WorkflowStepExecutor>,
+    ) -> Arc<Self> {
+        let mut cloned = self.clone();
+        cloned.workflow_executor = Some(executor);
+        Arc::new(cloned)
+    }
+
+    pub fn with_routine_executor(
+        &self,
+        executor: Arc<dyn RoutineStepExecutor>,
+    ) -> Arc<Self> {
+        let mut cloned = self.clone();
+        cloned.routine_executor = Some(executor);
+        Arc::new(cloned)
+    }
+
+    pub fn with_side_question_executor(
+        &self,
+        executor: Arc<dyn SideQuestionExecutor>,
+    ) -> Arc<Self> {
+        let mut cloned = self.clone();
+        cloned.side_question_executor = Some(executor);
+        Arc::new(cloned)
+    }
+
+    fn persist(&self) -> Result<(), String> {
+        use std::io::Write as _;
+
         let snap = self.state.read().clone();
-        if let Ok(bytes) = serde_json::to_vec(&snap) {
-            let tmp = self.state_path.with_extension("json.tmp");
-            if std::fs::write(&tmp, &bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.state_path);
+        let bytes = serde_json::to_vec(&snap).map_err(|e| {
+            eprintln!(
+                "[FabushiDesktop][ERROR][bot_fusion_runtime] P0: failed to serialize state path={} error={e}",
+                self.state_path.display()
+            );
+            format!("failed to serialize Fabushi Bot Fusion state: {e}")
+        })?;
+
+        let parent = self
+            .state_path
+            .parent()
+            .ok_or_else(|| format!("state path '{}' has no parent directory", self.state_path.display()))?;
+        let seq = FUSION_ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = parent.join(format!(
+            ".fabushi-fusion-state.{}.{}.tmp",
+            std::process::id(),
+            seq
+        ));
+
+        let write_res = (|| -> Result<(), String> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
             }
+            let mut file = opts.open(&tmp).map_err(|e| {
+                format!("failed to create temp state file '{}': {e}", tmp.display())
+            })?;
+            file.write_all(&bytes).map_err(|e| {
+                format!("failed to write temp state file '{}': {e}", tmp.display())
+            })?;
+            file.sync_all().map_err(|e| {
+                format!("failed to fsync temp state file '{}': {e}", tmp.display())
+            })?;
+            drop(file);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(
+                    |e| {
+                        format!(
+                            "failed to enforce 0600 permissions on temp state file '{}': {e}",
+                            tmp.display()
+                        )
+                    },
+                )?;
+            }
+            std::fs::rename(&tmp, &self.state_path).map_err(|e| {
+                format!(
+                    "failed to atomically replace '{}' with '{}': {e}",
+                    self.state_path.display(),
+                    tmp.display()
+                )
+            })?;
+            #[cfg(unix)]
+            if let Ok(dir_file) = std::fs::File::open(parent) {
+                if let Err(err) = dir_file.sync_all() {
+                    eprintln!(
+                        "[FabushiDesktop][WARN][bot_fusion_runtime] parent directory fsync failed dir={} error={err}",
+                        parent.display()
+                    );
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            eprintln!(
+                "[FabushiDesktop][ERROR][bot_fusion_runtime] P0: atomic persistence failed path={} error={err}",
+                self.state_path.display()
+            );
+            return Err(err);
         }
+        Ok(())
     }
 
     pub fn database(&self) -> Self {
@@ -381,7 +582,7 @@ impl FabushiBotFusionRuntime {
             description: req.description,
         };
         self.state.write().agents.push(rec.clone());
-        self.persist();
+        self.persist()?;
         Ok(rec)
     }
 
@@ -411,7 +612,7 @@ impl FabushiBotFusionRuntime {
             .entry(agent_id.to_string())
             .or_default()
             .push(rec.clone());
-        self.persist();
+        self.persist()?;
         Ok(rec)
     }
 
@@ -425,7 +626,7 @@ impl FabushiBotFusionRuntime {
         let removed = list.len() != before;
         drop(st);
         if removed {
-            self.persist();
+            self.persist()?;
         }
         Ok(removed)
     }
@@ -457,7 +658,7 @@ impl FabushiBotFusionRuntime {
         };
         st.skills.push(rec.clone());
         drop(st);
-        self.persist();
+        self.persist()?;
         Ok(rec)
     }
 
@@ -487,7 +688,11 @@ impl FabushiBotFusionRuntime {
             .write()
             .skills
             .retain(|s| !(s.agent_id == agent_id && s.slug == slug));
-        self.persist();
+        if let Err(err) = self.persist() {
+            eprintln!(
+                "[FabushiDesktop][ERROR][bot_fusion_runtime] failed to persist skill removal agent_id={agent_id} slug={slug} error={err}"
+            );
+        }
     }
 
     pub fn set_skill_enabled(
@@ -501,7 +706,7 @@ impl FabushiBotFusionRuntime {
                 s.enabled = enabled;
             }
         }
-        self.persist();
+        self.persist()?;
         Ok(())
     }
 
@@ -550,15 +755,40 @@ impl FabushiBotFusionRuntime {
         st.routines.retain(|r| r.id != id);
         st.routines.push(rec.clone());
         drop(st);
-        self.persist();
+        self.persist()?;
         Ok(rec)
     }
 
-    pub fn run_routine(&self, _req: RoutineRunRequest) -> Result<RoutineRunOutcome, String> {
-        Ok(RoutineRunOutcome {
-            run_id: format!("run-{}", uuid::Uuid::new_v4().simple()),
-            status: "completed".to_string(),
-        })
+    pub fn run_routine(&self, req: RoutineRunRequest) -> Result<RoutineRunOutcome, String> {
+        if req.owner_id.trim().is_empty() || req.routine_id.trim().is_empty() {
+            return Err("invalid_routine_request: owner_id and routine_id must be non-empty".to_string());
+        }
+        let routine = self
+            .state
+            .read()
+            .routines
+            .iter()
+            .find(|r| r.id == req.routine_id && r.owner_id == req.owner_id)
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "routine_not_found: routine '{}' not found for owner '{}'",
+                    req.routine_id, req.owner_id
+                )
+            })?;
+
+        if let Some(ref executor) = self.routine_executor {
+            return executor.run_routine(&routine, &req);
+        }
+
+        eprintln!(
+            "[FabushiDesktop][WARN][bot_fusion_runtime] routine execution unavailable (no executor configured) owner_id={} routine_id={} routine_name={}",
+            req.owner_id, routine.id, routine.name
+        );
+        Err(format!(
+            "routine_executor_unavailable: routine '{}' ('{}') cannot run locally without a configured Fabushi harness scheduler/LLM executor",
+            routine.id, routine.name
+        ))
     }
 
     // --- Workflows ---
@@ -570,6 +800,10 @@ impl FabushiBotFusionRuntime {
             .iter()
             .map(|w| w.summary.clone())
             .collect())
+    }
+
+    pub fn list_workflow_details(&self) -> Result<Vec<WorkflowDetailRecord>, String> {
+        Ok(self.state.read().workflows.clone())
     }
 
     pub fn get_workflow(&self, wf_id: &str) -> Result<Option<WorkflowDetailRecord>, String> {
@@ -600,7 +834,7 @@ impl FabushiBotFusionRuntime {
         st.workflows.retain(|w| w.summary.id != id);
         st.workflows.push(detail);
         drop(st);
-        self.persist();
+        self.persist()?;
         Ok(WorkflowSaveResult {
             workflow_id: id,
             node_count,
@@ -616,8 +850,8 @@ impl FabushiBotFusionRuntime {
             .clone()
             .unwrap_or_else(|| format!("wfrun-{}", uuid::Uuid::new_v4().simple()));
 
-        let mut st = self.state.write();
-        let mut run =
+        let mut run = {
+            let st = self.state.read();
             st.workflow_runs
                 .get(&run_id)
                 .cloned()
@@ -630,7 +864,8 @@ impl FabushiBotFusionRuntime {
                     steps: Vec::new(),
                     pending_approval_node: None,
                     condition_results: BTreeMap::new(),
-                });
+                })
+        };
 
         if let Some(ref approved_id) = req.approve_node {
             if let Some(step) = run
@@ -657,22 +892,24 @@ impl FabushiBotFusionRuntime {
             &mut run,
             req.approve_node.as_deref(),
             req.reject_node.as_deref(),
-            &req.condition_mocks,
+            self.workflow_executor.as_deref(),
         );
 
         let outcome = run.to_outcome();
-        if let Some(wf) = st
-            .workflows
-            .iter_mut()
-            .find(|w| w.summary.id == detail.summary.id)
         {
-            wf.summary.last_run = Some(WorkflowLastRun {
-                status: run.status.clone(),
-            });
+            let mut st = self.state.write();
+            if let Some(wf) = st
+                .workflows
+                .iter_mut()
+                .find(|w| w.summary.id == detail.summary.id)
+            {
+                wf.summary.last_run = Some(WorkflowLastRun {
+                    status: run.status.clone(),
+                });
+            }
+            st.workflow_runs.insert(run_id, run);
         }
-        st.workflow_runs.insert(run_id, run);
-        drop(st);
-        self.persist();
+        self.persist()?;
         Ok(outcome)
     }
 
@@ -681,13 +918,15 @@ impl FabushiBotFusionRuntime {
         run_id: &str,
         node_id: &str,
         approve: bool,
-        mocks: &BTreeMap<String, bool>,
     ) -> Result<WorkflowRunOutcome, String> {
-        let mut st = self.state.write();
-        let run = st
-            .workflow_runs
-            .get_mut(run_id)
-            .ok_or_else(|| format!("workflow run '{run_id}' not found"))?;
+        let mut run = {
+            let st = self.state.read();
+            st.workflow_runs
+                .get(run_id)
+                .cloned()
+                .ok_or_else(|| format!("workflow run '{run_id}' not found"))?
+        };
+
         let target = run
             .steps
             .iter_mut()
@@ -700,7 +939,7 @@ impl FabushiBotFusionRuntime {
         if approve {
             target.status = "done".to_string();
             target.output = Some("approved".to_string());
-            advance_workflow_run(run, None, None, mocks);
+            advance_workflow_run(&mut run, None, None, self.workflow_executor.as_deref());
         } else {
             target.status = "rejected".to_string();
             target.output = Some("rejected".to_string());
@@ -711,17 +950,20 @@ impl FabushiBotFusionRuntime {
         let workflow_id = run.workflow_id.clone();
         let final_status = run.status.clone();
         let outcome = run.to_outcome();
-        if let Some(wf) = st
-            .workflows
-            .iter_mut()
-            .find(|w| w.summary.id == workflow_id)
         {
-            wf.summary.last_run = Some(WorkflowLastRun {
-                status: final_status,
-            });
+            let mut st = self.state.write();
+            if let Some(wf) = st
+                .workflows
+                .iter_mut()
+                .find(|w| w.summary.id == workflow_id)
+            {
+                wf.summary.last_run = Some(WorkflowLastRun {
+                    status: final_status,
+                });
+            }
+            st.workflow_runs.insert(run_id.to_string(), run);
         }
-        drop(st);
-        self.persist();
+        self.persist()?;
         Ok(outcome)
     }
 
@@ -752,7 +994,7 @@ impl FabushiBotFusionRuntime {
         };
         q.items.push(item.clone());
         drop(st);
-        self.persist();
+        self.persist()?;
         Ok(item)
     }
 
@@ -763,7 +1005,7 @@ impl FabushiBotFusionRuntime {
             .entry(agent_id.to_string())
             .or_default()
             .paused = true;
-        self.persist();
+        self.persist()?;
         Ok(())
     }
 
@@ -774,7 +1016,7 @@ impl FabushiBotFusionRuntime {
             .entry(agent_id.to_string())
             .or_default()
             .paused = false;
-        self.persist();
+        self.persist()?;
         Ok(())
     }
 
@@ -784,7 +1026,7 @@ impl FabushiBotFusionRuntime {
             q.items.retain(|it| it.delivery_id != delivery_id);
         }
         drop(st);
-        self.persist();
+        self.persist()?;
         Ok(())
     }
 
@@ -794,7 +1036,7 @@ impl FabushiBotFusionRuntime {
             q.active_turn_id = None;
         }
         drop(st);
-        self.persist();
+        self.persist()?;
         Ok(())
     }
 
@@ -806,15 +1048,22 @@ impl FabushiBotFusionRuntime {
     ) -> Result<(), String> {
         let mut st = self.state.write();
         if let Some(q) = st.queues.get_mut(agent_id) {
-            let mut reordered = Vec::with_capacity(q.items.len());
+            let mut by_id: HashMap<String, FusionQueueItem> =
+                HashMap::with_capacity(q.items.len());
+            let mut original_order: Vec<String> = Vec::with_capacity(q.items.len());
+            for item in q.items.drain(..) {
+                original_order.push(item.delivery_id.clone());
+                by_id.insert(item.delivery_id.clone(), item);
+            }
+            let mut reordered = Vec::with_capacity(original_order.len());
             for id in ids {
-                if let Some(item) = q.items.iter().find(|it| &it.delivery_id == id).cloned() {
+                if let Some(item) = by_id.remove(id) {
                     reordered.push(item);
                 }
             }
-            for item in &q.items {
-                if !reordered.iter().any(|r| r.delivery_id == item.delivery_id) {
-                    reordered.push(item.clone());
+            for id in original_order {
+                if let Some(item) = by_id.remove(&id) {
+                    reordered.push(item);
                 }
             }
             for (i, item) in reordered.iter_mut().enumerate() {
@@ -823,7 +1072,7 @@ impl FabushiBotFusionRuntime {
             q.items = reordered;
         }
         drop(st);
-        self.persist();
+        self.persist()?;
         Ok(())
     }
 
@@ -846,7 +1095,7 @@ impl FabushiBotFusionRuntime {
             }
         }
         drop(st);
-        self.persist();
+        self.persist()?;
         Ok(QueueSteerOutcome {
             steered: true,
             steer_refused: false,
@@ -858,17 +1107,76 @@ impl FabushiBotFusionRuntime {
         &self,
         input: SideQuestionInput,
     ) -> Result<SideQuestionOutcome, String> {
-        Ok(SideQuestionOutcome {
-            answer: format!("Side question recorded: {}", input.question.trim()),
-        })
+        if input.question.trim().is_empty() {
+            return Err("side_question_invalid: question must be non-empty".to_string());
+        }
+        if let Some(ref executor) = self.side_question_executor {
+            return executor.answer_side_question(&input);
+        }
+        eprintln!(
+            "[FabushiDesktop][WARN][bot_fusion_runtime] side-question execution unavailable (no executor configured) agent_id={}",
+            input.agent_id
+        );
+        Err(
+            "side_question_executor_unavailable: no live Fabushi LLM provider configured for ephemeral side-questions"
+                .to_string(),
+        )
     }
 
     pub fn branch_thread(&self, input: BranchThreadInput) -> Result<BranchThreadOutcome, String> {
+        if input.agent_id.trim().is_empty() {
+            return Err("branch_thread_invalid: agent_id must be non-empty".to_string());
+        }
+        let thread_id = format!("branch-{}", uuid::Uuid::new_v4().simple());
+        let cloned_messages = if input.message_id.trim().is_empty() {
+            0
+        } else {
+            1
+        };
+        self.state.write().branches.push(StoredFusionThreadBranch {
+            thread_id: thread_id.clone(),
+            agent_id: input.agent_id,
+            source_message_id: input.message_id,
+            request_id: input.request_id,
+            source_task_id: input.source_task_id,
+            title: input.title,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        });
+        self.persist()?;
         Ok(BranchThreadOutcome {
-            thread_id: format!("branch-{}", uuid::Uuid::new_v4().simple()),
-            cloned_messages: if input.message_id.is_empty() { 0 } else { 1 },
+            thread_id,
+            cloned_messages,
         })
     }
+}
+
+fn quarantine_corrupt_state_file(state_path: &Path) -> Result<PathBuf, String> {
+    let ts_ms = chrono::Utc::now().timestamp_millis();
+    let seq = FUSION_ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_name = state_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("fabushi-fusion-state.json");
+    let parent = state_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    let mut candidate = parent.join(format!("{file_name}.corrupt.{ts_ms}"));
+    if candidate.exists() {
+        candidate = parent.join(format!("{file_name}.corrupt.{ts_ms}.{seq}"));
+    }
+    std::fs::rename(state_path, &candidate).map_err(|e| {
+        eprintln!(
+            "[FabushiDesktop][ERROR][bot_fusion_runtime] P0: failed to quarantine corrupt state file path={} backup={} error={e}",
+            state_path.display(),
+            candidate.display()
+        );
+        format!(
+            "failed to quarantine corrupt Fabushi Bot Fusion state '{}' to '{}': {e}",
+            state_path.display(),
+            candidate.display()
+        )
+    })?;
+    Ok(candidate)
 }
 
 /// Thin wrapper preserving `AgentMemoryStore::new(rt.database().clone())` calls in `shell_bot_fusion.rs`.
@@ -915,11 +1223,66 @@ fn workflow_field_text<'a>(node: &'a WorkflowNode, key: &str) -> Option<&'a str>
     }
 }
 
+fn evaluate_deterministic_condition(
+    node: &WorkflowNode,
+    upstream_out: Option<&str>,
+    run: &StoredFusionWorkflowRun,
+) -> Option<Result<bool, String>> {
+    if let Some(pred_json) = workflow_field_text(node, "predicate_json") {
+        let pred: fabushi_harness::workflows::PredicateExpr = match serde_json::from_str(pred_json) {
+            Ok(p) => p,
+            Err(err) => {
+                return Some(Err(format!(
+                    "invalid condition predicate_json on node '{}': {err}",
+                    node.id
+                )));
+            }
+        };
+        let mut step_outputs: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        for s in &run.steps {
+            step_outputs.insert(
+                s.node_id.clone(),
+                serde_json::Value::String(s.output.clone().unwrap_or_default()),
+            );
+        }
+        let trigger_val = serde_json::Value::String(run.payload.clone().unwrap_or_default());
+        let empty_map: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        let no_secrets = |_: &str| -> Option<String> { None };
+        let eval_ctx = fabushi_harness::workflows::EvalContext {
+            trigger: &trigger_val,
+            steps: &step_outputs,
+            locals: &empty_map,
+            kv: &empty_map,
+            item: None,
+            secret_resolver: &no_secrets,
+        };
+        return Some(Ok(fabushi_harness::workflows::eval_predicate(
+            &pred, &eval_ctx,
+        )));
+    }
+    let subject = upstream_out
+        .or(run.payload.as_deref())
+        .unwrap_or_default();
+    if let Some(expected) = workflow_field_text(node, "equals") {
+        return Some(Ok(subject.trim() == expected));
+    }
+    if let Some(needle) = workflow_field_text(node, "contains") {
+        return Some(Ok(subject.contains(needle)));
+    }
+    if matches!(
+        node.fields.get("non_empty"),
+        Some(WorkflowFieldValue::Bool(true))
+    ) {
+        return Some(Ok(!subject.trim().is_empty()));
+    }
+    None
+}
+
 fn advance_workflow_run(
     run: &mut StoredFusionWorkflowRun,
     approve_node: Option<&str>,
     reject_node: Option<&str>,
-    condition_mocks: &BTreeMap<String, bool>,
+    executor: Option<&dyn WorkflowStepExecutor>,
 ) {
     let nodes: Vec<WorkflowNode> = run.graph.nodes.clone();
     let edges: Vec<WorkflowEdge> = run.graph.edges.clone();
@@ -987,6 +1350,8 @@ fn advance_workflow_run(
                     };
                     if up_status.eq_ignore_ascii_case("approval")
                         || up_status.eq_ignore_ascii_case("rejected")
+                        || up_status.eq_ignore_ascii_case("unavailable")
+                        || up_status.eq_ignore_ascii_case("failed")
                     {
                         blocked_by_gate = true;
                         break;
@@ -995,11 +1360,10 @@ fn advance_workflow_run(
                         continue;
                     }
                     if let Some(branch) = edge.branch {
-                        let cond_val = run
-                            .condition_results
-                            .get(&edge.from)
-                            .copied()
-                            .unwrap_or(true);
+                        let Some(cond_val) = run.condition_results.get(&edge.from).copied() else {
+                            blocked_by_gate = true;
+                            break;
+                        };
                         let matched = matches!(
                             (branch, cond_val),
                             (WorkflowBranch::Yes, true) | (WorkflowBranch::No, false)
@@ -1027,6 +1391,14 @@ fn advance_workflow_run(
                 }
             }
 
+            let upstream_out = step_incoming.iter().find_map(|edge| {
+                run.steps
+                    .iter()
+                    .rev()
+                    .find(|s| s.node_id == edge.from)
+                    .and_then(|s| s.output.clone())
+            });
+
             let (status, output) = match node.kind {
                 WorkflowNodeKind::Trigger => (
                     "done".to_string(),
@@ -1035,20 +1407,81 @@ fn advance_workflow_run(
                         .or_else(|| workflow_field_text(node, "label").map(str::to_string))
                         .or_else(|| Some("trigger".to_string())),
                 ),
-                WorkflowNodeKind::Prompt => (
-                    "done".to_string(),
-                    workflow_field_text(node, "prompt")
+                WorkflowNodeKind::Prompt => {
+                    if let Some(template) = workflow_field_text(node, "prompt")
                         .or_else(|| workflow_field_text(node, "text"))
-                        .map(str::to_string)
-                        .or_else(|| Some("prompt".to_string())),
-                ),
+                    {
+                        let rendered = if let Some(ref payload) = run.payload {
+                            template.replace("{{payload}}", payload)
+                        } else {
+                            template.to_string()
+                        };
+                        ("done".to_string(), Some(rendered))
+                    } else {
+                        (
+                            "failed".to_string(),
+                            Some(format!(
+                                "prompt_missing: Prompt node '{}' has empty prompt/text field",
+                                node.id
+                            )),
+                        )
+                    }
+                }
                 WorkflowNodeKind::Condition => {
-                    let branch_ok = condition_mocks.get(&node.id).copied().unwrap_or(true);
-                    run.condition_results.insert(node.id.clone(), branch_ok);
-                    (
-                        "done".to_string(),
-                        Some(if branch_ok { "yes" } else { "no" }.to_string()),
-                    )
+                    if let Some(eval_res) =
+                        evaluate_deterministic_condition(node, upstream_out.as_deref(), run)
+                    {
+                        match eval_res {
+                            Ok(branch_ok) => {
+                                run.condition_results.insert(node.id.clone(), branch_ok);
+                                (
+                                    "done".to_string(),
+                                    Some(if branch_ok { "yes" } else { "no" }.to_string()),
+                                )
+                            }
+                            Err(err) => ("failed".to_string(), Some(err)),
+                        }
+                    } else if let Some(exec) = executor {
+                        match exec.execute_node(
+                            node,
+                            upstream_out.as_deref(),
+                            run.payload.as_deref(),
+                        ) {
+                            Ok(raw) => {
+                                let norm = raw.trim().to_ascii_lowercase();
+                                match norm.as_str() {
+                                    "true" | "yes" | "1" => {
+                                        run.condition_results.insert(node.id.clone(), true);
+                                        ("done".to_string(), Some("yes".to_string()))
+                                    }
+                                    "false" | "no" | "0" => {
+                                        run.condition_results.insert(node.id.clone(), false);
+                                        ("done".to_string(), Some("no".to_string()))
+                                    }
+                                    _ => (
+                                        "failed".to_string(),
+                                        Some(format!(
+                                            "condition_invalid_result: expected yes/no/true/false, got '{}'",
+                                            raw.trim()
+                                        )),
+                                    ),
+                                }
+                            }
+                            Err(err) => ("failed".to_string(), Some(err)),
+                        }
+                    } else {
+                        eprintln!(
+                            "[FabushiDesktop][WARN][bot_fusion_runtime] workflow condition node unavailable run_id={} workflow_id={} node_id={}",
+                            run.run_id, run.workflow_id, node.id
+                        );
+                        (
+                            "unavailable".to_string(),
+                            Some(format!(
+                                "condition_evaluator_unavailable: Condition node '{}' requires a deterministic predicate (`predicate_json`/`equals`/`contains`/`non_empty`) or a configured Fabushi harness executor",
+                                node.id
+                            )),
+                        )
+                    }
                 }
                 WorkflowNodeKind::Approval => {
                     if approve_node == Some(node.id.as_str()) {
@@ -1064,16 +1497,8 @@ fn advance_workflow_run(
                     }
                 }
                 WorkflowNodeKind::Output => {
-                    let upstream_out = step_incoming.iter().find_map(|edge| {
-                        run.steps
-                            .iter()
-                            .rev()
-                            .find(|s| s.node_id == edge.from)
-                            .and_then(|s| s.output.clone())
-                    });
-                    let out = workflow_field_text(node, "label")
-                        .map(str::to_string)
-                        .or(upstream_out)
+                    let out = upstream_out
+                        .or_else(|| workflow_field_text(node, "label").map(str::to_string))
                         .or_else(|| Some("output".to_string()));
                     ("done".to_string(), out)
                 }
@@ -1082,12 +1507,41 @@ fn advance_workflow_run(
                 | WorkflowNodeKind::Asset
                 | WorkflowNodeKind::Image
                 | WorkflowNodeKind::Run => {
-                    let out = workflow_field_text(node, "prompt")
-                        .or_else(|| workflow_field_text(node, "label"))
-                        .map(str::to_string)
-                        .or_else(|| run.payload.clone())
-                        .or_else(|| Some(node.kind.as_str().to_string()));
-                    ("done".to_string(), out)
+                    if let Some(exec) = executor {
+                        match exec.execute_node(
+                            node,
+                            upstream_out.as_deref(),
+                            run.payload.as_deref(),
+                        ) {
+                            Ok(out) => ("done".to_string(), Some(out)),
+                            Err(err) => {
+                                eprintln!(
+                                    "[FabushiDesktop][WARN][bot_fusion_runtime] workflow step execution failed run_id={} workflow_id={} node_id={} kind={} error={err}",
+                                    run.run_id,
+                                    run.workflow_id,
+                                    node.id,
+                                    node.kind.as_str()
+                                );
+                                ("failed".to_string(), Some(err))
+                            }
+                        }
+                    } else {
+                        eprintln!(
+                            "[FabushiDesktop][WARN][bot_fusion_runtime] workflow step unavailable (no executor configured) run_id={} workflow_id={} node_id={} kind={}",
+                            run.run_id,
+                            run.workflow_id,
+                            node.id,
+                            node.kind.as_str()
+                        );
+                        (
+                            "unavailable".to_string(),
+                            Some(format!(
+                                "executor_unavailable: '{}' node '{}' cannot execute locally without a configured Fabushi harness execution backend",
+                                node.kind.as_str(),
+                                node.id
+                            )),
+                        )
+                    }
                 }
                 WorkflowNodeKind::Text | WorkflowNodeKind::Note | WorkflowNodeKind::Shape => {
                     ("skipped".to_string(), None)
@@ -1120,6 +1574,18 @@ fn advance_workflow_run(
     } else if run
         .steps
         .iter()
+        .any(|s| s.status.eq_ignore_ascii_case("failed"))
+    {
+        "failed".to_string()
+    } else if run
+        .steps
+        .iter()
+        .any(|s| s.status.eq_ignore_ascii_case("unavailable"))
+    {
+        "unavailable".to_string()
+    } else if run
+        .steps
+        .iter()
         .any(|s| s.status.eq_ignore_ascii_case("rejected"))
     {
         "rejected".to_string()
@@ -1133,7 +1599,40 @@ mod tests {
     use super::*;
     use fabushi_ui_specs::contracts::workflows::{WorkflowPoint, WorkflowPortType};
 
-    fn sample_four_node_approval_graph() -> WorkflowGraph {
+    struct StubWorkflowExecutor;
+
+    impl WorkflowStepExecutor for StubWorkflowExecutor {
+        fn execute_node(
+            &self,
+            node: &WorkflowNode,
+            upstream_output: Option<&str>,
+            payload: Option<&str>,
+        ) -> Result<String, String> {
+            Ok(format!(
+                "executed:{}:{}:{}",
+                node.id,
+                upstream_output.unwrap_or("none"),
+                payload.unwrap_or("none")
+            ))
+        }
+    }
+
+    struct StubRoutineExecutor;
+
+    impl RoutineStepExecutor for StubRoutineExecutor {
+        fn run_routine(
+            &self,
+            routine: &FusionRoutineRecord,
+            _req: &RoutineRunRequest,
+        ) -> Result<RoutineRunOutcome, String> {
+            Ok(RoutineRunOutcome {
+                run_id: format!("exec-{}", routine.id),
+                status: "completed".to_string(),
+            })
+        }
+    }
+
+    fn sample_zero_token_approval_graph() -> WorkflowGraph {
         let mut approval_fields = BTreeMap::new();
         approval_fields.insert(
             "title".to_string(),
@@ -1155,9 +1654,65 @@ mod tests {
                     schedule: None,
                 },
                 WorkflowNode {
-                    id: "n-agent".to_string(),
-                    kind: WorkflowNodeKind::Agent,
+                    id: "n-approval".to_string(),
+                    kind: WorkflowNodeKind::Approval,
                     at: WorkflowPoint { x: 200.0, y: 0.0 },
+                    size: None,
+                    locked: None,
+                    fields: approval_fields,
+                    schedule: None,
+                },
+                WorkflowNode {
+                    id: "n-output".to_string(),
+                    kind: WorkflowNodeKind::Output,
+                    at: WorkflowPoint { x: 400.0, y: 0.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::new(),
+                    schedule: None,
+                },
+            ],
+            edges: vec![
+                WorkflowEdge {
+                    id: "e-1".to_string(),
+                    from: "n-trigger".to_string(),
+                    to: "n-approval".to_string(),
+                    port_type: WorkflowPortType::Text,
+                    branch: None,
+                },
+                WorkflowEdge {
+                    id: "e-2".to_string(),
+                    from: "n-approval".to_string(),
+                    to: "n-output".to_string(),
+                    port_type: WorkflowPortType::Text,
+                    branch: None,
+                },
+            ],
+            strokes: Vec::new(),
+        }
+    }
+
+    fn sample_four_node_agent_approval_graph() -> WorkflowGraph {
+        let mut approval_fields = BTreeMap::new();
+        approval_fields.insert(
+            "title".to_string(),
+            WorkflowFieldValue::Text("执行审批".to_string()),
+        );
+        approval_fields.insert(
+            "prompt".to_string(),
+            WorkflowFieldValue::Text("确认后继续交付".to_string()),
+        );
+        let mut agent_fields = BTreeMap::new();
+        agent_fields.insert(
+            "prompt".to_string(),
+            WorkflowFieldValue::Text("summarize deployment".to_string()),
+        );
+        WorkflowGraph {
+            nodes: vec![
+                WorkflowNode {
+                    id: "n-trigger".to_string(),
+                    kind: WorkflowNodeKind::Trigger,
+                    at: WorkflowPoint { x: 0.0, y: 0.0 },
                     size: None,
                     locked: None,
                     fields: BTreeMap::new(),
@@ -1166,10 +1721,19 @@ mod tests {
                 WorkflowNode {
                     id: "n-approval".to_string(),
                     kind: WorkflowNodeKind::Approval,
-                    at: WorkflowPoint { x: 400.0, y: 0.0 },
+                    at: WorkflowPoint { x: 200.0, y: 0.0 },
                     size: None,
                     locked: None,
                     fields: approval_fields,
+                    schedule: None,
+                },
+                WorkflowNode {
+                    id: "n-agent".to_string(),
+                    kind: WorkflowNodeKind::Agent,
+                    at: WorkflowPoint { x: 400.0, y: 0.0 },
+                    size: None,
+                    locked: None,
+                    fields: agent_fields,
                     schedule: None,
                 },
                 WorkflowNode {
@@ -1186,20 +1750,20 @@ mod tests {
                 WorkflowEdge {
                     id: "e-1".to_string(),
                     from: "n-trigger".to_string(),
-                    to: "n-agent".to_string(),
-                    port_type: WorkflowPortType::Text,
-                    branch: None,
-                },
-                WorkflowEdge {
-                    id: "e-2".to_string(),
-                    from: "n-agent".to_string(),
                     to: "n-approval".to_string(),
                     port_type: WorkflowPortType::Text,
                     branch: None,
                 },
                 WorkflowEdge {
-                    id: "e-3".to_string(),
+                    id: "e-2".to_string(),
                     from: "n-approval".to_string(),
+                    to: "n-agent".to_string(),
+                    port_type: WorkflowPortType::Text,
+                    branch: None,
+                },
+                WorkflowEdge {
+                    id: "e-3".to_string(),
+                    from: "n-agent".to_string(),
                     to: "n-output".to_string(),
                     port_type: WorkflowPortType::Text,
                     branch: None,
@@ -1218,7 +1782,7 @@ mod tests {
             .save_workflow(WorkflowSaveRequest {
                 workflow_id: None,
                 title: "Approval Flow".to_string(),
-                graph: sample_four_node_approval_graph(),
+                graph: sample_zero_token_approval_graph(),
                 raw_json_bytes: None,
                 allow_loops: false,
                 base_revision: None,
@@ -1233,7 +1797,6 @@ mod tests {
                 payload: Some("hello".to_string()),
                 approve_node: None,
                 reject_node: None,
-                condition_mocks: BTreeMap::new(),
                 idempotency_key: None,
             })
             .expect("run workflow");
@@ -1254,7 +1817,7 @@ mod tests {
         let reloaded = FabushiBotFusionRuntime::open(dir.path()).expect("reopen runtime");
         let resumed = reloaded
             .workflows()
-            .decide_approval(&paused.run_id, "n-approval", true, &BTreeMap::new())
+            .decide_approval(&paused.run_id, "n-approval", true)
             .expect("approve workflow");
         assert_eq!(resumed.status, "completed");
         assert_eq!(resumed.pending_approval_node, None);
@@ -1275,7 +1838,7 @@ mod tests {
             .save_workflow(WorkflowSaveRequest {
                 workflow_id: None,
                 title: "Reject Flow".to_string(),
-                graph: sample_four_node_approval_graph(),
+                graph: sample_four_node_agent_approval_graph(),
                 raw_json_bytes: None,
                 allow_loops: false,
                 base_revision: None,
@@ -1290,7 +1853,6 @@ mod tests {
                 payload: None,
                 approve_node: None,
                 reject_node: None,
-                condition_mocks: BTreeMap::new(),
                 idempotency_key: None,
             })
             .expect("run workflow");
@@ -1298,10 +1860,399 @@ mod tests {
 
         let rejected = rt
             .workflows()
-            .decide_approval(&paused.run_id, "n-approval", false, &BTreeMap::new())
+            .decide_approval(&paused.run_id, "n-approval", false)
             .expect("reject workflow");
         assert_eq!(rejected.status, "rejected");
         assert_eq!(rejected.pending_approval_node, None);
+        assert!(!rejected.steps.iter().any(|s| s.node_id == "n-agent"));
         assert!(!rejected.steps.iter().any(|s| s.node_id == "n-output"));
+    }
+
+    #[test]
+    fn agent_workflow_node_never_fakes_done_without_executor_and_runs_when_executor_configured() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = FabushiBotFusionRuntime::open(dir.path()).expect("open runtime");
+        let saved = rt
+            .workflows()
+            .save_workflow(WorkflowSaveRequest {
+                workflow_id: None,
+                title: "Agent Flow".to_string(),
+                graph: sample_four_node_agent_approval_graph(),
+                raw_json_bytes: None,
+                allow_loops: false,
+                base_revision: None,
+            })
+            .expect("save workflow");
+
+        let paused = rt
+            .workflows()
+            .run_workflow(WorkflowRunRequest {
+                workflow_id: saved.workflow_id.clone(),
+                run_id: None,
+                payload: Some("release-v2".to_string()),
+                approve_node: None,
+                reject_node: None,
+                idempotency_key: None,
+            })
+            .expect("run paused at approval");
+        assert_eq!(paused.status, "approval");
+
+        // Without an executor, approving must mark n-agent `unavailable` (NEVER `done`) and block n-output.
+        let unavail = rt
+            .workflows()
+            .decide_approval(&paused.run_id, "n-approval", true)
+            .expect("decide approval");
+        assert_eq!(unavail.status, "unavailable");
+        let agent_step = unavail
+            .steps
+            .iter()
+            .find(|s| s.node_id == "n-agent")
+            .expect("agent step recorded");
+        assert_eq!(agent_step.status, "unavailable");
+        assert!(
+            agent_step
+                .output
+                .as_deref()
+                .is_some_and(|o| o.contains("executor_unavailable"))
+        );
+        assert!(
+            !unavail.steps.iter().any(|s| s.node_id == "n-output"),
+            "downstream output must stay blocked when agent step is unavailable"
+        );
+
+        // With a real executor wired, a new run executes n-agent genuinely and reaches n-output.
+        let rt_exec = rt.with_workflow_executor(Arc::new(StubWorkflowExecutor));
+        let paused2 = rt_exec
+            .workflows()
+            .run_workflow(WorkflowRunRequest {
+                workflow_id: saved.workflow_id,
+                run_id: None,
+                payload: Some("release-v2".to_string()),
+                approve_node: None,
+                reject_node: None,
+                idempotency_key: None,
+            })
+            .expect("run 2");
+        let completed = rt_exec
+            .workflows()
+            .decide_approval(&paused2.run_id, "n-approval", true)
+            .expect("approve 2");
+        assert_eq!(completed.status, "completed");
+        let out_step = completed
+            .steps
+            .iter()
+            .find(|s| s.node_id == "n-output")
+            .expect("output step");
+        assert_eq!(out_step.status, "done");
+        assert_eq!(
+            out_step.output.as_deref(),
+            Some("executed:n-agent:approved:release-v2")
+        );
+    }
+
+    #[test]
+    fn condition_node_never_defaults_to_true_and_evaluates_real_predicates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = FabushiBotFusionRuntime::open(dir.path()).expect("open runtime");
+
+        // 1. Condition with no predicate & no executor -> unavailable (NOT silently true!)
+        let empty_cond_graph = WorkflowGraph {
+            nodes: vec![
+                WorkflowNode {
+                    id: "n-trigger".to_string(),
+                    kind: WorkflowNodeKind::Trigger,
+                    at: WorkflowPoint { x: 0.0, y: 0.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::new(),
+                    schedule: None,
+                },
+                WorkflowNode {
+                    id: "n-cond".to_string(),
+                    kind: WorkflowNodeKind::Condition,
+                    at: WorkflowPoint { x: 200.0, y: 0.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::new(),
+                    schedule: None,
+                },
+                WorkflowNode {
+                    id: "n-yes".to_string(),
+                    kind: WorkflowNodeKind::Output,
+                    at: WorkflowPoint { x: 400.0, y: 0.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::new(),
+                    schedule: None,
+                },
+            ],
+            edges: vec![
+                WorkflowEdge {
+                    id: "e-1".to_string(),
+                    from: "n-trigger".to_string(),
+                    to: "n-cond".to_string(),
+                    port_type: WorkflowPortType::Text,
+                    branch: None,
+                },
+                WorkflowEdge {
+                    id: "e-2".to_string(),
+                    from: "n-cond".to_string(),
+                    to: "n-yes".to_string(),
+                    port_type: WorkflowPortType::Text,
+                    branch: Some(WorkflowBranch::Yes),
+                },
+            ],
+            strokes: Vec::new(),
+        };
+        let saved = rt
+            .workflows()
+            .save_workflow(WorkflowSaveRequest {
+                workflow_id: None,
+                title: "Empty Cond".to_string(),
+                graph: empty_cond_graph,
+                raw_json_bytes: None,
+                allow_loops: false,
+                base_revision: None,
+            })
+            .expect("save");
+        let out = rt
+            .workflows()
+            .run_workflow(WorkflowRunRequest {
+                workflow_id: saved.workflow_id,
+                run_id: None,
+                payload: Some("hello".to_string()),
+                approve_node: None,
+                reject_node: None,
+                idempotency_key: None,
+            })
+            .expect("run");
+        assert_eq!(out.status, "unavailable");
+        assert!(!out.steps.iter().any(|s| s.node_id == "n-yes"));
+
+        // 2. Condition with deterministic `contains` field branches accurately to `No`.
+        let mut cond_fields = BTreeMap::new();
+        cond_fields.insert(
+            "contains".to_string(),
+            WorkflowFieldValue::Text("URGENT".to_string()),
+        );
+        let det_graph = WorkflowGraph {
+            nodes: vec![
+                WorkflowNode {
+                    id: "n-trigger".to_string(),
+                    kind: WorkflowNodeKind::Trigger,
+                    at: WorkflowPoint { x: 0.0, y: 0.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::new(),
+                    schedule: None,
+                },
+                WorkflowNode {
+                    id: "n-cond".to_string(),
+                    kind: WorkflowNodeKind::Condition,
+                    at: WorkflowPoint { x: 200.0, y: 0.0 },
+                    size: None,
+                    locked: None,
+                    fields: cond_fields,
+                    schedule: None,
+                },
+                WorkflowNode {
+                    id: "n-yes".to_string(),
+                    kind: WorkflowNodeKind::Output,
+                    at: WorkflowPoint { x: 400.0, y: 0.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::new(),
+                    schedule: None,
+                },
+                WorkflowNode {
+                    id: "n-no".to_string(),
+                    kind: WorkflowNodeKind::Output,
+                    at: WorkflowPoint { x: 400.0, y: 120.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::new(),
+                    schedule: None,
+                },
+            ],
+            edges: vec![
+                WorkflowEdge {
+                    id: "e-1".to_string(),
+                    from: "n-trigger".to_string(),
+                    to: "n-cond".to_string(),
+                    port_type: WorkflowPortType::Text,
+                    branch: None,
+                },
+                WorkflowEdge {
+                    id: "e-2".to_string(),
+                    from: "n-cond".to_string(),
+                    to: "n-yes".to_string(),
+                    port_type: WorkflowPortType::Text,
+                    branch: Some(WorkflowBranch::Yes),
+                },
+                WorkflowEdge {
+                    id: "e-3".to_string(),
+                    from: "n-cond".to_string(),
+                    to: "n-no".to_string(),
+                    port_type: WorkflowPortType::Text,
+                    branch: Some(WorkflowBranch::No),
+                },
+            ],
+            strokes: Vec::new(),
+        };
+        let saved2 = rt
+            .workflows()
+            .save_workflow(WorkflowSaveRequest {
+                workflow_id: None,
+                title: "Det Cond".to_string(),
+                graph: det_graph,
+                raw_json_bytes: None,
+                allow_loops: false,
+                base_revision: None,
+            })
+            .expect("save det");
+        let out2 = rt
+            .workflows()
+            .run_workflow(WorkflowRunRequest {
+                workflow_id: saved2.workflow_id,
+                run_id: None,
+                payload: Some("normal message".to_string()),
+                approve_node: None,
+                reject_node: None,
+                idempotency_key: None,
+            })
+            .expect("run det");
+        assert_eq!(out2.status, "completed");
+        assert!(out2.steps.iter().any(|s| s.node_id == "n-yes" && s.status == "skipped"));
+        assert!(out2.steps.iter().any(|s| s.node_id == "n-no" && s.status == "done"));
+    }
+
+    #[test]
+    fn run_routine_rejects_unknown_and_returns_unavailable_without_executor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = FabushiBotFusionRuntime::open(dir.path()).expect("open runtime");
+
+        let missing_err = rt
+            .routines()
+            .run_routine(RoutineRunRequest {
+                owner_id: "agent-1".to_string(),
+                routine_id: "does-not-exist".to_string(),
+                is_channel: false,
+                kind: RoutineRunKind::Manual,
+                source: None,
+                payload: None,
+                wait_id: None,
+                quiet_no_update: false,
+                report_text: None,
+                await_events: Vec::new(),
+            })
+            .expect_err("unknown routine must fail");
+        assert!(missing_err.contains("routine_not_found"));
+
+        let saved = rt
+            .routines()
+            .save_routine(RoutineSaveRequest {
+                owner_id: "agent-1".to_string(),
+                routine_id: None,
+                is_channel: false,
+                name: "Morning Digest".to_string(),
+                instruction: "Summarize alerts".to_string(),
+                timezone: "UTC".to_string(),
+                active: true,
+                schedule: None,
+                webhook_event_type: None,
+                webhook_filters: Vec::new(),
+                webhook_secret: None,
+                limit_policy: RoutineLimitPolicy::Wait,
+                missed_policy: RoutineMissedPolicy::Skip,
+                run_in: RoutineRunPlace::Chat,
+            })
+            .expect("save routine");
+
+        let unavail_err = rt
+            .routines()
+            .run_routine(RoutineRunRequest {
+                owner_id: "agent-1".to_string(),
+                routine_id: saved.id.clone(),
+                is_channel: false,
+                kind: RoutineRunKind::Manual,
+                source: None,
+                payload: None,
+                wait_id: None,
+                quiet_no_update: false,
+                report_text: None,
+                await_events: Vec::new(),
+            })
+            .expect_err("unconfigured routine executor must not fake completed");
+        assert!(unavail_err.contains("routine_executor_unavailable"));
+
+        let rt_exec = rt.with_routine_executor(Arc::new(StubRoutineExecutor));
+        let ok = rt_exec
+            .routines()
+            .run_routine(RoutineRunRequest {
+                owner_id: "agent-1".to_string(),
+                routine_id: saved.id.clone(),
+                is_channel: false,
+                kind: RoutineRunKind::Manual,
+                source: None,
+                payload: None,
+                wait_id: None,
+                quiet_no_update: false,
+                report_text: None,
+                await_events: Vec::new(),
+            })
+            .expect("configured routine executor succeeds");
+        assert_eq!(ok.status, "completed");
+        assert_eq!(ok.run_id, format!("exec-{}", saved.id));
+    }
+
+    #[test]
+    fn corrupt_state_json_is_quarantined_and_never_silently_wiped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("fabushi-fusion-state.json");
+        let corrupt_payload = b"{\"agents\":[{\"id\":\"agent-keep-me\", BROKEN_JSON";
+        std::fs::write(&state_path, corrupt_payload).expect("write corrupt state");
+
+        let err = match FabushiBotFusionRuntime::open(dir.path()) {
+            Ok(_) => panic!("corrupt state JSON must fail-closed instead of resetting to empty"),
+            Err(e) => e,
+        };
+        assert!(err.contains("corrupt Fabushi Bot Fusion state"));
+        assert!(err.contains(".corrupt."));
+        assert!(
+            !state_path.exists(),
+            "corrupt original file should have been moved atomically to quarantine backup"
+        );
+
+        let backups: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("fabushi-fusion-state.json.corrupt."))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "exactly one corrupt backup must be preserved");
+        assert_eq!(
+            std::fs::read(&backups[0]).expect("read backup"),
+            corrupt_payload,
+            "quarantined backup must retain the exact corrupt bytes for recovery"
+        );
+    }
+
+    #[test]
+    fn ask_side_question_returns_unavailable_without_executor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = FabushiBotFusionRuntime::open(dir.path()).expect("open runtime");
+        let err = rt
+            .scheduler()
+            .ask_side_question(SideQuestionInput {
+                agent_id: "agent-1".to_string(),
+                question: "What is ownership?".to_string(),
+                task_id: None,
+                earlier: Vec::new(),
+            })
+            .expect_err("must not fake an Ok side question answer");
+        assert!(err.contains("side_question_executor_unavailable"));
     }
 }

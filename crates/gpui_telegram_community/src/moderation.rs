@@ -9,7 +9,7 @@ use gpui_telegram_proto::community_contracts::{
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use uuid::Uuid;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_REGEX_SIZE_BYTES: usize = 64 * 1024;
 pub const DUPLICATE_SPAM_JACCARD_THRESHOLD: f32 = 0.88;
@@ -141,15 +141,11 @@ impl AutoModEngine {
         title: Option<&str>,
         body: &str,
     ) -> AutoModDecision {
-        Self::evaluate_with_context(
-            rules,
-            actor,
-            title,
-            body,
-            chrono::Utc::now().timestamp_millis(),
-            &[],
-            None,
-        )
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        Self::evaluate_with_context(rules, actor, title, body, now_ms, &[], None)
     }
 
     /// Evaluates AutoMod rules with explicit `now_ms`, recent actor bodies (duplicate spam guard), and optional community slug.
@@ -367,7 +363,7 @@ impl ModPermissionValidator {
         now_ms: i64,
     ) -> ModLogEntryDto {
         ModLogEntryDto {
-            log_id: format!("modlog_{}", Uuid::new_v4().simple()),
+            log_id: format!("modlog_{}", crate::new_simple_id()),
             community_id: community_id.to_string(),
             moderator_actor_id: moderator.actor_id.clone(),
             moderator_handle: moderator.handle.clone(),

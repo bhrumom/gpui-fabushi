@@ -40,10 +40,9 @@ pub fn resample_and_normalize_waveform(samples: &[u8]) -> Vec<u8> {
         }
     }
 
-    if peaks.len() < TELEGRAM_WAVEFORM_BARS && !peaks.is_empty() {
-        while peaks.len() < TELEGRAM_WAVEFORM_BARS {
-            let last = *peaks.last().unwrap();
-            peaks.push(last);
+    if peaks.len() < TELEGRAM_WAVEFORM_BARS {
+        if let Some(&last) = peaks.last() {
+            peaks.resize(TELEGRAM_WAVEFORM_BARS, last);
         }
     }
 

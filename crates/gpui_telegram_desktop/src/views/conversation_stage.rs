@@ -185,7 +185,13 @@ pub fn compute_attachment(messages: &[MessageItemModel], index: usize) -> (bool,
 #[derive(Debug, Clone)]
 pub struct RowHeightCache {
     pub measured_heights: std::collections::HashMap<u64, f32>,
-    pub prefix_sums: Vec<f32>,
+    /// Per-row current height (0-indexed, length == M) stored in `f64` to prevent cancellation drift.
+    row_heights: Vec<f64>,
+    /// 1-indexed Fenwick tree (Binary Indexed Tree) supporting O(log M) point updates,
+    /// O(log M) prefix-sum queries, and O(log M) binary-lifted lower-bound lookup.
+    fenwick_tree: Vec<f64>,
+    /// Message ID -> row index synchronized with `rebuild_prefix_sums` for O(log M) single-row updates.
+    id_to_index: std::collections::HashMap<u64, usize>,
     pub total_height: f32,
     pub dirty: bool,
 }
@@ -194,7 +200,9 @@ impl RowHeightCache {
     pub fn new() -> Self {
         Self {
             measured_heights: std::collections::HashMap::new(),
-            prefix_sums: Vec::new(),
+            row_heights: Vec::new(),
+            fenwick_tree: Vec::new(),
+            id_to_index: std::collections::HashMap::new(),
             total_height: 0.0,
             dirty: true,
         }
@@ -209,11 +217,11 @@ impl RowHeightCache {
     }
 
     pub fn len(&self) -> usize {
-        self.prefix_sums.len()
+        self.row_heights.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.prefix_sums.is_empty()
+        self.row_heights.is_empty()
     }
 
     pub fn estimate_row_height(msg: &MessageItemModel, attached_prev: bool) -> f32 {
@@ -370,10 +378,17 @@ impl RowHeightCache {
         estimated.clamp(24.0, 600.0)
     }
 
+    /// Linear-time O(M) Fenwick tree build over `messages`.
     pub fn rebuild_prefix_sums(&mut self, messages: &[MessageItemModel]) {
-        self.prefix_sums.clear();
-        self.prefix_sums.reserve(messages.len());
-        let mut accum = 0.0;
+        let n = messages.len();
+        self.row_heights.clear();
+        self.row_heights.reserve(n);
+        self.fenwick_tree.clear();
+        self.fenwick_tree.resize(n + 1, 0.0);
+        self.id_to_index.clear();
+        self.id_to_index.reserve(n);
+
+        let mut total = 0.0_f64;
         for (idx, msg) in messages.iter().enumerate() {
             let h = match self.measured_heights.get(&msg.id) {
                 Some(&measured) => measured,
@@ -382,38 +397,184 @@ impl RowHeightCache {
                     Self::estimate_row_height(msg, attached_prev)
                 }
             };
-            accum += h;
-            self.prefix_sums.push(accum);
+            let h_f64 = if h.is_finite() && h >= 0.0 {
+                h as f64
+            } else {
+                0.0
+            };
+            self.row_heights.push(h_f64);
+            self.id_to_index.insert(msg.id, idx);
+            total += h_f64;
+
+            let bit_idx = idx + 1;
+            self.fenwick_tree[bit_idx] += h_f64;
+            let parent = bit_idx + (bit_idx & bit_idx.wrapping_neg());
+            if parent <= n {
+                self.fenwick_tree[parent] += self.fenwick_tree[bit_idx];
+            }
         }
-        self.total_height = accum;
+        self.total_height = total as f32;
         self.dirty = false;
     }
 
-    /// O(1) prefix-sum update when only the tail message changed (e.g., live bot streaming).
-    /// Falls back to a full rebuild if the cache is dirty or its length no longer matches.
-    pub fn update_last_row_height(&mut self, messages: &[MessageItemModel]) {
-        let Some(last) = messages.last() else {
-            self.prefix_sums.clear();
-            self.total_height = 0.0;
-            self.dirty = false;
-            return;
-        };
-        if self.dirty || self.prefix_sums.len() != messages.len() {
-            self.rebuild_prefix_sums(messages);
-            return;
+    #[inline]
+    fn prefix_sum_f64(&self, inclusive_idx: usize) -> f64 {
+        let n = self.row_heights.len();
+        if n == 0 {
+            return 0.0;
         }
-        let last_idx = messages.len() - 1;
-        self.measured_heights.remove(&last.id);
-        let prev_sum = if last_idx > 0 {
-            self.prefix_sums[last_idx - 1]
+        let mut i = (inclusive_idx + 1).min(n);
+        let mut sum = 0.0_f64;
+        while i > 0 {
+            sum += self.fenwick_tree[i];
+            i -= i & i.wrapping_neg();
+        }
+        sum
+    }
+
+    /// Returns the cumulative bottom Y offset of row `inclusive_idx` (sum of heights `0..=inclusive_idx`)
+    /// in O(log M), or `None` if `inclusive_idx >= self.len()`.
+    pub fn prefix_sum(&self, inclusive_idx: usize) -> Option<f32> {
+        if inclusive_idx >= self.row_heights.len() {
+            return None;
+        }
+        Some(self.prefix_sum_f64(inclusive_idx) as f32)
+    }
+
+    /// Returns the top Y offset of row `idx` (sum of heights `0..idx`) in O(log M).
+    pub fn row_top_offset(&self, idx: usize) -> f32 {
+        if idx == 0 || self.row_heights.is_empty() {
+            0.0
+        } else {
+            self.prefix_sum_f64(idx - 1) as f32
+        }
+    }
+
+    /// O(log M) Fenwick tree point update for row `idx`.
+    pub fn update_row_height_at(&mut self, idx: usize, new_height: f32) -> bool {
+        let n = self.row_heights.len();
+        if idx >= n {
+            return false;
+        }
+        let clamped = if new_height.is_finite() && new_height >= 0.0 {
+            new_height as f64
         } else {
             0.0
         };
-        let attached_prev = compute_attachment(messages, last_idx).0;
-        let h = Self::estimate_row_height(last, attached_prev);
-        let next_total = prev_sum + h;
-        self.prefix_sums[last_idx] = next_total;
-        self.total_height = next_total;
+        let old = self.row_heights[idx];
+        let delta = clamped - old;
+        if delta == 0.0 {
+            return false;
+        }
+        self.row_heights[idx] = clamped;
+        let mut i = idx + 1;
+        while i <= n {
+            self.fenwick_tree[i] += delta;
+            i += i & i.wrapping_neg();
+        }
+        self.total_height = self.prefix_sum_f64(n - 1).max(0.0) as f32;
+        true
+    }
+
+    /// Records a layout-measured row height for `msg_id` and updates the Fenwick tree in O(log M)
+    /// without marking the full cache dirty when `msg_id` is already indexed.
+    pub fn update_measured_height(&mut self, msg_id: u64, measured_h: f32) -> bool {
+        if !measured_h.is_finite() || measured_h <= 1.0 {
+            return false;
+        }
+        let needs_update = self
+            .measured_heights
+            .get(&msg_id)
+            .is_none_or(|&prev| (prev - measured_h).abs() > 0.5);
+        if !needs_update {
+            return false;
+        }
+        self.measured_heights.insert(msg_id, measured_h);
+        if !self.dirty {
+            if let Some(&idx) = self.id_to_index.get(&msg_id) {
+                self.update_row_height_at(idx, measured_h);
+                return true;
+            }
+            self.mark_dirty();
+        }
+        true
+    }
+
+    /// O(log M) point update when a single message at `idx` changed content/collapse state.
+    /// Falls back to full rebuild only if the cache is dirty or length no longer matches.
+    pub fn update_row_height_for_index(&mut self, messages: &[MessageItemModel], idx: usize) {
+        if self.dirty || self.row_heights.len() != messages.len() || idx >= messages.len() {
+            self.rebuild_prefix_sums(messages);
+            return;
+        }
+        let msg = &messages[idx];
+        self.measured_heights.remove(&msg.id);
+        let attached_prev = compute_attachment(messages, idx).0;
+        let h = Self::estimate_row_height(msg, attached_prev);
+        self.id_to_index.insert(msg.id, idx);
+        self.update_row_height_at(idx, h);
+    }
+
+    /// O(log M) amortized append of a new row at the tail of the Fenwick tree.
+    pub fn push_row(&mut self, msg_id: u64, height: f32) {
+        let h_f64 = if height.is_finite() && height >= 0.0 {
+            height as f64
+        } else {
+            0.0
+        };
+        let idx = self.row_heights.len();
+        let new_len = idx + 1;
+        self.row_heights.push(h_f64);
+        self.id_to_index.insert(msg_id, idx);
+        if self.fenwick_tree.is_empty() {
+            self.fenwick_tree.push(0.0);
+        }
+        let lowbit = new_len & new_len.wrapping_neg();
+        let mut bucket_sum = h_f64;
+        let mut k = 1usize;
+        while k < lowbit {
+            bucket_sum += self.fenwick_tree[new_len - k];
+            k <<= 1;
+        }
+        self.fenwick_tree.push(bucket_sum);
+        self.total_height = self.prefix_sum_f64(idx).max(0.0) as f32;
+    }
+
+    /// O(log M) Fenwick update when only the tail message changed (e.g., live bot streaming).
+    /// Falls back to a full rebuild if the cache is dirty or its length no longer matches.
+    pub fn update_last_row_height(&mut self, messages: &[MessageItemModel]) {
+        if messages.is_empty() {
+            self.row_heights.clear();
+            self.fenwick_tree.clear();
+            self.id_to_index.clear();
+            self.total_height = 0.0;
+            self.dirty = false;
+            return;
+        }
+        let last_idx = messages.len() - 1;
+        self.update_row_height_for_index(messages, last_idx);
+    }
+
+    /// O(log M) binary-lifted lower-bound lookup returning the smallest 0-based row index `i`
+    /// such that `prefix_sum(i) >= target_y`, clamped to `total_items - 1`.
+    pub fn lower_bound(&self, target_y: f32, total_items: usize) -> usize {
+        let n = self.row_heights.len().min(total_items);
+        if n == 0 || !target_y.is_finite() || target_y <= 0.0 {
+            return 0;
+        }
+        let target = target_y as f64;
+        let mut pos = 0usize;
+        let mut accum = 0.0_f64;
+        let mut bit = 1usize << (usize::BITS - 1 - n.leading_zeros());
+        while bit > 0 {
+            let next = pos + bit;
+            if next <= n && accum + self.fenwick_tree[next] < target {
+                accum += self.fenwick_tree[next];
+                pos = next;
+            }
+            bit >>= 1;
+        }
+        pos.min(total_items.saturating_sub(1))
     }
 
     pub fn visible_range(
@@ -423,27 +584,14 @@ impl RowHeightCache {
         overscan_px: f32,
         total_items: usize,
     ) -> (usize, usize) {
-        if total_items == 0 || self.prefix_sums.is_empty() {
+        if total_items == 0 || self.row_heights.is_empty() {
             return (0, 0);
         }
         let top_bound = (scroll_top - overscan_px).max(0.0);
         let bottom_bound = scroll_top + viewport_height + overscan_px;
 
-        let start_idx = match self.prefix_sums.binary_search_by(|&val| {
-            val.partial_cmp(&top_bound)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }) {
-            Ok(ix) => ix,
-            Err(ix) => ix.min(total_items.saturating_sub(1)),
-        };
-
-        let end_idx = match self.prefix_sums.binary_search_by(|&val| {
-            val.partial_cmp(&bottom_bound)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }) {
-            Ok(ix) => ix,
-            Err(ix) => ix.min(total_items.saturating_sub(1)),
-        };
+        let start_idx = self.lower_bound(top_bound, total_items);
+        let end_idx = self.lower_bound(bottom_bound, total_items);
 
         (
             start_idx,
@@ -2603,12 +2751,8 @@ impl ConversationStage {
                         };
                     }
                 }
-                if pos + 1 == self.messages.len() {
-                    self.row_height_cache.update_last_row_height(&self.messages);
-                } else {
-                    self.row_height_cache.mark_dirty();
-                    self.row_height_cache.rebuild_prefix_sums(&self.messages);
-                }
+                self.row_height_cache
+                    .update_row_height_for_index(&self.messages, pos);
                 let screens_from_bottom = self.current_screens_from_bottom();
                 let effect = self.follow_machine.step(FollowEvent::ContentAppended {
                     screens_from_bottom,
@@ -3543,23 +3687,9 @@ impl ConversationStage {
         let mut changed = false;
         let probe = self.row_heights_probe.borrow();
         for (&msg_id, &measured_h) in probe.iter() {
-            if measured_h > 1.0 {
-                let needs_update = self
-                    .row_height_cache
-                    .measured_heights
-                    .get(&msg_id)
-                    .map_or(true, |&prev| (prev - measured_h).abs() > 0.5);
-                if needs_update {
-                    self.row_height_cache
-                        .measured_heights
-                        .insert(msg_id, measured_h);
-                    changed = true;
-                }
+            if self.row_height_cache.update_measured_height(msg_id, measured_h) {
+                changed = true;
             }
-        }
-        drop(probe);
-        if changed {
-            self.row_height_cache.mark_dirty();
         }
         changed
     }
@@ -4674,22 +4804,21 @@ impl Render for ConversationStage {
                 total_msgs,
             )
         };
-        let top_spacer_height = if start_idx > 0 && !self.row_height_cache.prefix_sums.is_empty() {
-            self.row_height_cache.prefix_sums
-                [(start_idx - 1).min(self.row_height_cache.prefix_sums.len() - 1)]
+        let top_spacer_height = if start_idx > 0 && !self.row_height_cache.is_empty() {
+            let clamped = (start_idx - 1).min(self.row_height_cache.len() - 1);
+            self.row_height_cache.prefix_sum(clamped).unwrap_or(0.0)
         } else {
             0.0
         };
-        let bottom_spacer_height = if end_idx < total_msgs.saturating_sub(1)
-            && !self.row_height_cache.prefix_sums.is_empty()
-        {
-            (self.row_height_cache.total_height
-                - self.row_height_cache.prefix_sums
-                    [end_idx.min(self.row_height_cache.prefix_sums.len() - 1)])
-            .max(0.0)
-        } else {
-            0.0
-        };
+        let bottom_spacer_height =
+            if end_idx < total_msgs.saturating_sub(1) && !self.row_height_cache.is_empty() {
+                let clamped = end_idx.min(self.row_height_cache.len() - 1);
+                (self.row_height_cache.total_height
+                    - self.row_height_cache.prefix_sum(clamped).unwrap_or(0.0))
+                .max(0.0)
+            } else {
+                0.0
+            };
 
         let highlight_paint = self.highlight_manager.paint_state(stage_now_ms());
         let is_group_chat = self.is_effective_group_chat();
@@ -6749,4 +6878,227 @@ pub(crate) fn stage_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod row_height_fenwick_tests {
+    use super::*;
+
+    fn sample_msg(id: u64, lines: usize) -> MessageItemModel {
+        let text = (0..lines)
+            .map(|l| format!("line {l} for msg {id}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        MessageItemModel {
+            id,
+            sender_id: (id % 3) + 1,
+            sender_name: "User".to_string(),
+            avatar_initials: "U".to_string(),
+            avatar_color: 0x3B82F6,
+            direction: MessageDirection::Incoming,
+            timestamp: "12:00".to_string(),
+            delivery_status: DeliveryStatus::Read,
+            reply_to: None,
+            reactions: Vec::new(),
+            content: MessageContent::Text {
+                text,
+                is_edited: false,
+            },
+            bot_keyboard: None,
+            is_pinned: false,
+        }
+    }
+
+    /// Reference O(M) prefix-sum Vec cache preserved solely for equivalence and deterministic
+    /// speedup proof benchmarking.
+    struct LegacyVecRowHeightCache {
+        measured_heights: std::collections::HashMap<u64, f32>,
+        prefix_sums: Vec<f32>,
+        total_height: f32,
+    }
+
+    impl LegacyVecRowHeightCache {
+        fn new() -> Self {
+            Self {
+                measured_heights: std::collections::HashMap::new(),
+                prefix_sums: Vec::new(),
+                total_height: 0.0,
+            }
+        }
+
+        fn rebuild(&mut self, messages: &[MessageItemModel]) {
+            self.prefix_sums.clear();
+            self.prefix_sums.reserve(messages.len());
+            let mut accum = 0.0_f32;
+            for (idx, msg) in messages.iter().enumerate() {
+                let h = match self.measured_heights.get(&msg.id) {
+                    Some(&measured) => measured,
+                    None => {
+                        let attached_prev = compute_attachment(messages, idx).0;
+                        RowHeightCache::estimate_row_height(msg, attached_prev)
+                    }
+                };
+                accum += h;
+                self.prefix_sums.push(accum);
+            }
+            self.total_height = accum;
+        }
+
+        fn visible_range(
+            &self,
+            scroll_top: f32,
+            viewport_height: f32,
+            overscan_px: f32,
+            total_items: usize,
+        ) -> (usize, usize) {
+            if total_items == 0 || self.prefix_sums.is_empty() {
+                return (0, 0);
+            }
+            let top_bound = (scroll_top - overscan_px).max(0.0);
+            let bottom_bound = scroll_top + viewport_height + overscan_px;
+            let start_idx = match self.prefix_sums.binary_search_by(|&val| {
+                val.partial_cmp(&top_bound)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                Ok(ix) => ix,
+                Err(ix) => ix.min(total_items.saturating_sub(1)),
+            };
+            let end_idx = match self.prefix_sums.binary_search_by(|&val| {
+                val.partial_cmp(&bottom_bound)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                Ok(ix) => ix,
+                Err(ix) => ix.min(total_items.saturating_sub(1)),
+            };
+            (
+                start_idx,
+                end_idx.max(start_idx).min(total_items.saturating_sub(1)),
+            )
+        }
+    }
+
+    #[std::prelude::v1::test]
+    fn fenwick_row_height_cache_matches_legacy_on_updates_pushes_and_queries() {
+        let mut messages: Vec<MessageItemModel> = (1..=512)
+            .map(|id| sample_msg(id, ((id % 5) + 1) as usize))
+            .collect();
+
+        let mut fenwick = RowHeightCache::new();
+        fenwick.rebuild_prefix_sums(&messages);
+        let mut legacy = LegacyVecRowHeightCache::new();
+        legacy.rebuild(&messages);
+
+        // Point updates across start, middle, and tail via update_measured_height (O(log M)).
+        for step in 0..80usize {
+            let idx = (step * 37) % messages.len();
+            let msg_id = messages[idx].id;
+            let measured = 44.0 + ((step * 19) % 240) as f32;
+            assert!(fenwick.update_measured_height(msg_id, measured));
+            assert!(
+                !fenwick.is_dirty(),
+                "indexed measured update must not mark cache dirty"
+            );
+            legacy.measured_heights.insert(msg_id, measured);
+            legacy.rebuild(&messages);
+
+            assert!(
+                (fenwick.total_height - legacy.total_height).abs() < 1e-2,
+                "total_height mismatch at step {step}"
+            );
+            for probe in [0usize, 1, idx, idx.saturating_sub(1), messages.len() - 1] {
+                let f_sum = fenwick.prefix_sum(probe).expect("prefix_sum");
+                let l_sum = legacy.prefix_sums[probe];
+                assert!(
+                    (f_sum - l_sum).abs() < 1e-2,
+                    "prefix_sum mismatch at probe {probe}: fenwick={f_sum} vs legacy={l_sum}"
+                );
+            }
+            for scroll_top in [0.0_f32, 350.0, fenwick.total_height * 0.5, fenwick.total_height] {
+                assert_eq!(
+                    fenwick.visible_range(scroll_top, 720.0, 280.0, messages.len()),
+                    legacy.visible_range(scroll_top, 720.0, 280.0, messages.len()),
+                    "visible_range mismatch at scroll_top={scroll_top}"
+                );
+            }
+        }
+
+        // Verify O(log M) push_row matches full rebuild.
+        for extra_id in 513..=540u64 {
+            let m = sample_msg(extra_id, 2);
+            messages.push(m);
+            let idx = messages.len() - 1;
+            let attached = compute_attachment(&messages, idx).0;
+            let h = RowHeightCache::estimate_row_height(&messages[idx], attached);
+            fenwick.push_row(extra_id, h);
+        }
+        legacy.rebuild(&messages);
+        assert_eq!(fenwick.len(), messages.len());
+        for i in 0..messages.len() {
+            let f_sum = fenwick.prefix_sum(i).expect("prefix_sum after push");
+            let l_sum = legacy.prefix_sums[i];
+            assert!(
+                (f_sum - l_sum).abs() < 1e-2,
+                "push_row prefix_sum mismatch at {i}: fenwick={f_sum} vs legacy={l_sum}"
+            );
+        }
+    }
+
+    #[std::prelude::v1::test]
+    fn fenwick_row_height_cache_achieves_at_least_100x_speedup_over_full_rebuild() {
+        const MSG_COUNT: usize = 16_384;
+        const UPDATES: usize = 600;
+
+        let messages: Vec<MessageItemModel> = (1..=MSG_COUNT as u64)
+            .map(|id| sample_msg(id, ((id % 4) + 1) as usize))
+            .collect();
+
+        let update_plan: Vec<(usize, u64, f32, f32)> = (0..UPDATES)
+            .map(|u| {
+                let idx = (u * 257) % MSG_COUNT;
+                let msg_id = messages[idx].id;
+                let h = 48.0 + ((u * 31) % 300) as f32;
+                let scroll_y = ((u * 997) % 600_000) as f32;
+                (idx, msg_id, h, scroll_y)
+            })
+            .collect();
+
+        let mut legacy = LegacyVecRowHeightCache::new();
+        legacy.rebuild(&messages);
+        let t0 = std::time::Instant::now();
+        let mut legacy_checksum = 0usize;
+        for &(_idx, msg_id, h, scroll_y) in &update_plan {
+            legacy.measured_heights.insert(msg_id, h);
+            legacy.rebuild(&messages);
+            let (s, e) = legacy.visible_range(scroll_y, 800.0, 280.0, MSG_COUNT);
+            legacy_checksum = legacy_checksum.wrapping_add(s).wrapping_add(e);
+        }
+        let legacy_ns = t0.elapsed().as_nanos().max(1);
+
+        let mut fenwick = RowHeightCache::new();
+        fenwick.rebuild_prefix_sums(&messages);
+        let t1 = std::time::Instant::now();
+        let mut fenwick_checksum = 0usize;
+        for &(_idx, msg_id, h, scroll_y) in &update_plan {
+            let _ = fenwick.update_measured_height(msg_id, h);
+            let (s, e) = fenwick.visible_range(scroll_y, 800.0, 280.0, MSG_COUNT);
+            fenwick_checksum = fenwick_checksum.wrapping_add(s).wrapping_add(e);
+        }
+        let fenwick_ns = t1.elapsed().as_nanos().max(1);
+
+        assert_eq!(fenwick_checksum, legacy_checksum);
+        assert!((fenwick.total_height - legacy.total_height).abs() < 1.0);
+
+        let speedup = legacy_ns as f64 / fenwick_ns as f64;
+        eprintln!(
+            "[PerfProof][conversation_stage::RowHeightCache] M={MSG_COUNT} updates={UPDATES}: legacy={}us -> fenwick={}us ({speedup:.1}x faster)",
+            legacy_ns / 1_000,
+            fenwick_ns / 1_000
+        );
+        assert!(
+            speedup >= 100.0,
+            "expected >=100x algorithmic speedup for Fenwick RowHeightCache, got {speedup:.1}x (legacy={}us vs fenwick={}us)",
+            legacy_ns / 1_000,
+            fenwick_ns / 1_000
+        );
+    }
 }

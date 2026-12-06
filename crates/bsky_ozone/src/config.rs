@@ -56,16 +56,12 @@ pub struct OzoneConfig {
 
 impl Clone for OzoneConfig {
     fn clone(&self) -> Self {
-        let clone_key = |k: &SigningKey| {
-            let bytes = k.to_bytes();
-            SigningKey::from_bytes(k.curve(), &bytes).expect("existing SigningKey is valid")
-        };
         Self {
             service_did: self.service_did.clone(),
             service_url: self.service_url.clone(),
             db_path: self.db_path.clone(),
-            label_signing_key: clone_key(&self.label_signing_key),
-            atproto_signing_key: self.atproto_signing_key.as_ref().map(clone_key),
+            label_signing_key: self.label_signing_key.clone(),
+            atproto_signing_key: self.atproto_signing_key.clone(),
             admin_did: self.admin_did.clone(),
             admin_password: self.admin_password.clone(),
             appview_url: self.appview_url.clone(),

@@ -9,7 +9,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use thiserror::Error;
+use std::fmt;
 
 /// Default inline JSON page budget (32 MiB) triggering adaptive page shrinking.
 pub const MAX_INLINE_EXPORT_BYTES: usize = 32 * 1024 * 1024;
@@ -39,30 +39,51 @@ pub const fn next_export_page_limit(current: usize) -> Option<usize> {
 }
 
 /// Typed errors for session fork, export, import, and share operations.
-#[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum SessionOpsError {
-    #[error("Session '{session_id}' not found")]
     SessionNotFound { session_id: String },
-
-    #[error("Message '{message_id}' not found in session '{session_id}' for fork")]
     MessageNotFound {
         session_id: String,
         message_id: String,
     },
-
-    #[error("Invalid session import payload: {reason}")]
     InvalidImport { reason: String },
-
-    #[error("Single exported message exceeds inline limit ({bytes} > {limit} bytes)")]
     PayloadTooLarge { bytes: usize, limit: usize },
-
-    #[error("Shared session snapshot '{share_id}' not found or revoked")]
     ShareNotFound { share_id: String },
-
-    #[error("Storage error during session operation: {message}")]
     StorageError { message: String },
 }
+
+impl fmt::Display for SessionOpsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SessionNotFound { session_id } => {
+                write!(f, "Session '{session_id}' not found")
+            }
+            Self::MessageNotFound {
+                session_id,
+                message_id,
+            } => write!(
+                f,
+                "Message '{message_id}' not found in session '{session_id}' for fork"
+            ),
+            Self::InvalidImport { reason } => {
+                write!(f, "Invalid session import payload: {reason}")
+            }
+            Self::PayloadTooLarge { bytes, limit } => write!(
+                f,
+                "Single exported message exceeds inline limit ({bytes} > {limit} bytes)"
+            ),
+            Self::ShareNotFound { share_id } => {
+                write!(f, "Shared session snapshot '{share_id}' not found or revoked")
+            }
+            Self::StorageError { message } => {
+                write!(f, "Storage error during session operation: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SessionOpsError {}
 
 /// Self-contained session header inside an exported `{info, messages}` JSON document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -754,70 +775,15 @@ pub fn import_session_value(
 /// tokens, `Bearer`/`Basic` auth headers, JWTs, PEM private keys, sensitive `key=value` secrets,
 /// and any caller-provided `extra_secrets` from arbitrary text.
 pub fn redact_secrets_for_share(input: &str, extra_secrets: &[String]) -> (String, usize) {
-    let mut text = input.to_string();
-    let mut count = 0usize;
-
-    // 1. Caller-supplied exact secrets (e.g. active session bearer token)
+    let mut redactor = crate::hermes::trajectory::SecretRedactor::new();
     for secret in extra_secrets {
         let trimmed = secret.trim();
-        if trimmed.len() >= 6 && text.contains(trimmed) {
-            let hits = text.matches(trimmed).count();
-            text = text.replace(trimmed, "[REDACTED_TOKEN]");
-            count += hits;
+        if trimmed.len() >= 6 {
+            redactor = redactor.with_custom_secret(trimmed);
         }
     }
-
-    // 2. PEM private key blocks
-    let (after_pem, pem_hits) = redact_pem_blocks(&text);
-    text = after_pem;
-    count += pem_hits;
-
-    // 3. Authorization schemes (case-insensitive `Bearer ` / `Basic `)
-    let (after_bearer, bearer_hits) = redact_auth_header_scheme(&text, "bearer ", "[REDACTED_TOKEN]");
-    text = after_bearer;
-    count += bearer_hits;
-    let (after_basic, basic_hits) = redact_auth_header_scheme(&text, "basic ", "[REDACTED_BASIC]");
-    text = after_basic;
-    count += basic_hits;
-
-    // 4. Prefixed API keys & service tokens (including Fabushi `fb_sk_*` and OpenAI `sk-*`)
-    const TOKEN_PREFIXES: &[(&str, usize)] = &[
-        ("fb_sk_", 12),
-        ("sk-ant-", 14),
-        ("sk-proj-", 14),
-        ("sk-", 14),
-        ("github_pat_", 16),
-        ("ghp_", 14),
-        ("gho_", 14),
-        ("ghu_", 14),
-        ("ghs_", 14),
-        ("xoxb-", 12),
-        ("xoxp-", 12),
-        ("xoxa-", 12),
-        ("xoxr-", 12),
-        ("AKIA", 16),
-        ("ASIA", 16),
-        ("AIza", 20),
-        ("tvly-", 12),
-        ("pplx-", 12),
-    ];
-    for (prefix, min_len) in TOKEN_PREFIXES {
-        let (next, hits) = redact_prefixed(&text, prefix, *min_len);
-        text = next;
-        count += hits;
-    }
-
-    // 5. Raw compact JWTs (`eyJ<hdr>.<payload>.<sig>`)
-    let (after_jwt, jwt_hits) = redact_raw_jwts(&text);
-    text = after_jwt;
-    count += jwt_hits;
-
-    // 6. Sensitive `.env` / `key=value` secret assignments
-    let (after_kv, kv_hits) = crate::hermes::security::redact_secrets(&text);
-    text = after_kv;
-    count += kv_hits;
-
-    (text, count)
+    let (redacted, report) = redactor.redact_text(input);
+    (redacted, report.total_redactions)
 }
 
 /// Recursively redacts all text fields inside an [`ExportSessionDocument`].
@@ -1069,154 +1035,4 @@ fn session_record_to_export_info(rec: &SessionRecord) -> ExportSessionInfo {
         total_cost_usd: rec.total_cost_usd,
         metadata,
     }
-}
-
-fn is_secret_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '=' | '+' | '/')
-}
-
-fn redact_pem_blocks(input: &str) -> (String, usize) {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    let mut hits = 0usize;
-    while let Some(start) = rest.find("-----BEGIN ") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start..];
-        if let Some(end_idx) = after.find("-----END ") {
-            let tail = &after[end_idx..];
-            if let Some(close_idx) = tail[9..].find("-----") {
-                let full_end = end_idx + 9 + close_idx + 5;
-                out.push_str("[REDACTED_PRIVATE_KEY]");
-                hits += 1;
-                rest = &after[full_end..];
-                continue;
-            }
-        }
-        out.push_str("-----BEGIN ");
-        rest = &rest[start + 11..];
-    }
-    out.push_str(rest);
-    (out, hits)
-}
-
-fn redact_auth_header_scheme(
-    input: &str,
-    scheme_lower: &str,
-    replacement: &str,
-) -> (String, usize) {
-    let lower = input.to_ascii_lowercase();
-    let mut out = String::with_capacity(input.len());
-    let mut idx = 0usize;
-    let mut hits = 0usize;
-    while idx < input.len() {
-        let Some(rel) = lower[idx..].find(scheme_lower) else {
-            out.push_str(&input[idx..]);
-            break;
-        };
-        let start = idx + rel;
-        let tok_start = start + scheme_lower.len();
-        let mut end = tok_start;
-        while end < input.len() {
-            let ch = input[end..].chars().next().unwrap_or('\0');
-            if is_secret_token_char(ch) {
-                end += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        let token = &input[tok_start..end];
-        if end.saturating_sub(tok_start) >= 8 && !token.contains("[REDACTED") {
-            out.push_str(&input[idx..tok_start]);
-            out.push_str(replacement);
-            hits += 1;
-            idx = end;
-        } else {
-            out.push_str(&input[idx..tok_start]);
-            idx = tok_start;
-        }
-    }
-    (out, hits)
-}
-
-fn redact_prefixed(input: &str, prefix: &str, min_total_len: usize) -> (String, usize) {
-    let mut out = String::with_capacity(input.len());
-    let mut idx = 0usize;
-    let mut hits = 0usize;
-    let bytes = input.as_bytes();
-    while idx < input.len() {
-        let Some(rel) = input[idx..].find(prefix) else {
-            out.push_str(&input[idx..]);
-            break;
-        };
-        let start = idx + rel;
-        let boundary_ok = start == 0
-            || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_');
-        let after_prefix = start + prefix.len();
-        let mut end = after_prefix;
-        while end < input.len() {
-            let ch = input[end..].chars().next().unwrap_or('\0');
-            if is_secret_token_char(ch) && ch != '=' {
-                end += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        if boundary_ok && end.saturating_sub(start) >= min_total_len {
-            out.push_str(&input[idx..start]);
-            out.push_str("[REDACTED_SECRET]");
-            hits += 1;
-            idx = end;
-        } else {
-            out.push_str(&input[idx..after_prefix]);
-            idx = after_prefix;
-        }
-    }
-    (out, hits)
-}
-
-fn redact_raw_jwts(input: &str) -> (String, usize) {
-    let mut out = String::with_capacity(input.len());
-    let mut idx = 0usize;
-    let mut hits = 0usize;
-    let bytes = input.as_bytes();
-    while idx < input.len() {
-        let Some(rel) = input[idx..].find("eyJ") else {
-            out.push_str(&input[idx..]);
-            break;
-        };
-        let start = idx + rel;
-        let boundary_ok = start == 0
-            || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_');
-        let mut end = start;
-        while end < input.len() {
-            let ch = input[end..].chars().next().unwrap_or('\0');
-            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
-                end += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        let candidate = &input[start..end];
-        let mut parts = candidate.split('.');
-        let p1 = parts.next().unwrap_or("");
-        let p2 = parts.next().unwrap_or("");
-        let p3 = parts.next().unwrap_or("");
-        let extra = parts.next();
-        if boundary_ok
-            && candidate.len() >= 20
-            && extra.is_none()
-            && p1.len() >= 4
-            && p2.len() >= 4
-            && p3.len() >= 4
-        {
-            out.push_str(&input[idx..start]);
-            out.push_str("[REDACTED_JWT]");
-            hits += 1;
-            idx = end;
-        } else {
-            out.push_str(&input[idx..start + 3]);
-            idx = start + 3;
-        }
-    }
-    (out, hits)
 }

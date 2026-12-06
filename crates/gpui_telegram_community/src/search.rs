@@ -5,11 +5,10 @@ use gpui_telegram_proto::community_contracts::{
     ActorKind, CommunityPostDto, CommunitySearchHit, CommunitySearchRequestDto,
     CommunitySearchSort, CommunitySearchTab, PostStatus,
 };
-use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::ops::Bound;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tantivy::collector::TopDocs;
 use tantivy::directory::MmapDirectory;
@@ -493,7 +492,7 @@ impl CommunitySearchIndexer {
 
     /// Upserts a flattened `CommunityIndexDoc` by `post_id`.
     pub fn index_doc(&self, doc: &CommunityIndexDoc) -> Result<()> {
-        let writer = self.writer.lock();
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         writer.delete_term(Term::from_field_text(self.fields.f_post_id, &doc.post_id));
 
         let mut tdoc = TantivyDocument::default();
@@ -521,14 +520,14 @@ impl CommunitySearchIndexer {
 
     /// Deletes a post from the index by `post_id`.
     pub fn delete_post(&self, post_id: &str) -> Result<()> {
-        let writer = self.writer.lock();
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         writer.delete_term(Term::from_field_text(self.fields.f_post_id, post_id));
         Ok(())
     }
 
     /// Commits pending mutations and reloads the reader for immediate search visibility.
     pub fn commit(&self) -> Result<()> {
-        let mut writer = self.writer.lock();
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         writer
             .commit()
             .map_err(|e| TelegramError::Internal(format!("failed to commit search index: {e}")))?;

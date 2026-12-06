@@ -5,9 +5,8 @@ use gpui_telegram_agent::hermes::toolsets::{
     ToolsetId, ToolsetPreset,
 };
 use gpui_telegram_agent::{ApprovalMode, ToolRiskLevel};
-use parking_lot::Mutex;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
 #[derive(Debug, Clone)]
@@ -24,7 +23,7 @@ struct RecordingBridge {
 
 impl RecordingBridge {
     fn snapshot(&self) -> Vec<RecordedCall> {
-        self.calls.lock().clone()
+        self.calls.lock().unwrap().clone()
     }
 }
 
@@ -35,7 +34,7 @@ impl PlatformImBridge for RecordingBridge {
         args: &'a Value,
         caller: PlatformImCaller,
     ) -> BoxFuture<'a, Result<Value, String>> {
-        self.calls.lock().push(RecordedCall {
+        self.calls.lock().unwrap().push(RecordedCall {
             tool_name: tool_name.to_string(),
             args: args.clone(),
             caller: caller.clone(),

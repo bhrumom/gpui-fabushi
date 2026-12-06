@@ -88,6 +88,11 @@ impl SpawnedPty {
         self.alive.load(Ordering::SeqCst)
     }
 
+    #[cfg(unix)]
+    pub fn child_pid(&self) -> libc::pid_t {
+        self.inner.child_pid()
+    }
+
     pub fn kill(&self) -> EngineResult<()> {
         #[cfg(unix)]
         return self.inner.kill();
@@ -318,7 +323,7 @@ mod unix_impl {
             }
 
             let alive_reader = Arc::clone(&alive);
-            std::thread::Builder::new()
+            if let Err(err) = std::thread::Builder::new()
                 .name(format!("fabushi-pty-read-{pid}"))
                 .spawn(move || {
                     let mut buf = [0u8; 8192];
@@ -357,13 +362,29 @@ mod unix_impl {
                     alive_reader.store(false, Ordering::SeqCst);
                     on_exit(exit_code);
                 })
-                .map_err(RemoteEngineError::Io)?;
+            {
+                unsafe {
+                    libc::close(master_fd);
+                    libc::close(write_fd);
+                    if pid > 0 {
+                        let _ = libc::kill(-pid, libc::SIGKILL);
+                        let _ = libc::kill(pid, libc::SIGKILL);
+                        libc::waitpid(pid, ptr::null_mut(), 0);
+                    }
+                }
+                alive.store(false, Ordering::SeqCst);
+                return Err(RemoteEngineError::Io(err));
+            }
 
             Ok(Self {
                 write_fd: Mutex::new(write_fd),
                 child_pid: pid,
                 alive,
             })
+        }
+
+        pub fn child_pid(&self) -> libc::pid_t {
+            self.child_pid
         }
 
         pub fn write_all(&self, data: &[u8]) -> EngineResult<()> {
@@ -824,7 +845,7 @@ mod win_impl {
             let in_write_reader = Arc::clone(&in_write_arc);
             let h_process_reader = Arc::clone(&h_process_arc);
             let alive_reader = Arc::clone(&alive);
-            std::thread::Builder::new()
+            if let Err(err) = std::thread::Builder::new()
                 .name("fabushi-conpty-read".into())
                 .spawn(move || {
                     let out_h = out_read_usize as HANDLE;
@@ -868,7 +889,17 @@ mod win_impl {
                     alive_reader.store(false, Ordering::SeqCst);
                     on_exit(exit_code);
                 })
-                .map_err(RemoteEngineError::Io)?;
+            {
+                unsafe {
+                    TerminateProcess(pi.h_process, 1);
+                    CloseHandle(pi.h_process);
+                    ClosePseudoConsole(hpcon);
+                    CloseHandle(in_write);
+                    CloseHandle(out_read);
+                }
+                alive.store(false, Ordering::SeqCst);
+                return Err(RemoteEngineError::Io(err));
+            }
 
             Ok(Self {
                 hpcon: Mutex::new(hpcon as usize),

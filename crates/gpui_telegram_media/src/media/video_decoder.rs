@@ -482,7 +482,7 @@ impl VideoFramePlayer {
             let temp_path = std::env::temp_dir().join(format!(
                 "gpui_tg_vid_{}_{}.mp4",
                 std::process::id(),
-                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+                crate::unix_now_ns()
             ));
             if std::fs::write(&temp_path, bytes).is_ok() {
                 let decoded = try_decode_via_ffmpeg(&temp_path, max_dim);

@@ -1,69 +1,80 @@
 //! XRPC-compliant error types and Axum HTTP response conversion for `atproto_pds`.
 
+use std::fmt;
+
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use thiserror::Error;
 
 use atproto_core::error::AtprotoError;
 use atproto_core::lexicon::XrpcErrorBody;
 
 /// Unified error type for all AT Protocol PDS operations and HTTP/XRPC handlers.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum PdsError {
-    #[error("invalid request: {0}")]
     InvalidRequest(String),
-    #[error("invalid handle: {0}")]
     InvalidHandle(String),
-    #[error("handle not available: {0}")]
     HandleNotAvailable(String),
-    #[error("invalid invite code: {0}")]
     InvalidInviteCode(String),
-    #[error("bad expiration: {0}")]
     BadExpiration(String),
-    #[error("invalid swap: {0}")]
     InvalidSwap(String),
-    #[error("record not found: {0}")]
     RecordNotFound(String),
-    #[error("blob not found: {0}")]
     BlobNotFound(String),
-    #[error("block not found: {0}")]
     BlockNotFound(String),
-    #[error("repo not found: {0}")]
     RepoNotFound(String),
-    #[error("repo takendown: {0}")]
     RepoTakendown(String),
-    #[error("repo suspended: {0}")]
     RepoSuspended(String),
-    #[error("repo deactivated: {0}")]
     RepoDeactivated(String),
-    #[error("account takendown: {0}")]
     AccountTakedown(String),
-    #[error("authentication required: {0}")]
     AuthRequired(String),
-    #[error("invalid token: {0}")]
     InvalidToken(String),
-    #[error("expired token: {0}")]
     ExpiredToken(String),
-    #[error("forbidden: {0}")]
     Forbidden(String),
-    #[error("not found: {0}")]
     NotFound(String),
-    #[error("method not allowed: {0}")]
     MethodNotAllowed(String),
-    #[error("payload too large: {0}")]
     PayloadTooLarge(String),
-    #[error("upgrade required: {0}")]
     UpgradeRequired(String),
-    #[error("upstream error: {0}")]
     UpstreamError(String),
-    #[error("service unavailable: {0}")]
     ServiceUnavailable(String),
-    #[error("database error: {0}")]
     Database(String),
-    #[error("internal error: {0}")]
     Internal(String),
 }
+
+impl fmt::Display for PdsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let prefix = match self {
+            Self::InvalidRequest(_) => "invalid request",
+            Self::InvalidHandle(_) => "invalid handle",
+            Self::HandleNotAvailable(_) => "handle not available",
+            Self::InvalidInviteCode(_) => "invalid invite code",
+            Self::BadExpiration(_) => "bad expiration",
+            Self::InvalidSwap(_) => "invalid swap",
+            Self::RecordNotFound(_) => "record not found",
+            Self::BlobNotFound(_) => "blob not found",
+            Self::BlockNotFound(_) => "block not found",
+            Self::RepoNotFound(_) => "repo not found",
+            Self::RepoTakendown(_) => "repo takendown",
+            Self::RepoSuspended(_) => "repo suspended",
+            Self::RepoDeactivated(_) => "repo deactivated",
+            Self::AccountTakedown(_) => "account takendown",
+            Self::AuthRequired(_) => "authentication required",
+            Self::InvalidToken(_) => "invalid token",
+            Self::ExpiredToken(_) => "expired token",
+            Self::Forbidden(_) => "forbidden",
+            Self::NotFound(_) => "not found",
+            Self::MethodNotAllowed(_) => "method not allowed",
+            Self::PayloadTooLarge(_) => "payload too large",
+            Self::UpgradeRequired(_) => "upgrade required",
+            Self::UpstreamError(_) => "upstream error",
+            Self::ServiceUnavailable(_) => "service unavailable",
+            Self::Database(_) => "database error",
+            Self::Internal(_) => "internal error",
+        };
+        write!(f, "{prefix}: {}", self.detail())
+    }
+}
+
+impl std::error::Error for PdsError {}
 
 impl PdsError {
     /// Returns the HTTP status code and ATProto XRPC error identifier pair.

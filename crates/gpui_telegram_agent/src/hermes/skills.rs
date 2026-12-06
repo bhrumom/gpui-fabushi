@@ -1,6 +1,6 @@
 use crate::hermes::state_db::now_ms;
+use crate::sync_lock::RwLock;
 use gpui_telegram_core::error::{Result, TelegramError};
-use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

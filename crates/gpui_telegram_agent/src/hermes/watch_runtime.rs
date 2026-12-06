@@ -999,15 +999,30 @@ impl WatchRuntime {
             }
             if kill_process {
                 if let (Some(procs), Some(pid)) = (h.processes, h.process_id) {
-                    let _ = procs.kill(&pid).await;
+                    if let Err(err) = procs.kill(&pid).await {
+                        tracing::warn!(
+                            watch_id = %watch_id,
+                            process_id = %pid,
+                            error = %err,
+                            "WatchRuntime failed to kill background process during cancel_watch"
+                        );
+                    }
                 }
             }
         }
         if let Some(task) = updated_task {
-            let _ = self.event_tx.send(WatchRuntimeEvent::TaskUpdated(task));
-            let _ = self.event_tx.send(WatchRuntimeEvent::TaskCancelled {
-                watch_id: watch_id.to_owned(),
-            });
+            if self.event_tx.send(WatchRuntimeEvent::TaskUpdated(task)).is_err() {
+                tracing::debug!(watch_id = %watch_id, "WatchRuntime TaskUpdated dropped: no subscribers");
+            }
+            if self
+                .event_tx
+                .send(WatchRuntimeEvent::TaskCancelled {
+                    watch_id: watch_id.to_owned(),
+                })
+                .is_err()
+            {
+                tracing::debug!(watch_id = %watch_id, "WatchRuntime TaskCancelled dropped: no subscribers");
+            }
         }
         Ok(existed)
     }
@@ -2173,7 +2188,19 @@ async fn observe_http_target(
             Ok(resp) => {
                 consecutive_errs = 0;
                 let status = resp.status().as_u16();
-                let body = resp.text().await.unwrap_or_default();
+                let body = match resp.text().await {
+                    Ok(text) => text,
+                    Err(err) => {
+                        tracing::warn!(
+                            watch_id = %watch_id,
+                            status = status,
+                            error = %err,
+                            "WatchRuntime HTTP target response body read failed; retrying on next interval"
+                        );
+                        tokio::time::sleep(interval).await;
+                        continue;
+                    }
+                };
                 let status_ok = match expect_status {
                     Some(exp) => status == exp,
                     None => (200..300).contains(&status),

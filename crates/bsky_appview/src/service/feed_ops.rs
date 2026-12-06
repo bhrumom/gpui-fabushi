@@ -862,9 +862,21 @@ impl AppViewService {
             }
         }
         if !delivered {
-            let fgs = self.inner.feedgen_services.read().clone();
+            let fgs = self
+                .inner
+                .feedgen_services
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             for fg in fgs {
-                let _ = fg.send_interactions_direct(viewer, input);
+                if let Err(err) = fg.send_interactions_direct(viewer, input) {
+                    tracing::warn!(
+                        viewer = %viewer,
+                        feedgen_did = %fg.config().service_did,
+                        error = %err,
+                        "failed to deliver viewer interactions to in-process feedgen"
+                    );
+                }
             }
         }
         Ok(())
@@ -878,7 +890,13 @@ impl AppViewService {
         if let Some(row) = self.inner.store.get_feed_generator(feed_uri.as_str())? {
             return Did::parse(&row.service_did).map_err(AppViewError::from);
         }
-        for fg in self.inner.feedgen_services.read().iter() {
+        for fg in self
+            .inner
+            .feedgen_services
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
             let desc = fg.describe_feed_generator();
             if desc.feeds.iter().any(|f| f.uri == *feed_uri) {
                 return Ok(desc.did);

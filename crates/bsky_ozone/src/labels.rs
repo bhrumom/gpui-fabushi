@@ -161,7 +161,10 @@ pub fn default_labeler_policies() -> LabelerPolicies {
         label_values.push(LabelValue::from_val(custom));
     }
 
-    let en = Language::parse("en").expect("valid BCP-47 'en'");
+    let en = match Language::parse("en") {
+        Ok(lang) => lang,
+        Err(_) => unreachable!("'en' is a statically valid BCP-47 tag"),
+    };
     let def = |id: &str,
                severity: &str,
                blurs: &str,

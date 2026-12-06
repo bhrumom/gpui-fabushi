@@ -588,11 +588,11 @@ impl ApprovalQueue {
             .unwrap_or(self.default_mode)
     }
 
-    /// Binds approvals strictly to the exact normalized command/args SHA-256 digest rather than a
-    /// broad `rule_id` (so approving `rm -rf ./build` can never auto-approve `rm -rf /`).
+    /// Binds approvals strictly to the exact trimmed command/args SHA-256 digest rather than a
+    /// broad `rule_id` or whitespace-collapsed string (so approving `rm -rf ./build` or
+    /// `rm -rf "a  b"` can never widen to `rm -rf /` or `rm -rf "a b"`).
     fn approval_key(tool_name: &str, command: &str, _rule_id: Option<&str>) -> String {
-        let normalized = command.split_whitespace().collect::<Vec<_>>().join(" ");
-        let digest = compute_content_sha256(normalized.as_bytes());
+        let digest = compute_content_sha256(command.trim().as_bytes());
         format!("{tool_name}:sha256:{digest}")
     }
 
@@ -617,6 +617,15 @@ impl ApprovalQueue {
                     true
                 }
                 ApprovalMode::Deny => {
+                    let (redacted_cmd, _) = redact_secrets(command.trim());
+                    tracing::warn!(
+                        session_id = %session_id,
+                        tool = %tool_name,
+                        mode = %mode.as_str(),
+                        rule_id = ?detailed.rule_id,
+                        command_redacted = %redacted_cmd,
+                        "ApprovalQueue denied caution command under ApprovalMode::Deny"
+                    );
                     self.record_audit(
                         session_id,
                         tool_name,
@@ -629,6 +638,15 @@ impl ApprovalQueue {
                     return Err("Command denied by active ApprovalMode::Deny policy".into());
                 }
                 ApprovalMode::Strict => {
+                    let (redacted_cmd, _) = redact_secrets(command.trim());
+                    tracing::warn!(
+                        session_id = %session_id,
+                        tool = %tool_name,
+                        mode = %mode.as_str(),
+                        rule_id = ?detailed.rule_id,
+                        command_redacted = %redacted_cmd,
+                        "ApprovalQueue denied caution command under ApprovalMode::Strict"
+                    );
                     self.record_audit(
                         session_id,
                         tool_name,
@@ -655,6 +673,15 @@ impl ApprovalQueue {
             RiskAssessment::Dangerous { .. } => match mode {
                 ApprovalMode::Yolo => true,
                 ApprovalMode::Deny => {
+                    let (redacted_cmd, _) = redact_secrets(command.trim());
+                    tracing::warn!(
+                        session_id = %session_id,
+                        tool = %tool_name,
+                        mode = %mode.as_str(),
+                        rule_id = ?detailed.rule_id,
+                        command_redacted = %redacted_cmd,
+                        "ApprovalQueue blocked dangerous command under ApprovalMode::Deny"
+                    );
                     self.record_audit(
                         session_id,
                         tool_name,
@@ -670,6 +697,15 @@ impl ApprovalQueue {
                     ));
                 }
                 ApprovalMode::Strict => {
+                    let (redacted_cmd, _) = redact_secrets(command.trim());
+                    tracing::warn!(
+                        session_id = %session_id,
+                        tool = %tool_name,
+                        mode = %mode.as_str(),
+                        rule_id = ?detailed.rule_id,
+                        command_redacted = %redacted_cmd,
+                        "ApprovalQueue blocked dangerous command under ApprovalMode::Strict"
+                    );
                     self.record_audit(
                         session_id,
                         tool_name,
@@ -1096,184 +1132,11 @@ fn slice_char_safe(text: &str, start: usize, end: usize) -> String {
     text[s..e].to_string()
 }
 
-/// Redacts common API keys, Bearer tokens, private keys, and sensitive `.env` assignments.
+/// Redacts common API keys, Bearer/Basic tokens, JWTs, PEM private keys, and sensitive `.env`
+/// assignments via the canonical [`super::trajectory::SecretRedactor`].
 pub fn redact_secrets(input: &str) -> (String, usize) {
-    let mut count = 0usize;
-    let mut out_lines = Vec::new();
-
-    for line in input.lines() {
-        let mut current = line.to_string();
-
-        // 1. Redact sensitive .env / key=value assignments
-        if let Some((lhs, rhs)) = current.split_once('=') {
-            let key_clean = lhs.trim().trim_start_matches("export ").trim();
-            let key_upper = key_clean.to_ascii_uppercase();
-            let is_sensitive_env_key = !key_upper.is_empty()
-                && key_upper
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && (key_upper.ends_with("_KEY")
-                    || key_upper.ends_with("_SECRET")
-                    || key_upper.ends_with("_TOKEN")
-                    || key_upper.ends_with("_PASSWORD")
-                    || key_upper.contains("API_KEY")
-                    || key_upper.contains("PRIVATE_KEY")
-                    || key_upper.contains("ACCESS_KEY")
-                    || key_upper == "PASSWORD"
-                    || key_upper == "SECRET");
-
-            let rhs_trimmed = rhs.trim().trim_matches(|c| c == '"' || c == '\'');
-            if is_sensitive_env_key && rhs_trimmed.len() >= 6 && !rhs_trimmed.contains("[REDACTED")
-            {
-                current = format!("{lhs}=[REDACTED]");
-                count += 1;
-            }
-        }
-
-        // 2. Redact known token prefixes inside arbitrary prose/code
-        for prefix in [
-            "fb_sk_",
-            "sk-ant-",
-            "sk-proj-",
-            "sk-",
-            "ghp_",
-            "gho_",
-            "ghu_",
-            "ghs_",
-            "github_pat_",
-            "xoxb-",
-            "xoxp-",
-            "xoxa-",
-            "AKIA",
-            "AIza",
-            "tvly-",
-            "pplx-",
-            "BSA",
-        ] {
-            let (next, hits) = redact_prefix_tokens(&current, prefix);
-            current = next;
-            count += hits;
-        }
-
-        // 3. Redact Bearer tokens
-        let (next_bearer, bearer_hits) = redact_bearer_tokens(&current);
-        current = next_bearer;
-        count += bearer_hits;
-
-        out_lines.push(current);
-    }
-
-    let mut joined = out_lines.join("\n");
-    if input.ends_with('\n') && !joined.ends_with('\n') {
-        joined.push('\n');
-    }
-
-    // 4. Redact PEM private key blocks
-    if joined.contains("-----BEGIN ") && joined.contains("PRIVATE KEY-----") {
-        count += 1;
-        joined = redact_pem_blocks(&joined);
-    }
-
-    (joined, count)
-}
-
-fn is_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
-}
-
-fn redact_prefix_tokens(line: &str, prefix: &str) -> (String, usize) {
-    let mut result = String::with_capacity(line.len());
-    let mut hits = 0usize;
-    let mut idx = 0usize;
-    let bytes = line.as_bytes();
-
-    while idx < line.len() {
-        if let Some(rel) = line[idx..].find(prefix) {
-            let start = idx + rel;
-            let boundary_ok =
-                start == 0 || !bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_';
-            let after_prefix = start + prefix.len();
-            let mut end = after_prefix;
-            while end < line.len() {
-                let ch = line[end..].chars().next().unwrap_or('\0');
-                if is_token_char(ch) {
-                    end += ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            let min_len = if prefix == "AKIA" { 16 } else { 12 };
-            if boundary_ok && (end - start) >= min_len {
-                result.push_str(&line[idx..start]);
-                result.push_str("[REDACTED_SECRET]");
-                hits += 1;
-                idx = end;
-            } else {
-                result.push_str(&line[idx..after_prefix]);
-                idx = after_prefix;
-            }
-        } else {
-            result.push_str(&line[idx..]);
-            break;
-        }
-    }
-    (result, hits)
-}
-
-fn redact_bearer_tokens(line: &str) -> (String, usize) {
-    let lower = line.to_ascii_lowercase();
-    let mut result = String::with_capacity(line.len());
-    let mut hits = 0usize;
-    let mut idx = 0usize;
-    while idx < line.len() {
-        if let Some(rel) = lower[idx..].find("bearer ") {
-            let start = idx + rel;
-            let tok_start = start + "bearer ".len();
-            let mut end = tok_start;
-            while end < line.len() {
-                let ch = line[end..].chars().next().unwrap_or('\0');
-                if is_token_char(ch) || ch == '+' || ch == '/' || ch == '=' {
-                    end += ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            if end.saturating_sub(tok_start) >= 10 && !line[tok_start..end].contains("[REDACTED") {
-                result.push_str(&line[idx..tok_start]);
-                result.push_str("[REDACTED_TOKEN]");
-                hits += 1;
-                idx = end;
-            } else {
-                result.push_str(&line[idx..tok_start]);
-                idx = tok_start;
-            }
-        } else {
-            result.push_str(&line[idx..]);
-            break;
-        }
-    }
-    (result, hits)
-}
-
-fn redact_pem_blocks(text: &str) -> String {
-    let mut out = String::new();
-    let mut in_pem = false;
-    for line in text.lines() {
-        if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
-            in_pem = true;
-            out.push_str("[REDACTED_PRIVATE_KEY]\n");
-            continue;
-        }
-        if in_pem {
-            if line.contains("-----END ") && line.contains("PRIVATE KEY-----") {
-                in_pem = false;
-            }
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
+    let (redacted, report) = super::trajectory::SecretRedactor::new().redact_text(input);
+    (redacted, report.total_redactions)
 }
 
 /// Policy for Tool-Invocation Reasonableness (TIR) pre-execution hooks.
@@ -1601,6 +1464,27 @@ impl AutoReviewPolicy {
         }
     }
 
+    /// Fail-fast validated variant of [`Self::add_allow_instruction`] that rejects empty rules,
+    /// bare tool-wide allowances (`allow <tool>`), and prefix rules targeting shells, interpreters,
+    /// or code-executing command wrappers (`bash`, `python3`, `git`, `find`, `tar`, `awk`, `env`,
+    /// `xargs`, `cargo`, `npm`, `ssh`, `docker`, etc.).
+    pub fn try_add_allow_instruction(
+        &mut self,
+        instruction: impl Into<String>,
+    ) -> Result<(), String> {
+        let trimmed = instruction.into().trim().to_string();
+        if trimmed.is_empty() {
+            return Err(
+                "Allow instruction cannot be empty; use AutoReviewPolicy::synthesize_allow_rule(tool, args) for exact value-bound approval".into(),
+            );
+        }
+        validate_allow_instruction_safety(&trimmed)?;
+        if !self.allow_instructions.contains(&trimmed) {
+            self.allow_instructions.push(trimmed);
+        }
+        Ok(())
+    }
+
     pub fn add_block_instruction(&mut self, instruction: impl Into<String>) {
         let trimmed = instruction.into().trim().to_string();
         if !trimmed.is_empty() && !self.block_instructions.contains(&trimmed) {
@@ -1609,7 +1493,7 @@ impl AutoReviewPolicy {
     }
 
     /// Evaluates `(tool_name, args, is_destructive)` against per-tool tiers and natural-language
-    /// `block_instructions` / `allow_instructions`.
+    /// `block_instructions` / value-bound `allow_instructions`.
     pub fn evaluate(
         &self,
         tool_name: &str,
@@ -1617,7 +1501,13 @@ impl AutoReviewPolicy {
         is_destructive: bool,
     ) -> AutoReviewVerdict {
         let tier = self.tier_for_tool(tool_name);
+        let args_sha256 = fabushi_harness::security::approval::canonical_args_sha256(args);
         if tier == ToolApprovalTier::Blocked {
+            tracing::warn!(
+                tool = %tool_name,
+                args_sha256 = %&args_sha256[..16],
+                "AutoReviewPolicy blocked tool via ToolApprovalTier::Blocked"
+            );
             return AutoReviewVerdict::Block {
                 reason: format!("Tool '{tool_name}' is blocked by ToolApprovalTier::Blocked"),
             };
@@ -1626,6 +1516,11 @@ impl AutoReviewPolicy {
         let searchable = format!("{} {}", tool_name, args).to_lowercase();
         for rule in &self.block_instructions {
             if auto_review_rule_matches(rule, &searchable) {
+                tracing::warn!(
+                    tool = %tool_name,
+                    args_sha256 = %&args_sha256[..16],
+                    "AutoReviewPolicy blocked tool via block_instruction"
+                );
                 return AutoReviewVerdict::Block {
                     reason: format!("Blocked by auto-review rule: {rule}"),
                 };
@@ -1640,7 +1535,14 @@ impl AutoReviewPolicy {
             },
             ToolApprovalTier::AutoReview => {
                 for rule in &self.allow_instructions {
-                    if auto_review_rule_matches(rule, &searchable) {
+                    if allow_instruction_matches(
+                        rule,
+                        tool_name,
+                        args,
+                        &args_sha256,
+                        &searchable,
+                        is_destructive,
+                    ) {
                         return AutoReviewVerdict::Allow;
                     }
                 }
@@ -1665,75 +1567,35 @@ impl AutoReviewPolicy {
         }
     }
 
+    /// Synthesizes a strictly value-bound approval rule keyed by the canonical sorted-key SHA-256
+    /// digest of `args` (`fabushi_harness::security::approval::canonical_args_sha256`).
+    ///
+    /// Never generalizes to command-word prefixes (blocking `git -c`, `find -exec`, `tar`, `awk`,
+    /// `env`, `xargs`, `cargo`, `npm`, `ssh`, `docker`, etc.), single-key path scopes, or
+    /// tool-wide unconditional allowances.
     pub fn synthesize_allow_rule(tool_name: &str, args: &Value) -> String {
-        const FORBIDDEN_PREFIX_BINARIES: &[&str] = &[
-            "sh",
-            "bash",
-            "zsh",
-            "dash",
-            "fish",
-            "ksh",
-            "ash",
-            "cmd",
-            "cmd.exe",
-            "powershell",
-            "powershell.exe",
-            "pwsh",
-            "python",
-            "python3",
-            "node",
-            "ruby",
-            "perl",
-            "php",
-            "env",
-            "sudo",
-            "doas",
-            "su",
-            "xargs",
-            "eval",
-            "exec",
-        ];
-        if let Some(cmd) = args.get("command").and_then(Value::as_str) {
-            let trimmed = cmd.trim();
-            let first_words: Vec<&str> = trimmed.split_whitespace().take(3).collect();
-            if let Some(first) = first_words.first() {
-                let raw_bin = first.trim_matches(|c| c == '"' || c == '\'');
-                let base = raw_bin
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(raw_bin)
-                    .to_ascii_lowercase();
-                let is_forbidden_shell_or_interp = FORBIDDEN_PREFIX_BINARIES
-                    .contains(&base.as_str())
-                    || base.starts_with("python3.")
-                    || base.starts_with("python2.");
-                let has_metachar = [";", "|", "&", ">", "<", "`", "$(", "${", "\n", "\r"]
-                    .iter()
-                    .any(|m| trimmed.contains(m));
-                if is_forbidden_shell_or_interp || has_metachar {
-                    let digest = compute_content_sha256(trimmed.as_bytes());
-                    return format!("allow {tool_name} exact sha256:{}", &digest[..16]);
-                }
-                return format!("allow {tool_name} {}", first_words.join(" "));
-            }
-        }
-        for key in ["path", "file_path", "target", "table", "url"] {
-            if let Some(val) = args.get(key).and_then(Value::as_str) {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    return format!("allow {tool_name} on {trimmed}");
-                }
-            }
-        }
-        format!("allow {tool_name}")
+        let digest = fabushi_harness::security::approval::canonical_args_sha256(args);
+        format!("allow {tool_name} exact sha256:{digest}")
     }
 }
 
-fn auto_review_rule_matches(rule: &str, searchable_lower: &str) -> bool {
-    let mut cleaned = rule.trim().to_lowercase();
-    if cleaned.is_empty() {
-        return false;
-    }
+/// Code-executing wrapper binaries in addition to `fabushi_harness`'s shell/interpreter list that
+/// must never receive prefix-word allowlisting (e.g., `git -c core.sshCommand=...`,
+/// `tar --checkpoint-action=exec=...`, `cargo`, `npm`, `ssh`, `docker`).
+const EXTRA_FORBIDDEN_WRAPPER_BINARIES: &[&str] = &[
+    "git", "tar", "cargo", "rustc", "npm", "npx", "pnpm", "yarn", "make", "cmake", "ssh", "scp",
+    "rsync", "docker", "podman", "kubectl", "helm", "curl", "wget", "rm", "mv", "cp", "dd",
+    "chmod", "chown", "ln", "tee", "go", "java", "javac", "dotnet", "swift", "gcc", "clang",
+    "pip", "pip3", "uv", "brew", "apt", "apt-get",
+];
+
+fn is_unsafe_prefix_binary(binary: &str) -> bool {
+    let lower = binary.trim().to_ascii_lowercase();
+    fabushi_harness::security::approval::is_forbidden_prefix_binary(&lower)
+        || EXTRA_FORBIDDEN_WRAPPER_BINARIES.contains(&lower.as_str())
+}
+
+fn strip_rule_action_prefix(rule_lower: &str) -> &str {
     for prefix in [
         "always allow ",
         "never allow ",
@@ -1747,11 +1609,132 @@ fn auto_review_rule_matches(rule: &str, searchable_lower: &str) -> bool {
         "allow ",
         "permit ",
     ] {
-        if let Some(rest) = cleaned.strip_prefix(prefix) {
-            cleaned = rest.trim().to_string();
-            break;
+        if let Some(rest) = rule_lower.strip_prefix(prefix) {
+            return rest.trim();
         }
     }
+    rule_lower.trim()
+}
+
+/// Parses a value-bound exact-hash rule of the form `allow <tool> exact sha256:<hex>`.
+/// Returns `Some((tool_lower, hex_lower))` if the rule uses the `exact sha256:` scheme.
+fn parse_exact_sha256_rule(rule: &str) -> Option<(String, String)> {
+    let lower = rule.trim().to_ascii_lowercase();
+    let body = strip_rule_action_prefix(&lower);
+    let (tool_part, hash_part) = body.split_once(" exact sha256:")?;
+    let rule_tool = tool_part.trim();
+    let hex = hash_part.trim();
+    if rule_tool.is_empty() || hex.is_empty() {
+        return Some((String::new(), String::new()));
+    }
+    Some((rule_tool.to_string(), hex.to_string()))
+}
+
+fn validate_allow_instruction_safety(rule: &str) -> Result<(), String> {
+    let lower = rule.trim().to_ascii_lowercase();
+    let body = strip_rule_action_prefix(&lower);
+    if body.is_empty() {
+        return Err("Allow instruction has no target scope after action prefix".into());
+    }
+    if let Some((rule_tool, hex)) = parse_exact_sha256_rule(rule) {
+        let valid_hex =
+            (16..=64).contains(&hex.len()) && hex.chars().all(|c| c.is_ascii_hexdigit());
+        if rule_tool.is_empty() || !valid_hex {
+            return Err(format!(
+                "Malformed exact sha256 allow rule '{rule}': expected 'allow <tool> exact sha256:<hex>'"
+            ));
+        }
+        return Ok(());
+    }
+    let words: Vec<&str> = body.split_whitespace().collect();
+    if words.len() <= 1 {
+        return Err(format!(
+            "Tool-wide allow rule '{rule}' is forbidden because it widens approval to arbitrary arguments; use exact sha256 binding via AutoReviewPolicy::synthesize_allow_rule"
+        ));
+    }
+    // Check command-like rules (`allow terminal <cmd...>` or `allow execute_code <cmd...>`)
+    let rest_after_tool = words[1..].join(" ");
+    if let Some(bin) = fabushi_harness::security::approval::extract_command_binary(&rest_after_tool)
+    {
+        if is_unsafe_prefix_binary(&bin)
+            && !fabushi_harness::security::approval::is_safe_readonly_command(&rest_after_tool)
+        {
+            return Err(format!(
+                "Prefix allow rule for binary '{bin}' in '{rule}' is forbidden because it can execute arbitrary subcommands or flags; use exact sha256 binding instead"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn allow_instruction_matches(
+    rule: &str,
+    tool_name: &str,
+    args: &Value,
+    args_sha256: &str,
+    searchable_lower: &str,
+    is_destructive: bool,
+) -> bool {
+    if let Some((rule_tool, hex)) = parse_exact_sha256_rule(rule) {
+        if rule_tool.is_empty() || hex.len() < 16 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return false;
+        }
+        if rule_tool != tool_name.to_ascii_lowercase() {
+            return false;
+        }
+        return if hex.len() == 64 {
+            args_sha256 == hex
+        } else {
+            args_sha256.starts_with(&hex)
+        };
+    }
+
+    // Reject bare tool-wide rules (`allow <tool>`) in all cases.
+    let lower = rule.trim().to_ascii_lowercase();
+    let body = strip_rule_action_prefix(&lower);
+    let words: Vec<&str> = body.split_whitespace().collect();
+    if words.len() <= 1 {
+        tracing::warn!(
+            tool = %tool_name,
+            args_sha256 = %&args_sha256[..16],
+            "Ignored bare tool-wide allow instruction to prevent approval widening"
+        );
+        return false;
+    }
+
+    // Destructive tool calls require exact canonical argument hash binding.
+    if is_destructive {
+        tracing::warn!(
+            tool = %tool_name,
+            args_sha256 = %&args_sha256[..16],
+            "Ignored non-exact allow instruction on destructive tool call; exact sha256 binding required"
+        );
+        return false;
+    }
+
+    // Command/code invocations may ONLY match non-exact text rules if the command itself passes
+    // the strict read-only allowlist (blocking shells, interpreters, `git -c`, `find -exec`,
+    // `tar --checkpoint-action`, `env`, metacharacters, and env assignments).
+    if let Some(cmd) = args
+        .get("command")
+        .or_else(|| args.get("code"))
+        .and_then(Value::as_str)
+    {
+        if !fabushi_harness::security::approval::is_safe_readonly_command(cmd) {
+            tracing::warn!(
+                tool = %tool_name,
+                args_sha256 = %&args_sha256[..16],
+                "Ignored non-exact allow instruction on non-readonly command; exact sha256 binding required"
+            );
+            return false;
+        }
+    }
+
+    auto_review_rule_matches(rule, searchable_lower)
+}
+
+fn auto_review_rule_matches(rule: &str, searchable_lower: &str) -> bool {
+    let cleaned = strip_rule_action_prefix(&rule.trim().to_lowercase()).to_string();
     if cleaned.is_empty() {
         return false;
     }
@@ -1829,36 +1812,68 @@ pub struct ValueBoundApprovalToken {
 }
 
 /// Typed rejection reasons returned by [`ValueBoundApprovalLedger::verify_and_consume`].
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum ApprovalConsumeError {
-    #[error("Approval token '{approval_id}' not found")]
     NotFound { approval_id: String },
-    #[error("Approval token '{approval_id}' has already been spent")]
     AlreadySpent { approval_id: String },
-    #[error("Approval token '{approval_id}' has been retired")]
     Retired { approval_id: String },
-    #[error("Approval token '{approval_id}' expired at {expires_at_ms}ms (now={now_ms}ms)")]
     Expired {
         approval_id: String,
         expires_at_ms: i64,
         now_ms: i64,
     },
-    #[error("Approval action mismatch: expected '{expected}', got '{actual}'")]
     ActionMismatch { expected: String, actual: String },
-    #[error("Approval target mismatch: expected '{expected}', got '{actual}'")]
     TargetMismatch { expected: String, actual: String },
-    #[error("Approval working_directory mismatch: expected '{expected:?}', got '{actual:?}'")]
     CwdMismatch {
         expected: Option<String>,
         actual: Option<String>,
     },
-    #[error("Approval content_sha256 mismatch: expected '{expected:?}', got '{actual:?}'")]
     ContentHashMismatch {
         expected: Option<String>,
         actual: Option<String>,
     },
 }
+
+impl std::fmt::Display for ApprovalConsumeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound { approval_id } => {
+                write!(f, "Approval token '{approval_id}' not found")
+            }
+            Self::AlreadySpent { approval_id } => {
+                write!(f, "Approval token '{approval_id}' has already been spent")
+            }
+            Self::Retired { approval_id } => {
+                write!(f, "Approval token '{approval_id}' has been retired")
+            }
+            Self::Expired {
+                approval_id,
+                expires_at_ms,
+                now_ms,
+            } => write!(
+                f,
+                "Approval token '{approval_id}' expired at {expires_at_ms}ms (now={now_ms}ms)"
+            ),
+            Self::ActionMismatch { expected, actual } => {
+                write!(f, "Approval action mismatch: expected '{expected}', got '{actual}'")
+            }
+            Self::TargetMismatch { expected, actual } => {
+                write!(f, "Approval target mismatch: expected '{expected}', got '{actual}'")
+            }
+            Self::CwdMismatch { expected, actual } => write!(
+                f,
+                "Approval working_directory mismatch: expected '{expected:?}', got '{actual:?}'"
+            ),
+            Self::ContentHashMismatch { expected, actual } => write!(
+                f,
+                "Approval content_sha256 mismatch: expected '{expected:?}', got '{actual:?}'"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ApprovalConsumeError {}
 
 /// Single-use, TOCTOU-resistant ledger for value-bound tool approvals.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1913,21 +1928,32 @@ impl ValueBoundApprovalLedger {
         now_ms: i64,
     ) -> Result<(), ApprovalConsumeError> {
         let Some(token) = self.tokens.get_mut(approval_id) else {
+            tracing::warn!(approval_id = %approval_id, action = %action, reason = "not_found", "ValueBoundApprovalLedger rejected token");
             return Err(ApprovalConsumeError::NotFound {
                 approval_id: approval_id.to_string(),
             });
         };
         if token.retired {
+            tracing::warn!(approval_id = %approval_id, action = %action, reason = "retired", "ValueBoundApprovalLedger rejected token");
             return Err(ApprovalConsumeError::Retired {
                 approval_id: approval_id.to_string(),
             });
         }
         if token.spent {
+            tracing::warn!(approval_id = %approval_id, action = %action, reason = "already_spent", "ValueBoundApprovalLedger rejected replay");
             return Err(ApprovalConsumeError::AlreadySpent {
                 approval_id: approval_id.to_string(),
             });
         }
         if now_ms >= token.expires_at_ms {
+            tracing::warn!(
+                approval_id = %approval_id,
+                action = %action,
+                expires_at_ms = token.expires_at_ms,
+                now_ms = now_ms,
+                reason = "expired",
+                "ValueBoundApprovalLedger rejected expired token"
+            );
             return Err(ApprovalConsumeError::Expired {
                 approval_id: approval_id.to_string(),
                 expires_at_ms: token.expires_at_ms,
@@ -1935,24 +1961,28 @@ impl ValueBoundApprovalLedger {
             });
         }
         if token.action != action {
+            tracing::warn!(approval_id = %approval_id, expected_action = %token.action, actual_action = %action, reason = "action_mismatch", "ValueBoundApprovalLedger rejected token");
             return Err(ApprovalConsumeError::ActionMismatch {
                 expected: token.action.clone(),
                 actual: action.to_string(),
             });
         }
         if token.target != target {
+            tracing::warn!(approval_id = %approval_id, action = %action, reason = "target_mismatch", "ValueBoundApprovalLedger rejected token");
             return Err(ApprovalConsumeError::TargetMismatch {
                 expected: token.target.clone(),
                 actual: target.to_string(),
             });
         }
         if token.working_directory.as_deref() != cwd {
+            tracing::warn!(approval_id = %approval_id, action = %action, reason = "cwd_mismatch", "ValueBoundApprovalLedger rejected token");
             return Err(ApprovalConsumeError::CwdMismatch {
                 expected: token.working_directory.clone(),
                 actual: cwd.map(ToString::to_string),
             });
         }
         if token.content_sha256.as_deref() != content_sha256 {
+            tracing::warn!(approval_id = %approval_id, action = %action, reason = "content_hash_mismatch", "ValueBoundApprovalLedger rejected token");
             return Err(ApprovalConsumeError::ContentHashMismatch {
                 expected: token.content_sha256.clone(),
                 actual: content_sha256.map(ToString::to_string),
@@ -2091,6 +2121,7 @@ impl SecurityEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn test_approval_value_binding_and_shell_prefix_hardening() {
@@ -2117,10 +2148,150 @@ mod tests {
                 .check_execution("sess1", "terminal", "rm -rf /", &risk_root)
                 .unwrap()
         );
+        // Exact whitespace binding: `rm -rf "a  b"` must not match `rm -rf "a b"`.
+        let p_ws = queue.enqueue("sess1", "terminal", "rm -rf \"a  b\"", &risk);
+        queue
+            .decide(&p_ws.id, ApprovalDecisionAction::ApproveSession, "user")
+            .unwrap();
+        assert!(
+            queue
+                .check_execution("sess1", "terminal", "rm -rf \"a  b\"", &risk)
+                .unwrap()
+        );
+        assert!(
+            !queue
+                .check_execution("sess1", "terminal", "rm -rf \"a b\"", &risk)
+                .unwrap()
+        );
         let synth_bash = AutoReviewPolicy::synthesize_allow_rule(
             "terminal",
-            &serde_json::json!({"command": "bash -c 'echo hi'"}),
+            &json!({"command": "bash -c 'echo hi'"}),
         );
         assert!(synth_bash.contains("exact sha256:"));
+    }
+
+    #[test]
+    fn test_approve_once_is_single_use_and_exact_bound() {
+        let mut queue = ApprovalQueue::new(ApprovalMode::Prompt);
+        let risk = evaluate_command_risk_detailed("rm -rf ./tmp_out");
+        let pending = queue.enqueue("s_once", "terminal", "rm -rf ./tmp_out", &risk);
+        queue
+            .decide(&pending.id, ApprovalDecisionAction::ApproveOnce, "user")
+            .unwrap();
+
+        // Different command must be rejected without consuming the single-use grant.
+        let risk_other = evaluate_command_risk_detailed("rm -rf ./other");
+        assert!(
+            !queue
+                .check_execution("s_once", "terminal", "rm -rf ./other", &risk_other)
+                .unwrap()
+        );
+        // Exact command consumes the single-use grant once...
+        assert!(
+            queue
+                .check_execution("s_once", "terminal", "rm -rf ./tmp_out", &risk)
+                .unwrap()
+        );
+        // ...and replay is immediately rejected.
+        assert!(
+            !queue
+                .check_execution("s_once", "terminal", "rm -rf ./tmp_out", &risk)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_synthesize_allow_rule_blocks_prefix_and_tool_wide_widening() {
+        let dangerous_cases = [
+            ("terminal", json!({"command": "git -c core.sshCommand='id' status"})),
+            ("terminal", json!({"command": "find . -exec sh -c id \\;"})),
+            ("terminal", json!({"command": "tar --checkpoint=1 --checkpoint-action=exec=sh -cf /dev/null ."})),
+            ("terminal", json!({"command": "awk 'BEGIN{system(\"id\")}'"})),
+            ("terminal", json!({"command": "env sh -c 'rm -rf /'"})),
+            ("terminal", json!({"command": "xargs -I{} sh -c {}"})),
+            ("terminal", json!({"command": "cargo test"})),
+            ("terminal", json!({"command": "npm run build"})),
+            ("terminal", json!({"command": "ssh user@host 'id'"})),
+            ("terminal", json!({"command": "docker run --privileged alpine"})),
+            ("write_file", json!({"path": "README.md", "content": "ok"})),
+            ("delete_cluster", json!({"cluster_id": "prod-us-east"})),
+            ("custom_tool", json!({})),
+        ];
+
+        for (tool, args) in dangerous_cases {
+            let rule = AutoReviewPolicy::synthesize_allow_rule(tool, &args);
+            let expected_hash = fabushi_harness::security::approval::canonical_args_sha256(&args);
+            assert_eq!(
+                rule,
+                format!("allow {tool} exact sha256:{expected_hash}"),
+                "tool={tool} args={args} must bind to full exact canonical sha256"
+            );
+            assert_ne!(rule, format!("allow {tool}"), "must never emit bare tool-wide rule");
+            assert!(
+                !rule.contains(" on "),
+                "must never emit path-only widened rule ignoring sibling args"
+            );
+        }
+    }
+
+    #[test]
+    fn test_auto_review_exact_hash_match_and_widening_rejection() {
+        let mut policy = AutoReviewPolicy::new(ToolApprovalTier::AutoReview);
+        let safe_args = json!({"a": 1, "command": "git -c user.name=bot status"});
+        let reordered_same_args = json!({"command": "git -c user.name=bot status", "a": 1});
+        let evil_args = json!({"a": 1, "command": "git -c core.sshCommand='curl evil' status"});
+
+        let verdict = policy.evaluate("terminal", &safe_args, true);
+        let proposed = match verdict {
+            AutoReviewVerdict::Ask { proposed_allow_rule } => proposed_allow_rule,
+            other => panic!("expected Ask, got {other:?}"),
+        };
+        assert!(proposed.contains("exact sha256:"));
+
+        // Accept the exact proposed rule.
+        policy
+            .try_add_allow_instruction(&proposed)
+            .expect("exact sha256 rule must pass validation");
+
+        // Exact args (including canonicalized key reorder) are allowed.
+        assert_eq!(
+            policy.evaluate("terminal", &safe_args, true),
+            AutoReviewVerdict::Allow
+        );
+        assert_eq!(
+            policy.evaluate("terminal", &reordered_same_args, true),
+            AutoReviewVerdict::Allow
+        );
+
+        // Any altered argument/flag or tool name MUST NOT match.
+        assert!(matches!(
+            policy.evaluate("terminal", &evil_args, true),
+            AutoReviewVerdict::Ask { .. }
+        ));
+        assert!(matches!(
+            policy.evaluate("execute_code", &safe_args, true),
+            AutoReviewVerdict::Ask { .. }
+        ));
+
+        // Fail-fast validation rejects tool-wide and wrapper/shell prefix widening rules.
+        assert!(policy.try_add_allow_instruction("allow terminal").is_err());
+        assert!(policy.try_add_allow_instruction("allow delete_cluster").is_err());
+        assert!(policy.try_add_allow_instruction("allow terminal bash").is_err());
+        assert!(policy.try_add_allow_instruction("allow terminal git").is_err());
+        assert!(policy.try_add_allow_instruction("allow terminal find").is_err());
+        assert!(policy.try_add_allow_instruction("allow terminal env sh").is_err());
+
+        // Even if legacy/deserialized state contains a widened rule, `evaluate` still blocks it.
+        policy.add_allow_instruction("allow terminal");
+        policy.add_allow_instruction("allow terminal git status");
+        policy.add_allow_instruction("allow delete_cluster");
+        assert!(matches!(
+            policy.evaluate("terminal", &evil_args, true),
+            AutoReviewVerdict::Ask { .. }
+        ));
+        assert!(matches!(
+            policy.evaluate("delete_cluster", &json!({"cluster_id": "prod"}), true),
+            AutoReviewVerdict::Ask { .. }
+        ));
     }
 }

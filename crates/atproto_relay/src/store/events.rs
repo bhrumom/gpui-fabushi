@@ -33,7 +33,7 @@ impl RelayStore {
     where
         F: FnOnce(i64) -> RelayResult<(String, Vec<u8>, Vec<NewJetstreamEventRow>)>,
     {
-        let mut conn = self.conn.lock();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
 
         // Reserve the next monotonic AUTOINCREMENT sequence number before encoding the frame.
@@ -119,7 +119,7 @@ impl RelayStore {
 
     /// Deletes firehose events strictly older than `min_seq`; returns deleted count.
     pub fn prune_sequenced_before(&self, min_seq: i64) -> RelayResult<usize> {
-        let conn = self.conn.lock();
+        let conn = self.lock_conn();
         let deleted = conn.execute(
             "DELETE FROM sequenced_events WHERE seq < ?1",
             params![min_seq],

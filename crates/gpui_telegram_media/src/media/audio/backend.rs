@@ -109,7 +109,7 @@ fn make_temp_wav_path(prefix: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
         "{prefix}_{}_{}.wav",
         std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        crate::unix_now_ns()
     ))
 }
 

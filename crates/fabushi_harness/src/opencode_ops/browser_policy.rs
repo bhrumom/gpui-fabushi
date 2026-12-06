@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Thin workspace/preview/CDP policy adapter delegating URL, DOS-device, loopback, and
-//! DevTools Protocol validation directly to the canonical `browser-policy` crate.
+//! Thin workspace/preview/CDP policy adapter delegating URL, DOS-device, loopback, workspace-root,
+//! bidi-control, and DevTools Protocol validation directly to the canonical `browser-policy` crate.
 
+use super::{lexical_normalize_path, percent_decode};
+use ::browser_policy::WorkspaceRootSafety;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
@@ -179,8 +181,7 @@ impl BrowserPolicy {
         match scheme.as_str() {
             "oc-preview" => self.check_oc_preview(trimmed, &decoded_path),
             "https" => {
-                let host = extract_host(authority);
-                if host.is_empty() {
+                if extract_host(authority).is_empty() {
                     return Err(Refusal::Web("missing_host".to_string()));
                 }
                 Ok(AllowedUrl::Https(trimmed.to_string()))
@@ -201,29 +202,20 @@ impl BrowserPolicy {
 
     fn check_oc_preview(&self, full_url: &str, decoded_path: &str) -> Result<AllowedUrl, Refusal> {
         let norm_root = lexical_normalize_path(&self.workspace_root);
-        if is_broad_workspace_root(&norm_root) {
-            return Err(Refusal::BroadWorkspace);
-        }
-        if let Some(ref home) = self.home_dir {
-            let norm_home = lexical_normalize_path(home);
-            if norm_root == norm_home
-                || matches!(
-                    (fs::canonicalize(&norm_root), fs::canonicalize(&norm_home)),
-                    (Ok(r), Ok(h)) if r == h
-                )
-            {
-                return Err(Refusal::HomeWorkspace);
-            }
-        }
+        let home_str = self
+            .home_dir
+            .as_ref()
+            .map(|h| lexical_normalize_path(h).to_string_lossy().into_owned());
+        check_root_safety(&norm_root, home_str.as_deref(), self.home_dir.as_deref())?;
+
         let rel = decoded_path.trim_start_matches('/');
         let lex_resolved = lexical_normalize_path(&norm_root.join(rel));
         if lex_resolved != norm_root && !lex_resolved.starts_with(&norm_root) {
             return Err(Refusal::Workspace("escape".to_string()));
         }
+
         if let Ok(canon_root) = fs::canonicalize(&norm_root) {
-            if is_broad_workspace_root(&canon_root) {
-                return Err(Refusal::BroadWorkspace);
-            }
+            check_root_safety(&canon_root, home_str.as_deref(), self.home_dir.as_deref())?;
             if lex_resolved.exists() || lex_resolved.symlink_metadata().is_ok() {
                 let canon_target = fs::canonicalize(&lex_resolved)
                     .map_err(|_| Refusal::Workspace("symlink_unresolvable".to_string()))?;
@@ -258,7 +250,7 @@ impl BrowserPolicy {
         ALLOWED_CDP_METHODS.contains(&method)
     }
 
-    /// Validates a CDP command via [`ALLOWED_CDP_METHODS`] and canonical `browser_policy::cdp::check_cdp`.
+    /// Validates a CDP command via [`ALLOWED_CDP_METHODS`] and canonical `browser_policy::check_cdp`.
     pub fn validate_cdp_command(&self, method: &str, params: &Value) -> Result<(), Refusal> {
         if !Self::is_cdp_method_allowed(method) {
             return Err(Refusal::CdpDisallowed(format!(
@@ -280,33 +272,28 @@ pub fn is_cdp_method_allowed(method: &str) -> bool {
     BrowserPolicy::is_cdp_method_allowed(method)
 }
 
-/// Sanitizes an untrusted download filename into a safe single-component filename.
+/// Sanitizes an untrusted download filename into a safe single-component filename,
+/// delegating bidi-control and Windows DOS-device checks to `browser-policy`.
 pub fn sanitize_download_filename(raw_name: &str) -> String {
     let leaf = raw_name.rsplit(['/', '\\']).next().unwrap_or("").trim();
     let mut cleaned: String = leaf
         .chars()
         .filter(|&ch| {
             !ch.is_control()
-                && !matches!(
-                    ch,
-                    '\u{202A}'..='\u{202E}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{200E}'
-                        | '\u{200F}'
-                        | '\u{061C}'
-                )
+                && !::browser_policy::is_bidi_control(ch)
                 && !matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
         })
         .collect();
-    while cleaned.starts_with('.') {
-        cleaned.remove(0);
-    }
-    cleaned = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
-    if cleaned.is_empty() {
+    let trimmed = cleaned
+        .trim_start_matches('.')
+        .trim()
+        .trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
         return "download".to_string();
     }
+    cleaned = trimmed.to_string();
     if detect_dos_device_segment(&cleaned).is_some() {
-        cleaned = format!("_{cleaned}");
+        cleaned.insert(0, '_');
     }
     if cleaned.chars().count() > MAX_DOWNLOAD_FILENAME_CHARS {
         cleaned = cleaned.chars().take(MAX_DOWNLOAD_FILENAME_CHARS).collect();
@@ -316,17 +303,44 @@ pub fn sanitize_download_filename(raw_name: &str) -> String {
 
 /// Detects reserved Windows DOS device names by delegating to `browser_policy::is_windows_device_name`.
 pub fn detect_dos_device_segment(path_str: &str) -> Option<String> {
-    for raw_seg in path_str.replace('\\', "/").split('/') {
-        let seg = raw_seg.trim();
-        if seg.is_empty() {
-            continue;
-        }
-        let stem = seg.split('.').next().unwrap_or("").trim();
-        if ::browser_policy::is_windows_device_name(stem) {
-            return Some(raw_seg.to_string());
+    path_str
+        .split(['/', '\\'])
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
+        .find(|seg| {
+            let stem = seg.split('.').next().unwrap_or("").trim();
+            ::browser_policy::is_windows_device_name(stem)
+        })
+        .map(ToString::to_string)
+}
+
+fn check_root_safety(
+    root: &Path,
+    home_str: Option<&str>,
+    home_path: Option<&Path>,
+) -> Result<(), Refusal> {
+    let root_str = root.to_string_lossy();
+    let trimmed = root_str.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Err(Refusal::BroadWorkspace);
+    }
+    match ::browser_policy::classify_workspace_root(trimmed, home_str) {
+        WorkspaceRootSafety::Home => return Err(Refusal::HomeWorkspace),
+        WorkspaceRootSafety::Broad => return Err(Refusal::BroadWorkspace),
+        WorkspaceRootSafety::Safe | WorkspaceRootSafety::Invalid => {}
+    }
+    if let Some(home) = home_path {
+        let norm_home = lexical_normalize_path(home);
+        if root == norm_home
+            || matches!(
+                (fs::canonicalize(root), fs::canonicalize(&norm_home)),
+                (Ok(r), Ok(h)) if r == h
+            )
+        {
+            return Err(Refusal::HomeWorkspace);
         }
     }
-    None
+    Ok(())
 }
 
 fn extract_host(authority: &str) -> &str {
@@ -336,53 +350,4 @@ fn extract_host(authority: &str) -> &str {
         }
     }
     authority.split(':').next().unwrap_or("")
-}
-
-fn percent_decode(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return None;
-            }
-            let hi = (bytes[i + 1] as char).to_digit(16)?;
-            let lo = (bytes[i + 2] as char).to_digit(16)?;
-            out.push(((hi << 4) | lo) as u8);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn lexical_normalize_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
-}
-
-fn is_broad_workspace_root(path: &Path) -> bool {
-    let trimmed = path.to_string_lossy();
-    let trimmed = trimmed.trim();
-    if trimmed.is_empty() || trimmed == "/" || trimmed == "." || trimmed == "\\" {
-        return true;
-    }
-    let bytes = trimmed.as_bytes();
-    bytes.len() <= 3 && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }

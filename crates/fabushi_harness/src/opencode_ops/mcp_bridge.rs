@@ -156,111 +156,62 @@ impl ReverseMcpBridge {
     /// Returns the full reverse desktop MCP tool catalog (`tools.rune`).
     pub fn tool_specs(&self) -> Vec<ReverseMcpToolSpec> {
         vec![
-            ReverseMcpToolSpec {
-                name: "open_file".to_string(),
-                description: "Open a workspace file in the desktop editor at an optional line/column.".to_string(),
-                requires_browser_grant: false,
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["path"],
-                    "properties": {
-                        "path": { "type": "string" },
-                        "line": { "type": "integer" },
-                        "column": { "type": "integer" }
-                    },
-                    "additionalProperties": false
-                }),
-            },
-            ReverseMcpToolSpec {
-                name: "open_diff".to_string(),
-                description: "Open a unified/split diff view in the desktop Review panel.".to_string(),
-                requires_browser_grant: false,
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["path"],
-                    "properties": {
-                        "path": { "type": "string" },
-                        "before": { "type": "string" },
-                        "after": { "type": "string" },
-                        "title": { "type": "string" }
-                    },
-                    "additionalProperties": false
-                }),
-            },
-            ReverseMcpToolSpec {
-                name: "open_terminal".to_string(),
-                description: "Open or focus an integrated workspace terminal pane.".to_string(),
-                requires_browser_grant: false,
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "cwd": { "type": "string" },
-                        "command": { "type": "string" },
-                        "title": { "type": "string" }
-                    },
-                    "additionalProperties": false
-                }),
-            },
-            ReverseMcpToolSpec {
-                name: "browser_open".to_string(),
-                description: "Open a URL or confined oc-preview:// workspace preview inside the built-in browser (requires BrowserGrant::Held).".to_string(),
-                requires_browser_grant: true,
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["url"],
-                    "properties": { "url": { "type": "string" } },
-                    "additionalProperties": false
-                }),
-            },
-            ReverseMcpToolSpec {
-                name: "browser_navigate".to_string(),
-                description: "Navigate the active confined browser tab to an allowed URL (requires BrowserGrant::Held).".to_string(),
-                requires_browser_grant: true,
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["url"],
-                    "properties": { "url": { "type": "string" } },
-                    "additionalProperties": false
-                }),
-            },
-            ReverseMcpToolSpec {
-                name: "browser_cdp".to_string(),
-                description: "Execute an allow-listed DevTools Protocol command on the confined browser tab (requires BrowserGrant::Held).".to_string(),
-                requires_browser_grant: true,
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["method"],
-                    "properties": {
-                        "method": { "type": "string" },
-                        "params": { "type": "object" }
-                    },
-                    "additionalProperties": false
-                }),
-            },
-            ReverseMcpToolSpec {
-                name: "browser_download".to_string(),
-                description: "Download a confined resource using a sanitized download filename (requires BrowserGrant::Held).".to_string(),
-                requires_browser_grant: true,
-                input_schema: json!({
-                    "type": "object",
-                    "required": ["url", "filename"],
-                    "properties": {
-                        "url": { "type": "string" },
-                        "filename": { "type": "string" }
-                    },
-                    "additionalProperties": false
-                }),
-            },
-            ReverseMcpToolSpec {
-                name: "browser_snapshot".to_string(),
-                description: "Capture an accessibility/DOM snapshot of the confined browser pane (requires BrowserGrant::Held).".to_string(),
-                requires_browser_grant: true,
-                input_schema: json!({
-                    "type": "object",
-                    "properties": { "selector": { "type": "string" } },
-                    "additionalProperties": false
-                }),
-            },
+            tool_spec(
+                "open_file",
+                "Open a workspace file in the desktop editor at an optional line/column.",
+                false,
+                &["path"],
+                json!({ "path": { "type": "string" }, "line": { "type": "integer" }, "column": { "type": "integer" } }),
+            ),
+            tool_spec(
+                "open_diff",
+                "Open a unified/split diff view in the desktop Review panel.",
+                false,
+                &["path"],
+                json!({ "path": { "type": "string" }, "before": { "type": "string" }, "after": { "type": "string" }, "title": { "type": "string" } }),
+            ),
+            tool_spec(
+                "open_terminal",
+                "Open or focus an integrated workspace terminal pane.",
+                false,
+                &[],
+                json!({ "cwd": { "type": "string" }, "command": { "type": "string" }, "title": { "type": "string" } }),
+            ),
+            tool_spec(
+                "browser_open",
+                "Open a URL or confined oc-preview:// workspace preview inside the built-in browser (requires BrowserGrant::Held).",
+                true,
+                &["url"],
+                json!({ "url": { "type": "string" } }),
+            ),
+            tool_spec(
+                "browser_navigate",
+                "Navigate the active confined browser tab to an allowed URL (requires BrowserGrant::Held).",
+                true,
+                &["url"],
+                json!({ "url": { "type": "string" } }),
+            ),
+            tool_spec(
+                "browser_cdp",
+                "Execute an allow-listed DevTools Protocol command on the confined browser tab (requires BrowserGrant::Held).",
+                true,
+                &["method"],
+                json!({ "method": { "type": "string" }, "params": { "type": "object" } }),
+            ),
+            tool_spec(
+                "browser_download",
+                "Download a confined resource using a sanitized download filename (requires BrowserGrant::Held).",
+                true,
+                &["url", "filename"],
+                json!({ "url": { "type": "string" }, "filename": { "type": "string" } }),
+            ),
+            tool_spec(
+                "browser_snapshot",
+                "Capture an accessibility/DOM snapshot of the confined browser pane (requires BrowserGrant::Held).",
+                true,
+                &[],
+                json!({ "selector": { "type": "string" } }),
+            ),
         ]
     }
 
@@ -270,56 +221,31 @@ impl ReverseMcpBridge {
     pub fn invoke(&self, call: McpCall) -> Result<ReverseMcpResult, McpBridgeError> {
         let tool = call.tool.trim().to_string();
         if tool.starts_with("browser_") {
-            let grant = self.current_grant();
-            self.policy.require_grant(&grant)?;
+            self.policy.require_grant(&self.current_grant())?;
         }
+        let args = &call.arguments;
 
         let (action, payload) = match tool.as_str() {
             "open_file" => {
-                let raw_path = required_str(&tool, &call.arguments, "path")?;
-                let resolved = self.resolve_workspace_path(raw_path)?;
-                let line = call
-                    .arguments
-                    .get("line")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u32);
-                let column = call
-                    .arguments
-                    .get("column")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u32);
+                let resolved = self.resolve_workspace_path(required_str(&tool, args, "path")?)?;
+                let line = opt_u32(args, "line");
+                let column = opt_u32(args, "column");
                 (
                     DesktopBridgeAction::OpenFile {
                         path: resolved.clone(),
                         line,
                         column,
                     },
-                    json!({
-                        "opened": true,
-                        "path": resolved.display().to_string(),
-                        "line": line,
-                        "column": column,
-                    }),
+                    json!({ "opened": true, "path": resolved.display().to_string(), "line": line, "column": column }),
                 )
             }
             "open_diff" => {
-                let raw_path = required_str(&tool, &call.arguments, "path")?;
-                let resolved = self.resolve_workspace_path(raw_path)?;
-                let before = call
-                    .arguments
-                    .get("before")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                let after = call
-                    .arguments
-                    .get("after")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                let title = call
-                    .arguments
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
+                let resolved = self.resolve_workspace_path(required_str(&tool, args, "path")?)?;
+                let (before, after, title) = (
+                    opt_str(args, "before"),
+                    opt_str(args, "after"),
+                    opt_str(args, "title"),
+                );
                 (
                     DesktopBridgeAction::OpenDiff {
                         path: resolved.clone(),
@@ -327,112 +253,73 @@ impl ReverseMcpBridge {
                         after,
                         title: title.clone(),
                     },
-                    json!({
-                        "opened": true,
-                        "path": resolved.display().to_string(),
-                        "title": title,
-                    }),
+                    json!({ "opened": true, "path": resolved.display().to_string(), "title": title }),
                 )
             }
             "open_terminal" => {
-                let cwd = match call.arguments.get("cwd").and_then(Value::as_str) {
-                    Some(raw) if !raw.trim().is_empty() => self.resolve_workspace_path(raw)?,
+                let cwd = match args.get("cwd").and_then(Value::as_str).map(str::trim) {
+                    Some(raw) if !raw.is_empty() => self.resolve_workspace_path(raw)?,
                     _ => self.policy.workspace_root.clone(),
                 };
-                let command = call
-                    .arguments
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                let title = call
-                    .arguments
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
+                let (command, title) = (opt_str(args, "command"), opt_str(args, "title"));
                 (
                     DesktopBridgeAction::OpenTerminal {
                         cwd: cwd.clone(),
                         command: command.clone(),
                         title: title.clone(),
                     },
-                    json!({
-                        "opened": true,
-                        "cwd": cwd.display().to_string(),
-                        "command": command,
-                        "title": title,
-                    }),
+                    json!({ "opened": true, "cwd": cwd.display().to_string(), "command": command, "title": title }),
                 )
             }
             "browser_open" | "browser_navigate" => {
-                let url = required_str(&tool, &call.arguments, "url")?;
-                let allowed = self.policy.check_url(url)?;
-                let (verified_url, resolved_preview_path) = match allowed {
-                    AllowedUrl::OcPreview { url, resolved_path } => (url, Some(resolved_path)),
-                    AllowedUrl::Https(url) | AllowedUrl::LoopbackHttp(url) => (url, None),
-                };
+                let (verified_url, resolved_preview_path) =
+                    match self.policy.check_url(required_str(&tool, args, "url")?)? {
+                        AllowedUrl::OcPreview { url, resolved_path } => (url, Some(resolved_path)),
+                        AllowedUrl::Https(url) | AllowedUrl::LoopbackHttp(url) => (url, None),
+                    };
                 (
                     DesktopBridgeAction::BrowserOpen {
                         url: verified_url.clone(),
                         resolved_preview_path: resolved_preview_path.clone(),
                     },
-                    json!({
-                        "navigated": true,
-                        "url": verified_url,
-                        "preview_path": resolved_preview_path.map(|p| p.display().to_string()),
-                    }),
+                    json!({ "navigated": true, "url": verified_url, "preview_path": resolved_preview_path.map(|p| p.display().to_string()) }),
                 )
             }
             "browser_cdp" => {
-                let method = required_str(&tool, &call.arguments, "method")?;
-                let params = call
-                    .arguments
-                    .get("params")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
+                let method = required_str(&tool, args, "method")?;
+                let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
                 self.policy.validate_cdp_command(method, &params)?;
                 (
                     DesktopBridgeAction::BrowserCdp {
                         method: method.to_string(),
                         params: params.clone(),
                     },
-                    json!({
-                        "cdp_allowed": true,
-                        "method": method,
-                        "params": params,
-                    }),
+                    json!({ "cdp_allowed": true, "method": method, "params": params }),
                 )
             }
             "browser_download" => {
-                let url = required_str(&tool, &call.arguments, "url")?;
-                let raw_name = required_str(&tool, &call.arguments, "filename")?;
-                let allowed = self.policy.check_url(url)?;
-                let verified_url = match allowed {
-                    AllowedUrl::OcPreview { url, .. }
-                    | AllowedUrl::Https(url)
-                    | AllowedUrl::LoopbackHttp(url) => url,
-                };
-                let sanitized = BrowserPolicy::sanitize_download_filename(raw_name);
+                let verified_url =
+                    match self.policy.check_url(required_str(&tool, args, "url")?)? {
+                        AllowedUrl::OcPreview { url, .. }
+                        | AllowedUrl::Https(url)
+                        | AllowedUrl::LoopbackHttp(url) => url,
+                    };
+                let sanitized =
+                    BrowserPolicy::sanitize_download_filename(required_str(&tool, args, "filename")?);
                 (
                     DesktopBridgeAction::BrowserDownload {
                         url: verified_url.clone(),
                         sanitized_filename: sanitized.clone(),
                     },
-                    json!({
-                        "downloaded": true,
-                        "url": verified_url,
-                        "filename": sanitized,
-                    }),
+                    json!({ "downloaded": true, "url": verified_url, "filename": sanitized }),
                 )
             }
             "browser_snapshot" => (
                 DesktopBridgeAction::BrowserInteract {
                     tool: tool.clone(),
-                    payload: call.arguments.clone(),
+                    payload: args.clone(),
                 },
-                json!({
-                    "captured": true,
-                    "tool": tool,
-                }),
+                json!({ "captured": true, "tool": tool }),
             ),
             other => return Err(McpBridgeError::UnknownTool(other.to_string())),
         };
@@ -449,7 +336,6 @@ impl ReverseMcpBridge {
             payload,
             executed_at_ms: Utc::now().timestamp_millis(),
         };
-
         if let Ok(mut log) = self.dispatched.write() {
             log.push(result.clone());
         }
@@ -466,7 +352,6 @@ impl ReverseMcpBridge {
                 "dos_device:{trimmed}"
             ))));
         }
-
         let candidate = Path::new(trimmed);
         if candidate
             .components()
@@ -474,13 +359,11 @@ impl ReverseMcpBridge {
         {
             return Err(McpBridgeError::WorkspaceEscape(raw_path.to_string()));
         }
-
         let joined = if candidate.is_absolute() {
             candidate.to_path_buf()
         } else {
             self.policy.workspace_root.join(candidate)
         };
-
         if let Ok(canon_root) = fs::canonicalize(&self.policy.workspace_root) {
             if joined.exists() || joined.symlink_metadata().is_ok() {
                 let canon_target = fs::canonicalize(&joined)
@@ -497,9 +380,36 @@ impl ReverseMcpBridge {
         } else if !joined.starts_with(&self.policy.workspace_root) {
             return Err(McpBridgeError::WorkspaceEscape(raw_path.to_string()));
         }
-
         Ok(joined)
     }
+}
+
+fn tool_spec(
+    name: &str,
+    description: &str,
+    requires_browser_grant: bool,
+    required: &[&str],
+    properties: Value,
+) -> ReverseMcpToolSpec {
+    let input_schema = if required.is_empty() {
+        json!({ "type": "object", "properties": properties, "additionalProperties": false })
+    } else {
+        json!({ "type": "object", "required": required, "properties": properties, "additionalProperties": false })
+    };
+    ReverseMcpToolSpec {
+        name: name.to_string(),
+        description: description.to_string(),
+        requires_browser_grant,
+        input_schema,
+    }
+}
+
+fn opt_str(args: &Value, key: &str) -> Option<String> {
+    args.get(key).and_then(Value::as_str).map(ToString::to_string)
+}
+
+fn opt_u32(args: &Value, key: &str) -> Option<u32> {
+    args.get(key).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok())
 }
 
 fn required_str<'a>(tool: &str, args: &'a Value, key: &str) -> Result<&'a str, McpBridgeError> {

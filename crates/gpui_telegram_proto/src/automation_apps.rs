@@ -5,7 +5,6 @@
 //! `bot_browser::script_app::AutomationScriptApp` manifests.
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 pub const AUTOMATION_APP_SCHEMA_VERSION_V1: u32 = 1;
 

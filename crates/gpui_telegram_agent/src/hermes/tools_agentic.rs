@@ -2804,28 +2804,42 @@ async fn tool_mcp_call(args: Value, ctx: &HermesToolContext) -> HermesToolResult
         resolved
     };
 
-    let mode = ctx
-        .security
-        .read()
-        .map(|s| s.approvals.get_session_mode(&ctx.session_id))
-        .unwrap_or(ApprovalMode::Prompt);
+    let mode = match ctx.security.read() {
+        Ok(s) => s.approvals.get_session_mode(&ctx.session_id),
+        Err(_) => {
+            tracing::error!(
+                session_id = %ctx.session_id,
+                tool = %tool_name,
+                "SecurityEngine RwLock poisoned during mcp_call; failing closed with ApprovalMode::Deny"
+            );
+            ApprovalMode::Deny
+        }
+    };
 
     let (assessed, verdict) = if let Some(shared_dock) = ctx.permission_dock.as_ref() {
         shared_dock.evaluate_auto_review(&def, &call_args)
     } else {
         let fallback_dock = ToolPermissionDock::new();
         let risk = fallback_dock.evaluate_risk(&def, &call_args);
-        let verdict = ctx
-            .security
-            .read()
-            .map(|s| {
+        let verdict = match ctx.security.read() {
+            Ok(s) => {
                 let destructive = matches!(
                     risk,
                     ToolRiskLevel::High | ToolRiskLevel::CriticalDestructive
                 ) || def.requires_approval;
                 s.auto_review.evaluate(tool_name, &call_args, destructive)
-            })
-            .unwrap_or(AutoReviewVerdict::Allow);
+            }
+            Err(_) => {
+                tracing::error!(
+                    session_id = %ctx.session_id,
+                    tool = %tool_name,
+                    "SecurityEngine RwLock poisoned during auto-review evaluation; failing closed"
+                );
+                AutoReviewVerdict::Block {
+                    reason: "SecurityEngine lock poisoned; failing closed".into(),
+                }
+            }
+        };
         (risk, verdict)
     };
 

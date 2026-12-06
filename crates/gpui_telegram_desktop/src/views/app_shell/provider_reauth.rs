@@ -1005,15 +1005,85 @@ fn persist_private_oauth_json(
     path: &Path,
     payload: &serde_json::Value,
 ) -> Result<PathBuf, ReauthError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| ReauthError::Failed(format!("创建凭据目录失败: {e}")))?;
+    use std::io::Write as _;
+
+    let parent = path.parent().ok_or_else(|| {
+        ReauthError::Failed(format!("凭据路径缺少父目录: {}", path.display()))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| {
+                eprintln!(
+                    "[FabushiDesktop][ERROR][provider_reauth] P0: failed to create OAuth credential parent directory path={} error={e}",
+                    parent.display()
+                );
+                ReauthError::Failed(format!("创建凭据目录失败 ({}): {e}", parent.display()))
+            })?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            eprintln!(
+                "[FabushiDesktop][ERROR][provider_reauth] P0: failed to create OAuth credential parent directory path={} error={e}",
+                parent.display()
+            );
+            ReauthError::Failed(format!("创建凭据目录失败 ({}): {e}", parent.display()))
+        })?;
     }
     let body = serde_json::to_string_pretty(payload)
         .map_err(|e| ReauthError::Failed(format!("序列化凭据失败: {e}")))?;
-    std::fs::write(path, body)
-        .map_err(|e| ReauthError::Failed(format!("写入凭据文件失败: {e}")))?;
-    let _ = enforce_owner_only_0600(path);
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("oauth.json");
+    let tmp_path = parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("创建临时凭据文件失败 ({}): {e}", tmp_path.display()))?;
+        file.write_all(body.as_bytes())
+            .map_err(|e| format!("写入凭据内容失败 ({}): {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("落盘凭据文件失败 ({}): {e}", tmp_path.display()))?;
+        drop(file);
+        enforce_owner_only_0600(&tmp_path)
+            .map_err(|e| format!("无法将凭据文件权限设为 0600 ({}): {e}", tmp_path.display()))?;
+        std::fs::rename(&tmp_path, path).map_err(|e| {
+            format!(
+                "原子替换凭据文件失败 ('{}' -> '{}'): {e}",
+                tmp_path.display(),
+                path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        eprintln!(
+            "[FabushiDesktop][ERROR][provider_reauth] P0: failed to persist private OAuth credential file with 0600 permissions path={} error={err}",
+            path.display()
+        );
+        return Err(ReauthError::Failed(err));
+    }
     Ok(path.to_path_buf())
 }
 

@@ -52,15 +52,36 @@ impl UserProviderRegistry {
     ///
     /// Key resolution order:
     /// 1. `FABUSHI_PROVIDER_MASTER_KEY` env var (hashed via SHA-256 to 32 bytes).
-    /// 2. `<data_dir>/provider_vault.key` (created with `0o600` on first boot).
-    /// 3. Ephemeral 256-bit random key for `:memory:` / test stores.
+    /// 2. `<data_dir>/provider_vault.key` (created atomically with `0o600` + `sync_all` on first boot).
+    /// 3. Ephemeral 256-bit CSPRNG key when `data_dir` is `None` (`:memory:` / test stores).
     pub fn new(store: HermesStateStore, data_dir: Option<&Path>) -> Self {
-        let master_key = load_or_create_master_key(data_dir);
+        let master_key = match resolve_or_create_master_key(data_dir) {
+            Ok(key) => key,
+            Err(err) => {
+                tracing::error!(
+                    data_dir = ?data_dir,
+                    error = %err,
+                    "Failed to load/persist provider vault master key; falling back to CSPRNG ephemeral key (persisted user vaults will not decrypt across restarts)"
+                );
+                generate_csprng_key_or_panic()
+            }
+        };
         Self {
             store,
             master_key,
             routers: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Fail-fast constructor that returns `Err` instead of degrading to an ephemeral key when
+    /// `data_dir` is configured but the vault key file is corrupt or unwritable.
+    pub fn try_new(store: HermesStateStore, data_dir: Option<&Path>) -> Result<Self, String> {
+        let master_key = resolve_or_create_master_key(data_dir)?;
+        Ok(Self {
+            store,
+            master_key,
+            routers: RwLock::new(HashMap::new()),
+        })
     }
 
     /// Normalizes a user ID key; returns `None` for blank/whitespace strings.
@@ -120,10 +141,17 @@ impl UserProviderRegistry {
         let Some(uid) = Self::normalize_user_id(user_id) else {
             return;
         };
-        if let Ok(mut guard) = self.routers.write() {
+        {
+            let mut guard = self.routers.write().unwrap_or_else(|e| e.into_inner());
             guard.remove(&uid);
         }
-        let _ = self.store.kv_set(KV_NAMESPACE, &uid, "");
+        if let Err(err) = self.store.kv_delete(KV_NAMESPACE, &uid) {
+            tracing::warn!(
+                user_id = %uid,
+                error = %err,
+                "Failed to delete persisted user provider vault entry during reset_user"
+            );
+        }
     }
 
     fn load_or_seed_router(&self, uid: &str, platform_base: &ProviderRouter) -> ProviderRouter {
@@ -252,59 +280,131 @@ fn seed_from_platform_base(platform_base: &ProviderRouter) -> ProviderRouter {
     router
 }
 
-fn load_or_create_master_key(data_dir: Option<&Path>) -> [u8; 32] {
+fn generate_csprng_key() -> Result<[u8; 32], String> {
+    let mut key = [0u8; 32];
+    getrandom::getrandom(&mut key)
+        .map_err(|e| format!("OS CSPRNG failure generating 256-bit provider vault key: {e}"))?;
+    Ok(key)
+}
+
+fn generate_csprng_key_or_panic() -> [u8; 32] {
+    generate_csprng_key().expect("OS CSPRNG unavailable for provider vault key")
+}
+
+fn resolve_or_create_master_key(data_dir: Option<&Path>) -> Result<[u8; 32], String> {
     if let Ok(env_secret) = std::env::var("FABUSHI_PROVIDER_MASTER_KEY") {
         let trimmed = env_secret.trim();
         if !trimmed.is_empty() {
             let mut hasher = Sha256::new();
             hasher.update(b"fabushi-provider-master-key-env-v1:");
             hasher.update(trimmed.as_bytes());
-            return hasher.finalize().into();
+            return Ok(hasher.finalize().into());
         }
     }
 
     if let Some(dir) = data_dir {
         let key_path = dir.join(VAULT_KEY_FILENAME);
-        if let Ok(raw) = std::fs::read_to_string(&key_path) {
-            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(raw.trim()) {
-                if decoded.len() == 32 {
-                    let mut key = [0u8; 32];
-                    key.copy_from_slice(&decoded);
-                    return key;
-                }
+        if key_path.exists() {
+            let raw = std::fs::read_to_string(&key_path).map_err(|e| {
+                format!(
+                    "Refusing to overwrite unreadable provider vault key '{}': {e}",
+                    key_path.display()
+                )
+            })?;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(raw.trim())
+                .map_err(|e| {
+                    format!(
+                        "Refusing to overwrite corrupt base64 provider vault key '{}': {e}",
+                        key_path.display()
+                    )
+                })?;
+            if decoded.len() != 32 {
+                return Err(format!(
+                    "Refusing to overwrite invalid-length provider vault key '{}' (got {} bytes, expected 32)",
+                    key_path.display(),
+                    decoded.len()
+                ));
             }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&decoded);
+            return Ok(key);
         }
-        let mut key = [0u8; 32];
-        if getrandom::getrandom(&mut key).is_ok() {
-            let _ = std::fs::create_dir_all(dir);
-            let encoded = base64::engine::general_purpose::STANDARD.encode(key);
-            if write_secret_file(&key_path, &encoded).is_ok() {
-                return key;
-            }
-        }
+
+        let key = generate_csprng_key()?;
+        std::fs::create_dir_all(dir).map_err(|e| {
+            format!(
+                "Failed to create provider vault directory '{}': {e}",
+                dir.display()
+            )
+        })?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(key);
+        write_secret_file_atomic(&key_path, &encoded).map_err(|e| {
+            format!(
+                "Failed to atomically persist provider vault key '{}': {e}",
+                key_path.display()
+            )
+        })?;
+        return Ok(key);
     }
 
-    let mut ephemeral = [0u8; 32];
-    let _ = getrandom::getrandom(&mut ephemeral);
-    ephemeral
+    generate_csprng_key()
 }
 
-fn write_secret_file(path: &Path, content: &str) -> std::io::Result<()> {
+fn write_secret_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_path = parent.join(format!(
+        ".{}.{}.tmp",
+        VAULT_KEY_FILENAME,
+        uuid::Uuid::new_v4().simple()
+    ));
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let mut f = std::fs::OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
             .mode(0o600)
-            .open(path)?;
+            .open(&tmp_path)?;
         f.write_all(content.as_bytes())?;
-        Ok(())
+        f.sync_all()?;
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(path, content)
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_try_new_refuses_to_overwrite_corrupt_vault_key_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let key_path = tmp.path().join(VAULT_KEY_FILENAME);
+        std::fs::write(&key_path, "!!!corrupt-not-base64!!!").unwrap();
+
+        let store = HermesStateStore::open_in_memory().unwrap();
+        let err = UserProviderRegistry::try_new(store, Some(tmp.path()))
+            .err()
+            .expect("corrupt vault key must fail closed");
+        assert!(err.contains("Refusing to overwrite corrupt"));
+        // Original corrupt file must stay untouched (not silently clobbered).
+        assert_eq!(
+            std::fs::read_to_string(&key_path).unwrap(),
+            "!!!corrupt-not-base64!!!"
+        );
     }
 }

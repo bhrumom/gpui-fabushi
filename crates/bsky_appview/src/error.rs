@@ -1,9 +1,10 @@
 //! Structured error types and ATProto XRPC JSON error responses for `bsky_appview`.
 
+use std::fmt;
+
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use thiserror::Error;
 
 use atproto_core::lexicon::XrpcErrorBody;
 
@@ -11,44 +12,30 @@ use atproto_core::lexicon::XrpcErrorBody;
 pub type AppViewResult<T> = Result<T, AppViewError>;
 
 /// Domain and protocol errors surfaced by `bsky_appview`.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum AppViewError {
-    #[error("InvalidRequest: {0}")]
     InvalidRequest(String),
-
-    #[error("BadQueryString: {0}")]
     BadQueryString(String),
-
-    #[error("ActorNotFound: {0}")]
     ActorNotFound(String),
-
-    #[error("UnknownFeed: {0}")]
     UnknownFeed(String),
-
-    #[error("UnknownList: {0}")]
     UnknownList(String),
-
-    #[error("NotFound: {0}")]
     NotFound(String),
-
-    #[error("AuthRequired: {0}")]
     AuthRequired(String),
-
-    #[error("InvalidToken: {0}")]
     InvalidToken(String),
-
-    #[error("ExpiredToken: {0}")]
     ExpiredToken(String),
-
-    #[error("Forbidden: {0}")]
     Forbidden(String),
-
-    #[error("MethodNotImplemented: {0}")]
     MethodNotImplemented(String),
-
-    #[error("InternalServerError: {0}")]
     Internal(String),
 }
+
+impl fmt::Display for AppViewError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (_, code) = self.status_and_code();
+        write!(f, "{code}: {}", self.detail())
+    }
+}
+
+impl std::error::Error for AppViewError {}
 
 impl AppViewError {
     /// Returns the HTTP status code and canonical ATProto PascalCase error code.

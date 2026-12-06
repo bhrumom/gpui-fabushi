@@ -309,7 +309,7 @@ impl PdsStore {
         Ok(())
     }
 
-    /// Deletes an account and cascades deletion across sessions, repo data, and blobs.
+    /// Deletes an account and cascades deletion across sessions, repo data, and blobs atomically.
     pub fn delete_account(&self, did: &Did) -> PdsResult<bool> {
         let disk_paths: Vec<String> = {
             let conn = self.lock_conn();
@@ -323,15 +323,27 @@ impl PdsStore {
         };
         let deleted = {
             let conn = self.lock_conn();
-            let _ = conn.execute("DELETE FROM sessions WHERE did = ?1", params![did.as_str()]);
-            let _ = conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM sessions WHERE did = ?1", params![did.as_str()])?;
+            tx.execute(
                 "DELETE FROM app_passwords WHERE did = ?1",
                 params![did.as_str()],
-            );
-            conn.execute("DELETE FROM accounts WHERE did = ?1", params![did.as_str()])?
+            )?;
+            let count = tx.execute("DELETE FROM accounts WHERE did = ?1", params![did.as_str()])?;
+            tx.commit()?;
+            count
         };
         for path in disk_paths {
-            let _ = std::fs::remove_file(path);
+            if let Err(err) = std::fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    did = %did,
+                    blob_path = %path,
+                    error = %err,
+                    "failed to remove blob file during account deletion"
+                );
+            }
         }
         Ok(deleted > 0)
     }

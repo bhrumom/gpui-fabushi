@@ -178,10 +178,24 @@ impl Drop for RemoteSpeakerMuteGuard {
     }
 }
 
+pub trait AudioBackend: Send + Sync {
+    fn set_mic_passthrough(&self, enabled: bool) -> EngineResult<()>;
+}
+
+#[derive(Debug, Default)]
+pub struct DefaultAudioBackend;
+
+impl AudioBackend for DefaultAudioBackend {
+    fn set_mic_passthrough(&self, _enabled: bool) -> EngineResult<()> {
+        Ok(())
+    }
+}
+
 pub struct AudioPipeline {
     remote_speaker_muted: Arc<AtomicBool>,
     mic_passthrough: AtomicBool,
     capture_queue: Mutex<VecDeque<AudioPcmFrame>>,
+    backend: Arc<dyn AudioBackend>,
 }
 
 impl Default for AudioPipeline {
@@ -192,10 +206,15 @@ impl Default for AudioPipeline {
 
 impl AudioPipeline {
     pub fn new() -> Self {
+        Self::with_backend(Arc::new(DefaultAudioBackend))
+    }
+
+    pub fn with_backend(backend: Arc<dyn AudioBackend>) -> Self {
         Self {
             remote_speaker_muted: Arc::new(AtomicBool::new(false)),
             mic_passthrough: AtomicBool::new(false),
             capture_queue: Mutex::new(VecDeque::with_capacity(64)),
+            backend,
         }
     }
 
@@ -222,6 +241,7 @@ impl AudioPipeline {
     }
 
     pub fn set_mic_passthrough(&self, enabled: bool) -> EngineResult<()> {
+        self.backend.set_mic_passthrough(enabled)?;
         self.mic_passthrough.store(enabled, Ordering::SeqCst);
         Ok(())
     }

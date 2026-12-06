@@ -5,9 +5,8 @@ use super::device_source::{
     MediaDeviceSource,
 };
 use super::frames::AudioFrame;
-use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MockAudioMode {
@@ -193,7 +192,10 @@ impl MediaDeviceSource for MockAudioSource {
                 seq += 1;
 
                 if !stop.load(Ordering::Acquire) && !paused.load(Ordering::Acquire) {
-                    let cb_opt = cb_arc.lock().clone();
+                    let cb_opt = cb_arc
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     if let Some(cb) = cb_opt {
                         cb(frame);
                     }
@@ -237,7 +239,7 @@ impl MediaDeviceSource for MockAudioSource {
     }
 
     fn set_audio_callback(&mut self, cb: AudioFrameCallback) -> Result<(), MediaCaptureError> {
-        *self.callback.lock() = Some(cb);
+        *self.callback.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
         Ok(())
     }
 }

@@ -1,11 +1,10 @@
 //! Global monotonic Relay sequencer, Jetstream event publisher, and 3-phase `RelayFirehoseOutbox`.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use parking_lot::Mutex;
 use tokio::sync::broadcast;
 
 use atproto_core::lexicon::com_atproto::sync::{
@@ -133,7 +132,7 @@ impl RelaySequencer {
     where
         F: FnOnce(i64, &mut dyn FnMut() -> i64) -> RelayResult<(SubscribeReposMessage, Vec<JetstreamEvent>)>,
     {
-        let _guard = self.emit_lock.lock();
+        let _guard = self.emit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let event_time_us = self.next_time_us();
         let mut built_message: Option<SubscribeReposMessage> = None;
         let mut built_jetstream: Vec<(JetstreamEvent, String)> = Vec::new();

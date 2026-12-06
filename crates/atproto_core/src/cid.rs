@@ -2,14 +2,13 @@
 
 use std::fmt;
 use std::str::FromStr;
-use std::sync::LazyLock;
 
-use data_encoding::{Encoding, Specification};
 use serde::de::{self, MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
+use crate::encoding::{base32_lower_nopad_decode, base32_lower_nopad_encode};
 use crate::error::{AtprotoError, Result};
 
 /// Internal serde newtype sentinel used by `DrislSerializer` / `DrislDeserializer` to encode CIDs as CBOR Tag 42.
@@ -24,14 +23,6 @@ pub const CID_V1_STR_LEN: usize = 59;
 const CID_VERSION_1: u8 = 0x01;
 const MULTIHASH_SHA2_256: u8 = 0x12;
 const SHA2_256_LEN: u8 = 0x20;
-
-static BASE32_LOWER_NOPAD: LazyLock<Encoding> = LazyLock::new(|| {
-    let mut spec = Specification::new();
-    spec.symbols.push_str("abcdefghijklmnopqrstuvwxyz234567");
-    spec.padding = None;
-    spec.check_trailing_bits = true;
-    spec.encoding().expect("valid base32lower specification")
-});
 
 /// Blessed ATProto / DASL CIDv1 multicodec identifiers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -156,7 +147,7 @@ impl CidV1 {
 impl fmt::Display for CidV1 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let raw = self.to_bytes();
-        let encoded = BASE32_LOWER_NOPAD.encode(&raw);
+        let encoded = base32_lower_nopad_encode(&raw);
         write!(f, "b{encoded}")
     }
 }
@@ -182,8 +173,7 @@ impl FromStr for CidV1 {
                 "blessed CIDv1 string must use multibase 'b' (base32lower)".to_owned(),
             ));
         };
-        let raw = BASE32_LOWER_NOPAD
-            .decode(b32.as_bytes())
+        let raw = base32_lower_nopad_decode(b32.as_bytes())
             .map_err(|e| AtprotoError::Cid(format!("invalid base32lower CIDv1: {e}")))?;
         Self::from_bytes(&raw)
     }

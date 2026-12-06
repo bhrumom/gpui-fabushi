@@ -5,16 +5,15 @@ use std::collections::BTreeMap;
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
-use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
-use data_encoding::BASE32_NOPAD;
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use atproto_core::cbor::{DrislValue, to_drisl_cbor};
 use atproto_core::crypto::{KeyCurve, SigningKey};
+use atproto_core::encoding::{base32_lower_nopad_encode, base64_url_nopad_encode, hex_decode};
 use atproto_core::syntax::{Did, DidDocument, Handle, ServiceEndpoint, VerificationMethod};
 
 use crate::config::PdsConfig;
@@ -183,7 +182,7 @@ pub fn generate_plc_did(
 ) -> PdsResult<Did> {
     let signing_did_key = signing_key.verifying_key().to_did_key();
     let rotation_did_key = if let Some(hex_str) = rotation_key_hex {
-        let raw = hex::decode(hex_str)
+        let raw = hex_decode(hex_str)
             .map_err(|e| PdsError::InvalidRequest(format!("invalid rotation key hex: {e}")))?;
         let rot = SigningKey::from_bytes(KeyCurve::K256, &raw)?;
         rot.verifying_key().to_did_key()
@@ -228,12 +227,12 @@ pub fn generate_plc_did(
 
     let unsigned = to_drisl_cbor(&DrislValue::Map(op.clone()))?;
     let sig = signing_key.sign(&unsigned);
-    let sig_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig);
+    let sig_b64 = base64_url_nopad_encode(&sig);
     op.insert("sig".to_owned(), DrislValue::String(sig_b64));
 
     let signed_cbor = to_drisl_cbor(&DrislValue::Map(op))?;
     let digest = Sha256::digest(&signed_cbor);
-    let encoded = BASE32_NOPAD.encode(&digest).to_ascii_lowercase();
+    let encoded = base32_lower_nopad_encode(&digest);
     let did = Did::parse(&format!("did:plc:{}", &encoded[..24]))?;
     Ok(did)
 }

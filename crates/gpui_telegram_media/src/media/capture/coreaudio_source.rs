@@ -5,12 +5,13 @@ use super::device_source::{
     MediaDeviceSource,
 };
 use super::frames::AudioFrame;
-use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 struct CaptureShared {
+    #[cfg(target_os = "macos")]
     sample_rate: u32,
+    #[cfg(target_os = "macos")]
     channels: u16,
     callback: Arc<Mutex<Option<AudioFrameCallback>>>,
     seq_counter: AtomicU64,
@@ -58,7 +59,11 @@ mod macos_capture_aq {
             }
             let seq = shared.seq_counter.fetch_add(1, Ordering::Relaxed);
             let frame = AudioFrame::new(samples, shared.sample_rate, shared.channels, seq);
-            let cb_opt = shared.callback.lock().clone();
+            let cb_opt = shared
+                .callback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             if let Some(cb) = cb_opt {
                 cb(frame);
             }
@@ -181,7 +186,9 @@ impl CoreAudioCaptureSource {
             sample_rate: rate,
             channels: ch,
             shared: Arc::new(CaptureShared {
+                #[cfg(target_os = "macos")]
                 sample_rate: rate,
+                #[cfg(target_os = "macos")]
                 channels: ch,
                 callback: Arc::new(Mutex::new(None)),
                 seq_counter: AtomicU64::new(0),
@@ -232,7 +239,12 @@ impl CoreAudioCaptureSource {
         let seq = self.shared.seq_counter.fetch_add(1, Ordering::Relaxed);
         let frame = AudioFrame::new(samples.to_vec(), self.sample_rate, self.channels, seq);
 
-        let cb_opt = self.shared.callback.lock().clone();
+        let cb_opt = self
+            .shared
+            .callback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(cb) = cb_opt {
             cb(frame);
         }
@@ -357,7 +369,11 @@ impl MediaDeviceSource for CoreAudioCaptureSource {
     }
 
     fn set_audio_callback(&mut self, cb: AudioFrameCallback) -> Result<(), MediaCaptureError> {
-        *self.shared.callback.lock() = Some(cb);
+        *self
+            .shared
+            .callback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(cb);
         Ok(())
     }
 }

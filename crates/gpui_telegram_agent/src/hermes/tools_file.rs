@@ -68,7 +68,13 @@ pub(crate) fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), Strin
         )
     })?;
     if let Some(perms) = existing_perms {
-        let _ = fs::set_permissions(tmp.path(), perms);
+        if let Err(e) = fs::set_permissions(tmp.path(), perms) {
+            tracing::warn!(
+                path = %target.display(),
+                error = %e,
+                "Failed to restore original permissions on atomic write temp file"
+            );
+        }
     }
     tmp.persist(target).map_err(|e| {
         format!(
@@ -136,8 +142,8 @@ impl FileCheckpointManager {
         path: &Path,
     ) -> Result<Option<Vec<u8>>, String> {
         let turns = self.checkpoints.entry(session_id.to_string()).or_default();
-        let turn_cp = match turns.iter_mut().find(|t| t.turn_index == turn_index) {
-            Some(cp) => cp,
+        let turn_pos = match turns.iter().position(|t| t.turn_index == turn_index) {
+            Some(pos) => pos,
             None => {
                 turns.push(TurnCheckpoint {
                     session_id: session_id.to_string(),
@@ -145,9 +151,10 @@ impl FileCheckpointManager {
                     entries: Vec::new(),
                     created_at: Utc::now(),
                 });
-                turns.last_mut().expect("just pushed")
+                turns.len() - 1
             }
         };
+        let turn_cp = &mut turns[turn_pos];
 
         if let Some(existing) = turn_cp.entries.iter().find(|e| e.path == path) {
             return Ok(existing.original_bytes.clone());
@@ -203,7 +210,14 @@ impl FileCheckpointManager {
         for entry in turn_cp.entries.into_iter().rev() {
             if entry.existed_before {
                 if let Some(parent) = entry.path.parent() {
-                    let _ = fs::create_dir_all(parent);
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            format!(
+                                "Failed to recreate parent directory '{}' during rollback: {e}",
+                                parent.display()
+                            )
+                        })?;
+                    }
                 }
                 let bytes = entry.original_bytes.unwrap_or_default();
                 fs::write(&entry.path, &bytes)
@@ -755,30 +769,8 @@ pub fn apply_fuzzy_search_replace(
         return Err("Patch target block not found in file".into());
     }
 
-    type LineNormFn = fn(&str) -> String;
-    let passes: [(&str, LineNormFn); 3] = [
-        ("line_trimmed", |s: &str| s.trim().to_string()),
-        ("whitespace_normalized", normalize_ws_line),
-        ("unicode_normalized", |s: &str| {
-            normalize_unicode_line(&normalize_ws_line(s))
-        }),
-    ];
-
-    for (strat_name, norm_fn) in passes {
-        let norm_search: Vec<String> = search_lines.iter().map(|l| norm_fn(l)).collect();
-        let norm_content: Vec<String> = content_lines.iter().map(|l| norm_fn(l)).collect();
-        let mut match_starts = Vec::new();
-        let window = norm_search.len();
-
-        let mut i = 0;
-        while i + window <= norm_content.len() {
-            if norm_content[i..i + window] == norm_search[..] {
-                match_starts.push(i);
-                i += window;
-            } else {
-                i += 1;
-            }
-        }
+    for (strat_name, pass) in FuzzyPass::ALL {
+        let match_starts = find_non_overlapping_fuzzy_matches(&content_lines, &search_lines, pass);
 
         if match_starts.len() > 1 && !replace_all {
             return Err(format!(
@@ -790,6 +782,7 @@ pub fn apply_fuzzy_search_replace(
         if !match_starts.is_empty() {
             let replace_lines: Vec<&str> = replace.lines().collect();
             let mut result_lines: Vec<String> = Vec::with_capacity(content_lines.len());
+            let window = search_lines.len();
             let mut cur = 0;
             for start in match_starts {
                 while cur < start {
@@ -834,20 +827,402 @@ pub fn apply_fuzzy_search_replace(
     Err("Patch search block did not match any region in the target file (even after fuzzy whitespace/unicode passes)".into())
 }
 
-fn normalize_ws_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+#[derive(Clone, Copy)]
+enum FuzzyPass {
+    LineTrimmed,
+    WhitespaceNormalized,
+    UnicodeNormalized,
 }
 
-fn normalize_unicode_line(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
-            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
-            '\u{2013}' | '\u{2014}' | '\u{2212}' => '-',
-            '\u{00A0}' => ' ',
-            _ => c,
+impl FuzzyPass {
+    const ALL: [(&'static str, Self); 3] = [
+        ("line_trimmed", Self::LineTrimmed),
+        ("whitespace_normalized", Self::WhitespaceNormalized),
+        ("unicode_normalized", Self::UnicodeNormalized),
+    ];
+}
+
+#[inline]
+fn map_unicode_punct(c: char) -> char {
+    match c {
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+        '\u{2013}' | '\u{2014}' | '\u{2212}' => '-',
+        '\u{00A0}' => ' ',
+        _ => c,
+    }
+}
+
+#[inline]
+fn fnv1a_update_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    const FNV_PRIME: u64 = 0x100000001b3;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+/// Computes a streaming 64-bit FNV-1a hash of the normalized line with zero heap allocations.
+fn hash_normalized_line(line: &str, pass: FuzzyPass) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    let mut h = FNV_OFFSET;
+    match pass {
+        FuzzyPass::LineTrimmed => fnv1a_update_bytes(h, line.trim().as_bytes()),
+        FuzzyPass::WhitespaceNormalized => {
+            let mut first = true;
+            for tok in line.split_whitespace() {
+                if !first {
+                    h = fnv1a_update_bytes(h, b" ");
+                }
+                first = false;
+                h = fnv1a_update_bytes(h, tok.as_bytes());
+            }
+            h
+        }
+        FuzzyPass::UnicodeNormalized => {
+            let mut first = true;
+            let mut buf = [0u8; 4];
+            for tok in line.split_whitespace() {
+                if !first {
+                    h = fnv1a_update_bytes(h, b" ");
+                }
+                first = false;
+                for ch in tok.chars() {
+                    let encoded = map_unicode_punct(ch).encode_utf8(&mut buf);
+                    h = fnv1a_update_bytes(h, encoded.as_bytes());
+                }
+            }
+            h
+        }
+    }
+}
+
+/// Zero-allocation exact line equality under `pass` normalization.
+fn lines_equal_normalized(a: &str, b: &str, pass: FuzzyPass) -> bool {
+    match pass {
+        FuzzyPass::LineTrimmed => a.trim() == b.trim(),
+        FuzzyPass::WhitespaceNormalized => a.split_whitespace().eq(b.split_whitespace()),
+        FuzzyPass::UnicodeNormalized => {
+            let mut it_a = a.split_whitespace();
+            let mut it_b = b.split_whitespace();
+            loop {
+                match (it_a.next(), it_b.next()) {
+                    (None, None) => return true,
+                    (Some(ta), Some(tb)) => {
+                        if !ta
+                            .chars()
+                            .map(map_unicode_punct)
+                            .eq(tb.chars().map(map_unicode_punct))
+                        {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+}
+
+/// Builds the Knuth-Morris-Pratt longest-proper-prefix-suffix (`lps`) table in `O(M)`.
+fn build_kmp_lps(pattern: &[u64]) -> Vec<usize> {
+    let m = pattern.len();
+    let mut lps = vec![0usize; m];
+    let mut len = 0usize;
+    let mut i = 1usize;
+    while i < m {
+        if pattern[i] == pattern[len] {
+            len += 1;
+            lps[i] = len;
+            i += 1;
+        } else if len != 0 {
+            len = lps[len - 1];
+        } else {
+            lps[i] = 0;
+            i += 1;
+        }
+    }
+    lps
+}
+
+/// Builds the Knuth-Morris-Pratt longest-proper-prefix-suffix (`lps`) table for `&str` slices in `O(M)`.
+fn build_kmp_lps_str(pattern: &[&str]) -> Vec<usize> {
+    let m = pattern.len();
+    let mut lps = vec![0usize; m];
+    let mut len = 0usize;
+    let mut i = 1usize;
+    while i < m {
+        if pattern[i] == pattern[len] {
+            len += 1;
+            lps[i] = len;
+            i += 1;
+        } else if len != 0 {
+            len = lps[len - 1];
+        } else {
+            lps[i] = 0;
+            i += 1;
+        }
+    }
+    lps
+}
+
+/// Finds all non-overlapping fuzzy line-block matches in strict `O(N + M)` worst-case time:
+/// - Picks the rarest, longest anchor line in `search_lines` (`O(M)`), scanning only anchor
+///   positions with O(1) length/slice pre-filtering.
+/// - Enforces a strict comparison budget (`2 * content_lines.len()`): if an adversarial input
+///   triggers repeated anchor collisions, switches automatically to KMP for guaranteed `O(N + M)`
+///   worst-case time with zero heap allocations on non-matching lines.
+fn find_non_overlapping_fuzzy_matches(
+    content_lines: &[&str],
+    search_lines: &[&str],
+    pass: FuzzyPass,
+) -> Vec<usize> {
+    let window = search_lines.len();
+    let n = content_lines.len();
+    if window == 0 || window > n {
+        return Vec::new();
+    }
+
+    if matches!(pass, FuzzyPass::LineTrimmed) {
+        return find_line_trimmed_anchor_kmp(content_lines, search_lines);
+    }
+
+    let search_hashes: Vec<u64> = search_lines
+        .iter()
+        .map(|l| hash_normalized_line(l, pass))
+        .collect();
+    let mut freq: HashMap<u64, usize> = HashMap::with_capacity(window);
+    for &h in &search_hashes {
+        *freq.entry(h).or_insert(0) += 1;
+    }
+    let anchor_idx = (0..window)
+        .min_by(|&a, &b| {
+            freq[&search_hashes[a]]
+                .cmp(&freq[&search_hashes[b]])
+                .then_with(|| search_lines[b].len().cmp(&search_lines[a].len()))
+                .then_with(|| b.cmp(&a))
         })
-        .collect()
+        .unwrap_or(0);
+    let anchor_line = search_lines[anchor_idx];
+    let anchor_first_tok = anchor_line.split_whitespace().next();
+    let budget = n.saturating_mul(2).max(window.saturating_mul(2));
+
+    let mut match_starts = Vec::new();
+    let mut next_min_start = 0usize;
+    let mut verifications = 0usize;
+    let max_pos = n - window + anchor_idx;
+    let mut pos = anchor_idx;
+
+    while pos <= max_pos {
+        let candidate_line = content_lines[pos];
+        let first_ok = match (pass, anchor_first_tok) {
+            (FuzzyPass::WhitespaceNormalized, Some(at)) => {
+                candidate_line.split_whitespace().next() == Some(at)
+            }
+            (FuzzyPass::WhitespaceNormalized, None) => candidate_line.split_whitespace().next().is_none(),
+            _ => true,
+        };
+        if first_ok && lines_equal_normalized(candidate_line, anchor_line, pass) {
+            let start = pos - anchor_idx;
+            if start >= next_min_start {
+                let mut all_ok = true;
+                for k in 0..window {
+                    if k == anchor_idx {
+                        continue;
+                    }
+                    verifications += 1;
+                    if !lines_equal_normalized(content_lines[start + k], search_lines[k], pass) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    match_starts.push(start);
+                    next_min_start = start + window;
+                    pos = next_min_start + anchor_idx;
+                    continue;
+                }
+                if verifications > budget {
+                    find_kmp_hashed_from(
+                        content_lines,
+                        search_lines,
+                        &search_hashes,
+                        pass,
+                        next_min_start,
+                        &mut match_starts,
+                    );
+                    return match_starts;
+                }
+            }
+        }
+        pos += 1;
+    }
+
+    match_starts
+}
+
+/// Fast ASCII-boundary trim (semantically identical to `str::trim()`, falling back to full
+/// Unicode `str::trim()` only when a leading or trailing byte is non-ASCII `>= 0x80`).
+#[inline]
+fn trim_fast(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    while start < end && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let slice = &s[start..end];
+    if !slice.is_empty()
+        && (slice.as_bytes()[0] >= 0x80 || slice.as_bytes()[slice.len() - 1] >= 0x80)
+    {
+        slice.trim()
+    } else {
+        slice
+    }
+}
+
+fn find_line_trimmed_anchor_kmp(content_lines: &[&str], search_lines: &[&str]) -> Vec<usize> {
+    let window = search_lines.len();
+    let n = content_lines.len();
+    let search_trimmed: Vec<&str> = search_lines.iter().map(|l| trim_fast(l)).collect();
+
+    // Select the rarest, longest line in `search_trimmed` in O(M log M) without SipHash overhead.
+    let mut sorted: Vec<(&str, usize)> = search_trimmed
+        .iter()
+        .enumerate()
+        .map(|(idx, &line)| (line, idx))
+        .collect();
+    sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+    let mut best_freq = usize::MAX;
+    let mut best_len = 0usize;
+    let mut anchor_idx = window - 1;
+    let mut run_start = 0usize;
+    while run_start < sorted.len() {
+        let line = sorted[run_start].0;
+        let mut last_idx = sorted[run_start].1;
+        let mut run_end = run_start + 1;
+        while run_end < sorted.len() && sorted[run_end].0 == line {
+            if sorted[run_end].1 > last_idx {
+                last_idx = sorted[run_end].1;
+            }
+            run_end += 1;
+        }
+        let freq = run_end - run_start;
+        if freq < best_freq
+            || (freq == best_freq && line.len() > best_len)
+            || (freq == best_freq && line.len() == best_len && last_idx > anchor_idx)
+        {
+            best_freq = freq;
+            best_len = line.len();
+            anchor_idx = last_idx;
+        }
+        run_start = run_end;
+    }
+
+    let anchor = search_trimmed[anchor_idx];
+    let anchor_len = anchor.len();
+    let budget = n.saturating_mul(2).max(window.saturating_mul(2));
+
+    let mut match_starts = Vec::new();
+    let mut next_min_start = 0usize;
+    let mut verifications = 0usize;
+    let max_pos = n - window + anchor_idx;
+    let mut pos = anchor_idx;
+
+    while pos <= max_pos {
+        let raw = content_lines[pos];
+        if raw.len() >= anchor_len {
+            let trimmed = trim_fast(raw);
+            if trimmed.len() == anchor_len && trimmed == anchor {
+                let start = pos - anchor_idx;
+                if start >= next_min_start {
+                    let mut all_ok = true;
+                    for k in 0..window {
+                        if k == anchor_idx {
+                            continue;
+                        }
+                        verifications += 1;
+                        let c = trim_fast(content_lines[start + k]);
+                        let s = search_trimmed[k];
+                        if c.len() != s.len() || c != s {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok {
+                        match_starts.push(start);
+                        next_min_start = start + window;
+                        pos = next_min_start + anchor_idx;
+                        continue;
+                    }
+                    if verifications > budget {
+                        let lps = build_kmp_lps_str(&search_trimmed);
+                        let mut matched = 0usize;
+                        let mut idx = next_min_start;
+                        while idx < n {
+                            let line = trim_fast(content_lines[idx]);
+                            while matched > 0 && line != search_trimmed[matched] {
+                                matched = lps[matched - 1];
+                            }
+                            if line == search_trimmed[matched] {
+                                matched += 1;
+                                if matched == window {
+                                    match_starts.push(idx + 1 - window);
+                                    matched = 0;
+                                }
+                            }
+                            idx += 1;
+                        }
+                        return match_starts;
+                    }
+                }
+            }
+        }
+        pos += 1;
+    }
+
+    match_starts
+}
+
+fn find_kmp_hashed_from(
+    content_lines: &[&str],
+    search_lines: &[&str],
+    search_hashes: &[u64],
+    pass: FuzzyPass,
+    start_idx: usize,
+    match_starts: &mut Vec<usize>,
+) {
+    let window = search_lines.len();
+    let lps = build_kmp_lps(search_hashes);
+    let mut matched = 0usize;
+    let mut idx = start_idx;
+    while idx < content_lines.len() {
+        let line_hash = hash_normalized_line(content_lines[idx], pass);
+        while matched > 0 && line_hash != search_hashes[matched] {
+            matched = lps[matched - 1];
+        }
+        if line_hash == search_hashes[matched] {
+            matched += 1;
+            if matched == window {
+                let start = idx + 1 - window;
+                let exact_ok = (0..window).all(|k| {
+                    lines_equal_normalized(content_lines[start + k], search_lines[k], pass)
+                });
+                if exact_ok {
+                    match_starts.push(start);
+                    matched = 0;
+                } else {
+                    matched = lps[matched - 1];
+                }
+            }
+        }
+        idx += 1;
+    }
 }
 
 /// Applies V4A / unified diff `@@` hunks onto `content`.
@@ -1824,4 +2199,155 @@ fn tool_plan_create(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
         ),
         Some(serde_json::to_value(&plan).unwrap_or_default()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn test_apply_fuzzy_search_replace_all_four_passes_and_ambiguity() {
+        // Pass 1: exact
+        let (out, strat) = apply_fuzzy_search_replace("alpha\nbeta\ngamma\n", "beta", "BETA", false).unwrap();
+        assert_eq!(strat, "exact");
+        assert_eq!(out, "alpha\nBETA\ngamma\n");
+
+        // Pass 2: line_trimmed (indentation differs + base indent preservation)
+        let (out, strat) = apply_fuzzy_search_replace(
+            "fn demo() {\n    let x = 1;\n    let y = 2;\n}\n",
+            "let x = 1;\nlet y = 2;",
+            "let x = 10;\n    let y = 20;",
+            false,
+        )
+        .unwrap();
+        assert_eq!(strat, "line_trimmed");
+        assert_eq!(out, "fn demo() {\n    let x = 10;\n    let y = 20;\n}\n");
+
+        // Pass 3: whitespace_normalized (internal tabs/extra spaces)
+        let (out, strat) = apply_fuzzy_search_replace(
+            "let   value\t=\t42;\nlet next = 1;\n",
+            "let value = 42;\nlet next = 1;",
+            "let value = 99;\nlet next = 2;",
+            false,
+        )
+        .unwrap();
+        assert_eq!(strat, "whitespace_normalized");
+        assert_eq!(out, "let value = 99;\nlet next = 2;\n");
+
+        // Pass 4: unicode_normalized (smart quotes, em-dash, NBSP)
+        let (out, strat) = apply_fuzzy_search_replace(
+            "let\u{00A0}msg = \u{201C}hello\u{2014}world\u{201D};\n",
+            "let msg = \"hello-world\";",
+            "let msg = \"ok\";",
+            false,
+        )
+        .unwrap();
+        assert_eq!(strat, "unicode_normalized");
+        assert_eq!(out, "let msg = \"ok\";\n");
+
+        // Non-overlapping replace_all
+        let (out, strat) = apply_fuzzy_search_replace(
+            "  a\n  a\n  a\n  a\n",
+            "a\na",
+            "b\nb",
+            true,
+        )
+        .unwrap();
+        assert_eq!(strat, "line_trimmed");
+        assert_eq!(out, "  b\nb\n  b\nb\n");
+
+        // Ambiguous without replace_all fails fast
+        let err = apply_fuzzy_search_replace("  a\n  a\n  a\n  a\n", "a\na", "b\nb", false)
+            .expect_err("ambiguous fuzzy patch must error");
+        assert!(err.contains("Ambiguous fuzzy patch (line_trimmed): matched 2 locations"));
+    }
+
+    #[test]
+    fn test_perf_proof_fuzzy_patch_kmp_100x_speedup_over_naive_nm() {
+        // Construct a repetitive 18,000-line file + 5,000-line patch block whose first 4,999 lines
+        // match the repeated line (classic O(N*M) worst case for naive sliding window) with
+        // equal line lengths (no length-shortcutting) and indentation differing so Pass 1 exact
+        // misses and Pass 2 line_trimmed executes.
+        let n = 18_000usize;
+        let m = 5_000usize;
+        let mut file_lines = Vec::with_capacity(n);
+        for _ in 0..(n - 1) {
+            file_lines.push("    let entry = process_record_item(alpha, beta, gamma);");
+        }
+        file_lines.push("    let entry = finalize_target_row(alpha, beta, gamma);");
+        let content = format!("{}\n", file_lines.join("\n"));
+
+        let mut search_vec = Vec::with_capacity(m);
+        for _ in 0..(m - 1) {
+            search_vec.push("let entry = process_record_item(alpha, beta, gamma);");
+        }
+        search_vec.push("let entry = finalize_target_row(alpha, beta, gamma);");
+        let search = search_vec.join("\n");
+        let replace = "let entry = patched_target();";
+
+        // Reference naive O(N*M) sliding-window matcher (exact prior algorithm)
+        let naive_find = |c_lines: &[&str], s_lines: &[&str]| -> Vec<usize> {
+            let norm_search: Vec<String> = s_lines.iter().map(|l| l.trim().to_string()).collect();
+            let norm_content: Vec<String> = c_lines.iter().map(|l| l.trim().to_string()).collect();
+            let window = norm_search.len();
+            let mut starts = Vec::new();
+            let mut i = 0;
+            while i + window <= norm_content.len() {
+                if norm_content[i..i + window] == norm_search[..] {
+                    starts.push(i);
+                    i += window;
+                } else {
+                    i += 1;
+                }
+            }
+            starts
+        };
+
+        let content_lines: Vec<&str> = content.lines().collect();
+        let search_lines: Vec<&str> = search.lines().collect();
+
+        let t_naive = Instant::now();
+        let naive_starts = naive_find(&content_lines, &search_lines);
+        let naive_ns = t_naive.elapsed().as_nanos().max(1);
+
+        // Average across 5 fresh, stateless calls so a single 4-10ms OS scheduler preemption
+        // cannot dominate a ~2ms measurement under parallel CI test load.
+        const OPT_ITERS: u32 = 5;
+        let t_opt = Instant::now();
+        let mut opt_starts = Vec::new();
+        for _ in 0..OPT_ITERS {
+            opt_starts = find_non_overlapping_fuzzy_matches(
+                std::hint::black_box(&content_lines),
+                std::hint::black_box(&search_lines),
+                FuzzyPass::LineTrimmed,
+            );
+            std::hint::black_box(&opt_starts);
+        }
+        let opt_total_ns = t_opt.elapsed().as_nanos().max(1);
+        let opt_avg_ns = (opt_total_ns as f64) / f64::from(OPT_ITERS);
+
+        assert_eq!(naive_starts, vec![n - m]);
+        assert_eq!(opt_starts, naive_starts);
+
+        // Also verify full apply_fuzzy_search_replace end-to-end result
+        let (patched, strat) = apply_fuzzy_search_replace(&content, &search, replace, false).unwrap();
+        assert_eq!(strat, "line_trimmed");
+        assert!(patched.contains("    let entry = patched_target();"));
+        assert!(!patched.contains("finalize_target_row"));
+
+        let speedup = (naive_ns as f64) / opt_avg_ns;
+        eprintln!(
+            "[perf_proof] fuzzy_patch anchor+KMP vs naive O(N*M) (N={n}, M={m}): naive={:.0}us opt_avg={:.0}us (total_{OPT_ITERS}x={:.0}us) speedup={speedup:.1}x",
+            naive_ns as f64 / 1e3,
+            opt_avg_ns / 1e3,
+            opt_total_ns as f64 / 1e3,
+        );
+        assert!(
+            speedup >= 100.0,
+            "expected >=100x algorithmic speedup from O(N+M) anchor+KMP fuzzy matcher, got {speedup:.1}x (naive={:.0}us, opt_avg={:.0}us)",
+            naive_ns as f64 / 1e3,
+            opt_avg_ns / 1e3,
+        );
+    }
 }

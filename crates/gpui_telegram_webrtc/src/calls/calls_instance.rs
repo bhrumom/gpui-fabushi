@@ -69,8 +69,7 @@ impl CallsInstance {
     pub fn start_outgoing_call(&mut self, call_id: i64, user_id: u64, video: bool) -> &mut CallsCall {
         self.play_sound(CallSound::Connecting);
         let call = CallsCall::new(call_id, user_id, CallType::Outgoing, video);
-        self.current_call = Some(call);
-        self.current_call.as_mut().unwrap()
+        self.current_call.insert(call)
     }
 
     pub fn play_sound(&mut self, sound: CallSound) {
@@ -108,8 +107,7 @@ impl CallsInstance {
 
     pub fn receive_incoming_call(&mut self, call_id: i64, user_id: u64, video: bool) -> &mut CallsCall {
         let call = CallsCall::new(call_id, user_id, CallType::Incoming, video);
-        self.current_call = Some(call);
-        self.current_call.as_mut().unwrap()
+        self.current_call.insert(call)
     }
 
     pub fn emoji_fingerprint(&self) -> Option<super::calls_emoji_fingerprint::CallsEmojiFingerprint> {

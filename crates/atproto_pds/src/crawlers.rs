@@ -1,10 +1,8 @@
 //! Throttled federation crawl notification (`com.atproto.sync.requestCrawl`, 20-minute window).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-use parking_lot::Mutex;
 
 use atproto_core::lexicon::com_atproto::sync::RequestCrawlInput;
 
@@ -42,7 +40,10 @@ impl CrawlNotifier {
 
     /// Returns `true` and records `now` if `crawler` has not been notified within [`CRAWL_NOTIFY_INTERVAL`].
     pub fn should_notify_at(&self, crawler: &str, now: Instant) -> bool {
-        let mut guard = self.last_notified.lock();
+        let mut guard = self
+            .last_notified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(prev) = guard.get(crawler)
             && now.saturating_duration_since(*prev) < CRAWL_NOTIFY_INTERVAL
         {

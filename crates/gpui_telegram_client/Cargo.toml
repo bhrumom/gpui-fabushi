@@ -38,18 +38,15 @@ hkdf = { workspace = true }
 zeroize = { workspace = true }
 uuid = { workspace = true }
 aes = "0.8"
-cipher = "0.4"
-md-5 = "0.10"
 pbkdf2 = "0.12"
-tempfile = "3"
 libc = "0.2"
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
 fabushi-messaging-core = { path = "../../inherited/mahayana-messaging" }
 mahayana-node-agent-coordinator = { path = "../../inherited/node-agent-coordinator" }
-mahayana-host-runtime = { path = "../../inherited/host" }
 
 [dev-dependencies]
 axum = { workspace = true }
+tempfile = "3"
 atproto_pds = { workspace = true }
 atproto_relay = { workspace = true }
 bsky_appview = { workspace = true }

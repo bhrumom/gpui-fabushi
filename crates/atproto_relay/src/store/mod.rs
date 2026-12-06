@@ -6,9 +6,8 @@ mod hosts_repos;
 pub use events::NewJetstreamEventRow;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -188,6 +187,10 @@ impl RelayStore {
         })
     }
 
+    pub(crate) fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Executes a read-only query on a pooled WAL reader connection (falling back to the main
     /// connection for `:memory:` databases).
     pub(crate) fn with_reader<T>(
@@ -195,17 +198,17 @@ impl RelayStore {
         f: impl FnOnce(&Connection) -> RelayResult<T>,
     ) -> RelayResult<T> {
         let (Some(pool), Some(db_path)) = (&self.readers, &self.db_path) else {
-            let conn = self.conn.lock();
+            let conn = self.lock_conn();
             return f(&conn);
         };
-        let reader = pool.lock().pop();
+        let reader = pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let conn = match reader {
             Some(c) => c,
             None => open_readonly_wal_connection(db_path)?,
         };
         let res = f(&conn);
         {
-            let mut guard = pool.lock();
+            let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
             if guard.len() < MAX_WAL_READERS {
                 guard.push(conn);
             }
@@ -236,7 +239,7 @@ impl RelayStore {
             return Err(RelayError::InvalidRequest("domain must not be empty".to_owned()));
         }
         let now = Datetime::now().as_str().to_owned();
-        let conn = self.conn.lock();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO domain_bans (domain, reason, created_at)
              VALUES (?1, ?2, ?3)
@@ -253,7 +256,7 @@ impl RelayStore {
     /// Removes a domain ban rule; returns `true` if a row was deleted.
     pub fn remove_domain_ban(&self, domain: &str) -> RelayResult<bool> {
         let clean = crate::security::strip_port_lowercase(domain);
-        let conn = self.conn.lock();
+        let conn = self.lock_conn();
         let changed = conn.execute("DELETE FROM domain_bans WHERE domain = ?1", params![clean])?;
         Ok(changed > 0)
     }

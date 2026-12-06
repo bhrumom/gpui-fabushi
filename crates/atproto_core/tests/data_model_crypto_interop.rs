@@ -9,9 +9,19 @@ use atproto_core::cbor::{
     from_atproto_json, from_atproto_json_object, from_drisl_cbor, from_drisl_cbor_serde,
     to_atproto_json, to_drisl_cbor, to_drisl_cbor_serde,
 };
+use atproto_core::encoding::{hex_decode, hex_encode_lower};
 use atproto_core::{AtprotoError, CidCodec, CidV1, KeyCurve, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
+
+mod hex {
+    pub fn encode(bytes: impl AsRef<[u8]>) -> String {
+        super::hex_encode_lower(bytes.as_ref())
+    }
+    pub fn decode(s: &str) -> Result<Vec<u8>, String> {
+        super::hex_decode(s)
+    }
+}
 
 #[test]
 fn data_model_official_fixtures_roundtrip() {

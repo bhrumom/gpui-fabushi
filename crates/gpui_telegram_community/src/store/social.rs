@@ -21,7 +21,7 @@ use gpui_telegram_proto::community_contracts::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use std::collections::HashMap;
-use uuid::Uuid;
+use crate::new_simple_id;
 
 fn normalize_slug_key(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
@@ -79,7 +79,7 @@ pub fn create_list_tx(
     if name.is_empty() || name.chars().count() > 80 {
         return Err(TelegramError::Validation("list name must be 1..=80 characters".to_string()));
     }
-    let list_id = format!("list_{}", Uuid::new_v4().simple());
+    let list_id = format!("list_{}", new_simple_id());
     let slugs: Vec<String> = req
         .community_slugs
         .iter()

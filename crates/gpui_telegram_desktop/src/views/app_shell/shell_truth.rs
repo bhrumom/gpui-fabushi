@@ -1992,68 +1992,153 @@ pub fn reconcile_remote_and_local_messages(
     anchored
         .sort_by_key(|(anchor_id, created_at_ms, idx, m)| (*anchor_id, *created_at_ms, m.id, *idx));
 
-    let mut placed = vec![false; anchored.len()];
+    let mut sending_anchored: HashMap<u64, Vec<MessageItemModel>> = HashMap::new();
+    let mut non_sending_anchored: Vec<(u64, MessageItemModel)> = Vec::with_capacity(anchored.len());
+    for (anchor_id, _, _, m) in anchored {
+        if sending_ids.contains(&anchor_id) {
+            sending_anchored.entry(anchor_id).or_default().push(m);
+        } else {
+            non_sending_anchored.push((anchor_id, m));
+        }
+    }
+
     let mut reconciled = Vec::with_capacity(
-        server_models.len() + dedup_sending.len() + anchored.len() + unanchored.len(),
+        server_models.len()
+            + dedup_sending.len()
+            + non_sending_anchored.len()
+            + sending_anchored.values().map(Vec::len).sum::<usize>()
+            + unanchored.len(),
     );
 
-    // 1. Anchored local items that precede the oldest server message in this window
-    //    (only when `anchor_id > 0`, meaning the card was anchored to a specific earlier remote
-    //    message; `anchor_id == 0` means no remote history was loaded yet when created, so it
-    //    belongs in the trailing chronological section rather than buried above `first_server`).
-    if let Some(first_server) = server_models.first() {
-        for (i, (anchor_id, _, _, m)) in anchored.iter().enumerate() {
-            if !placed[i]
-                && *anchor_id > 0
-                && !sending_ids.contains(anchor_id)
-                && *anchor_id < first_server.id
-            {
-                reconciled.push(m.clone());
-                placed[i] = true;
+    let server_is_monotonic = server_models.windows(2).all(|w| w[0].id <= w[1].id);
+    if server_is_monotonic {
+        // Fast path: O(M + S + A) linear two-pointer merge over pre-sorted anchored locals.
+        // Items with `anchor_id == 0` live in `0..zero_end` and are only matched by an exact
+        // `cur_id == 0` server message; otherwise they belong in trailing Step 4 in sorted order.
+        let zero_end = non_sending_anchored.partition_point(|(aid, _)| *aid == 0);
+        let mut iter = non_sending_anchored.into_iter();
+        let mut zero_items: Vec<MessageItemModel> = Vec::with_capacity(zero_end);
+        for _ in 0..zero_end {
+            if let Some((_, m)) = iter.next() {
+                zero_items.push(m);
             }
         }
-    }
+        let mut rest = iter.peekable();
 
-    // 2. Interleave server messages with local items anchored to them (or to a deleted message
-    //    falling strictly between `cur.id` and `next.id`).
-    for (s_idx, s_msg) in server_models.iter().enumerate() {
-        let cur_id = s_msg.id;
-        let next_id_opt = server_models.get(s_idx + 1).map(|m| m.id);
-        reconciled.push(s_msg.clone());
-        for (i, (anchor_id, _, _, m)) in anchored.iter().enumerate() {
-            if placed[i] || sending_ids.contains(anchor_id) {
-                continue;
-            }
-            let exact = *anchor_id == cur_id;
-            let in_deleted_gap =
-                next_id_opt.is_some_and(|next_id| *anchor_id > cur_id && *anchor_id < next_id);
-            if exact || in_deleted_gap {
-                reconciled.push(m.clone());
-                placed[i] = true;
+        // 1. Anchored local items with `0 < anchor_id < first_server.id`.
+        if let Some(first_server) = server_models.first() {
+            let first_id = first_server.id;
+            while let Some(&(aid, _)) = rest.peek() {
+                if aid < first_id {
+                    if let Some((_, m)) = rest.next() {
+                        reconciled.push(m);
+                    }
+                } else {
+                    break;
+                }
             }
         }
-    }
 
-    // 3. Re-append unsent local `Sending` drafts, along with any local cards anchored to their nonce.
-    for sending in dedup_sending {
-        let sid = sending.id;
-        reconciled.push(sending);
-        for (i, (anchor_id, _, _, m)) in anchored.iter().enumerate() {
-            if !placed[i] && *anchor_id == sid {
-                reconciled.push(m.clone());
-                placed[i] = true;
+        // 2. Interleave server messages with local items anchored to them (or to a deleted message
+        //    falling strictly between `cur.id` and `next.id`).
+        let mut server_iter = server_models.into_iter().peekable();
+        while let Some(s_msg) = server_iter.next() {
+            let cur_id = s_msg.id;
+            let next_id_opt = server_iter.peek().map(|m| m.id);
+            reconciled.push(s_msg);
+
+            if cur_id == 0 && !zero_items.is_empty() {
+                reconciled.append(&mut zero_items);
+            }
+            while let Some(&(aid, _)) = rest.peek() {
+                let exact = aid == cur_id;
+                let in_deleted_gap =
+                    next_id_opt.is_some_and(|next_id| aid > cur_id && aid < next_id);
+                if exact || in_deleted_gap {
+                    if let Some((_, m)) = rest.next() {
+                        reconciled.push(m);
+                    }
+                } else {
+                    break;
+                }
             }
         }
-    }
 
-    // 4. Append any remaining anchored local messages (e.g., anchored after the newest server msg)
-    //    and then any unanchored local messages in their existing relative order.
-    for (i, (_, _, _, m)) in anchored.into_iter().enumerate() {
-        if !placed[i] {
-            reconciled.push(m);
+        // 3. Re-append unsent local `Sending` drafts, along with any local cards anchored to their nonce.
+        for sending in dedup_sending {
+            let sid = sending.id;
+            reconciled.push(sending);
+            if let Some(bucket) = sending_anchored.remove(&sid) {
+                reconciled.extend(bucket);
+            }
         }
+
+        // 4. Append any remaining anchored local messages (anchor_id == 0 or > last_server.id)
+        //    followed by unanchored local messages in their existing relative order.
+        reconciled.extend(zero_items);
+        reconciled.extend(rest.map(|(_, m)| m));
+        reconciled.extend(unanchored);
+    } else {
+        // General fallback for unsorted server_models: O((M + A) log A + S) via BTreeMap range drain.
+        use std::collections::BTreeMap;
+        use std::ops::Bound::Excluded;
+
+        let mut by_anchor: BTreeMap<u64, Vec<MessageItemModel>> = BTreeMap::new();
+        for (aid, m) in non_sending_anchored {
+            by_anchor.entry(aid).or_default().push(m);
+        }
+
+        if let Some(first_server) = server_models.first() {
+            if first_server.id > 1 {
+                let pre_keys: Vec<u64> = by_anchor
+                    .range(1..first_server.id)
+                    .map(|(&k, _)| k)
+                    .collect();
+                for k in pre_keys {
+                    if let Some(bucket) = by_anchor.remove(&k) {
+                        reconciled.extend(bucket);
+                    }
+                }
+            }
+        }
+
+        let mut server_iter = server_models.into_iter().peekable();
+        while let Some(s_msg) = server_iter.next() {
+            let cur_id = s_msg.id;
+            let next_id_opt = server_iter.peek().map(|m| m.id);
+            reconciled.push(s_msg);
+
+            if let Some(bucket) = by_anchor.remove(&cur_id) {
+                reconciled.extend(bucket);
+            }
+            if let Some(next_id) = next_id_opt {
+                if next_id > cur_id.saturating_add(1) {
+                    let gap_keys: Vec<u64> = by_anchor
+                        .range((Excluded(cur_id), Excluded(next_id)))
+                        .map(|(&k, _)| k)
+                        .collect();
+                    for k in gap_keys {
+                        if let Some(bucket) = by_anchor.remove(&k) {
+                            reconciled.extend(bucket);
+                        }
+                    }
+                }
+            }
+        }
+
+        for sending in dedup_sending {
+            let sid = sending.id;
+            reconciled.push(sending);
+            if let Some(bucket) = sending_anchored.remove(&sid) {
+                reconciled.extend(bucket);
+            }
+        }
+
+        for (_, bucket) in by_anchor {
+            reconciled.extend(bucket);
+        }
+        reconciled.extend(unanchored);
     }
-    reconciled.extend(unanchored);
 
     reconciled
 }
@@ -2102,10 +2187,11 @@ pub fn apply_authoritative_chat_history_with_locals(
     }
 
     let mut sending_messages: Vec<MessageItemModel> = Vec::new();
+    let mut seen_sending_ids: HashSet<u64> = HashSet::new();
     for prev in active_snapshot.iter().chain(hist_snapshot.iter()) {
         if !prev.is_local_only()
             && prev.delivery_status == DeliveryStatus::Sending
-            && !sending_messages.iter().any(|m| m.id == prev.id)
+            && seen_sending_ids.insert(prev.id)
         {
             sending_messages.push(prev.clone());
         }
@@ -2418,4 +2504,263 @@ pub fn try_consume_composer_for_send(
 
     composer.clear();
     Some((target, candidate))
+}
+
+#[cfg(test)]
+mod reconcile_perf_tests {
+    use super::*;
+    use crate::views::conversation_stage::{
+        AgentPlanCardModel, MessageContent, MessageDirection,
+    };
+
+    fn make_server_msg(id: u64) -> MessageItemModel {
+        MessageItemModel {
+            id,
+            sender_id: 1,
+            sender_name: "Alice".to_string(),
+            avatar_initials: "A".to_string(),
+            avatar_color: 0x3B82F6,
+            direction: MessageDirection::Incoming,
+            timestamp: "12:00".to_string(),
+            delivery_status: DeliveryStatus::Read,
+            reply_to: None,
+            reactions: Vec::new(),
+            content: MessageContent::Text {
+                text: format!("msg {id}"),
+                is_edited: false,
+            },
+            bot_keyboard: None,
+            is_pinned: false,
+        }
+    }
+
+    fn make_sending_msg(id: u64) -> MessageItemModel {
+        let mut m = make_server_msg(id);
+        m.direction = MessageDirection::Outgoing;
+        m.delivery_status = DeliveryStatus::Sending;
+        m
+    }
+
+    fn make_local_card(id: u64) -> MessageItemModel {
+        MessageItemModel {
+            id,
+            sender_id: 9001,
+            sender_name: "Bot".to_string(),
+            avatar_initials: "B".to_string(),
+            avatar_color: 0x10B981,
+            direction: MessageDirection::Incoming,
+            timestamp: "12:00".to_string(),
+            delivery_status: DeliveryStatus::Read,
+            reply_to: None,
+            reactions: Vec::new(),
+            content: MessageContent::AgentPlanCard(AgentPlanCardModel {
+                plan_id: format!("plan-{id}"),
+                title: Some(format!("Plan {id}")),
+                steps: Vec::new(),
+                collapsed: true,
+            }),
+            bot_keyboard: None,
+            is_pinned: false,
+        }
+    }
+
+    /// Reference O(M * A + S * A) nested-scan implementation preserved solely for equivalence
+    /// and deterministic speedup proof benchmarking.
+    fn legacy_naive_reconcile(
+        server_models: Vec<MessageItemModel>,
+        sending_messages: Vec<MessageItemModel>,
+        local_only_messages: Vec<MessageItemModel>,
+        local_message_anchors: &HashMap<u64, (u64, i64)>,
+    ) -> Vec<MessageItemModel> {
+        let server_ids: HashSet<u64> = server_models.iter().map(|m| m.id).collect();
+        let mut dedup_sending: Vec<MessageItemModel> = Vec::new();
+        let mut sending_ids: HashSet<u64> = HashSet::new();
+        for s in sending_messages {
+            if !server_ids.contains(&s.id) && sending_ids.insert(s.id) {
+                dedup_sending.push(s);
+            }
+        }
+        let mut anchored: Vec<(u64, i64, usize, MessageItemModel)> = Vec::new();
+        let mut unanchored: Vec<MessageItemModel> = Vec::new();
+        for (idx, m) in local_only_messages.into_iter().enumerate() {
+            if server_ids.contains(&m.id) || sending_ids.contains(&m.id) {
+                continue;
+            }
+            if let Some(&(anchor_id, created_at_ms)) = local_message_anchors.get(&m.id) {
+                anchored.push((anchor_id, created_at_ms, idx, m));
+            } else {
+                unanchored.push(m);
+            }
+        }
+        anchored.sort_by_key(|(anchor_id, created_at_ms, idx, m)| {
+            (*anchor_id, *created_at_ms, m.id, *idx)
+        });
+        let mut placed = vec![false; anchored.len()];
+        let mut reconciled = Vec::with_capacity(
+            server_models.len() + dedup_sending.len() + anchored.len() + unanchored.len(),
+        );
+        if let Some(first_server) = server_models.first() {
+            for (i, (anchor_id, _, _, m)) in anchored.iter().enumerate() {
+                if !placed[i]
+                    && *anchor_id > 0
+                    && !sending_ids.contains(anchor_id)
+                    && *anchor_id < first_server.id
+                {
+                    reconciled.push(m.clone());
+                    placed[i] = true;
+                }
+            }
+        }
+        for (s_idx, s_msg) in server_models.iter().enumerate() {
+            let cur_id = s_msg.id;
+            let next_id_opt = server_models.get(s_idx + 1).map(|m| m.id);
+            reconciled.push(s_msg.clone());
+            for (i, (anchor_id, _, _, m)) in anchored.iter().enumerate() {
+                if placed[i] || sending_ids.contains(anchor_id) {
+                    continue;
+                }
+                let exact = *anchor_id == cur_id;
+                let in_deleted_gap =
+                    next_id_opt.is_some_and(|next_id| *anchor_id > cur_id && *anchor_id < next_id);
+                if exact || in_deleted_gap {
+                    reconciled.push(m.clone());
+                    placed[i] = true;
+                }
+            }
+        }
+        for sending in dedup_sending {
+            let sid = sending.id;
+            reconciled.push(sending);
+            for (i, (anchor_id, _, _, m)) in anchored.iter().enumerate() {
+                if !placed[i] && *anchor_id == sid {
+                    reconciled.push(m.clone());
+                    placed[i] = true;
+                }
+            }
+        }
+        for (i, (_, _, _, m)) in anchored.into_iter().enumerate() {
+            if !placed[i] {
+                reconciled.push(m);
+            }
+        }
+        reconciled.extend(unanchored);
+        reconciled
+    }
+
+    #[test]
+    fn indexed_reconcile_matches_legacy_on_all_edge_cases() {
+        // Test both monotonic and unsorted server lists with:
+        // - anchor_id == 0 (trailing)
+        // - 0 < anchor_id < first_server (leading)
+        // - exact anchor matches (multiple cards per anchor)
+        // - deleted-gap anchors strictly between server IDs
+        // - sending-anchored cards
+        // - anchors past last_server
+        // - unanchored local cards
+        for unsorted in [false, true] {
+            let mut server: Vec<MessageItemModel> =
+                vec![10, 20, 30, 50, 80].into_iter().map(make_server_msg).collect();
+            if unsorted {
+                server.swap(1, 3);
+            }
+            let sending = vec![make_sending_msg(900_001), make_sending_msg(900_002)];
+            let mut locals = Vec::new();
+            let mut anchors = HashMap::new();
+            let specs: &[(u64, Option<(u64, i64)>)] = &[
+                (1_001, Some((0, 10))),       // zero anchor
+                (1_002, Some((5, 20))),       // before first server
+                (1_003, Some((10, 30))),      // exact match 10
+                (1_004, Some((10, 25))),      // exact match 10 earlier timestamp
+                (1_005, Some((25, 40))),      // deleted gap between 20 and 30
+                (1_006, Some((42, 50))),      // deleted gap between 30 and 50
+                (1_007, Some((900_001, 60))), // sending-anchored
+                (1_008, Some((900_002, 70))), // sending-anchored
+                (1_009, Some((999, 80))),     // after newest server
+                (1_010, None),                // unanchored
+                (1_011, None),                // unanchored
+            ];
+            for &(id, anc) in specs {
+                locals.push(make_local_card(id));
+                if let Some(a) = anc {
+                    anchors.insert(id, a);
+                }
+            }
+
+            let expected: Vec<u64> = legacy_naive_reconcile(
+                server.clone(),
+                sending.clone(),
+                locals.clone(),
+                &anchors,
+            )
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+            let actual: Vec<u64> =
+                reconcile_remote_and_local_messages(server, sending, locals, &anchors)
+                    .into_iter()
+                    .map(|m| m.id)
+                    .collect();
+            assert_eq!(
+                actual, expected,
+                "indexed reconcile must match legacy output bit-for-bit (unsorted={unsorted})"
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_remote_and_local_messages_achieves_at_least_100x_speedup() {
+        const SERVER_COUNT: usize = 12_000;
+        const LOCAL_COUNT: usize = 3_000;
+        const SENDING_COUNT: usize = 200;
+
+        let server: Vec<MessageItemModel> = (1..=SERVER_COUNT as u64)
+            .map(|i| make_server_msg(i * 2))
+            .collect();
+        let sending: Vec<MessageItemModel> = (0..SENDING_COUNT as u64)
+            .map(|i| make_sending_msg(1_000_000 + i))
+            .collect();
+        let mut locals = Vec::with_capacity(LOCAL_COUNT);
+        let mut anchors = HashMap::with_capacity(LOCAL_COUNT);
+        for i in 0..LOCAL_COUNT as u64 {
+            let local_id = 2_000_000 + i;
+            locals.push(make_local_card(local_id));
+            let anchor_id = if i % 10 == 0 {
+                1_000_000 + (i % SENDING_COUNT as u64)
+            } else {
+                // Mix exact hits (even) and deleted-gap hits (odd)
+                ((i * 7) % (SERVER_COUNT as u64 * 2)).max(1)
+            };
+            anchors.insert(local_id, (anchor_id, i as i64));
+        }
+
+        let t0 = std::time::Instant::now();
+        let expected = legacy_naive_reconcile(
+            server.clone(),
+            sending.clone(),
+            locals.clone(),
+            &anchors,
+        );
+        let legacy_ns = t0.elapsed().as_nanos().max(1);
+
+        let t1 = std::time::Instant::now();
+        let actual = reconcile_remote_and_local_messages(server, sending, locals, &anchors);
+        let indexed_ns = t1.elapsed().as_nanos().max(1);
+
+        let expected_ids: Vec<u64> = expected.iter().map(|m| m.id).collect();
+        let actual_ids: Vec<u64> = actual.iter().map(|m| m.id).collect();
+        assert_eq!(actual_ids, expected_ids);
+
+        let speedup = legacy_ns as f64 / indexed_ns as f64;
+        eprintln!(
+            "[PerfProof][shell_truth::reconcile_remote_and_local_messages] M={SERVER_COUNT} A={LOCAL_COUNT} S={SENDING_COUNT}: legacy={}us -> indexed={}us ({speedup:.1}x faster)",
+            legacy_ns / 1_000,
+            indexed_ns / 1_000
+        );
+        assert!(
+            speedup >= 100.0,
+            "expected >=100x algorithmic speedup for indexed reconcile, got {speedup:.1}x (legacy={}us vs indexed={}us)",
+            legacy_ns / 1_000,
+            indexed_ns / 1_000
+        );
+    }
 }

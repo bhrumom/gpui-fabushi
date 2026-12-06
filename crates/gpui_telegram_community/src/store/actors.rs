@@ -15,7 +15,6 @@ use gpui_telegram_proto::miniapp_contracts::{
     CLASSIC_INITIALS_AVATAR_SHAPE, resolve_grok_persona_color, resolve_grok_persona_shape,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
-use uuid::Uuid;
 
 /// Input descriptor for syncing a Telegram human user into `community_actors`.
 #[derive(Debug, Clone)]
@@ -142,7 +141,7 @@ pub(crate) fn insert_notification_conn(
     if recipient_actor_id == actor_id || recipient_actor_id.is_empty() || actor_id.is_empty() {
         return Ok(());
     }
-    let nid = format!("notif_{}", Uuid::new_v4().simple());
+    let nid = format!("notif_{}", crate::new_simple_id());
     conn.execute(
         "INSERT INTO community_notifications (notif_id, recipient_actor_id, actor_id, kind, target_post_id, target_comment_id, preview_text, is_read, created_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
@@ -300,7 +299,7 @@ fn resolve_unique_handle(conn: &Connection, desired: &str, actor_id: &str, suffi
         }
     }
 
-    let short = Uuid::new_v4().simple().to_string();
+    let short = crate::new_simple_id();
     Ok(format!("u_{}", &short[..12]))
 }
 
@@ -656,7 +655,7 @@ pub fn set_mute_block_tx(
         }
         MuteBlockTargetKind::Keyword => val.to_lowercase(),
     };
-    let id = format!("mb_{}", Uuid::new_v4().simple());
+    let id = format!("mb_{}", crate::new_simple_id());
     tx.execute(
         "INSERT INTO community_mutes_blocks (id, owner_actor_id, target_kind, target_value, action, reason, created_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)

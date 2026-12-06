@@ -172,6 +172,37 @@ fn open_readonly_wal_conn(path: &Path) -> Result<Connection, rusqlite::Error> {
     Ok(conn)
 }
 
+const KV_UPSERT_CHUNK_ROWS: usize = 64;
+
+const KV_SINGLE_UPSERT_SQL: &str = "INSERT INTO kv_state (key, value_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+               value_json = excluded.value_json,
+               updated_at = excluded.updated_at";
+
+fn build_kv_batch_upsert_sql(rows: usize) -> String {
+    let mut sql = String::with_capacity(128 + rows * 18);
+    sql.push_str("INSERT INTO kv_state (key, value_json, updated_at) VALUES ");
+    for i in 0..rows {
+        if i > 0 {
+            sql.push(',');
+        }
+        let key_param = 2 * i + 2;
+        let val_param = key_param + 1;
+        let _ = std::fmt::Write::write_fmt(&mut sql, format_args!("(?{key_param},?{val_param},?1)"));
+    }
+    sql.push_str(
+        " ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+    );
+    sql
+}
+
+fn kv_batch_upsert_chunk_sql() -> &'static str {
+    static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SQL.get_or_init(|| build_kv_batch_upsert_sql(KV_UPSERT_CHUNK_ROWS))
+        .as_str()
+}
+
 pub(crate) fn kv_set_batch_on_conn(
     conn: &mut Connection,
     entries: &[(&str, &str)],
@@ -182,15 +213,28 @@ pub(crate) fn kv_set_batch_on_conn(
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO kv_state (key, value_json, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(key) DO UPDATE SET
-               value_json = excluded.value_json,
-               updated_at = excluded.updated_at",
-        )?;
-        for &(key, value_json) in entries {
-            stmt.execute(rusqlite::params![key, value_json, now])?;
+        let mut chunks = entries.chunks_exact(KV_UPSERT_CHUNK_ROWS);
+        if chunks.len() > 0 {
+            let mut chunk_stmt = tx.prepare_cached(kv_batch_upsert_chunk_sql())?;
+            chunk_stmt.raw_bind_parameter(1, now)?;
+            for chunk in &mut chunks {
+                for (i, &(key, value_json)) in chunk.iter().enumerate() {
+                    let base = 2 * i + 2;
+                    chunk_stmt.raw_bind_parameter(base, key)?;
+                    chunk_stmt.raw_bind_parameter(base + 1, value_json)?;
+                }
+                chunk_stmt.raw_execute()?;
+            }
+        }
+        let remainder = chunks.remainder();
+        if !remainder.is_empty() {
+            let mut single_stmt = tx.prepare_cached(KV_SINGLE_UPSERT_SQL)?;
+            single_stmt.raw_bind_parameter(3, now)?;
+            for &(key, value_json) in remainder {
+                single_stmt.raw_bind_parameter(1, key)?;
+                single_stmt.raw_bind_parameter(2, value_json)?;
+                single_stmt.raw_execute()?;
+            }
         }
     }
     tx.commit()?;
@@ -292,5 +336,72 @@ mod tests {
         let cjk_ub = prefix_range_upper_bound("记忆").expect("cjk upper");
         assert!("记忆测试".as_bytes() >= "记忆".as_bytes());
         assert!("记忆测试".as_bytes() < cjk_ub.as_bytes());
+    }
+
+    #[test]
+    fn kv_set_batch_multi_row_upsert_preserves_last_write_wins_and_tail() {
+        let mut conn = Connection::open_in_memory().expect("in-memory sqlite");
+        run_migrations(&mut conn).expect("migrations");
+
+        // Pre-seed an existing key to verify ON CONFLICT DO UPDATE updates both value & timestamp.
+        kv_set_batch_on_conn(&mut conn, &[("preexisting", "\"v0\"")], "2026-01-01T00:00:00Z")
+            .expect("seed");
+
+        // Build 145 entries (2 full 64-row chunks + 17-row tail) with duplicate keys:
+        // - adjacent & non-adjacent duplicates inside chunk 0
+        // - duplicate spanning chunk 0 -> chunk 1
+        // - duplicate spanning chunk 0 -> remainder tail
+        let mut owned: Vec<(String, String)> = (0..145)
+            .map(|i| (format!("k:{i:04}"), format!("\"init_{i}\"")))
+            .collect();
+        owned[0] = ("dup_same_chunk".to_string(), "\"first\"".to_string());
+        owned[1] = ("dup_same_chunk".to_string(), "\"second\"".to_string());
+        owned[42] = ("dup_same_chunk".to_string(), "\"third_wins\"".to_string());
+        owned[10] = ("dup_cross_chunk".to_string(), "\"chunk0\"".to_string());
+        owned[90] = ("dup_cross_chunk".to_string(), "\"chunk1_wins\"".to_string());
+        owned[20] = ("dup_to_tail".to_string(), "\"chunk0_val\"".to_string());
+        owned[140] = ("dup_to_tail".to_string(), "\"tail_wins\"".to_string());
+        owned[63] = ("preexisting".to_string(), "\"v1_updated\"".to_string());
+
+        let refs: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        kv_set_batch_on_conn(&mut conn, &refs, "2026-06-01T12:00:00Z").expect("batch upsert");
+
+        let read = |c: &Connection, k: &str| -> (String, String) {
+            c.query_row(
+                "SELECT value_json, updated_at FROM kv_state WHERE key = ?1",
+                rusqlite::params![k],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .expect("row must exist")
+        };
+
+        assert_eq!(
+            read(&conn, "dup_same_chunk"),
+            ("\"third_wins\"".to_string(), "2026-06-01T12:00:00Z".to_string())
+        );
+        assert_eq!(
+            read(&conn, "dup_cross_chunk"),
+            ("\"chunk1_wins\"".to_string(), "2026-06-01T12:00:00Z".to_string())
+        );
+        assert_eq!(
+            read(&conn, "dup_to_tail"),
+            ("\"tail_wins\"".to_string(), "2026-06-01T12:00:00Z".to_string())
+        );
+        assert_eq!(
+            read(&conn, "preexisting"),
+            ("\"v1_updated\"".to_string(), "2026-06-01T12:00:00Z".to_string())
+        );
+        assert_eq!(
+            read(&conn, "k:0144"),
+            ("\"init_144\"".to_string(), "2026-06-01T12:00:00Z".to_string())
+        );
+
+        // Subsequent call with a fresh timestamp must re-bind `now` cleanly on cached statements.
+        kv_set_batch_on_conn(&mut conn, &refs[..KV_UPSERT_CHUNK_ROWS], "2026-06-02T00:00:00Z")
+            .expect("second batch upsert");
+        assert_eq!(
+            read(&conn, "preexisting"),
+            ("\"v1_updated\"".to_string(), "2026-06-02T00:00:00Z".to_string())
+        );
     }
 }

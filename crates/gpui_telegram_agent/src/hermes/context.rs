@@ -650,10 +650,14 @@ pub fn estimate_tokens(text: &str) -> usize {
         }
     }
 
-    let ascii_toks = (ascii_chars + 3) / 4;
-    let cjk_toks = (cjk_chars * 3 + 1) / 2;
-    let other_toks = (other_chars + 1) / 2;
-    (ascii_toks + cjk_toks + other_toks).max(1)
+    let ascii_toks = (ascii_chars as u128).saturating_add(3) / 4;
+    let cjk_toks = (cjk_chars as u128).saturating_mul(3).saturating_add(1) / 2;
+    let other_toks = (other_chars as u128).saturating_add(1) / 2;
+    let total = ascii_toks
+        .saturating_add(cjk_toks)
+        .saturating_add(other_toks)
+        .max(1);
+    usize::try_from(total).unwrap_or(usize::MAX)
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -1016,6 +1020,13 @@ impl ContextCompactionGuardState {
 }
 
 /// Builds OpenBot-aligned category breakdown reconciled cleanly against `total_used_tokens`.
+///
+/// When `authoritative_total < estimated_sum`, scales all six categories using exact `u128`
+/// Largest Remainder (Hamilton) apportionment so `sum(categories) == actual` is an exact
+/// mathematical invariant with zero floating-point drift or overflow. Whenever
+/// `messages_tokens > 0 && actual > 0`, preserves a guaranteed non-zero floor (`>= 1`) for
+/// `ContextCategory::Messages` by transferring 1 token from the largest allocated category if
+/// pure proportional rounding would have collapsed `Messages` to `0`.
 pub fn build_context_categories(
     system_prompt_tokens: u64,
     memory_files_tokens: u64,
@@ -1025,54 +1036,94 @@ pub fn build_context_categories(
     messages_tokens: u64,
     authoritative_total: Option<u64>,
 ) -> (u64, Vec<ContextCategoryUsage>) {
-    let mut sys = system_prompt_tokens;
-    let mut mem = memory_files_tokens;
-    let mut tools = tools_tokens;
-    let mut skills = skills_tokens;
-    let mut tool_res = tool_results_tokens;
-    let mut msgs = messages_tokens;
+    const MESSAGES_IDX: usize = 5;
+    let weights = [
+        system_prompt_tokens,
+        memory_files_tokens,
+        tools_tokens,
+        skills_tokens,
+        tool_results_tokens,
+        messages_tokens,
+    ];
+    let estimated_sum_u128: u128 = weights.iter().map(|&w| w as u128).sum();
+    let estimated_sum_u64 = u64::try_from(estimated_sum_u128).unwrap_or(u64::MAX);
+
+    let mut allocated = weights;
     let mut other = 0u64;
 
-    let estimated_sum = sys
-        .saturating_add(mem)
-        .saturating_add(tools)
-        .saturating_add(skills)
-        .saturating_add(tool_res)
-        .saturating_add(msgs);
-
     let total = if let Some(actual) = authoritative_total {
-        if actual > estimated_sum {
-            other = actual - estimated_sum;
-        } else if actual < estimated_sum && estimated_sum > 0 {
-            // Proportionally reconcile over-estimates (mirrors OpenBot's claudeContextCategories).
-            let scale = (actual as f64) / (estimated_sum as f64);
-            sys = ((sys as f64) * scale).round() as u64;
-            mem = ((mem as f64) * scale).round() as u64;
-            tools = ((tools as f64) * scale).round() as u64;
-            skills = ((skills as f64) * scale).round() as u64;
-            tool_res = ((tool_res as f64) * scale).round() as u64;
-            let partial = sys
-                .saturating_add(mem)
-                .saturating_add(tools)
-                .saturating_add(skills)
-                .saturating_add(tool_res);
-            msgs = actual.saturating_sub(partial);
+        let actual_u128 = actual as u128;
+        if actual == 0 {
+            allocated = [0; 6];
+        } else if actual_u128 >= estimated_sum_u128 {
+            other = u64::try_from(actual_u128 - estimated_sum_u128).unwrap_or(u64::MAX);
+        } else {
+            // Exact u128 Largest Remainder (Hamilton) apportionment.
+            let mut remainders = [0u128; 6];
+            let mut floor_sum = 0u64;
+            for i in 0..6 {
+                let num = (weights[i] as u128) * actual_u128;
+                let floor = (num / estimated_sum_u128) as u64;
+                allocated[i] = floor;
+                remainders[i] = num % estimated_sum_u128;
+                floor_sum += floor;
+            }
+            let leftover = (actual - floor_sum) as usize;
+            if leftover > 0 {
+                let mut order: [usize; 6] = [0, 1, 2, 3, 4, 5];
+                order.sort_by(|&a, &b| {
+                    remainders[b]
+                        .cmp(&remainders[a])
+                        .then_with(|| {
+                            // On exact remainder tie, protect Messages from starvation first.
+                            (b == MESSAGES_IDX && weights[b] > 0)
+                                .cmp(&(a == MESSAGES_IDX && weights[a] > 0))
+                        })
+                        .then_with(|| weights[b].cmp(&weights[a]))
+                        .then_with(|| a.cmp(&b))
+                });
+                for &idx in order.iter().take(leftover) {
+                    if weights[idx] > 0 {
+                        allocated[idx] += 1;
+                    }
+                }
+            }
+
+            // Guarantee non-zero Messages budget whenever messages were present and total > 0,
+            // while preserving the exact conservation invariant `sum(allocated) == actual`.
+            if messages_tokens > 0 && allocated[MESSAGES_IDX] == 0 {
+                if let Some((donor_idx, _)) = allocated
+                    .iter()
+                    .enumerate()
+                    .filter(|&(idx, &val)| idx != MESSAGES_IDX && val > 0)
+                    .max_by(|&(ia, &va), &(ib, &vb)| {
+                        va.cmp(&vb)
+                            .then_with(|| remainders[ia].cmp(&remainders[ib]))
+                            .then_with(|| ib.cmp(&ia))
+                    })
+                {
+                    allocated[donor_idx] -= 1;
+                    allocated[MESSAGES_IDX] = 1;
+                }
+            }
         }
         actual
     } else {
-        estimated_sum
+        estimated_sum_u64
     };
 
-    let mut out = Vec::with_capacity(7);
-    for (cat, val) in [
-        (ContextCategory::SystemPrompt, sys),
-        (ContextCategory::MemoryFiles, mem),
-        (ContextCategory::Tools, tools),
-        (ContextCategory::Skills, skills),
-        (ContextCategory::ToolResults, tool_res),
-        (ContextCategory::Messages, msgs),
+    let categories = [
+        (ContextCategory::SystemPrompt, allocated[0]),
+        (ContextCategory::MemoryFiles, allocated[1]),
+        (ContextCategory::Tools, allocated[2]),
+        (ContextCategory::Skills, allocated[3]),
+        (ContextCategory::ToolResults, allocated[4]),
+        (ContextCategory::Messages, allocated[5]),
         (ContextCategory::Other, other),
-    ] {
+    ];
+
+    let mut out = Vec::with_capacity(7);
+    for (cat, val) in categories {
         if val > 0 {
             out.push(ContextCategoryUsage {
                 category: cat,
@@ -1980,4 +2031,99 @@ pub fn build_browser_subagent_tier1_prompt(
          - Staged upload filenames (ONLY for `browser_upload_file`, NEVER read): {uploads_line}\n\
          - Read-only reference files (`read_reference_file`): {refs_line}"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sum_cats(cats: &[ContextCategoryUsage]) -> u64 {
+        cats.iter().map(|c| c.tokens).sum()
+    }
+
+    fn cat_tokens(cats: &[ContextCategoryUsage], target: ContextCategory) -> u64 {
+        cats.iter()
+            .find(|c| c.category == target)
+            .map(|c| c.tokens)
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn test_build_context_categories_never_collapses_messages_or_exceeds_actual() {
+        // Exact reproducers of the old `.round()` over-allocation bug:
+        // Case 1: 6 equal categories (sum=6), actual=3 -> old code rounded 5 categories to 1 each
+        //         (partial=5 > 3), collapsing Messages to 0 and summing to 5 != 3!
+        let (total, cats) = build_context_categories(1, 1, 1, 1, 1, 1, Some(3));
+        assert_eq!(total, 3);
+        assert_eq!(sum_cats(&cats), 3);
+        assert!(
+            cat_tokens(&cats, ContextCategory::Messages) >= 1,
+            "Messages must keep guaranteed non-zero floor, got {cats:?}"
+        );
+
+        // Case 2: 5 equal large categories + smaller Messages, tight actual=3
+        let (total, cats) = build_context_categories(100, 100, 100, 100, 100, 10, Some(3));
+        assert_eq!(total, 3);
+        assert_eq!(sum_cats(&cats), 3);
+        assert!(cat_tokens(&cats, ContextCategory::Messages) >= 1);
+
+        // Case 3: Heavy system prompt + tiny Messages, actual=50 -> Messages must NOT collapse to 0
+        let (total, cats) = build_context_categories(10_000, 0, 0, 0, 0, 10, Some(50));
+        assert_eq!(total, 50);
+        assert_eq!(sum_cats(&cats), 50);
+        assert_eq!(cat_tokens(&cats, ContextCategory::Messages), 1);
+        assert_eq!(cat_tokens(&cats, ContextCategory::SystemPrompt), 49);
+
+        // Case 4: When messages_tokens == 0, Messages MUST stay 0 (no fabricated tokens)
+        let (total, cats) = build_context_categories(500, 300, 200, 0, 0, 0, Some(250));
+        assert_eq!(total, 250);
+        assert_eq!(sum_cats(&cats), 250);
+        assert_eq!(cat_tokens(&cats, ContextCategory::Messages), 0);
+
+        // Case 5: actual == 0 -> all zero
+        let (total, cats) = build_context_categories(100, 100, 100, 100, 100, 100, Some(0));
+        assert_eq!(total, 0);
+        assert!(cats.is_empty());
+
+        // Case 6: actual > estimated_sum -> Other absorbs exact surplus
+        let (total, cats) = build_context_categories(100, 50, 50, 25, 25, 250, Some(600));
+        assert_eq!(total, 600);
+        assert_eq!(sum_cats(&cats), 600);
+        assert_eq!(cat_tokens(&cats, ContextCategory::Other), 100);
+        assert_eq!(cat_tokens(&cats, ContextCategory::Messages), 250);
+    }
+
+    #[test]
+    fn test_build_context_categories_exact_conservation_sweep_and_u64_overflow_safety() {
+        // Sweep diverse ratios and tight budgets to verify exact sum == actual and Messages >= 1.
+        for actual in 1u64..=37 {
+            let (total, cats) = build_context_categories(11, 13, 17, 19, 23, 7, Some(actual));
+            assert_eq!(total, actual);
+            assert_eq!(
+                sum_cats(&cats),
+                actual,
+                "sum mismatch for actual={actual}: {cats:?}"
+            );
+            assert!(
+                cat_tokens(&cats, ContextCategory::Messages) >= 1,
+                "Messages collapsed to 0 for actual={actual}: {cats:?}"
+            );
+        }
+
+        // Extreme u64 values must never overflow in u128 Hamilton arithmetic.
+        let huge = u64::MAX / 4;
+        let (total, cats) =
+            build_context_categories(huge, huge, huge, huge, huge, huge, Some(u64::MAX / 2));
+        assert_eq!(total, u64::MAX / 2);
+        assert_eq!(sum_cats(&cats), u64::MAX / 2);
+        assert!(cat_tokens(&cats, ContextCategory::Messages) > 0);
+    }
+
+    #[test]
+    fn test_estimate_tokens_handles_ascii_cjk_and_empty() {
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens("a"), 1);
+        assert_eq!(estimate_tokens("abcd"), 1);
+        assert_eq!(estimate_tokens("你好世界"), 6);
+    }
 }

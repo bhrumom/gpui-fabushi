@@ -118,8 +118,6 @@ async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
-prost = "0.13"
-prost-types = "0.13"
 
 # --- Storage, Database & Full-Text Search ---
 rusqlite = { version = "0.39", features = ["bundled", "backup", "blob"] }
@@ -134,21 +132,16 @@ sha1 = "0.10"
 hmac = "0.12"
 hkdf = "0.12"
 argon2 = "0.5"
-webauthn-rs = { version = "0.5", features = ["danger-allow-state-leaks"] }
 zeroize = { version = "1", features = ["derive"] }
 getrandom = "0.2"
 k256 = { version = "0.13", features = ["ecdsa", "sha256"] }
 p256 = { version = "0.13", features = ["ecdsa", "sha256"] }
-bs58 = "0.5"
-data-encoding = "2"
 unicode-segmentation = "1"
 hex = "0.4"
 zstd = "0.13"
 
 # --- Real-Time Audio / Video & WebRTC ---
 webrtc = "0.11"
-hound = "3.5"
-rubato = "0.16"
 
 # --- Graphics & Media Processing ---
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }

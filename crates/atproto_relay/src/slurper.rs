@@ -2,11 +2,10 @@
 //! sliding-window rate limits, cursor checkpointing, and exponential backoff reconnects.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
-use parking_lot::Mutex;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -32,7 +31,7 @@ impl Slurper {
 
     /// Starts (or ensures running) an upstream WebSocket consumer task for normalized `hostname`.
     pub fn ensure_host_task(&self, service: RelayService, hostname: String) {
-        let mut map = self.tasks.lock();
+        let mut map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = map.get(&hostname)
             && !existing.is_finished()
         {
@@ -45,14 +44,19 @@ impl Slurper {
 
     /// Immediately aborts and removes the upstream WebSocket task for `hostname` (if running).
     pub fn stop_host(&self, hostname: &str) {
-        if let Some(handle) = self.tasks.lock().remove(hostname) {
+        if let Some(handle) = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(hostname)
+        {
             handle.abort();
         }
     }
 
     /// Aborts all active upstream WebSocket tasks (called during graceful shutdown).
     pub fn stop_all(&self) {
-        let mut map = self.tasks.lock();
+        let mut map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         for (_, handle) in map.drain() {
             handle.abort();
         }
@@ -60,7 +64,7 @@ impl Slurper {
 
     /// Returns the list of currently active (non-finished) upstream PDS hostnames.
     pub fn active_upstreams(&self) -> Vec<String> {
-        let mut map = self.tasks.lock();
+        let mut map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, h| !h.is_finished());
         let mut hosts: Vec<String> = map.keys().cloned().collect();
         hosts.sort();

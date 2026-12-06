@@ -6,11 +6,10 @@ pub mod feed_ops;
 pub mod notif_misc_ops;
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use axum::Router;
 use chrono::Utc;
-use parking_lot::RwLock;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tracing::warn;
@@ -144,18 +143,30 @@ impl AppViewService {
         let verifier_did = ozone.config().verifier_did.clone();
         self.inner.auth.register_did_document(ozone.did_document());
         {
-            let mut tv = self.inner.trusted_verifiers.write();
+            let mut tv = self
+                .inner
+                .trusted_verifiers
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             tv.insert(did.clone());
             if let Some(vd) = verifier_did {
                 tv.insert(vd);
             }
         }
-        let mut guard = self.inner.ozone_services.write();
+        let mut guard = self
+            .inner
+            .ozone_services
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         guard.retain(|s| s.config().service_did != did);
         guard.push(ozone);
         drop(guard);
 
-        let mut def = self.inner.default_labeler.write();
+        let mut def = self
+            .inner
+            .default_labeler
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if def.is_none() {
             *def = Some(AcceptedLabeler {
                 did,
@@ -168,14 +179,22 @@ impl AppViewService {
     pub fn attach_feedgen(&self, feedgen: FeedGenService) {
         let did = feedgen.config().service_did.clone();
         self.inner.auth.register_did_document(feedgen.did_document());
-        let mut guard = self.inner.feedgen_services.write();
+        let mut guard = self
+            .inner
+            .feedgen_services
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         guard.retain(|s| s.config().service_did != did);
         guard.push(feedgen);
     }
 
     /// Attaches an in-process `PdsService` as the authoritative blob provider for `/img/{preset}/{did}/{cid}`.
     pub fn attach_pds_blobs(&self, pds: PdsService) {
-        let mut providers = self.inner.blob_providers.write();
+        let mut providers = self
+            .inner
+            .blob_providers
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         providers.clear();
         providers.push(Arc::new(PdsBlobProvider::new(pds)));
         providers.push(Arc::new(self.inner.memory_blobs.clone()));
@@ -183,12 +202,20 @@ impl AppViewService {
 
     /// Prepends a custom [`BlobProvider`] implementation for thumbnail proxy lookups.
     pub fn add_blob_provider(&self, provider: Arc<dyn BlobProvider>) {
-        self.inner.blob_providers.write().insert(0, provider);
+        self.inner
+            .blob_providers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(0, provider);
     }
 
     /// Registers a DID as a trusted verifier whose `app.bsky.graph.verification` records confer `"valid"` status.
     pub fn add_trusted_verifier(&self, did: Did) {
-        self.inner.trusted_verifiers.write().insert(did);
+        self.inner
+            .trusted_verifiers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(did);
     }
 
     /// Configures whether outbound HTTP requests to remote FeedGens/Labelers permit dev `http://` & loopback targets.
@@ -330,7 +357,12 @@ impl AppViewService {
         &self,
         header: Option<&str>,
     ) -> AppViewResult<Vec<AcceptedLabeler>> {
-        let default = self.inner.default_labeler.read().clone();
+        let default = self
+            .inner
+            .default_labeler
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         parse_accept_labelers_header(header, default.as_ref())
     }
 
@@ -359,6 +391,7 @@ impl AppViewService {
                 .inner
                 .ozone_services
                 .read()
+                .unwrap_or_else(|e| e.into_inner())
                 .iter()
                 .find(|s| s.config().service_did == labeler.did)
                 .cloned();
@@ -455,7 +488,12 @@ impl AppViewService {
             service_url: &self.inner.config.service_url,
             viewer,
             labels,
-            trusted_verifiers: self.inner.trusted_verifiers.read().clone(),
+            trusted_verifiers: self
+                .inner
+                .trusted_verifiers
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
     }
 
@@ -516,7 +554,12 @@ impl AppViewService {
                 )));
             }
         }
-        let providers = self.inner.blob_providers.read().clone();
+        let providers = self
+            .inner
+            .blob_providers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         for provider in providers {
             if let Some((_mime, bytes)) = provider.fetch_blob(did, cid).await? {
                 return process_image_preset(&bytes, preset);
@@ -547,6 +590,7 @@ impl AppViewService {
         self.inner
             .feedgen_services
             .read()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|fg| fg.config().service_did == *service_did)
             .cloned()
@@ -557,6 +601,7 @@ impl AppViewService {
         self.inner
             .ozone_services
             .read()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|oz| oz.config().service_did == *service_did)
             .cloned()
@@ -595,7 +640,13 @@ impl AppViewService {
         let mut out = Vec::new();
         let now = Datetime::now().to_string();
         let now_ms = Utc::now().timestamp_millis();
-        for fg in self.inner.feedgen_services.read().iter() {
+        for fg in self
+            .inner
+            .feedgen_services
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
             let desc = fg.describe_feed_generator();
             for feed in desc.feeds {
                 let rkey = feed

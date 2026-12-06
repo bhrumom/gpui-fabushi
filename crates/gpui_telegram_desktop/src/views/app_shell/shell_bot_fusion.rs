@@ -1263,6 +1263,8 @@ pub struct ShellBotFusionState {
     pub side_terminal_sessions: HashMap<String, LocalSideTerminalHandle>,
     /// Shared avatar-flight & right-edge profile panel open/close transition state.
     pub profile_card_motion: ProfileCardMotionState,
+    /// Last structured error from local `FabushiBotFusionRuntime` open/read/write operations.
+    pub last_runtime_error: Option<String>,
 }
 
 /// Duration (ms) for avatar flying from chat header center to right-edge profile panel.
@@ -1701,7 +1703,8 @@ pub fn format_routine_schedule_label(schedule: &RoutineSchedule, is_zh: bool) ->
     }
 }
 
-/// Builds a valid 4-node DAG (`Trigger -> Agent -> Approval -> Output`) for the active Bot.
+/// Builds a valid 4-node DAG (`Trigger -> Approval -> Agent -> Output`) for the active Bot
+/// so human approval gates execution before any Agent step runs.
 pub fn build_starter_approval_workflow_graph(
     openbot_agent_id: &str,
     bot_name: &str,
@@ -1710,6 +1713,16 @@ pub fn build_starter_approval_workflow_graph(
     trigger_fields.insert(
         "label".to_string(),
         WorkflowFieldValue::Text("触发入口".to_string()),
+    );
+
+    let mut approval_fields = BTreeMap::new();
+    approval_fields.insert(
+        "title".to_string(),
+        WorkflowFieldValue::Text(format!("{bot_name} 执行审批")),
+    );
+    approval_fields.insert(
+        "prompt".to_string(),
+        WorkflowFieldValue::Text("确认方案无误后点击批准，继续由 Agent 执行并输出最终结果。".to_string()),
     );
 
     let mut agent_fields = BTreeMap::new();
@@ -1722,16 +1735,6 @@ pub fn build_starter_approval_workflow_graph(
         WorkflowFieldValue::Text(format!(
             "由 {bot_name} 分析当前任务输入，生成执行方案并准备交付物。"
         )),
-    );
-
-    let mut approval_fields = BTreeMap::new();
-    approval_fields.insert(
-        "title".to_string(),
-        WorkflowFieldValue::Text(format!("{bot_name} 执行审批")),
-    );
-    approval_fields.insert(
-        "prompt".to_string(),
-        WorkflowFieldValue::Text("确认方案无误后点击批准，继续输出最终结果。".to_string()),
     );
 
     let mut output_fields = BTreeMap::new();
@@ -1752,21 +1755,21 @@ pub fn build_starter_approval_workflow_graph(
                 schedule: None,
             },
             WorkflowNode {
-                id: "n-agent".to_string(),
-                kind: WorkflowNodeKind::Agent,
+                id: "n-approval".to_string(),
+                kind: WorkflowNodeKind::Approval,
                 at: WorkflowPoint { x: 340.0, y: 80.0 },
                 size: None,
                 locked: None,
-                fields: agent_fields,
+                fields: approval_fields,
                 schedule: None,
             },
             WorkflowNode {
-                id: "n-approval".to_string(),
-                kind: WorkflowNodeKind::Approval,
+                id: "n-agent".to_string(),
+                kind: WorkflowNodeKind::Agent,
                 at: WorkflowPoint { x: 640.0, y: 80.0 },
                 size: None,
                 locked: None,
-                fields: approval_fields,
+                fields: agent_fields,
                 schedule: None,
             },
             WorkflowNode {
@@ -1783,20 +1786,20 @@ pub fn build_starter_approval_workflow_graph(
             WorkflowEdge {
                 id: "e-1".to_string(),
                 from: "n-trigger".to_string(),
-                to: "n-agent".to_string(),
-                port_type: WorkflowPortType::Text,
-                branch: None,
-            },
-            WorkflowEdge {
-                id: "e-2".to_string(),
-                from: "n-agent".to_string(),
                 to: "n-approval".to_string(),
                 port_type: WorkflowPortType::Text,
                 branch: None,
             },
             WorkflowEdge {
-                id: "e-3".to_string(),
+                id: "e-2".to_string(),
                 from: "n-approval".to_string(),
+                to: "n-agent".to_string(),
+                port_type: WorkflowPortType::Text,
+                branch: None,
+            },
+            WorkflowEdge {
+                id: "e-3".to_string(),
+                from: "n-agent".to_string(),
                 to: "n-output".to_string(),
                 port_type: WorkflowPortType::Text,
                 branch: None,
@@ -1849,10 +1852,19 @@ impl AppShell {
         match FabushiBotFusionRuntime::open(&dir) {
             Ok(rt) => {
                 harness.record_runtime_component("agent_workspace", &dir);
+                self.bot_fusion.last_runtime_error = None;
                 self.bot_fusion.runtime = Some(Arc::clone(&rt));
                 Some(rt)
             }
-            Err(_) => None,
+            Err(err) => {
+                eprintln!(
+                    "[FabushiDesktop][ERROR][shell_bot_fusion] P0: failed to open FabushiBotFusionRuntime dir={} error={err}",
+                    dir.display()
+                );
+                self.bot_fusion.last_runtime_error = Some(err.clone());
+                self.push_bot_fusion_step("Runtime", "error", err);
+                None
+            }
         }
     }
 
@@ -1886,13 +1898,19 @@ impl AppShell {
             .insert(fab_key, openbot_id.clone());
 
         if !bundled_skills.is_empty() {
-            let existing: HashSet<String> = rt
-                .skills()
-                .list_skills(&openbot_id)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|s| s.slug.to_ascii_lowercase())
-                .collect();
+            let existing: HashSet<String> = match rt.skills().list_skills(&openbot_id) {
+                Ok(list) => list
+                    .into_iter()
+                    .map(|s| s.slug.to_ascii_lowercase())
+                    .collect(),
+                Err(err) => {
+                    eprintln!(
+                        "[FabushiDesktop][WARN][shell_bot_fusion] failed to list existing skills agent_id={openbot_id} error={err}"
+                    );
+                    self.bot_fusion.last_runtime_error = Some(err);
+                    HashSet::new()
+                }
+            };
             for raw_skill in bundled_skills {
                 let name = raw_skill.trim();
                 if name.is_empty() {
@@ -1902,7 +1920,7 @@ impl AppShell {
                 if existing.contains(&slug) {
                     continue;
                 }
-                let _ = rt.skills().save_skill(SaveSkillInput {
+                if let Err(err) = rt.skills().save_skill(SaveSkillInput {
                     agent_id: openbot_id.clone(),
                     slug: slug.clone(),
                     name: name.to_string(),
@@ -1915,7 +1933,12 @@ impl AppShell {
                     tools: Vec::new(),
                     origin: Some("template".to_string()),
                     enabled: Some(true),
-                });
+                }) {
+                    eprintln!(
+                        "[FabushiDesktop][ERROR][shell_bot_fusion] failed to save bundled template skill agent_id={openbot_id} slug={slug} error={err}"
+                    );
+                    self.bot_fusion.last_runtime_error = Some(err);
+                }
             }
         }
 
@@ -1953,7 +1976,15 @@ impl AppShell {
             avatar_color: color_hex.map(Some),
             ..Default::default()
         };
-        rt.agents().create_agent_full(req).ok().map(|a| a.id)
+        match rt.agents().create_agent_full(req) {
+            Ok(a) => Some(a.id),
+            Err(err) => {
+                eprintln!(
+                    "[FabushiDesktop][ERROR][shell_bot_fusion] failed to create local agent foreign_title={foreign_title} error={err}"
+                );
+                None
+            }
+        }
     }
 
     pub(crate) fn active_fabushi_bot_for_fusion(&self, cx: &App) -> Option<FabushiBotSummaryDto> {
@@ -2011,78 +2042,107 @@ impl AppShell {
             return;
         };
 
+        let mut first_read_err: Option<String> = None;
+        let mut record_read_err = |domain: &str, err: String| {
+            eprintln!(
+                "[FabushiDesktop][WARN][shell_bot_fusion] failed to load snapshot section agent_id={openbot_id} domain={domain} error={err}"
+            );
+            if first_read_err.is_none() {
+                first_read_err = Some(format!("{domain}: {err}"));
+            }
+        };
+
         let mem_store = AgentMemoryStore::new(rt.database().clone());
-        let memories: Vec<BotFusionMemoryItem> = mem_store
-            .list(&openbot_id)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|m| BotFusionMemoryItem {
-                id: m.entry.id,
-                content: m.entry.text,
-                origin: format!("{:?}", m.entry.origin),
-                updated_at: m.entry.updated_at,
-            })
-            .collect();
-
-        let skills: Vec<BotFusionSkillItem> = rt
-            .skills()
-            .list_skills(&openbot_id)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| BotFusionSkillItem {
-                skill_id: s.skill_id,
-                slug: s.slug,
-                name: s.name,
-                description: s.description,
-                enabled: s.enabled,
-            })
-            .collect();
-
-        let mcp_servers: Vec<BotFusionMcpItem> = rt
-            .mcp()
-            .list_servers()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| BotFusionMcpItem {
-                id: s.id,
-                name: s.name,
-                transport: format!("{:?}", s.transport),
-                enabled: s.enabled,
-            })
-            .collect();
-
-        let routines: Vec<BotFusionRoutineItem> = rt
-            .routines()
-            .list_routines(&openbot_id, false)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|r| BotFusionRoutineItem {
-                id: r.id,
-                name: r.name,
-                schedule_label: format_routine_schedule_label(&r.trigger.schedule, is_zh),
-                active: r.active,
-                instruction: r.instruction,
-            })
-            .collect();
-
-        let mut workflows: Vec<BotFusionWorkflowItem> = Vec::new();
-        for wf_sum in rt.workflows().list_workflows().unwrap_or_default() {
-            let detail = rt.workflows().get_workflow(&wf_sum.id).ok().flatten();
-            let node_labels = detail
-                .as_ref()
-                .map(|d| {
-                    d.graph
-                        .nodes
-                        .iter()
-                        .map(workflow_node_display_label)
-                        .collect::<Vec<_>>()
+        let memories: Vec<BotFusionMemoryItem> = match mem_store.list(&openbot_id) {
+            Ok(list) => list
+                .into_iter()
+                .map(|m| BotFusionMemoryItem {
+                    id: m.entry.id,
+                    content: m.entry.text,
+                    origin: format!("{:?}", m.entry.origin),
+                    updated_at: m.entry.updated_at,
                 })
-                .unwrap_or_default();
-            let pending_card = self
-                .bot_fusion
-                .pending_ask_cards
+                .collect(),
+            Err(err) => {
+                record_read_err("memories", err);
+                Vec::new()
+            }
+        };
+
+        let skills: Vec<BotFusionSkillItem> = match rt.skills().list_skills(&openbot_id) {
+            Ok(list) => list
+                .into_iter()
+                .map(|s| BotFusionSkillItem {
+                    skill_id: s.skill_id,
+                    slug: s.slug,
+                    name: s.name,
+                    description: s.description,
+                    enabled: s.enabled,
+                })
+                .collect(),
+            Err(err) => {
+                record_read_err("skills", err);
+                Vec::new()
+            }
+        };
+
+        let mcp_servers: Vec<BotFusionMcpItem> = match rt.mcp().list_servers() {
+            Ok(list) => list
+                .into_iter()
+                .map(|s| BotFusionMcpItem {
+                    id: s.id,
+                    name: s.name,
+                    transport: format!("{:?}", s.transport),
+                    enabled: s.enabled,
+                })
+                .collect(),
+            Err(err) => {
+                record_read_err("mcp_servers", err);
+                Vec::new()
+            }
+        };
+
+        let routines: Vec<BotFusionRoutineItem> = match rt.routines().list_routines(&openbot_id, false) {
+            Ok(list) => list
+                .into_iter()
+                .map(|r| BotFusionRoutineItem {
+                    id: r.id,
+                    name: r.name,
+                    schedule_label: format_routine_schedule_label(&r.trigger.schedule, is_zh),
+                    active: r.active,
+                    instruction: r.instruction,
+                })
+                .collect(),
+            Err(err) => {
+                record_read_err("routines", err);
+                Vec::new()
+            }
+        };
+
+        // Single-pass workflow detail fetch + O(1) pending ask-card lookup (eliminates N+1 & O(W*C)).
+        let pending_by_wf: HashMap<&str, &BotFusionAskCard> = self
+            .bot_fusion
+            .pending_ask_cards
+            .iter()
+            .map(|c| (c.workflow_id.as_str(), c))
+            .collect();
+        let workflow_details = match rt.workflows().list_workflow_details() {
+            Ok(list) => list,
+            Err(err) => {
+                record_read_err("workflows", err);
+                Vec::new()
+            }
+        };
+        let mut workflows: Vec<BotFusionWorkflowItem> = Vec::with_capacity(workflow_details.len());
+        for detail in workflow_details {
+            let wf_sum = detail.summary;
+            let node_labels: Vec<String> = detail
+                .graph
+                .nodes
                 .iter()
-                .find(|c| c.workflow_id == wf_sum.id);
+                .map(workflow_node_display_label)
+                .collect();
+            let pending_card = pending_by_wf.get(wf_sum.id.as_str()).copied();
             workflows.push(BotFusionWorkflowItem {
                 id: wf_sum.id.clone(),
                 title: wf_sum.title,
@@ -2095,18 +2155,30 @@ impl AppShell {
                             "awaiting approval".to_string()
                         }
                     })
-                    .or_else(|| wf_sum.last_run.map(|lr| format!("{:?}", lr.status))),
+                    .or_else(|| wf_sum.last_run.map(|lr| lr.status)),
                 last_run_id: pending_card.map(|c| c.run_id.clone()),
                 pending_approval_node: pending_card.map(|c| c.node_id.clone()),
                 node_labels,
             });
+        }
+        if first_read_err.is_some() {
+            self.bot_fusion.last_runtime_error = first_read_err;
         }
 
         if self.bot_fusion.selected_workflow_id.is_none() {
             self.bot_fusion.selected_workflow_id = workflows.first().map(|w| w.id.clone());
         }
 
-        let queue_list = rt.scheduler().queue_list(&openbot_id).ok();
+        let queue_list = match rt.scheduler().queue_list(&openbot_id) {
+            Ok(q) => Some(q),
+            Err(err) => {
+                eprintln!(
+                    "[FabushiDesktop][WARN][shell_bot_fusion] failed to load queue list agent_id={openbot_id} error={err}"
+                );
+                self.bot_fusion.last_runtime_error = Some(format!("queue: {err}"));
+                None
+            }
+        };
         let queue_paused = queue_list.as_ref().is_some_and(|q| q.paused);
         let active_turn_id = queue_list.as_ref().and_then(|q| q.active_turn_id.clone());
         let queue_items: Vec<BotFusionQueueItem> = queue_list
@@ -2648,13 +2720,33 @@ impl AppShell {
             report_text: Some("Manual routine trigger from Fabushi Bot Inspector".to_string()),
             await_events: Vec::new(),
         });
-        if let Ok(outcome) = res {
-            self.push_bot_fusion_step(
-                "Routine Run",
-                &outcome.status,
-                format!("run {}", outcome.run_id),
-            );
-            self.enqueue_localized_toast("已立即执行定时任务", "Routine executed", 1800, cx);
+        match res {
+            Ok(outcome) => {
+                self.push_bot_fusion_step(
+                    "Routine Run",
+                    &outcome.status,
+                    format!("run {}", outcome.run_id),
+                );
+                self.enqueue_localized_toast("已立即执行定时任务", "Routine executed", 1800, cx);
+            }
+            Err(err) => {
+                let status = if err.contains("unavailable") {
+                    "unavailable"
+                } else {
+                    "error"
+                };
+                eprintln!(
+                    "[FabushiDesktop][WARN][shell_bot_fusion] routine run did not execute routine_id={routine_id} status={status} error={err}"
+                );
+                self.bot_fusion.last_runtime_error = Some(err.clone());
+                self.push_bot_fusion_step("Routine Run", status, err);
+                self.enqueue_localized_toast(
+                    "定时任务未执行：当前未配置可用的执行引擎",
+                    "Routine unavailable: no execution backend configured",
+                    2600,
+                    cx,
+                );
+            }
         }
         self.refresh_active_bot_fusion_snapshot(cx);
         cx.notify();
@@ -2671,7 +2763,7 @@ impl AppShell {
             format!("{bot_name} · Approval Flow")
         };
         let graph = build_starter_approval_workflow_graph(&ob_id, &bot_name);
-        if let Ok(saved) = rt.workflows().save_workflow(WorkflowSaveRequest {
+        match rt.workflows().save_workflow(WorkflowSaveRequest {
             workflow_id: None,
             title: title.clone(),
             graph,
@@ -2679,20 +2771,29 @@ impl AppShell {
             allow_loops: false,
             base_revision: None,
         }) {
-            self.bot_fusion.selected_workflow_id = Some(saved.workflow_id);
-            self.bot_fusion.companion_open = true;
-            self.bot_fusion.companion_tab = BotCompanionTab::Workflow;
-            self.push_bot_fusion_step(
-                "Workflow",
-                "created",
-                format!("{title} ({} nodes)", saved.node_count),
-            );
-            self.enqueue_localized_toast(
-                "已创建审批工作流并在工作台打开",
-                "Created approval workflow in Workbench",
-                2200,
-                cx,
-            );
+            Ok(saved) => {
+                self.bot_fusion.selected_workflow_id = Some(saved.workflow_id);
+                self.bot_fusion.companion_open = true;
+                self.bot_fusion.companion_tab = BotCompanionTab::Workflow;
+                self.push_bot_fusion_step(
+                    "Workflow",
+                    "created",
+                    format!("{title} ({} nodes)", saved.node_count),
+                );
+                self.enqueue_localized_toast(
+                    "已创建审批工作流并在工作台打开",
+                    "Created approval workflow in Workbench",
+                    2200,
+                    cx,
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "[FabushiDesktop][ERROR][shell_bot_fusion] failed to save starter approval workflow title={title} error={err}"
+                );
+                self.bot_fusion.last_runtime_error = Some(err.clone());
+                self.push_bot_fusion_step("Workflow", "error", err);
+            }
         }
         self.refresh_active_bot_fusion_snapshot(cx);
         cx.notify();
@@ -2709,52 +2810,88 @@ impl AppShell {
             payload: Some(format!("Triggered from {bot_name} chat")),
             approve_node: None,
             reject_node: None,
-            condition_mocks: BTreeMap::new(),
             idempotency_key: None,
         });
-        if let Ok(outcome) = res {
-            for step in &outcome.steps {
-                self.push_bot_fusion_step(
-                    format!("Step · {}", step.node_id),
-                    &step.status,
-                    step.output
-                        .clone()
-                        .unwrap_or_else(|| format!("{:?}", step.kind)),
-                );
+        match res {
+            Ok(outcome) => {
+                for step in &outcome.steps {
+                    self.push_bot_fusion_step(
+                        format!("Step · {}", step.node_id),
+                        &step.status,
+                        step.output
+                            .clone()
+                            .unwrap_or_else(|| format!("{:?}", step.kind)),
+                    );
+                }
+                if let Some(approval_step) = outcome
+                    .steps
+                    .iter()
+                    .find(|s| s.status.eq_ignore_ascii_case("approval"))
+                {
+                    let wf_title = rt
+                        .workflows()
+                        .get_workflow(&workflow_id)
+                        .ok()
+                        .flatten()
+                        .map(|d| d.summary.title)
+                        .unwrap_or_else(|| workflow_id.clone());
+                    self.bot_fusion
+                        .pending_ask_cards
+                        .retain(|c| c.workflow_id != workflow_id);
+                    self.bot_fusion.pending_ask_cards.push(BotFusionAskCard {
+                        workflow_id: workflow_id.clone(),
+                        run_id: outcome.run_id.clone(),
+                        node_id: approval_step.node_id.clone(),
+                        title: format!("工作流审批 · {wf_title}"),
+                        prompt: format!(
+                            "节点 `{}` 暂停等待你确认，批准后将自动继续下游交付。",
+                            approval_step.node_id
+                        ),
+                    });
+                    self.enqueue_localized_toast(
+                        "工作流已暂停在审批节点，请在输入框上方审批",
+                        "Workflow paused at approval gate",
+                        2600,
+                        cx,
+                    );
+                } else if outcome.status.eq_ignore_ascii_case("unavailable") {
+                    eprintln!(
+                        "[FabushiDesktop][WARN][shell_bot_fusion] workflow run halted as unavailable workflow_id={workflow_id} run_id={}",
+                        outcome.run_id
+                    );
+                    self.enqueue_localized_toast(
+                        "工作流未完成：当前缺少可用的模型/工具执行引擎",
+                        "Workflow unavailable: no execution backend configured",
+                        2600,
+                        cx,
+                    );
+                } else if outcome.status.eq_ignore_ascii_case("failed") {
+                    eprintln!(
+                        "[FabushiDesktop][WARN][shell_bot_fusion] workflow run failed workflow_id={workflow_id} run_id={}",
+                        outcome.run_id
+                    );
+                    self.enqueue_localized_toast(
+                        "工作流执行失败，请查看步骤日志",
+                        "Workflow execution failed",
+                        2600,
+                        cx,
+                    );
+                } else {
+                    self.enqueue_localized_toast("工作流执行完成", "Workflow completed", 2000, cx);
+                }
             }
-            if let Some(approval_step) = outcome
-                .steps
-                .iter()
-                .find(|s| s.status.eq_ignore_ascii_case("approval"))
-            {
-                let wf_title = rt
-                    .workflows()
-                    .get_workflow(&workflow_id)
-                    .ok()
-                    .flatten()
-                    .map(|d| d.summary.title)
-                    .unwrap_or_else(|| workflow_id.clone());
-                self.bot_fusion
-                    .pending_ask_cards
-                    .retain(|c| c.workflow_id != workflow_id);
-                self.bot_fusion.pending_ask_cards.push(BotFusionAskCard {
-                    workflow_id: workflow_id.clone(),
-                    run_id: outcome.run_id.clone(),
-                    node_id: approval_step.node_id.clone(),
-                    title: format!("工作流审批 · {wf_title}"),
-                    prompt: format!(
-                        "节点 `{}` 暂停等待你确认，批准后将自动继续下游交付。",
-                        approval_step.node_id
-                    ),
-                });
+            Err(err) => {
+                eprintln!(
+                    "[FabushiDesktop][ERROR][shell_bot_fusion] failed to run workflow workflow_id={workflow_id} error={err}"
+                );
+                self.bot_fusion.last_runtime_error = Some(err.clone());
+                self.push_bot_fusion_step("Workflow", "error", err);
                 self.enqueue_localized_toast(
-                    "工作流已暂停在审批节点，请在输入框上方审批",
-                    "Workflow paused at approval gate",
-                    2600,
+                    "无法启动工作流",
+                    "Failed to start workflow",
+                    2400,
                     cx,
                 );
-            } else {
-                self.enqueue_localized_toast("工作流执行完成", "Workflow completed", 2000, cx);
             }
         }
         self.refresh_active_bot_fusion_snapshot(cx);
@@ -2772,57 +2909,81 @@ impl AppShell {
         let Some((rt, _, _)) = self.ensure_active_openbot_agent(cx) else {
             return;
         };
-        let res = rt
-            .workflows()
-            .decide_approval(&run_id, &node_id, approve, &BTreeMap::new());
+        let res = rt.workflows().decide_approval(&run_id, &node_id, approve);
         self.bot_fusion
             .pending_ask_cards
             .retain(|c| !(c.workflow_id == workflow_id && c.run_id == run_id));
-        if let Ok(outcome) = res {
-            self.push_bot_fusion_step(
-                format!("Approval · {node_id}"),
-                if approve { "approved" } else { "rejected" },
-                format!("workflow status: {}", outcome.status),
-            );
-            if approve {
-                if let Some(next_node_id) = outcome.pending_approval_node.as_deref() {
-                    let wf_title = rt
-                        .workflows()
-                        .get_workflow(&workflow_id)
-                        .ok()
-                        .flatten()
-                        .map(|d| d.summary.title)
-                        .unwrap_or_else(|| workflow_id.clone());
-                    self.bot_fusion.pending_ask_cards.push(BotFusionAskCard {
-                        workflow_id: workflow_id.clone(),
-                        run_id: outcome.run_id.clone(),
-                        node_id: next_node_id.to_string(),
-                        title: format!("工作流审批 · {wf_title}"),
-                        prompt: format!(
-                            "节点 `{next_node_id}` 暂停等待你确认，批准后将自动继续下游交付。"
-                        ),
-                    });
-                    self.enqueue_localized_toast(
-                        "已批准，工作流进入下一审批节点",
-                        "Approved · next approval gate awaiting",
-                        2400,
-                        cx,
-                    );
+        match res {
+            Ok(outcome) => {
+                self.push_bot_fusion_step(
+                    format!("Approval · {node_id}"),
+                    if approve { "approved" } else { "rejected" },
+                    format!("workflow status: {}", outcome.status),
+                );
+                if approve {
+                    if let Some(next_node_id) = outcome.pending_approval_node.as_deref() {
+                        let wf_title = rt
+                            .workflows()
+                            .get_workflow(&workflow_id)
+                            .ok()
+                            .flatten()
+                            .map(|d| d.summary.title)
+                            .unwrap_or_else(|| workflow_id.clone());
+                        self.bot_fusion.pending_ask_cards.push(BotFusionAskCard {
+                            workflow_id: workflow_id.clone(),
+                            run_id: outcome.run_id.clone(),
+                            node_id: next_node_id.to_string(),
+                            title: format!("工作流审批 · {wf_title}"),
+                            prompt: format!(
+                                "节点 `{next_node_id}` 暂停等待你确认，批准后将自动继续下游交付。"
+                            ),
+                        });
+                        self.enqueue_localized_toast(
+                            "已批准，工作流进入下一审批节点",
+                            "Approved · next approval gate awaiting",
+                            2400,
+                            cx,
+                        );
+                    } else if outcome.status.eq_ignore_ascii_case("unavailable") {
+                        eprintln!(
+                            "[FabushiDesktop][WARN][shell_bot_fusion] workflow approved but downstream step unavailable workflow_id={workflow_id} run_id={run_id}"
+                        );
+                        self.enqueue_localized_toast(
+                            "已批准，但下游节点缺少可用执行引擎（未假成功）",
+                            "Approved · downstream step unavailable (no backend configured)",
+                            2600,
+                            cx,
+                        );
+                    } else if outcome.status.eq_ignore_ascii_case("failed") {
+                        self.enqueue_localized_toast(
+                            "已批准，但下游节点执行失败",
+                            "Approved · downstream step failed",
+                            2600,
+                            cx,
+                        );
+                    } else {
+                        self.enqueue_localized_toast(
+                            "已批准，工作流继续执行完成",
+                            "Approved · workflow resumed",
+                            2200,
+                            cx,
+                        );
+                    }
                 } else {
                     self.enqueue_localized_toast(
-                        "已批准，工作流继续执行完成",
-                        "Approved · workflow resumed",
-                        2200,
+                        "已拒绝该审批节点",
+                        "Rejected approval step",
+                        2000,
                         cx,
                     );
                 }
-            } else {
-                self.enqueue_localized_toast(
-                    "已拒绝该审批节点",
-                    "Rejected approval step",
-                    2000,
-                    cx,
+            }
+            Err(err) => {
+                eprintln!(
+                    "[FabushiDesktop][ERROR][shell_bot_fusion] failed to record workflow approval decision workflow_id={workflow_id} run_id={run_id} node_id={node_id} error={err}"
                 );
+                self.bot_fusion.last_runtime_error = Some(err.clone());
+                self.push_bot_fusion_step(format!("Approval · {node_id}"), "error", err);
             }
         }
         self.refresh_active_bot_fusion_snapshot(cx);
@@ -3232,22 +3393,35 @@ impl AppShell {
             request_id: req_id,
             source_task_id: None,
             title: title.clone(),
-            simulate_source_busy: false,
         });
-        let detail = match outcome {
-            Ok(b) => format!(
-                "branched thread {} (cloned {} msgs)",
-                b.thread_id, b.cloned_messages
-            ),
-            Err(_) => format!("created side branch from #{message_id}"),
-        };
-        self.push_bot_fusion_step("Branch", "created", detail);
-        self.enqueue_localized_toast(
-            "已从当前上下文创建新分支话题",
-            "Created branched topic",
-            2000,
-            cx,
-        );
+        match outcome {
+            Ok(b) => {
+                let detail = format!(
+                    "branched thread {} (cloned {} msgs)",
+                    b.thread_id, b.cloned_messages
+                );
+                self.push_bot_fusion_step("Branch", "created", detail);
+                self.enqueue_localized_toast(
+                    "已从当前上下文创建新分支话题",
+                    "Created branched topic",
+                    2000,
+                    cx,
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "[FabushiDesktop][ERROR][shell_bot_fusion] failed to persist branched thread message_id={message_id} error={err}"
+                );
+                self.bot_fusion.last_runtime_error = Some(err.clone());
+                self.push_bot_fusion_step("Branch", "error", err);
+                self.enqueue_localized_toast(
+                    "创建分支话题失败",
+                    "Failed to create branched topic",
+                    2400,
+                    cx,
+                );
+            }
+        }
         self.refresh_active_bot_fusion_snapshot(cx);
         cx.notify();
     }

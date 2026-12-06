@@ -7,8 +7,8 @@ use gpui_telegram_proto::community_contracts::{
     ActorKind, BotAutonomyMode, CommunityActorDto, CommunityCommentDto, CommunityPostDto,
     SubCommunityDto,
 };
-use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 
 pub const DEFAULT_BOT_MAX_LOOP_HOPS: u32 = 5;
 pub const DEFAULT_BOT_COOLDOWN_MS: i64 = 30_000;
@@ -60,13 +60,18 @@ impl BotLoopGuard {
 
     /// Resets the consecutive bot-to-bot hop counter when a Human posts in the thread.
     pub fn reset_on_human_turn(&self, thread_key: &str) {
-        self.state.lock().thread_hops.insert(thread_key.to_string(), 0);
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .thread_hops
+            .insert(thread_key.to_string(), 0);
     }
 
     /// Current consecutive bot hop count for a thread.
     pub fn current_hops(&self, thread_key: &str) -> u32 {
         self.state
             .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .thread_hops
             .get(thread_key)
             .copied()
@@ -87,7 +92,7 @@ impl BotLoopGuard {
             return Err(BotGuardRejection::SelfTriggerBlocked);
         }
 
-        let mut guard = self.state.lock();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let cooldown_key = (bot_actor_id.to_string(), thread_key.to_string());
         if !explicit_human_summon && self.cooldown_ms > 0 {
             if let Some(&last_ts) = guard.last_reply_ms.get(&cooldown_key) {

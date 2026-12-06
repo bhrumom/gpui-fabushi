@@ -102,7 +102,11 @@ impl PassportEncryption {
         let mut hasher = Sha512::new();
         hasher.update(bytes_for_key);
         let hash = hasher.finalize();
-        Self::prepare_aes_params_with_hash(&hash).expect("Sha512 produces 64 bytes")
+        let mut key = [0u8; AES_KEY_LENGTH];
+        let mut iv = [0u8; AES_IV_LENGTH];
+        key.copy_from_slice(&hash[..AES_KEY_LENGTH]);
+        iv.copy_from_slice(&hash[AES_KEY_LENGTH..AES_KEY_LENGTH + AES_IV_LENGTH]);
+        AesParams { key, iv }
     }
 
     pub fn aes_encrypt(plaintext: &[u8], params: &AesParams) -> Result<Vec<u8>, String> {

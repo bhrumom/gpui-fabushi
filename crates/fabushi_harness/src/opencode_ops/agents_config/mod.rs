@@ -1,33 +1,19 @@
-//! First-class OpenCode agent modes (`Build`, `Plan`, `Explore`), subagents
-//! (`General`, `Explore`), hidden system prompts (`Title`, `Summary`, `Compaction`),
-//! dynamic `.opencode/{agents,commands}/*.md` + `.fabushi/{agents,commands}/*.md`
-//! discovery, live `AGENTS.md`/`CLAUDE.md` `NoticeKind::Instructions` tracking,
-//! `SkillLoadError`, and layered `opencode.json(c)` parsing/merging (`OC-F22`).
+//! First-class OpenCode agent modes (`Build`, `Plan`, `Explore`), subagents,
+//! hidden system prompts, and session agent mode state (`OC-F22`).
 
-use crate::opencode_ops::permissions::{
+use super::permissions::{
     EvaluateOptions, PermissionEffect, PermissionEvaluation, PermissionRule,
     evaluate_permission_policy,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-/// Hidden system prompt for concise 3-5 word sentence-case session titles.
 pub const PROMPT_TITLE: &str = "Generate a concise 3 to 5 word sentence-case title summarizing the user's primary task. Output only the title without quotes or trailing punctuation.";
-
-/// Hidden system prompt for structured turn and session summaries.
 pub const PROMPT_SUMMARY: &str = "Summarize the completed work concisely: list modified files, verified behaviors, key design decisions, and any remaining follow-up tasks.";
-
-/// Hidden system prompt for context window compaction.
 pub const PROMPT_COMPACTION: &str = "Compact prior conversation history into a dense, lossless engineering handoff preserving exact file paths, symbol names, user constraints, architectural decisions, test status, and pending next steps.";
-
-/// Default relative directory inside `$HOME` or a workspace where `Plan` mode may write plan files.
 pub const DEFAULT_PLAN_REL_DIR: &str = ".opencode/plan";
 
-/// Hidden system prompt category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HiddenPromptKind {
@@ -54,7 +40,6 @@ impl HiddenPromptKind {
     }
 }
 
-/// Classification of an agent definition in the registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
@@ -63,7 +48,6 @@ pub enum AgentKind {
     Hidden,
 }
 
-/// Built-in primary agent operating modes (`Build`, `Plan`, `Explore`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentMode {
@@ -74,8 +58,6 @@ pub enum AgentMode {
 }
 
 impl AgentMode {
-    /// Parses a mode string (`build`, `plan`, `explore`), returning a structured validation
-    /// error for unknown modes.
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "build" => Ok(Self::Build),
@@ -96,7 +78,6 @@ impl AgentMode {
         }
     }
 
-    /// Cycles primary modes forward (`Build -> Plan -> Explore -> Build`).
     pub const fn cycle_next(&self) -> Self {
         match self {
             Self::Build => Self::Plan,
@@ -105,7 +86,6 @@ impl AgentMode {
         }
     }
 
-    /// Cycles primary modes backward (`Build -> Explore -> Plan -> Build`).
     pub const fn cycle_prev(&self) -> Self {
         match self {
             Self::Build => Self::Explore,
@@ -115,8 +95,6 @@ impl AgentMode {
     }
 }
 
-/// Delivery mode for prompt queueing and agent switching so queued prompts
-/// (`Delivery::Queue`) never mutate an active running turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
@@ -125,7 +103,6 @@ pub enum Delivery {
     Steer,
 }
 
-/// Actionable error returned when `Plan` mode blocks a file mutation outside `.opencode/plan/*`.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 #[error("Plan mode blocked '{action}' on '{resource}': {hint}")]
 pub struct BlockedError {
@@ -142,23 +119,19 @@ impl BlockedError {
         resource: impl Into<String>,
         plan_dir: &Path,
     ) -> Self {
-        let action_s = action.into();
-        let resource_s = resource.into();
         let plan_dir_s = plan_dir.to_string_lossy().replace('\\', "/");
-        let hint = format!(
-            "Plan mode is read-only outside '{plan_dir_s}' (.opencode/plan/*). Write plan documents inside '{plan_dir_s}' or ask the user to switch to the Build agent before modifying repository files."
-        );
         Self {
             agent: "plan".to_string(),
-            action: action_s,
-            resource: resource_s,
+            action: action.into(),
+            resource: resource.into(),
+            hint: format!(
+                "Plan mode is read-only outside '{plan_dir_s}' (.opencode/plan/*). Write plan documents inside '{plan_dir_s}' or ask the user to switch to the Build agent before modifying repository files."
+            ),
             plan_dir: plan_dir_s,
-            hint,
         }
     }
 }
 
-/// Definitive (non-transient) error emitted when a referenced skill fails to load.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 #[error("SkillLoadError({skill}): {message}")]
 pub struct SkillLoadError {
@@ -177,42 +150,28 @@ impl SkillLoadError {
         }
     }
 
-    /// Skill load errors are always definitive failures (`failed_for_sure() == true`).
     pub const fn failed_for_sure(&self) -> bool {
         true
     }
 
-    /// Skill load errors are never transient retries (`transient() == false`).
     pub const fn transient(&self) -> bool {
         false
     }
 }
 
-/// Structured configuration, agent validation, and JSONC parsing errors.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum ConfigError {
     #[error("Unknown agent mode '{mode}'; supported modes: {supported:?}")]
-    UnknownAgentMode {
-        mode: String,
-        supported: Vec<String>,
-    },
-
+    UnknownAgentMode { mode: String, supported: Vec<String> },
     #[error("Malformed opencode.json(c) at '{path}' (line {line}): {message}")]
-    ParseError {
-        path: String,
-        line: usize,
-        message: String,
-    },
-
+    ParseError { path: String, line: usize, message: String },
     #[error("Validation error in config '{path}': {message}")]
     ValidationError { path: String, message: String },
-
     #[error("I/O error reading '{path}': {message}")]
     IoError { path: String, message: String },
 }
 
-/// Full specification of a built-in or markdown-discovered agent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentDefinition {
     pub id: String,
@@ -235,7 +194,6 @@ pub struct AgentDefinition {
     pub source_path: Option<PathBuf>,
 }
 
-/// Builds the permission ruleset for `Plan` mode: read-only everywhere EXCEPT `plan_dir` / `*/.opencode/plan/*`.
 pub fn plan_mode_rules(plan_dir: &Path) -> Vec<PermissionRule> {
     let plan_glob = format!(
         "{}/*",
@@ -244,37 +202,31 @@ pub fn plan_mode_rules(plan_dir: &Path) -> Vec<PermissionRule> {
             .replace('\\', "/")
             .trim_end_matches('/')
     );
-    vec![
-        PermissionRule::deny("edit", "*")
-            .with_reason("Plan mode forbids editing repository files; switch to Build agent"),
-        PermissionRule::deny("write", "*")
-            .with_reason("Plan mode forbids writing repository files; switch to Build agent"),
-        PermissionRule::deny("patch", "*")
-            .with_reason("Plan mode forbids patching repository files; switch to Build agent"),
-        PermissionRule::allow("edit", "*/.opencode/plan/*")
-            .with_reason("Plan mode permits editing plan documents in .opencode/plan"),
-        PermissionRule::allow("write", "*/.opencode/plan/*")
-            .with_reason("Plan mode permits writing plan documents in .opencode/plan"),
-        PermissionRule::allow("patch", "*/.opencode/plan/*")
-            .with_reason("Plan mode permits patching plan documents in .opencode/plan"),
-        PermissionRule::allow("edit", ".opencode/plan/*")
-            .with_reason("Plan mode permits editing workspace .opencode/plan documents"),
-        PermissionRule::allow("write", ".opencode/plan/*")
-            .with_reason("Plan mode permits writing workspace .opencode/plan documents"),
-        PermissionRule::allow("patch", ".opencode/plan/*")
-            .with_reason("Plan mode permits patching workspace .opencode/plan documents"),
-        PermissionRule::allow("edit", plan_glob.clone())
-            .with_reason("Plan mode permits editing configured plan_dir documents"),
-        PermissionRule::allow("write", plan_glob.clone())
-            .with_reason("Plan mode permits writing configured plan_dir documents"),
-        PermissionRule::allow("patch", plan_glob)
-            .with_reason("Plan mode permits patching configured plan_dir documents"),
+    let mut rules = Vec::with_capacity(13);
+    for (act, verb) in [("edit", "editing"), ("write", "writing"), ("patch", "patching")] {
+        rules.push(PermissionRule::deny(act, "*").with_reason(format!(
+            "Plan mode forbids {verb} repository files; switch to Build agent"
+        )));
+    }
+    for (pat, scope) in [
+        ("*/.opencode/plan/*", "plan documents in .opencode/plan"),
+        (".opencode/plan/*", "workspace .opencode/plan documents"),
+        (plan_glob.as_str(), "configured plan_dir documents"),
+    ] {
+        for (act, verb) in [("edit", "editing"), ("write", "writing"), ("patch", "patching")] {
+            rules.push(
+                PermissionRule::allow(act, pat)
+                    .with_reason(format!("Plan mode permits {verb} {scope}")),
+            );
+        }
+    }
+    rules.push(
         PermissionRule::ask("read", "*.env*")
             .with_reason("Reading .env files requires explicit approval"),
-    ]
+    );
+    rules
 }
 
-/// Builds the read-only permission ruleset for `Explore` agent / subagent with `.env` ask guards.
 pub fn explore_mode_rules() -> Vec<PermissionRule> {
     vec![
         PermissionRule::deny("*", "*").with_reason("Explore agent is strictly read-only"),
@@ -288,7 +240,6 @@ pub fn explore_mode_rules() -> Vec<PermissionRule> {
     ]
 }
 
-/// Builds the permission ruleset for the `General` subagent (denies recursive `subagent` & `question`).
 pub fn general_subagent_rules() -> Vec<PermissionRule> {
     vec![
         PermissionRule::deny("subagent", "*")
@@ -302,8 +253,6 @@ pub fn general_subagent_rules() -> Vec<PermissionRule> {
     ]
 }
 
-/// Checks whether a tool action on `resource` is permitted under `Plan` mode, returning an
-/// actionable [`BlockedError`] whenever an `edit`/`write`/`patch` targets a path outside `plan_dir`.
 pub fn check_plan_mode_action(
     plan_dir: &Path,
     action: &str,
@@ -320,141 +269,99 @@ pub fn check_plan_mode_action(
     Ok(eval)
 }
 
-/// Returns all built-in OpenCode agents (`Build`, `Plan`, `Explore` primaries; `General` and
-/// `Explore` subagents; `Title`, `Summary`, `Compaction` hidden prompts).
+#[allow(clippy::too_many_arguments)]
+fn builtin_agent(
+    id: &str,
+    name: &str,
+    kind: AgentKind,
+    mode: AgentMode,
+    description: &str,
+    temperature: Option<f32>,
+    system_prompt: impl Into<String>,
+    unselected_prompt: Option<&str>,
+    permissions: Vec<PermissionRule>,
+) -> AgentDefinition {
+    AgentDefinition {
+        id: id.to_string(),
+        name: name.to_string(),
+        kind,
+        mode,
+        description: description.to_string(),
+        model: None,
+        temperature,
+        hidden: kind == AgentKind::Hidden,
+        system_prompt: system_prompt.into(),
+        unselected_prompt: unselected_prompt.map(ToString::to_string),
+        permissions,
+        source_path: None,
+    }
+}
+
 pub fn builtin_agents(plan_dir: &Path) -> Vec<AgentDefinition> {
     let plan_dir_display = plan_dir.to_string_lossy().replace('\\', "/");
+    let build_perms: Vec<PermissionRule> = ["read", "edit", "write", "patch", "glob", "grep"]
+        .into_iter()
+        .map(|a| PermissionRule::allow(a, "*"))
+        .chain([
+            PermissionRule::ask("read", "*.env*"),
+            PermissionRule::ask("external_directory", "*"),
+        ])
+        .collect();
     vec![
-        AgentDefinition {
-            id: "build".to_string(),
-            name: "Build".to_string(),
-            kind: AgentKind::Primary,
-            mode: AgentMode::Build,
-            description: "Primary engineering agent with full read, edit, shell, and verification tools.".to_string(),
-            model: None,
-            temperature: None,
-            hidden: false,
-            system_prompt: "You are the Build primary agent. Implement, edit, verify, and test changes directly in the repository.".to_string(),
-            unselected_prompt: None,
-            permissions: vec![
-                PermissionRule::allow("read", "*"),
-                PermissionRule::allow("edit", "*"),
-                PermissionRule::allow("write", "*"),
-                PermissionRule::allow("patch", "*"),
-                PermissionRule::allow("glob", "*"),
-                PermissionRule::allow("grep", "*"),
-                PermissionRule::ask("read", "*.env*"),
-                PermissionRule::ask("external_directory", "*"),
-            ],
-            source_path: None,
-        },
-        AgentDefinition {
-            id: "plan".to_string(),
-            name: "Plan".to_string(),
-            kind: AgentKind::Primary,
-            mode: AgentMode::Plan,
-            description: "Read-only architecture and planning agent; writes strictly confined to .opencode/plan/*.".to_string(),
-            model: None,
-            temperature: None,
-            hidden: false,
-            system_prompt: format!(
-                "You are the Plan primary agent. Inspect the codebase read-only and draft plans inside '{plan_dir_display}' (.opencode/plan/*). Do not modify source files; ask the user to switch to Build mode when ready to implement."
-            ),
-            unselected_prompt: Some(
-                "Plan mode is no longer active; Build mode edits are now enabled.".to_string(),
-            ),
-            permissions: plan_mode_rules(plan_dir),
-            source_path: None,
-        },
-        AgentDefinition {
-            id: "explore".to_string(),
-            name: "Explore".to_string(),
-            kind: AgentKind::Primary,
-            mode: AgentMode::Explore,
-            description: "Fast read-only codebase exploration agent with .env confirmation guard.".to_string(),
-            model: None,
-            temperature: None,
-            hidden: false,
-            system_prompt: "You are the Explore agent. Answer questions by searching and reading repository files without modifying disk state.".to_string(),
-            unselected_prompt: None,
-            permissions: explore_mode_rules(),
-            source_path: None,
-        },
-        AgentDefinition {
-            id: "general".to_string(),
-            name: "General".to_string(),
-            kind: AgentKind::Subagent,
-            mode: AgentMode::Build,
-            description: "General-purpose delegated subagent (denies nested subagent/question calls).".to_string(),
-            model: None,
-            temperature: None,
-            hidden: false,
-            system_prompt: "You are the General subagent. Execute your scoped delegated task autonomously and report concise verified results back to the parent session.".to_string(),
-            unselected_prompt: None,
-            permissions: general_subagent_rules(),
-            source_path: None,
-        },
-        AgentDefinition {
-            id: "explore_subagent".to_string(),
-            name: "Explore (Subagent)".to_string(),
-            kind: AgentKind::Subagent,
-            mode: AgentMode::Explore,
-            description: "Read-only delegated codebase search subagent.".to_string(),
-            model: None,
-            temperature: None,
-            hidden: false,
-            system_prompt: "You are the Explore subagent. Perform read-only search and analysis; never modify files.".to_string(),
-            unselected_prompt: None,
-            permissions: explore_mode_rules(),
-            source_path: None,
-        },
-        AgentDefinition {
-            id: "title".to_string(),
-            name: "Title".to_string(),
-            kind: AgentKind::Hidden,
-            mode: AgentMode::Explore,
-            description: "Hidden prompt agent for session title generation.".to_string(),
-            model: None,
-            temperature: Some(0.2),
-            hidden: true,
-            system_prompt: PROMPT_TITLE.to_string(),
-            unselected_prompt: None,
-            permissions: vec![PermissionRule::deny("*", "*")],
-            source_path: None,
-        },
-        AgentDefinition {
-            id: "summary".to_string(),
-            name: "Summary".to_string(),
-            kind: AgentKind::Hidden,
-            mode: AgentMode::Explore,
-            description: "Hidden prompt agent for turn/session summaries.".to_string(),
-            model: None,
-            temperature: Some(0.2),
-            hidden: true,
-            system_prompt: PROMPT_SUMMARY.to_string(),
-            unselected_prompt: None,
-            permissions: vec![PermissionRule::deny("*", "*")],
-            source_path: None,
-        },
-        AgentDefinition {
-            id: "compaction".to_string(),
-            name: "Compaction".to_string(),
-            kind: AgentKind::Hidden,
-            mode: AgentMode::Explore,
-            description: "Hidden prompt agent for context compaction.".to_string(),
-            model: None,
-            temperature: Some(0.1),
-            hidden: true,
-            system_prompt: PROMPT_COMPACTION.to_string(),
-            unselected_prompt: None,
-            permissions: vec![PermissionRule::deny("*", "*")],
-            source_path: None,
-        },
+        builtin_agent(
+            "build", "Build", AgentKind::Primary, AgentMode::Build,
+            "Primary engineering agent with full read, edit, shell, and verification tools.",
+            None,
+            "You are the Build primary agent. Implement, edit, verify, and test changes directly in the repository.",
+            None, build_perms,
+        ),
+        builtin_agent(
+            "plan", "Plan", AgentKind::Primary, AgentMode::Plan,
+            "Read-only architecture and planning agent; writes strictly confined to .opencode/plan/*.",
+            None,
+            format!("You are the Plan primary agent. Inspect the codebase read-only and draft plans inside '{plan_dir_display}' (.opencode/plan/*). Do not modify source files; ask the user to switch to Build mode when ready to implement."),
+            Some("Plan mode is no longer active; Build mode edits are now enabled."),
+            plan_mode_rules(plan_dir),
+        ),
+        builtin_agent(
+            "explore", "Explore", AgentKind::Primary, AgentMode::Explore,
+            "Fast read-only codebase exploration agent with .env confirmation guard.",
+            None,
+            "You are the Explore agent. Answer questions by searching and reading repository files without modifying disk state.",
+            None, explore_mode_rules(),
+        ),
+        builtin_agent(
+            "general", "General", AgentKind::Subagent, AgentMode::Build,
+            "General-purpose delegated subagent (denies nested subagent/question calls).",
+            None,
+            "You are the General subagent. Execute your scoped delegated task autonomously and report concise verified results back to the parent session.",
+            None, general_subagent_rules(),
+        ),
+        builtin_agent(
+            "explore_subagent", "Explore (Subagent)", AgentKind::Subagent, AgentMode::Explore,
+            "Read-only delegated codebase search subagent.",
+            None,
+            "You are the Explore subagent. Perform read-only search and analysis; never modify files.",
+            None, explore_mode_rules(),
+        ),
+        builtin_agent(
+            "title", "Title", AgentKind::Hidden, AgentMode::Explore,
+            "Hidden prompt agent for session title generation.",
+            Some(0.2), PROMPT_TITLE, None, vec![PermissionRule::deny("*", "*")],
+        ),
+        builtin_agent(
+            "summary", "Summary", AgentKind::Hidden, AgentMode::Explore,
+            "Hidden prompt agent for turn/session summaries.",
+            Some(0.2), PROMPT_SUMMARY, None, vec![PermissionRule::deny("*", "*")],
+        ),
+        builtin_agent(
+            "compaction", "Compaction", AgentKind::Hidden, AgentMode::Explore,
+            "Hidden prompt agent for context compaction.",
+            Some(0.1), PROMPT_COMPACTION, None, vec![PermissionRule::deny("*", "*")],
+        ),
     ]
 }
 
-/// Tracks active vs queued session agent mode so switching agent during `Delivery::Queue`
-/// records the queued mode without mutating the currently running turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionAgentModeState {
     pub session_id: String,
@@ -464,7 +371,6 @@ pub struct SessionAgentModeState {
     pub turn_running: bool,
 }
 
-/// Response DTO returned when switching a session's agent mode (`POST /sessions/{id}/mode`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModeSwitchResult {
     pub ok: bool,
@@ -487,32 +393,22 @@ impl SessionAgentModeState {
         }
     }
 
-    /// Applies an agent mode choice respecting `delivery`:
-    /// - When `turn_running && delivery == Delivery::Queue`, stores `queued_mode` without
-    ///   mutating `active_mode` of the in-flight turn.
-    /// - Otherwise updates `active_mode` immediately and clears any queued override.
     pub fn apply_choice(&mut self, next_mode: AgentMode, delivery: Delivery) -> ModeSwitchResult {
-        if self.turn_running && delivery == Delivery::Queue {
+        let queued = if self.turn_running && delivery == Delivery::Queue {
             self.queued_mode = Some(next_mode);
-            return ModeSwitchResult {
-                ok: true,
-                session_id: self.session_id.clone(),
-                mode: next_mode.as_str().to_string(),
-                agent: next_mode.as_str().to_string(),
-                active_mode: self.active_mode.as_str().to_string(),
-                queued_mode: Some(next_mode.as_str().to_string()),
-                mutated_running_turn: false,
-            };
-        }
-        self.active_mode = next_mode;
-        self.queued_mode = None;
+            Some(next_mode.as_str().to_string())
+        } else {
+            self.active_mode = next_mode;
+            self.queued_mode = None;
+            None
+        };
         ModeSwitchResult {
             ok: true,
             session_id: self.session_id.clone(),
             mode: next_mode.as_str().to_string(),
             agent: next_mode.as_str().to_string(),
             active_mode: self.active_mode.as_str().to_string(),
-            queued_mode: None,
+            queued_mode: queued,
             mutated_running_turn: false,
         }
     }

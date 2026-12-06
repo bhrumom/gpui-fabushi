@@ -9,6 +9,51 @@ pub mod talk;
 pub mod tasks;
 pub mod wallet;
 
+pub(crate) mod sync_lock {
+    use std::sync::{
+        Mutex as StdMutex, MutexGuard, PoisonError, RwLock as StdRwLock, RwLockReadGuard,
+        RwLockWriteGuard,
+    };
+
+    #[derive(Debug, Default)]
+    pub(crate) struct Mutex<T: ?Sized>(StdMutex<T>);
+
+    impl<T> Mutex<T> {
+        pub(crate) const fn new(value: T) -> Self {
+            Self(StdMutex::new(value))
+        }
+    }
+
+    impl<T: ?Sized> Mutex<T> {
+        pub(crate) fn lock(&self) -> MutexGuard<'_, T> {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        pub(crate) fn get_mut(&mut self) -> &mut T {
+            self.0.get_mut().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    #[derive(Debug, Default)]
+    pub(crate) struct RwLock<T: ?Sized>(StdRwLock<T>);
+
+    impl<T> RwLock<T> {
+        pub(crate) const fn new(value: T) -> Self {
+            Self(StdRwLock::new(value))
+        }
+    }
+
+    impl<T: ?Sized> RwLock<T> {
+        pub(crate) fn read(&self) -> RwLockReadGuard<'_, T> {
+            self.0.read().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        pub(crate) fn write(&self) -> RwLockWriteGuard<'_, T> {
+            self.0.write().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+}
+
 /// Canonical unified Fabushi Agent facade combining the multi-bot host (`fabushi_bot`),
 /// the embedded pure-Rust agent execution runtime (`hermes`), and the absorbed pure-Rust
 /// agentic capabilities (`opencode`).

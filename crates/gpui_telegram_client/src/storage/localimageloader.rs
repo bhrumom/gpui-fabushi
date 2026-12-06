@@ -6,8 +6,8 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+use crate::storage::details::storage_file_utilities::StdMd5;
 use parking_lot::Mutex;
-use md5::Digest;
 
 pub const FILE_SIZE_LIMIT: i64 = 2_000 * 1024 * 1024;
 pub const FILE_SIZE_PREMIUM_LIMIT: i64 = 4_000 * 1024 * 1024;
@@ -123,9 +123,9 @@ impl LocalTask for ImagePrepareTask {
             .unwrap_or_else(|| "image.jpg".to_string());
 
         let data = std::fs::read(&self.path).unwrap_or_default();
-        let mut md5 = md5::Md5::new();
-        md5::Digest::update(&mut md5, &data);
-        let digest = md5::Digest::finalize(md5).to_vec();
+        let mut md5 = StdMd5::new();
+        md5.update(&data);
+        let digest = md5.finalize().to_vec();
 
         self.result = Some(FilePrepareResult {
             task_id: self.id,

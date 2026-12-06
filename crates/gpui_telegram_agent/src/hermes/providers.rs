@@ -391,27 +391,40 @@ pub enum ProviderStreamEvent {
     Usage(TokenUsage),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProviderError {
-    #[error("Provider configuration error: {0}")]
     Configuration(String),
-    #[error("Provider authentication error: {0}")]
     Authentication(String),
-    #[error("Provider rate limited (HTTP {status}): {message}")]
     RateLimited {
         status: u16,
         retry_after_secs: Option<u64>,
         message: String,
     },
-    #[error("Provider upstream HTTP {status}: {message}")]
     UpstreamHttp { status: u16, message: String },
-    #[error("Provider transport error: {0}")]
     Transport(String),
-    #[error("Provider protocol error: {0}")]
     Protocol(String),
-    #[error("All providers exhausted: {0}")]
     Exhausted(String),
 }
+
+impl fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Configuration(msg) => write!(f, "Provider configuration error: {msg}"),
+            Self::Authentication(msg) => write!(f, "Provider authentication error: {msg}"),
+            Self::RateLimited {
+                status, message, ..
+            } => write!(f, "Provider rate limited (HTTP {status}): {message}"),
+            Self::UpstreamHttp { status, message } => {
+                write!(f, "Provider upstream HTTP {status}: {message}")
+            }
+            Self::Transport(msg) => write!(f, "Provider transport error: {msg}"),
+            Self::Protocol(msg) => write!(f, "Provider protocol error: {msg}"),
+            Self::Exhausted(msg) => write!(f, "All providers exhausted: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ProviderError {}
 
 impl ProviderError {
     pub fn is_retryable(&self) -> bool {
@@ -1903,69 +1916,50 @@ impl ProviderRouter {
             }
         }
 
-        if let Some(trimmed) = env.get("OPENROUTER_API_KEY") {
-            let base = env
-                .get("OPENROUTER_BASE_URL")
-                .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_string());
-            let model = env
-                .get("OPENROUTER_MODEL")
-                .unwrap_or_else(|| "anthropic/claude-sonnet-4".to_string());
-            let mut cfg = ProviderConfig::openai_compatible(
+        for (id, label, key_var, base_var, default_base, model_var, default_model) in [
+            (
                 "openrouter",
                 "OpenRouter",
-                base,
-                model.clone(),
-                trimmed,
-            );
-            cfg.preset_id = Some("openrouter".to_string());
-            self.register_provider(cfg);
-            if !active_set {
-                let _ = self.set_active("openrouter", Some(&model));
-                active_set = true;
-            }
-        }
-
-        if let Some(trimmed) = env.get("DEEPSEEK_API_KEY") {
-            let base = env
-                .get("DEEPSEEK_BASE_URL")
-                .unwrap_or_else(|| "https://api.deepseek.com/v1".to_string());
-            let model = env
-                .get("DEEPSEEK_MODEL")
-                .unwrap_or_else(|| "deepseek-chat".to_string());
-            let mut cfg = ProviderConfig::openai_compatible(
+                "OPENROUTER_API_KEY",
+                "OPENROUTER_BASE_URL",
+                "https://openrouter.ai/api/v1",
+                "OPENROUTER_MODEL",
+                "anthropic/claude-sonnet-4",
+            ),
+            (
                 "deepseek",
                 "DeepSeek",
-                base,
-                model.clone(),
-                trimmed,
-            );
-            cfg.preset_id = Some("deepseek".to_string());
-            self.register_provider(cfg);
-            if !active_set {
-                let _ = self.set_active("deepseek", Some(&model));
-                active_set = true;
-            }
-        }
-
-        if let Some(trimmed) = env.get("NOUS_API_KEY") {
-            let base = env
-                .get("NOUS_BASE_URL")
-                .unwrap_or_else(|| "https://inference-api.nousresearch.com/v1".to_string());
-            let model = env
-                .get("NOUS_MODEL")
-                .unwrap_or_else(|| "Hermes-3-Llama-3.1-70B".to_string());
-            let mut cfg = ProviderConfig::openai_compatible(
+                "DEEPSEEK_API_KEY",
+                "DEEPSEEK_BASE_URL",
+                "https://api.deepseek.com/v1",
+                "DEEPSEEK_MODEL",
+                "deepseek-chat",
+            ),
+            (
                 "nous",
                 "Nous Research",
-                base,
-                model.clone(),
-                trimmed,
-            );
-            cfg.preset_id = Some("nous".to_string());
-            self.register_provider(cfg);
-            if !active_set {
-                let _ = self.set_active("nous", Some(&model));
-                active_set = true;
+                "NOUS_API_KEY",
+                "NOUS_BASE_URL",
+                "https://inference-api.nousresearch.com/v1",
+                "NOUS_MODEL",
+                "Hermes-3-Llama-3.1-70B",
+            ),
+        ] {
+            if let Some(trimmed) = env.get(key_var) {
+                let base = env
+                    .get(base_var)
+                    .unwrap_or_else(|| default_base.to_string());
+                let model = env
+                    .get(model_var)
+                    .unwrap_or_else(|| default_model.to_string());
+                let mut cfg =
+                    ProviderConfig::openai_compatible(id, label, base, model.clone(), trimmed);
+                cfg.preset_id = Some(id.to_string());
+                self.register_provider(cfg);
+                if !active_set {
+                    let _ = self.set_active(id, Some(&model));
+                    active_set = true;
+                }
             }
         }
 
@@ -5856,14 +5850,6 @@ fn is_offline_test_mode() -> bool {
         return false;
     }
     env_truthy("GPUI_OFFLINE_TEST") || is_running_in_rust_test_harness()
-}
-
-fn should_allow_local_rule_bot(cfg_test: bool) -> bool {
-    cfg_test
-        || is_running_in_rust_test_harness()
-        || env_truthy("GPUI_OFFLINE_TEST")
-        || env_truthy("FABUSHI_ALLOW_LOCAL_RULE_BOT")
-        || env_truthy("HERMES_ALLOW_LOCAL_RULE_BOT")
 }
 
 fn resolve_home_dir() -> Option<PathBuf> {

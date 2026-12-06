@@ -44,3 +44,30 @@ pub mod editor;
 pub use editor::*;
 pub mod media;
 pub use media::*;
+
+/// Current UTC Unix timestamp in milliseconds via `std::time::SystemTime`.
+#[inline]
+pub(crate) fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+/// Current UTC Unix timestamp in microseconds via `std::time::SystemTime`.
+#[inline]
+pub(crate) fn unix_now_us() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+/// Current UTC Unix timestamp in nanoseconds via `std::time::SystemTime`.
+#[inline]
+pub(crate) fn unix_now_ns() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}

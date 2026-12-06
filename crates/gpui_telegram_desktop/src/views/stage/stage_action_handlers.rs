@@ -40,11 +40,7 @@ impl ConversationStage {
             if self.row_height_cache.is_dirty() || self.row_height_cache.len() != self.messages.len() {
                 self.row_height_cache.rebuild_prefix_sums(&self.messages);
             }
-            let y_top = if idx > 0 {
-                self.row_height_cache.prefix_sums.get(idx - 1).copied().unwrap_or(0.0)
-            } else {
-                0.0
-            };
+            let y_top = self.row_height_cache.row_top_offset(idx);
             self.scroll_handle.set_offset(point(px(0.0), px(-y_top)));
             self.is_anchored_to_bottom = false;
             let quote = SelectedQuote {

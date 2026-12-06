@@ -1,6 +1,6 @@
 //! Core `FeedGenService` orchestrating Jetstream ingestion, custom feed registry, and skeleton serving.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use chrono::Utc;
 use tokio::sync::broadcast;
@@ -22,7 +22,6 @@ use atproto_core::lexicon::fabushi_bot::{
     CreationReviewStatus,
 };
 use atproto_core::syntax::{AtUri, Did, DidDocument};
-use parking_lot::RwLock;
 
 use crate::algos::{
     BuiltInFeedKind, CustomFeedSpec, infer_custom_feed_spec, run_bot_showcase, run_custom_feed,
@@ -110,11 +109,21 @@ impl FeedGenService {
     }
 
     pub fn set_creation_approval_verifier(&self, verifier: CreationApprovalVerifier) {
-        *self.inner.creation_approval_verifier.write() = Some(verifier);
+        *self
+            .inner
+            .creation_approval_verifier
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(verifier);
     }
 
     fn is_creation_approved_by_labeler(&self, uri: &str) -> bool {
-        match self.inner.creation_approval_verifier.read().as_ref() {
+        match self
+            .inner
+            .creation_approval_verifier
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             Some(verifier) => verifier(uri),
             None => true,
         }
@@ -232,8 +241,12 @@ impl FeedGenService {
                         .as_ref()
                         .map(|ls| ls.iter().map(|l| l.as_str().to_owned()).collect())
                         .unwrap_or_default();
-                    let has_creation_verifier =
-                        self.inner.creation_approval_verifier.read().is_some();
+                    let has_creation_verifier = self
+                        .inner
+                        .creation_approval_verifier
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some();
                     let (has_media, quote_uri, is_creation_ref) =
                         inspect_post_embed(&rec, &tags, has_creation_verifier);
                     let (reply_root_uri, reply_parent_uri) = match &rec.reply {
@@ -373,7 +386,7 @@ impl FeedGenService {
                     if item.review_status != CreationReviewStatus::Approved
                         || !self.is_creation_approved_by_labeler(&uri_str)
                     {
-                        let _ = self.inner.store.delete_creation_item(&uri_str);
+                        self.inner.store.delete_creation_item(&uri_str)?;
                         return Ok(());
                     }
                     let kind_str = serde_json::to_string(&item.kind)

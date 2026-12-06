@@ -20,7 +20,7 @@ use bot_browser::types::{
     SemanticLocator, TakeoverReason,
 };
 use browser_policy::{OriginPolicyConfig, normalize_origin_rule};
-use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
+use crate::sync_lock::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, broadcast, mpsc};
 use uuid::Uuid;

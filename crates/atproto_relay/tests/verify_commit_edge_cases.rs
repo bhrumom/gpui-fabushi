@@ -2,12 +2,11 @@
 //! high-S rejection, MST inversion failure, PDS host mismatch, and DID force-refresh on key rotation.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 
 use axum::Router;
 use axum::routing::get;
-use parking_lot::RwLock;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -467,7 +466,7 @@ async fn test_verify_commit_rejects_forged_high_s_mst_mismatch_pds_mismatch_and_
     let mock_app = Router::new().route(
         "/.well-known/did.json",
         get(move || {
-            let doc = doc_state.read().clone();
+            let doc = doc_state.read().unwrap().clone();
             let count = Arc::clone(&fetch_state);
             async move {
                 count.fetch_add(1, Ordering::SeqCst);
@@ -507,7 +506,7 @@ async fn test_verify_commit_rejects_forged_high_s_mst_mismatch_pds_mismatch_and_
     wt = wt1;
 
     // Rotate signing key in live DID document on server; Relay cache still holds k1!
-    *current_doc.write() = make_did_doc(&web_did, &k2, &format!("http://{web_host}"));
+    *current_doc.write().unwrap() = make_did_doc(&web_did, &k2, &format!("http://{web_host}"));
 
     let mut wt2 = wt.clone();
     let (wc2, wb2) = encode_record(&json!({"step": 2}));
@@ -536,4 +535,39 @@ async fn test_verify_commit_rejects_forged_high_s_mst_mismatch_pds_mismatch_and_
     assert_eq!(fetches.load(Ordering::SeqCst), 2);
 
     web_srv.abort();
+}
+
+#[tokio::test]
+async fn test_resolver_rejects_oversized_did_document_body() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = RelayConfig::for_testing(tmp.path().join("oversized.sqlite"));
+    cfg.dev_mode = true;
+    let relay = RelayService::new(cfg).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let web_did = Did::parse(&format!("did:web:localhost%3A{}", addr.port())).unwrap();
+    let oversized_payload = "x".repeat(atproto_relay::resolver::MAX_DID_DOC_BYTES + 1024);
+
+    let app = Router::new().route(
+        "/.well-known/did.json",
+        get(move || {
+            let body = oversized_payload.clone();
+            async move { body }
+        }),
+    );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let err = relay
+        .resolver()
+        .resolve(&web_did, true)
+        .await
+        .expect_err("oversized DID document must be rejected before unbounded buffering");
+    assert!(
+        err.to_string().contains("exceeds maximum allowed size"),
+        "expected size-bound error message, got: {err}"
+    );
+    srv.abort();
 }

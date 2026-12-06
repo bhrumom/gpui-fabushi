@@ -11,7 +11,6 @@ use gpui_telegram_proto::community_contracts::{
     ModLogEntryDto, ModQueueItemDto, ModQueueStatus, SubCommunityDto, UpdateCommunityRequest,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
-use uuid::Uuid;
 
 const COMM_SELECT_COLS: &str = "
     community_id, slug, name, description, category, icon_emoji, icon_media_id, banner_media_id,
@@ -208,7 +207,7 @@ pub fn create_community_tx(
         )));
     }
 
-    let comm_id = format!("comm_{}", Uuid::new_v4().simple());
+    let comm_id = format!("comm_{}", crate::new_simple_id());
     let category = if req.category.trim().is_empty() {
         "general".to_string()
     } else {
@@ -257,7 +256,7 @@ pub fn create_community_tx(
     tx.execute(
         "INSERT INTO community_wiki_revisions (revision_id, community_id, version, editor_actor_id, content_markdown, summary, created_at_ms)
          VALUES (?1, ?2, 1, ?3, ?4, 'Initial wiki', ?5)",
-        params![format!("rev_{}", Uuid::new_v4().simple()), comm_id, creator_actor_id, wiki, now_ms],
+        params![format!("rev_{}", crate::new_simple_id()), comm_id, creator_actor_id, wiki, now_ms],
     )
     .map_err(|e| db_err("insert initial wiki rev", e))?;
 
@@ -460,7 +459,7 @@ pub fn update_wiki_tx(
     )
     .map_err(|e| db_err("update community wiki", e))?;
 
-    let rev_id = format!("rev_{}", Uuid::new_v4().simple());
+    let rev_id = format!("rev_{}", crate::new_simple_id());
     tx.execute(
         "INSERT INTO community_wiki_revisions (revision_id, community_id, version, editor_actor_id, content_markdown, summary, created_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -556,7 +555,7 @@ pub fn enqueue_mod_item_tx(
     rule_triggered: Option<&str>,
     now_ms: i64,
 ) -> Result<ModQueueItemDto> {
-    let item_id = format!("mq_{}", Uuid::new_v4().simple());
+    let item_id = format!("mq_{}", crate::new_simple_id());
     tx.execute(
         "INSERT INTO community_mod_queue (
             item_id, community_id, target_kind, target_id, reporter_actor_id,

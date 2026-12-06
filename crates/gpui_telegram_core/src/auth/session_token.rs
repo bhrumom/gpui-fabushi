@@ -2,7 +2,19 @@ use crate::types::UserId;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
+
+/// Constant-time byte-slice equality using `std::hint::black_box` to avoid early-exit timing leaks.
+#[inline]
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
 
 /// Session security token representation with SHA-256 hash tracking and
 /// constant-time token verification matching `inherited/host/src/device_pairing_tokens.rs`
@@ -73,19 +85,37 @@ impl SessionToken {
 
     /// Constant-time verification of candidate token hash against stored hash
     pub fn verify_token_hash(&self, candidate_hash: &str) -> bool {
-        if candidate_hash.len() != self.token_hash.len() {
-            return false;
-        }
-        candidate_hash
-            .as_bytes()
-            .ct_eq(self.token_hash.as_bytes())
-            .into()
+        ct_eq_bytes(candidate_hash.as_bytes(), self.token_hash.as_bytes())
     }
 
     /// Constant-time verification of raw plaintext token by hashing and comparing
     pub fn verify_raw_token(&self, candidate_raw: &str) -> bool {
         let computed_hash = Self::hash_token(candidate_raw);
         self.verify_token_hash(&computed_hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    #[test]
+    fn verify_token_hash_constant_time_accepts_exact_and_rejects_mutations() {
+        let tok = SessionToken::new(
+            "sess-1",
+            UserId(42),
+            Utc::now() + Duration::hours(1),
+            "linux-ci",
+            "super-secret-raw-token",
+        );
+        assert!(tok.verify_raw_token("super-secret-raw-token"));
+        assert!(!tok.verify_raw_token("super-secret-raw-tokeN"));
+        assert!(!tok.verify_token_hash(&tok.token_hash[..tok.token_hash.len() - 1]));
+        assert!(!tok.verify_token_hash(""));
+        assert!(ct_eq_bytes(b"abcdef", b"abcdef"));
+        assert!(!ct_eq_bytes(b"abcdef", b"abcdeg"));
+        assert!(!ct_eq_bytes(b"abcdef", b"abcde"));
     }
 }
 

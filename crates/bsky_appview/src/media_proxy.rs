@@ -1,15 +1,15 @@
 //! Embedded `image 0.25` thumbnail proxy (`/img/{preset}/{did}/{cid}`) and pluggable `BlobProvider`.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::Cursor;
+use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
-use async_trait::async_trait;
 use image::ImageEncoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use parking_lot::RwLock;
 
 use atproto_core::cid::CidV1;
 use atproto_core::syntax::Did;
@@ -19,6 +19,13 @@ use crate::error::{AppViewError, AppViewResult};
 
 /// Maximum accepted image dimension (width or height) to guard against decompression bombs.
 pub const MAX_SOURCE_IMAGE_DIM: u32 = 16_384;
+
+/// Maximum upstream blob size accepted by [`HttpPdsBlobProvider`] (`20 MiB`) to prevent OOM DoS.
+pub const MAX_UPSTREAM_BLOB_BYTES: usize = 20 * 1024 * 1024;
+
+/// Boxed `Send` future returned by object-safe [`BlobProvider`] implementations.
+pub type BoxBlobFuture<'a> =
+    Pin<Box<dyn Future<Output = AppViewResult<Option<(String, Vec<u8>)>>> + Send + 'a>>;
 
 /// Strict allowlist of Bluesky AppView image proxy presets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -108,9 +115,8 @@ pub fn parse_image_route_params(
 }
 
 /// Pluggable async blob fetcher backing the `/img/{preset}/{did}/{cid}` thumbnail proxy.
-#[async_trait]
 pub trait BlobProvider: Send + Sync {
-    async fn fetch_blob(&self, did: &Did, cid: &CidV1) -> AppViewResult<Option<(String, Vec<u8>)>>;
+    fn fetch_blob<'a>(&'a self, did: &'a Did, cid: &'a CidV1) -> BoxBlobFuture<'a>;
 }
 
 /// In-process `BlobProvider` delegating directly to an attached `atproto_pds::PdsService`.
@@ -124,23 +130,24 @@ impl PdsBlobProvider {
     }
 }
 
-#[async_trait]
 impl BlobProvider for PdsBlobProvider {
-    async fn fetch_blob(&self, did: &Did, cid: &CidV1) -> AppViewResult<Option<(String, Vec<u8>)>> {
-        match self.pds.sync_get_blob(did, cid) {
-            Ok((mime, bytes)) => Ok(Some((mime, bytes))),
-            Err(
-                atproto_pds::error::PdsError::BlobNotFound(_)
-                | atproto_pds::error::PdsError::RepoNotFound(_)
-                | atproto_pds::error::PdsError::RepoTakendown(_)
-                | atproto_pds::error::PdsError::RepoDeactivated(_)
-                | atproto_pds::error::PdsError::AccountTakedown(_)
-                | atproto_pds::error::PdsError::InvalidRequest(_),
-            ) => Ok(None),
-            Err(e) => Err(AppViewError::Internal(format!(
-                "pds sync_get_blob failed: {e}"
-            ))),
-        }
+    fn fetch_blob<'a>(&'a self, did: &'a Did, cid: &'a CidV1) -> BoxBlobFuture<'a> {
+        Box::pin(async move {
+            match self.pds.sync_get_blob(did, cid) {
+                Ok((mime, bytes)) => Ok(Some((mime, bytes))),
+                Err(
+                    atproto_pds::error::PdsError::BlobNotFound(_)
+                    | atproto_pds::error::PdsError::RepoNotFound(_)
+                    | atproto_pds::error::PdsError::RepoTakendown(_)
+                    | atproto_pds::error::PdsError::RepoDeactivated(_)
+                    | atproto_pds::error::PdsError::AccountTakedown(_)
+                    | atproto_pds::error::PdsError::InvalidRequest(_),
+                ) => Ok(None),
+                Err(e) => Err(AppViewError::Internal(format!(
+                    "pds sync_get_blob failed: {e}"
+                ))),
+            }
+        })
     }
 }
 
@@ -158,14 +165,21 @@ impl MemoryBlobProvider {
     pub fn insert(&self, did: Did, cid: CidV1, mime_type: impl Into<String>, bytes: Vec<u8>) {
         self.blobs
             .write()
+            .unwrap_or_else(|e| e.into_inner())
             .insert((did, cid), (mime_type.into(), bytes));
     }
 }
 
-#[async_trait]
 impl BlobProvider for MemoryBlobProvider {
-    async fn fetch_blob(&self, did: &Did, cid: &CidV1) -> AppViewResult<Option<(String, Vec<u8>)>> {
-        Ok(self.blobs.read().get(&(did.clone(), cid.clone())).cloned())
+    fn fetch_blob<'a>(&'a self, did: &'a Did, cid: &'a CidV1) -> BoxBlobFuture<'a> {
+        Box::pin(async move {
+            Ok(self
+                .blobs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(did.clone(), cid.clone()))
+                .cloned())
+        })
     }
 }
 
@@ -184,43 +198,58 @@ impl HttpPdsBlobProvider {
     }
 }
 
-#[async_trait]
 impl BlobProvider for HttpPdsBlobProvider {
-    async fn fetch_blob(&self, did: &Did, cid: &CidV1) -> AppViewResult<Option<(String, Vec<u8>)>> {
-        let mut url = url::Url::parse(&format!(
-            "{}/xrpc/com.atproto.sync.getBlob",
-            self.pds_base_url
-        ))
-        .map_err(|e| AppViewError::Internal(format!("invalid pds_base_url: {e}")))?;
-        url.query_pairs_mut()
-            .append_pair("did", did.as_str())
-            .append_pair("cid", &cid.to_string());
-        let resp = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| AppViewError::Internal(format!("upstream getBlob failed: {e}")))?;
-        if resp.status().as_u16() == 404 || resp.status().as_u16() == 400 {
-            return Ok(None);
-        }
-        if !resp.status().is_success() {
-            return Err(AppViewError::Internal(format!(
-                "upstream getBlob returned HTTP {}",
-                resp.status()
-            )));
-        }
-        let mime = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .to_owned();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| AppViewError::Internal(format!("reading upstream blob failed: {e}")))?;
-        Ok(Some((mime, bytes.to_vec())))
+    fn fetch_blob<'a>(&'a self, did: &'a Did, cid: &'a CidV1) -> BoxBlobFuture<'a> {
+        Box::pin(async move {
+            let mut url = url::Url::parse(&format!(
+                "{}/xrpc/com.atproto.sync.getBlob",
+                self.pds_base_url
+            ))
+            .map_err(|e| AppViewError::Internal(format!("invalid pds_base_url: {e}")))?;
+            url.query_pairs_mut()
+                .append_pair("did", did.as_str())
+                .append_pair("cid", &cid.to_string());
+            let mut resp = self
+                .http
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| AppViewError::Internal(format!("upstream getBlob failed: {e}")))?;
+            if resp.status().as_u16() == 404 || resp.status().as_u16() == 400 {
+                return Ok(None);
+            }
+            if !resp.status().is_success() {
+                return Err(AppViewError::Internal(format!(
+                    "upstream getBlob returned HTTP {}",
+                    resp.status()
+                )));
+            }
+            if let Some(cl) = resp.content_length()
+                && cl > MAX_UPSTREAM_BLOB_BYTES as u64
+            {
+                return Err(AppViewError::InvalidRequest(format!(
+                    "upstream blob exceeds maximum allowed size of {MAX_UPSTREAM_BLOB_BYTES} bytes"
+                )));
+            }
+            let mime = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_owned();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                AppViewError::Internal(format!("reading upstream blob failed: {e}"))
+            })? {
+                if bytes.len().saturating_add(chunk.len()) > MAX_UPSTREAM_BLOB_BYTES {
+                    return Err(AppViewError::InvalidRequest(format!(
+                        "upstream blob exceeds maximum allowed size of {MAX_UPSTREAM_BLOB_BYTES} bytes"
+                    )));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(Some((mime, bytes)))
+        })
     }
 }
 

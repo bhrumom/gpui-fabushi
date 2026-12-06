@@ -14,12 +14,8 @@ base64 = { workspace = true }
 sha2 = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
-thiserror = { workspace = true }
-anyhow = { workspace = true }
 tracing = { workspace = true }
 parking_lot = { workspace = true }
-futures = { workspace = true }
-async-trait = { workspace = true }
 image = { workspace = true }
 libc = "0.2"
 xcap = "0.9.8"

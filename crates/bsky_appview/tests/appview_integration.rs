@@ -2247,13 +2247,12 @@ async fn test_end_to_end_pds_relay_jetstream_appview_feedgen_ozone() {
 
 #[tokio::test]
 async fn t5_p2_3_remote_feedgen_never_receives_raw_hs256_token_and_ssrf_blocked() {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use axum::Json;
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::get;
     use atproto_core::syntax::{DidDocument, ServiceEndpoint};
-    use parking_lot::Mutex;
 
     let tmp = TempDir::new().unwrap();
     let secret = b"appview-p23-secret-0123456789".to_vec();
@@ -2280,7 +2279,7 @@ async fn t5_p2_3_remote_feedgen_never_receives_raw_hs256_token_and_ssrf_blocked(
                     .get("authorization")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
-                *cap.lock() = val;
+                *cap.lock().unwrap() = val;
                 (StatusCode::OK, Json(json!({ "feed": [] })))
             }
         }),
@@ -2326,6 +2325,7 @@ async fn t5_p2_3_remote_feedgen_never_receives_raw_hs256_token_and_ssrf_blocked(
     assert_eq!(resp.status(), 200);
     let got_auth = captured_auth
         .lock()
+        .unwrap()
         .clone()
         .expect("remote feedgen should receive service-auth JWT");
     assert_ne!(

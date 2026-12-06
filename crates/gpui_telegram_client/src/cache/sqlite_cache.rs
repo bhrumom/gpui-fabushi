@@ -945,6 +945,27 @@ impl SqliteClientCache {
         }
     }
 
+    pub(crate) fn update_cached_dialog_summary_in_place(&self, chat: &ChatSummary) {
+        if let Ok(json) = serde_json::to_string(chat) {
+            let conn = self.conn.lock();
+            let _ = conn.execute(
+                "UPDATE cached_dialog_summaries SET payload_json = ?2 WHERE chat_id = ?1",
+                params![chat.chat_id as i64, json],
+            );
+        }
+    }
+
+    pub(crate) fn move_cached_dialog_summary_to_front(&self, chat: &ChatSummary) {
+        if let Ok(json) = serde_json::to_string(chat) {
+            let conn = self.conn.lock();
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO cached_dialog_summaries (chat_id, sort_order, payload_json)
+                 VALUES (?1, COALESCE((SELECT MIN(sort_order) - 1 FROM cached_dialog_summaries), 0), ?2)",
+                params![chat.chat_id as i64, json],
+            );
+        }
+    }
+
     pub(crate) fn delete_cached_dialog_summary(&self, chat_id: u64) {
         let conn = self.conn.lock();
         let _ = conn.execute(

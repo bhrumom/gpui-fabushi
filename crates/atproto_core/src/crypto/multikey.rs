@@ -1,6 +1,7 @@
 //! Multikey (`zQ3sh...`/`zDn...`), `did:key:z...`, and legacy `VerificationKey2019` codecs.
 
 use crate::crypto::{KeyCurve, SigningKey, VerifyingKey};
+use crate::encoding::{base58btc_decode, base58btc_encode};
 use crate::error::{AtprotoError, Result};
 use crate::syntax::did_doc::VerificationMethod;
 use zeroize::Zeroize;
@@ -26,7 +27,7 @@ impl VerifyingKey {
         let mut buf = [0u8; 35];
         buf[0..2].copy_from_slice(&self.curve().pub_multicodec_prefix());
         buf[2..35].copy_from_slice(&self.to_compressed_bytes());
-        let encoded = bs58::encode(buf).into_string();
+        let encoded = base58btc_encode(&buf);
         format!("z{encoded}")
     }
 
@@ -106,7 +107,7 @@ impl SigningKey {
         buf[0..2].copy_from_slice(&self.curve().priv_multicodec_prefix());
         let mut raw = self.to_bytes();
         buf[2..34].copy_from_slice(&raw);
-        let encoded = bs58::encode(&buf).into_string();
+        let encoded = base58btc_encode(&buf);
         raw.zeroize();
         buf.zeroize();
         format!("z{encoded}")
@@ -153,7 +154,6 @@ fn decode_multibase_z(input: &str) -> Result<Vec<u8>> {
     if body.is_empty() {
         return Err(AtprotoError::Crypto("empty base58btc multibase key".to_owned()));
     }
-    bs58::decode(body)
-        .into_vec()
+    base58btc_decode(body)
         .map_err(|e| AtprotoError::Crypto(format!("invalid base58btc multibase key: {e}")))
 }

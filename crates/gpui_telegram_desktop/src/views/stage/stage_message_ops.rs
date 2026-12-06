@@ -758,20 +758,10 @@ impl ConversationStage {
         }
         let scroll_top = f32::from(-self.scroll_handle.offset().y).max(0.0);
         let pad_top = 14.0_f32;
-        let row_top = if idx == 0 {
-            0.0
-        } else {
-            self.row_height_cache
-                .prefix_sums
-                .get(idx.saturating_sub(1))
-                .copied()
-                .unwrap_or(0.0)
-        } + pad_top;
+        let row_top = self.row_height_cache.row_top_offset(idx) + pad_top;
         let row_bottom = self
             .row_height_cache
-            .prefix_sums
-            .get(idx)
-            .copied()
+            .prefix_sum(idx)
             .map(|v| v + pad_top)
             .unwrap_or(row_top + 42.0);
         (row_top - scroll_top, row_bottom - scroll_top, viewport_h)

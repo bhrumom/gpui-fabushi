@@ -1,8 +1,7 @@
+use crate::sync_lock::Mutex;
 use gpui_telegram_core::error::{Result, TelegramError};
-use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -34,6 +33,12 @@ CREATE INDEX IF NOT EXISTS idx_sessions_chat_bot
 CREATE INDEX IF NOT EXISTS idx_sessions_parent
     ON sessions (parent_session_id);
 
+CREATE INDEX IF NOT EXISTS idx_sessions_started_at
+    ON sessions (started_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_bot_started
+    ON sessions (bot_id, started_at DESC);
+
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -51,6 +56,10 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE INDEX IF NOT EXISTS idx_messages_session_seq
     ON messages (session_id, seq ASC);
+
+CREATE INDEX IF NOT EXISTS idx_messages_tool_name
+    ON messages (tool_name)
+    WHERE tool_name IS NOT NULL AND tool_name != '';
 
 CREATE TABLE IF NOT EXISTS cron_jobs (
     id TEXT PRIMARY KEY,
@@ -141,6 +150,9 @@ CREATE TABLE IF NOT EXISTS kanban_cards (
 CREATE INDEX IF NOT EXISTS idx_kanban_cards_board_col
     ON kanban_cards (board_id, column_name, position ASC);
 
+CREATE INDEX IF NOT EXISTS idx_kanban_cards_board_updated
+    ON kanban_cards (board_id, updated_at DESC);
+
 CREATE TABLE IF NOT EXISTS kv_state (
     namespace TEXT NOT NULL DEFAULT 'default',
     key TEXT NOT NULL,
@@ -170,6 +182,9 @@ CREATE INDEX IF NOT EXISTS idx_usage_events_time
 CREATE INDEX IF NOT EXISTS idx_usage_events_user_time
     ON usage_events (user_id, occurred_at_ms DESC);
 
+CREATE INDEX IF NOT EXISTS idx_usage_events_bot_time
+    ON usage_events (bot_id, occurred_at_ms ASC);
+
 CREATE INDEX IF NOT EXISTS idx_usage_events_session
     ON usage_events (session_id);
 "#;
@@ -196,6 +211,40 @@ CREATE TRIGGER IF NOT EXISTS trg_hermes_messages_au AFTER UPDATE ON messages BEG
     DELETE FROM hermes_messages_fts WHERE rowid = old.rowid;
     INSERT INTO hermes_messages_fts(rowid, message_id, session_id, role, content)
     VALUES (new.rowid, new.id, new.session_id, new.role, new.content);
+END;
+"#;
+
+const KV_FTS5_SCHEMA_SQL: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS hermes_kv_fts USING fts5(
+    namespace UNINDEXED,
+    key,
+    value,
+    content='kv_state',
+    content_rowid='rowid',
+    tokenize="unicode61 tokenchars '_'"
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_hermes_kv_ai AFTER INSERT ON kv_state
+WHEN new.namespace != 'user_providers_state'
+BEGIN
+    INSERT INTO hermes_kv_fts(rowid, namespace, key, value)
+    VALUES (new.rowid, new.namespace, new.key, new.value);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_hermes_kv_ad AFTER DELETE ON kv_state
+WHEN old.namespace != 'user_providers_state'
+BEGIN
+    INSERT INTO hermes_kv_fts(hermes_kv_fts, rowid, namespace, key, value)
+    VALUES ('delete', old.rowid, old.namespace, old.key, old.value);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_hermes_kv_au AFTER UPDATE ON kv_state
+WHEN new.namespace != 'user_providers_state'
+BEGIN
+    INSERT INTO hermes_kv_fts(hermes_kv_fts, rowid, namespace, key, value)
+    VALUES ('delete', old.rowid, old.namespace, old.key, old.value);
+    INSERT INTO hermes_kv_fts(rowid, namespace, key, value)
+    VALUES (new.rowid, new.namespace, new.key, new.value);
 END;
 "#;
 
@@ -602,6 +651,7 @@ pub struct HermesStateStore {
     path: Option<PathBuf>,
     conn: Arc<Mutex<Connection>>,
     fts5_available: bool,
+    kv_fts5_available: bool,
 }
 
 impl std::fmt::Debug for HermesStateStore {
@@ -609,6 +659,7 @@ impl std::fmt::Debug for HermesStateStore {
         f.debug_struct("HermesStateStore")
             .field("path", &self.path)
             .field("fts5_available", &self.fts5_available)
+            .field("kv_fts5_available", &self.kv_fts5_available)
             .finish()
     }
 }
@@ -663,11 +714,13 @@ impl HermesStateStore {
         Self::run_schema_migrations(&conn)?;
 
         let fts5_available = Self::ensure_rowid_aligned_fts5(&conn);
+        let kv_fts5_available = Self::ensure_kv_fts5(&conn);
 
         Ok(Self {
             path,
             conn: Arc::new(Mutex::new(conn)),
             fts5_available,
+            kv_fts5_available,
         })
     }
 
@@ -685,16 +738,68 @@ impl HermesStateStore {
             .as_deref()
             .is_some_and(|sql| sql.contains("message_id = old.id"))
         {
-            let _ = conn.execute_batch(
+            if let Err(err) = conn.execute_batch(
                 "DROP TRIGGER IF EXISTS trg_hermes_messages_ai;
                  DROP TRIGGER IF EXISTS trg_hermes_messages_ad;
                  DROP TRIGGER IF EXISTS trg_hermes_messages_au;
                  DELETE FROM hermes_messages_fts;
                  INSERT INTO hermes_messages_fts(rowid, message_id, session_id, role, content)
                  SELECT rowid, id, session_id, role, content FROM messages;",
-            );
+            ) {
+                tracing::warn!(error = %err, "Failed to rebuild legacy hermes_messages_fts triggers");
+            }
         }
-        conn.execute_batch(FTS5_SCHEMA_SQL).is_ok()
+        match conn.execute_batch(FTS5_SCHEMA_SQL) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(error = %err, "FTS5 unavailable for hermes_messages_fts; using LIKE fallback");
+                false
+            }
+        }
+    }
+
+    fn ensure_kv_fts5(conn: &Connection) -> bool {
+        let existing_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'hermes_kv_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let needs_rebuild = existing_sql
+            .as_deref()
+            .is_some_and(|sql| !sql.contains("content='kv_state'") || sql.contains("ns_hex"));
+        if needs_rebuild {
+            if let Err(err) = conn.execute_batch(
+                "DROP TRIGGER IF EXISTS trg_hermes_kv_ai;
+                 DROP TRIGGER IF EXISTS trg_hermes_kv_ad;
+                 DROP TRIGGER IF EXISTS trg_hermes_kv_au;
+                 DROP TABLE IF EXISTS hermes_kv_fts;",
+            ) {
+                tracing::warn!(error = %err, "Failed to migrate legacy hermes_kv_fts table");
+                return false;
+            }
+        }
+        let existed = existing_sql.is_some() && !needs_rebuild;
+        if let Err(err) = conn.execute_batch(KV_FTS5_SCHEMA_SQL) {
+            tracing::warn!(error = %err, "FTS5 unavailable for hermes_kv_fts; using SQL fallback");
+            return false;
+        }
+        if !existed {
+            if let Err(err) = conn.execute(
+                "INSERT INTO hermes_kv_fts(rowid, namespace, key, value)
+                 SELECT rowid, namespace, key, value
+                 FROM kv_state
+                 WHERE namespace != 'user_providers_state'",
+                [],
+            ) {
+                tracing::warn!(error = %err, "Failed to backfill hermes_kv_fts on schema upgrade");
+                return false;
+            }
+        }
+        true
     }
 
     fn run_schema_migrations(conn: &Connection) -> Result<()> {
@@ -1142,12 +1247,13 @@ impl HermesStateStore {
             if sid.trim().is_empty() {
                 continue;
             }
-            if let Ok((u, a)) = stmt.query_row(params![sid, since_ms], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-            }) {
-                user_total = user_total.saturating_add(u.max(0) as u64);
-                assistant_total = assistant_total.saturating_add(a.max(0) as u64);
-            }
+            let (u, a) = stmt
+                .query_row(params![sid, since_ms], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(db_err)?;
+            user_total = user_total.saturating_add(u.max(0) as u64);
+            assistant_total = assistant_total.saturating_add(a.max(0) as u64);
         }
         Ok((user_total, assistant_total))
     }
@@ -1742,8 +1848,8 @@ impl HermesStateStore {
             r#"
             SELECT m.session_id, s.title, m.id, m.seq, m.role, m.content, m.created_at
             FROM hermes_messages_fts f
-            JOIN messages m ON m.id = f.message_id
-            JOIN sessions s ON s.id = m.session_id
+            CROSS JOIN messages m ON m.rowid = f.rowid
+            CROSS JOIN sessions s ON s.id = m.session_id
             WHERE hermes_messages_fts MATCH ?
             "#,
         );
@@ -1755,7 +1861,7 @@ impl HermesStateStore {
         sql.push_str(" ORDER BY bm25(hermes_messages_fts) ASC, m.created_at DESC LIMIT ?");
         params_vec.push((limit as i64).into());
 
-        let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+        let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
         let rows = stmt
             .query_map(params_from_iter(params_vec), |row| {
                 let content: String = row.get(5)?;
@@ -1801,7 +1907,7 @@ impl HermesStateStore {
         sql.push_str(" ORDER BY m.created_at DESC, m.seq DESC LIMIT ?");
         params_vec.push((limit as i64).into());
 
-        let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+        let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
         let rows = stmt
             .query_map(params_from_iter(params_vec), |row| {
                 let content: String = row.get(5)?;
@@ -3033,10 +3139,19 @@ impl HermesStateStore {
     }
 
     fn row_to_kanban_board(row: &rusqlite::Row<'_>) -> rusqlite::Result<KanbanBoardRecord> {
+        let id: String = row.get(0)?;
         let cols_raw: String = row.get(3)?;
-        let columns: Vec<String> = serde_json::from_str(&cols_raw).unwrap_or_default();
+        let columns: Vec<String> = serde_json::from_str(&cols_raw).unwrap_or_else(|err| {
+            tracing::warn!(
+                board_id = %id,
+                column = "columns_json",
+                error = %err,
+                "Corrupt JSON in kanban_boards.columns_json; defaulting to empty list"
+            );
+            Vec::new()
+        });
         Ok(KanbanBoardRecord {
-            id: row.get(0)?,
+            id,
             name: row.get(1)?,
             description: row.get(2)?,
             columns,
@@ -3046,20 +3161,33 @@ impl HermesStateStore {
     }
 
     fn row_to_kanban_card(row: &rusqlite::Row<'_>) -> rusqlite::Result<KanbanCardRecord> {
+        let id: String = row.get(0)?;
         let labels_raw: String = row.get(7)?;
         let comments_raw: String = row.get(8)?;
         let checklist_raw: String = row.get(9)?;
+        let labels = serde_json::from_str(&labels_raw).unwrap_or_else(|err| {
+            tracing::warn!(card_id = %id, column = "labels_json", error = %err, "Corrupt JSON in kanban_cards.labels_json");
+            Vec::new()
+        });
+        let comments = serde_json::from_str(&comments_raw).unwrap_or_else(|err| {
+            tracing::warn!(card_id = %id, column = "comments_json", error = %err, "Corrupt JSON in kanban_cards.comments_json");
+            Vec::new()
+        });
+        let checklist = serde_json::from_str(&checklist_raw).unwrap_or_else(|err| {
+            tracing::warn!(card_id = %id, column = "checklist_json", error = %err, "Corrupt JSON in kanban_cards.checklist_json");
+            Vec::new()
+        });
         Ok(KanbanCardRecord {
-            id: row.get(0)?,
+            id,
             board_id: row.get(1)?,
             column_name: row.get(2)?,
             title: row.get(3)?,
             description: row.get(4)?,
             priority: row.get(5)?,
             assignee: row.get(6)?,
-            labels: serde_json::from_str(&labels_raw).unwrap_or_default(),
-            comments: serde_json::from_str(&comments_raw).unwrap_or_default(),
-            checklist: serde_json::from_str(&checklist_raw).unwrap_or_default(),
+            labels,
+            comments,
+            checklist,
             position: row.get(10)?,
             created_at: row.get(11)?,
             updated_at: row.get(12)?,
@@ -3070,46 +3198,77 @@ impl HermesStateStore {
     // Key-Value State
     // =========================================================================
 
+    pub fn kv_fts5_available(&self) -> bool {
+        self.kv_fts5_available
+    }
+
     pub fn kv_get(&self, namespace: &str, key: &str) -> Result<Option<String>> {
         let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT value FROM kv_state WHERE namespace = ?1 AND key = ?2",
-            params![namespace, key],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(db_err)
+        let mut stmt = conn
+            .prepare_cached("SELECT value FROM kv_state WHERE namespace = ?1 AND key = ?2")
+            .map_err(db_err)?;
+        stmt.query_row(params![namespace, key], |row| row.get(0))
+            .optional()
+            .map_err(db_err)
     }
 
     pub fn kv_set(&self, namespace: &str, key: &str, value: &str) -> Result<()> {
         let conn = self.conn.lock();
-        conn.execute(
-            r#"
-            INSERT INTO kv_state (namespace, key, value, updated_at)
-            VALUES (?1, ?2, ?3, ?4)
-            ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-            "#,
-            params![namespace, key, value, now_ms()],
-        )
-        .map_err(db_err)?;
+        let mut stmt = conn
+            .prepare_cached(
+                r#"
+                INSERT INTO kv_state (namespace, key, value, updated_at)
+                VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                "#,
+            )
+            .map_err(db_err)?;
+        stmt.execute(params![namespace, key, value, now_ms()])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Atomically upserts a batch of `(key, value)` pairs into `namespace` in one transaction.
+    pub fn kv_set_batch(&self, namespace: &str, entries: &[(&str, &str)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let ts = now_ms();
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    r#"
+                    INSERT INTO kv_state (namespace, key, value, updated_at)
+                    VALUES (?1, ?2, ?3, ?4)
+                    ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                    "#,
+                )
+                .map_err(db_err)?;
+            for (k, v) in entries {
+                stmt.execute(params![namespace, k, v, ts]).map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)?;
         Ok(())
     }
 
     pub fn kv_delete(&self, namespace: &str, key: &str) -> Result<bool> {
         let conn = self.conn.lock();
-        let affected = conn
-            .execute(
-                "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",
-                params![namespace, key],
-            )
+        let mut stmt = conn
+            .prepare_cached("DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2")
             .map_err(db_err)?;
+        let affected = stmt.execute(params![namespace, key]).map_err(db_err)?;
         Ok(affected > 0)
     }
 
     pub fn kv_list(&self, namespace: &str) -> Result<Vec<(String, String)>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT key, value FROM kv_state WHERE namespace = ?1 ORDER BY key ASC")
+            .prepare_cached("SELECT key, value FROM kv_state WHERE namespace = ?1 ORDER BY key ASC")
             .map_err(db_err)?;
         let rows = stmt
             .query_map(params![namespace], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -3117,6 +3276,157 @@ impl HermesStateStore {
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db_err)
     }
+
+    /// Counts entries in `namespace` directly via the `(namespace, key)` primary key index
+    /// without materializing row values into RAM.
+    pub fn kv_count(&self, namespace: &str) -> Result<usize> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare_cached("SELECT COUNT(*) FROM kv_state WHERE namespace = ?1")
+            .map_err(db_err)?;
+        let count: i64 = stmt
+            .query_row(params![namespace], |row| row.get(0))
+            .map_err(db_err)?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Indexed search over `kv_state` within `namespace`, bounded by `limit`.
+    ///
+    /// - Empty query: B-tree primary-key index scan (`ORDER BY key ASC LIMIT ?`).
+    /// - Non-CJK word/prefix query: SQLite FTS5 inverted posting lookup on `hermes_kv_fts`
+    ///   (`O(log N + K)`) driven via `CROSS JOIN`, verified against exact case-insensitive
+    ///   substring match.
+    /// - CJK or mid-word substring fallback: SQLite-side filtered `LIKE` query with `LIMIT ?`
+    ///   avoiding full-table Rust RAM materialization.
+    pub fn kv_search(
+        &self,
+        namespace: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let trimmed = query.trim();
+        let conn = self.conn.lock();
+
+        if trimmed.is_empty() {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT key, value FROM kv_state WHERE namespace = ?1 ORDER BY key ASC LIMIT ?2",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![namespace, limit as i64], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .map_err(db_err)?;
+            return rows
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db_err);
+        }
+
+        let q_lower = trimmed.to_lowercase();
+        let has_cjk = contains_cjk(trimmed);
+
+        if self.kv_fts5_available && namespace != "user_providers_state" && !has_cjk {
+            let candidate_limit = limit
+                .saturating_mul(4)
+                .max(limit)
+                .min(limit.saturating_add(128)) as i64;
+            // Try exact token posting lookup first (`O(log N + K)`), falling back to prefix
+            // wildcard lookup only when exact tokens yield 0 hits.
+            for prefix_mode in [false, true] {
+                let Some(fts_query) = sanitize_kv_fts5_query(trimmed, prefix_mode) else {
+                    break;
+                };
+                // `CROSS JOIN` guarantees SQLite drives from `hermes_kv_fts` inverted postings
+                // FIRST and performs O(log N) integer rowid lookups into `kv_state`, preventing
+                // the planner from scanning all rows in `namespace` and re-running FTS5 per row.
+                let fts_res = conn.prepare_cached(
+                    r#"
+                    SELECT k.key, k.value
+                    FROM hermes_kv_fts f
+                    CROSS JOIN kv_state k ON k.rowid = f.rowid
+                    WHERE hermes_kv_fts MATCH ?1 AND k.namespace = ?2
+                    LIMIT ?3
+                    "#,
+                );
+                match fts_res {
+                    Ok(mut stmt) => match stmt.query_map(
+                        params![fts_query, namespace, candidate_limit],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    ) {
+                        Ok(mapped) => {
+                            let mut exact_hits = Vec::with_capacity(limit);
+                            for row_res in mapped {
+                                if let Ok((k, v)) = row_res {
+                                    if k.to_lowercase().contains(&q_lower)
+                                        || v.to_lowercase().contains(&q_lower)
+                                    {
+                                        exact_hits.push((k, v));
+                                        if exact_hits.len() >= limit {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if !exact_hits.is_empty() {
+                                return Ok(exact_hits);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!(error = %err, "hermes_kv_fts query execution failed; falling back");
+                        }
+                    },
+                    Err(err) => {
+                        tracing::debug!(error = %err, "hermes_kv_fts prepare failed; falling back");
+                    }
+                }
+            }
+        }
+
+        // SQLite-side bounded fallback for CJK or mid-word substrings.
+        let pattern = format!("%{}%", escape_like(trimmed));
+        let mut stmt = conn
+            .prepare_cached(
+                r#"
+                SELECT key, value
+                FROM kv_state
+                WHERE namespace = ?1
+                  AND (LOWER(key) LIKE LOWER(?2) ESCAPE '\' OR LOWER(value) LIKE LOWER(?2) ESCAPE '\')
+                ORDER BY key ASC
+                LIMIT ?3
+                "#,
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![namespace, pattern, limit as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(db_err)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)
+    }
+}
+
+fn sanitize_kv_fts5_query(query: &str, prefix_mode: bool) -> Option<String> {
+    let tokens: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            let escaped = t.replace('"', "\"\"");
+            if prefix_mode {
+                format!("\"{escaped}\"*")
+            } else {
+                format!("\"{escaped}\"")
+            }
+        })
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    Some(tokens.join(" AND "))
 }
 
 fn contains_cjk(text: &str) -> bool {

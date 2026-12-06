@@ -15,10 +15,9 @@ pub use schema::MIGRATION_V42_COMMUNITY_SQL;
 use crate::recommender::scoring::{reddit_hot, wilson_lower_bound};
 use crate::seed::build_starter_dataset;
 use gpui_telegram_core::{Result, TelegramError};
-use parking_lot::Mutex;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub(crate) fn db_err(context: &str, err: rusqlite::Error) -> TelegramError {
     TelegramError::Database(format!("{context}: {err}"))
@@ -147,7 +146,7 @@ impl CommunityStore {
     where
         F: FnOnce(&Connection) -> Result<R>,
     {
-        let conn = self.conn.lock();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         f(&conn)
     }
 
@@ -156,7 +155,7 @@ impl CommunityStore {
     where
         F: FnOnce(&Transaction<'_>) -> Result<R>,
     {
-        let mut conn = self.conn.lock();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| db_err("begin immediate tx", e))?;

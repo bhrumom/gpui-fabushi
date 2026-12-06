@@ -13,17 +13,18 @@
 //!   `idle_ttl` unless pinned by active execution, human takeover, or pending domain approval.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use bot_browser::{
     BrowserControlMode, BrowserHostFacts, HostFactsCollector, NormalizedOrigin, SessionSandbox,
     TakeoverReason, is_chrome_tab_id, only_requester, wrap_untrusted_browser_payload,
 };
-use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
+use crate::sync_lock::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -162,15 +163,17 @@ impl std::fmt::Debug for BrowserSubagentRuntimeBinding {
 /// Cloud/desktop extension boundary trait for executing browser subagent tasks.
 /// Phase 1 implements [`LocalBrowserSubagentTransport`]; future server deployments may inject
 /// a WebSocket-backed reverse-control transport without altering main-agent tool contracts.
-#[async_trait]
 pub trait BrowserSubagentTransport: Send + Sync {
-    async fn run_task(
-        &self,
+    fn run_task<'a>(
+        &'a self,
         req: BrowserSubagentRequest,
         parent_ctx: BrowserSubagentCallContext,
-    ) -> Result<BrowserSubagentResponse, String>;
+    ) -> Pin<Box<dyn Future<Output = Result<BrowserSubagentResponse, String>> + Send + 'a>>;
 
-    async fn close_session(&self, subagent_session_id: &str) -> Result<(), String>;
+    fn close_session<'a>(
+        &'a self,
+        subagent_session_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 }
 
 /// Stateful per-session record owned by [`BrowserSubagentManager`].
@@ -202,11 +205,18 @@ impl ManagedBrowserSubagentSession {
     }
 
     pub fn unpin(&self) {
-        let _ = self
-            .pinned_count
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                Some(v.saturating_sub(1))
-            });
+        let mut cur = self.pinned_count.load(Ordering::SeqCst);
+        while cur > 0 {
+            match self.pinned_count.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
     }
 
     pub fn is_pinned(&self) -> bool {
@@ -902,13 +912,13 @@ fn extract_step_target(tool_name: &str, arguments: &Value) -> Option<String> {
     None
 }
 
-#[async_trait]
 impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
-    async fn run_task(
-        &self,
+    fn run_task<'a>(
+        &'a self,
         req: BrowserSubagentRequest,
         parent_ctx: BrowserSubagentCallContext,
-    ) -> Result<BrowserSubagentResponse, String> {
+    ) -> Pin<Box<dyn Future<Output = Result<BrowserSubagentResponse, String>> + Send + 'a>> {
+        Box::pin(async move {
         let Some(inner) = self.engine.upgrade() else {
             return Err("HermesEngine dropped before browser subagent execution".into());
         };
@@ -1466,14 +1476,20 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
             iterations_used,
             artifacts,
         })
+        })
     }
 
-    async fn close_session(&self, subagent_session_id: &str) -> Result<(), String> {
-        let registry = self
-            .engine
-            .upgrade()
-            .map(|inner| HermesEngine { inner }.browser_registry());
-        self.manager
-            .close_session(subagent_session_id, registry.as_deref())
+    fn close_session<'a>(
+        &'a self,
+        subagent_session_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let registry = self
+                .engine
+                .upgrade()
+                .map(|inner| HermesEngine { inner }.browser_registry());
+            self.manager
+                .close_session(subagent_session_id, registry.as_deref())
+        })
     }
 }

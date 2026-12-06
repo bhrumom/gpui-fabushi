@@ -3,8 +3,6 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64_STD;
 use futures::StreamExt;
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
@@ -14,6 +12,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 
 use atproto_core::cid::CidV1;
 use atproto_core::crypto::{KeyCurve, SigningKey};
+use atproto_core::encoding::base64_std_encode;
 use atproto_core::label::SignedLabel;
 use atproto_core::lexicon::com_atproto::label::{
     QueryLabelsOutput, SubscribeLabelsFrame, SubscribeLabelsMessage, decode_labels_frame,
@@ -59,7 +58,7 @@ async fn spawn_ozone(backfill_window_seq: Option<i64>) -> TestOzoneServer {
     }
     let admin_basic = format!(
         "Basic {}",
-        B64_STD.encode(format!("admin:{}", cfg.admin_password))
+        base64_std_encode(format!("admin:{}", cfg.admin_password).as_bytes())
     );
     let jwt_secret = String::from_utf8(cfg.jwt_secret.clone().unwrap()).expect("utf8 secret");
     let service_did = cfg.service_did.clone();

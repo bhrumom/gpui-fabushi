@@ -1,50 +1,52 @@
 use crate::envelope::{err_envelope, now_timestamp};
 use serde_json::{Value, json};
+use std::fmt;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum CliError {
-    #[error("Usage error: {0}")]
     Usage(String),
-
-    #[error("Unknown action or subcommand: {0}")]
     UnknownCommand(String),
-
-    #[error("Input validation error: {0}")]
     Validation(String),
-
-    #[error("Authentication required or rejected: {0}")]
     Unauthorized(String),
-
-    #[error("Approval required for '{action}' (gate_id={gate_id}): {message}")]
     ApprovalRequired {
         action: String,
         gate_id: String,
         expires_at_ms: u64,
         message: String,
     },
-
-    #[error("Action denied or forbidden: {0}")]
     Forbidden(String),
-
-    #[error("HTTP/network error: {0}")]
     Http(String),
-
-    #[error("Server returned {status}: {body}")]
     ServerError { status: u16, body: Value },
-
-    #[error("Execution error: {0}")]
     Execution(String),
-
-    #[error("Check error: {0}")]
     CheckError(String),
-
-    #[error("{code}: {message}")]
-    OrcaError {
-        code: String,
-        message: String,
-        exit_code: i32,
-    },
 }
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage(m) => write!(f, "Usage error: {m}"),
+            Self::UnknownCommand(m) => write!(f, "Unknown action or subcommand: {m}"),
+            Self::Validation(m) => write!(f, "Input validation error: {m}"),
+            Self::Unauthorized(m) => write!(f, "Authentication required or rejected: {m}"),
+            Self::ApprovalRequired {
+                action,
+                gate_id,
+                message,
+                ..
+            } => write!(
+                f,
+                "Approval required for '{action}' (gate_id={gate_id}): {message}"
+            ),
+            Self::Forbidden(m) => write!(f, "Action denied or forbidden: {m}"),
+            Self::Http(m) => write!(f, "HTTP/network error: {m}"),
+            Self::ServerError { status, body } => write!(f, "Server returned {status}: {body}"),
+            Self::Execution(m) => write!(f, "Execution error: {m}"),
+            Self::CheckError(m) => write!(f, "Check error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for CliError {}
 
 impl CliError {
     pub fn exit_code(&self) -> i32 {
@@ -56,7 +58,6 @@ impl CliError {
             Self::Unauthorized(_) => 3,
             Self::ApprovalRequired { .. } | Self::Forbidden(_) => 4,
             Self::Http(_) | Self::ServerError { .. } | Self::Execution(_) => 1,
-            Self::OrcaError { exit_code, .. } => *exit_code,
         }
     }
 
@@ -72,18 +73,11 @@ impl CliError {
             Self::ServerError { .. } => "server_error",
             Self::Execution(_) => "execution_error",
             Self::CheckError(_) => "check_error",
-            Self::OrcaError { .. } => "orca_error",
         }
     }
 
     pub fn to_json(&self) -> Value {
         match self {
-            Self::OrcaError { code, message, .. } => json!({
-                "error": {
-                    "code": code,
-                    "message": message,
-                },
-            }),
             Self::ApprovalRequired {
                 action,
                 gate_id,

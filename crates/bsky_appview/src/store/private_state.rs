@@ -2,9 +2,9 @@
 
 use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
-use uuid::Uuid;
 
 use atproto_core::cid::CidV1;
+use atproto_core::encoding::uuid_v4_string;
 use atproto_core::lexicon::app_bsky::draft::Draft;
 use atproto_core::repo::BlobRef;
 use atproto_core::syntax::{AtUri, Datetime, Did};
@@ -379,7 +379,7 @@ impl AppViewStore {
         draft
             .validate()
             .map_err(|e| AppViewError::InvalidRequest(e.to_string()))?;
-        let id = Uuid::new_v4().to_string();
+        let id = uuid_v4_string()?;
         let now = Utc::now();
         let now_iso = Datetime::from_utc(now).to_string();
         let now_ms = now.timestamp_millis();
@@ -640,7 +640,7 @@ impl AppViewStore {
         blob: &BlobRef,
         size_bytes: u64,
     ) -> AppViewResult<VideoJobRow> {
-        let job_id = format!("vid-{}", Uuid::new_v4());
+        let job_id = format!("vid-{}", uuid_v4_string()?);
         let now = Utc::now();
         let now_iso = Datetime::from_utc(now).to_string();
         let now_ms = now.timestamp_millis();

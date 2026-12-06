@@ -1,10 +1,9 @@
 //! Pure-Rust per-host sliding-window rate limiter enforcing per-second, per-hour, and per-day quotas.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use parking_lot::Mutex;
 
 use crate::config::HostRateLimits;
 
@@ -125,7 +124,7 @@ impl SlidingWindowLimiter {
         limits: HostRateLimits,
         now_ms: u64,
     ) -> Result<(), RateLimitWindow> {
-        let mut map = self.hosts.lock();
+        let mut map = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
         let state = map.entry(host.to_ascii_lowercase()).or_default();
         state.prune(now_ms);
 
@@ -145,7 +144,7 @@ impl SlidingWindowLimiter {
 
     /// Returns `(per_sec_count, per_hour_count, per_day_count)` for `host` at `now_ms`.
     pub fn current_counts_at(&self, host: &str, now_ms: u64) -> (u64, u64, u64) {
-        let mut map = self.hosts.lock();
+        let mut map = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
         let Some(state) = map.get_mut(&host.to_ascii_lowercase()) else {
             return (0, 0, 0);
         };
@@ -159,6 +158,9 @@ impl SlidingWindowLimiter {
 
     /// Clears recorded sliding-window counters for `host`.
     pub fn reset_host(&self, host: &str) {
-        self.hosts.lock().remove(&host.to_ascii_lowercase());
+        self.hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&host.to_ascii_lowercase());
     }
 }

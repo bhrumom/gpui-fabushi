@@ -1,9 +1,10 @@
 //! XRPC error types and HTTP mappings for `bsky_feedgen`.
 
+use std::fmt;
+
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use thiserror::Error;
 
 use atproto_core::error::AtprotoError;
 use atproto_core::lexicon::XrpcErrorBody;
@@ -12,29 +13,32 @@ use atproto_core::lexicon::XrpcErrorBody;
 pub type FeedGenResult<T> = std::result::Result<T, FeedGenError>;
 
 /// Canonical ATProto Custom Feed Generator errors mapped to XRPC JSON responses.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum FeedGenError {
-    #[error("unknown feed: {0}")]
     UnknownFeed(String),
-
-    #[error("unsupported algorithm: {0}")]
     UnsupportedAlgorithm(String),
-
-    #[error("invalid request: {0}")]
     InvalidRequest(String),
-
-    #[error("authentication required: {0}")]
     AuthRequired(String),
-
-    #[error("invalid token: {0}")]
     InvalidToken(String),
-
-    #[error("expired token: {0}")]
     ExpiredToken(String),
-
-    #[error("internal server error: {0}")]
     Internal(String),
 }
+
+impl fmt::Display for FeedGenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownFeed(m) => write!(f, "unknown feed: {m}"),
+            Self::UnsupportedAlgorithm(m) => write!(f, "unsupported algorithm: {m}"),
+            Self::InvalidRequest(m) => write!(f, "invalid request: {m}"),
+            Self::AuthRequired(m) => write!(f, "authentication required: {m}"),
+            Self::InvalidToken(m) => write!(f, "invalid token: {m}"),
+            Self::ExpiredToken(m) => write!(f, "expired token: {m}"),
+            Self::Internal(m) => write!(f, "internal server error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for FeedGenError {}
 
 impl FeedGenError {
     /// Returns the `(HTTP StatusCode, XRPC PascalCase error code, message)` triple.

@@ -126,24 +126,36 @@ impl ConnectionTcp {
                         break;
                     };
                     offset += header_size;
-                    if offset + len <= buffer.len() {
-                        packets.push(buffer[offset..offset + len].to_vec());
-                        offset += len;
-                    } else {
-                        break;
+                    if let Some(end) = offset.checked_add(len) {
+                        if end <= buffer.len() {
+                            packets.push(buffer[offset..end].to_vec());
+                            offset = end;
+                            continue;
+                        }
                     }
+                    break;
                 }
             }
             TransportProtocol::Intermediate | TransportProtocol::PaddedIntermediate => {
-                while offset + 4 <= buffer.len() {
-                    let len = u32::from_le_bytes(buffer[offset..offset + 4].try_into().unwrap()) as usize;
-                    offset += 4;
-                    if offset + len <= buffer.len() {
-                        packets.push(buffer[offset..offset + len].to_vec());
-                        offset += len;
-                    } else {
+                while let Some(header_end) = offset.checked_add(4) {
+                    if header_end > buffer.len() {
                         break;
                     }
+                    let len = u32::from_le_bytes([
+                        buffer[offset],
+                        buffer[offset + 1],
+                        buffer[offset + 2],
+                        buffer[offset + 3],
+                    ]) as usize;
+                    offset = header_end;
+                    if let Some(end) = offset.checked_add(len) {
+                        if end <= buffer.len() {
+                            packets.push(buffer[offset..end].to_vec());
+                            offset = end;
+                            continue;
+                        }
+                    }
+                    break;
                 }
             }
             TransportProtocol::Http => {
@@ -158,5 +170,29 @@ impl ConnectionTcp {
     pub fn send_packet(&mut self, payload: &[u8]) {
         let framed = self.frame_packet(payload);
         self.socket.queue_send(&framed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deframe_packets_handles_max_length_headers_without_overflow_or_panic() {
+        let mut conn = ConnectionTcp::new();
+        conn.base.protocol = TransportProtocol::Intermediate;
+        // Header advertising u32::MAX payload bytes on a 4-byte buffer must stop cleanly.
+        let parsed = conn.deframe_packets(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        assert!(parsed.is_empty());
+
+        let mut abridged = ConnectionTcp::new();
+        abridged.base.protocol = TransportProtocol::Abridged;
+        // Extended 0x7F header advertising huge 24-bit length*4 must stop cleanly.
+        let parsed_abridged = abridged.deframe_packets(&[0x7F, 0xFF, 0xFF, 0xFF]);
+        assert!(parsed_abridged.is_empty());
+
+        // Valid intermediate roundtrip still works identically.
+        let framed = conn.frame_packet(b"hello-mtproto");
+        assert_eq!(conn.deframe_packets(&framed), vec![b"hello-mtproto".to_vec()]);
     }
 }

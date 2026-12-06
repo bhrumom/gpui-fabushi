@@ -22,6 +22,7 @@
 pub mod cbor;
 pub mod cid;
 pub mod crypto;
+pub mod encoding;
 pub mod error;
 pub mod label;
 pub mod lexicon;

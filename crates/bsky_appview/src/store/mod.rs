@@ -5,9 +5,8 @@ pub mod private_state;
 pub mod queries;
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use atproto_core::syntax::{AtIdentifier, Datetime, Did, Handle, Tid};
@@ -355,7 +354,7 @@ impl AppViewStore {
     where
         F: FnOnce(&mut Connection) -> AppViewResult<T>,
     {
-        let mut guard = self.conn.lock();
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard)
     }
 
@@ -556,6 +555,7 @@ CREATE TABLE IF NOT EXISTS actors (
     indexed_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_actors_handle ON actors(LOWER(handle));
+CREATE INDEX IF NOT EXISTS idx_actors_active_pop ON actors(active, followers_count DESC, posts_count DESC, did ASC);
 
 CREATE TABLE IF NOT EXISTS actor_statuses (
     did TEXT PRIMARY KEY,

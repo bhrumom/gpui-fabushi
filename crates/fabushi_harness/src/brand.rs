@@ -162,13 +162,28 @@ impl BrandConfigPaths {
                     .to_string(),
             );
         }
+        let raw_bytes = raw.as_bytes();
+        let has_drive_prefix =
+            raw_bytes.len() >= 2 && raw_bytes[0].is_ascii_alphabetic() && raw_bytes[1] == b':';
+        let starts_with_sep = raw.starts_with('/') || raw.starts_with('\\');
+        let has_parent_seg = raw.split(['/', '\\']).any(|seg| seg == "..");
+        let has_unsafe_component = rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        });
         if rel.is_absolute()
-            || rel
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || rel.has_root()
+            || starts_with_sep
+            || has_drive_prefix
+            || has_parent_seg
+            || has_unsafe_component
         {
             return Err(format!(
-                "Invalid Fabushi config path `{}`: must be relative without `..` traversal so writes stay inside `{}`. Fix: pass a relative path like `config.toml` or `profiles/default.json`.",
+                "Invalid Fabushi config path `{}`: must be relative without root/drive prefix or `..` traversal so writes stay inside `{}`. Fix: pass a relative path like `config.toml` or `profiles/default.json`.",
                 raw,
                 self.primary_dir.display()
             ));
@@ -492,17 +507,28 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let paths = BrandConfigPaths::for_home(temp.path());
         assert!(paths.primary_file_for_write_checked("config.toml").is_ok());
+        assert!(paths.primary_file_for_write_checked("profiles/default.json").is_ok());
 
-        let traversal_err = paths
-            .primary_file_for_write_checked("../escape.toml")
-            .expect_err("must reject parent dir traversal");
-        assert!(traversal_err.contains(".."));
-        assert!(traversal_err.contains("Fix:"));
+        for traversal in ["../escape.toml", r"..\escape.toml", "sub/../escape.toml"] {
+            let err = paths
+                .primary_file_for_write_checked(traversal)
+                .expect_err("must reject parent dir traversal");
+            assert!(err.contains(".."), "missing traversal hint for {traversal}: {err}");
+            assert!(err.contains("Fix:"), "missing Fix hint for {traversal}: {err}");
+        }
 
-        let abs_err = paths
-            .primary_file_for_write_checked("/etc/passwd")
-            .expect_err("must reject absolute path");
-        assert!(abs_err.contains("Fix:"));
+        for escape in [
+            "/etc/passwd",
+            r"\etc\passwd",
+            r"\\server\share\config.toml",
+            r"C:\Windows\System32\drivers\etc\hosts",
+            "C:escape.toml",
+        ] {
+            let err = paths
+                .primary_file_for_write_checked(escape)
+                .expect_err("must reject rooted or prefixed escape path");
+            assert!(err.contains("Fix:"), "missing Fix hint for {escape}: {err}");
+        }
 
         let env_err = BrandEnvResolver::require_with_lookup("data_dir", |_| None)
             .expect_err("missing env must fail fast");

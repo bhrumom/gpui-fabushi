@@ -16,7 +16,6 @@ use gpui_telegram_proto::community_contracts::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::HashMap;
-use uuid::Uuid;
 
 pub(crate) fn load_poll_for_post_conn(
     conn: &Connection,
@@ -916,7 +915,7 @@ pub fn create_post_tx(
         Default::default()
     };
 
-    let root_post_id = format!("post_{}", Uuid::new_v4().simple());
+    let root_post_id = format!("post_{}", crate::new_simple_id());
     let thread_total = (1 + req.thread_parts.len()) as u32;
     let thread_root_id = (thread_total > 1).then(|| root_post_id.clone());
 
@@ -935,7 +934,7 @@ pub fn create_post_tx(
             pi.duration_secs
         };
         PollDto {
-            poll_id: format!("poll_{}", Uuid::new_v4().simple()),
+            poll_id: format!("poll_{}", crate::new_simple_id()),
             question: pi.question.trim().to_string(),
             options: pi
                 .options
@@ -1127,7 +1126,7 @@ pub fn create_post_tx(
     let mut thread_posts = Vec::with_capacity(req.thread_parts.len());
     let mut prev_id = root_post_id.clone();
     for (idx, part) in req.thread_parts.iter().enumerate() {
-        let part_id = format!("post_{}", Uuid::new_v4().simple());
+        let part_id = format!("post_{}", crate::new_simple_id());
         let part_ts = now_ms.saturating_add((idx + 1) as i64);
         let p_ent = extract_entities(&part.body);
         tx.execute(
@@ -1259,7 +1258,7 @@ pub fn update_post_tx(
         "INSERT INTO community_post_edits (edit_id, post_id, revision, editor_actor_id, previous_title, previous_body_markdown, edit_reason, edited_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', ?7)",
         params![
-            format!("edit_{}", Uuid::new_v4().simple()),
+            format!("edit_{}", crate::new_simple_id()),
             post_id,
             next_rev,
             editor_actor_id,
@@ -1780,7 +1779,7 @@ pub fn give_award_tx(
         "rocket" | "boost" => ("🚀", 20_i64),
         _ => ("🌟", 10_i64),
     };
-    let award_id = format!("aw_{}", Uuid::new_v4().simple());
+    let award_id = format!("aw_{}", crate::new_simple_id());
     tx.execute(
         "INSERT INTO community_awards (award_id, target_kind, target_id, giver_actor_id, recipient_actor_id, award_kind, icon_emoji, message, created_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -1915,68 +1914,99 @@ pub fn close_expired_polls_tx(tx: &Transaction<'_>, now_ms: i64) -> Result<Vec<S
     Ok(ids)
 }
 
-/// Checks whether `media_id` is referenced by any public published post, actor avatar/banner, or community icon/banner (M2 public media access).
+/// Checks whether `media_id` is referenced by any public published post, comment, actor avatar/banner,
+/// or community icon/banner (M2 public media access) in O(log N) via partial indexes and `comm_media_ref_index`.
 pub fn is_media_referenced_publicly_conn(conn: &Connection, media_id: &str) -> Result<bool> {
     let trimmed = media_id.trim();
     if trimmed.is_empty() {
         return Ok(false);
     }
-    let actor_hit: i64 = conn
+
+    let actor_avatar_hit: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM community_actors WHERE avatar_media_id = ?1 OR banner_media_id = ?1",
+            "SELECT EXISTS(SELECT 1 FROM community_actors WHERE avatar_media_id = ?1 LIMIT 1)",
             params![trimmed],
             |r| r.get(0),
         )
-        .map_err(|e| db_err("check actor media ref", e))?;
-    if actor_hit > 0 {
+        .map_err(|e| db_err("check actor avatar media ref", e))?;
+    if actor_avatar_hit != 0 {
         return Ok(true);
     }
-    let comm_hit: i64 = conn
+
+    let actor_banner_hit: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM communities WHERE icon_media_id = ?1 OR banner_media_id = ?1",
+            "SELECT EXISTS(SELECT 1 FROM community_actors WHERE banner_media_id = ?1 LIMIT 1)",
             params![trimmed],
             |r| r.get(0),
         )
-        .map_err(|e| db_err("check community media ref", e))?;
-    if comm_hit > 0 {
+        .map_err(|e| db_err("check actor banner media ref", e))?;
+    if actor_banner_hit != 0 {
         return Ok(true);
     }
-    let mut stmt = conn
-        .prepare("SELECT media_json FROM community_posts WHERE status = 'published' AND is_removed = 0 AND media_json != '[]'")
-        .map_err(|e| db_err("prepare post media ref", e))?;
-    let rows = stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|e| db_err("query post media ref", e))?;
-    for r in rows {
-        let json = r.map_err(|e| db_err("read media_json", e))?;
-        if let Ok(items) = serde_json::from_str::<Vec<PostMediaAttachmentDto>>(&json) {
-            if items.iter().any(|m| m.media_id == trimmed) {
-                return Ok(true);
-            }
-        }
-    }
-    let mut cstmt = conn
-        .prepare(
-            "SELECT c.media_json
-             FROM community_comments c
-             JOIN community_posts p ON p.post_id = c.post_id
-             WHERE c.is_removed = 0 AND c.is_deleted = 0
-               AND p.status = 'published' AND p.is_removed = 0
-               AND c.media_json != '[]'",
+
+    let comm_icon_hit: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM communities WHERE icon_media_id = ?1 LIMIT 1)",
+            params![trimmed],
+            |r| r.get(0),
         )
-        .map_err(|e| db_err("prepare comment media ref", e))?;
-    let crows = cstmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|e| db_err("query comment media ref", e))?;
-    for r in crows {
-        let json = r.map_err(|e| db_err("read comment media_json", e))?;
-        if let Ok(items) = serde_json::from_str::<Vec<PostMediaAttachmentDto>>(&json) {
-            if items.iter().any(|m| m.media_id == trimmed) {
-                return Ok(true);
-            }
-        }
+        .map_err(|e| db_err("check community icon media ref", e))?;
+    if comm_icon_hit != 0 {
+        return Ok(true);
     }
-    Ok(false)
+
+    let comm_banner_hit: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM communities WHERE banner_media_id = ?1 LIMIT 1)",
+            params![trimmed],
+            |r| r.get(0),
+        )
+        .map_err(|e| db_err("check community banner media ref", e))?;
+    if comm_banner_hit != 0 {
+        return Ok(true);
+    }
+
+    let post_hit: i64 = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM comm_media_ref_index r
+                JOIN community_posts p ON p.post_id = r.source_id
+                WHERE r.media_id = ?1
+                  AND r.source_kind = 'post'
+                  AND p.status = 'published'
+                  AND p.is_removed = 0
+                LIMIT 1
+            )",
+            params![trimmed],
+            |r| r.get(0),
+        )
+        .map_err(|e| db_err("check post media ref", e))?;
+    if post_hit != 0 {
+        return Ok(true);
+    }
+
+    let comment_hit: i64 = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM comm_media_ref_index r
+                JOIN community_comments c ON c.comment_id = r.source_id
+                JOIN community_posts p ON p.post_id = c.post_id
+                WHERE r.media_id = ?1
+                  AND r.source_kind = 'comment'
+                  AND c.is_removed = 0
+                  AND c.is_deleted = 0
+                  AND p.status = 'published'
+                  AND p.is_removed = 0
+                LIMIT 1
+            )",
+            params![trimmed],
+            |r| r.get(0),
+        )
+        .map_err(|e| db_err("check comment media ref", e))?;
+
+    Ok(comment_hit != 0)
 }
 
 impl CommunityStore {
@@ -2254,5 +2284,283 @@ mod perf_proof_tests {
             search_ms < 50.0,
             "batched search_posts_sql over 200 posts took {search_ms:.2} ms (expected < 50ms)"
         );
+    }
+
+    #[test]
+    fn perf_proof_is_media_referenced_publicly_100x() {
+        use crate::store::CommunityStore;
+        use std::time::Instant;
+
+        fn naive_is_media_referenced_publicly(conn: &Connection, media_id: &str) -> Result<bool> {
+            let trimmed = media_id.trim();
+            if trimmed.is_empty() {
+                return Ok(false);
+            }
+            let actor_hit: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM community_actors WHERE avatar_media_id = ?1 OR banner_media_id = ?1",
+                    params![trimmed],
+                    |r| r.get(0),
+                )
+                .map_err(|e| db_err("naive actor", e))?;
+            if actor_hit > 0 {
+                return Ok(true);
+            }
+            let comm_hit: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM communities WHERE icon_media_id = ?1 OR banner_media_id = ?1",
+                    params![trimmed],
+                    |r| r.get(0),
+                )
+                .map_err(|e| db_err("naive comm", e))?;
+            if comm_hit > 0 {
+                return Ok(true);
+            }
+            let mut stmt = conn
+                .prepare("SELECT media_json FROM community_posts WHERE status = 'published' AND is_removed = 0 AND media_json != '[]'")
+                .map_err(|e| db_err("naive post", e))?;
+            for r in stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| db_err("naive post q", e))? {
+                let json = r.map_err(|e| db_err("naive post row", e))?;
+                if let Ok(items) = serde_json::from_str::<Vec<PostMediaAttachmentDto>>(&json)
+                    && items.iter().any(|m| m.media_id == trimmed)
+                {
+                    return Ok(true);
+                }
+            }
+            let mut cstmt = conn
+                .prepare(
+                    "SELECT c.media_json
+                     FROM community_comments c
+                     JOIN community_posts p ON p.post_id = c.post_id
+                     WHERE c.is_removed = 0 AND c.is_deleted = 0
+                       AND p.status = 'published' AND p.is_removed = 0
+                       AND c.media_json != '[]'",
+                )
+                .map_err(|e| db_err("naive cmt", e))?;
+            for r in cstmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| db_err("naive cmt q", e))? {
+                let json = r.map_err(|e| db_err("naive cmt row", e))?;
+                if let Ok(items) = serde_json::from_str::<Vec<PostMediaAttachmentDto>>(&json)
+                    && items.iter().any(|m| m.media_id == trimmed)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+
+        let now = 1_760_200_000_000_i64;
+        let store = CommunityStore::open_in_memory().expect("open store");
+        store.seed_if_empty(now).expect("seed");
+
+        const NUM_POSTS: usize = 6_000;
+        const NUM_COMMENTS: usize = 2_000;
+        let draft_post_idx = NUM_POSTS - 2;
+        let removed_post_idx = NUM_POSTS - 1;
+        let published_tail_post_idx = NUM_POSTS - 3;
+        let removed_parent_cmt_idx = NUM_COMMENTS - 2;
+        let deleted_cmt_idx = NUM_COMMENTS - 1;
+        let visible_tail_cmt_idx = NUM_COMMENTS - 3;
+        let removed_post_id = format!("bench_post_{removed_post_idx:05}");
+
+        // Populate 6,000 posts + 2,000 comments (2 media attachments each = 16,000 indexed refs) in one transaction.
+        store
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE community_actors SET banner_media_id = 'media_actor_banner_1' WHERE actor_id = 'u:900001'",
+                    [],
+                )
+                .map_err(|e| db_err("set actor banner", e))?;
+                tx.execute(
+                    "UPDATE communities SET icon_media_id = 'media_comm_icon_1' WHERE community_id = 'seed_comm_rust'",
+                    [],
+                )
+                .map_err(|e| db_err("set comm icon", e))?;
+
+                let mut post_stmt = tx
+                    .prepare(
+                        "INSERT INTO community_posts (
+                            post_id, community_id, author_actor_id, post_format, title, body_markdown,
+                            media_json, status, is_removed, created_at_ms, updated_at_ms
+                        ) VALUES (?1, 'seed_comm_rust', 'u:900001', 'article', 'bench', 'body', ?2, ?3, ?4, ?5, ?5)",
+                    )
+                    .map_err(|e| db_err("prep bulk post", e))?;
+                for i in 0..NUM_POSTS {
+                    let status = if i == draft_post_idx { "draft" } else { "published" };
+                    let is_removed: i64 = if i == removed_post_idx { 1 } else { 0 };
+                    let media_json = format!(
+                        r#"[{{"media_id":"media_post_{i:05}","mime_type":"image/png","alt_text":"img {i}"}},{{"media_id":"media_post_{i:05}_thumb","mime_type":"image/webp","alt_text":"thumb {i}"}}]"#
+                    );
+                    post_stmt
+                        .execute(params![
+                            format!("bench_post_{i:05}"),
+                            media_json,
+                            status,
+                            is_removed,
+                            now + i as i64
+                        ])
+                        .map_err(|e| db_err("ins bulk post", e))?;
+                }
+
+                let mut cmt_stmt = tx
+                    .prepare(
+                        "INSERT INTO community_comments (
+                            comment_id, post_id, author_actor_id, body_markdown, media_json,
+                            path, is_removed, is_deleted, created_at_ms, updated_at_ms
+                        ) VALUES (?1, ?2, 'u:900001', 'reply', ?3, ?1, ?4, ?5, ?6, ?6)",
+                    )
+                    .map_err(|e| db_err("prep bulk cmt", e))?;
+                for i in 0..NUM_COMMENTS {
+                    let post_id = if i == removed_parent_cmt_idx {
+                        removed_post_id.as_str() // removed parent post
+                    } else {
+                        "bench_post_00000"
+                    };
+                    let is_deleted: i64 = if i == deleted_cmt_idx { 1 } else { 0 };
+                    let media_json = format!(
+                        r#"[{{"media_id":"media_cmt_{i:05}","mime_type":"image/jpeg"}},{{"media_id":"media_cmt_{i:05}_thumb","mime_type":"image/webp"}}]"#
+                    );
+                    cmt_stmt
+                        .execute(params![
+                            format!("bench_cmt_{i:05}"),
+                            post_id,
+                            media_json,
+                            0_i64,
+                            is_deleted,
+                            now + i as i64
+                        ])
+                        .map_err(|e| db_err("ins bulk cmt", e))?;
+                }
+                Ok(())
+            })
+            .expect("bulk seed");
+
+        // Verify trigger UPDATE & DELETE synchronization on direct SQL mutations.
+        store
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE community_posts SET media_json = ?1 WHERE post_id = 'bench_post_00001'",
+                    params![r#"[{"media_id":"media_post_updated_1","mime_type":"image/png"}]"#],
+                )
+                .map_err(|e| db_err("update post media", e))?;
+                tx.execute(
+                    "DELETE FROM community_posts WHERE post_id = 'bench_post_00002'",
+                    [],
+                )
+                .map_err(|e| db_err("delete post", e))?;
+                Ok(())
+            })
+            .expect("trigger mutations");
+
+        // Verify EXPLAIN QUERY PLAN uses index/PK SEARCH with zero table SCAN on all 6 lookups.
+        store
+            .with_conn(|conn| {
+                let queries = [
+                    "SELECT 1 FROM community_actors WHERE avatar_media_id = 'x' LIMIT 1",
+                    "SELECT 1 FROM community_actors WHERE banner_media_id = 'x' LIMIT 1",
+                    "SELECT 1 FROM communities WHERE icon_media_id = 'x' LIMIT 1",
+                    "SELECT 1 FROM communities WHERE banner_media_id = 'x' LIMIT 1",
+                    "SELECT 1 FROM comm_media_ref_index r JOIN community_posts p ON p.post_id = r.source_id WHERE r.media_id = 'x' AND r.source_kind = 'post' AND p.status = 'published' AND p.is_removed = 0 LIMIT 1",
+                    "SELECT 1 FROM comm_media_ref_index r JOIN community_comments c ON c.comment_id = r.source_id JOIN community_posts p ON p.post_id = c.post_id WHERE r.media_id = 'x' AND r.source_kind = 'comment' AND c.is_removed = 0 AND c.is_deleted = 0 AND p.status = 'published' AND p.is_removed = 0 LIMIT 1",
+                ];
+                for sql in queries {
+                    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                    let plans: Vec<String> = stmt
+                        .query_map([], |r| r.get::<_, String>(3))
+                        .unwrap()
+                        .map(|r| r.unwrap())
+                        .collect();
+                    assert!(
+                        plans.iter().all(|p| !p.starts_with("SCAN ")),
+                        "query plan unexpectedly performed full table SCAN for `{sql}`: {plans:?}"
+                    );
+                }
+                Ok(())
+            })
+            .expect("explain query plan");
+
+        let published_tail_post_media = format!("media_post_{published_tail_post_idx:05}");
+        let draft_post_media = format!("media_post_{draft_post_idx:05}");
+        let removed_post_media = format!("media_post_{removed_post_idx:05}");
+        let visible_tail_cmt_media = format!("media_cmt_{visible_tail_cmt_idx:05}");
+        let removed_parent_cmt_media = format!("media_cmt_{removed_parent_cmt_idx:05}");
+        let deleted_cmt_media = format!("media_cmt_{deleted_cmt_idx:05}");
+        let probe_cases: [(&str, bool); 11] = [
+            ("media_actor_banner_1", true),
+            ("media_comm_icon_1", true),
+            (published_tail_post_media.as_str(), true),
+            (draft_post_media.as_str(), false), // draft post
+            (removed_post_media.as_str(), false), // removed post
+            ("media_post_00001", false), // replaced via UPDATE trigger
+            ("media_post_updated_1", true), // inserted via UPDATE trigger
+            ("media_post_00002", false), // removed via DELETE trigger
+            (visible_tail_cmt_media.as_str(), true),
+            (removed_parent_cmt_media.as_str(), false), // comment on removed post
+            (deleted_cmt_media.as_str(), false), // deleted comment
+        ];
+
+        store
+            .with_conn(|conn| {
+                for (mid, expected) in probe_cases {
+                    let fast = is_media_referenced_publicly_conn(conn, mid)?;
+                    let naive = naive_is_media_referenced_publicly(conn, mid)?;
+                    assert_eq!(fast, expected, "fast mismatch for {mid}");
+                    assert_eq!(naive, expected, "naive mismatch for {mid}");
+                }
+
+                // Benchmark 12 unreferenced / tail-comment lookups (worst-case full scan for naive).
+                let bench_probes: Vec<String> = (0..6)
+                    .map(|i| format!("media_nonexistent_{i:04}"))
+                    .chain(
+                        ((visible_tail_cmt_idx - 5)..=visible_tail_cmt_idx)
+                            .map(|i| format!("media_cmt_{i:05}")),
+                    )
+                    .collect();
+
+                let t_naive = Instant::now();
+                let mut naive_hits = 0usize;
+                for mid in &bench_probes {
+                    if naive_is_media_referenced_publicly(conn, mid)? {
+                        naive_hits += 1;
+                    }
+                }
+                let naive_ns = t_naive.elapsed().as_nanos().max(1);
+
+                // Average across 5 fresh, uncached passes so a single OS scheduling tick
+                // cannot perturb a ~2.5ms indexed lookup batch under parallel test runs.
+                const FAST_ITERS: u32 = 5;
+                let t_fast = Instant::now();
+                let mut fast_hits = 0usize;
+                for _ in 0..FAST_ITERS {
+                    let mut iter_hits = 0usize;
+                    for mid in &bench_probes {
+                        if is_media_referenced_publicly_conn(conn, std::hint::black_box(mid))? {
+                            iter_hits += 1;
+                        }
+                    }
+                    fast_hits = iter_hits;
+                }
+                let fast_total_ns = t_fast.elapsed().as_nanos().max(1);
+                let fast_avg_ns = (fast_total_ns as f64) / f64::from(FAST_ITERS);
+
+                assert_eq!(fast_hits, naive_hits);
+                assert_eq!(fast_hits, 6);
+
+                let speedup = (naive_ns as f64) / fast_avg_ns;
+                eprintln!(
+                    "[community perf proof] is_media_referenced_publicly_conn (12 lookups over 8k rows / 16k refs): naive={:.2}ms vs indexed_avg={:.2}ms (total_{FAST_ITERS}x={:.2}ms) -> {:.1}x speedup",
+                    naive_ns as f64 / 1e6,
+                    fast_avg_ns / 1e6,
+                    fast_total_ns as f64 / 1e6,
+                    speedup,
+                );
+                assert!(
+                    speedup >= 100.0,
+                    "expected >=100x speedup on is_media_referenced_publicly_conn, got {speedup:.1}x (naive={:.2}ms, fast_avg={:.2}ms)",
+                    naive_ns as f64 / 1e6,
+                    fast_avg_ns / 1e6,
+                );
+                Ok(())
+            })
+            .expect("perf proof");
     }
 }

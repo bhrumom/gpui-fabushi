@@ -14,7 +14,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use thiserror::Error;
 use tokio::sync::{mpsc, Mutex, Notify};
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_OPUS, MIME_TYPE_VP8};
@@ -97,16 +96,38 @@ pub struct VideoFrameData {
     pub data: Vec<u8>,
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum WebRtcTransportError {
-    #[error("WebRTC internal error: {0}")]
     Internal(String),
-    #[error("Invalid transport state: {0}")]
     InvalidState(String),
-    #[error("Codec error: {0}")]
-    Codec(#[from] CodecError),
-    #[error("Channel closed")]
+    Codec(CodecError),
     ChannelClosed,
+}
+
+impl std::fmt::Display for WebRtcTransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Internal(msg) => write!(f, "WebRTC internal error: {msg}"),
+            Self::InvalidState(msg) => write!(f, "Invalid transport state: {msg}"),
+            Self::Codec(err) => write!(f, "Codec error: {err}"),
+            Self::ChannelClosed => write!(f, "Channel closed"),
+        }
+    }
+}
+
+impl std::error::Error for WebRtcTransportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Codec(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<CodecError> for WebRtcTransportError {
+    fn from(err: CodecError) -> Self {
+        Self::Codec(err)
+    }
 }
 
 pub type AudioFrameCallback = Arc<dyn Fn(&[i16], u32, u16) + Send + Sync>;

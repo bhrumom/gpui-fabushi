@@ -2,13 +2,9 @@
 
 use std::net::SocketAddr;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
 use chrono::Utc;
-use hmac::{Hmac, Mac};
 use image::ImageEncoder;
 use image::codecs::png::PngEncoder;
-use sha2::Sha256;
 use tokio::net::TcpListener;
 
 use atproto_core::cid::CidV1;
@@ -17,10 +13,8 @@ use atproto_core::lexicon::com_atproto::sync::{
     JetstreamAccount, JetstreamCommit, JetstreamEvent, JetstreamEventKind, JetstreamIdentity,
 };
 use atproto_core::syntax::{Datetime, Did, Handle, Nsid, RecordKey, Tid, TidGenerator};
-use atproto_pds::jwt::issue_service_auth_jwt;
+use atproto_pds::jwt::{SCOPE_ACCESS, issue_access_jwt, issue_service_auth_jwt};
 use bsky_appview::{AppViewConfig, AppViewService};
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// Spawns an `axum::Router` on an ephemeral `127.0.0.1:0` port and returns its base URL.
 pub async fn spawn_router(router: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
@@ -73,21 +67,10 @@ impl TestActor {
     }
 
     pub fn hs256_jwt(&self, secret: &[u8]) -> String {
-        let header = B64_URL.encode(br#"{"alg":"HS256","typ":"at+jwt"}"#);
-        let exp = Utc::now().timestamp() + 300;
-        let claims = B64_URL.encode(
-            serde_json::json!({
-                "sub": self.did.as_str(),
-                "exp": exp,
-                "scope": "com.atproto.access"
-            })
-            .to_string(),
-        );
-        let signing_input = format!("{header}.{claims}");
-        let mut mac = HmacSha256::new_from_slice(secret).expect("hmac");
-        mac.update(signing_input.as_bytes());
-        let sig = B64_URL.encode(mac.finalize().into_bytes());
-        format!("{signing_input}.{sig}")
+        let secret_str = std::str::from_utf8(secret).expect("utf8 secret");
+        issue_access_jwt(&self.did, &self.did, SCOPE_ACCESS, secret_str)
+            .expect("access jwt")
+            .0
     }
 }
 

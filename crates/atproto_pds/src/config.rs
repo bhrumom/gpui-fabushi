@@ -194,8 +194,13 @@ impl PdsConfig {
     /// Creates a deterministic local test configuration rooted in `dir`.
     pub fn for_testing(dir: &Path, hostname: &str) -> Self {
         let host = hostname.trim().to_ascii_lowercase();
-        let service_did = Did::parse(&format!("did:web:{host}"))
-            .unwrap_or_else(|_| Did::parse("did:web:localhost").expect("valid fallback did"));
+        let service_did = match Did::parse(&format!("did:web:{host}")) {
+            Ok(did) => did,
+            Err(_) => match Did::parse("did:web:localhost") {
+                Ok(fallback) => fallback,
+                Err(_) => unreachable!("did:web:localhost is statically valid"),
+            },
+        };
         Self {
             hostname: host.clone(),
             port: 0,

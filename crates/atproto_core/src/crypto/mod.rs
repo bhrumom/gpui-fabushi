@@ -52,6 +52,7 @@ impl KeyCurve {
 }
 
 /// Private ECDSA signing key (`K256` or `P256`), zeroized on drop by inner RustCrypto scalars.
+#[derive(Clone)]
 pub enum SigningKey {
     K256(k256::ecdsa::SigningKey),
     P256(p256::ecdsa::SigningKey),

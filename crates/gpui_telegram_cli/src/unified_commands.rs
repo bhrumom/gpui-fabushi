@@ -55,19 +55,12 @@ async fn fetch_computers_list(
     backend: &FabushiBackendClient,
     cloud_only: bool,
 ) -> Result<(BackendSource, Vec<Value>), CliError> {
-    let method = if cloud_only {
-        "cloudpc.list"
-    } else {
-        "device.list"
-    };
-    let (src, val) = backend.call_ipc_or_http(method, json!({}), |http, tok| async move {
-            let token = tok.ok_or_else(|| {
-                CliError::Unauthorized(
-                    "Bearer token required to query computers (start Fabushi Desktop/Daemon or pass --token)".into(),
-                )
-            })?;
+    let method = if cloud_only { "cloudpc.list" } else { "device.list" };
+    let (src, val) = backend
+        .call_ipc_or_http_auth("device list", method, json!({}), |http, token| async move {
             http.get_json("/api/v1/computers", Some(&token), &[]).await
-        }).await?;
+        })
+        .await?;
 
     let mut nodes = extract_computers_vec(&val);
     if cloud_only {
@@ -149,6 +142,7 @@ pub async fn execute_unified(
                 "server_url": backend.server_url(),
                 "has_token": backend.token().is_some(),
                 "session": session_info,
+                "session_error": backend.session_load_error(),
             });
             render_output(opts, data, |v| {
                 let connected = v["ipc"]["connected"].as_bool().unwrap_or(false);
@@ -192,10 +186,7 @@ pub async fn execute_unified(
 
         UnifiedCommand::VaultStatus => {
             let (_src, val) = backend
-                .call_ipc_or_http("vault.status", json!({}), |http, tok| async move {
-                    let token = tok.ok_or_else(|| {
-                        CliError::Unauthorized("Bearer token required for 'vault status'".into())
-                    })?;
+                .call_ipc_or_http_auth("vault status", "vault.status", json!({}), |http, token| async move {
                     http.get_json("/api/v1/user-vault/envelope", Some(&token), &[])
                         .await
                 })
@@ -254,7 +245,12 @@ pub async fn execute_unified(
                     })?;
                 if let Some(parent) = std::path::Path::new(path).parent() {
                     if !parent.as_os_str().is_empty() {
-                        let _ = std::fs::create_dir_all(parent);
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            CliError::Execution(format!(
+                                "Failed to create output directory '{}' for screenshot: {e}",
+                                parent.display()
+                            ))
+                        })?;
                     }
                 }
                 std::fs::write(path, &bytes).map_err(|e| {
@@ -286,13 +282,11 @@ pub async fn execute_unified(
             limit,
         } => {
             let (_src, val) = backend
-                .call_ipc_or_http(
+                .call_ipc_or_http_auth(
+                    "search",
                     "search",
                     json!({ "query": query, "chat_id": chat_id, "limit": limit }),
-                    |http, tok| async move {
-                        let token = tok.ok_or_else(|| {
-                            CliError::Unauthorized("Bearer token required for 'search'".into())
-                        })?;
+                    |http, token| async move {
                         let mut q = vec![("q", query.clone()), ("limit", limit.to_string())];
                         if let Some(cid) = chat_id {
                             q.push(("chat_id", cid.to_string()));
@@ -306,13 +300,11 @@ pub async fn execute_unified(
 
         UnifiedCommand::CallStatus { call_id } => {
             let (_src, val) = backend
-                .call_ipc_or_http(
+                .call_ipc_or_http_auth(
+                    "call status",
                     "call.status",
                     json!({ "call_id": call_id }),
-                    |http, tok| async move {
-                        let token = tok.ok_or_else(|| {
-                            CliError::Unauthorized("Bearer token required for 'call status'".into())
-                        })?;
+                    |http, token| async move {
                         http.get_json("/api/v1/calls", Some(&token), &[]).await
                     },
                 )
@@ -688,7 +680,7 @@ async fn handle_auth(
                     .and_then(|v| v.as_str())
                     .map(String::from),
                 device_id: Some(dev),
-                saved_at: chrono::Utc::now().to_rfc3339(),
+                saved_at: crate::envelope::now_timestamp(),
             };
             let saved_path = save_cli_session(&sess)?;
             let data = json!({
@@ -717,12 +709,7 @@ async fn handle_auth(
         }
         AuthOp::Whoami => {
             let (_src, val) = backend
-                .call_ipc_or_http("user.info", json!({}), |http, tok| async move {
-                    let token = tok.ok_or_else(|| {
-                        CliError::Unauthorized(
-                            "Not logged in (run 'fabushi auth login' or pass --token)".into(),
-                        )
-                    })?;
+                .call_ipc_or_http_auth("auth whoami", "user.info", json!({}), |http, token| async move {
                     http.get_json("/api/v1/auth/me", Some(&token), &[]).await
                 })
                 .await?;
@@ -770,13 +757,11 @@ async fn handle_user(
     match op {
         UserOp::Info { user_id } => {
             let (_src, val) = backend
-                .call_ipc_or_http(
+                .call_ipc_or_http_auth(
+                    "user info",
                     "user.info",
                     json!({ "user_id": user_id }),
-                    |http, tok| async move {
-                        let token = tok.ok_or_else(|| {
-                            CliError::Unauthorized("Bearer token required for 'user info'".into())
-                        })?;
+                    |http, token| async move {
                         let path = match user_id {
                             Some(uid) => format!("/api/v1/users/{uid}"),
                             None => "/api/v1/users/me".to_string(),
@@ -788,29 +773,28 @@ async fn handle_user(
             render_output(opts, val, render_default_text)
         }
         UserOp::Wallet => {
-            let (_src, val) = backend.call_ipc_or_http("user.wallet", json!({}), |http, tok| async move {
-                    let token = tok.ok_or_else(|| {
-                        CliError::Unauthorized("Bearer token required for 'user wallet'".into())
-                    })?;
+            let (_src, val) = backend
+                .call_ipc_or_http_auth("user wallet", "user.wallet", json!({}), |http, token| async move {
                     let balance = http.get_json("/api/v1/wallet/balance", Some(&token), &[]).await?;
-                    let txs = http.get_json("/api/v1/wallet/transactions", Some(&token), &[]).await
+                    let txs = http
+                        .get_json("/api/v1/wallet/transactions", Some(&token), &[])
+                        .await
                         .unwrap_or_else(|_| json!({ "transactions": [] }));
                     Ok(json!({
                         "balance": balance,
                         "transactions": txs.get("transactions").cloned().unwrap_or_else(|| json!([])),
                     }))
-                }).await?;
+                })
+                .await?;
             render_output(opts, val, render_default_text)
         }
         UserOp::Search { query, limit } => {
             let (_src, val) = backend
-                .call_ipc_or_http(
+                .call_ipc_or_http_auth(
+                    "user search",
                     "user.search",
                     json!({ "query": query, "limit": limit }),
-                    |http, tok| async move {
-                        let token = tok.ok_or_else(|| {
-                            CliError::Unauthorized("Bearer token required for 'user search'".into())
-                        })?;
+                    |http, token| async move {
                         http.get_json(
                             "/api/v1/peers/resolve",
                             Some(&token),
@@ -872,15 +856,11 @@ async fn handle_device(
         DeviceOp::Connect { target, mode } => {
             let node_id = resolve_target_node_id(backend, &target, false).await?;
             let (_src, val) = backend
-                .call_ipc_or_http(
+                .call_ipc_or_http_auth(
+                    "device connect",
                     "device.connect",
                     json!({ "node_id": node_id, "mode": mode }),
-                    |http, tok| async move {
-                        let token = tok.ok_or_else(|| {
-                            CliError::Unauthorized(
-                                "Bearer token required for 'device connect'".into(),
-                            )
-                        })?;
+                    |http, token| async move {
                         http.post_json(
                             &format!("/api/v1/computers/{node_id}/test"),
                             Some(&token),
@@ -898,55 +878,55 @@ async fn handle_device(
                 None => None,
             };
             let params = json!({ "node_id": node_id, "session_id": session_id });
-            let (_src, val) =
-                if let Some(resp) = backend.try_ipc("device.disconnect", params).await? {
-                    (BackendSource::LocalIpc, map_ipc_response(resp)?)
-                } else if let Some(resp) = if let Some(ref sid) = session_id {
-                    backend
-                        .try_ipc("sessions.disconnect", json!({ "session_id": sid }))
-                        .await?
-                } else {
-                    backend
-                        .try_ipc("sessions.disconnect_all", json!({}))
-                        .await?
-                } {
-                    (BackendSource::LocalIpc, map_ipc_response(resp)?)
-                } else {
-                    let token = backend.require_token()?;
-                    let http = backend.http_client()?;
-                    let v = if let Some(sid) = session_id {
-                        http.post_json(
-                            "/api/v1/remote/sessions/disconnect",
-                            Some(token),
-                            &json!({ "session_id": sid }),
-                        )
-                        .await?
-                    } else {
-                        http.post_json(
-                            "/api/v1/remote/sessions/disconnect-all",
-                            Some(token),
-                            &json!({}),
-                        )
-                        .await?
-                    };
-                    (BackendSource::HttpServer, v)
-                };
+            let (secondary_method, secondary_params) = if let Some(ref sid) = session_id {
+                ("sessions.disconnect", json!({ "session_id": sid }))
+            } else {
+                ("sessions.disconnect_all", json!({}))
+            };
+            let (_src, val) = backend
+                .call_ipc_pair_or_http(
+                    "device.disconnect",
+                    params,
+                    secondary_method,
+                    secondary_params,
+                    || async {
+                        let token = backend.require_token()?;
+                        let http = backend.http_client()?;
+                        if let Some(ref sid) = session_id {
+                            http.post_json(
+                                "/api/v1/remote/sessions/disconnect",
+                                Some(token),
+                                &json!({ "session_id": sid }),
+                            )
+                            .await
+                        } else {
+                            http.post_json(
+                                "/api/v1/remote/sessions/disconnect-all",
+                                Some(token),
+                                &json!({}),
+                            )
+                            .await
+                        }
+                    },
+                )
+                .await?;
             render_output(opts, val, render_default_text)
         }
         DeviceOp::Status => {
-            let (_src, val) =
-                if let Some(resp) = backend.try_ipc("device.status", json!({})).await? {
-                    (BackendSource::LocalIpc, map_ipc_response(resp)?)
-                } else if let Some(resp) = backend.try_ipc("sessions.list", json!({})).await? {
-                    (BackendSource::LocalIpc, map_ipc_response(resp)?)
-                } else {
-                    let token = backend.require_token()?;
-                    let http = backend.http_client()?;
-                    let v = http
-                        .get_json("/api/v1/remote/sessions", Some(token), &[])
-                        .await?;
-                    (BackendSource::HttpServer, v)
-                };
+            let (_src, val) = backend
+                .call_ipc_pair_or_http(
+                    "device.status",
+                    json!({}),
+                    "sessions.list",
+                    json!({}),
+                    || async {
+                        let token = backend.require_token()?;
+                        let http = backend.http_client()?;
+                        http.get_json("/api/v1/remote/sessions", Some(token), &[])
+                            .await
+                    },
+                )
+                .await?;
             render_output(opts, val, render_default_text)
         }
         DeviceOp::Power {
@@ -984,53 +964,43 @@ async fn handle_device(
             };
             let power_val = serde_json::to_value(&power_kind).unwrap_or(Value::Null);
             let ipc_params = json!({ "node_id": node_id, "action": power_val, });
-            let (_src, val) =
-                if let Some(resp) = backend.try_ipc("device.power", ipc_params).await? {
-                    (BackendSource::LocalIpc, map_ipc_response(resp)?)
-                } else if let Some(resp) = backend.try_ipc("power.action", power_val).await? {
-                    (BackendSource::LocalIpc, map_ipc_response(resp)?)
-                } else if let PowerActionKind::WakeOnLan {
-                    ref mac_address,
-                    ref broadcast_ip,
-                } = power_kind
-                {
-                    if backend.token().is_none() || opts.local {
-                        fabushi_remote_engine::power::send_wake_on_lan(
-                            mac_address,
-                            broadcast_ip.as_deref(),
-                        )
-                        .map_err(|e| CliError::Execution(e.to_string()))?;
-                        (
-                            BackendSource::LocalIpc,
-                            json!({
-                                "dispatched": true,
-                                "action": "wake_on_lan",
-                                "mac_address": mac_address,
-                                "broadcast_ip": broadcast_ip,
-                            }),
-                        )
-                    } else {
-                        let v = exec_remote_computer_op_http(
+            let (_src, val) = backend
+                .call_ipc_pair_or_http(
+                    "device.power",
+                    ipc_params,
+                    "power.action",
+                    power_val,
+                    || async {
+                        if let PowerActionKind::WakeOnLan {
+                            ref mac_address,
+                            ref broadcast_ip,
+                        } = power_kind
+                        {
+                            if backend.token().is_none() || opts.local {
+                                fabushi_remote_engine::power::send_wake_on_lan(
+                                    mac_address,
+                                    broadcast_ip.as_deref(),
+                                )
+                                .map_err(|e| CliError::Execution(e.to_string()))?;
+                                return Ok(json!({
+                                    "dispatched": true,
+                                    "action": "wake_on_lan",
+                                    "mac_address": mac_address,
+                                    "broadcast_ip": broadcast_ip,
+                                }));
+                            }
+                        }
+                        exec_remote_computer_op_http(
                             backend,
                             &node_id,
                             RemoteComputerOp::PowerAction {
                                 action: power_kind.clone(),
                             },
                         )
-                        .await?;
-                        (BackendSource::HttpServer, v)
-                    }
-                } else {
-                    let v = exec_remote_computer_op_http(
-                        backend,
-                        &node_id,
-                        RemoteComputerOp::PowerAction {
-                            action: power_kind.clone(),
-                        },
-                    )
-                    .await?;
-                    (BackendSource::HttpServer, v)
-                };
+                        .await
+                    },
+                )
+                .await?;
             render_output(opts, val, render_default_text)
         }
     }
@@ -1054,15 +1024,11 @@ async fn handle_cloudpc(
         CloudPcOp::Launch { target } => {
             let node_id = resolve_target_node_id(backend, &target, true).await?;
             let (_src, val) = backend
-                .call_ipc_or_http(
+                .call_ipc_or_http_auth(
+                    "cloudpc launch",
                     "cloudpc.launch",
                     json!({ "node_id": node_id }),
-                    |http, tok| async move {
-                        let token = tok.ok_or_else(|| {
-                            CliError::Unauthorized(
-                                "Bearer token required for 'cloudpc launch'".into(),
-                            )
-                        })?;
+                    |http, token| async move {
                         http.post_json(
                             &format!("/api/v1/computers/{node_id}/test"),
                             Some(&token),
@@ -1097,15 +1063,11 @@ async fn handle_cloudpc(
         CloudPcOp::Connect { target } => {
             let node_id = resolve_target_node_id(backend, &target, true).await?;
             let (_src, val) = backend
-                .call_ipc_or_http(
+                .call_ipc_or_http_auth(
+                    "cloudpc connect",
                     "cloudpc.connect",
                     json!({ "node_id": node_id }),
-                    |http, tok| async move {
-                        let token = tok.ok_or_else(|| {
-                            CliError::Unauthorized(
-                                "Bearer token required for 'cloudpc connect'".into(),
-                            )
-                        })?;
+                    |http, token| async move {
                         http.post_json(
                             &format!("/api/v1/computers/{node_id}/test"),
                             Some(&token),
@@ -1123,15 +1085,11 @@ async fn handle_cloudpc(
                 None => None,
             };
             let (_src, val) = backend
-                .call_ipc_or_http(
+                .call_ipc_or_http_auth(
+                    "cloudpc disconnect",
                     "cloudpc.disconnect",
                     json!({ "node_id": node_id }),
-                    |http, tok| async move {
-                        let token = tok.ok_or_else(|| {
-                            CliError::Unauthorized(
-                                "Bearer token required for 'cloudpc disconnect'".into(),
-                            )
-                        })?;
+                    |http, token| async move {
                         http.post_json(
                             "/api/v1/remote/sessions/disconnect-all",
                             Some(&token),
@@ -1149,15 +1107,11 @@ async fn handle_cloudpc(
                 None => None,
             };
             let (_src, val) = backend
-                .call_ipc_or_http(
+                .call_ipc_or_http_auth(
+                    "cloudpc status",
                     "cloudpc.status",
                     json!({ "node_id": node_id }),
-                    |http, tok| async move {
-                        let token = tok.ok_or_else(|| {
-                            CliError::Unauthorized(
-                                "Bearer token required for 'cloudpc status'".into(),
-                            )
-                        })?;
+                    |http, token| async move {
                         http.get_json("/api/v1/remote/sessions", Some(&token), &[])
                             .await
                     },
@@ -1176,10 +1130,7 @@ async fn handle_assist(
     match op {
         AssistOp::Id => {
             let (_src, val) = backend
-                .call_ipc_or_http("assist.id", json!({}), |http, tok| async move {
-                    let token = tok.ok_or_else(|| {
-                        CliError::Unauthorized("Bearer token required for 'assist id'".into())
-                    })?;
+                .call_ipc_or_http_auth("assist id", "assist.id", json!({}), |http, token| async move {
                     http.get_json("/api/v1/remote/assist/info", Some(&token), &[])
                         .await
                 })
@@ -1194,15 +1145,15 @@ async fn handle_assist(
         }
         AssistOp::ResetCode => {
             let (_src, val) = backend
-                .call_ipc_or_http("assist.reset_code", json!({}), |http, tok| async move {
-                    let token = tok.ok_or_else(|| {
-                        CliError::Unauthorized(
-                            "Bearer token required for 'assist reset-code'".into(),
-                        )
-                    })?;
-                    http.post_json("/api/v1/remote/assist/reset-code", Some(&token), &json!({}))
-                        .await
-                })
+                .call_ipc_or_http_auth(
+                    "assist reset-code",
+                    "assist.reset_code",
+                    json!({}),
+                    |http, token| async move {
+                        http.post_json("/api/v1/remote/assist/reset-code", Some(&token), &json!({}))
+                            .await
+                    },
+                )
                 .await?;
             render_output(opts, val, render_default_text)
         }
@@ -1210,13 +1161,15 @@ async fn handle_assist(
             let body = serde_json::to_value(AssistSetCodeRequest { code: code.clone() })
                 .unwrap_or_else(|_| json!({ "code": code }));
             let (_src, val) = backend
-                .call_ipc_or_http("assist.set_code", body.clone(), |http, tok| async move {
-                    let token = tok.ok_or_else(|| {
-                        CliError::Unauthorized("Bearer token required for 'assist set-code'".into())
-                    })?;
-                    http.post_json("/api/v1/remote/assist/set-code", Some(&token), &body)
-                        .await
-                })
+                .call_ipc_or_http_auth(
+                    "assist set-code",
+                    "assist.set_code",
+                    body.clone(),
+                    |http, token| async move {
+                        http.post_json("/api/v1/remote/assist/set-code", Some(&token), &body)
+                            .await
+                    },
+                )
                 .await?;
             render_output(opts, val, render_default_text)
         }
@@ -1226,13 +1179,15 @@ async fn handle_assist(
             })
             .unwrap_or_else(|_| json!({ "allow_assist": enabled }));
             let (_src, val) = backend
-                .call_ipc_or_http("assist.allow", body.clone(), |http, tok| async move {
-                    let token = tok.ok_or_else(|| {
-                        CliError::Unauthorized("Bearer token required for 'assist allow'".into())
-                    })?;
-                    http.post_json("/api/v1/remote/assist/allow", Some(&token), &body)
-                        .await
-                })
+                .call_ipc_or_http_auth(
+                    "assist allow",
+                    "assist.allow",
+                    body.clone(),
+                    |http, token| async move {
+                        http.post_json("/api/v1/remote/assist/allow", Some(&token), &body)
+                            .await
+                    },
+                )
                 .await?;
             render_output(opts, val, render_default_text)
         }
@@ -1251,13 +1206,15 @@ async fn handle_assist(
             let body = serde_json::to_value(req)
                 .map_err(|e| CliError::Execution(format!("Serialize AssistStartRequest: {e}")))?;
             let (_src, val) = backend
-                .call_ipc_or_http("assist.start", body.clone(), |http, tok| async move {
-                    let token = tok.ok_or_else(|| {
-                        CliError::Unauthorized("Bearer token required for 'assist start'".into())
-                    })?;
-                    http.post_json("/api/v1/remote/assist/start", Some(&token), &body)
-                        .await
-                })
+                .call_ipc_or_http_auth(
+                    "assist start",
+                    "assist.start",
+                    body.clone(),
+                    |http, token| async move {
+                        http.post_json("/api/v1/remote/assist/start", Some(&token), &body)
+                            .await
+                    },
+                )
                 .await?;
             render_output(opts, val, render_default_text)
         }
@@ -1315,13 +1272,9 @@ async fn handle_term(
                 "session_name": session_name,
                 "shell": shell,
             });
-            let (_src, val) =
-                if let Some(resp) = backend.try_ipc("term.open", params.clone()).await? {
-                    (BackendSource::LocalIpc, map_ipc_response(resp)?)
-                } else if let Some(resp) = backend.try_ipc("term.new", params).await? {
-                    (BackendSource::LocalIpc, map_ipc_response(resp)?)
-                } else {
-                    let v = exec_remote_computer_op_http(
+            let (_src, val) = backend
+                .call_ipc_pair_or_http("term.open", params.clone(), "term.new", params, || async {
+                    exec_remote_computer_op_http(
                         backend,
                         &node_id,
                         RemoteComputerOp::TerminalOp {
@@ -1336,9 +1289,9 @@ async fn handle_term(
                             new_name: None,
                         },
                     )
-                    .await?;
-                    (BackendSource::HttpServer, v)
-                };
+                    .await
+                })
+                .await?;
             render_output(opts, val, render_default_text)
         }
         TermOp::Exit {
@@ -1351,13 +1304,9 @@ async fn handle_term(
                 .unwrap_or_else(|| format!("term-{node_id}"));
             let params =
                 json!({ "node_id": node_id, "name": resolved_name, "session_name": session_name, });
-            let (_src, val) =
-                if let Some(resp) = backend.try_ipc("term.exit", params.clone()).await? {
-                    (BackendSource::LocalIpc, map_ipc_response(resp)?)
-                } else if let Some(resp) = backend.try_ipc("term.kill", params).await? {
-                    (BackendSource::LocalIpc, map_ipc_response(resp)?)
-                } else {
-                    let v = exec_remote_computer_op_http(
+            let (_src, val) = backend
+                .call_ipc_pair_or_http("term.exit", params.clone(), "term.kill", params, || async {
+                    exec_remote_computer_op_http(
                         backend,
                         &node_id,
                         RemoteComputerOp::TerminalOp {
@@ -1372,9 +1321,9 @@ async fn handle_term(
                             new_name: None,
                         },
                     )
-                    .await?;
-                    (BackendSource::HttpServer, v)
-                };
+                    .await
+                })
+                .await?;
             render_output(opts, val, render_default_text)
         }
         TermOp::Exec {
@@ -1728,14 +1677,15 @@ async fn handle_input(
         }
     };
 
-    let (_src, val) = if let Some(resp) = backend.try_ipc(ipc_method, ipc_params).await? {
-        (BackendSource::LocalIpc, map_ipc_response(resp)?)
-    } else if let Some(resp) = backend.try_ipc(daemon_method, daemon_params).await? {
-        (BackendSource::LocalIpc, map_ipc_response(resp)?)
-    } else {
-        let v = exec_remote_computer_op_http(backend, &node_id, remote_op).await?;
-        (BackendSource::HttpServer, v)
-    };
+    let (_src, val) = backend
+        .call_ipc_pair_or_http(
+            ipc_method,
+            ipc_params,
+            daemon_method,
+            daemon_params,
+            || async { exec_remote_computer_op_http(backend, &node_id, remote_op).await },
+        )
+        .await?;
     render_output(opts, val, render_default_text)
 }
 
@@ -1985,28 +1935,19 @@ async fn handle_chat(
     match op {
         ChatOp::List { limit } => {
             let (_src, val) = backend
-                .call_ipc_or_http(
-                    "chat.list",
-                    json!({ "limit": limit }),
-                    |http, tok| async move {
-                        let token = tok.ok_or_else(|| {
-                            CliError::Unauthorized("Bearer token required for 'chat list'".into())
-                        })?;
-                        http.get_json("/api/v1/chats", Some(&token), &[]).await
-                    },
-                )
+                .call_ipc_or_http_auth("chat list", "chat.list", json!({ "limit": limit }), |http, token| async move {
+                    http.get_json("/api/v1/chats", Some(&token), &[]).await
+                })
                 .await?;
             render_output(opts, val, render_default_text)
         }
         ChatOp::Info { chat_id } => {
             let (_src, val) = backend
-                .call_ipc_or_http(
+                .call_ipc_or_http_auth(
+                    "chat info",
                     "chat.info",
                     json!({ "chat_id": chat_id }),
-                    |http, tok| async move {
-                        let token = tok.ok_or_else(|| {
-                            CliError::Unauthorized("Bearer token required for 'chat info'".into())
-                        })?;
+                    |http, token| async move {
                         http.get_json(&format!("/api/v1/chats/{chat_id}"), Some(&token), &[])
                             .await
                     },
@@ -2022,10 +1963,7 @@ async fn handle_chat(
             let payload =
                 json!({ "title": title, "chat_type": chat_type, "member_ids": member_ids, });
             let (_src, val) = backend
-                .call_ipc_or_http("chat.create", payload.clone(), |http, tok| async move {
-                    let token = tok.ok_or_else(|| {
-                        CliError::Unauthorized("Bearer token required for 'chat create'".into())
-                    })?;
+                .call_ipc_or_http_auth("chat create", "chat.create", payload.clone(), |http, token| async move {
                     http.post_json("/api/v1/chats", Some(&token), &payload)
                         .await
                 })
@@ -2051,10 +1989,7 @@ async fn handle_msg(
                 payload["reply_to_id"] = json!(rid);
             }
             let (_src, val) = backend
-                .call_ipc_or_http("msg.send", payload.clone(), |http, tok| async move {
-                    let token = tok.ok_or_else(|| {
-                        CliError::Unauthorized("Bearer token required for 'msg send'".into())
-                    })?;
+                .call_ipc_or_http_auth("msg send", "msg.send", payload.clone(), |http, token| async move {
                     http.post_json(
                         &format!("/api/v1/chats/{chat_id}/messages"),
                         Some(&token),
@@ -2071,13 +2006,11 @@ async fn handle_msg(
             offset_id,
         } => {
             let (_src, val) = backend
-                .call_ipc_or_http(
+                .call_ipc_or_http_auth(
+                    "msg history",
                     "msg.history",
                     json!({ "chat_id": chat_id, "limit": limit, "offset_id": offset_id }),
-                    |http, tok| async move {
-                        let token = tok.ok_or_else(|| {
-                            CliError::Unauthorized("Bearer token required for 'msg history'".into())
-                        })?;
+                    |http, token| async move {
                         let mut q = vec![("limit", limit.to_string())];
                         if let Some(oid) = offset_id {
                             q.push(("offset_id", oid.to_string()));
@@ -2099,13 +2032,11 @@ async fn handle_msg(
             limit,
         } => {
             let (_src, val) = backend
-                .call_ipc_or_http(
+                .call_ipc_or_http_auth(
+                    "msg search",
                     "msg.search",
                     json!({ "query": query, "chat_id": chat_id, "limit": limit }),
-                    |http, tok| async move {
-                        let token = tok.ok_or_else(|| {
-                            CliError::Unauthorized("Bearer token required for 'msg search'".into())
-                        })?;
+                    |http, token| async move {
                         let mut q = vec![("q", query.clone()), ("limit", limit.to_string())];
                         if let Some(cid) = chat_id {
                             q.push(("chat_id", cid.to_string()));
@@ -2125,10 +2056,7 @@ async fn handle_msg(
             let payload =
                 json!({ "chat_id": chat_id, "message_ids": message_ids, "revoke": for_everyone, });
             let (_src, val) = backend
-                .call_ipc_or_http("msg.delete", payload.clone(), |http, tok| async move {
-                    let token = tok.ok_or_else(|| {
-                        CliError::Unauthorized("Bearer token required for 'msg delete'".into())
-                    })?;
+                .call_ipc_or_http_auth("msg delete", "msg.delete", payload.clone(), |http, token| async move {
                     http.post_json("/api/v1/messages/delete", Some(&token), &payload)
                         .await
                 })
@@ -2142,13 +2070,11 @@ async fn handle_msg(
         } => {
             let payload = json!({ "emoji": emoji, "action": "toggle", });
             let (_src, val) = backend
-                .call_ipc_or_http(
+                .call_ipc_or_http_auth(
+                    "msg react",
                     "msg.react",
                     json!({ "chat_id": chat_id, "message_id": message_id, "emoji": emoji }),
-                    |http, tok| async move {
-                        let token = tok.ok_or_else(|| {
-                            CliError::Unauthorized("Bearer token required for 'msg react'".into())
-                        })?;
+                    |http, token| async move {
                         http.post_json(
                             &format!("/api/v1/chats/{chat_id}/messages/{message_id}/reactions"),
                             Some(&token),
@@ -2171,10 +2097,7 @@ async fn handle_bot(
     match op {
         BotOp::List => {
             let (_src, val) = backend
-                .call_ipc_or_http("bot.list", json!({}), |http, tok| async move {
-                    let token = tok.ok_or_else(|| {
-                        CliError::Unauthorized("Bearer token required for 'bot list'".into())
-                    })?;
+                .call_ipc_or_http_auth("bot list", "bot.list", json!({}), |http, token| async move {
                     http.get_json("/api/v1/fabushi-bots", Some(&token), &[])
                         .await
                 })
@@ -2185,15 +2108,11 @@ async fn handle_bot(
             let node_id = resolve_target_node_id(backend, &target, false).await?;
             let payload = json!({ "bound_node_id": node_id, "clear_bound_node": false, });
             let (_src, val) = backend
-                .call_ipc_or_http(
+                .call_ipc_or_http_auth(
+                    "bot bind-computer",
                     "bot.bind_computer",
                     json!({ "bot_id": bot_id, "node_id": node_id }),
-                    |http, tok| async move {
-                        let token = tok.ok_or_else(|| {
-                            CliError::Unauthorized(
-                                "Bearer token required for 'bot bind-computer'".into(),
-                            )
-                        })?;
+                    |http, token| async move {
                         http.put_json(
                             &format!("/api/v1/bots/{bot_id}/computer"),
                             Some(&token),
@@ -2216,10 +2135,7 @@ async fn handle_miniapp(
     match op {
         MiniAppOp::List => {
             let (_src, val) = backend
-                .call_ipc_or_http("miniapp.list", json!({}), |http, tok| async move {
-                    let token = tok.ok_or_else(|| {
-                        CliError::Unauthorized("Bearer token required for 'miniapp list'".into())
-                    })?;
+                .call_ipc_or_http_auth("miniapp list", "miniapp.list", json!({}), |http, token| async move {
                     http.get_json("/api/v1/miniapps/installed", Some(&token), &[])
                         .await
                 })
@@ -2234,7 +2150,8 @@ async fn handle_miniapp(
         } => {
             let payload = json!({ "action": "webmcp_call", "tool": tool_name, "arguments": args, });
             let (_src, val) = backend
-                .call_ipc_or_http(
+                .call_ipc_or_http_auth(
+                    "miniapp webmcp-call",
                     "miniapp.webmcp_call",
                     json!({
                         "bot_username": bot_username,
@@ -2242,12 +2159,7 @@ async fn handle_miniapp(
                         "tool_name": tool_name,
                         "arguments": args,
                     }),
-                    |http, tok| async move {
-                        let token = tok.ok_or_else(|| {
-                            CliError::Unauthorized(
-                                "Bearer token required for 'miniapp webmcp-call'".into(),
-                            )
-                        })?;
+                    |http, token| async move {
                         http.post_json(
                             &format!("/api/v1/miniapps/{bot_username}/{short_name}/action"),
                             Some(&token),
@@ -2270,10 +2182,7 @@ async fn handle_task(
     match op {
         TaskOp::List => {
             let (_src, val) = backend
-                .call_ipc_or_http("task.list", json!({}), |http, tok| async move {
-                    let token = tok.ok_or_else(|| {
-                        CliError::Unauthorized("Bearer token required for 'task list'".into())
-                    })?;
+                .call_ipc_or_http_auth("task list", "task.list", json!({}), |http, token| async move {
                     http.get_json("/api/v1/tasks", Some(&token), &[]).await
                 })
                 .await?;
@@ -2288,10 +2197,7 @@ async fn handle_task(
                 payload["target_node_id"] = Value::String(nid);
             }
             let (_src, val) = backend
-                .call_ipc_or_http("task.create", payload.clone(), |http, tok| async move {
-                    let token = tok.ok_or_else(|| {
-                        CliError::Unauthorized("Bearer token required for 'task create'".into())
-                    })?;
+                .call_ipc_or_http_auth("task create", "task.create", payload.clone(), |http, token| async move {
                     http.post_json("/api/v1/tasks", Some(&token), &payload)
                         .await
                 })
@@ -2307,16 +2213,21 @@ async fn handle_task(
             if let Some(r) = reason {
                 payload["reason"] = Value::String(r);
             }
-            let (_src, val) = backend.call_ipc_or_http(
+            let (_src, val) = backend
+                .call_ipc_or_http_auth(
+                    "task approve",
                     "task.approve",
                     json!({ "task_id": task_id, "decision": decision, "reason": payload.get("reason") }),
-                    |http, tok| async move {
-                        let token = tok.ok_or_else(|| {
-                            CliError::Unauthorized("Bearer token required for 'task approve'".into())
-                        })?;
-                        http.post_json(&format!("/api/v1/tasks/{task_id}/approve"), Some(&token), &payload).await
+                    |http, token| async move {
+                        http.post_json(
+                            &format!("/api/v1/tasks/{task_id}/approve"),
+                            Some(&token),
+                            &payload,
+                        )
+                        .await
                     },
-                ).await?;
+                )
+                .await?;
             render_output(opts, val, render_default_text)
         }
     }
@@ -2353,10 +2264,7 @@ async fn handle_mcp(
         }
         McpOp::Grants => {
             let (_src, val) = backend
-                .call_ipc_or_http("mcp.grants", json!({}), |http, tok| async move {
-                    let token = tok.ok_or_else(|| {
-                        CliError::Unauthorized("Bearer token required for 'mcp grants'".into())
-                    })?;
+                .call_ipc_or_http_auth("mcp grants", "mcp.grants", json!({}), |http, token| async move {
                     http.get_json("/api/v1/mcp/grants", Some(&token), &[]).await
                 })
                 .await?;
@@ -2364,13 +2272,11 @@ async fn handle_mcp(
         }
         McpOp::Revoke { family_id } => {
             let (_src, val) = backend
-                .call_ipc_or_http(
+                .call_ipc_or_http_auth(
+                    "mcp revoke",
                     "mcp.revoke",
                     json!({ "family_id": family_id }),
-                    |http, tok| async move {
-                        let token = tok.ok_or_else(|| {
-                            CliError::Unauthorized("Bearer token required for 'mcp revoke'".into())
-                        })?;
+                    |http, token| async move {
                         http.delete_json(
                             &format!("/api/v1/mcp/grants/{family_id}"),
                             Some(&token),

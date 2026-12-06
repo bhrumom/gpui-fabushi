@@ -3,7 +3,7 @@
 //! 20-minute throttled `CrawlNotifier`, and programmatic AI Bot / User account APIs.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
@@ -11,7 +11,6 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use parking_lot::Mutex;
 use reqwest::Client;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -50,18 +49,18 @@ async fn mock_get_profile(
     State(state): State<MockAppViewState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    *state.captured_auth.lock() = headers
+    *state.captured_auth.lock().unwrap() = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned);
-    *state.captured_labelers.lock() = headers
+    *state.captured_labelers.lock().unwrap() = headers
         .get("atproto-accept-labelers")
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned);
 
-    let rev = state.stale_rev.lock().clone();
-    let did = state.target_did.lock().clone();
-    let handle = state.target_handle.lock().clone();
+    let rev = state.stale_rev.lock().unwrap().clone();
+    let did = state.target_did.lock().unwrap().clone();
+    let handle = state.target_handle.lock().unwrap().clone();
     let mut resp = Json(json!({
         "did": did,
         "handle": handle,
@@ -84,11 +83,11 @@ async fn mock_get_timeline(
     State(state): State<MockAppViewState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    *state.captured_auth.lock() = headers
+    *state.captured_auth.lock().unwrap() = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned);
-    let rev = state.stale_rev.lock().clone();
+    let rev = state.stale_rev.lock().unwrap().clone();
     let mut resp = Json(json!({
         "feed": [
             {
@@ -146,7 +145,7 @@ async fn test_proxy_protected_methods_raw_well_known_crawlers_and_bots() {
             post(move |Json(input): Json<RequestCrawlInput>| {
                 let hits = crawl_hits_clone.clone();
                 async move {
-                    hits.lock().push(input.hostname);
+                    hits.lock().unwrap().push(input.hostname);
                     StatusCode::OK
                 }
             }),
@@ -186,7 +185,10 @@ async fn test_proxy_protected_methods_raw_well_known_crawlers_and_bots() {
 
     // Wait briefly for async spawn of requestCrawl
     tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(crawl_hits.lock().as_slice(), &["community.test".to_owned()]);
+    assert_eq!(
+        crawl_hits.lock().unwrap().as_slice(),
+        &["community.test".to_owned()]
+    );
 
     // Verify 20-minute throttle window deterministically
     let t0 = Instant::now();
@@ -219,9 +221,9 @@ async fn test_proxy_protected_methods_raw_well_known_crawlers_and_bots() {
 
     // 5. Commit local profile & local post + like AFTER a stale rev, then verify Proxy + Service Auth + RAW Overlay!
     let stale_rev = Tid::zero().as_str().to_owned();
-    *mock_state.stale_rev.lock() = stale_rev;
-    *mock_state.target_did.lock() = alice_did_str.clone();
-    *mock_state.target_handle.lock() = "alice.community.test".to_owned();
+    *mock_state.stale_rev.lock().unwrap() = stale_rev;
+    *mock_state.target_did.lock().unwrap() = alice_did_str.clone();
+    *mock_state.target_handle.lock().unwrap() = "alice.community.test".to_owned();
 
     // Update profile locally
     client
@@ -292,9 +294,9 @@ async fn test_proxy_protected_methods_raw_well_known_crawlers_and_bots() {
     assert_eq!(prof_json["displayName"], "Fresh Local Alice");
     assert_eq!(prof_json["description"], "Updated just now on PDS");
 
-    let forwarded_labelers = mock_state.captured_labelers.lock().clone().unwrap();
+    let forwarded_labelers = mock_state.captured_labelers.lock().unwrap().clone().unwrap();
     assert_eq!(forwarded_labelers, "did:plc:labeler0000000000000000;redact");
-    let raw_auth = mock_state.captured_auth.lock().clone().unwrap();
+    let raw_auth = mock_state.captured_auth.lock().unwrap().clone().unwrap();
     let minted_jwt = raw_auth.strip_prefix("Bearer ").unwrap();
     let claims = verify_service_auth_jwt(
         minted_jwt,

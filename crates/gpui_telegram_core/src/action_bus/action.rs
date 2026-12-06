@@ -146,29 +146,32 @@ impl ActionContext {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActionError {
-    #[error("Action not found: {0}")]
     NotFound(String),
-
-    #[error("Invalid input: {0}")]
     InvalidInput(String),
-
-    #[error("Unauthorized: {0}")]
     Unauthorized(String),
-
-    #[error("Forbidden: {0}")]
     Forbidden(String),
-
-    #[error("Execution failed: {0}")]
     ExecutionFailed(String),
-
-    #[error("Rate limited: {0}")]
     RateLimited(String),
-
-    #[error("Serialization error: {0}")]
     Serialization(String),
 }
+
+impl std::fmt::Display for ActionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(msg) => write!(f, "Action not found: {msg}"),
+            Self::InvalidInput(msg) => write!(f, "Invalid input: {msg}"),
+            Self::Unauthorized(msg) => write!(f, "Unauthorized: {msg}"),
+            Self::Forbidden(msg) => write!(f, "Forbidden: {msg}"),
+            Self::ExecutionFailed(msg) => write!(f, "Execution failed: {msg}"),
+            Self::RateLimited(msg) => write!(f, "Rate limited: {msg}"),
+            Self::Serialization(msg) => write!(f, "Serialization error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ActionError {}
 
 impl ActionError {
     pub fn code(&self) -> &'static str {

@@ -579,18 +579,13 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 name = "atproto_core"
 version = "2.4.2"
 dependencies = [
- "base64 0.22.1",
- "bs58",
  "chrono",
- "data-encoding",
  "getrandom 0.2.17",
- "hex",
  "k256",
  "p256",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror 2.0.21",
  "unicode-segmentation",
  "zeroize",
 ]
@@ -602,32 +597,24 @@ dependencies = [
  "argon2",
  "atproto_core",
  "axum",
- "base64 0.22.1",
  "bytes",
  "chacha20poly1305",
  "chrono",
- "data-encoding",
  "futures",
  "getrandom 0.2.17",
- "hex",
  "hkdf",
  "hmac",
- "parking_lot",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "subtle",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.24.0",
- "tower-http",
  "tracing",
  "tracing-subscriber",
  "url",
- "uuid",
  "zeroize",
 ]
 
@@ -638,28 +625,20 @@ dependencies = [
  "atproto_core",
  "atproto_pds",
  "axum",
- "base64 0.22.1",
  "bytes",
  "chrono",
  "futures",
- "hex",
- "parking_lot",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "subtle",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.24.0",
- "tower-http",
  "tracing",
  "tracing-subscriber",
  "tungstenite 0.24.0",
  "url",
- "uuid",
  "zstd",
 ]
 
@@ -1110,45 +1089,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "bs58"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf88ba1141d185c399bee5288d850d63b8369520c1eafc32a0430b5b6c287bf4"
-dependencies = [
- "tinyvec",
-]
-
-[[package]]
 name = "bsky_appview"
 version = "2.4.2"
 dependencies = [
- "async-trait",
  "atproto_core",
  "atproto_pds",
  "atproto_relay",
  "axum",
- "base64 0.22.1",
  "bsky_feedgen",
  "bsky_ozone",
  "bytes",
  "chrono",
- "hmac",
  "image",
- "parking_lot",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "subtle",
  "tantivy",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
- "tower-http",
  "tracing",
  "url",
- "uuid",
 ]
 
 [[package]]
@@ -1158,24 +1119,17 @@ dependencies = [
  "atproto_core",
  "atproto_pds",
  "axum",
- "base64 0.22.1",
  "bytes",
  "chrono",
- "hmac",
- "parking_lot",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "subtle",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
- "tower-http",
  "tracing",
  "url",
- "uuid",
 ]
 
 [[package]]
@@ -1185,27 +1139,19 @@ dependencies = [
  "atproto_core",
  "atproto_pds",
  "axum",
- "base64 0.22.1",
  "bytes",
  "chrono",
  "futures",
- "hmac",
- "parking_lot",
  "regex",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "subtle",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.24.0",
- "tower-http",
  "tracing",
  "url",
- "uuid",
 ]
 
 [[package]]
@@ -2723,25 +2669,17 @@ dependencies = [
 name = "fabushi_remote_daemon"
 version = "2.4.2"
 dependencies = [
- "anyhow",
- "chrono",
  "fabushi_remote_engine",
- "gpui_telegram_core",
  "gpui_telegram_proto",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
 name = "fabushi_remote_engine"
 version = "2.4.2"
 dependencies = [
- "anyhow",
- "async-trait",
  "base64 0.22.1",
  "cc",
  "chrono",
@@ -2750,7 +2688,6 @@ dependencies = [
  "core-graphics 0.25.0",
  "enigo",
  "foreign-types",
- "futures",
  "gpui_telegram_core",
  "gpui_telegram_proto",
  "image",
@@ -2761,7 +2698,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "uuid",
@@ -3609,8 +3545,6 @@ dependencies = [
  "browser-policy",
  "chacha20poly1305",
  "chrono",
- "chrono-tz",
- "ed25519-dalek",
  "fabushi-messaging-core",
  "fabushi_harness",
  "getrandom 0.2.17",
@@ -3619,19 +3553,16 @@ dependencies = [
  "gpui_telegram_media",
  "gpui_telegram_proto",
  "hkdf",
- "image",
  "libc",
  "mahayana-host-protocol",
  "mahayana-host-runtime",
  "mahayana-node-agent-coordinator",
- "parking_lot",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "uuid",
@@ -3642,10 +3573,8 @@ dependencies = [
 name = "gpui_telegram_cli"
 version = "2.4.2"
 dependencies = [
- "anyhow",
  "axum",
  "base64 0.22.1",
- "chrono",
  "fabushi_remote_engine",
  "fabushi_ui_specs",
  "gpui_telegram_core",
@@ -3655,12 +3584,9 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tower",
- "tracing",
  "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
@@ -3679,7 +3605,6 @@ dependencies = [
  "bsky_ozone",
  "chacha20poly1305",
  "chrono",
- "cipher",
  "ed25519-dalek",
  "fabushi-messaging-core",
  "fabushi_remote_engine",
@@ -3692,9 +3617,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "libc",
- "mahayana-host-runtime",
  "mahayana-node-agent-coordinator",
- "md-5",
  "opencode_core",
  "parking_lot",
  "pbkdf2",
@@ -3721,10 +3644,8 @@ dependencies = [
 name = "gpui_telegram_community"
 version = "2.4.2"
 dependencies = [
- "chrono",
  "gpui_telegram_core",
  "gpui_telegram_proto",
- "parking_lot",
  "regex",
  "rusqlite",
  "serde",
@@ -3732,9 +3653,7 @@ dependencies = [
  "sha2 0.10.9",
  "tantivy",
  "tempfile",
- "thiserror 2.0.21",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -3746,15 +3665,11 @@ dependencies = [
  "chrono",
  "fabushi-messaging-core",
  "futures",
- "mahayana-host-runtime",
- "mahayana-node-agent-coordinator",
  "schemars",
  "serde",
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
- "subtle",
- "thiserror 2.0.21",
  "tokio",
  "uuid",
 ]
@@ -3807,28 +3722,21 @@ dependencies = [
 name = "gpui_telegram_media"
 version = "2.4.2"
 dependencies = [
- "chrono",
- "fabushi-messaging-core",
  "gpui_telegram_core",
  "image",
  "libc",
- "mahayana-node-agent-coordinator",
- "parking_lot",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "gpui_telegram_proto"
 version = "2.4.2"
 dependencies = [
- "base64 0.22.1",
  "chrono",
  "fabushi-messaging-core",
  "gpui_telegram_core",
- "mahayana-host-runtime",
  "mahayana-node-agent-coordinator",
  "serde",
  "serde_json",
@@ -3874,13 +3782,11 @@ dependencies = [
  "p256",
  "parking_lot",
  "reqwest",
- "ring",
  "rusqlite",
  "serde",
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
- "spki",
  "subtle",
  "tantivy",
  "tempfile",
@@ -3894,7 +3800,6 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
- "x25519-dalek",
  "zeroize",
 ]
 
@@ -3915,24 +3820,13 @@ dependencies = [
 name = "gpui_telegram_webrtc"
 version = "2.4.2"
 dependencies = [
- "anyhow",
- "async-trait",
  "chrono",
- "fabushi-messaging-core",
  "gpui_telegram_core",
- "gpui_telegram_proto",
- "hound",
- "image",
- "mahayana-node-agent-coordinator",
  "parking_lot",
- "rubato",
  "rustls",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "tokio",
- "tracing",
- "uuid",
  "webrtc",
 ]
 
@@ -4139,12 +4033,6 @@ checksum = "cc627f471c528ff0c4a49e1d5e60450c8f6461dd6d10ba9dcd3a61d3dff7728d"
 dependencies = [
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "hound"
-version = "3.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62adaabb884c94955b19907d60019f4e145d091c75345379e70d1ee696f7854f"
 
 [[package]]
 name = "htmlescape"
@@ -6456,15 +6344,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "primal-check"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc0d895b311e3af9902528fbb8f928688abbd95872819320517cc24ca6b2bd08"
-dependencies = [
- "num-integer",
-]
-
-[[package]]
 name = "primeorder"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7018,15 +6897,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "realfft"
-version = "3.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "538895ccf2006b473aafbe8d72770e21038961ab67aae34f3c577485fc703a7d"
-dependencies = [
- "rustfft",
-]
-
-[[package]]
 name = "reborrow"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7244,18 +7114,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rubato"
-version = "0.16.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5258099699851cfd0082aeb645feb9c084d9a5e1f1b8d5372086b989fc5e56a1"
-dependencies = [
- "num-complex",
- "num-integer",
- "num-traits",
- "realfft",
-]
-
-[[package]]
 name = "rusqlite"
 version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7335,20 +7193,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
-]
-
-[[package]]
-name = "rustfft"
-version = "6.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21db5f9893e91f41798c88680037dba611ca6674703c1a18601b01a72c8adb89"
-dependencies = [
- "num-complex",
- "num-integer",
- "num-traits",
- "primal-check",
- "strength_reduce",
- "transpose",
 ]
 
 [[package]]
@@ -8098,12 +7942,6 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
-name = "strength_reduce"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe895eb47f22e2ddd4dabc02bce419d2e643c8e3b585c78158b349195bc24d82"
 
 [[package]]
 name = "strict-num"
@@ -9121,16 +8959,6 @@ dependencies = [
  "tracing-core",
  "tracing-log",
  "tracing-serde",
-]
-
-[[package]]
-name = "transpose"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ad61aed86bc3faea4300c7aee358b4c6d0c8d6ccc36524c96e4c92ccf26e77e"
-dependencies = [
- "num-integer",
- "strength_reduce",
 ]
 
 [[package]]

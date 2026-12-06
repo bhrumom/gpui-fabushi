@@ -4,14 +4,13 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use reqwest::Client;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_tungstenite::connect_async;
 
+use atproto_core::encoding::base64_std_encode;
 use atproto_core::lexicon::com_atproto::sync::JetstreamEventKind;
 use atproto_core::syntax::Did;
 use atproto_relay::{
@@ -31,7 +30,10 @@ async fn spawn_relay(cfg: RelayConfig) -> (SocketAddr, RelayService, tokio::task
 }
 
 fn basic_auth(user: &str, pass: &str) -> String {
-    format!("Basic {}", BASE64_STD.encode(format!("{user}:{pass}")))
+    format!(
+        "Basic {}",
+        base64_std_encode(format!("{user}:{pass}").as_bytes())
+    )
 }
 
 #[tokio::test]

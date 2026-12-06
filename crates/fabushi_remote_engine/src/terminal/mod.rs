@@ -128,6 +128,8 @@ pub struct PtySessionHandle {
     attached: HashMap<String, AttachedClientState>,
     pty: Option<SpawnedPty>,
     output_tx: broadcast::Sender<Vec<u8>>,
+    closed_tx: tokio::sync::watch::Sender<bool>,
+    exec_lock: Arc<tokio::sync::Mutex<()>>,
     osc52_scanner: Osc52StreamScanner,
     last_osc52: Option<ClipboardPayloadDto>,
     exit_code: Option<i32>,
@@ -197,18 +199,81 @@ impl PtySessionHandle {
         let data: Vec<u8> = self.stream_bytes.iter().skip(skip).copied().collect();
         (self.total_bytes_emitted, data, self.info.alive)
     }
+
+    fn mark_closed(&mut self, exit_code: Option<i32>) {
+        self.info.alive = false;
+        if exit_code.is_some() {
+            self.exit_code = exit_code;
+        }
+        let _ = self.closed_tx.send(true);
+    }
+}
+
+#[derive(Default)]
+struct MuxRegistry {
+    sessions: HashMap<String, Arc<RwLock<PtySessionHandle>>>,
+    /// Maps reserved `session_name -> session_id` while `SpawnedPty::spawn` runs without holding the lock.
+    reserved_names: HashMap<String, String>,
+}
+
+impl MuxRegistry {
+    fn contains_name_or_id(&self, name_or_id: &str) -> bool {
+        self.reserved_names.contains_key(name_or_id)
+            || self.reserved_names.values().any(|sid| sid == name_or_id)
+            || self.sessions.values().any(|h| {
+                let info = &h.read().info;
+                info.name == name_or_id || info.session_id == name_or_id
+            })
+    }
+}
+
+struct SpawnReservationGuard<'a> {
+    registry: &'a RwLock<MuxRegistry>,
+    session_name: String,
+    session_id: String,
+    committed: bool,
+}
+
+impl Drop for SpawnReservationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut reg = self.registry.write();
+            if reg.reserved_names.get(&self.session_name) == Some(&self.session_id) {
+                reg.reserved_names.remove(&self.session_name);
+            }
+        }
+    }
 }
 
 /// Persistent in-process PTY multiplexer (`destroy_unattached = false`, 50,000-line scrollback).
 pub struct PtyMuxServer {
-    sessions: RwLock<HashMap<String, Arc<RwLock<PtySessionHandle>>>>,
+    registry: RwLock<MuxRegistry>,
     osc52_tx: broadcast::Sender<(String, ClipboardPayloadDto)>,
-    exec_lock: tokio::sync::Mutex<()>,
 }
 
 impl Default for PtyMuxServer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for PtyMuxServer {
+    fn drop(&mut self) {
+        let handles: Vec<Arc<RwLock<PtySessionHandle>>> = {
+            let mut reg = self.registry.write();
+            reg.reserved_names.clear();
+            reg.sessions.drain().map(|(_, h)| h).collect()
+        };
+        for handle in handles {
+            let pty = {
+                let mut h = handle.write();
+                h.mark_closed(None);
+                h.pty.take()
+            };
+            if let Some(pty) = pty {
+                let _ = pty.kill();
+            }
+        }
     }
 }
 
@@ -220,9 +285,8 @@ impl PtyMuxServer {
     pub fn new() -> Self {
         let (osc52_tx, _) = broadcast::channel(64);
         Self {
-            sessions: RwLock::new(HashMap::new()),
+            registry: RwLock::new(MuxRegistry::default()),
             osc52_tx,
-            exec_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -231,9 +295,13 @@ impl PtyMuxServer {
     }
 
     pub fn list_sessions(&self) -> Vec<TerminalSessionDto> {
-        let guard = self.sessions.read();
-        let mut out: Vec<_> = guard.values().map(|h| h.read().info.clone()).collect();
-        out.sort_by_key(|s| s.created_at_ms);
+        let guard = self.registry.read();
+        let mut out: Vec<_> = guard.sessions.values().map(|h| h.read().info.clone()).collect();
+        out.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
         out
     }
 
@@ -246,8 +314,9 @@ impl PtyMuxServer {
     }
 
     fn find_handle(&self, name_or_id: &str) -> Option<Arc<RwLock<PtySessionHandle>>> {
-        let guard = self.sessions.read();
+        let guard = self.registry.read();
         guard
+            .sessions
             .values()
             .find(|h| {
                 let info = &h.read().info;
@@ -265,16 +334,30 @@ impl PtyMuxServer {
         cwd: Option<&str>,
     ) -> EngineResult<TerminalSessionDto> {
         let session_id = uuid::Uuid::new_v4().to_string();
+        let short_id = session_id.get(..6).unwrap_or(session_id.as_str());
         let session_name = name
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
-            .unwrap_or_else(|| format!("term-{}", &session_id[..6]));
-        if self.has_session(&session_name) {
-            return Err(RemoteEngineError::InvalidArgument(format!(
-                "terminal session '{session_name}' already exists"
-            )));
+            .unwrap_or_else(|| format!("term-{short_id}"));
+
+        // Atomically check-and-reserve the session name BEFORE spawning any OS PTY process.
+        {
+            let mut reg = self.registry.write();
+            if reg.contains_name_or_id(&session_name) {
+                return Err(RemoteEngineError::InvalidArgument(format!(
+                    "terminal session '{session_name}' already exists"
+                )));
+            }
+            reg.reserved_names
+                .insert(session_name.clone(), session_id.clone());
         }
+        let mut reservation = SpawnReservationGuard {
+            registry: &self.registry,
+            session_name: session_name.clone(),
+            session_id: session_id.clone(),
+            committed: false,
+        };
 
         let resolved_shell = shell
             .map(str::trim)
@@ -297,6 +380,7 @@ impl PtyMuxServer {
             cwd: cwd.map(ToString::to_string),
         };
         let (output_tx, _) = broadcast::channel(512);
+        let (closed_tx, _) = tokio::sync::watch::channel(false);
         let handle = Arc::new(RwLock::new(PtySessionHandle {
             info: dto.clone(),
             scrollback: VecDeque::new(),
@@ -307,35 +391,90 @@ impl PtyMuxServer {
             attached: HashMap::new(),
             pty: None,
             output_tx,
+            closed_tx,
+            exec_lock: Arc::new(tokio::sync::Mutex::new(())),
             osc52_scanner: Osc52StreamScanner::default(),
             last_osc52: None,
             exit_code: None,
         }));
 
-        let h_out = Arc::clone(&handle);
+        // Use Weak references in reader/exit callbacks so dropping the session handle breaks
+        // ownership cleanly and never leaks an Arc cycle keeping the child PTY alive.
+        let h_out = Arc::downgrade(&handle);
         let osc_tx = self.osc52_tx.clone();
         let sid_for_osc = session_id.clone();
-        let h_exit = Arc::clone(&handle);
+        let h_exit = Arc::downgrade(&handle);
         let pty = SpawnedPty::spawn(
             &resolved_shell,
             cols,
             rows,
             cwd,
             Arc::new(move |bytes| {
-                let oscs = h_out.write().push_output(bytes);
-                for payload in oscs {
-                    let _ = osc_tx.send((sid_for_osc.clone(), payload));
+                if let Some(h) = h_out.upgrade() {
+                    let oscs = h.write().push_output(bytes);
+                    for payload in oscs {
+                        let _ = osc_tx.send((sid_for_osc.clone(), payload));
+                    }
                 }
             }),
             Arc::new(move |code| {
-                let mut h = h_exit.write();
-                h.info.alive = false;
-                h.exit_code = code;
+                if let Some(h) = h_exit.upgrade() {
+                    h.write().mark_closed(code);
+                }
             }),
         )?;
 
-        handle.write().pty = Some(pty);
-        self.sessions.write().insert(session_id, handle);
+        #[cfg(unix)]
+        let spawned_pid = pty.child_pid();
+
+        // Atomically commit reservation -> active session; if cancelled/killed mid-spawn, kill PTY immediately.
+        let commit_ok = {
+            let mut reg = self.registry.write();
+            let still_reserved = reg.reserved_names.get(&session_name) == Some(&session_id);
+            let name_taken = reg.sessions.values().any(|h| {
+                let info = &h.read().info;
+                info.name == session_name || info.session_id == session_id
+            });
+            if still_reserved && !name_taken {
+                reg.reserved_names.remove(&session_name);
+                handle.write().pty = Some(pty);
+                reg.sessions.insert(session_id.clone(), handle);
+                reservation.committed = true;
+                true
+            } else {
+                drop(reg);
+                let _ = pty.kill();
+                false
+            }
+        };
+
+        if !commit_ok {
+            tracing::warn!(
+                session_id = %session_id,
+                session_name = %session_name,
+                "killed freshly spawned PTY because session reservation was cancelled during startup"
+            );
+            return Err(RemoteEngineError::Other(format!(
+                "terminal session '{session_name}' was cancelled or replaced during startup"
+            )));
+        }
+
+        #[cfg(unix)]
+        tracing::info!(
+            session_id = %session_id,
+            session_name = %session_name,
+            shell = %resolved_shell,
+            pid = spawned_pid,
+            "spawned persistent PTY session"
+        );
+        #[cfg(not(unix))]
+        tracing::info!(
+            session_id = %session_id,
+            session_name = %session_name,
+            shell = %resolved_shell,
+            "spawned persistent PTY session"
+        );
+
         Ok(dto)
     }
 
@@ -388,23 +527,47 @@ impl PtyMuxServer {
     }
 
     pub fn kill_session(&self, name_or_id: &str) -> EngineResult<bool> {
-        let mut guard = self.sessions.write();
-        let key = guard
-            .iter()
-            .find(|(_, h)| {
-                let info = &h.read().info;
-                info.name == name_or_id || info.session_id == name_or_id
-            })
-            .map(|(k, _)| k.clone());
-        let Some(k) = key else {
-            return Ok(false);
+        let removed_handle = {
+            let mut reg = self.registry.write();
+            let key = reg
+                .sessions
+                .iter()
+                .find(|(_, h)| {
+                    let info = &h.read().info;
+                    info.name == name_or_id || info.session_id == name_or_id
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(k) = key {
+                reg.sessions.remove(&k)
+            } else {
+                // Cancel an in-flight spawn reservation so its freshly spawned PTY is killed immediately on commit.
+                let reserved_key = reg
+                    .reserved_names
+                    .iter()
+                    .find(|(name, sid)| name.as_str() == name_or_id || sid.as_str() == name_or_id)
+                    .map(|(name, _)| name.clone());
+                if let Some(rk) = reserved_key {
+                    reg.reserved_names.remove(&rk);
+                    tracing::warn!(
+                        session_name = %rk,
+                        "cancelled in-flight PTY session spawn reservation"
+                    );
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
         };
-        if let Some(handle) = guard.remove(&k) {
-            let mut h = handle.write();
-            h.info.alive = false;
-            if let Some(pty) = h.pty.take() {
+
+        if let Some(handle) = removed_handle {
+            let (sid, name, pty) = {
+                let mut h = handle.write();
+                h.mark_closed(None);
+                (h.info.session_id.clone(), h.info.name.clone(), h.pty.take())
+            };
+            if let Some(pty) = pty {
                 let _ = pty.kill();
             }
+            tracing::info!(session_id = %sid, session_name = %name, "killed PTY session");
             Ok(true)
         } else {
             Ok(false)
@@ -418,13 +581,20 @@ impl PtyMuxServer {
                 "new session name cannot be empty".into(),
             ));
         }
-        if self.has_session(new_trimmed) {
+        let reg = self.registry.write();
+        if reg.contains_name_or_id(new_trimmed) {
             return Err(RemoteEngineError::InvalidArgument(format!(
                 "session '{new_trimmed}' already exists"
             )));
         }
-        let handle = self
-            .find_handle(old_name)
+        let handle = reg
+            .sessions
+            .values()
+            .find(|h| {
+                let info = &h.read().info;
+                info.name == old_name || info.session_id == old_name
+            })
+            .cloned()
             .ok_or_else(|| RemoteEngineError::NotFound(format!("session '{old_name}' not found")))?;
         let mut h = handle.write();
         h.info.name = new_trimmed.to_string();
@@ -542,17 +712,25 @@ impl PtyMuxServer {
         Ok(handle.read().output_tx.subscribe())
     }
 
+    #[cfg(unix)]
+    pub fn session_pid(&self, name_or_id: &str) -> Option<libc::pid_t> {
+        self.find_handle(name_or_id)
+            .and_then(|h| h.read().pty.as_ref().map(SpawnedPty::child_pid))
+    }
+
     pub async fn exec_command(
         &self,
         name_or_id: &str,
         command: &str,
         timeout_ms: u64,
     ) -> EngineResult<TerminalExecResultDto> {
-        let _exec_guard = self.exec_lock.lock().await;
         let handle = self
             .find_handle(name_or_id)
             .ok_or_else(|| RemoteEngineError::NotFound(format!("session '{name_or_id}' not found")))?;
-        let (session_id, shell, mut rx) = {
+        let exec_lock = Arc::clone(&handle.read().exec_lock);
+        let _exec_guard = exec_lock.lock().await;
+
+        let (session_id, shell, mut rx, mut closed_rx) = {
             let h = handle.read();
             if !h.info.alive {
                 return Err(RemoteEngineError::Other(format!(
@@ -563,16 +741,29 @@ impl PtyMuxServer {
                 h.info.session_id.clone(),
                 h.info.shell.clone(),
                 h.output_tx.subscribe(),
+                h.closed_tx.subscribe(),
             )
         };
 
         let full_token = uuid::Uuid::new_v4().simple().to_string();
-        let token = &full_token[..16];
+        let token = full_token.get(..16).unwrap_or(full_token.as_str());
         let sentinel_prefix = format!("__FABUSHI_EXEC_{token}__:");
         const SENTINEL_SUFFIX: &str = "__FB_END__";
         let script = build_exec_script(&shell, cfg!(windows), command, token);
 
-        self.write_input(name_or_id, script.as_bytes())?;
+        {
+            let h = handle.read();
+            if !h.info.alive {
+                return Err(RemoteEngineError::Other(format!(
+                    "terminal session '{name_or_id}' has exited"
+                )));
+            }
+            let pty = h
+                .pty
+                .as_ref()
+                .ok_or_else(|| RemoteEngineError::Other("PTY handle missing".into()))?;
+            pty.write_all(script.as_bytes())?;
+        }
 
         const MAX_EXEC_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
         let deadline = tokio::time::Instant::now()
@@ -581,47 +772,78 @@ impl PtyMuxServer {
         let mut timed_out = false;
         let mut exit_code = -1i32;
 
+        let parse_completion = |buf: &str| -> Option<(i32, String)> {
+            let normalized = normalize_pty_output(buf);
+            let pos = normalized.find(&sentinel_prefix)?;
+            let after = &normalized[pos + sentinel_prefix.len()..];
+            let end_pos = after.find(SENTINEL_SUFFIX).or_else(|| after.find('\n'))?;
+            let code_str = after[..end_pos].trim();
+            let parsed_code = code_str.parse::<i32>().unwrap_or(0);
+            let before = &normalized[..pos];
+            let cleaned = strip_exec_wrapper_echo(before, command, token);
+            Some((parsed_code, cleaned))
+        };
+
+        let append_chunk = |collected: &mut String, chunk: &[u8]| {
+            collected.push_str(&String::from_utf8_lossy(chunk));
+            if collected.len() > MAX_EXEC_OUTPUT_BYTES {
+                let excess = collected.len() - MAX_EXEC_OUTPUT_BYTES;
+                let mut cut = excess;
+                while cut < collected.len() && !collected.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                collected.drain(..cut);
+            }
+        };
+
         loop {
+            if *closed_rx.borrow() {
+                while let Ok(chunk) = rx.try_recv() {
+                    append_chunk(&mut collected, &chunk);
+                }
+                if let Some((parsed_code, cleaned)) = parse_completion(&collected) {
+                    return Ok(TerminalExecResultDto {
+                        session_id,
+                        exit_code: parsed_code,
+                        output: cleaned,
+                        timed_out: false,
+                    });
+                }
+                if let Some(code) = handle.read().exit_code {
+                    exit_code = code;
+                }
+                break;
+            }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 timed_out = true;
                 break;
             }
-            match tokio::time::timeout(remaining, rx.recv()).await {
-                Ok(Ok(chunk)) => {
-                    collected.push_str(&String::from_utf8_lossy(&chunk));
-                    if collected.len() > MAX_EXEC_OUTPUT_BYTES {
-                        let excess = collected.len() - MAX_EXEC_OUTPUT_BYTES;
-                        let mut cut = excess;
-                        while cut < collected.len() && !collected.is_char_boundary(cut) {
-                            cut += 1;
+            tokio::select! {
+                recv_res = tokio::time::timeout(remaining, rx.recv()) => {
+                    match recv_res {
+                        Ok(Ok(chunk)) => {
+                            append_chunk(&mut collected, &chunk);
+                            if let Some((parsed_code, cleaned)) = parse_completion(&collected) {
+                                return Ok(TerminalExecResultDto {
+                                    session_id,
+                                    exit_code: parsed_code,
+                                    output: cleaned,
+                                    timed_out: false,
+                                });
+                            }
                         }
-                        collected.drain(..cut);
-                    }
-                    let normalized = normalize_pty_output(&collected);
-                    if let Some(pos) = normalized.find(&sentinel_prefix) {
-                        let after = &normalized[pos + sentinel_prefix.len()..];
-                        if let Some(end_pos) =
-                            after.find(SENTINEL_SUFFIX).or_else(|| after.find('\n'))
-                        {
-                            let code_str = after[..end_pos].trim();
-                            exit_code = code_str.parse::<i32>().unwrap_or(0);
-                            let before = &normalized[..pos];
-                            let cleaned = strip_exec_wrapper_echo(before, command, token);
-                            return Ok(TerminalExecResultDto {
-                                session_id,
-                                exit_code,
-                                output: cleaned,
-                                timed_out: false,
-                            });
+                        Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                        Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                        Err(_) => {
+                            timed_out = true;
+                            break;
                         }
                     }
                 }
-                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                Ok(Err(broadcast::error::RecvError::Closed)) => break,
-                Err(_) => {
-                    timed_out = true;
-                    break;
+                _ = closed_rx.changed() => {
+                    // Loop top drains buffered output and exits cleanly without waiting for timeout.
+                    continue;
                 }
             }
         }

@@ -3,7 +3,7 @@
 //! Provides RFC 7587 compliant 20ms audio frame packetization, RTP serialization,
 //! and deterministic PCM / Opus framing roundtrip capabilities for WebRTC voice calls.
 
-use thiserror::Error;
+use std::fmt;
 
 pub const OPUS_SAMPLE_RATE: u32 = 48_000;
 pub const OPUS_FRAME_DURATION_MS: u32 = 20;
@@ -13,19 +13,30 @@ pub const OPUS_PAYLOAD_TYPE: u8 = 111;
 pub const VP8_PAYLOAD_TYPE: u8 = 96;
 pub const VP8_CLOCK_RATE: u32 = 90_000;
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum CodecError {
-    #[error("Invalid buffer size: expected {expected}, got {got}")]
     InvalidBufferSize { expected: usize, got: usize },
-    #[error("Unsupported channel count: {0}")]
     UnsupportedChannels(u16),
-    #[error("Corrupted Opus frame TOC: 0x{0:02X}")]
     CorruptedHeader(u8),
-    #[error("Payload truncated or insufficient")]
     TruncatedPayload,
-    #[error("Invalid RTP packet format: {0}")]
     InvalidRtpPacket(String),
 }
+
+impl fmt::Display for CodecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidBufferSize { expected, got } => {
+                write!(f, "Invalid buffer size: expected {expected}, got {got}")
+            }
+            Self::UnsupportedChannels(ch) => write!(f, "Unsupported channel count: {ch}"),
+            Self::CorruptedHeader(toc) => write!(f, "Corrupted Opus frame TOC: 0x{toc:02X}"),
+            Self::TruncatedPayload => write!(f, "Payload truncated or insufficient"),
+            Self::InvalidRtpPacket(msg) => write!(f, "Invalid RTP packet format: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CodecError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpusBandwidth {

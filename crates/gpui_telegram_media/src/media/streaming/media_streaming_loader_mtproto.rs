@@ -163,6 +163,6 @@ impl Loader for MediaStreamingLoaderMtprotoStreaming {
     }
 
     fn speed_estimate(&self) -> SpeedEstimate {
-        compute_speed_estimate(&self.stats, chrono::Utc::now().timestamp_millis())
+        compute_speed_estimate(&self.stats, crate::unix_now_ms())
     }
 }

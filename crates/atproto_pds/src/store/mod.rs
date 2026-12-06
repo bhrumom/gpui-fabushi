@@ -4,9 +4,8 @@ pub mod accounts;
 pub mod repo;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use parking_lot::{Mutex, MutexGuard};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::error::{PdsError, PdsResult};
@@ -252,7 +251,7 @@ impl PdsStore {
 
     /// Acquires the exclusive SQLite writer connection lock.
     pub(crate) fn lock_conn(&self) -> MutexGuard<'_, Connection> {
-        self.conn.lock()
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Executes a read-only closure on a pooled WAL reader connection (falling back to the main
@@ -262,17 +261,17 @@ impl PdsStore {
         f: impl FnOnce(&Connection) -> PdsResult<T>,
     ) -> PdsResult<T> {
         let (Some(pool), Some(db_path)) = (&self.readers, &self.db_path) else {
-            let conn = self.conn.lock();
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             return f(&conn);
         };
-        let reader = pool.lock().pop();
+        let reader = pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let conn = match reader {
             Some(c) => c,
             None => open_readonly_wal_connection(db_path)?,
         };
         let res = f(&conn);
         {
-            let mut guard = pool.lock();
+            let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
             if guard.len() < MAX_WAL_READERS {
                 guard.push(conn);
             }

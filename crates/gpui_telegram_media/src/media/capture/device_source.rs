@@ -2,8 +2,8 @@
 
 use super::frames::{AudioFrame, ScreenFrame, VideoFrame};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::sync::Arc;
-use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MediaDeviceKind {
@@ -30,23 +30,36 @@ pub struct MediaDeviceInfo {
     pub is_default: bool,
 }
 
-#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaCaptureError {
-    #[error("Device not found: {0}")]
     DeviceNotFound(String),
-    #[error("Device is unavailable or disconnected")]
     DeviceUnavailable,
-    #[error("Permission denied to access media device: {0}")]
     PermissionDenied(String),
-    #[error("Device initialization failed: {0}")]
     InitFailed(String),
-    #[error("Invalid device state transition from {0:?} to {1:?}")]
     InvalidState(DeviceState, DeviceState),
-    #[error("Unsupported operation: {0}")]
     UnsupportedOperation(String),
-    #[error("Internal capture error: {0}")]
     Internal(String),
 }
+
+impl fmt::Display for MediaCaptureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DeviceNotFound(id) => write!(f, "Device not found: {id}"),
+            Self::DeviceUnavailable => write!(f, "Device is unavailable or disconnected"),
+            Self::PermissionDenied(msg) => {
+                write!(f, "Permission denied to access media device: {msg}")
+            }
+            Self::InitFailed(msg) => write!(f, "Device initialization failed: {msg}"),
+            Self::InvalidState(from, to) => {
+                write!(f, "Invalid device state transition from {from:?} to {to:?}")
+            }
+            Self::UnsupportedOperation(op) => write!(f, "Unsupported operation: {op}"),
+            Self::Internal(msg) => write!(f, "Internal capture error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for MediaCaptureError {}
 
 pub type AudioFrameCallback = Arc<dyn Fn(AudioFrame) + Send + Sync + 'static>;
 pub type VideoFrameCallback = Arc<dyn Fn(VideoFrame) + Send + Sync + 'static>;

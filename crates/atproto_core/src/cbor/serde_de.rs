@@ -235,7 +235,9 @@ impl<'de> Deserializer<'de> for DrislDeserializer {
         match self.value {
             DrislValue::String(variant) => visitor.visit_enum(variant.into_deserializer()),
             DrislValue::Map(mut map) if map.len() == 1 => {
-                let (variant, payload) = map.pop_first().expect("len == 1");
+                let Some((variant, payload)) = map.pop_first() else {
+                    return Err(AtprotoError::Cbor("empty enum map".to_owned()));
+                };
                 visitor.visit_enum(DrislEnumAccess { variant, payload })
             }
             other => Err(AtprotoError::Cbor(format!(

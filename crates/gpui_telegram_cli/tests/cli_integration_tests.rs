@@ -1437,3 +1437,86 @@ async fn test_cli_http_approval_gate_single_use_and_deny_roundtrip() {
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn test_cli_p0_hardening_explicit_socket_corrupt_session_and_html_rejection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = TempDir::new().unwrap();
+    let dead_sock = dir.path().join("explicit-offline.sock");
+
+    // 1. Explicit --socket-path against an offline socket MUST fail loudly (never fall back to HTTP)
+    let out_sock = run_cli_async(vec![
+        "--socket-path".into(),
+        dead_sock.to_string_lossy().into_owned(),
+        "chat".into(),
+        "list".into(),
+    ])
+    .await;
+    assert!(!out_sock.status.success());
+    let err_sock = stderr_str(&out_sock);
+    assert!(
+        err_sock.contains("Refusing to silently fall back to HTTP"),
+        "expected no-fallback error, got: {err_sock}"
+    );
+
+    // 2. Conflicting --remote and --socket-path fails fast with usage exit code 2
+    let out_conflict = run_cli_async(vec![
+        "--remote".into(),
+        "--socket-path".into(),
+        dead_sock.to_string_lossy().into_owned(),
+        "chat".into(),
+        "list".into(),
+    ])
+    .await;
+    assert_eq!(out_conflict.status.code(), Some(2));
+    assert!(stderr_str(&out_conflict).contains("Conflicting flags"));
+
+    // 3. Corrupt saved session JSON fails loudly with actionable remediation instead of masking as logged-out
+    let corrupt_sess = dir.path().join("corrupt_session.json");
+    std::fs::write(&corrupt_sess, "{corrupted-json").unwrap();
+    let out_corrupt = run_cli_async_with_env(
+        vec!["--remote".into(), "auth".into(), "whoami".into()],
+        vec![(
+            "FABUSHI_CLI_SESSION_PATH".into(),
+            corrupt_sess.to_string_lossy().into_owned(),
+        )],
+    )
+    .await;
+    assert!(!out_corrupt.status.success());
+    let err_corrupt = stderr_str(&out_corrupt);
+    assert!(
+        err_corrupt.contains("Corrupted Fabushi CLI session file"),
+        "expected corrupt session diagnostic, got: {err_corrupt}"
+    );
+
+    // 4. HTTP 200 HTML response from a reverse proxy fails fast instead of returning synthetic {"raw": ...}
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let html_addr = listener.local_addr().unwrap();
+    let html_srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 39\r\nConnection: close\r\n\r\n<html><body>SSO Login Portal</body></html>";
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    let out_html = run_cli_async(vec![
+        "--remote".into(),
+        "--server-url".into(),
+        format!("http://{html_addr}"),
+        "--token".into(),
+        "tok_dummy".into(),
+        "chat".into(),
+        "list".into(),
+    ])
+    .await;
+    let _ = html_srv.await;
+    assert!(!out_html.status.success());
+    let err_html = stderr_str(&out_html);
+    assert!(
+        err_html.contains("text/html") && err_html.contains("SSO Login Portal"),
+        "expected HTML rejection error, got: {err_html}"
+    );
+}

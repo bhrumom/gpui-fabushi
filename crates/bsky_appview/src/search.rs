@@ -10,11 +10,10 @@
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
-use parking_lot::Mutex;
 use tantivy::collector::{Count, TopDocs};
 use tantivy::directory::MmapDirectory;
 use tantivy::query::{BooleanQuery, Occur, Query, QueryParser, RangeQuery, TermQuery};
@@ -177,16 +176,19 @@ struct SearchIndexInner {
     dirty_ops: AtomicUsize,
     last_commit: Mutex<Instant>,
     fields: SearchFields,
-    // Kept LAST so Tantivy index/writer/reader drop before any ephemeral directory cleanup.
-    _ephemeral_dir: Option<tempfile::TempDir>,
 }
 
 impl Drop for SearchIndexInner {
     fn drop(&mut self) {
         if self.dirty_ops.load(Ordering::Acquire) > 0 {
-            let mut writer = self.writer.lock();
-            if self.dirty_ops.swap(0, Ordering::AcqRel) > 0 {
-                let _ = writer.commit();
+            let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            if self.dirty_ops.swap(0, Ordering::AcqRel) > 0
+                && let Err(err) = writer.commit()
+            {
+                tracing::error!(
+                    error = %err,
+                    "bsky_appview Tantivy search index commit failed during drop"
+                );
             }
         }
     }
@@ -196,14 +198,13 @@ impl AppViewSearchIndex {
     /// Opens or creates a Tantivy 0.22 index on disk (`Some(path)`) or in RAM (`None`).
     pub fn open(dir_path: Option<&Path>) -> AppViewResult<Self> {
         let (schema, fields) = build_schema();
-        let (index, ephemeral_dir) = if let Some(path) = dir_path {
+        let index = if let Some(path) = dir_path {
             std::fs::create_dir_all(path)?;
             let dir = MmapDirectory::open(path)
                 .map_err(|e| AppViewError::Internal(format!("open search dir failed: {e}")))?;
-            let idx = Index::open_or_create(dir, schema)?;
-            (idx, None)
+            Index::open_or_create(dir, schema)?
         } else {
-            (Index::create_in_ram(schema), None)
+            Index::create_in_ram(schema)
         };
 
         let writer = acquire_writer_with_retry(&index)?;
@@ -220,7 +221,6 @@ impl AppViewSearchIndex {
                 dirty_ops: AtomicUsize::new(0),
                 last_commit: Mutex::new(Instant::now()),
                 fields,
-                _ephemeral_dir: ephemeral_dir,
             }),
         })
     }
@@ -230,13 +230,17 @@ impl AppViewSearchIndex {
         if self.inner.dirty_ops.load(Ordering::Acquire) == 0 {
             return Ok(());
         }
-        let mut writer = self.inner.writer.lock();
+        let mut writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         if self.inner.dirty_ops.load(Ordering::Acquire) == 0 {
             return Ok(());
         }
         writer.commit()?;
         self.inner.dirty_ops.store(0, Ordering::Release);
-        *self.inner.last_commit.lock() = Instant::now();
+        *self
+            .inner
+            .last_commit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Instant::now();
         drop(writer);
         self.inner.reader.reload()?;
         Ok(())
@@ -249,15 +253,25 @@ impl AppViewSearchIndex {
 
     fn record_mutation_and_maybe_commit(
         &self,
-        mut writer: parking_lot::MutexGuard<'_, IndexWriter<TantivyDocument>>,
+        mut writer: MutexGuard<'_, IndexWriter<TantivyDocument>>,
     ) -> AppViewResult<()> {
         let pending = self.inner.dirty_ops.fetch_add(1, Ordering::AcqRel) + 1;
         let should_commit = pending >= BATCH_COMMIT_OPS
-            || self.inner.last_commit.lock().elapsed() >= BATCH_COMMIT_INTERVAL;
+            || self
+                .inner
+                .last_commit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .elapsed()
+                >= BATCH_COMMIT_INTERVAL;
         if should_commit {
             writer.commit()?;
             self.inner.dirty_ops.store(0, Ordering::Release);
-            *self.inner.last_commit.lock() = Instant::now();
+            *self
+                .inner
+                .last_commit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Instant::now();
             drop(writer);
             self.inner.reader.reload()?;
         }
@@ -319,7 +333,7 @@ impl AppViewSearchIndex {
         tdoc.add_i64(f.f_created_at_ms, doc.created_at_ms);
         tdoc.add_i64(f.f_engagement, doc.engagement);
 
-        let writer = self.inner.writer.lock();
+        let writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         writer.delete_term(Term::from_field_text(f.f_key, &doc.uri));
         writer.add_document(tdoc)?;
         self.record_mutation_and_maybe_commit(writer)
@@ -339,7 +353,7 @@ impl AppViewSearchIndex {
         tdoc.add_i64(f.f_created_at_ms, 0);
         tdoc.add_i64(f.f_engagement, doc.followers_count);
 
-        let writer = self.inner.writer.lock();
+        let writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         writer.delete_term(Term::from_field_text(f.f_key, &doc.did));
         writer.add_document(tdoc)?;
         self.record_mutation_and_maybe_commit(writer)
@@ -357,7 +371,7 @@ impl AppViewSearchIndex {
         tdoc.add_i64(f.f_created_at_ms, doc.created_at_ms);
         tdoc.add_i64(f.f_engagement, 0);
 
-        let writer = self.inner.writer.lock();
+        let writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         writer.delete_term(Term::from_field_text(f.f_key, &doc.uri));
         writer.add_document(tdoc)?;
         self.record_mutation_and_maybe_commit(writer)
@@ -375,7 +389,7 @@ impl AppViewSearchIndex {
         tdoc.add_i64(f.f_created_at_ms, 0);
         tdoc.add_i64(f.f_engagement, doc.like_count);
 
-        let writer = self.inner.writer.lock();
+        let writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         writer.delete_term(Term::from_field_text(f.f_key, &doc.uri));
         writer.add_document(tdoc)?;
         self.record_mutation_and_maybe_commit(writer)
@@ -384,7 +398,7 @@ impl AppViewSearchIndex {
     /// Deletes any document by unique key (`uri` or `did`) in the batched Tantivy writer.
     pub fn delete_by_key(&self, key: &str) -> AppViewResult<()> {
         let f = self.inner.fields;
-        let writer = self.inner.writer.lock();
+        let writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         writer.delete_term(Term::from_field_text(f.f_key, key));
         self.record_mutation_and_maybe_commit(writer)
     }

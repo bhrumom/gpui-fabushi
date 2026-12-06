@@ -1,9 +1,8 @@
 //! Persistent firehose sequencer and 3-phase `Outbox` stream (`com.atproto.sync.subscribeRepos`).
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use parking_lot::Mutex;
 use tokio::sync::broadcast;
 
 use atproto_core::lexicon::com_atproto::sync::{
@@ -75,7 +74,7 @@ impl PdsSequencer {
     where
         F: FnOnce(i64) -> SubscribeReposMessage,
     {
-        let _guard = self.emit_lock.lock();
+        let _guard = self.emit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut built_message: Option<SubscribeReposMessage> = None;
         let (seq, event_type, frame_bytes) = self.store.append_sequencer_event(
             &did,

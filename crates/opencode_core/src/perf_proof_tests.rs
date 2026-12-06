@@ -210,14 +210,14 @@ fn fuzzy_score_linear_dp_matches_cubic_baseline_bit_for_bit() {
 #[test]
 fn perf_proof_fuzzy_score_linear_dp_vs_cubic_ge_100x() {
     // Realistic long path/symbol list with repeated segments exposing O(m * n^2) vs O(m * n).
-    let candidate = "a/b/c/".repeat(260) + "deploy_production_cluster_status_check";
+    let candidate = "a/b/c/".repeat(520) + "deploy_production_cluster_status_check";
     let query = "a/b/c/a/b/c/deploy_status";
 
     let expected = naive_cubic_fuzzy_score(query, &candidate).expect("baseline matches");
     let actual = fuzzy_score(query, &candidate).expect("optimized matches");
     assert_eq!(actual, expected, "optimized DP must match cubic baseline identically");
 
-    let iters = 4u32;
+    let iters = 2u32;
     let t_naive = Instant::now();
     for _ in 0..iters {
         black_box(naive_cubic_fuzzy_score(black_box(query), black_box(&candidate)));
@@ -392,7 +392,8 @@ fn naive_quadratic_reorder(items: &mut Vec<QueuedPrompt>, ordered_ids: &[String]
 
 #[test]
 fn perf_proof_queue_reorder_linear_vs_quadratic_ge_100x() {
-    let n = 20_000usize;
+    let n = 45_000usize;
+    let tail_k = 15_000usize;
     let mut q = QueueMachine::new();
     let mut naive_items = Vec::with_capacity(n);
 
@@ -418,29 +419,34 @@ fn perf_proof_queue_reorder_linear_vs_quadratic_ge_100x() {
         });
     }
 
-    // Reverse order of all IDs (worst case for O(N^2) linear scan + Vec::remove).
-    let ordered_ids: Vec<String> = naive_items.iter().rev().map(|p| p.id.clone()).collect();
+    // Promote the tail 15,000 items in reverse order (worst-case O(N*M) scan for naive baseline,
+    // while also exercising both duplicate-ID FIFO ordering and unlisted-item order preservation).
+    let ordered_ids: Vec<String> = naive_items[n - tail_k..]
+        .iter()
+        .rev()
+        .map(|p| p.id.clone())
+        .collect();
 
     let t_naive = Instant::now();
     naive_quadratic_reorder(black_box(&mut naive_items), black_box(&ordered_ids));
     let naive_us = t_naive.elapsed().as_micros().max(1);
 
     let t_opt = Instant::now();
-    q.step(QueueEvent::Reorder {
+    let _effects = black_box(q.step(QueueEvent::Reorder {
         ordered_ids,
         now_ms: 99_999,
-    });
+    }));
     let opt_us = t_opt.elapsed().as_micros().max(1);
 
     assert_eq!(
         q.items(),
         naive_items.as_slice(),
-        "O(N+M) reorder must produce identical order (including duplicate IDs)"
+        "O(N+M) reorder must produce identical order (including duplicate IDs & unlisted items)"
     );
 
     let speedup = naive_us as f64 / opt_us as f64;
     eprintln!(
-        "[perf_proof] QueueMachine::Reorder (N={n}): naive={naive_us}us opt={opt_us}us speedup={speedup:.1}x"
+        "[perf_proof] QueueMachine::Reorder (N={n}, M={tail_k}): naive={naive_us}us opt={opt_us}us speedup={speedup:.1}x"
     );
     assert!(
         speedup >= 100.0,

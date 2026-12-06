@@ -41,7 +41,7 @@ pub use watch_runtime::{
 use crate::computer::{ComputerCloudProvider, ComputerLeaseBroker};
 use crate::mcp::{McpRegistry, ToolPermissionDock};
 use crate::opencode::agents_config::{
-    AgentMode, ConfigError, DEFAULT_PLAN_REL_DIR, Delivery, LayeredConfigLoader, ModeSwitchResult,
+    AgentMode, DEFAULT_PLAN_REL_DIR, Delivery, LayeredConfigLoader, ModeSwitchResult,
     OpenCodeConfig, SessionAgentModeState,
 };
 use crate::opencode::browser_policy::BrowserPolicy;
@@ -10185,19 +10185,22 @@ impl ToolGuardrailTracker {
             }
         }
 
-        self.history.push(ToolCallSignature {
+        let new_sig = ToolCallSignature {
             tool_name: tool_name.to_string(),
             canonical_args: canonical_args.to_string(),
             result_hash,
-        });
+        };
+        self.history.push(new_sig);
 
-        let last_sig = self.history.last().expect("pushed signature");
-        let streak = self
-            .history
-            .iter()
-            .rev()
-            .take_while(|sig| *sig == last_sig)
-            .count();
+        let streak = if let Some(last_sig) = self.history.last() {
+            self.history
+                .iter()
+                .rev()
+                .take_while(|sig| *sig == last_sig)
+                .count()
+        } else {
+            0
+        };
 
         let is_process_poll = tool_name == "process_poll";
         let is_browser_inspect = matches!(tool_name, "browser_snapshot" | "browser_wait_for");

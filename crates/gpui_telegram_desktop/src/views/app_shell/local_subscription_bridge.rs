@@ -263,6 +263,84 @@ pub fn isolated_slot_dir_for_account_id(account_id: &str) -> Option<PathBuf> {
     Some(openbot_provider_accounts_dir()?.join(provider).join(slot))
 }
 
+/// Creates `path` with owner-only `0o700` permissions on Unix, rejects symlinks, and verifies
+/// `0o700` mode fail-closed so credentials are never written to a world-readable directory.
+pub fn ensure_owner_only_credential_dir(
+    path: &std::path::Path,
+    label: &str,
+    provider: &str,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path).map_err(|e| {
+            eprintln!(
+                "[FabushiDesktop][ERROR][local_subscription_bridge] P0: failed to create isolated credential directory path={} provider={provider} label={label} error={e}",
+                path.display()
+            );
+            format!("{label}失败 ({}): {e}", path.display())
+        })?;
+        let meta = std::fs::symlink_metadata(path).map_err(|e| {
+            eprintln!(
+                "[FabushiDesktop][ERROR][local_subscription_bridge] P0: failed to inspect isolated credential directory metadata path={} provider={provider} label={label} error={e}",
+                path.display()
+            );
+            format!("无法校验{label}元数据 ({}): {e}", path.display())
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            eprintln!(
+                "[FabushiDesktop][ERROR][local_subscription_bridge] P0: refusing isolated credential directory that is a symlink or non-directory path={} provider={provider} label={label} is_symlink={} is_dir={}",
+                path.display(),
+                meta.file_type().is_symlink(),
+                meta.is_dir()
+            );
+            return Err(format!(
+                "安全拒绝：{label} '{}' 不是普通目录或为符号链接",
+                path.display()
+            ));
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+            eprintln!(
+                "[FabushiDesktop][ERROR][local_subscription_bridge] P0: failed to enforce 0700 permissions on isolated credential directory; aborting fail-closed path={} provider={provider} label={label} error={e}",
+                path.display()
+            );
+            format!(
+                "安全拒绝：无法将{label} '{}' 权限设为 0700: {e}",
+                path.display()
+            )
+        })?;
+        let verified_mode = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("无法复验{label}权限 ({}): {e}", path.display()))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if verified_mode != 0o700 {
+            eprintln!(
+                "[FabushiDesktop][ERROR][local_subscription_bridge] P0: isolated credential directory permissions remained unsafe after chmod 0700 path={} provider={provider} label={label} actual_mode={verified_mode:04o}",
+                path.display()
+            );
+            return Err(format!(
+                "安全拒绝：{label} '{}' 权限为 {:04o}（要求 0700）",
+                path.display(),
+                verified_mode
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path).map_err(|e| {
+            eprintln!(
+                "[FabushiDesktop][ERROR][local_subscription_bridge] P0: failed to create isolated credential directory path={} provider={provider} label={label} error={e}",
+                path.display()
+            );
+            format!("{label}失败 ({}): {e}", path.display())
+        })
+    }
+}
+
 /// Allocates a new isolated multi-account slot (`a<16hex>`) under
 /// `<openbot_provider_accounts_dir()>/<provider>/<slot>/` (matching OpenBot `ProviderAccountStore`).
 /// Returns `(account_id, slot_name, slot_dir)`.
@@ -277,28 +355,24 @@ pub fn allocate_isolated_account_slot(
         "gemini" | "gemini_code_assist" => "gemini",
         other => {
             return Err(format!(
-                "Provider '{other}' does not support isolated multi-account slots"
+                "Provider '{other}' does not support isolated multi-account slots (supported: codex, claude, grok, antigravity, gemini)"
             ));
         }
     };
     let root =
         openbot_provider_accounts_dir().ok_or_else(|| "无法定位多账号存储目录".to_string())?;
+    ensure_owner_only_credential_dir(&root, "创建多账号根目录", provider)?;
     let provider_root = root.join(provider);
-    std::fs::create_dir_all(&provider_root).map_err(|e| format!("创建账号目录失败: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
-        let _ = std::fs::set_permissions(&provider_root, std::fs::Permissions::from_mode(0o700));
-    }
+    ensure_owner_only_credential_dir(&provider_root, "创建账号目录", provider)?;
+
     let hex16 = &uuid::Uuid::new_v4().simple().to_string()[..16];
     let slot = format!("a{hex16}");
     let slot_dir = provider_root.join(&slot);
-    std::fs::create_dir_all(&slot_dir).map_err(|e| format!("创建隔离账号槽位失败: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&slot_dir, std::fs::Permissions::from_mode(0o700));
+    if let Err(err) = ensure_owner_only_credential_dir(&slot_dir, "创建隔离账号槽位", provider) {
+        if slot_dir.exists() && !std::fs::symlink_metadata(&slot_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            let _ = std::fs::remove_dir_all(&slot_dir);
+        }
+        return Err(err);
     }
     Ok((format!("{provider}_acct:{slot}"), slot, slot_dir))
 }
@@ -1585,10 +1659,27 @@ async fn fetch_live_models_catalog_inner(
                 if !catalog.providers.is_empty() {
                     if let Some(ref p) = cache_path {
                         if let Some(parent) = p.parent() {
-                            let _ = std::fs::create_dir_all(parent);
+                            if let Err(err) = std::fs::create_dir_all(parent) {
+                                eprintln!(
+                                    "[FabushiDesktop][WARN][local_subscription_bridge] failed to create models.dev cache dir path={} error={err}",
+                                    parent.display()
+                                );
+                            }
                         }
                         if let Ok(raw) = serde_json::to_string(&catalog) {
-                            let _ = std::fs::write(p, raw);
+                            let tmp = p.with_extension(format!(
+                                "json.{}.tmp",
+                                std::process::id()
+                            ));
+                            if let Err(err) = std::fs::write(&tmp, &raw)
+                                .and_then(|_| std::fs::rename(&tmp, p))
+                            {
+                                let _ = std::fs::remove_file(&tmp);
+                                eprintln!(
+                                    "[FabushiDesktop][WARN][local_subscription_bridge] failed to atomically update models.dev cache path={} error={err}",
+                                    p.display()
+                                );
+                            }
                         }
                     }
                     return Ok(catalog);
@@ -2570,4 +2661,55 @@ pub fn has_usable_local_fabushi_provider_for_user(
 /// Returns `true` when `host` has a usable non-placeholder AI provider configured locally.
 pub fn has_usable_local_fabushi_provider(host: &FabushiBotHost) -> bool {
     has_usable_local_fabushi_provider_for_user(host, None)
+}
+
+#[cfg(test)]
+mod isolated_slot_permission_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_owner_only_credential_dir_enforces_0700_and_rejects_symlinks_fail_closed() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let slot_dir = dir.path().join("codex").join("slot-a");
+        ensure_owner_only_credential_dir(&slot_dir, "test slot", "codex").expect("create 0700 dir");
+        let mode = std::fs::symlink_metadata(&slot_dir)
+            .expect("stat slot_dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "isolated credential dir must be strictly 0700");
+
+        // Tightens an overly permissive pre-existing directory to 0700.
+        let loose_dir = dir.path().join("loose");
+        std::fs::create_dir_all(&loose_dir).expect("create loose dir");
+        std::fs::set_permissions(&loose_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755");
+        ensure_owner_only_credential_dir(&loose_dir, "loose slot", "codex").expect("tighten to 0700");
+        let tightened = std::fs::symlink_metadata(&loose_dir)
+            .expect("stat loose_dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(tightened, 0o700);
+
+        // Must fail closed on a symlink pointing elsewhere.
+        let target = dir.path().join("real-target");
+        std::fs::create_dir_all(&target).expect("create target");
+        let link = dir.path().join("symlink-slot");
+        symlink(&target, &link).expect("create symlink");
+        let err = ensure_owner_only_credential_dir(&link, "symlink slot", "codex")
+            .expect_err("symlink credential directory must be rejected fail-closed");
+        assert!(err.contains("符号链接") || err.contains("安全拒绝"));
+
+        // Must fail closed when a regular file occupies the slot path.
+        let file_path = dir.path().join("not-a-dir");
+        std::fs::write(&file_path, b"x").expect("write file");
+        assert!(
+            ensure_owner_only_credential_dir(&file_path, "file slot", "codex").is_err(),
+            "non-directory path must fail closed"
+        );
+    }
 }

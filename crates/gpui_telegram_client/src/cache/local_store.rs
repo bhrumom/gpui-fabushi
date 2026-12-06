@@ -16,7 +16,7 @@ use gpui_telegram_proto::creations::{
 use gpui_telegram_proto::message::{MessageContent, MessageItem, ReactionCount};
 use gpui_telegram_proto::{PollCard, TodoCard};
 use parking_lot::RwLock;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -25,10 +25,296 @@ const MAX_LOCAL_CHAT_MESSAGES_PER_CHAT: usize = 200;
 const META_KEY_LAST_ACTIVE_CHAT_ID: &str = "last_active_chat_id";
 const META_KEY_USER_DISPLAY_NAME: &str = "cached_user_display_name";
 
+#[inline]
+fn message_sort_key(msg: &MessageItem) -> (i64, i64) {
+    (msg.date.timestamp_millis(), msg.id.0)
+}
+
+#[inline]
+fn explicit_msg_expiry_ms(msg: &MessageItem) -> Option<i64> {
+    msg.expires_at_ms.or_else(|| {
+        msg.ttl_seconds.filter(|&ttl| ttl > 0).map(|ttl| {
+            msg.date
+                .timestamp_millis()
+                .saturating_add(ttl as i64 * 1000)
+        })
+    })
+}
+
+/// Per-chat ordered message store providing O(log M) upsert/delete/lookup and O(1) nonce dedup.
+#[derive(Debug, Default)]
+struct ChatMessageIndex {
+    ordered: BTreeMap<(i64, i64), MessageItem>,
+    by_id: HashMap<MessageId, (i64, i64)>,
+    by_nonce: HashMap<u64, MessageId>,
+}
+
+impl ChatMessageIndex {
+    fn is_empty(&self) -> bool {
+        self.ordered.is_empty()
+    }
+
+    fn get(&self, id: MessageId) -> Option<&MessageItem> {
+        let key = self.by_id.get(&id)?;
+        self.ordered.get(key)
+    }
+
+    fn get_mut(&mut self, id: MessageId) -> Option<&mut MessageItem> {
+        let key = *self.by_id.get(&id)?;
+        self.ordered.get_mut(&key)
+    }
+
+    fn insert(&mut self, msg: MessageItem) -> (Option<MessageItem>, Option<MessageItem>) {
+        // 1. Remove any prior message sharing the same MessageId in O(log M).
+        let replaced_same_id = self.remove_by_id(msg.id);
+
+        // 2. Remove any optimistic message sharing the same client_nonce with a different ID in O(log M).
+        let removed_stale_nonce = msg.client_nonce.and_then(|nonce| {
+            let existing_id = *self.by_nonce.get(&nonce)?;
+            if existing_id != msg.id {
+                self.remove_by_id(existing_id)
+            } else {
+                None
+            }
+        });
+
+        let sort_key = message_sort_key(&msg);
+        let id = msg.id;
+        if let Some(nonce) = msg.client_nonce {
+            self.by_nonce.insert(nonce, id);
+        }
+        self.by_id.insert(id, sort_key);
+        self.ordered.insert(sort_key, msg);
+        (replaced_same_id, removed_stale_nonce)
+    }
+
+    fn remove_by_id(&mut self, id: MessageId) -> Option<MessageItem> {
+        let key = self.by_id.remove(&id)?;
+        let removed = self.ordered.remove(&key)?;
+        if let Some(nonce) = removed.client_nonce {
+            if self.by_nonce.get(&nonce).copied() == Some(id) {
+                self.by_nonce.remove(&nonce);
+            }
+        }
+        Some(removed)
+    }
+
+    fn ack_nonce(&mut self, client_nonce: u64, assigned_id: MessageId) -> Option<(MessageId, MessageItem)> {
+        let old_id = *self.by_nonce.get(&client_nonce)?;
+        let old_key = self.by_id.remove(&old_id)?;
+        let mut item = self.ordered.remove(&old_key)?;
+        item.id = assigned_id;
+        // If another message already held assigned_id, replace it cleanly.
+        if old_id != assigned_id {
+            let _ = self.remove_by_id(assigned_id);
+        }
+        let new_key = message_sort_key(&item);
+        self.by_id.insert(assigned_id, new_key);
+        self.by_nonce.insert(client_nonce, assigned_id);
+        let cloned = item.clone();
+        self.ordered.insert(new_key, item);
+        Some((old_id, cloned))
+    }
+
+    fn values(&self) -> impl Iterator<Item = &MessageItem> {
+        self.ordered.values()
+    }
+
+    fn to_vec(&self) -> Vec<MessageItem> {
+        self.ordered.values().cloned().collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DialogSummarySlot {
+    summary: Option<ChatSummary>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// O(1) indexed arena doubly-linked dialog summary list: performs a single `HashMap` lookup
+/// followed by direct `Vec` slot-index pointer splices (zero O(D) shifts and zero multi-hash walks).
+#[derive(Debug, Default)]
+struct IndexedDialogSummaries {
+    slots: Vec<DialogSummarySlot>,
+    chat_to_slot: HashMap<u64, usize>,
+    free_slots: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl IndexedDialogSummaries {
+    fn from_slice(chats: &[ChatSummary]) -> Self {
+        let mut out = Self {
+            slots: Vec::with_capacity(chats.len()),
+            chat_to_slot: HashMap::with_capacity(chats.len()),
+            free_slots: Vec::new(),
+            head: None,
+            tail: None,
+        };
+        for chat in chats {
+            out.push_back_or_update(chat.clone());
+        }
+        out
+    }
+
+    fn push_back_or_update(&mut self, summary: ChatSummary) {
+        let cid = summary.chat_id;
+        if let Some(&idx) = self.chat_to_slot.get(&cid) {
+            self.slots[idx].summary = Some(summary);
+            return;
+        }
+        let prev = self.tail;
+        let idx = if let Some(reused) = self.free_slots.pop() {
+            self.slots[reused] = DialogSummarySlot {
+                summary: Some(summary),
+                prev,
+                next: None,
+            };
+            reused
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(DialogSummarySlot {
+                summary: Some(summary),
+                prev,
+                next: None,
+            });
+            idx
+        };
+        self.chat_to_slot.insert(cid, idx);
+        if let Some(old_tail) = prev {
+            self.slots[old_tail].next = Some(idx);
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.chat_to_slot.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.chat_to_slot.clear();
+        self.free_slots.clear();
+        self.head = None;
+        self.tail = None;
+    }
+
+    fn to_vec(&self) -> Vec<ChatSummary> {
+        let mut out = Vec::with_capacity(self.chat_to_slot.len());
+        let mut cur = self.head;
+        while let Some(idx) = cur {
+            let slot = &self.slots[idx];
+            if let Some(ref s) = slot.summary {
+                out.push(s.clone());
+            }
+            cur = slot.next;
+        }
+        out
+    }
+
+    fn remove(&mut self, chat_id: u64) -> bool {
+        let Some(idx) = self.chat_to_slot.remove(&chat_id) else {
+            return false;
+        };
+        let prev = self.slots[idx].prev;
+        let next = self.slots[idx].next;
+        if let Some(p) = prev {
+            self.slots[p].next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            self.slots[n].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.slots[idx].summary = None;
+        self.slots[idx].prev = None;
+        self.slots[idx].next = None;
+        self.free_slots.push(idx);
+        true
+    }
+
+    fn set_unread_count(
+        &mut self,
+        chat_id: u64,
+        unread_count: u32,
+        return_clone: bool,
+    ) -> Option<ChatSummary> {
+        let &idx = self.chat_to_slot.get(&chat_id)?;
+        let summary = self.slots[idx].summary.as_mut()?;
+        summary.unread_count = unread_count;
+        return_clone.then(|| summary.clone())
+    }
+
+    fn update_preview_move_to_front(
+        &mut self,
+        chat_id: u64,
+        last_message: String,
+        updated_at_ms: i64,
+        unread_delta: Option<i32>,
+        return_clone: bool,
+    ) -> Option<ChatSummary> {
+        let &idx = self.chat_to_slot.get(&chat_id)?;
+        let (prev, next, updated_summary) = {
+            let slot = &mut self.slots[idx];
+            let summary = slot.summary.as_mut()?;
+            summary.last_message = Some(last_message);
+            summary.updated_at = Some(updated_at_ms);
+            if let Some(delta) = unread_delta {
+                if delta > 0 {
+                    summary.unread_count = summary.unread_count.saturating_add(delta as u32);
+                } else if delta == 0 {
+                    summary.unread_count = 0;
+                }
+            }
+            (slot.prev, slot.next, return_clone.then(|| summary.clone()))
+        };
+
+        if self.head != Some(idx) {
+            // Unlink in O(1) via direct arena index
+            if let Some(p) = prev {
+                self.slots[p].next = next;
+            }
+            if let Some(n) = next {
+                self.slots[n].prev = prev;
+            } else {
+                self.tail = prev;
+            }
+
+            // Splice at head in O(1) via direct arena index
+            let old_head = self.head;
+            self.slots[idx].prev = None;
+            self.slots[idx].next = old_head;
+            if let Some(oh) = old_head {
+                self.slots[oh].prev = Some(idx);
+            } else {
+                self.tail = Some(idx);
+            }
+            self.head = Some(idx);
+        }
+
+        updated_summary
+    }
+}
+
 #[derive(Debug, Default)]
 struct LocalCacheState {
     owner_scope: Option<(String, u64)>,
-    messages: HashMap<ChatId, Vec<MessageItem>>,
+    messages: HashMap<ChatId, ChatMessageIndex>,
+    /// O(1) global secondary index: `MessageId` -> `ChatId` (for `cid.0 > 0 && mid.0 > 0`).
+    msg_to_chat: HashMap<MessageId, ChatId>,
+    /// O(1) global secondary index for reaction-only records: `MessageId` -> `ChatId`.
+    reaction_msg_to_chat: HashMap<MessageId, ChatId>,
+    /// O(R_chat) reverse index of message IDs having reactions per chat.
+    chat_reaction_ids: HashMap<ChatId, HashSet<MessageId>>,
+    /// O(1) global optimistic nonce -> `(ChatId, MessageId)` lookup for `ack_client_nonce`.
+    nonce_to_chat: HashMap<u64, (ChatId, MessageId)>,
+    /// Per-message explicit TTL expirations `(ChatId, MessageId) -> expires_at_ms`.
+    explicit_ttl_msgs: HashMap<(ChatId, MessageId), i64>,
     message_reactions: HashMap<(ChatId, MessageId), Vec<ReactionCount>>,
     chats: HashMap<ChatId, ChatDetailDto>,
     drafts: HashMap<ChatId, DraftDto>,
@@ -46,7 +332,7 @@ struct LocalCacheState {
     cache_meta: HashMap<String, String>,
     installed_automation_apps: HashMap<String, InstalledAutomationApp>,
     cached_automation_apps: HashMap<String, AutomationAppDetail>,
-    cached_dialog_summaries: Vec<ChatSummary>,
+    cached_dialog_summaries: IndexedDialogSummaries,
     cached_rich_chats: HashMap<u64, HermesRichChatDto>,
     cached_chat_histories: HashMap<u64, CachedChatHistorySnapshot>,
     local_chat_messages: HashMap<u64, Vec<PersistedLocalChatMessage>>,
@@ -54,6 +340,67 @@ struct LocalCacheState {
     last_active_chat_id: Option<u64>,
     cached_user_display_name: Option<String>,
     local_aead_key: Option<[u8; 32]>,
+}
+
+impl LocalCacheState {
+    fn set_reaction_entry(&mut self, chat_id: ChatId, message_id: MessageId, reactions: Vec<ReactionCount>) {
+        if reactions.is_empty() {
+            self.remove_reaction_entry(chat_id, message_id);
+        } else {
+            self.message_reactions.insert((chat_id, message_id), reactions);
+            self.chat_reaction_ids
+                .entry(chat_id)
+                .or_default()
+                .insert(message_id);
+            if chat_id.0 > 0 && message_id.0 > 0 {
+                self.reaction_msg_to_chat.insert(message_id, chat_id);
+            }
+        }
+    }
+
+    fn remove_reaction_entry(
+        &mut self,
+        chat_id: ChatId,
+        message_id: MessageId,
+    ) -> Option<Vec<ReactionCount>> {
+        let prev = self.message_reactions.remove(&(chat_id, message_id));
+        if let Some(set) = self.chat_reaction_ids.get_mut(&chat_id) {
+            set.remove(&message_id);
+            if set.is_empty() {
+                self.chat_reaction_ids.remove(&chat_id);
+            }
+        }
+        if self.reaction_msg_to_chat.get(&message_id).copied() == Some(chat_id) {
+            self.reaction_msg_to_chat.remove(&message_id);
+        }
+        prev
+    }
+
+    fn index_message_metadata(&mut self, chat_id: ChatId, msg: &MessageItem) {
+        if chat_id.0 > 0 && msg.id.0 > 0 {
+            self.msg_to_chat.insert(msg.id, chat_id);
+        }
+        if let Some(nonce) = msg.client_nonce {
+            self.nonce_to_chat.insert(nonce, (chat_id, msg.id));
+        }
+        if let Some(exp) = explicit_msg_expiry_ms(msg) {
+            self.explicit_ttl_msgs.insert((chat_id, msg.id), exp);
+        } else {
+            self.explicit_ttl_msgs.remove(&(chat_id, msg.id));
+        }
+    }
+
+    fn unindex_message_metadata(&mut self, chat_id: ChatId, removed: &MessageItem) {
+        if self.msg_to_chat.get(&removed.id).copied() == Some(chat_id) {
+            self.msg_to_chat.remove(&removed.id);
+        }
+        if let Some(nonce) = removed.client_nonce {
+            if self.nonce_to_chat.get(&nonce).copied() == Some((chat_id, removed.id)) {
+                self.nonce_to_chat.remove(&nonce);
+            }
+        }
+        self.explicit_ttl_msgs.remove(&(chat_id, removed.id));
+    }
 }
 
 #[derive(Default, Clone)]
@@ -81,17 +428,47 @@ impl LocalStore {
     pub fn open_with_dir(base_dir: impl AsRef<Path>) -> Result<Self> {
         let db = Arc::new(SqliteClientCache::open(base_dir.as_ref())?);
         let owner_scope = db.load_owner_scope();
-        let mut messages = db.load_messages()?;
+        let raw_messages = db.load_messages()?;
         let mut message_reactions = db.load_message_reactions()?;
-        for (&cid, list) in messages.iter_mut() {
-            for m in list.iter_mut() {
+        let mut messages: HashMap<ChatId, ChatMessageIndex> =
+            HashMap::with_capacity(raw_messages.len());
+        let mut msg_to_chat = HashMap::new();
+        let mut nonce_to_chat = HashMap::new();
+        let mut explicit_ttl_msgs = HashMap::new();
+
+        for (cid, list) in raw_messages {
+            let mut bucket = ChatMessageIndex::default();
+            for mut m in list {
                 if let Some(rx) = message_reactions.get(&(cid, m.id)) {
                     m.reactions = rx.clone();
                 } else if !m.reactions.is_empty() {
                     message_reactions.insert((cid, m.id), m.reactions.clone());
                 }
+                if cid.0 > 0 && m.id.0 > 0 {
+                    msg_to_chat.insert(m.id, cid);
+                }
+                if let Some(nonce) = m.client_nonce {
+                    nonce_to_chat.insert(nonce, (cid, m.id));
+                }
+                if let Some(exp) = explicit_msg_expiry_ms(&m) {
+                    explicit_ttl_msgs.insert((cid, m.id), exp);
+                }
+                bucket.insert(m);
+            }
+            if !bucket.is_empty() {
+                messages.insert(cid, bucket);
             }
         }
+
+        let mut reaction_msg_to_chat = HashMap::with_capacity(message_reactions.len());
+        let mut chat_reaction_ids: HashMap<ChatId, HashSet<MessageId>> = HashMap::new();
+        for &(cid, mid) in message_reactions.keys() {
+            chat_reaction_ids.entry(cid).or_default().insert(mid);
+            if cid.0 > 0 && mid.0 > 0 {
+                reaction_msg_to_chat.insert(mid, cid);
+            }
+        }
+
         let chats = db.load_chats()?;
         let drafts = db.load_drafts()?;
         let folders = db.load_folders()?;
@@ -108,7 +485,8 @@ impl LocalStore {
         }
         let installed_automation_apps = db.load_installed_automation_apps()?;
         let cached_automation_apps = db.load_cached_automation_apps()?;
-        let cached_dialog_summaries = db.load_cached_dialog_summaries().unwrap_or_default();
+        let raw_dialog_summaries = db.load_cached_dialog_summaries().unwrap_or_default();
+        let cached_dialog_summaries = IndexedDialogSummaries::from_slice(&raw_dialog_summaries);
         let cached_rich_chats = db.load_cached_rich_chats().unwrap_or_default();
         let cached_chat_histories = db.load_cached_chat_histories().unwrap_or_default();
         let local_chat_messages = db.load_local_chat_messages().unwrap_or_default();
@@ -124,6 +502,11 @@ impl LocalStore {
         let state = LocalCacheState {
             owner_scope,
             messages,
+            msg_to_chat,
+            reaction_msg_to_chat,
+            chat_reaction_ids,
+            nonce_to_chat,
+            explicit_ttl_msgs,
             message_reactions,
             chats,
             drafts,
@@ -252,22 +635,18 @@ impl LocalStore {
         }
     }
 
+    /// O(1) lookup of owning `ChatId` for a message via global secondary indexes
+    /// (`msg_to_chat` + `reaction_msg_to_chat`), eliminating O(TotalMsgs) full scans.
     pub fn find_chat_id_for_message(&self, msg_id: MessageId) -> Option<ChatId> {
         if msg_id.0 <= 0 {
             return None;
         }
         let guard = self.state.read();
-        for (&cid, list) in &guard.messages {
-            if cid.0 > 0 && list.iter().any(|m| m.id == msg_id) {
-                return Some(cid);
-            }
-        }
-        for &(cid, mid) in guard.message_reactions.keys() {
-            if cid.0 > 0 && mid == msg_id {
-                return Some(cid);
-            }
-        }
-        None
+        guard
+            .msg_to_chat
+            .get(&msg_id)
+            .or_else(|| guard.reaction_msg_to_chat.get(&msg_id))
+            .copied()
     }
 
     pub fn clear_all(&self) {
@@ -275,6 +654,11 @@ impl LocalStore {
             let mut guard = self.state.write();
             guard.owner_scope = None;
             guard.messages.clear();
+            guard.msg_to_chat.clear();
+            guard.reaction_msg_to_chat.clear();
+            guard.chat_reaction_ids.clear();
+            guard.nonce_to_chat.clear();
+            guard.explicit_ttl_msgs.clear();
             guard.message_reactions.clear();
             guard.chats.clear();
             guard.drafts.clear();
@@ -312,20 +696,22 @@ impl LocalStore {
         }
     }
 
+    /// Inserts or updates a message in O(log M) using `ChatMessageIndex` (`BTreeMap` + `HashMap`
+    /// secondary indexes), replacing the prior O(M) `retain` + `sort_by_key` per message.
     pub fn insert_message(&self, mut message: MessageItem) {
         let mut stale_ids = Vec::new();
         let synced_reactions: Option<Vec<ReactionCount>>;
         {
             let mut guard = self.state.write();
-            let guard = &mut *guard;
+            let chat_id = message.chat_id;
+            let msg_id = message.id;
+
             if !message.reactions.is_empty() {
-                guard
-                    .message_reactions
-                    .insert((message.chat_id, message.id), message.reactions.clone());
+                guard.set_reaction_entry(chat_id, msg_id, message.reactions.clone());
                 synced_reactions = Some(message.reactions.clone());
             } else if let Some(cached_rx) = guard
                 .message_reactions
-                .get(&(message.chat_id, message.id))
+                .get(&(chat_id, msg_id))
                 .cloned()
             {
                 message.reactions = cached_rx;
@@ -333,29 +719,35 @@ impl LocalStore {
             } else {
                 synced_reactions = None;
             }
-            let list = guard.messages.entry(message.chat_id).or_default();
-            list.retain(|existing| {
-                let id_match = existing.id == message.id;
-                let nonce_match = message.client_nonce.is_some()
-                    && existing.client_nonce == message.client_nonce
-                    && existing.id != message.id;
-                if nonce_match {
-                    stale_ids.push(existing.id);
-                }
-                !id_match && !nonce_match
-            });
-            for &old_id in &stale_ids {
-                if let Some(prev_rx) = guard.message_reactions.remove(&(message.chat_id, old_id)) {
+
+            let (replaced_same, removed_stale) = guard
+                .messages
+                .entry(chat_id)
+                .or_default()
+                .insert(message.clone());
+
+            if let Some(old_same) = replaced_same {
+                guard.unindex_message_metadata(chat_id, &old_same);
+            }
+            if let Some(old_stale) = removed_stale {
+                let old_id = old_stale.id;
+                guard.unindex_message_metadata(chat_id, &old_stale);
+                stale_ids.push(old_id);
+                if let Some(prev_rx) = guard.remove_reaction_entry(chat_id, old_id) {
                     if message.reactions.is_empty() {
                         message.reactions = prev_rx.clone();
-                        guard
-                            .message_reactions
-                            .insert((message.chat_id, message.id), prev_rx);
+                        guard.set_reaction_entry(chat_id, msg_id, prev_rx);
+                        if let Some(stored) = guard
+                            .messages
+                            .get_mut(&chat_id)
+                            .and_then(|b| b.get_mut(msg_id))
+                        {
+                            stored.reactions = message.reactions.clone();
+                        }
                     }
                 }
             }
-            list.push(message.clone());
-            list.sort_by_key(|m| (m.date.timestamp_millis(), m.id.0));
+            guard.index_message_metadata(chat_id, &message);
         }
         if let Some(db) = &self.sqlite {
             for old_id in stale_ids {
@@ -376,6 +768,8 @@ impl LocalStore {
         }
     }
 
+    /// Acknowledges an optimistic `client_nonce` in O(log M) via `nonce_to_chat` + `ChatMessageIndex`
+    /// instead of scanning all messages across all chats.
     pub fn ack_client_nonce(&self, client_nonce: u64, assigned_id: MessageId) {
         if client_nonce == 0 || assigned_id.0 <= 0 {
             return;
@@ -383,30 +777,27 @@ impl LocalStore {
         let mut updated: Option<(ChatId, MessageId, MessageItem)> = None;
         {
             let mut guard = self.state.write();
-            let mut migrated_rx: Option<(ChatId, MessageId, Vec<ReactionCount>)> = None;
-            for (&chat_id, list) in guard.messages.iter_mut() {
-                if let Some(item) = list
-                    .iter_mut()
-                    .find(|m| m.client_nonce == Some(client_nonce))
-                {
-                    let old_id = item.id;
-                    item.id = assigned_id;
-                    let clone = item.clone();
-                    list.sort_by_key(|m| (m.date.timestamp_millis(), m.id.0));
-                    migrated_rx = Some((chat_id, old_id, clone.reactions.clone()));
-                    updated = Some((chat_id, old_id, clone));
-                    break;
-                }
-            }
-            if let Some((chat_id, old_id, item_rx)) = migrated_rx {
-                if old_id != assigned_id {
-                    let prev = guard.message_reactions.remove(&(chat_id, old_id));
-                    let next_rx = prev.unwrap_or(item_rx);
-                    if !next_rx.is_empty() {
-                        guard
-                            .message_reactions
-                            .insert((chat_id, assigned_id), next_rx);
+            if let Some((chat_id, _indexed_old_id)) = guard.nonce_to_chat.get(&client_nonce).copied() {
+                let acked = guard
+                    .messages
+                    .get_mut(&chat_id)
+                    .and_then(|b| b.ack_nonce(client_nonce, assigned_id));
+                if let Some((old_id, msg)) = acked {
+                    if old_id != assigned_id {
+                        if guard.msg_to_chat.get(&old_id).copied() == Some(chat_id) {
+                            guard.msg_to_chat.remove(&old_id);
+                        }
+                        if let Some(exp) = guard.explicit_ttl_msgs.remove(&(chat_id, old_id)) {
+                            guard.explicit_ttl_msgs.insert((chat_id, assigned_id), exp);
+                        }
+                        let prev = guard.remove_reaction_entry(chat_id, old_id);
+                        let next_rx = prev.unwrap_or_else(|| msg.reactions.clone());
+                        if !next_rx.is_empty() {
+                            guard.set_reaction_entry(chat_id, assigned_id, next_rx);
+                        }
                     }
+                    guard.index_message_metadata(chat_id, &msg);
+                    updated = Some((chat_id, old_id, msg));
                 }
             }
         }
@@ -431,14 +822,30 @@ impl LocalStore {
         }
         {
             let mut guard = self.state.write();
-            if let Some(list) = guard.messages.get_mut(&chat_id) {
-                list.retain(|m| !message_ids.contains(&m.id));
+            let mut removed_items = Vec::with_capacity(message_ids.len());
+            if let Some(bucket) = guard.messages.get_mut(&chat_id) {
+                for &id in message_ids {
+                    if let Some(removed) = bucket.remove_by_id(id) {
+                        removed_items.push(removed);
+                    }
+                }
+                if bucket.is_empty() {
+                    guard.messages.remove(&chat_id);
+                }
+            }
+            for removed in &removed_items {
+                guard.unindex_message_metadata(chat_id, removed);
             }
             if let Some(pins) = guard.pinned_ids.get_mut(&chat_id) {
-                pins.retain(|id| !message_ids.contains(id));
+                if message_ids.len() > 8 {
+                    let id_set: HashSet<MessageId> = message_ids.iter().copied().collect();
+                    pins.retain(|id| !id_set.contains(id));
+                } else {
+                    pins.retain(|id| !message_ids.contains(id));
+                }
             }
             for &id in message_ids {
-                guard.message_reactions.remove(&(chat_id, id));
+                guard.remove_reaction_entry(chat_id, id);
             }
         }
         if let Some(db) = &self.sqlite {
@@ -453,20 +860,27 @@ impl LocalStore {
         let ids: Vec<MessageId> = {
             let mut guard = self.state.write();
             guard.pinned_ids.remove(&chat_id);
-            guard
-                .message_reactions
-                .retain(|&(cid, _), _| cid != chat_id);
+            if let Some(rx_ids) = guard.chat_reaction_ids.remove(&chat_id) {
+                for mid in rx_ids {
+                    guard.message_reactions.remove(&(chat_id, mid));
+                    if guard.reaction_msg_to_chat.get(&mid).copied() == Some(chat_id) {
+                        guard.reaction_msg_to_chat.remove(&mid);
+                    }
+                }
+            }
             if let Some(cid) = cid_u64 {
                 guard.cached_chat_histories.remove(&cid);
                 guard.local_chat_messages.remove(&cid);
             }
-            guard
+            let removed_msgs: Vec<MessageItem> = guard
                 .messages
                 .remove(&chat_id)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|m| m.id)
-                .collect()
+                .map(|b| b.ordered.into_values().collect())
+                .unwrap_or_default();
+            for m in &removed_msgs {
+                guard.unindex_message_metadata(chat_id, m);
+            }
+            removed_msgs.into_iter().map(|m| m.id).collect()
         };
         if let Some(db) = &self.sqlite {
             for id in ids {
@@ -488,7 +902,7 @@ impl LocalStore {
             guard.chats.remove(&chat_id);
             guard.drafts.remove(&chat_id);
             if let Some(cid) = cid_u64 {
-                guard.cached_dialog_summaries.retain(|c| c.chat_id != cid);
+                guard.cached_dialog_summaries.remove(cid);
                 guard.cached_rich_chats.remove(&cid);
                 if guard.last_active_chat_id == Some(cid) {
                     guard.last_active_chat_id = None;
@@ -521,7 +935,7 @@ impl LocalStore {
         guard
             .messages
             .get(&chat_id)
-            .and_then(|list| list.iter().find(|m| m.id == message_id))
+            .and_then(|b| b.get(message_id))
             .filter(|m| !m.reactions.is_empty())
             .map(|m| m.reactions.clone())
     }
@@ -586,19 +1000,15 @@ impl LocalStore {
     ) {
         let updated = {
             let mut guard = self.state.write();
-            if reactions.is_empty() {
-                guard.message_reactions.remove(&(chat_id, message_id));
-            } else {
-                guard
-                    .message_reactions
-                    .insert((chat_id, message_id), reactions.clone());
-            }
-            guard.messages.get_mut(&chat_id).and_then(|list| {
-                list.iter_mut().find(|m| m.id == message_id).map(|m| {
+            guard.set_reaction_entry(chat_id, message_id, reactions.clone());
+            guard
+                .messages
+                .get_mut(&chat_id)
+                .and_then(|b| b.get_mut(message_id))
+                .map(|m| {
                     m.reactions = reactions.clone();
                     m.clone()
                 })
-            })
         };
         if let Some(db) = &self.sqlite {
             db.upsert_message_reactions(chat_id, message_id, &reactions);
@@ -626,7 +1036,7 @@ impl LocalStore {
         }
         let (merged_reactions, updated_msg) = {
             let mut guard = self.state.write();
-            let my_chosen: std::collections::HashSet<String> = guard
+            let my_chosen: HashSet<String> = guard
                 .message_reactions
                 .get(&(chat_id, message_id))
                 .cloned()
@@ -634,7 +1044,7 @@ impl LocalStore {
                     guard
                         .messages
                         .get(&chat_id)
-                        .and_then(|list| list.iter().find(|m| m.id == message_id))
+                        .and_then(|b| b.get(message_id))
                         .map(|m| m.reactions.clone())
                 })
                 .unwrap_or_default()
@@ -649,19 +1059,15 @@ impl LocalStore {
                     r
                 })
                 .collect();
-            if merged.is_empty() {
-                guard.message_reactions.remove(&(chat_id, message_id));
-            } else {
-                guard
-                    .message_reactions
-                    .insert((chat_id, message_id), merged.clone());
-            }
-            let msg_opt = guard.messages.get_mut(&chat_id).and_then(|list| {
-                list.iter_mut().find(|m| m.id == message_id).map(|m| {
+            guard.set_reaction_entry(chat_id, message_id, merged.clone());
+            let msg_opt = guard
+                .messages
+                .get_mut(&chat_id)
+                .and_then(|b| b.get_mut(message_id))
+                .map(|m| {
                     m.reactions = merged.clone();
                     m.clone()
-                })
-            });
+                });
             (merged, msg_opt)
         };
         if let Some(db) = &self.sqlite {
@@ -675,12 +1081,14 @@ impl LocalStore {
     pub fn update_poll(&self, chat_id: ChatId, message_id: MessageId, poll: PollCard) {
         let updated = {
             let mut guard = self.state.write();
-            guard.messages.get_mut(&chat_id).and_then(|list| {
-                list.iter_mut().find(|m| m.id == message_id).map(|m| {
+            guard
+                .messages
+                .get_mut(&chat_id)
+                .and_then(|b| b.get_mut(message_id))
+                .map(|m| {
                     m.content = MessageContent::Poll(poll);
                     m.clone()
                 })
-            })
         };
         if let (Some(db), Some(msg)) = (&self.sqlite, updated) {
             db.upsert_message(&msg);
@@ -690,12 +1098,14 @@ impl LocalStore {
     pub fn update_todo(&self, chat_id: ChatId, message_id: MessageId, todo: TodoCard) {
         let updated = {
             let mut guard = self.state.write();
-            guard.messages.get_mut(&chat_id).and_then(|list| {
-                list.iter_mut().find(|m| m.id == message_id).map(|m| {
+            guard
+                .messages
+                .get_mut(&chat_id)
+                .and_then(|b| b.get_mut(message_id))
+                .map(|m| {
                     m.content = MessageContent::Todo(todo);
                     m.clone()
                 })
-            })
         };
         if let (Some(db), Some(msg)) = (&self.sqlite, updated) {
             db.upsert_message(&msg);
@@ -708,7 +1118,7 @@ impl LocalStore {
             .read()
             .messages
             .get(&chat_id)
-            .cloned()
+            .map(ChatMessageIndex::to_vec)
             .unwrap_or_default())
     }
 
@@ -802,27 +1212,30 @@ impl LocalStore {
     }
 
     /// Returns the earliest expiration timestamp (ms) across cached messages, or `None` when no
-    /// self-destructing TTL messages are present (allowing observers to sleep without write locks).
+    /// self-destructing TTL messages are present (O(1) fast path when no TTLs are active).
     pub fn earliest_ttl_expiry_ms(&self) -> Option<i64> {
         let guard = self.state.read();
-        let mut earliest: Option<i64> = None;
-        for (&chat_id, list) in guard.messages.iter() {
-            let chat_ttl_secs = guard.chat_ttls.get(&chat_id).copied().unwrap_or(0);
-            for msg in list {
-                let msg_expires_at = msg.expires_at_ms.or_else(|| {
-                    let ttl = msg.ttl_seconds.unwrap_or(chat_ttl_secs);
-                    if ttl > 0 {
-                        Some(
-                            msg.date
-                                .timestamp_millis()
-                                .saturating_add(ttl as i64 * 1000),
-                        )
-                    } else {
-                        None
+        if guard.explicit_ttl_msgs.is_empty() && guard.chat_ttls.is_empty() {
+            return None;
+        }
+        let mut earliest: Option<i64> = guard.explicit_ttl_msgs.values().copied().min();
+        for (&chat_id, &chat_ttl_secs) in &guard.chat_ttls {
+            if chat_ttl_secs == 0 {
+                continue;
+            }
+            if let Some(bucket) = guard.messages.get(&chat_id) {
+                // Messages without explicit expiry inherit `chat_ttl_secs`; since `ordered` is
+                // sorted by `date.timestamp_millis()`, the earliest non-explicit message gives
+                // the minimum chat-TTL expiry immediately.
+                for msg in bucket.values() {
+                    if explicit_msg_expiry_ms(msg).is_none() {
+                        let exp = msg
+                            .date
+                            .timestamp_millis()
+                            .saturating_add(chat_ttl_secs as i64 * 1000);
+                        earliest = Some(earliest.map_or(exp, |cur| cur.min(exp)));
+                        break;
                     }
-                });
-                if let Some(exp) = msg_expires_at {
-                    earliest = Some(earliest.map_or(exp, |cur| cur.min(exp)));
                 }
             }
         }
@@ -833,36 +1246,55 @@ impl LocalStore {
         let mut purged: Vec<(ChatId, Vec<MessageId>)> = Vec::new();
         {
             let mut guard = self.state.write();
-            let guard = &mut *guard;
-            for (&chat_id, list) in guard.messages.iter_mut() {
-                let chat_ttl_secs = guard.chat_ttls.get(&chat_id).copied().unwrap_or(0);
-                let mut expired_ids = Vec::new();
-                list.retain(|msg| {
-                    let msg_expires_at = msg.expires_at_ms.or_else(|| {
-                        let ttl = msg.ttl_seconds.unwrap_or(chat_ttl_secs);
-                        if ttl > 0 {
-                            Some(
-                                msg.date
-                                    .timestamp_millis()
-                                    .saturating_add(ttl as i64 * 1000),
-                            )
-                        } else {
-                            None
+            if guard.explicit_ttl_msgs.is_empty() && guard.chat_ttls.is_empty() {
+                return purged;
+            }
+
+            let mut expired_by_chat: HashMap<ChatId, Vec<MessageId>> = HashMap::new();
+            for (&(cid, mid), &exp) in &guard.explicit_ttl_msgs {
+                if exp <= now_ms {
+                    expired_by_chat.entry(cid).or_default().push(mid);
+                }
+            }
+            for (&cid, &chat_ttl_secs) in &guard.chat_ttls {
+                if chat_ttl_secs == 0 {
+                    continue;
+                }
+                if let Some(bucket) = guard.messages.get(&cid) {
+                    let cutoff_ms = now_ms.saturating_sub(chat_ttl_secs as i64 * 1000);
+                    for msg in bucket.values() {
+                        if msg.date.timestamp_millis() > cutoff_ms {
+                            break;
                         }
-                    });
-                    if let Some(exp) = msg_expires_at {
-                        if exp <= now_ms {
-                            expired_ids.push(msg.id);
-                            return false;
+                        if explicit_msg_expiry_ms(msg).is_none() {
+                            expired_by_chat.entry(cid).or_default().push(msg.id);
                         }
                     }
-                    true
-                });
-                if !expired_ids.is_empty() {
+                }
+            }
+
+            for (chat_id, mut expired_ids) in expired_by_chat {
+                expired_ids.sort_by_key(|m| m.0);
+                expired_ids.dedup();
+                let mut actually_removed = Vec::with_capacity(expired_ids.len());
+                if let Some(bucket) = guard.messages.get_mut(&chat_id) {
                     for &mid in &expired_ids {
-                        guard.message_reactions.remove(&(chat_id, mid));
+                        if let Some(removed) = bucket.remove_by_id(mid) {
+                            actually_removed.push(removed);
+                        }
                     }
-                    purged.push((chat_id, expired_ids));
+                    if bucket.is_empty() {
+                        guard.messages.remove(&chat_id);
+                    }
+                }
+                let mut removed_ids = Vec::with_capacity(actually_removed.len());
+                for removed in &actually_removed {
+                    guard.unindex_message_metadata(chat_id, removed);
+                    guard.remove_reaction_entry(chat_id, removed.id);
+                    removed_ids.push(removed.id);
+                }
+                if !removed_ids.is_empty() {
+                    purged.push((chat_id, removed_ids));
                 }
             }
         }
@@ -943,36 +1375,26 @@ impl LocalStore {
 
     pub fn set_chat_unread_count(&self, chat_id: ChatId, unread_count: u32) {
         let cid_u64 = u64::try_from(chat_id.0).ok().filter(|&id| id > 0);
-        let (chat_opt, summaries_opt) = {
+        let (chat_opt, updated_summary) = {
             let mut guard = self.state.write();
             let chat_opt = guard.chats.get_mut(&chat_id).map(|c| {
                 c.unread_count = unread_count;
                 c.clone()
             });
-            let summaries_opt = if let Some(cid) = cid_u64 {
-                let mut changed = false;
-                for s in &mut guard.cached_dialog_summaries {
-                    if s.chat_id == cid {
-                        s.unread_count = unread_count;
-                        changed = true;
-                    }
-                }
-                if changed {
-                    Some(guard.cached_dialog_summaries.clone())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            (chat_opt, summaries_opt)
+            let need_clone = self.sqlite.is_some();
+            let updated_summary = cid_u64.and_then(|cid| {
+                guard
+                    .cached_dialog_summaries
+                    .set_unread_count(cid, unread_count, need_clone)
+            });
+            (chat_opt, updated_summary)
         };
         if let Some(db) = &self.sqlite {
             if let Some(c) = chat_opt {
                 db.upsert_chat(&c);
             }
-            if let Some(summaries) = summaries_opt {
-                db.replace_cached_dialog_summaries(&summaries);
+            if let Some(summary) = updated_summary {
+                db.update_cached_dialog_summary_in_place(&summary);
             }
         }
     }
@@ -1117,7 +1539,7 @@ impl LocalStore {
     pub fn replace_cached_dialog_summaries(&self, chats: &[ChatSummary]) {
         {
             let mut guard = self.state.write();
-            guard.cached_dialog_summaries = chats.to_vec();
+            guard.cached_dialog_summaries = IndexedDialogSummaries::from_slice(chats);
         }
         if let Some(db) = &self.sqlite {
             db.replace_cached_dialog_summaries(chats);
@@ -1125,9 +1547,11 @@ impl LocalStore {
     }
 
     pub fn get_cached_dialog_summaries(&self) -> Vec<ChatSummary> {
-        self.state.read().cached_dialog_summaries.clone()
+        self.state.read().cached_dialog_summaries.to_vec()
     }
 
+    /// Updates a dialog preview and splices it to the front in O(1) via `IndexedDialogSummaries`
+    /// (and persists a single row in SQLite instead of rewriting all D summaries).
     pub fn update_cached_dialog_preview(
         &self,
         chat_id: u64,
@@ -1135,31 +1559,20 @@ impl LocalStore {
         updated_at_ms: i64,
         unread_delta: Option<i32>,
     ) {
-        let updated_list = {
-            let mut guard = self.state.write();
-            if let Some(pos) = guard
-                .cached_dialog_summaries
-                .iter()
-                .position(|c| c.chat_id == chat_id)
-            {
-                let mut item = guard.cached_dialog_summaries.remove(pos);
-                item.last_message = Some(last_message);
-                item.updated_at = Some(updated_at_ms);
-                if let Some(delta) = unread_delta {
-                    if delta > 0 {
-                        item.unread_count = item.unread_count.saturating_add(delta as u32);
-                    } else if delta == 0 {
-                        item.unread_count = 0;
-                    }
-                }
-                guard.cached_dialog_summaries.insert(0, item);
-                Some(guard.cached_dialog_summaries.clone())
-            } else {
-                None
-            }
-        };
-        if let (Some(db), Some(list)) = (&self.sqlite, updated_list) {
-            db.replace_cached_dialog_summaries(&list);
+        let need_clone = self.sqlite.is_some();
+        let updated_summary = self
+            .state
+            .write()
+            .cached_dialog_summaries
+            .update_preview_move_to_front(
+                chat_id,
+                last_message,
+                updated_at_ms,
+                unread_delta,
+                need_clone,
+            );
+        if let (Some(db), Some(summary)) = (&self.sqlite, updated_summary) {
+            db.move_cached_dialog_summary_to_front(&summary);
         }
     }
 
@@ -1894,5 +2307,279 @@ impl LocalStore {
             .collect();
         sort_public_catalog_items(&mut items);
         items
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use gpui_telegram_core::types::PeerId;
+    use std::time::Instant;
+    use tempfile::TempDir;
+
+    fn make_msg(chat_id: i64, msg_id: i64, ts_ms: i64, text: &str) -> MessageItem {
+        let mut m = MessageItem::new(
+            MessageId(msg_id),
+            ChatId(chat_id),
+            UserId(1),
+            PeerId::Chat(ChatId(chat_id)),
+            MessageContent::Text {
+                text: text.to_string(),
+                entities: Vec::new(),
+            },
+        );
+        m.date = chrono::Utc.timestamp_millis_opt(ts_ms).unwrap();
+        m
+    }
+
+    fn make_summary(chat_id: u64, title: &str) -> ChatSummary {
+        ChatSummary {
+            chat_id,
+            title: title.to_string(),
+            chat_type: 1,
+            unread_count: 0,
+            last_message: Some("init".to_string()),
+            is_group: Some(false),
+            is_bot: Some(false),
+            avatar_color: None,
+            updated_at: Some(1_000),
+        }
+    }
+
+    #[test]
+    fn test_local_store_secondary_index_lifecycle_and_sqlite_reload_parity() {
+        let dir = TempDir::new().unwrap();
+        let store = LocalStore::open_with_dir(dir.path()).unwrap();
+
+        // 1. Out-of-order message insertion & canonical sorting
+        let cid = ChatId(10);
+        store.insert_message(make_msg(10, 3, 3_000, "third"));
+        store.insert_message(make_msg(10, 1, 1_000, "first"));
+        store.insert_message(make_msg(10, 2, 2_000, "second"));
+        let msgs = store.get_messages(cid).unwrap();
+        let ids: Vec<i64> = msgs.iter().map(|m| m.id.0).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert_eq!(store.find_chat_id_for_message(MessageId(2)), Some(cid));
+
+        // 2. Reaction-only message lookup & cleanup
+        store.update_reactions(
+            ChatId(20),
+            MessageId(999),
+            vec![ReactionCount::new("🔥", 1, true)],
+        );
+        assert_eq!(store.find_chat_id_for_message(MessageId(999)), Some(ChatId(20)));
+        store.clear_chat_messages(ChatId(20));
+        assert_eq!(store.find_chat_id_for_message(MessageId(999)), None);
+
+        // 3. Optimistic client_nonce ack updates id + secondary indexes + reactions
+        let mut opt = make_msg(10, -50, 4_000, "pending").with_client_nonce(777);
+        opt.reactions = vec![ReactionCount::new("👍", 1, true)];
+        store.insert_message(opt);
+        store.ack_client_nonce(777, MessageId(4));
+        assert_eq!(store.find_chat_id_for_message(MessageId(4)), Some(cid));
+        assert_eq!(
+            store.get_reactions(cid, MessageId(4)).unwrap()[0].emoji,
+            "👍"
+        );
+
+        // 4. Delete updates msg_to_chat
+        store.delete_messages(cid, &[MessageId(2)]);
+        assert_eq!(store.find_chat_id_for_message(MessageId(2)), None);
+
+        // 5. TTL expiry tracking & purge
+        assert_eq!(store.earliest_ttl_expiry_ms(), None);
+        let mut expiring = make_msg(10, 5, 5_000, "ephemeral");
+        expiring.expires_at_ms = Some(6_500);
+        store.insert_message(expiring);
+        assert_eq!(store.earliest_ttl_expiry_ms(), Some(6_500));
+        let purged = store.purge_expired_messages(7_000);
+        assert_eq!(purged, vec![(cid, vec![MessageId(5)])]);
+        assert_eq!(store.find_chat_id_for_message(MessageId(5)), None);
+        assert_eq!(store.earliest_ttl_expiry_ms(), None);
+
+        // 6. IndexedDialogSummaries move-to-front + unread update + SQLite reload order
+        let summaries = vec![
+            make_summary(101, "Alpha"),
+            make_summary(102, "Bravo"),
+            make_summary(103, "Charlie"),
+            make_summary(104, "Delta"),
+        ];
+        store.replace_cached_dialog_summaries(&summaries);
+        store.update_cached_dialog_preview(103, "hello charlie".into(), 9_000, Some(2));
+        store.update_cached_dialog_preview(104, "hello delta".into(), 9_500, Some(1));
+        store.set_chat_unread_count(ChatId(102), 7);
+
+        let in_mem: Vec<u64> = store
+            .get_cached_dialog_summaries()
+            .iter()
+            .map(|c| c.chat_id)
+            .collect();
+        assert_eq!(in_mem, vec![104, 103, 101, 102]);
+        assert_eq!(store.get_cached_dialog_summaries()[0].unread_count, 1);
+        assert_eq!(store.get_cached_dialog_summaries()[1].unread_count, 2);
+        assert_eq!(store.get_cached_dialog_summaries()[3].unread_count, 7);
+
+        // Reopen from SQLite and verify identical persisted order & counts
+        let reloaded = LocalStore::open_with_dir(dir.path()).unwrap();
+        let reloaded_ids: Vec<u64> = reloaded
+            .get_cached_dialog_summaries()
+            .iter()
+            .map(|c| c.chat_id)
+            .collect();
+        assert_eq!(reloaded_ids, vec![104, 103, 101, 102]);
+        assert_eq!(reloaded.get_cached_dialog_summaries()[3].unread_count, 7);
+        assert_eq!(reloaded.find_chat_id_for_message(MessageId(4)), Some(cid));
+    }
+
+    #[test]
+    fn test_local_store_algorithmic_speedup_proofs() {
+        // --- Proof 1: find_chat_id_for_message O(1) vs O(TotalMsgs) full scan ---
+        const CHATS: i64 = 200;
+        const MSGS_PER_CHAT: i64 = 100; // 20,000 total messages
+        const LOOKUPS: usize = 500;
+
+        let store = LocalStore::new();
+        let mut legacy_msgs: HashMap<ChatId, Vec<MessageItem>> = HashMap::new();
+        let mut target_ids = Vec::with_capacity(LOOKUPS);
+        let mut next_id = 1i64;
+        for c in 1..=CHATS {
+            let mut vec = Vec::with_capacity(MSGS_PER_CHAT as usize);
+            for m in 0..MSGS_PER_CHAT {
+                let item = make_msg(c, next_id, 1_700_000_000_000 + m * 10, "msg");
+                if (next_id as usize) % ((CHATS * MSGS_PER_CHAT) as usize / LOOKUPS) == 0
+                    && target_ids.len() < LOOKUPS
+                {
+                    target_ids.push((MessageId(next_id), ChatId(c)));
+                }
+                store.insert_message(item.clone());
+                vec.push(item);
+                next_id += 1;
+            }
+            legacy_msgs.insert(ChatId(c), vec);
+        }
+
+        let t_fast = Instant::now();
+        for &(mid, expected_cid) in &target_ids {
+            assert_eq!(store.find_chat_id_for_message(mid), Some(expected_cid));
+        }
+        let fast_find = t_fast.elapsed();
+
+        let t_legacy = Instant::now();
+        for &(mid, expected_cid) in &target_ids {
+            let mut found = None;
+            for (&cid, list) in &legacy_msgs {
+                if cid.0 > 0 && list.iter().any(|m| m.id == mid) {
+                    found = Some(cid);
+                    break;
+                }
+            }
+            assert_eq!(found, Some(expected_cid));
+        }
+        let legacy_find = t_legacy.elapsed();
+        let find_speedup = legacy_find.as_secs_f64() / fast_find.as_secs_f64().max(1e-9);
+        eprintln!(
+            "[PERF PROOF] LocalStore::find_chat_id_for_message (20,000 msgs x {LOOKUPS} lookups): legacy={legacy_find:?} -> indexed={fast_find:?} ({find_speedup:.1}x faster)"
+        );
+        assert!(
+            find_speedup >= 100.0,
+            "Expected >=100x find_chat_id_for_message speedup, got {find_speedup:.1}x (fast={fast_find:?}, legacy={legacy_find:?})"
+        );
+
+        // --- Proof 2: update_cached_dialog_preview O(1) vs O(D) Vec shift ---
+        const DIALOGS: u64 = 10_000;
+        let summaries: Vec<ChatSummary> = (1..=DIALOGS)
+            .map(|id| make_summary(id, &format!("Chat {id}")))
+            .collect();
+        let updates_fast: Vec<(u64, String, i64)> = (1..=DIALOGS)
+            .rev()
+            .map(|id| (id, format!("hi {id}"), 2_000 + id as i64))
+            .collect();
+        let updates_legacy = updates_fast.clone();
+
+        let d_store = LocalStore::new();
+        d_store.replace_cached_dialog_summaries(&summaries);
+
+        let t_fast_d = Instant::now();
+        for (id, msg, ts) in updates_fast {
+            d_store.update_cached_dialog_preview(id, msg, ts, Some(1));
+        }
+        let fast_dialog = t_fast_d.elapsed();
+
+        let mut legacy_dialogs = summaries.clone();
+        let t_legacy_d = Instant::now();
+        for (id, msg, ts) in updates_legacy {
+            if let Some(pos) = legacy_dialogs.iter().position(|c| c.chat_id == id) {
+                let mut item = legacy_dialogs.remove(pos);
+                item.last_message = Some(msg);
+                item.updated_at = Some(ts);
+                item.unread_count = item.unread_count.saturating_add(1);
+                legacy_dialogs.insert(0, item);
+            }
+        }
+        let legacy_dialog = t_legacy_d.elapsed();
+
+        // Exact order parity
+        let got_order: Vec<u64> = d_store
+            .get_cached_dialog_summaries()
+            .iter()
+            .map(|c| c.chat_id)
+            .collect();
+        let exp_order: Vec<u64> = legacy_dialogs.iter().map(|c| c.chat_id).collect();
+        assert_eq!(got_order, exp_order);
+
+        let dialog_speedup = legacy_dialog.as_secs_f64() / fast_dialog.as_secs_f64().max(1e-9);
+        eprintln!(
+            "[PERF PROOF] LocalStore::update_cached_dialog_preview (D={DIALOGS} dialogs x {DIALOGS} moves): legacy={legacy_dialog:?} -> indexed={fast_dialog:?} ({dialog_speedup:.1}x faster)"
+        );
+        assert!(
+            dialog_speedup >= 100.0,
+            "Expected >=100x dialog preview speedup on D={DIALOGS}, got {dialog_speedup:.1}x (fast={fast_dialog:?}, legacy={legacy_dialog:?})"
+        );
+
+        // --- Proof 3: insert_message O(log M) BTreeMap vs legacy O(M) retain+sort ---
+        const BACKFILL_MSGS: i64 = 3_000;
+        let items_fast: Vec<MessageItem> = (0..BACKFILL_MSGS)
+            .map(|i| {
+                // Reverse-chronological backfill (worst case for Vec::sort_by_key + retain)
+                let id = BACKFILL_MSGS - i;
+                make_msg(55, id, 1_700_000_000_000 + id * 100, "backfill")
+            })
+            .collect();
+        let items_legacy = items_fast.clone();
+
+        let m_store = LocalStore::new();
+        let t_fast_m = Instant::now();
+        for item in items_fast {
+            m_store.insert_message(item);
+        }
+        let fast_insert = t_fast_m.elapsed();
+
+        let mut legacy_vec: Vec<MessageItem> = Vec::new();
+        let t_legacy_m = Instant::now();
+        for item in items_legacy {
+            legacy_vec.retain(|e| e.id != item.id);
+            legacy_vec.push(item);
+            legacy_vec.sort_by_key(|m| (m.date.timestamp_millis(), m.id.0));
+        }
+        let legacy_insert = t_legacy_m.elapsed();
+
+        let got_ids: Vec<i64> = m_store
+            .get_messages(ChatId(55))
+            .unwrap()
+            .iter()
+            .map(|m| m.id.0)
+            .collect();
+        let exp_ids: Vec<i64> = legacy_vec.iter().map(|m| m.id.0).collect();
+        assert_eq!(got_ids, exp_ids);
+
+        let insert_speedup = legacy_insert.as_secs_f64() / fast_insert.as_secs_f64().max(1e-9);
+        eprintln!(
+            "[PERF PROOF] LocalStore::insert_message (M={BACKFILL_MSGS} reverse backfill): legacy={legacy_insert:?} -> indexed={fast_insert:?} ({insert_speedup:.1}x faster)"
+        );
+        assert!(
+            insert_speedup >= 15.0,
+            "Expected strong O(M log M) vs O(M^2) insert speedup on M={BACKFILL_MSGS}, got {insert_speedup:.1}x (fast={fast_insert:?}, legacy={legacy_insert:?})"
+        );
     }
 }

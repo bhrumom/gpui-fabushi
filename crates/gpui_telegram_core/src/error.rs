@@ -1,44 +1,48 @@
-use thiserror::Error;
+use std::fmt;
 
 /// Unified error hierarchy for GPUI Telegram domain, networking, storage, and sync operations
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum TelegramError {
-    #[error("Authentication error: {0}")]
     Auth(String),
-
-    #[error("Authentication failed: {0}")]
     AuthFailed(String),
-
-    #[error("Session stale or generation fenced: expected {expected}, actual {actual}")]
     GenerationFenced { expected: u64, actual: u64 },
-
-    #[error("Entity not found: {0}")]
     NotFound(String),
-
-    #[error("PTS sequence gap detected: last_seen {last_seen}, incoming {incoming}")]
     PtsSequenceGap { last_seen: u64, incoming: u64 },
-
-    #[error("Snapshot required for recovery")]
     SnapshotRequired,
-
-    #[error("Permission denied: {0}")]
     PermissionDenied(String),
-
-    #[error("Validation error: {0}")]
     Validation(String),
-
-    #[error("Database error: {0}")]
     Database(String),
-
-    #[error("Network error: {0}")]
     Network(String),
-
-    #[error("Serialization error: {0}")]
     Serialization(String),
-
-    #[error("Internal error: {0}")]
     Internal(String),
 }
+
+impl fmt::Display for TelegramError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auth(msg) => write!(f, "Authentication error: {msg}"),
+            Self::AuthFailed(msg) => write!(f, "Authentication failed: {msg}"),
+            Self::GenerationFenced { expected, actual } => write!(
+                f,
+                "Session stale or generation fenced: expected {expected}, actual {actual}"
+            ),
+            Self::NotFound(msg) => write!(f, "Entity not found: {msg}"),
+            Self::PtsSequenceGap { last_seen, incoming } => write!(
+                f,
+                "PTS sequence gap detected: last_seen {last_seen}, incoming {incoming}"
+            ),
+            Self::SnapshotRequired => write!(f, "Snapshot required for recovery"),
+            Self::PermissionDenied(msg) => write!(f, "Permission denied: {msg}"),
+            Self::Validation(msg) => write!(f, "Validation error: {msg}"),
+            Self::Database(msg) => write!(f, "Database error: {msg}"),
+            Self::Network(msg) => write!(f, "Network error: {msg}"),
+            Self::Serialization(msg) => write!(f, "Serialization error: {msg}"),
+            Self::Internal(msg) => write!(f, "Internal error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for TelegramError {}
 
 pub type Result<T> = std::result::Result<T, TelegramError>;
 

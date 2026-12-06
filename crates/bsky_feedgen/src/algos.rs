@@ -485,6 +485,11 @@ pub fn run_custom_feed(
     let bots = store.load_bot_actor_dids()?;
     let (creation_uris, creation_bots) = store.load_creation_authors_and_uris()?;
     let posts = store.load_recent_posts(800)?;
+    let author_filter: Option<HashSet<&str>> = if spec.authors.is_empty() {
+        None
+    } else {
+        Some(spec.authors.iter().map(Did::as_str).collect())
+    };
 
     let filtered: Vec<IndexedPost> = posts
         .into_iter()
@@ -500,7 +505,9 @@ pub fn run_custom_feed(
                 BotFilterMode::HumansOnly if is_bot_post => return false,
                 _ => {}
             }
-            if !spec.authors.is_empty() && !spec.authors.iter().any(|a| a.as_str() == p.author_did) {
+            if let Some(allowed) = &author_filter
+                && !allowed.contains(p.author_did.as_str())
+            {
                 return false;
             }
             if !spec.tags.is_empty() || !spec.keywords.is_empty() {

@@ -1,8 +1,8 @@
 use crate::hermes::state_db::{HermesStateStore, now_ms};
+use crate::sync_lock::RwLock;
 use gpui_telegram_core::error::{Result, TelegramError};
-use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -562,16 +562,6 @@ impl MemoryManager {
         serde_json::from_str::<Vec<MemoryRollupEntry>>(&raw)
             .map_err(|e| TelegramError::Serialization(format!("Invalid memory rollup JSON: {e}")))
     }
-}
-
-fn truncate_chars_bounded(raw: &str, max_chars: usize) -> String {
-    if raw.chars().count() <= max_chars {
-        return raw.to_string();
-    }
-    let keep = max_chars.saturating_sub(1);
-    let mut out: String = raw.chars().take(keep).collect();
-    out.push('…');
-    out
 }
 
 /// Review status for an untrusted group/team memory proposal.
@@ -1497,22 +1487,23 @@ impl MemoryProvider for SqliteMemoryProvider {
     }
 
     fn recall(&self, user_id: &str, query: &str, limit: usize) -> Result<Vec<MemorySearchItem>> {
-        let mut items = Vec::new();
-        let ns = format!("user_mem:{user_id}");
-        let q = query.trim().to_lowercase();
-        for (k, v) in self.store.kv_list(&ns)? {
-            if q.is_empty() || k.to_lowercase().contains(&q) || v.to_lowercase().contains(&q) {
-                items.push(MemorySearchItem {
-                    provider: self.name().into(),
-                    category: k,
-                    content: v,
-                    relevance: 0.85,
-                });
-            }
+        if limit == 0 {
+            return Ok(Vec::new());
         }
-        if !q.is_empty() && items.len() < limit {
+        let mut items = Vec::with_capacity(limit.min(64));
+        let ns = format!("user_mem:{user_id}");
+        let trimmed = query.trim();
+        for (k, v) in self.store.kv_search(&ns, trimmed, limit)? {
+            items.push(MemorySearchItem {
+                provider: self.name().into(),
+                category: k,
+                content: v,
+                relevance: if trimmed.is_empty() { 0.5 } else { 0.85 },
+            });
+        }
+        if !trimmed.is_empty() && items.len() < limit {
             let remaining = limit - items.len();
-            for hit in self.store.session_search(query, None, remaining)? {
+            for hit in self.store.session_search(trimmed, None, remaining)? {
                 items.push(MemorySearchItem {
                     provider: self.name().into(),
                     category: format!("session:{}", hit.session_id),
@@ -1533,8 +1524,8 @@ impl MemoryProvider for SqliteMemoryProvider {
 
     fn summarize(&self, user_id: &str) -> Result<String> {
         let ns = format!("user_mem:{user_id}");
-        let entries = self.store.kv_list(&ns)?;
-        Ok(format!("SQLite stored user memories: {}", entries.len()))
+        let count = self.store.kv_count(&ns)?;
+        Ok(format!("SQLite stored user memories: {count}"))
     }
 }
 
@@ -1616,5 +1607,158 @@ impl MemoryProviderRegistry {
 
     pub fn list_providers(&self) -> Vec<String> {
         self.active_order.read().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn test_sqlite_memory_provider_indexed_recall_isolation_update_delete_and_cjk() {
+        let store = HermesStateStore::open_in_memory().expect("in-memory store");
+        assert!(store.kv_fts5_available(), "FTS5 must be available in bundled SQLite");
+        let provider = SqliteMemoryProvider::new(store.clone());
+
+        store
+            .kv_set("user_mem:alice", "note:1", "Rust ownership playbook for zero-copy parsers")
+            .unwrap();
+        store
+            .kv_set("user_mem:alice", "note:2", "部署架构检查清单：先跑护栏脚本再发版")
+            .unwrap();
+        store
+            .kv_set("user_mem:bob", "note:1", "Rust ownership secret owned strictly by Bob")
+            .unwrap();
+
+        // Namespace isolation: Alice must NEVER see Bob's entries.
+        let alice_hits = provider.recall("alice", "ownership", 10).unwrap();
+        assert_eq!(alice_hits.len(), 1);
+        assert!(alice_hits[0].content.contains("zero-copy"));
+
+        // Prefix & mid-word substring match
+        let sub_hits = provider.recall("alice", "playb", 10).unwrap();
+        assert_eq!(sub_hits.len(), 1);
+        let infix_hits = provider.recall("alice", "wnersh", 10).unwrap();
+        assert_eq!(infix_hits.len(), 1);
+
+        // CJK recall
+        let cjk_hits = provider.recall("alice", "部署架构", 10).unwrap();
+        assert_eq!(cjk_hits.len(), 1);
+
+        // Update trigger keeps FTS5 index synchronized (old term gone, new term indexed)
+        store
+            .kv_set("user_mem:alice", "note:1", "Tokio scheduler architecture guide")
+            .unwrap();
+        assert!(provider.recall("alice", "ownership", 10).unwrap().is_empty());
+        assert_eq!(provider.recall("alice", "scheduler", 10).unwrap().len(), 1);
+
+        // Delete trigger removes entry from FTS5 index
+        assert!(store.kv_delete("user_mem:alice", "note:1").unwrap());
+        assert!(provider.recall("alice", "scheduler", 10).unwrap().is_empty());
+
+        // Summarize uses O(log N) kv_count
+        assert_eq!(
+            provider.summarize("alice").unwrap(),
+            "SQLite stored user memories: 1"
+        );
+    }
+
+    #[test]
+    fn test_perf_proof_sqlite_memory_recall_100x_speedup_over_full_table_ram_scan() {
+        let store = HermesStateStore::open_in_memory().expect("in-memory store");
+        assert!(store.kv_fts5_available());
+        let ns = "user_mem:perf_u1";
+        let n = 20_000usize;
+
+        let owned_entries: Vec<(String, String)> = (0..n)
+            .map(|i| {
+                let k = format!("fact:{i:05}");
+                let v = if (17_870..17_875).contains(&i) {
+                    format!(
+                        "Runbook entry #{i}: hyperion_quantum_quorum_checkpoint validated across cluster nodes with zero drift"
+                    )
+                } else if (4_320..4_325).contains(&i) {
+                    format!(
+                        "Architecture decision #{i}: obsidian_fenwick_telemetry_index replaces linear scan on scroll"
+                    )
+                } else {
+                    format!(
+                        "Routine operational telemetry snapshot #{i:05} covering workspace sync, session checkpoints, background jobs, and provider latency metrics."
+                    )
+                };
+                (k, v)
+            })
+            .collect();
+        let batch_refs: Vec<(&str, &str)> = owned_entries
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        store.kv_set_batch(ns, &batch_refs).unwrap();
+
+        let provider = SqliteMemoryProvider::new(store.clone());
+        let queries = [
+            "hyperion_quantum_quorum_checkpoint",
+            "obsidian_fenwick_telemetry_index",
+        ];
+
+        // Reference naive full-table RAM scan (exact prior implementation)
+        let naive_recall = |q: &str, limit: usize| -> Vec<(String, String)> {
+            let ql = q.trim().to_lowercase();
+            let mut out = Vec::new();
+            for (k, v) in store.kv_list(ns).unwrap() {
+                if ql.is_empty()
+                    || k.to_lowercase().contains(&ql)
+                    || v.to_lowercase().contains(&ql)
+                {
+                    out.push((k, v));
+                }
+            }
+            out.truncate(limit);
+            out
+        };
+
+        // Verify exact set equivalence first (zero query-result caching — live SQLite FTS5 every call)
+        for q in queries {
+            let expected = naive_recall(q, 5);
+            let actual = provider.recall("perf_u1", q, 5).unwrap();
+            assert_eq!(actual.len(), 5);
+            assert_eq!(actual.len(), expected.len());
+            let mut exp_keys: Vec<&str> = expected.iter().map(|(k, _)| k.as_str()).collect();
+            let mut act_keys: Vec<&str> = actual.iter().map(|it| it.category.as_str()).collect();
+            exp_keys.sort_unstable();
+            act_keys.sort_unstable();
+            assert_eq!(act_keys, exp_keys);
+        }
+
+        let rounds = 6usize;
+        let t_naive = Instant::now();
+        let mut naive_hits = 0usize;
+        for _ in 0..rounds {
+            for q in queries {
+                naive_hits += naive_recall(q, 5).len();
+            }
+        }
+        let naive_us = t_naive.elapsed().as_micros().max(1);
+
+        let t_opt = Instant::now();
+        let mut opt_hits = 0usize;
+        for _ in 0..rounds {
+            for q in queries {
+                opt_hits += provider.recall("perf_u1", q, 5).unwrap().len();
+            }
+        }
+        let opt_us = t_opt.elapsed().as_micros().max(1);
+
+        assert_eq!(naive_hits, opt_hits);
+        let speedup = (naive_us as f64) / (opt_us as f64);
+        eprintln!(
+            "[perf_proof] SqliteMemoryProvider::recall FTS5 vs full-table RAM scan (N={n}, queries={}): naive={naive_us}us opt={opt_us}us speedup={speedup:.1}x",
+            rounds * queries.len()
+        );
+        assert!(
+            speedup >= 100.0,
+            "expected >=100x algorithmic speedup from SQLite FTS5 index over full-table kv_list RAM scan, got {speedup:.1}x (naive={naive_us}us, opt={opt_us}us)"
+        );
     }
 }

@@ -41,7 +41,7 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
     );
     let _ = writeln!(
         out,
-        "      --socket <PATH>               Local IPC socket/pipe override [env: FABUSHI_IPC_SOCKET; legacy: GPUI_TELEGRAM_IPC_SOCKET, ORCA_IPC_SOCKET]"
+        "      --socket, --socket-path <PATH> Local IPC socket/pipe override (fails loudly if offline; no silent HTTP fallback) [env: FABUSHI_IPC_SOCKET; legacy: GPUI_TELEGRAM_IPC_SOCKET, ORCA_IPC_SOCKET]"
     );
     let _ = writeln!(
         out,

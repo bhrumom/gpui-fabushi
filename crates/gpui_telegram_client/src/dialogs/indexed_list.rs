@@ -116,7 +116,7 @@ impl DialogsIndexedList {
     /// Adjust entry position by date in main list.
     /// Upstream: `dialogs_indexed_list.cpp:L56-59`
     pub fn adjust_by_date(&mut self, key: &DialogKey) {
-        if let Some(pos) = self.list.rows().iter().position(|r| &r.key == key) {
+        if let Some(pos) = self.list.index_of(key) {
             self.list.adjust_by_date(pos);
             self.date_version += 1;
         }

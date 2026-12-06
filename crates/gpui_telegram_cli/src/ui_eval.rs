@@ -3,9 +3,13 @@
 //!
 //! Also preserves thin compatibility routing for legacy `openbot`/`runtime` CLI prefixes.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use fabushi_ui_specs::avatar::{
     AvatarEvalError, AvatarEvalRequest, evaluate_avatar_spec, parse_pointer_kind,
@@ -14,11 +18,39 @@ use fabushi_ui_specs::avatar::{
 use fabushi_ui_specs::theme::{ThemeEvalRequest, ThemePaletteError, evaluate_theme_spec};
 use fabushi_ui_specs::ui_probe::{LiveFusionSnapshot, UiProbeError, evaluate_ui_probe};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use crate::cli_parser::{CliCommand, GlobalOptions, OutputFormat, ParsedCli, split_flag_eq};
 use crate::envelope::{CliOutcome, format_json, ok_envelope};
 use crate::error::CliError;
+
+fn generate_uuid_v4() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = u64::from(std::process::id());
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(pid);
+    h1.write_u64(seq);
+    h1.write_u128(nanos);
+    let hi = h1.finish();
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(hi ^ seq.rotate_left(17));
+    h2.write_u128(nanos.rotate_right(29));
+    let lo = h2.finish();
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&hi.to_be_bytes());
+    b[8..].copy_from_slice(&lo.to_be_bytes());
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15]
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiEvalFlags {
@@ -265,8 +297,13 @@ fn run_avatar_eval(flags: &UiEvalFlags, data_dir: &Path) -> Result<Value, CliErr
     let (normalize_image, normalize_output_path) = match flags.get("--normalize-image") {
         Some(raw) => {
             let out_dir = data_dir.join("normalized-avatars");
-            let _ = fs::create_dir_all(&out_dir);
-            let out_path = out_dir.join(format!("avatar-{}.webp", Uuid::new_v4()));
+            fs::create_dir_all(&out_dir).map_err(|e| {
+                CliError::Execution(format!(
+                    "Failed to create avatar output directory '{}': {e}. Remediation: check permissions or pass '--data-dir <WRITABLE_DIR>'.",
+                    out_dir.display()
+                ))
+            })?;
+            let out_path = out_dir.join(format!("avatar-{}.webp", generate_uuid_v4()));
             (Some(PathBuf::from(raw)), Some(out_path))
         }
         None => (None, None),

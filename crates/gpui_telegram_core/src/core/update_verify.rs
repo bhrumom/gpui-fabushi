@@ -111,7 +111,7 @@ impl UpdateVerify {
         if &bytes[0..4] != ENVELOPE_MAGIC {
             return Err("Invalid envelope magic (expected TDUP)");
         }
-        let format = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let format = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
         if format != ENVELOPE_FORMAT {
             return Err("Unsupported envelope format");
         }
@@ -138,7 +138,9 @@ impl UpdateVerify {
             return Err("Update target mismatch");
         }
 
-        let version = u64::from_le_bytes(bytes[10..18].try_into().unwrap());
+        let version = u64::from_le_bytes([
+            bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17],
+        ]);
         if version <= running_version {
             return Err("Rollback rejected: update version <= running version");
         }
@@ -151,12 +153,15 @@ impl UpdateVerify {
             _ => return Err("Invalid channel"),
         };
 
-        let payload_len = u32::from_le_bytes(bytes[19..23].try_into().unwrap()) as usize;
-        if payload_len > MAX_PAYLOAD_SIZE || bytes.len() < 24 + payload_len {
+        let payload_len = u32::from_le_bytes([bytes[19], bytes[20], bytes[21], bytes[22]]) as usize;
+        let Some(payload_end) = 24usize.checked_add(payload_len) else {
+            return Err("Invalid payload length");
+        };
+        if payload_len > MAX_PAYLOAD_SIZE || bytes.len() < payload_end {
             return Err("Invalid payload length");
         }
 
-        let payload = bytes[24..24 + payload_len].to_vec();
+        let payload = bytes[24..payload_end].to_vec();
 
         Ok(VerifiedUpdate {
             version,

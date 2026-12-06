@@ -254,8 +254,7 @@ pub async fn verify_repo_commit(
     } else {
         let base_prev = match commit_evt.prev_data {
             Some(pd) => pd,
-            None => CidV1::from_str(EMPTY_MST_ROOT_CID_STR)
-                .expect("constant EMPTY_MST_ROOT_CID_STR is a valid CIDv1"),
+            None => CidV1::from_str(EMPTY_MST_ROOT_CID_STR)?,
         };
         verify_commit_ops_inversion(&commit, base_prev, &block_map, &sync_ops)
             .map_err(|e| RelayError::InvalidCommit(format!("initial MST inversion failed: {e}")))?;

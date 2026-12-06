@@ -106,7 +106,10 @@ impl CommitV3 {
     pub fn verify(&self, key: &VerifyingKey) -> Result<()> {
         self.verify_structure()?;
         let preimage = self.unsigned_bytes()?;
-        let sig = self.sig.as_deref().expect("verified present above");
+        let sig = self
+            .sig
+            .as_deref()
+            .ok_or_else(|| AtprotoError::Commit("commit missing signature bytes".to_owned()))?;
         key.verify(&preimage, sig)
     }
 
@@ -114,7 +117,10 @@ impl CommitV3 {
     pub fn to_cbor(&self) -> Result<Vec<u8>> {
         self.verify_structure()?;
         let mut map = self.unsigned_map();
-        let sig = self.sig.clone().expect("verified present above");
+        let sig = self
+            .sig
+            .clone()
+            .ok_or_else(|| AtprotoError::Commit("commit missing signature bytes".to_owned()))?;
         map.insert("sig".to_owned(), DrislValue::Bytes(sig));
         to_drisl_cbor(&DrislValue::Map(map))
     }

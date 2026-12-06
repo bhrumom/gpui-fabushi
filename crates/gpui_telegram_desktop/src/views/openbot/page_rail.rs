@@ -7,10 +7,8 @@
 //!   `CreditsRailChip`, notice dot on `Settings`, and non-macOS `AppLogo`.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
-use std::rc::Rc;
 
 use chrono::Utc;
-use fabushi_ui_specs::contracts::providers::AgentProviderId;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -18,10 +16,7 @@ use crate::components::openbot_model_picker::render_provider_icon;
 use crate::theme::openbot_palette::OpenBotPalette;
 use crate::theme::{IconName, tg_icon_rgba};
 
-use super::shell_state::{
-    OpenBotPage, PAGE_RAIL_PINNABLE_PAGES, PAGE_RAIL_WIDTH_PX, PageRailHideableItem, PageRailState,
-    UsageRingMetric, UsageRingSpec, UsageTone,
-};
+use super::shell_state::{UsageRingMetric, UsageRingSpec, UsageTone};
 
 fn pal(palette: &OpenBotPalette, token: &str, fallback: u32) -> Rgba {
     palette.rgba(token).unwrap_or_else(|| rgb(fallback))
@@ -45,75 +40,6 @@ fn tone_bar_rgba(tone: UsageTone, palette: &OpenBotPalette) -> Rgba {
         ),
         UsageTone::Warning => rgb(if dark { 0xFF9412 } else { 0xF08A00 }),
         UsageTone::Critical => rgb(if dark { 0xFD2F3B } else { 0xE8222D }),
-    }
-}
-
-/// Maps each `OpenBotPage` destination to its embedded desktop SVG icon.
-pub const fn page_rail_icon(page: OpenBotPage) -> IconName {
-    match page {
-        OpenBotPage::Agents => IconName::BotRobot,
-        OpenBotPage::Workflows => IconName::WorkflowWaypoints,
-        OpenBotPage::Tasks => IconName::SelectCheck,
-        OpenBotPage::Schedule => IconName::ClockSending,
-        OpenBotPage::Usage => IconName::Poll,
-        OpenBotPage::Library => IconName::FolderAll,
-        OpenBotPage::Providers => IconName::ComputerDesktop,
-        OpenBotPage::Crm => IconName::GroupUsers,
-        OpenBotPage::Marketplace => IconName::FolderWork,
-        OpenBotPage::Credits => IconName::WalletStars,
-        OpenBotPage::Settings => IconName::SettingsGear,
-    }
-}
-
-/// Canonical OpenBot provider accent color used in `UsageChart` and `UsageCard`.
-pub const fn provider_usage_accent_rgb(provider: AgentProviderId, dark_scheme: bool) -> u32 {
-    match provider {
-        AgentProviderId::Codex => {
-            if dark_scheme {
-                0xD6ADF2
-            } else {
-                0x8E4FC0
-            }
-        }
-        AgentProviderId::Claude => 0xD97757,
-        AgentProviderId::Grok => {
-            if dark_scheme {
-                0x6BC7D9
-            } else {
-                0x16849B
-            }
-        }
-        AgentProviderId::Antigravity => 0x8E75B2,
-        AgentProviderId::Cursor => 0x42A0FF,
-        AgentProviderId::DeepSeek => 0x4F7BFF,
-        AgentProviderId::OpenRouter => 0x7C6FF7,
-        AgentProviderId::Mistral => 0xF08A24,
-        AgentProviderId::Copilot => 0x31CF76,
-        _ => 0x007CF7,
-    }
-}
-
-/// Compact 1-2 character monogram fallback for a provider.
-pub const fn provider_usage_monogram(provider: AgentProviderId) -> &'static str {
-    match provider {
-        AgentProviderId::Codex => "Cx",
-        AgentProviderId::Claude => "Cl",
-        AgentProviderId::Grok => "Gk",
-        AgentProviderId::OpenCode => "OC",
-        AgentProviderId::Antigravity => "AG",
-        AgentProviderId::Cursor => "Cu",
-        AgentProviderId::Cline => "Cn",
-        AgentProviderId::Pi => "Pi",
-        AgentProviderId::Muse => "Mu",
-        AgentProviderId::Inception => "In",
-        AgentProviderId::DeepSeek => "DS",
-        AgentProviderId::OpenRouter => "OR",
-        AgentProviderId::Hermes => "Hm",
-        AgentProviderId::Acp => "AC",
-        AgentProviderId::Kimi => "Km",
-        AgentProviderId::Devin => "Dv",
-        AgentProviderId::Copilot => "Cp",
-        AgentProviderId::Mistral => "Ms",
     }
 }
 
@@ -303,86 +229,6 @@ pub fn paint_usage_rings_canvas(
             secondary_rgba,
         );
     }
-}
-
-/// Renders a single provider `UsageRings` rail button with concentric `canvas` rings + centered provider vector logo.
-pub fn render_usage_ring_button(
-    metric: &UsageRingMetric,
-    spec: UsageRingSpec,
-    hovered: bool,
-    palette: &OpenBotPalette,
-) -> Stateful<Div> {
-    let dark = palette.scheme.is_dark();
-    let primary_rgba = tone_ring_rgba(
-        UsageTone::from_remaining_percent(metric.primary_ratio.map(|r| r * 100.0)),
-        dark,
-    );
-    let secondary_rgba = tone_ring_rgba(
-        UsageTone::from_remaining_percent(metric.secondary_ratio.map(|r| r * 100.0)),
-        dark,
-    );
-    let track_rgba = pal(palette, "--openbot-border-strong", 0x333335);
-    let hover_bg = pal(palette, "--openbot-bg-control-hover", 0x242424);
-    let icon_color = pal(
-        palette,
-        "--openbot-text-primary",
-        if dark { 0xFFFFFF } else { 0x111111 },
-    );
-    let metric_for_paint = metric.clone();
-    let size = spec.size_px;
-    let icon_key = if metric.provider_icon_key.trim().is_empty() {
-        metric.provider.as_str()
-    } else {
-        metric.provider_icon_key.as_str()
-    };
-
-    div()
-        .id(SharedString::from(format!(
-            "openbot-usage-ring-{}",
-            metric.provider.as_str()
-        )))
-        .relative()
-        .w(px(size))
-        .h(px(size))
-        .rounded_full()
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(hovered, |el| el.bg(hover_bg))
-        .hover(move |style| style.bg(hover_bg))
-        .child(
-            canvas(
-                |bounds, _, _| bounds,
-                move |bounds, _, window, _cx| {
-                    paint_usage_rings_canvas(
-                        bounds,
-                        &metric_for_paint,
-                        spec,
-                        track_rgba,
-                        primary_rgba,
-                        secondary_rgba,
-                        window,
-                    );
-                },
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .w(px(size))
-            .h(px(size)),
-        )
-        .child(render_provider_icon(icon_key, 13.0, icon_color, false))
-}
-
-/// Renders the 1:1 OpenBot hover `UsageCard` popover (`placement: "right-end"`) for one or more
-/// live usage rings (`用量` header, provider logo+name, aligned 4-column rows with pace tick).
-pub fn render_usage_hover_card_localized(
-    metrics: &[UsageRingMetric],
-    is_zh: bool,
-    palette: &OpenBotPalette,
-) -> Div {
-    render_usage_hover_card_with_header_action(metrics, is_zh, palette, None)
 }
 
 /// Renders the 1:1 OpenBot hover `UsageCard` popover with an optional right-aligned header action
@@ -620,11 +466,6 @@ pub fn render_usage_hover_card_with_header_action(
     }
 
     card
-}
-
-/// Renders the hover `UsageCard` popover (`placement: "right-end"`) for an active usage ring.
-pub fn render_usage_hover_card(metric: &UsageRingMetric, palette: &OpenBotPalette) -> Div {
-    render_usage_hover_card_localized(std::slice::from_ref(metric), true, palette)
 }
 
 /// Renders OpenBot's lavender 4-point sparkle `CreditsRailChip` (`#d0afed` dark / `#9a6ad6` light)

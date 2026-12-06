@@ -17,7 +17,7 @@ impl AudioFrame {
             samples,
             sample_rate,
             channels,
-            timestamp_us: chrono::Utc::now().timestamp_micros(),
+            timestamp_us: crate::unix_now_us(),
             sequence,
         }
     }
@@ -64,7 +64,7 @@ impl VideoFrame {
             data,
             stride_y: stride,
             stride_uv: 0,
-            timestamp_us: chrono::Utc::now().timestamp_micros(),
+            timestamp_us: crate::unix_now_us(),
             sequence,
         }
     }

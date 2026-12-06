@@ -4,9 +4,8 @@ pub mod admin_routes;
 pub mod public_routes;
 
 use axum::Router;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::routing::{any, get, post};
-use tower_http::cors::{Any, CorsLayer};
 
 use crate::error::RelayResult;
 use crate::security::verify_admin_basic_auth;
@@ -75,13 +74,37 @@ pub fn build_router(relay: RelayService) -> Router {
         )
         .route("/admin/subs/unbanDomain", post(admin_routes::unblock_domain))
         .route("/admin/consumers/list", get(admin_routes::consumers_list))
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(Any),
-        )
+        .layer(axum::middleware::from_fn(permissive_cors_middleware))
         .with_state(relay)
+}
+
+async fn permissive_cors_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if req.method() == Method::OPTIONS {
+        let mut resp = axum::response::IntoResponse::into_response(StatusCode::NO_CONTENT);
+        apply_permissive_cors_headers(resp.headers_mut());
+        return resp;
+    }
+    let mut resp = next.run(req).await;
+    apply_permissive_cors_headers(resp.headers_mut());
+    resp
+}
+
+fn apply_permissive_cors_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("*"),
+    );
 }
 
 pub(crate) fn require_admin_auth(relay: &RelayService, headers: &HeaderMap) -> RelayResult<()> {

@@ -7481,6 +7481,9 @@ impl AppShell {
                 initial_url.to_string()
             };
         self.bot_fusion.side_panel.browser_address_focused = true;
+        if let Some(ref bw) = self.browser_workspace {
+            bw.read(cx).blur_active_wkwebview();
+        }
         self.composer.update(cx, |c, ccx| {
             if c.is_input_focused {
                 c.is_input_focused = false;
@@ -11842,8 +11845,11 @@ impl AppShell {
                     cdp_surface_opt,
                     ws_current_url,
                     cef_tab_snap,
+                    active_zoom,
                 ) = {
                     let r = bw.read(cx);
+                    let is_cef =
+                        r.active_engine == crate::views::browser::BrowserEngineKind::CefEngine;
                     (
                         r.session.tabs.clone(),
                         r.session.active_tab_id.clone(),
@@ -11855,7 +11861,12 @@ impl AppShell {
                         r.cef_surface().cloned(),
                         r.cdp_surface().cloned(),
                         r.current_url.clone(),
-                        r.active_cef_tab_state(),
+                        if is_cef {
+                            r.active_cef_tab_state()
+                        } else {
+                            None
+                        },
+                        r.active_zoom_level(),
                     )
                 };
 
@@ -11955,7 +11966,7 @@ impl AppShell {
                             .filter(|u| !u.trim().is_empty())
                     })
                     .unwrap_or_default();
-                let zoom = cef_tab_snap.as_ref().map(|t| t.zoom).unwrap_or(1.0);
+                let zoom = active_zoom;
                 let zoom_pct = (zoom * 100.0).round() as i32;
                 let compact_host = browser_compact_host_label(&effective_url);
                 let addr_focused = self.bot_fusion.side_panel.browser_address_focused;
@@ -11965,6 +11976,10 @@ impl AppShell {
                 let has_split = self.bot_fusion.side_panel.split_bottom_pane.is_some();
                 let is_cef_active =
                     active_engine == crate::views::browser::BrowserEngineKind::CefEngine;
+                let is_live_side_wkwebview =
+                    active_engine == crate::views::browser::BrowserEngineKind::WkWebView
+                        && cfg!(target_os = "macos")
+                        && !crate::views::browser::BrowserWorkspace::is_headless_or_offline_env();
                 let url_placeholder = if is_zh {
                     "输入网址或搜索"
                 } else {
@@ -12057,7 +12072,9 @@ impl AppShell {
                                         if force_recreate {
                                             w.hard_reload(wcx);
                                         } else {
-                                            let currently_loading =
+                                            let currently_loading = if w.active_engine
+                                                == crate::views::browser::BrowserEngineKind::CefEngine
+                                            {
                                                 if let Some(ct) = w.active_cef_tab_state() {
                                                     ct.loading
                                                 } else {
@@ -12065,7 +12082,13 @@ impl AppShell {
                                                         || w.session
                                                             .active_tab()
                                                             .is_some_and(|t| t.loading)
-                                                };
+                                                }
+                                            } else {
+                                                w.is_loading
+                                                    || w.session
+                                                        .active_tab()
+                                                        .is_some_and(|t| t.loading)
+                                            };
                                             if currently_loading {
                                                 w.stop_loading(wcx);
                                             } else {
@@ -12288,7 +12311,7 @@ impl AppShell {
                     bot_browser::BrowserControlMode::Idle => {}
                 }
 
-                let (has_sp_dl, has_sp_dl_pending) = self
+                let (cef_has_dl, cef_has_dl_pending) = self
                     .browser_workspace
                     .as_ref()
                     .map(|bw| {
@@ -12299,6 +12322,24 @@ impl AppShell {
                         (!dls.is_empty(), pending)
                     })
                     .unwrap_or((false, false));
+                let (dm_has_dl, dm_has_dl_pending) = {
+                    let dm = self.downloads_manager.read(cx);
+                    let mut any = false;
+                    let mut pending = false;
+                    for item in &dm.items {
+                        if item.transfer_id.starts_with("browser:") {
+                            any = true;
+                            if item.status
+                                == crate::views::drawer::downloads_manager::ManagedTransferStatus::Active
+                            {
+                                pending = true;
+                            }
+                        }
+                    }
+                    (any, pending)
+                };
+                let has_sp_dl = cef_has_dl || dm_has_dl;
+                let has_sp_dl_pending = cef_has_dl_pending || dm_has_dl_pending;
 
                 right_controls = right_controls.child(
                     div()
@@ -12433,7 +12474,76 @@ impl AppShell {
                     });
 
                 // Live native browser viewport filling 100% edge-to-edge (no letterboxing, no VNC bars)
-                let viewport_body: AnyElement = if is_cef_active {
+                let viewport_body: AnyElement = if is_live_side_wkwebview {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let (rail_more_open, rail_help_open) = {
+                            let rail = self.apple_sidebar.read(cx);
+                            (rail.more_menu_open, rail.help_menu_open)
+                        };
+                        let side_popover_covering = page_menu_open
+                            || self.bot_fusion.side_panel.add_menu_open
+                            || self.bot_fusion.side_panel.more_menu_open
+                            || self.has_browser_visual_occlusion_overlay(cx)
+                            || rail_more_open
+                            || rail_help_open
+                            || self.global_search_modal.is_some()
+                            || self.channel_create_dialog.is_some()
+                            || (maximized
+                                && self.bot_fusion.side_panel.full_view_bot_dock_mode
+                                    == FullViewBotDockMode::ExpandedChat);
+                        let reserve_bottom_composer = maximized
+                            && self.bot_fusion.side_panel.full_view_bot_dock_mode
+                                == FullViewBotDockMode::ComposerBar;
+                        let show_native = !side_popover_covering;
+                        let cached_preview = active_tab.and_then(|t| t.preview.image.clone());
+                        let bw_for_canvas = bw.clone();
+                        div()
+                            .id("openbot-sp-br-wkwebview-host")
+                            .relative()
+                            .flex_1()
+                            .size_full()
+                            .bg(ob.bg_canvas())
+                            .when(reserve_bottom_composer, |el| el.pb(px(76.0)))
+                            .child(
+                                div()
+                                    .relative()
+                                    .size_full()
+                                    .when(side_popover_covering, |host| {
+                                        host.when_some(cached_preview, |h, preview_img| {
+                                            h.child(
+                                                img(preview_img)
+                                                    .w_full()
+                                                    .h_full()
+                                                    .object_fit(ObjectFit::Contain),
+                                            )
+                                        })
+                                    })
+                                    .child(
+                                        canvas(
+                                            |bounds, _, _| bounds,
+                                            move |bounds, _, window, cx| {
+                                                bw_for_canvas.update(cx, |this, wcx| {
+                                                    this.sync_native_wkwebview(
+                                                        window,
+                                                        bounds,
+                                                        show_native,
+                                                        wcx,
+                                                    );
+                                                });
+                                            },
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    ),
+                            )
+                            .into_any_element()
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        div().size_full().bg(ob.bg_canvas()).into_any_element()
+                    }
+                } else if is_cef_active {
                     if let Some(surface) = cef_surface_opt {
                         surface.into_any_element()
                     } else if let Some(surface) = cdp_surface_opt {
@@ -12681,7 +12791,7 @@ impl AppShell {
                             }),
                     );
 
-                    if is_cef_active {
+                    if is_cef_active || is_live_side_wkwebview {
                         menu = menu
                             .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(ob.border_hairline()))
                             .child(

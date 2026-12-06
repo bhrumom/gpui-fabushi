@@ -2892,3 +2892,24 @@ Verified on **2026-12-06** across `PRD/2026-12-06-fabushi-browser-extension-and-
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7/7 PASS** (H1–H7 strict, 129 files, max 799L).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–5 & 6.1–6.6 PASS** (3,441 targets, 194 `inherited/` paths, 1,897 symbols, 0 CAP-01..05 source violations in Gate 6.7).
   - Cross-repo `WIRE_PARITY_OK` verified 1:1 with `fabushi-Extension` v1.0.0 (`18/18` TS/Node tests, WASM smoke PASS, `fabushi-browser-extension-v1.0.0.zip` SHA-256 `fee5bc56d4504c8073a423dbb7b930e807016e2052b424deb2f43d30e89b1cda`).
+
+
+---
+
+## 17. Fabushi v2.4.3 Native macOS WebKit Built-in Browser Verification (Append-Only)
+
+Verified on **2026-12-06** after upgrading the default macOS built-in browser engine (both Fullscreen `BrowserWorkspace` and Chats Right Side Panel Browser) to Apple Native WebKit (`WKWebView`) with full multi-tab, hardware video playback (H.264/HEVC/AAC/MP4/HLS), native file upload/download, OAuth popups preserving `window.opener`, `Cmd+C/V/X/A/Z` editing shortcuts, dark/light `NSAppearance` sync, one-time CEF cookie migration, and `Settings > Browser` engine switching (retaining Chromium CEF 156 as an optional engine):
+
+- **`crates/gpui_telegram_agent` (`cargo test --offline -p gpui_telegram_agent --lib -- native_backend_factory_tests --test-threads=2`, 1 / 1 PASS)**:
+  - `resolve_session_uses_native_backend_factory_when_installed`: confirms `BrowserSessionRegistry::set_native_backend_factory` short-circuits ahead of `BotBrowserOrchestrator` so AI browser tools share real Native WebKit tabs when enabled.
+- **`crates/gpui_telegram_desktop` (`CARGO_BUILD_JOBS=1 cargo test --offline -p gpui_telegram_desktop ...`, 14 / 14 PASS + E2E compile PASS)**:
+  - `--lib` (`browser_engine_preference_tests`, `browser_engine_kind_tests`, `browser_settings_defaults_and_sync_work`): **4 / 4 PASS** (default `"auto"` -> macOS Native WebKit, explicit `"cef"` override, headless fallback, settings sync).
+  - `--test browser_sync_and_paste_tests`: **5 / 5 PASS** (including atomic `sync_visibility_state` transition checks).
+  - `--test desktop_autoupdate_e2e_tests`: **5 / 5 PASS** (including `v2.4.3` version parity).
+  - `--test account_isolation_e2e --no-run`: **PASS** (compiled & linked cleanly).
+- **Release Parity & Guardrails**:
+  - Workspace version synchronized to `2.4.3` across `Cargo.toml`, `Cargo.lock` (28 workspace crates), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json`.
+  - `python3 scripts/clean_build_garbage.py`: PASS.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 Gate 6.7 source violations; macOS `macos-15` compilation & app bundle staging verified in GitHub Actions release pipeline).

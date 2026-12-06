@@ -126,8 +126,9 @@ pub use computer::{
 };
 pub use hermes::browser_session::{
     forward_events_to_mpsc, BrowserAutomationEvent, BrowserAutomationSession, BrowserSessionConfig,
-    BrowserSessionRegistry, OriginAllowAlwaysCallback, OriginApprovalDecision, OriginApprovalGate,
-    PendingOriginApproval, StepGateInfo, TakeoverOutcome,
+    BrowserSessionRegistry, NativeBrowserBackendFactory, OriginAllowAlwaysCallback,
+    OriginApprovalDecision, OriginApprovalGate, PendingOriginApproval, StepGateInfo,
+    TakeoverOutcome,
 };
 pub use hermes::browser_subagent::{
     BrowserSubagentCallContext, BrowserSubagentManager, BrowserSubagentRequest,

@@ -176,11 +176,21 @@ fn default_camera_device() -> String {
 fn default_search_engine() -> String {
     "google".to_string()
 }
+fn default_preferred_browser_engine() -> String {
+    "auto".to_string()
+}
 
 /// Built-in browser behavior, search engine, remote sign-in sharing, engine prefetch,
 /// and AI browser subagent domain-policy preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserPreferences {
+    /// Preferred built-in browser rendering engine:
+    /// - `"auto"` (default): macOS Native WebKit (`WKWebView`, hardware H.264/HEVC/AAC & Passkeys),
+    ///   Windows/Linux standalone CEF 156 Chromium engine.
+    /// - `"wkwebview"`: macOS Native WebKit (`WKWebView`).
+    /// - `"cef"`: standalone CEF 156 Chromium sidecar engine.
+    #[serde(default = "default_preferred_browser_engine")]
+    pub preferred_engine: String,
     /// Open links clicked in Fabushi inside the built-in browser (hold Shift to use system browser).
     #[serde(default = "default_true")]
     pub open_links_in_builtin_browser: bool,
@@ -216,6 +226,7 @@ pub struct BrowserPreferences {
 impl Default for BrowserPreferences {
     fn default() -> Self {
         Self {
+            preferred_engine: default_preferred_browser_engine(),
             open_links_in_builtin_browser: true,
             auto_open_agent_pages: true,
             background_prefetch_engine: true,
@@ -230,6 +241,29 @@ impl Default for BrowserPreferences {
 }
 
 impl BrowserPreferences {
+    /// Resolves the normalized engine identifier for the current platform (`"wkwebview"` or `"cef"`).
+    pub fn resolved_engine_id(&self) -> &'static str {
+        let normalized = self.preferred_engine.trim().to_ascii_lowercase();
+        #[cfg(target_os = "macos")]
+        {
+            if normalized == "cef" || normalized == "chromium" {
+                "cef"
+            } else {
+                "wkwebview"
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = normalized;
+            "cef"
+        }
+    }
+
+    /// Returns `true` when this platform should use macOS native `WKWebView` by preference.
+    pub fn prefers_native_wkwebview(&self) -> bool {
+        self.resolved_engine_id() == "wkwebview"
+    }
+
     /// Builds a normalized [`browser_policy::OriginPolicyConfig`] from persisted preferences.
     pub fn to_origin_policy_config(&self) -> browser_policy::OriginPolicyConfig {
         let mut allowlist = Vec::with_capacity(self.agent_allowed_origins.len());
@@ -573,3 +607,38 @@ impl AppPreferences {
         local_storage.sync()
     }
 }
+
+#[cfg(test)]
+mod browser_engine_preference_tests {
+    use super::BrowserPreferences;
+
+    #[test]
+    fn preferred_engine_defaults_to_auto_and_deserializes_missing_field() {
+        let def = BrowserPreferences::default();
+        assert_eq!(def.preferred_engine, "auto");
+
+        let legacy_json = r#"{"open_links_in_builtin_browser":true,"default_search_engine":"google"}"#;
+        let parsed: BrowserPreferences = serde_json::from_str(legacy_json).expect("legacy json");
+        assert_eq!(parsed.preferred_engine, "auto");
+        if cfg!(target_os = "macos") {
+            assert_eq!(parsed.resolved_engine_id(), "wkwebview");
+            assert!(parsed.prefers_native_wkwebview());
+        } else {
+            assert_eq!(parsed.resolved_engine_id(), "cef");
+            assert!(!parsed.prefers_native_wkwebview());
+        }
+    }
+
+    #[test]
+    fn preferred_engine_respects_explicit_cef_override() {
+        let mut prefs = BrowserPreferences::default();
+        prefs.preferred_engine = "cef".to_string();
+        assert_eq!(prefs.resolved_engine_id(), "cef");
+        assert!(!prefs.prefers_native_wkwebview());
+
+        prefs.preferred_engine = "chromium".to_string();
+        assert_eq!(prefs.resolved_engine_id(), "cef");
+        assert!(!prefs.prefers_native_wkwebview());
+    }
+}
+

@@ -362,6 +362,7 @@ impl AppShell {
         };
         sb_occluded
             || self.main_menu_drawer.read(cx).is_open
+            || self.downloads_manager.read(cx).is_open
             || self.modal_container.read(cx).is_modal_active()
             || self.is_publish_review_modal_active(cx)
             || self.overlays.is_passcode_locked

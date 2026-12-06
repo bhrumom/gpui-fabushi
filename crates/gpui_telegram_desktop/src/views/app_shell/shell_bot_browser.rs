@@ -200,6 +200,10 @@ pub struct ShellBotBrowserState {
     pub allow_always_listener_generation: u64,
     /// Local Chrome Extension loopback bridge, hub, and Number-Matching sign-in linkage.
     pub extension_bridge: super::shell_extension_bridge::ShellExtensionBridgeState,
+    /// Cached macOS window `NSView` address for attaching native `WKWebView` bot tabs on demand.
+    pub macos_host_ns_view: Option<usize>,
+    /// Generation guard for the macOS `NativeBrowserBackendFactory` main-thread listener.
+    pub native_wkwebview_factory_generation: u64,
 }
 
 impl Default for ShellBotBrowserState {
@@ -265,6 +269,8 @@ impl ShellBotBrowserState {
             allow_always_listener_generation: 0,
             extension_bridge:
                 super::shell_extension_bridge::ShellExtensionBridgeState::new(),
+            macos_host_ns_view: None,
+            native_wkwebview_factory_generation: 0,
         }
     }
 
@@ -277,6 +283,8 @@ impl ShellBotBrowserState {
             host.shutdown();
         }
         self.browser_registry = Arc::new(BrowserSessionRegistry::new());
+        self.native_wkwebview_factory_generation =
+            self.native_wkwebview_factory_generation.wrapping_add(1);
         self.local_fabushi = None;
         *self.shared_local_fabushi.write() = None;
         if let Ok(mut reg) = self.shared_mcp_registry.write() {
@@ -1537,6 +1545,103 @@ impl AppShell {
         }
         self.spawn_bot_browser_event_listener(orchestrator, listener_gen, cx);
         self.spawn_bot_browser_registry_listener(listener_gen, cx);
+        self.sync_native_browser_backend_factory(cx);
+    }
+
+    /// Synchronizes the macOS native `WKWebView` backend factory on `BrowserSessionRegistry` so
+    /// AI browser tools share real Native WebKit tabs when Native WebKit is preferred, or cleanly
+    /// fall back to `BotBrowserOrchestrator` (CEF / Chrome CDP) when Chromium CEF is selected.
+    pub fn sync_native_browser_backend_factory(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            if self.preferences.browser.prefers_native_wkwebview()
+                && !BrowserWorkspace::is_headless_or_offline_env()
+            {
+                if self.bot_browser.browser_registry.has_native_backend_factory() {
+                    return;
+                }
+                let (req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel::<(
+                    String,
+                    tokio::sync::oneshot::Sender<
+                        Result<Arc<dyn bot_browser::BrowserSessionBackend>, String>,
+                    >,
+                )>();
+                self.bot_browser.native_wkwebview_factory_generation =
+                    self.bot_browser.native_wkwebview_factory_generation.wrapping_add(1);
+                let expected_gen = self.bot_browser.native_wkwebview_factory_generation;
+                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                    while let Some((session_id, reply_tx)) = req_rx.recv().await {
+                        let res = weak.update(app, |shell, cx| {
+                            if shell.bot_browser.native_wkwebview_factory_generation
+                                != expected_gen
+                            {
+                                return Err("stale macOS Native WebKit factory".to_string());
+                            }
+                            let bw = shell.ensure_browser_workspace_background(cx);
+                            bw.update(cx, |w, wcx| {
+                                w.ensure_wkwebview_tab_for_bot_session(&session_id, wcx)
+                            })
+                        });
+                        match res {
+                            Ok(inner) => {
+                                let _ = reply_tx.send(inner);
+                            }
+                            Err(_) => {
+                                let _ = reply_tx
+                                    .send(Err("AppShell dropped while creating WKWebView tab".to_string()));
+                                break;
+                            }
+                        }
+                    }
+                })
+                .detach();
+                let factory: gpui_telegram_agent::NativeBrowserBackendFactory =
+                    Arc::new(
+                        move |session_id: String,
+                              _origin_hint: Option<bot_browser::NormalizedOrigin>| {
+                            let req_tx = req_tx.clone();
+                            Box::pin(async move {
+                                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                                req_tx.send((session_id, reply_tx)).map_err(|_| {
+                                    bot_browser::BotBrowserError::Unsupported(
+                                        "macOS Native WebKit factory closed".to_string(),
+                                    )
+                                })?;
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(5),
+                                    reply_rx,
+                                )
+                                .await
+                                {
+                                    Ok(Ok(Ok(backend))) => Ok(backend),
+                                    Ok(Ok(Err(err))) => {
+                                        Err(bot_browser::BotBrowserError::Unsupported(err))
+                                    }
+                                    Ok(Err(_)) => Err(bot_browser::BotBrowserError::Unsupported(
+                                        "macOS Native WebKit tab creation cancelled".to_string(),
+                                    )),
+                                    Err(_) => Err(bot_browser::BotBrowserError::Unsupported(
+                                        "macOS Native WebKit tab creation timed out".to_string(),
+                                    )),
+                                }
+                            })
+                        },
+                    );
+                self.bot_browser
+                    .browser_registry
+                    .set_native_backend_factory(Some(factory));
+            } else {
+                self.bot_browser.native_wkwebview_factory_generation =
+                    self.bot_browser.native_wkwebview_factory_generation.wrapping_add(1);
+                self.bot_browser
+                    .browser_registry
+                    .set_native_backend_factory(None);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = cx;
+        }
     }
 
     /// Attaches an in-process `FabushiBotHost`, immediately wiring the active `BotBrowserOrchestrator`
@@ -8150,9 +8255,10 @@ impl AppShell {
                 } else {
                     bw.update(cx, |w, wcx| {
                         if !w.activate_tab(sid, wcx) {
-                            if !(w.active_engine
-                                == crate::views::browser::BrowserEngineKind::CefEngine
-                                && w.cef_host().is_installed())
+                            if w.active_engine != crate::views::browser::BrowserEngineKind::WkWebView
+                                && !(w.active_engine
+                                    == crate::views::browser::BrowserEngineKind::CefEngine
+                                    && w.cef_host().is_installed())
                             {
                                 w.ensure_cdp_backend_ready(wcx);
                             }
@@ -8165,8 +8271,9 @@ impl AppShell {
             }
         } else {
             bw.update(cx, |w, wcx| {
-                if !(w.active_engine == crate::views::browser::BrowserEngineKind::CefEngine
-                    && w.cef_host().is_installed())
+                if w.active_engine != crate::views::browser::BrowserEngineKind::WkWebView
+                    && !(w.active_engine == crate::views::browser::BrowserEngineKind::CefEngine
+                        && w.cef_host().is_installed())
                 {
                     w.ensure_cdp_backend_ready(wcx);
                 }
@@ -10175,6 +10282,7 @@ impl AppShell {
         let lang = self.active_lang_id().to_string();
         let shared_fabushi = Arc::clone(&self.bot_browser.shared_local_fabushi);
         let cef_host = self.ensure_cef_host();
+        let cached_ns_view = self.bot_browser.macos_host_ns_view;
         let cfg = BrowserWorkspaceConfig {
             data_dir,
             account_scope_slug: self.active_account_scope_slug(),
@@ -10187,9 +10295,11 @@ impl AppShell {
             tokio_handle: Some(self.client.runtime().handle().clone()),
             palette: pal,
             language_id: lang,
+            preferred_engine: self.preferences.browser.preferred_engine.clone(),
         };
         let created = cx.new(|wcx| {
             let mut w = BrowserWorkspace::new(cfg, wcx);
+            w.set_host_ns_view_addr(cached_ns_view);
             w.set_shared_local_fabushi(shared_fabushi);
             w.set_workspace_visible(false, wcx);
             w.set_occluded(true, wcx);
@@ -10225,6 +10335,7 @@ impl AppShell {
         })
         .detach();
         self.browser_workspace = Some(created.clone());
+        self.sync_native_browser_backend_factory(cx);
         self.sync_browser_dock_context(cx);
         self.sync_side_browser_pane_from_workspace(cx);
         created
@@ -10536,7 +10647,8 @@ impl AppShell {
         host.set_share_sign_ins(self.preferences.browser.share_signins_with_remote);
         host.set_color_scheme(self.theme_state.palette.openbot_palette().scheme.is_dark());
 
-        if self.preferences.browser.background_prefetch_engine
+        if !self.preferences.browser.prefers_native_wkwebview()
+            && self.preferences.browser.background_prefetch_engine
             && !BrowserWorkspace::is_headless_or_offline_env()
         {
             let handle = self.client.runtime().handle().clone();
@@ -10711,7 +10823,9 @@ impl AppShell {
         let is_zh = self.active_lang_id().starts_with("zh");
         match ev {
             SettingsBrowserEvent::UpdatePrefs(prefs) => {
+                let prev_engine = self.preferences.browser.resolved_engine_id();
                 let next = prefs.clone();
+                let next_engine = next.resolved_engine_id();
                 self.update_preferences(cx, |p| {
                     p.browser = next.clone();
                 });
@@ -10720,6 +10834,24 @@ impl AppShell {
                     &next.default_search_engine,
                 ));
                 host.set_share_sign_ins(next.share_signins_with_remote);
+                if prev_engine != next_engine {
+                    self.sync_native_browser_backend_factory(cx);
+                    if let Some(ref bw) = self.browser_workspace {
+                        if next.prefers_native_wkwebview() {
+                            bw.update(cx, |w, wcx| {
+                                w.switch_to_native_wkwebview_with_cookies(None, wcx);
+                            });
+                        } else {
+                            bw.update(cx, |w, wcx| {
+                                w.set_engine_kind(
+                                    crate::views::browser::BrowserEngineKind::CefEngine,
+                                    wcx,
+                                );
+                            });
+                        }
+                    }
+                    self.sync_side_browser_pane_from_workspace(cx);
+                }
                 self.sync_browser_subagent_preferences_to_active_host();
                 self.sync_desktop_origin_policy_to_extension();
                 self.sync_browser_settings_view(cx);
@@ -10871,6 +11003,23 @@ impl AppShell {
                     prompt: None,
                 });
                 let host = self.ensure_cef_host();
+                let prefers_wk = self.preferences.browser.prefers_native_wkwebview();
+                #[cfg(target_os = "macos")]
+                let wk_backend_opt: Option<Arc<dyn bot_browser::BrowserSessionBackend>> =
+                    if prefers_wk {
+                        let bw = self.ensure_browser_workspace_background(cx);
+                        let active_key = bw.read(cx).active_wkwebview_tab_key();
+                        bw.update(cx, |w, wcx| {
+                            w.ensure_wkwebview_tab_for_bot_session(&active_key, wcx).ok()
+                        })
+                    } else {
+                        None
+                    };
+                #[cfg(not(target_os = "macos"))]
+                let wk_backend_opt: Option<Arc<dyn bot_browser::BrowserSessionBackend>> = {
+                    let _ = prefers_wk;
+                    None
+                };
                 let tokio_handle = self.client.runtime().handle().clone();
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     let Ok(Ok(Some(paths))) = rx.await else {
@@ -10900,7 +11049,17 @@ impl AppShell {
                                 Err("no valid cookies found in file".to_string())
                             }
                             Ok(cookies) => {
-                                if !host.is_connected() && host.is_installed() {
+                                let mut wk_imported: Option<usize> = None;
+                                if let Some(ref wk_backend) = wk_backend_opt {
+                                    let converted: Vec<bot_browser::BrowserCookie> = cookies
+                                        .iter()
+                                        .map(BrowserWorkspace::wire_cookie_to_browser_cookie)
+                                        .collect();
+                                    if let Ok(n) = wk_backend.import_cookies(&converted).await {
+                                        wk_imported = Some(n);
+                                    }
+                                }
+                                if !prefers_wk && !host.is_connected() && host.is_installed() {
                                     let host_conn = Arc::clone(&host);
                                     let _ = tokio::task::spawn_blocking(move || {
                                         host_conn.ensure_connected()
@@ -10908,7 +11067,14 @@ impl AppShell {
                                     .await;
                                 }
                                 if host.is_connected() {
-                                    host.import_profile_cookies_async(cookies).await
+                                    let cef_res =
+                                        host.import_profile_cookies_async(cookies).await;
+                                    match (wk_imported, cef_res) {
+                                        (Some(n), _) => Ok(n as u32),
+                                        (None, res) => res,
+                                    }
+                                } else if let Some(n) = wk_imported {
+                                    Ok(n as u32)
                                 } else {
                                     Err("browser engine is not installed or running yet"
                                         .to_string())

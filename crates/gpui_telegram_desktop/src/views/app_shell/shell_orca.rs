@@ -226,7 +226,14 @@ impl AppShell {
             BrowserWorkspaceEvent::SwitchToNativeWkWebView { url: _ } => {
                 #[cfg(target_os = "macos")]
                 {
-                    self.open_browser_workspace(cx);
+                    let in_side_panel = self.active_panel == ActiveWorkspacePanel::Chats
+                        && self.is_side_panel_browser_visible();
+                    if !in_side_panel && self.active_panel != ActiveWorkspacePanel::Browser {
+                        self.open_browser_workspace(cx);
+                    } else {
+                        self.sync_side_browser_pane_from_workspace(cx);
+                        cx.notify();
+                    }
                 }
             }
             BrowserWorkspaceEvent::OpenDownloadsManager => {

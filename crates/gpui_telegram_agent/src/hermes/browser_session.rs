@@ -2094,13 +2094,31 @@ pub struct MergedBrowserTabEntry {
     pub device_id: Option<String>,
 }
 
+/// Async factory invoked by [`BrowserSessionRegistry::resolve_session`] to lazily attach a
+/// platform-native browser tab (e.g. macOS `WKWebView` with hardware H.264/HEVC/AAC & shared
+/// persistent cookies) before falling back to the standalone CEF / headless Chrome orchestrator.
+pub type NativeBrowserBackendFactory = Arc<
+    dyn Fn(
+            String,
+            Option<NormalizedOrigin>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Arc<dyn BrowserSessionBackend>, BotBrowserError>,
+                    > + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
 /// Shared registry mapping `session_id`s to active `BrowserAutomationSession`s.
 /// Supports registered in-app `Arc<dyn BrowserSessionBackend>` tabs (zero duplicate tab
-/// spawning), lazy built-in CEF / CDP session creation via `BotBrowserOrchestrator`, and
+/// spawning), lazy built-in native WebKit / CEF / CDP session creation, and
 /// requester-isolated Chrome extension tabs routed through `ExtensionHub` + `ExtensionBridgeBackend`.
 pub struct BrowserSessionRegistry {
     sessions: SyncRwLock<HashMap<String, Arc<BrowserAutomationSession>>>,
     orchestrator: Arc<SyncRwLock<Option<Arc<BotBrowserOrchestrator>>>>,
+    native_backend_factory: SyncRwLock<Option<NativeBrowserBackendFactory>>,
     extension_hub: SyncRwLock<Option<Arc<ExtensionHub>>>,
     default_extension_member_id: SyncRwLock<Option<String>>,
     active_session_id: SyncRwLock<Option<String>>,
@@ -2129,6 +2147,7 @@ impl BrowserSessionRegistry {
         Self {
             sessions: SyncRwLock::new(HashMap::new()),
             orchestrator: Arc::new(SyncRwLock::new(None)),
+            native_backend_factory: SyncRwLock::new(None),
             extension_hub: SyncRwLock::new(None),
             default_extension_member_id: SyncRwLock::new(None),
             active_session_id: SyncRwLock::new(None),
@@ -2139,6 +2158,14 @@ impl BrowserSessionRegistry {
             safety_policy: SyncRwLock::new(default_browser_safety_policy()),
             event_tx,
         }
+    }
+
+    pub fn set_native_backend_factory(&self, factory: Option<NativeBrowserBackendFactory>) {
+        *self.native_backend_factory.write() = factory;
+    }
+
+    pub fn has_native_backend_factory(&self) -> bool {
+        self.native_backend_factory.read().is_some()
     }
 
     pub fn set_extension_hub(&self, hub: Arc<ExtensionHub>) {
@@ -2475,6 +2502,29 @@ impl BrowserSessionRegistry {
             if let Some(active_id) = self.active_session_id() {
                 if let Some(active_sess) = self.get_session(&active_id) {
                     return Ok(active_sess);
+                }
+            }
+        }
+
+        // Prefer a registered platform-native backend factory (e.g. macOS Native WebKit / WKWebView)
+        // when configured, so agent sessions inherit the exact same persistent profile & hardware
+        // video codecs without silently switching back to minimal CEF.
+        let native_factory = self.native_backend_factory.read().clone();
+        if let Some(factory) = native_factory {
+            match factory(target_id.to_string(), origin_hint.cloned()).await {
+                Ok(backend) => {
+                    let session = self.register_backend(target_id.to_string(), backend);
+                    if self.active_session_id().is_none() {
+                        self.set_active_session_id(Some(target_id.to_string()));
+                    }
+                    return Ok(session);
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        session_id = target_id,
+                        error = %err,
+                        "native browser backend factory unavailable; falling back to orchestrator"
+                    );
                 }
             }
         }
@@ -2990,3 +3040,146 @@ fn infer_target_domains_from_trace(trace: &BrowserActionTrace) -> Vec<String> {
     }
     domains
 }
+
+#[cfg(test)]
+mod native_backend_factory_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use bot_browser::{
+        ActionOutcome, BotBrowserError, BrowserBackendKind, BrowserCookie, BrowserSnapshot,
+        KeyInputEvent, NavigationResult, PointerInputEvent, SemanticLocator,
+    };
+
+    struct StubNativeWkBackend;
+
+    impl StubNativeWkBackend {
+        fn ok_outcome(op: &str) -> ActionOutcome {
+            ActionOutcome {
+                ok: true,
+                operation: op.to_string(),
+                duration_ms: 1,
+                matched_strategy: None,
+                matched_selector: None,
+                x: None,
+                y: None,
+                extracted_text: None,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl BrowserSessionBackend for StubNativeWkBackend {
+        fn backend_kind(&self) -> BrowserBackendKind {
+            BrowserBackendKind::WkWebView
+        }
+        async fn navigate(&self, url: &str) -> Result<NavigationResult, BotBrowserError> {
+            Ok(NavigationResult {
+                url: url.to_string(),
+                origin: url.to_string(),
+                title: "Native".to_string(),
+                duration_ms: 1,
+                backend: BrowserBackendKind::WkWebView,
+            })
+        }
+        async fn go_back(&self) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+        async fn go_forward(&self) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+        async fn reload(&self) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+        async fn current_url(&self) -> Result<String, BotBrowserError> {
+            Ok("https://x.com".to_string())
+        }
+        async fn page_title(&self) -> Result<String, BotBrowserError> {
+            Ok("X".to_string())
+        }
+        async fn snapshot_dom(&self) -> Result<BrowserSnapshot, BotBrowserError> {
+            Ok(BrowserSnapshot::default())
+        }
+        async fn eval_js(&self, _script: &str) -> Result<serde_json::Value, BotBrowserError> {
+            Ok(serde_json::Value::Null)
+        }
+        async fn click_locator(
+            &self,
+            _locator: &SemanticLocator,
+        ) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(Self::ok_outcome("click"))
+        }
+        async fn fill_locator(
+            &self,
+            _locator: &SemanticLocator,
+            _value: &str,
+            _is_secret: bool,
+        ) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(Self::ok_outcome("fill"))
+        }
+        async fn press_key(&self, _key: &str) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(Self::ok_outcome("press_key"))
+        }
+        async fn scroll(&self, _dx: f64, _dy: f64) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(Self::ok_outcome("scroll"))
+        }
+        async fn wait_for_locator(
+            &self,
+            _locator: &SemanticLocator,
+            _timeout_ms: u64,
+        ) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(Self::ok_outcome("wait"))
+        }
+        async fn capture_screenshot(&self) -> Result<Vec<u8>, BotBrowserError> {
+            Ok(Vec::new())
+        }
+        async fn export_cookies(
+            &self,
+            _domain_filter: Option<&str>,
+        ) -> Result<Vec<BrowserCookie>, BotBrowserError> {
+            Ok(Vec::new())
+        }
+        async fn import_cookies(
+            &self,
+            _cookies: &[BrowserCookie],
+        ) -> Result<usize, BotBrowserError> {
+            Ok(0)
+        }
+        async fn dispatch_pointer_event(
+            &self,
+            _event: PointerInputEvent,
+        ) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+        async fn dispatch_key_event(&self, _event: KeyInputEvent) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+        async fn close(&self) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_session_uses_native_backend_factory_when_installed() {
+        let reg = BrowserSessionRegistry::new();
+        assert!(!reg.has_native_backend_factory());
+
+        let factory: NativeBrowserBackendFactory = Arc::new(|_sid: String, _origin| {
+            Box::pin(async move {
+                Ok(Arc::new(StubNativeWkBackend) as Arc<dyn BrowserSessionBackend>)
+            })
+        });
+        reg.set_native_backend_factory(Some(factory));
+        assert!(reg.has_native_backend_factory());
+
+        let sess = reg
+            .resolve_session(Some("bot_wk_tab_1"), "bot_wk_tab_1", None, None, None)
+            .await
+            .expect("native factory resolves session");
+        assert_eq!(sess.backend().backend_kind(), BrowserBackendKind::WkWebView);
+        assert!(reg.get_session("bot_wk_tab_1").is_some());
+
+        reg.set_native_backend_factory(None);
+        assert!(!reg.has_native_backend_factory());
+    }
+}
+

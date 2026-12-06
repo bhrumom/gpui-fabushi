@@ -9,6 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_void, CStr};
 use std::future::Future;
 use std::os::raw::c_char;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -102,12 +103,17 @@ const SCRIPT_HANDLER_NAME: &str = "telegramWebviewProxy";
 const RECORDER_HANDLER_NAME: &str = "gpuiBrowserRecorder";
 const BRIDGE_IVAR_NAME: &str = "bridgeState";
 const SHARED_IVAR_NAME: &str = "sharedState";
+const DOWNLOAD_IVAR_NAME: &str = "downloadState";
+const POPUP_IVAR_NAME: &str = "popupWindowId";
+const DESKTOP_SAFARI_UA_APP_NAME: &str = "Version/18.3 Safari/605.1.15";
 const MAX_RECENT_STEP_METRICS: usize = 256;
 const DEFAULT_NAV_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_OP_TIMEOUT: Duration = Duration::from_secs(15);
 const BLOCK_HAS_COPY_DISPOSE: i32 = 1 << 25;
 
 static NEXT_WEBVIEW_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_DOWNLOAD_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_POPUP_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
 static KVO_CONTEXT_TAG: u8 = 0;
 
 pub const TELEGRAM_WEBVIEW_PROXY_BOOT_JS: &str = r#"
@@ -864,6 +870,8 @@ pub struct WkWebViewConfig {
     pub enable_dom_recorder: bool,
     pub load_popups_in_same_tab: bool,
     pub allow_file_urls: bool,
+    pub is_dark_mode: bool,
+    pub downloads_dir: Option<PathBuf>,
 }
 
 impl WkWebViewConfig {
@@ -875,6 +883,8 @@ impl WkWebViewConfig {
             enable_dom_recorder: false,
             load_popups_in_same_tab: false,
             allow_file_urls: false,
+            is_dark_mode: true,
+            downloads_dir: None,
         }
     }
 
@@ -892,6 +902,8 @@ impl WkWebViewConfig {
             enable_dom_recorder: false,
             load_popups_in_same_tab: false,
             allow_file_urls: false,
+            is_dark_mode: true,
+            downloads_dir: None,
         }
     }
 
@@ -906,9 +918,21 @@ impl WkWebViewConfig {
             ephemeral: false,
             inject_telegram_proxy: false,
             enable_dom_recorder: true,
-            load_popups_in_same_tab: true,
+            load_popups_in_same_tab: false,
             allow_file_urls: false,
+            is_dark_mode: true,
+            downloads_dir: None,
         }
+    }
+
+    pub fn with_dark_mode(mut self, is_dark: bool) -> Self {
+        self.is_dark_mode = is_dark;
+        self
+    }
+
+    pub fn with_downloads_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.downloads_dir = dir;
+        self
     }
 }
 
@@ -953,6 +977,19 @@ pub enum WkWebViewEvent {
     },
     PopupRequested {
         url: String,
+    },
+    OpenInNewTab {
+        url: String,
+    },
+    DownloadUpdated {
+        id: String,
+        name: String,
+        path: String,
+        source_url: Option<String>,
+        mime: String,
+        bytes: u64,
+        completed: bool,
+        failed_error: Option<String>,
     },
     RecordedDomAction(RecordedDomEvent),
     BecameFirstResponder,
@@ -1257,6 +1294,7 @@ pub struct SharedWebViewState {
     pub allow_first_responder: AtomicBool,
     pub ignore_hit_test: AtomicBool,
     pub became_first_responder: AtomicBool,
+    pub downloads_dir: RwLock<Option<PathBuf>>,
     pub event_queue: Arc<Mutex<VecDeque<WkWebViewEvent>>>,
     pub wakeup_tx: UnboundedSender<()>,
 }
@@ -1280,6 +1318,7 @@ impl SharedWebViewState {
             allow_first_responder: AtomicBool::new(false),
             ignore_hit_test: AtomicBool::new(true),
             became_first_responder: AtomicBool::new(false),
+            downloads_dir: RwLock::new(config.downloads_dir.clone()),
             event_queue: Arc::new(Mutex::new(VecDeque::new())),
             wakeup_tx,
         }
@@ -1315,8 +1354,23 @@ struct MainThreadWebViewHandles {
     kvo_observer: *mut Object,
 }
 
+struct ActiveWkDownload {
+    download: *mut Object,
+    delegate: *mut Object,
+}
+
+struct ActivePopupWindow {
+    window: *mut Object,
+    webview: *mut Object,
+    delegate: *mut Object,
+}
+
 thread_local! {
     static WEBVIEW_REGISTRY: RefCell<HashMap<u64, MainThreadWebViewHandles>> =
+        RefCell::new(HashMap::new());
+    static ACTIVE_WK_DOWNLOADS: RefCell<HashMap<u64, ActiveWkDownload>> =
+        RefCell::new(HashMap::new());
+    static ACTIVE_POPUP_WINDOWS: RefCell<HashMap<u64, ActivePopupWindow>> =
         RefCell::new(HashMap::new());
 }
 
@@ -1950,6 +2004,80 @@ extern "C" fn gpui_wkwebview_mouse_down(this: &Object, _cmd: Sel, event: *mut Ob
     }
 }
 
+extern "C" fn gpui_wkwebview_perform_key_equivalent(
+    this: &Object,
+    _cmd: Sel,
+    event: *mut Object,
+) -> BOOL {
+    unsafe {
+        let allow_fr = get_shared_from_ivar(this)
+            .map(|s| s.allow_first_responder.load(Ordering::Acquire))
+            .unwrap_or(false);
+        if allow_fr && !event.is_null() {
+            let win: *mut Object = msg_send![this, window];
+            let owns_fr = if !win.is_null() {
+                let fr: *mut Object = msg_send![win, firstResponder];
+                let this_ptr = this as *const Object as *mut Object;
+                if fr == this_ptr {
+                    true
+                } else if !fr.is_null() {
+                    let is_view: BOOL = msg_send![fr, isKindOfClass: class!(NSView)];
+                    if is_view != NO {
+                        let is_desc: BOOL = msg_send![fr, isDescendantOf: this_ptr];
+                        is_desc != NO
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if owns_fr {
+                let flags: usize = msg_send![event, modifierFlags];
+                let has_cmd = (flags & (1usize << 20)) != 0;
+                let has_ctrl = (flags & (1usize << 18)) != 0;
+                let has_opt = (flags & (1usize << 19)) != 0;
+                let has_shift = (flags & (1usize << 17)) != 0;
+                if has_cmd && !has_ctrl && !has_opt {
+                    let chars_ns: *mut Object = msg_send![event, charactersIgnoringModifiers];
+                    let key = nsstring_to_rust(chars_ns).to_ascii_lowercase();
+                    let action_opt = match (key.as_str(), has_shift) {
+                        ("c", false) => Some(sel!(copy:)),
+                        ("v", false) => Some(sel!(paste:)),
+                        ("x", false) => Some(sel!(cut:)),
+                        ("a", false) => Some(sel!(selectAll:)),
+                        ("z", false) => Some(sel!(undo:)),
+                        ("z", true) => Some(sel!(redo:)),
+                        _ => None,
+                    };
+                    if let Some(action) = action_opt {
+                        let app: *mut Object =
+                            msg_send![class!(NSApplication), sharedApplication];
+                        if !app.is_null() {
+                            let sent: BOOL = msg_send![
+                                app,
+                                sendAction: action
+                                to: ptr::null_mut::<Object>()
+                                from: this as *const Object as *mut Object
+                            ];
+                            if sent != NO {
+                                return YES;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(wk_cls) = Class::get("WKWebView") {
+            msg_send![super(this, wk_cls), performKeyEquivalent: event]
+        } else {
+            NO
+        }
+    }
+}
+
 extern "C" fn gpui_wkwebview_dealloc(this: &mut Object, _cmd: Sel) {
     unsafe {
         let ptr: *mut c_void = *this.get_ivar(SHARED_IVAR_NAME);
@@ -1994,6 +2122,11 @@ fn get_or_register_wkwebview_class() -> Option<&'static Class> {
                 gpui_wkwebview_mouse_down as extern "C" fn(&Object, Sel, *mut Object),
             );
             decl.add_method(
+                sel!(performKeyEquivalent:),
+                gpui_wkwebview_perform_key_equivalent
+                    as extern "C" fn(&Object, Sel, *mut Object) -> BOOL,
+            );
+            decl.add_method(
                 sel!(dealloc),
                 gpui_wkwebview_dealloc as extern "C" fn(&mut Object, Sel),
             );
@@ -2001,6 +2134,319 @@ fn get_or_register_wkwebview_class() -> Option<&'static Class> {
         decl.register();
     });
     Class::get("GPUIWKWebView")
+}
+
+fn sanitize_wk_download_filename(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("download")
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '\0') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.');
+    if trimmed.is_empty() {
+        "download".to_string()
+    } else {
+        trimmed.chars().take(180).collect()
+    }
+}
+
+fn resolve_unique_wk_download_path(base_dir: &PathBuf, suggested: &str) -> (String, PathBuf) {
+    let safe_name = sanitize_wk_download_filename(suggested);
+    let _ = std::fs::create_dir_all(base_dir);
+    let initial = base_dir.join(&safe_name);
+    if !initial.exists() {
+        return (safe_name, initial);
+    }
+    let (stem, ext) = match safe_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s.to_string(), Some(e.to_string())),
+        _ => (safe_name.clone(), None),
+    };
+    for idx in 1..1000u32 {
+        let candidate_name = match &ext {
+            Some(e) => format!("{stem} ({idx}).{e}"),
+            None => format!("{stem} ({idx})"),
+        };
+        let candidate_path = base_dir.join(&candidate_name);
+        if !candidate_path.exists() {
+            return (candidate_name, candidate_path);
+        }
+    }
+    let ts = Utc::now().timestamp_millis();
+    let fallback_name = match &ext {
+        Some(e) => format!("{stem}-{ts}.{e}"),
+        None => format!("{stem}-{ts}"),
+    };
+    let fallback_path = base_dir.join(&fallback_name);
+    (fallback_name, fallback_path)
+}
+
+struct DownloadDelegateState {
+    download_id_num: u64,
+    download_id: String,
+    shared: Arc<SharedWebViewState>,
+    name: RwLock<String>,
+    path: RwLock<String>,
+    source_url: RwLock<Option<String>>,
+    mime: RwLock<String>,
+}
+
+unsafe fn get_download_state_from_ivar<'a>(this: &Object) -> Option<&'a DownloadDelegateState> {
+    unsafe {
+        let ptr: *mut c_void = *this.get_ivar(DOWNLOAD_IVAR_NAME);
+        if ptr.is_null() {
+            None
+        } else {
+            Some(&*(ptr as *const DownloadDelegateState))
+        }
+    }
+}
+
+fn release_active_wk_download(download_id_num: u64) {
+    let removed = ACTIVE_WK_DOWNLOADS.with(|map| map.borrow_mut().remove(&download_id_num));
+    if let Some(entry) = removed {
+        unsafe {
+            if !entry.download.is_null() {
+                let _: () = msg_send![entry.download, setDelegate: ptr::null_mut::<Object>()];
+                let _: () = msg_send![entry.download, release];
+            }
+            if !entry.delegate.is_null() {
+                let _: () = msg_send![entry.delegate, release];
+            }
+        }
+    }
+}
+
+extern "C" fn dl_decide_destination(
+    this: &Object,
+    _cmd: Sel,
+    _download: *mut Object,
+    response: *mut Object,
+    suggested_filename: *mut Object,
+    completion_handler: *mut c_void,
+) {
+    unsafe {
+        let mut dest_url: *mut Object = ptr::null_mut();
+        if let Some(st) = get_download_state_from_ivar(this) {
+            let suggested = nsstring_to_rust(suggested_filename);
+            let source_url = if !response.is_null() {
+                let ns_url: *mut Object = msg_send![response, URL];
+                let u = nsurl_to_rust(ns_url);
+                (!u.trim().is_empty()).then_some(u)
+            } else {
+                None
+            };
+            let mime = if !response.is_null() {
+                let ns_mime: *mut Object = msg_send![response, MIMEType];
+                let m = nsstring_to_rust(ns_mime);
+                if m.trim().is_empty() {
+                    "application/octet-stream".to_string()
+                } else {
+                    m
+                }
+            } else {
+                "application/octet-stream".to_string()
+            };
+            let dl_dir = st
+                .shared
+                .downloads_dir
+                .read()
+                .clone()
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Downloads")))
+                .unwrap_or_else(std::env::temp_dir);
+            let (final_name, final_path) = resolve_unique_wk_download_path(&dl_dir, &suggested);
+            let path_str = final_path.to_string_lossy().to_string();
+            *st.name.write() = final_name.clone();
+            *st.path.write() = path_str.clone();
+            *st.source_url.write() = source_url.clone();
+            *st.mime.write() = mime.clone();
+
+            let ns_path = alloc_nsstring(&path_str);
+            dest_url = msg_send![class!(NSURL), fileURLWithPath: ns_path];
+            let _: () = msg_send![ns_path, release];
+
+            if st.shared.alive.load(Ordering::Acquire) {
+                st.shared.push_event(WkWebViewEvent::DownloadUpdated {
+                    id: st.download_id.clone(),
+                    name: final_name,
+                    path: path_str,
+                    source_url,
+                    mime,
+                    bytes: 0,
+                    completed: false,
+                    failed_error: None,
+                });
+            }
+        }
+        if !completion_handler.is_null() {
+            let blk = completion_handler as *mut ObjcBlockLayout;
+            let f: unsafe extern "C" fn(*mut ObjcBlockLayout, *mut Object) =
+                std::mem::transmute((*blk).invoke);
+            f(blk, dest_url);
+        }
+    }
+}
+
+extern "C" fn dl_did_finish(this: &Object, _cmd: Sel, _download: *mut Object) {
+    let mut id_to_release = None;
+    unsafe {
+        if let Some(st) = get_download_state_from_ivar(this) {
+            id_to_release = Some(st.download_id_num);
+            let path_str = st.path.read().clone();
+            let bytes = std::fs::metadata(&path_str).map(|m| m.len()).unwrap_or(0);
+            if st.shared.alive.load(Ordering::Acquire) {
+                st.shared.push_event(WkWebViewEvent::DownloadUpdated {
+                    id: st.download_id.clone(),
+                    name: st.name.read().clone(),
+                    path: path_str,
+                    source_url: st.source_url.read().clone(),
+                    mime: st.mime.read().clone(),
+                    bytes,
+                    completed: true,
+                    failed_error: None,
+                });
+            }
+        }
+    }
+    if let Some(id_num) = id_to_release {
+        release_active_wk_download(id_num);
+    }
+}
+
+extern "C" fn dl_did_fail(
+    this: &Object,
+    _cmd: Sel,
+    _download: *mut Object,
+    error: *mut Object,
+    _resume_data: *mut Object,
+) {
+    let mut id_to_release = None;
+    unsafe {
+        if let Some(st) = get_download_state_from_ivar(this) {
+            id_to_release = Some(st.download_id_num);
+            let err_msg = nserror_to_string(error);
+            if st.shared.alive.load(Ordering::Acquire) {
+                st.shared.push_event(WkWebViewEvent::DownloadUpdated {
+                    id: st.download_id.clone(),
+                    name: st.name.read().clone(),
+                    path: st.path.read().clone(),
+                    source_url: st.source_url.read().clone(),
+                    mime: st.mime.read().clone(),
+                    bytes: 0,
+                    completed: false,
+                    failed_error: Some(err_msg),
+                });
+            }
+        }
+    }
+    if let Some(id_num) = id_to_release {
+        release_active_wk_download(id_num);
+    }
+}
+
+extern "C" fn dl_delegate_dealloc(this: &mut Object, _cmd: Sel) {
+    unsafe {
+        let ptr: *mut c_void = *this.get_ivar(DOWNLOAD_IVAR_NAME);
+        if !ptr.is_null() {
+            let _ = Box::from_raw(ptr as *mut DownloadDelegateState);
+            this.set_ivar(DOWNLOAD_IVAR_NAME, ptr::null_mut::<c_void>());
+        }
+        let _: () = msg_send![super(this, class!(NSObject)), dealloc];
+    }
+}
+
+fn get_or_register_download_delegate_class() -> Option<&'static Class> {
+    static REGISTER_ONCE: Once = Once::new();
+    REGISTER_ONCE.call_once(|| {
+        if Class::get("GPUIDownloadDelegate").is_some() {
+            return;
+        }
+        let Some(superclass) = Class::get("NSObject") else {
+            return;
+        };
+        let Some(mut decl) = ClassDecl::new("GPUIDownloadDelegate", superclass) else {
+            return;
+        };
+        decl.add_ivar::<*mut c_void>(DOWNLOAD_IVAR_NAME);
+        if let Some(proto) = Protocol::get("WKDownloadDelegate") {
+            decl.add_protocol(proto);
+        }
+        unsafe {
+            decl.add_method(
+                sel!(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:),
+                dl_decide_destination
+                    as extern "C" fn(&Object, Sel, *mut Object, *mut Object, *mut Object, *mut c_void),
+            );
+            decl.add_method(
+                sel!(downloadDidFinish:),
+                dl_did_finish as extern "C" fn(&Object, Sel, *mut Object),
+            );
+            decl.add_method(
+                sel!(download:didFailWithError:resumeData:),
+                dl_did_fail as extern "C" fn(&Object, Sel, *mut Object, *mut Object, *mut Object),
+            );
+            decl.add_method(
+                sel!(dealloc),
+                dl_delegate_dealloc as extern "C" fn(&mut Object, Sel),
+            );
+        }
+        decl.register();
+    });
+    Class::get("GPUIDownloadDelegate")
+}
+
+unsafe fn clone_shared_from_ivar(this: &Object) -> Option<Arc<SharedWebViewState>> {
+    unsafe {
+        let ptr: *mut c_void = *this.get_ivar(SHARED_IVAR_NAME);
+        if ptr.is_null() {
+            None
+        } else {
+            let raw = ptr as *const SharedWebViewState;
+            Arc::increment_strong_count(raw);
+            Some(Arc::from_raw(raw))
+        }
+    }
+}
+
+unsafe fn attach_wk_download_delegate(shared_arc: Arc<SharedWebViewState>, download: *mut Object) {
+    if download.is_null() {
+        return;
+    }
+    let Some(dl_cls) = get_or_register_download_delegate_class() else {
+        return;
+    };
+    unsafe {
+        let delegate: *mut Object = msg_send![dl_cls, new];
+        if delegate.is_null() {
+            return;
+        }
+        let id_num = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed);
+        let state_box = Box::into_raw(Box::new(DownloadDelegateState {
+            download_id_num: id_num,
+            download_id: format!("wkdl-{id_num}"),
+            shared: shared_arc,
+            name: RwLock::new("download".to_string()),
+            path: RwLock::new(String::new()),
+            source_url: RwLock::new(None),
+            mime: RwLock::new("application/octet-stream".to_string()),
+        }));
+        (*delegate).set_ivar(DOWNLOAD_IVAR_NAME, state_box as *mut c_void);
+        let _: *mut Object = msg_send![download, retain];
+        let _: () = msg_send![download, setDelegate: delegate];
+        ACTIVE_WK_DOWNLOADS.with(|map| {
+            map.borrow_mut()
+                .insert(id_num, ActiveWkDownload { download, delegate });
+        });
+    }
 }
 
 unsafe fn sync_shared_nav_snapshot(shared: &SharedWebViewState, webview: *mut Object) {
@@ -2074,7 +2520,7 @@ extern "C" fn nav_decide_policy(
     navigation_action: *mut Object,
     decision_handler: *mut c_void,
 ) {
-    let mut allow = true;
+    let mut policy: isize = 1; // WKNavigationActionPolicyAllow
     unsafe {
         if let Some(shared) = get_shared_from_ivar(this) {
             if !navigation_action.is_null() {
@@ -2085,7 +2531,17 @@ extern "C" fn nav_decide_policy(
                     if !url_str.trim().is_empty() {
                         let allow_file = shared.allow_file_urls.load(Ordering::Acquire);
                         if validate_wk_navigation_url(&url_str, allow_file).is_err() {
-                            allow = false;
+                            policy = 0; // WKNavigationActionPolicyCancel
+                        }
+                    }
+                }
+                if policy == 1 {
+                    let responds: BOOL =
+                        msg_send![navigation_action, respondsToSelector: sel!(shouldPerformDownload)];
+                    if responds != NO {
+                        let should_dl: BOOL = msg_send![navigation_action, shouldPerformDownload];
+                        if should_dl != NO {
+                            policy = 2; // WKNavigationActionPolicyDownload
                         }
                     }
                 }
@@ -2095,7 +2551,86 @@ extern "C" fn nav_decide_policy(
             let blk = decision_handler as *mut ObjcBlockLayout;
             let f: unsafe extern "C" fn(*mut ObjcBlockLayout, isize) =
                 std::mem::transmute((*blk).invoke);
-            f(blk, if allow { 1 } else { 0 });
+            f(blk, policy);
+        }
+    }
+}
+
+extern "C" fn nav_decide_policy_response(
+    _this: &Object,
+    _cmd: Sel,
+    _webview: *mut Object,
+    navigation_response: *mut Object,
+    decision_handler: *mut c_void,
+) {
+    let mut policy: isize = 1; // WKNavigationResponsePolicyAllow
+    unsafe {
+        if !navigation_response.is_null() {
+            let is_main: BOOL = msg_send![navigation_response, isForMainFrame];
+            let can_show: BOOL = msg_send![navigation_response, canShowMIMEType];
+            let mut is_attachment = false;
+            let resp: *mut Object = msg_send![navigation_response, response];
+            if !resp.is_null() {
+                let is_http: BOOL = msg_send![resp, isKindOfClass: class!(NSHTTPURLResponse)];
+                if is_http != NO {
+                    let headers: *mut Object = msg_send![resp, allHeaderFields];
+                    if !headers.is_null() {
+                        for key_name in ["Content-Disposition", "content-disposition"] {
+                            let ns_key = alloc_nsstring(key_name);
+                            let val: *mut Object = msg_send![headers, objectForKey: ns_key];
+                            let _: () = msg_send![ns_key, release];
+                            if !val.is_null() {
+                                let text = nsstring_to_rust(val).to_ascii_lowercase();
+                                if text.trim_start().starts_with("attachment") {
+                                    is_attachment = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if is_main != NO && (can_show == NO || is_attachment) {
+                policy = 2; // WKNavigationResponsePolicyDownload
+            }
+        }
+        if !decision_handler.is_null() {
+            let blk = decision_handler as *mut ObjcBlockLayout;
+            let f: unsafe extern "C" fn(*mut ObjcBlockLayout, isize) =
+                std::mem::transmute((*blk).invoke);
+            f(blk, policy);
+        }
+    }
+}
+
+extern "C" fn nav_action_did_become_download(
+    this: &Object,
+    _cmd: Sel,
+    _webview: *mut Object,
+    _navigation_action: *mut Object,
+    download: *mut Object,
+) {
+    unsafe {
+        if let Some(shared_arc) = clone_shared_from_ivar(this) {
+            if shared_arc.alive.load(Ordering::Acquire) {
+                attach_wk_download_delegate(shared_arc, download);
+            }
+        }
+    }
+}
+
+extern "C" fn nav_response_did_become_download(
+    this: &Object,
+    _cmd: Sel,
+    _webview: *mut Object,
+    _navigation_response: *mut Object,
+    download: *mut Object,
+) {
+    unsafe {
+        if let Some(shared_arc) = clone_shared_from_ivar(this) {
+            if shared_arc.alive.load(Ordering::Acquire) {
+                attach_wk_download_delegate(shared_arc, download);
+            }
         }
     }
 }
@@ -2191,8 +2726,9 @@ extern "C" fn nav_did_fail(
             } else {
                 msg_send![error, code]
             };
-            // NSURLErrorCancelled (-999) happens on normal fast redirects/back clicks.
-            if err_code == -999 {
+            // NSURLErrorCancelled (-999) happens on normal fast redirects/back clicks;
+            // WebKitErrorFrameLoadInterruptedByPolicyChange (102) happens when a navigation becomes a download.
+            if err_code == -999 || err_code == 102 {
                 sync_shared_nav_snapshot(shared, webview);
                 return;
             }
@@ -2256,6 +2792,21 @@ fn get_or_register_navigation_delegate_class() -> Option<&'static Class> {
                     as extern "C" fn(&Object, Sel, *mut Object, *mut Object, *mut c_void),
             );
             decl.add_method(
+                sel!(webView:decidePolicyForNavigationResponse:decisionHandler:),
+                nav_decide_policy_response
+                    as extern "C" fn(&Object, Sel, *mut Object, *mut Object, *mut c_void),
+            );
+            decl.add_method(
+                sel!(webView:navigationAction:didBecomeDownload:),
+                nav_action_did_become_download
+                    as extern "C" fn(&Object, Sel, *mut Object, *mut Object, *mut Object),
+            );
+            decl.add_method(
+                sel!(webView:navigationResponse:didBecomeDownload:),
+                nav_response_did_become_download
+                    as extern "C" fn(&Object, Sel, *mut Object, *mut Object, *mut Object),
+            );
+            decl.add_method(
                 sel!(webView:didStartProvisionalNavigation:),
                 nav_did_start as extern "C" fn(&Object, Sel, *mut Object, *mut Object),
             );
@@ -2293,11 +2844,194 @@ fn get_or_register_navigation_delegate_class() -> Option<&'static Class> {
     Class::get("GPUINavigationDelegate")
 }
 
+fn is_oauth_or_popup_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "about:blank" {
+        return true;
+    }
+    lower.contains("accounts.google.")
+        || lower.contains("appleid.apple.com")
+        || lower.contains("github.com/login")
+        || lower.contains("login.microsoftonline.com")
+        || lower.contains("open.weixin.qq.com")
+        || lower.contains("/oauth")
+        || lower.contains("/authorize")
+        || lower.contains("/signin")
+        || lower.contains("/sign-in")
+        || lower.contains("/sso/")
+        || lower.contains("/auth/")
+}
+
+fn cleanup_popup_window(popup_id: u64, close_window: bool) {
+    let removed = ACTIVE_POPUP_WINDOWS.with(|map| map.borrow_mut().remove(&popup_id));
+    if let Some(entry) = removed {
+        unsafe {
+            if !entry.webview.is_null() {
+                let _: () = msg_send![entry.webview, setUIDelegate: ptr::null_mut::<Object>()];
+                let _: () = msg_send![entry.webview, stopLoading];
+            }
+            if !entry.window.is_null() {
+                let _: () = msg_send![entry.window, setDelegate: ptr::null_mut::<Object>()];
+                if close_window {
+                    let _: () = msg_send![entry.window, orderOut: ptr::null_mut::<Object>()];
+                    let _: () = msg_send![entry.window, close];
+                }
+                let _: () = msg_send![entry.window, release];
+            }
+            if !entry.webview.is_null() {
+                let _: () = msg_send![entry.webview, release];
+            }
+            if !entry.delegate.is_null() {
+                let _: () = msg_send![entry.delegate, release];
+            }
+        }
+    }
+}
+
+extern "C" fn popup_webview_did_close(this: &Object, _cmd: Sel, _webview: *mut Object) {
+    let popup_id: u64 = unsafe { *this.get_ivar(POPUP_IVAR_NAME) };
+    if popup_id != 0 {
+        cleanup_popup_window(popup_id, true);
+    }
+}
+
+extern "C" fn popup_window_will_close(this: &Object, _cmd: Sel, _notification: *mut Object) {
+    let popup_id: u64 = unsafe { *this.get_ivar(POPUP_IVAR_NAME) };
+    if popup_id != 0 {
+        cleanup_popup_window(popup_id, false);
+    }
+}
+
+fn get_or_register_popup_delegate_class() -> Option<&'static Class> {
+    static REGISTER_ONCE: Once = Once::new();
+    REGISTER_ONCE.call_once(|| {
+        if Class::get("GPUIPopupWindowDelegate").is_some() {
+            return;
+        }
+        let Some(superclass) = Class::get("NSObject") else {
+            return;
+        };
+        let Some(mut decl) = ClassDecl::new("GPUIPopupWindowDelegate", superclass) else {
+            return;
+        };
+        decl.add_ivar::<u64>(POPUP_IVAR_NAME);
+        if let Some(proto) = Protocol::get("WKUIDelegate") {
+            decl.add_protocol(proto);
+        }
+        if let Some(proto) = Protocol::get("NSWindowDelegate") {
+            decl.add_protocol(proto);
+        }
+        unsafe {
+            decl.add_method(
+                sel!(webViewDidClose:),
+                popup_webview_did_close as extern "C" fn(&Object, Sel, *mut Object),
+            );
+            decl.add_method(
+                sel!(windowWillClose:),
+                popup_window_will_close as extern "C" fn(&Object, Sel, *mut Object),
+            );
+        }
+        decl.register();
+    });
+    Class::get("GPUIPopupWindowDelegate")
+}
+
+unsafe fn open_native_oauth_popup_webview(
+    parent_webview: *mut Object,
+    configuration: *mut Object,
+    title_hint: &str,
+) -> *mut Object {
+    if configuration.is_null() || is_headless_or_offline_test_env() {
+        return ptr::null_mut();
+    }
+    let Some(wk_cls) = Class::get("WKWebView") else {
+        return ptr::null_mut();
+    };
+    let Some(del_cls) = get_or_register_popup_delegate_class() else {
+        return ptr::null_mut();
+    };
+    unsafe {
+        let mut frame = CgRect {
+            origin: CgPoint { x: 240.0, y: 160.0 },
+            size: CgSize {
+                width: 540.0,
+                height: 700.0,
+            },
+        };
+        if !parent_webview.is_null() {
+            let parent_win: *mut Object = msg_send![parent_webview, window];
+            if !parent_win.is_null() {
+                let pframe: CgRect = msg_send![parent_win, frame];
+                frame.origin.x = pframe.origin.x + ((pframe.size.width - frame.size.width) * 0.5);
+                frame.origin.y =
+                    pframe.origin.y + ((pframe.size.height - frame.size.height) * 0.5);
+            }
+        }
+        let child_wv: *mut Object = msg_send![wk_cls, alloc];
+        let child_wv: *mut Object = msg_send![
+            child_wv,
+            initWithFrame: CgRect {
+                origin: CgPoint { x: 0.0, y: 0.0 },
+                size: frame.size,
+            }
+            configuration: configuration
+        ];
+        if child_wv.is_null() {
+            return ptr::null_mut();
+        }
+        let style_mask: usize = 1 | 2 | 4 | 8; // Titled | Closable | Miniaturizable | Resizable
+        let backing: usize = 2; // NSBackingStoreBuffered
+        let popup_win: *mut Object = msg_send![class!(NSWindow), alloc];
+        let popup_win: *mut Object = msg_send![
+            popup_win,
+            initWithContentRect: frame
+            styleMask: style_mask
+            backing: backing
+            defer: NO
+        ];
+        if popup_win.is_null() {
+            let _: () = msg_send![child_wv, release];
+            return ptr::null_mut();
+        }
+        let _: () = msg_send![popup_win, setReleasedWhenClosed: NO];
+        let win_title = if title_hint.trim().is_empty() {
+            "Fabushi Browser"
+        } else {
+            title_hint.trim()
+        };
+        let ns_title = alloc_nsstring(win_title);
+        let _: () = msg_send![popup_win, setTitle: ns_title];
+        let _: () = msg_send![ns_title, release];
+
+        let delegate: *mut Object = msg_send![del_cls, new];
+        let popup_id = NEXT_POPUP_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
+        if !delegate.is_null() {
+            (*delegate).set_ivar(POPUP_IVAR_NAME, popup_id);
+            let _: () = msg_send![child_wv, setUIDelegate: delegate];
+            let _: () = msg_send![popup_win, setDelegate: delegate];
+        }
+        let _: () = msg_send![popup_win, setContentView: child_wv];
+        let _: () = msg_send![popup_win, makeKeyAndOrderFront: ptr::null_mut::<Object>()];
+
+        ACTIVE_POPUP_WINDOWS.with(|map| {
+            map.borrow_mut().insert(
+                popup_id,
+                ActivePopupWindow {
+                    window: popup_win,
+                    webview: child_wv,
+                    delegate,
+                },
+            );
+        });
+        child_wv
+    }
+}
+
 extern "C" fn ui_create_webview_for_popup(
     this: &Object,
     _cmd: Sel,
     webview: *mut Object,
-    _configuration: *mut Object,
+    configuration: *mut Object,
     navigation_action: *mut Object,
     _window_features: *mut Object,
 ) -> *mut Object {
@@ -2305,22 +3039,55 @@ extern "C" fn ui_create_webview_for_popup(
         if let Some(shared) = get_shared_from_ivar(this) {
             if shared.alive.load(Ordering::Acquire) && !navigation_action.is_null() {
                 let req: *mut Object = msg_send![navigation_action, request];
-                if !req.is_null() {
+                let url_str = if !req.is_null() {
                     let ns_url: *mut Object = msg_send![req, URL];
-                    let url_str = nsurl_to_rust(ns_url);
+                    nsurl_to_rust(ns_url)
+                } else {
+                    String::new()
+                };
+                let allow_file = shared.allow_file_urls.load(Ordering::Acquire);
+                let url_valid = url_str.trim().is_empty()
+                    || url_str.eq_ignore_ascii_case("about:blank")
+                    || validate_wk_navigation_url(&url_str, allow_file).is_ok();
+                if !url_valid {
+                    return ptr::null_mut();
+                }
+
+                if shared.load_popups_in_same_tab.load(Ordering::Acquire) {
                     if !url_str.trim().is_empty() {
-                        let allow_file = shared.allow_file_urls.load(Ordering::Acquire);
-                        if validate_wk_navigation_url(&url_str, allow_file).is_ok() {
-                            shared.push_event(WkWebViewEvent::PopupRequested {
-                                url: url_str,
-                            });
-                            if shared.load_popups_in_same_tab.load(Ordering::Acquire)
-                                && !webview.is_null()
-                            {
-                                let _: *mut Object = msg_send![webview, loadRequest: req];
-                            }
+                        shared.push_event(WkWebViewEvent::PopupRequested {
+                            url: url_str,
+                        });
+                        if !webview.is_null() && !req.is_null() {
+                            let _: *mut Object = msg_send![webview, loadRequest: req];
                         }
                     }
+                    return ptr::null_mut();
+                }
+
+                let nav_type: isize = msg_send![navigation_action, navigationType];
+                // Regular target="_blank" link click -> open cleanly as a new browser tab.
+                if nav_type == 0
+                    && !url_str.trim().is_empty()
+                    && !is_oauth_or_popup_url(&url_str)
+                {
+                    shared.push_event(WkWebViewEvent::OpenInNewTab { url: url_str });
+                    return ptr::null_mut();
+                }
+
+                // OAuth / window.open popup -> spawn real child WKWebView window preserving window.opener!
+                let host_title = NormalizedOrigin::parse(&url_str)
+                    .map(|o| o.host().to_string())
+                    .unwrap_or_else(|_| "Sign In".to_string());
+                let child = open_native_oauth_popup_webview(webview, configuration, &host_title);
+                if !child.is_null() {
+                    if !url_str.trim().is_empty() {
+                        shared.push_event(WkWebViewEvent::PopupRequested { url: url_str });
+                    }
+                    return child;
+                }
+                if !url_str.trim().is_empty() {
+                    shared.push_event(WkWebViewEvent::OpenInNewTab { url: url_str });
                 }
             }
         }
@@ -2328,16 +3095,94 @@ extern "C" fn ui_create_webview_for_popup(
     ptr::null_mut()
 }
 
+extern "C" fn ui_run_open_panel(
+    _this: &Object,
+    _cmd: Sel,
+    _webview: *mut Object,
+    parameters: *mut Object,
+    _frame: *mut Object,
+    completion_handler: *mut c_void,
+) {
+    unsafe {
+        let mut selected_urls: *mut Object = ptr::null_mut();
+        if !is_headless_or_offline_test_env() {
+            let panel: *mut Object = msg_send![class!(NSOpenPanel), openPanel];
+            if !panel.is_null() {
+                let mut allow_multi: BOOL = NO;
+                let mut allow_dirs: BOOL = NO;
+                if !parameters.is_null() {
+                    allow_multi = msg_send![parameters, allowsMultipleSelection];
+                    let responds_dirs: BOOL =
+                        msg_send![parameters, respondsToSelector: sel!(allowsDirectories)];
+                    if responds_dirs != NO {
+                        allow_dirs = msg_send![parameters, allowsDirectories];
+                    }
+                }
+                let _: () = msg_send![panel, setCanChooseFiles: YES];
+                let _: () = msg_send![panel, setCanChooseDirectories: allow_dirs];
+                let _: () = msg_send![panel, setAllowsMultipleSelection: allow_multi];
+                let response: isize = msg_send![panel, runModal];
+                if response == 1 {
+                    selected_urls = msg_send![panel, URLs];
+                }
+            }
+        }
+        if !completion_handler.is_null() {
+            let blk = completion_handler as *mut ObjcBlockLayout;
+            let f: unsafe extern "C" fn(*mut ObjcBlockLayout, *mut Object) =
+                std::mem::transmute((*blk).invoke);
+            f(blk, selected_urls);
+        }
+    }
+}
+
+extern "C" fn ui_request_media_capture_permission(
+    _this: &Object,
+    _cmd: Sel,
+    _webview: *mut Object,
+    _origin: *mut Object,
+    _frame: *mut Object,
+    _capture_type: isize,
+    decision_handler: *mut c_void,
+) {
+    if !decision_handler.is_null() {
+        unsafe {
+            let blk = decision_handler as *mut ObjcBlockLayout;
+            let f: unsafe extern "C" fn(*mut ObjcBlockLayout, isize) =
+                std::mem::transmute((*blk).invoke);
+            // 0 = WKPermissionDecisionPrompt (delegates to native WebKit/macOS permission prompt).
+            f(blk, 0);
+        }
+    }
+}
+
 extern "C" fn ui_run_js_alert(
     _this: &Object,
     _cmd: Sel,
     _webview: *mut Object,
-    _message: *mut Object,
+    message: *mut Object,
     _frame: *mut Object,
     completion_handler: *mut c_void,
 ) {
-    if !completion_handler.is_null() {
-        unsafe {
+    unsafe {
+        if !is_headless_or_offline_test_env() {
+            let alert: *mut Object = msg_send![class!(NSAlert), new];
+            if !alert.is_null() {
+                let text = nsstring_to_rust(message);
+                let title = alloc_nsstring("Fabushi Browser");
+                let body = alloc_nsstring(&text);
+                let ok_btn = alloc_nsstring("OK");
+                let _: () = msg_send![alert, setMessageText: title];
+                let _: () = msg_send![alert, setInformativeText: body];
+                let _: *mut Object = msg_send![alert, addButtonWithTitle: ok_btn];
+                let _: isize = msg_send![alert, runModal];
+                let _: () = msg_send![title, release];
+                let _: () = msg_send![body, release];
+                let _: () = msg_send![ok_btn, release];
+                let _: () = msg_send![alert, release];
+            }
+        }
+        if !completion_handler.is_null() {
             let blk = completion_handler as *mut ObjcBlockLayout;
             let f: unsafe extern "C" fn(*mut ObjcBlockLayout) =
                 std::mem::transmute((*blk).invoke);
@@ -2350,16 +3195,40 @@ extern "C" fn ui_run_js_confirm(
     _this: &Object,
     _cmd: Sel,
     _webview: *mut Object,
-    _message: *mut Object,
+    message: *mut Object,
     _frame: *mut Object,
     completion_handler: *mut c_void,
 ) {
-    if !completion_handler.is_null() {
-        unsafe {
+    unsafe {
+        let mut confirmed = NO;
+        if !is_headless_or_offline_test_env() {
+            let alert: *mut Object = msg_send![class!(NSAlert), new];
+            if !alert.is_null() {
+                let text = nsstring_to_rust(message);
+                let title = alloc_nsstring("Fabushi Browser");
+                let body = alloc_nsstring(&text);
+                let ok_btn = alloc_nsstring("OK");
+                let cancel_btn = alloc_nsstring("Cancel");
+                let _: () = msg_send![alert, setMessageText: title];
+                let _: () = msg_send![alert, setInformativeText: body];
+                let _: *mut Object = msg_send![alert, addButtonWithTitle: ok_btn];
+                let _: *mut Object = msg_send![alert, addButtonWithTitle: cancel_btn];
+                let resp: isize = msg_send![alert, runModal];
+                if resp == 1000 {
+                    confirmed = YES;
+                }
+                let _: () = msg_send![title, release];
+                let _: () = msg_send![body, release];
+                let _: () = msg_send![ok_btn, release];
+                let _: () = msg_send![cancel_btn, release];
+                let _: () = msg_send![alert, release];
+            }
+        }
+        if !completion_handler.is_null() {
             let blk = completion_handler as *mut ObjcBlockLayout;
             let f: unsafe extern "C" fn(*mut ObjcBlockLayout, BOOL) =
                 std::mem::transmute((*blk).invoke);
-            f(blk, NO);
+            f(blk, confirmed);
         }
     }
 }
@@ -2368,17 +3237,68 @@ extern "C" fn ui_run_js_prompt(
     _this: &Object,
     _cmd: Sel,
     _webview: *mut Object,
-    _prompt: *mut Object,
-    _default_text: *mut Object,
+    prompt: *mut Object,
+    default_text: *mut Object,
     _frame: *mut Object,
     completion_handler: *mut c_void,
 ) {
-    if !completion_handler.is_null() {
-        unsafe {
+    unsafe {
+        let mut result_ns: *mut Object = ptr::null_mut();
+        let mut release_result = false;
+        if !is_headless_or_offline_test_env() {
+            let alert: *mut Object = msg_send![class!(NSAlert), new];
+            if !alert.is_null() {
+                let text = nsstring_to_rust(prompt);
+                let def = nsstring_to_rust(default_text);
+                let title = alloc_nsstring("Fabushi Browser");
+                let body = alloc_nsstring(&text);
+                let ok_btn = alloc_nsstring("OK");
+                let cancel_btn = alloc_nsstring("Cancel");
+                let _: () = msg_send![alert, setMessageText: title];
+                let _: () = msg_send![alert, setInformativeText: body];
+                let _: *mut Object = msg_send![alert, addButtonWithTitle: ok_btn];
+                let _: *mut Object = msg_send![alert, addButtonWithTitle: cancel_btn];
+
+                let field: *mut Object = msg_send![class!(NSTextField), alloc];
+                let field_rect = CgRect {
+                    origin: CgPoint { x: 0.0, y: 0.0 },
+                    size: CgSize {
+                        width: 280.0,
+                        height: 24.0,
+                    },
+                };
+                let field: *mut Object = msg_send![field, initWithFrame: field_rect];
+                if !field.is_null() {
+                    let ns_def = alloc_nsstring(&def);
+                    let _: () = msg_send![field, setStringValue: ns_def];
+                    let _: () = msg_send![ns_def, release];
+                    let _: () = msg_send![alert, setAccessoryView: field];
+                }
+                let resp: isize = msg_send![alert, runModal];
+                if resp == 1000 && !field.is_null() {
+                    let val: *mut Object = msg_send![field, stringValue];
+                    let val_str = nsstring_to_rust(val);
+                    result_ns = alloc_nsstring(&val_str);
+                    release_result = true;
+                }
+                if !field.is_null() {
+                    let _: () = msg_send![field, release];
+                }
+                let _: () = msg_send![title, release];
+                let _: () = msg_send![body, release];
+                let _: () = msg_send![ok_btn, release];
+                let _: () = msg_send![cancel_btn, release];
+                let _: () = msg_send![alert, release];
+            }
+        }
+        if !completion_handler.is_null() {
             let blk = completion_handler as *mut ObjcBlockLayout;
             let f: unsafe extern "C" fn(*mut ObjcBlockLayout, *mut Object) =
                 std::mem::transmute((*blk).invoke);
-            f(blk, ptr::null_mut());
+            f(blk, result_ns);
+        }
+        if release_result && !result_ns.is_null() {
+            let _: () = msg_send![result_ns, release];
         }
     }
 }
@@ -2411,6 +3331,24 @@ fn get_or_register_ui_delegate_class() -> Option<&'static Class> {
                         *mut Object,
                         *mut Object,
                     ) -> *mut Object,
+            );
+            decl.add_method(
+                sel!(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:),
+                ui_run_open_panel
+                    as extern "C" fn(&Object, Sel, *mut Object, *mut Object, *mut Object, *mut c_void),
+            );
+            decl.add_method(
+                sel!(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:),
+                ui_request_media_capture_permission
+                    as extern "C" fn(
+                        &Object,
+                        Sel,
+                        *mut Object,
+                        *mut Object,
+                        *mut Object,
+                        isize,
+                        *mut c_void,
+                    ),
             );
             decl.add_method(
                 sel!(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:),
@@ -3025,21 +3963,38 @@ impl EmbeddedWkWebView {
         Self::attach_with_config(window, WkWebViewConfig::miniapp_default())
     }
 
-    pub fn attach_with_config(
-        window: &Window,
-        config: WkWebViewConfig,
-    ) -> Option<(Self, UnboundedReceiver<()>)> {
+    pub fn window_parent_ns_view_addr(window: &Window) -> Option<usize> {
         if is_headless_or_offline_test_env() {
             return None;
         }
         let win_handle = HasWindowHandle::window_handle(window).ok()?;
-        let parent_ns_view = match win_handle.as_raw() {
-            RawWindowHandle::AppKit(appkit) => appkit.ns_view.as_ptr() as *mut Object,
-            _ => return None,
-        };
-        if parent_ns_view.is_null() {
+        match win_handle.as_raw() {
+            RawWindowHandle::AppKit(appkit) => {
+                let addr = appkit.ns_view.as_ptr() as usize;
+                (addr != 0).then_some(addr)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn attach_with_config(
+        window: &Window,
+        config: WkWebViewConfig,
+    ) -> Option<(Self, UnboundedReceiver<()>)> {
+        let addr = Self::window_parent_ns_view_addr(window)?;
+        Self::attach_to_parent_ns_view_addr(addr, config)
+    }
+
+    /// Attaches a native `WKWebView` directly to a cached AppKit `NSView` pointer address on the
+    /// macOS main thread. Safe only when `parent_ns_view_addr` belongs to a live window `NSView`.
+    pub fn attach_to_parent_ns_view_addr(
+        parent_ns_view_addr: usize,
+        config: WkWebViewConfig,
+    ) -> Option<(Self, UnboundedReceiver<()>)> {
+        if is_headless_or_offline_test_env() || parent_ns_view_addr == 0 {
             return None;
         }
+        let parent_ns_view = parent_ns_view_addr as *mut Object;
         let wk_cls = get_or_register_wkwebview_class().or_else(|| Class::get("WKWebView"))?;
         let cfg_cls = Class::get("WKWebViewConfiguration")?;
         let script_cls = Class::get("WKUserScript")?;
@@ -3056,6 +4011,50 @@ impl EmbeddedWkWebView {
             let wk_config: *mut Object = msg_send![cfg_cls, new];
             if wk_config.is_null() {
                 return None;
+            }
+
+            // Desktop Safari UA token so sites like X.com, Google Sign-In, YouTube, Bilibili,
+            // and WeChat MP recognize full Safari/WebKit video & login capabilities.
+            if !config.inject_telegram_proxy {
+                let responds_ua: BOOL =
+                    msg_send![wk_config, respondsToSelector: sel!(setApplicationNameForUserAgent:)];
+                if responds_ua != NO {
+                    let ns_ua = alloc_nsstring(DESKTOP_SAFARI_UA_APP_NAME);
+                    let _: () = msg_send![wk_config, setApplicationNameForUserAgent: ns_ua];
+                    let _: () = msg_send![ns_ua, release];
+                }
+            }
+
+            // Allow inline H.264/HEVC/AAC/HLS video playback and AirPlay without artificial blocks.
+            let responds_media: BOOL = msg_send![
+                wk_config,
+                respondsToSelector: sel!(setMediaTypesRequiringUserActionForPlayback:)
+            ];
+            if responds_media != NO {
+                let none_mask: usize = 0; // WKAudiovisualMediaTypeNone
+                let _: () = msg_send![wk_config, setMediaTypesRequiringUserActionForPlayback: none_mask];
+            }
+            let responds_airplay: BOOL =
+                msg_send![wk_config, respondsToSelector: sel!(setAllowsAirPlayForMediaPlayback:)];
+            if responds_airplay != NO {
+                let _: () = msg_send![wk_config, setAllowsAirPlayForMediaPlayback: YES];
+            }
+
+            // Enable HTML5 fullscreen video & JS window.open popups (for OAuth sign-in flows).
+            let prefs: *mut Object = msg_send![wk_config, preferences];
+            if !prefs.is_null() {
+                let responds_fs: BOOL =
+                    msg_send![prefs, respondsToSelector: sel!(setElementFullscreenEnabled:)];
+                if responds_fs != NO {
+                    let _: () = msg_send![prefs, setElementFullscreenEnabled: YES];
+                }
+                let responds_pop: BOOL = msg_send![
+                    prefs,
+                    respondsToSelector: sel!(setJavaScriptCanOpenWindowsAutomatically:)
+                ];
+                if responds_pop != NO {
+                    let _: () = msg_send![prefs, setJavaScriptCanOpenWindowsAutomatically: YES];
+                }
             }
 
             // Configure profile-scoped or ephemeral WKWebsiteDataStore.
@@ -3186,11 +4185,16 @@ impl EmbeddedWkWebView {
             let _: () = msg_send![ucc, addScriptMessageHandler: recorder_handler name: rec_name];
             let _: () = msg_send![rec_name, release];
 
+            let (init_w, init_h) = if config.inject_telegram_proxy {
+                (480.0, 540.0)
+            } else {
+                (1280.0, 800.0)
+            };
             let init_rect = CgRect {
                 origin: CgPoint { x: 0.0, y: 0.0 },
                 size: CgSize {
-                    width: 480.0,
-                    height: 540.0,
+                    width: init_w,
+                    height: init_h,
                 },
             };
             let webview: *mut Object = msg_send![wk_cls, alloc];
@@ -3270,10 +4274,39 @@ impl EmbeddedWkWebView {
                 ptr::null_mut()
             };
 
-            let draws_bg_key = alloc_nsstring("drawsBackground");
-            let no_num: *mut Object = msg_send![class!(NSNumber), numberWithBool: NO];
-            let _: () = msg_send![webview, setValue: no_num forKey: draws_bg_key];
-            let _: () = msg_send![draws_bg_key, release];
+            if config.inject_telegram_proxy {
+                let draws_bg_key = alloc_nsstring("drawsBackground");
+                let no_num: *mut Object = msg_send![class!(NSNumber), numberWithBool: NO];
+                let _: () = msg_send![webview, setValue: no_num forKey: draws_bg_key];
+                let _: () = msg_send![draws_bg_key, release];
+            } else {
+                // Native browser gestures: two-finger swipe back/forward & pinch magnification.
+                let responds_gestures: BOOL = msg_send![
+                    webview,
+                    respondsToSelector: sel!(setAllowsBackForwardNavigationGestures:)
+                ];
+                if responds_gestures != NO {
+                    let _: () = msg_send![webview, setAllowsBackForwardNavigationGestures: YES];
+                }
+                let responds_mag: BOOL =
+                    msg_send![webview, respondsToSelector: sel!(setAllowsMagnification:)];
+                if responds_mag != NO {
+                    let _: () = msg_send![webview, setAllowsMagnification: YES];
+                }
+            }
+
+            // Sync dark/light macOS NSAppearance so `prefers-color-scheme` matches Fabushi theme.
+            let appearance_name = alloc_nsstring(if config.is_dark_mode {
+                "NSAppearanceNameDarkAqua"
+            } else {
+                "NSAppearanceNameAqua"
+            });
+            let appearance: *mut Object =
+                msg_send![class!(NSAppearance), appearanceNamed: appearance_name];
+            let _: () = msg_send![appearance_name, release];
+            if !appearance.is_null() {
+                let _: () = msg_send![webview, setAppearance: appearance];
+            }
 
             let _: () = msg_send![webview, setHidden: YES];
             let _: () = msg_send![parent_ns_view, addSubview: webview];
@@ -3314,6 +4347,28 @@ impl EmbeddedWkWebView {
 
     pub fn backend(&self) -> Arc<WkWebViewBackend> {
         Arc::clone(&self.backend)
+    }
+
+    pub fn set_color_scheme(&self, is_dark: bool) {
+        if self.webview.is_null() {
+            return;
+        }
+        unsafe {
+            let name = alloc_nsstring(if is_dark {
+                "NSAppearanceNameDarkAqua"
+            } else {
+                "NSAppearanceNameAqua"
+            });
+            let appearance: *mut Object = msg_send![class!(NSAppearance), appearanceNamed: name];
+            let _: () = msg_send![name, release];
+            if !appearance.is_null() {
+                let _: () = msg_send![self.webview, setAppearance: appearance];
+            }
+        }
+    }
+
+    pub fn set_downloads_dir(&self, dir: Option<PathBuf>) {
+        *self.shared.downloads_dir.write() = dir;
     }
 
     pub fn matches_window(&self, window: &Window) -> bool {
@@ -3392,6 +4447,25 @@ impl EmbeddedWkWebView {
         unsafe {
             let _: *mut Object = msg_send![self.webview, reload];
         }
+    }
+
+    pub fn reload_from_origin(&mut self) {
+        if self.webview.is_null() {
+            return;
+        }
+        unsafe {
+            let _: *mut Object = msg_send![self.webview, reloadFromOrigin];
+        }
+    }
+
+    pub fn stop_loading(&mut self) {
+        if self.webview.is_null() {
+            return;
+        }
+        unsafe {
+            let _: () = msg_send![self.webview, stopLoading];
+        }
+        self.shared.is_loading.store(false, Ordering::Release);
     }
 
     pub fn can_go_back(&self) -> bool {

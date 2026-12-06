@@ -277,7 +277,7 @@ impl BrowserWorkspace {
                 }
             });
         let has_page = !effective_url.is_empty() && !effective_url.eq_ignore_ascii_case("about:blank");
-        let zoom = cef_tab.as_ref().map(|t| t.zoom).unwrap_or(1.0);
+        let zoom = self.active_zoom_level();
         let zoomed = has_page && (zoom - 1.0).abs() > 0.001;
         let inspecting = cef_tab.as_ref().is_some_and(|t| t.inspecting) || self.design_mode.enabled;
         let has_load_error = cef_tab.as_ref().is_some_and(|t| t.load_error.is_some());
@@ -3039,7 +3039,7 @@ impl BrowserWorkspace {
             .map(|t| t.url.clone())
             .unwrap_or_else(|| self.current_url.clone());
         let has_url = !url.is_empty() && !url.eq_ignore_ascii_case("about:blank");
-        let zoom = cef_tab.as_ref().map(|t| t.zoom).unwrap_or(1.0);
+        let zoom = self.active_zoom_level();
         let zoomed = has_url && (zoom - 1.0).abs() > 0.001;
         let pct_label = format!("{}%", (zoom * 100.0).round() as i32);
         let can_add_tab = self.session.tabs.len() < BROWSER_MAX_TABS;
@@ -3062,7 +3062,9 @@ impl BrowserWorkspace {
                 if is_zh { "CEF 引擎设置" } else { "CEF Engine" }
             }
             (BrowserEngineKind::RustCdp, _) => "Rust CDP",
-            (BrowserEngineKind::WkWebView, _) => "WKWebView",
+            (BrowserEngineKind::WkWebView, _) => {
+                if is_zh { "原生 WebKit 就绪" } else { "Native WebKit Ready" }
+            }
         };
         let top_offset = BROWSER_FULL_TOP_HEIGHT_PX + BROWSER_ADDRESS_ROW_HEIGHT_PX + 2.0;
 
@@ -5144,10 +5146,38 @@ impl BrowserWorkspace {
                 return;
             }
         }
+        #[cfg(target_os = "macos")]
+        if self.active_engine == BrowserEngineKind::WkWebView && !Self::is_headless_or_offline_env()
+        {
+            self.is_loading = true;
+            self.last_error = None;
+            if let Some(tab) = self.session.active_tab_mut() {
+                tab.loading = true;
+            }
+            if let Some(wv) = self.active_wkwebview_mut() {
+                wv.reload_from_origin();
+            }
+            cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+            cx.notify();
+            return;
+        }
         self.reload(cx);
     }
 
     pub fn zoom_in(&mut self, cx: &mut Context<Self>) {
+        if self.active_engine == BrowserEngineKind::WkWebView {
+            let key = self.active_wkwebview_tab_key();
+            let cur = self.wkwebview_zooms.get(&key).copied().unwrap_or(1.0);
+            let next = ((cur + 0.1) * 10.0).round() / 10.0;
+            let clamped = next.clamp(0.5, 2.5);
+            self.wkwebview_zooms.insert(key, clamped);
+            #[cfg(target_os = "macos")]
+            if let Some(wv) = self.active_wkwebview_mut() {
+                wv.set_page_zoom(clamped);
+            }
+            cx.notify();
+            return;
+        }
         if let Some(tid) = self.active_cef_tab_id() {
             self.cef_host.zoom_in(tid);
             cx.notify();
@@ -5155,6 +5185,19 @@ impl BrowserWorkspace {
     }
 
     pub fn zoom_out(&mut self, cx: &mut Context<Self>) {
+        if self.active_engine == BrowserEngineKind::WkWebView {
+            let key = self.active_wkwebview_tab_key();
+            let cur = self.wkwebview_zooms.get(&key).copied().unwrap_or(1.0);
+            let next = ((cur - 0.1) * 10.0).round() / 10.0;
+            let clamped = next.clamp(0.5, 2.5);
+            self.wkwebview_zooms.insert(key, clamped);
+            #[cfg(target_os = "macos")]
+            if let Some(wv) = self.active_wkwebview_mut() {
+                wv.set_page_zoom(clamped);
+            }
+            cx.notify();
+            return;
+        }
         if let Some(tid) = self.active_cef_tab_id() {
             self.cef_host.zoom_out(tid);
             cx.notify();
@@ -5162,6 +5205,16 @@ impl BrowserWorkspace {
     }
 
     pub fn zoom_reset(&mut self, cx: &mut Context<Self>) {
+        if self.active_engine == BrowserEngineKind::WkWebView {
+            let key = self.active_wkwebview_tab_key();
+            self.wkwebview_zooms.insert(key, 1.0);
+            #[cfg(target_os = "macos")]
+            if let Some(wv) = self.active_wkwebview_mut() {
+                wv.set_page_zoom(1.0);
+            }
+            cx.notify();
+            return;
+        }
         if let Some(tid) = self.active_cef_tab_id() {
             self.cef_host.zoom_reset(tid);
             cx.notify();

@@ -4813,7 +4813,7 @@ impl AppShell {
         if miniapp_owns {
             return true;
         }
-        self.active_panel == ActiveWorkspacePanel::Browser
+        let full_browser_owns = self.active_panel == ActiveWorkspacePanel::Browser
             && !self.has_browser_shell_blocker(cx)
             && !self.is_browser_workspace_input_active(cx)
             && !{
@@ -4825,6 +4825,29 @@ impl AppShell {
                 bw_read.active_engine == crate::views::browser::BrowserEngineKind::WkWebView
                     && !bw_read.is_workspace_occluded()
                     && !bw_read.has_focused_text_input()
+            });
+        if full_browser_owns {
+            return true;
+        }
+        self.active_panel == ActiveWorkspacePanel::Chats
+            && self.is_side_panel_browser_visible()
+            && !self.has_browser_shell_blocker(cx)
+            && !self.bot_fusion.side_panel.browser_address_focused
+            && !self.bot_fusion.side_panel.browser_page_menu_open
+            && !self.bot_fusion.side_panel.add_menu_open
+            && !self.bot_fusion.side_panel.more_menu_open
+            && !self.bot_fusion.side_panel.new_tab_search_focused
+            && !self.bot_fusion.side_panel.custom_tab_editor_focused
+            && !self.composer.read(cx).is_input_focused
+            && !{
+                let rail = self.apple_sidebar.read(cx);
+                rail.more_menu_open || rail.help_menu_open
+            }
+            && self.browser_workspace.as_ref().is_some_and(|bw| {
+                let bw_read = bw.read(cx);
+                bw_read.active_engine == crate::views::browser::BrowserEngineKind::WkWebView
+                    && bw_read.is_wkwebview_surface_visible()
+                    && bw_read.is_native_webview_visible()
             })
     }
 
@@ -4841,6 +4864,17 @@ impl AppShell {
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::ui::defer_drop_evicted_render_images(window);
+        #[cfg(target_os = "macos")]
+        if let Some(ns_view_addr) =
+            crate::components::bots::EmbeddedWkWebView::window_parent_ns_view_addr(window)
+        {
+            if self.bot_browser.macos_host_ns_view != Some(ns_view_addr) {
+                self.bot_browser.macos_host_ns_view = Some(ns_view_addr);
+                if let Some(ref bw) = self.browser_workspace {
+                    bw.update(cx, |w, _| w.set_host_ns_view_addr(Some(ns_view_addr)));
+                }
+            }
+        }
         let scale_factor = (self.preferences.interface_scale_pct.clamp(50, 300) as f32) / 100.0;
         window.set_rem_size(px(16.0 * scale_factor));
 
@@ -4876,6 +4910,7 @@ impl Render for AppShell {
             let bw_read = bw.read(cx);
             let want_visible =
                 self.is_authenticated && self.active_panel == ActiveWorkspacePanel::Browser;
+            let should_hide_native = modal_occluded || (!want_visible && !want_side_panel_browser);
             let entering_occlusion_or_leaving = (!want_visible && bw_read.is_workspace_visible())
                 || (browser_occluded && !bw_read.is_externally_occluded())
                 || (browser_occluded
@@ -4891,7 +4926,7 @@ impl Render for AppShell {
                 || bw_read.is_side_panel_occluded() != modal_occluded;
             if bw_read.is_externally_occluded() != browser_occluded
                 || bw_read.is_workspace_visible() != want_visible
-                || (browser_occluded && bw_read.is_native_webview_visible())
+                || (should_hide_native && bw_read.is_native_webview_visible())
                 || entering_occlusion_or_leaving
                 || needs_fabushi_sync
                 || needs_side_panel_sync
@@ -4921,6 +4956,9 @@ impl Render for AppShell {
                         want_side_panel_browser,
                         wcx,
                     );
+                    if should_hide_native {
+                        w.set_native_webview_hidden(true);
+                    }
                 });
             }
         }
@@ -4973,6 +5011,24 @@ impl Render for AppShell {
                             w.clear_last_set_active_input_had_window();
                         });
                     }
+                }
+            }
+        } else if self.is_authenticated && want_side_panel_browser && !modal_occluded {
+            if let Some(bw) = self.browser_workspace.clone() {
+                let has_native_claim = bw.read(cx).has_pending_webview_focus_claim();
+                if has_native_claim
+                    && bw.update(cx, |w, wcx| w.consume_webview_focus_claim(wcx))
+                {
+                    self.ime.clear_preedit();
+                    self.bot_browser.ime_preedit_input_gen = None;
+                    self.bot_fusion.side_panel.browser_address_focused = false;
+                    self.bot_fusion.side_panel.browser_page_menu_open = false;
+                    self.composer.update(cx, |c, ccx| {
+                        if c.is_input_focused {
+                            c.is_input_focused = false;
+                            ccx.notify();
+                        }
+                    });
                 }
             }
         }

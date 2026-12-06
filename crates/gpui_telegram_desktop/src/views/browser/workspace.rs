@@ -548,6 +548,7 @@ pub struct BrowserWorkspaceConfig {
     pub tokio_handle: Option<tokio::runtime::Handle>,
     pub palette: TdesktopThemePalette,
     pub language_id: String,
+    pub preferred_engine: String,
 }
 
 pub struct BrowserWorkspace {
@@ -570,11 +571,16 @@ pub struct BrowserWorkspace {
     pub unlocked_vault_key: Option<Arc<UnlockedUserVaultKey>>,
     pub tokio_handle: Option<tokio::runtime::Handle>,
     #[cfg(target_os = "macos")]
-    wkwebview: Option<EmbeddedWkWebView>,
+    wkwebviews: BTreeMap<String, EmbeddedWkWebView>,
     #[cfg(target_os = "macos")]
-    wkwebview_listener_started: bool,
+    wkwebview_listeners: std::collections::HashSet<String>,
     #[cfg(target_os = "macos")]
-    wkwebview_pending_url: Option<String>,
+    wkwebview_pending_urls: BTreeMap<String, String>,
+    #[cfg(target_os = "macos")]
+    wkwebview_host_ns_view: Option<usize>,
+    #[cfg(target_os = "macos")]
+    cef_cookie_migration_started: bool,
+    pub(crate) wkwebview_zooms: BTreeMap<String, f64>,
     #[cfg(target_os = "macos")]
     pending_profile_cookie_restore: bool,
     #[cfg(target_os = "macos")]
@@ -660,7 +666,10 @@ impl BrowserWorkspace {
     }
 
     pub fn new(config: BrowserWorkspaceConfig, cx: &mut Context<Self>) -> Self {
-        let initial_engine = BrowserEngineKind::CefEngine;
+        let initial_engine = BrowserEngineKind::from_preference(
+            &config.preferred_engine,
+            Self::is_headless_or_offline_env(),
+        );
 
         let mut store = StorePanelState::default();
         if let Some(ref client) = config.client {
@@ -693,8 +702,13 @@ impl BrowserWorkspace {
             }
             crate::ui::drop_exclusive_images_app(cx, to_drop);
             #[cfg(target_os = "macos")]
-            if let Some(mut wv) = this.wkwebview.take() {
-                wv.destroy();
+            {
+                for (tab_key, mut wv) in std::mem::take(&mut this.wkwebviews) {
+                    wv.destroy();
+                    this.session_registry.unregister_backend(&tab_key);
+                }
+                this.wkwebview_listeners.clear();
+                this.wkwebview_pending_urls.clear();
             }
             this.session_registry.unregister_backend(&this.active_session_id);
         })
@@ -715,23 +729,33 @@ impl BrowserWorkspace {
             .unwrap_or_else(|| DEFAULT_BROWSER_SESSION_ID.to_string());
 
         let mut tab_cef_ids = BTreeMap::new();
-        let initial_cef_tab_id = cef_host.open_tab(&initial_url, false, false);
-        cef_host.focus_tab(initial_cef_tab_id);
-        tab_cef_ids.insert(initial_tab_key, initial_cef_tab_id);
+        let initial_cef_tab_id = if initial_engine == BrowserEngineKind::CefEngine {
+            let tid = cef_host.open_tab(&initial_url, false, false);
+            cef_host.focus_tab(tid);
+            tab_cef_ids.insert(initial_tab_key.clone(), tid);
+            tid
+        } else {
+            0
+        };
 
         let host_for_surface = Arc::clone(&cef_host);
         let handle_for_surface = tokio_handle.clone();
         let pal_for_surface = config.palette;
         let lang_for_surface = config.language_id.clone();
+        let start_cef_visible = initial_engine == BrowserEngineKind::CefEngine;
         let cef_surface = cx.new(move |scx| {
-            CefEngineSurface::new(
+            let mut s = CefEngineSurface::new(
                 host_for_surface,
                 initial_cef_tab_id,
                 handle_for_surface,
                 pal_for_surface,
                 lang_for_surface,
                 scx,
-            )
+            );
+            if !start_cef_visible {
+                s.set_visible(false, scx);
+            }
+            s
         });
         let cef_sub = cx.observe(&cef_surface, |this, surf, cx| {
             this.sync_from_cef_surface(&surf, cx);
@@ -762,9 +786,21 @@ impl BrowserWorkspace {
         })
         .detach();
 
-        // Auto-connect if the CEF 156 sidecar is already installed locally (never blocks tests).
-        if !Self::is_headless_or_offline_env() && cef_host.is_installed() {
+        // Auto-connect CEF only when CEF is the active engine and installed locally (never blocks tests).
+        if initial_engine == BrowserEngineKind::CefEngine
+            && !Self::is_headless_or_offline_env()
+            && cef_host.is_installed()
+        {
             cef_host.connect_async();
+        } else if initial_engine != BrowserEngineKind::CefEngine {
+            cef_host.set_ui_visible(false);
+        }
+
+        #[cfg(target_os = "macos")]
+        let mut wkwebview_pending_urls = BTreeMap::new();
+        #[cfg(target_os = "macos")]
+        if !initial_url.trim().is_empty() {
+            wkwebview_pending_urls.insert(initial_tab_key.clone(), initial_url.clone());
         }
 
         Self {
@@ -787,11 +823,16 @@ impl BrowserWorkspace {
             unlocked_vault_key: config.unlocked_vault_key,
             tokio_handle,
             #[cfg(target_os = "macos")]
-            wkwebview: None,
+            wkwebviews: BTreeMap::new(),
             #[cfg(target_os = "macos")]
-            wkwebview_listener_started: false,
+            wkwebview_listeners: std::collections::HashSet::new(),
             #[cfg(target_os = "macos")]
-            wkwebview_pending_url: Some(initial_url.clone()),
+            wkwebview_pending_urls,
+            #[cfg(target_os = "macos")]
+            wkwebview_host_ns_view: None,
+            #[cfg(target_os = "macos")]
+            cef_cookie_migration_started: false,
+            wkwebview_zooms: BTreeMap::new(),
             #[cfg(target_os = "macos")]
             pending_profile_cookie_restore: false,
             #[cfg(target_os = "macos")]
@@ -1309,8 +1350,12 @@ impl BrowserWorkspace {
 
     pub fn set_palette(&mut self, palette: TdesktopThemePalette) {
         self.palette = palette;
-        self.cef_host
-            .set_color_scheme(palette.openbot_palette().scheme.is_dark());
+        let is_dark = palette.openbot_palette().scheme.is_dark();
+        self.cef_host.set_color_scheme(is_dark);
+        #[cfg(target_os = "macos")]
+        for wv in self.wkwebviews.values() {
+            wv.set_color_scheme(is_dark);
+        }
     }
 
     pub fn set_language(&mut self, lang_id: impl Into<String>) {
@@ -1324,10 +1369,14 @@ impl BrowserWorkspace {
         cx: &mut Context<Self>,
     ) {
         let lang = lang_id.into();
+        let is_dark = palette.openbot_palette().scheme.is_dark();
         self.palette = palette;
         self.language_id = lang.clone();
-        self.cef_host
-            .set_color_scheme(palette.openbot_palette().scheme.is_dark());
+        self.cef_host.set_color_scheme(is_dark);
+        #[cfg(target_os = "macos")]
+        for wv in self.wkwebviews.values() {
+            wv.set_color_scheme(is_dark);
+        }
         if let Some(ref surface) = self.cef_surface {
             let lang_clone = lang.clone();
             surface.update(cx, |s, scx| s.set_palette(palette, lang_clone, scx));
@@ -1388,6 +1437,59 @@ impl BrowserWorkspace {
         }
     }
 
+    pub fn active_wkwebview_tab_key(&self) -> String {
+        self.session
+            .active_tab_id
+            .clone()
+            .unwrap_or_else(|| self.active_session_id.clone())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn active_wkwebview(&self) -> Option<&EmbeddedWkWebView> {
+        let key = self.active_wkwebview_tab_key();
+        self.wkwebviews.get(&key)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn active_wkwebview_mut(&mut self) -> Option<&mut EmbeddedWkWebView> {
+        let key = self.active_wkwebview_tab_key();
+        self.wkwebviews.get_mut(&key)
+    }
+
+    pub fn set_host_ns_view_addr(&mut self, addr: Option<usize>) {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(a) = addr.filter(|&v| v != 0) {
+                self.wkwebview_host_ns_view = Some(a);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = addr;
+    }
+
+    pub fn active_zoom_level(&self) -> f64 {
+        match self.active_engine {
+            BrowserEngineKind::CefEngine => self
+                .active_cef_tab_state()
+                .map(|t| t.zoom)
+                .unwrap_or(1.0),
+            BrowserEngineKind::WkWebView => {
+                let key = self.active_wkwebview_tab_key();
+                self.wkwebview_zooms.get(&key).copied().unwrap_or(1.0)
+            }
+            BrowserEngineKind::RustCdp => 1.0,
+        }
+    }
+
+    pub fn blur_active_wkwebview(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(wv) = self.active_wkwebview() {
+            wv.clear_became_first_responder();
+            wv.blur_active_dom_element();
+            wv.restore_parent_first_responder();
+        }
+    }
+
     pub fn update_client(&mut self, client: Arc<TelegramClient>, cx: &mut Context<Self>) {
         self.tokio_handle = Some(client.runtime().handle().clone());
         self.store.installed_apps = client.list_installed_automation_apps_cached();
@@ -1439,10 +1541,18 @@ impl BrowserWorkspace {
             || self.active_engine != BrowserEngineKind::WkWebView
     }
 
+    /// True when native macOS `WKWebView` may be displayed in either Fullscreen `BrowserWorkspace`
+    /// OR the Chats Right Side Panel Browser.
+    pub fn is_wkwebview_surface_visible(&self) -> bool {
+        self.active_engine == BrowserEngineKind::WkWebView
+            && (!self.is_workspace_occluded()
+                || (self.side_panel_preview_active && !self.side_panel_occluded))
+    }
+
     pub fn is_native_webview_visible(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
-            self.wkwebview.as_ref().is_some_and(|wv| !wv.is_hidden())
+            self.wkwebviews.values().any(|wv| !wv.is_hidden())
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -1453,11 +1563,9 @@ impl BrowserWorkspace {
     pub fn has_pending_webview_focus_claim(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
-            !self.is_workspace_occluded()
-                && self.active_engine == BrowserEngineKind::WkWebView
+            self.is_wkwebview_surface_visible()
                 && self
-                    .wkwebview
-                    .as_ref()
+                    .active_wkwebview()
                     .is_some_and(|wv| !wv.is_hidden() && wv.has_pending_became_first_responder())
         }
         #[cfg(not(target_os = "macos"))]
@@ -1470,16 +1578,13 @@ impl BrowserWorkspace {
         #[cfg(target_os = "macos")]
         {
             let claimed = self
-                .wkwebview
-                .as_ref()
+                .active_wkwebview()
                 .is_some_and(|wv| wv.take_became_first_responder());
-            if claimed
-                && !self.is_workspace_occluded()
-                && self.active_engine == BrowserEngineKind::WkWebView
-                && self.active_input != ActiveBrowserInput::None
-            {
-                self.assign_active_input(ActiveBrowserInput::None);
-                cx.notify();
+            if claimed && self.is_wkwebview_surface_visible() {
+                if self.active_input != ActiveBrowserInput::None {
+                    self.assign_active_input(ActiveBrowserInput::None);
+                    cx.notify();
+                }
                 return true;
             }
             false
@@ -1493,8 +1598,23 @@ impl BrowserWorkspace {
 
     pub fn set_native_webview_hidden(&mut self, hidden: bool) {
         #[cfg(target_os = "macos")]
-        if let Some(ref mut wv) = self.wkwebview {
-            wv.set_hidden(hidden);
+        {
+            if hidden {
+                for wv in self.wkwebviews.values_mut() {
+                    wv.set_allow_first_responder(false);
+                    wv.set_hidden(true);
+                }
+            } else {
+                let active_key = self.active_wkwebview_tab_key();
+                for (k, wv) in self.wkwebviews.iter_mut() {
+                    if *k == active_key {
+                        wv.set_hidden(false);
+                    } else {
+                        wv.set_allow_first_responder(false);
+                        wv.set_hidden(true);
+                    }
+                }
+            }
         }
         #[cfg(not(target_os = "macos"))]
         let _ = hidden;
@@ -1519,6 +1639,9 @@ impl BrowserWorkspace {
         }
         let was_visible = self.is_cdp_surface_visible();
         self.side_panel_occluded = occluded;
+        if !self.is_wkwebview_surface_visible() {
+            self.set_native_webview_hidden(true);
+        }
         self.sync_cef_visibility(cx);
         if was_visible != self.is_cdp_surface_visible() {
             self.sync_cdp_surface_interactivity(cx);
@@ -1534,6 +1657,9 @@ impl BrowserWorkspace {
     pub fn set_side_panel_preview_active(&mut self, active: bool, cx: &mut Context<Self>) {
         let changed = self.side_panel_preview_active != active;
         self.side_panel_preview_active = active;
+        if !self.is_wkwebview_surface_visible() {
+            self.set_native_webview_hidden(true);
+        }
         // CRITICAL: Sync CEF visibility BEFORE focusing the active tab so `CefEngineHost` sets
         // `ui_visible = true` and `CefEngineSurface` sets `visible = true` before `focus_tab`
         // computes `SetVisibleTabs` and frames begin arriving over Mach IOSurface!
@@ -1624,7 +1750,7 @@ impl BrowserWorkspace {
         self.side_panel_occluded = side_panel_occluded;
         self.side_panel_preview_active = side_panel_preview_active;
 
-        if external_occluded || !workspace_visible {
+        if !self.is_wkwebview_surface_visible() {
             self.set_native_webview_hidden(true);
         }
 
@@ -1701,7 +1827,8 @@ impl BrowserWorkspace {
     }
 
     pub(crate) fn sync_cef_visibility(&self, cx: &mut Context<Self>) {
-        let is_shown = self.is_cdp_surface_visible();
+        let is_shown =
+            self.active_engine == BrowserEngineKind::CefEngine && self.is_cdp_surface_visible();
         self.cef_host.set_ui_visible(is_shown);
         if let Some(ref surface) = self.cef_surface {
             surface.update(cx, |s, scx| s.set_visible(is_shown, scx));
@@ -1711,7 +1838,7 @@ impl BrowserWorkspace {
     pub fn set_occluded(&mut self, occluded: bool, cx: &mut Context<Self>) {
         let was_workspace_occluded = self.is_workspace_occluded();
         self.external_occluded = occluded;
-        if occluded {
+        if !self.is_wkwebview_surface_visible() {
             self.set_native_webview_hidden(true);
         }
         if was_workspace_occluded != self.is_workspace_occluded() {
@@ -1747,7 +1874,7 @@ impl BrowserWorkspace {
                 self.cef_host.focus_tab(tid);
             }
         }
-        if !visible {
+        if !self.is_wkwebview_surface_visible() {
             self.set_native_webview_hidden(true);
         }
         if was_workspace_occluded != self.is_workspace_occluded() {
@@ -1833,12 +1960,7 @@ impl BrowserWorkspace {
         let is_non_none = target != ActiveBrowserInput::None;
         self.assign_active_input(target);
         if is_non_none {
-            #[cfg(target_os = "macos")]
-            if let Some(ref wv) = self.wkwebview {
-                wv.clear_became_first_responder();
-                wv.blur_active_dom_element();
-                wv.restore_parent_first_responder();
-            }
+            self.blur_active_wkwebview();
         }
         if is_non_none && window.is_some() {
             self.last_set_active_input_had_window = true;
@@ -2927,7 +3049,10 @@ impl BrowserWorkspace {
             return;
         }
 
-        self.set_native_webview_hidden(true);
+        let is_wk_backend = backend.backend_kind() == BrowserBackendKind::WkWebView;
+        if !is_wk_backend {
+            self.set_native_webview_hidden(true);
+        }
         self.active_session_id = trimmed_sid.clone();
         self.control_mode = session_control_mode;
 
@@ -2954,6 +3079,25 @@ impl BrowserWorkspace {
                 && !self.cef_host.is_connected()
             {
                 self.cef_host.connect_async();
+            }
+            self.attached_raw_backend = Some(Arc::clone(&backend));
+            self.active_backend = Some(Arc::clone(&backend));
+        } else if is_wk_backend && cfg!(target_os = "macos") && !Self::is_headless_or_offline_env()
+        {
+            self.active_engine = BrowserEngineKind::WkWebView;
+            self.sync_cef_visibility(cx);
+            #[cfg(target_os = "macos")]
+            {
+                let show_active = self.is_wkwebview_surface_visible();
+                for (k, wv) in self.wkwebviews.iter_mut() {
+                    if *k != trimmed_sid {
+                        wv.set_allow_first_responder(false);
+                        wv.set_hidden(true);
+                    } else if !show_active {
+                        wv.set_allow_first_responder(false);
+                        wv.set_hidden(true);
+                    }
+                }
             }
             self.attached_raw_backend = Some(Arc::clone(&backend));
             self.active_backend = Some(Arc::clone(&backend));
@@ -3027,11 +3171,21 @@ impl BrowserWorkspace {
             self.page_title = t.clone();
         }
 
-        // For live native CEF tabs, reflect the real Chromium document loading state rather than
+        // For live native CEF/WKWebView tabs, reflect the real document loading state rather than
         // forcing `tab.loading = AiControlling` (which desynchronized the side-panel Stop/Reload
         // toolbar icon from the click handler).
         let effective_tab_loading = if let Some(cef_tid) = shared_cef_tab {
             let live_loading = self.cef_host.tab(cef_tid).is_some_and(|t| t.loading);
+            self.is_loading = live_loading;
+            live_loading
+        } else if is_wk_backend {
+            #[cfg(target_os = "macos")]
+            let live_loading = self
+                .wkwebviews
+                .get(&trimmed_sid)
+                .is_some_and(|wv| wv.is_loading());
+            #[cfg(not(target_os = "macos"))]
+            let live_loading = false;
             self.is_loading = live_loading;
             live_loading
         } else {
@@ -3555,11 +3709,15 @@ impl BrowserWorkspace {
             let cef_host = Arc::clone(&self.cef_host);
             let handle = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
             cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                let cookies = run_on_tokio(&handle, async move {
-                    cef_host.list_profile_cookies_async().await.unwrap_or_default()
-                })
-                .await
-                .unwrap_or_default();
+                let cookies = if cef_host.is_connected() {
+                    run_on_tokio(&handle, async move {
+                        cef_host.list_profile_cookies_async().await.unwrap_or_default()
+                    })
+                    .await
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 let converted: Vec<bot_browser::BrowserCookie> = cookies
                     .iter()
                     .map(Self::wire_cookie_to_browser_cookie)
@@ -3569,11 +3727,13 @@ impl BrowserWorkspace {
                         this.current_url = u.clone();
                         this.url_input = u.clone();
                     }
-                    if this.wkwebview.is_some() {
+                    let tab_key = this.active_wkwebview_tab_key();
+                    if this.wkwebviews.contains_key(&tab_key) {
                         this.set_engine_kind(BrowserEngineKind::WkWebView, cx);
-                        if let Some(ref wv) = this.wkwebview {
+                        if let Some(wv) = this.wkwebviews.get(&tab_key) {
                             let backend = wv.backend();
                             let url_after = target_url.clone();
+                            let tab_key_after = tab_key.clone();
                             let handle_imp =
                                 resolve_browser_tokio_handle(this.tokio_handle.as_ref());
                             cx.spawn(async move |weak2: WeakEntity<Self>, app2: &mut AsyncApp| {
@@ -3584,9 +3744,10 @@ impl BrowserWorkspace {
                                     .await;
                                 }
                                 let _ = weak2.update(app2, |this2, cx2| {
-                                    if let (Some(wv2), Some(u)) =
-                                        (&mut this2.wkwebview, url_after.as_deref())
-                                    {
+                                    if let (Some(wv2), Some(u)) = (
+                                        this2.wkwebviews.get_mut(&tab_key_after),
+                                        url_after.as_deref(),
+                                    ) {
                                         wv2.load_url(u);
                                     }
                                     cx2.notify();
@@ -3596,7 +3757,7 @@ impl BrowserWorkspace {
                         }
                     } else {
                         this.pending_wkwebview_cookies = Some((converted, target_url.clone()));
-                        this.wkwebview_pending_url = None;
+                        this.wkwebview_pending_urls.remove(&tab_key);
                         this.set_engine_kind(BrowserEngineKind::WkWebView, cx);
                     }
                 });
@@ -3632,8 +3793,8 @@ impl BrowserWorkspace {
             self.status_banner = Some(
                 tr_str(
                     &self.language_id,
-                    "当前环境不支持原生 WKWebView，已保持 Fabushi Browser Engine 引擎模式。",
-                    "Native WKWebView unavailable in headless/non-macOS env; staying on Fabushi Browser Engine.",
+                    "当前环境不支持原生 WKWebView，已保持 Fabushi Chromium 引擎模式。",
+                    "Native WebKit unavailable in headless/non-macOS env; staying on Fabushi Chromium Engine.",
                 )
                 .to_string(),
             );
@@ -3644,6 +3805,7 @@ impl BrowserWorkspace {
             return;
         }
         self.active_engine = engine;
+        self.sync_cef_visibility(cx);
         match engine {
             BrowserEngineKind::CefEngine => {
                 self.set_native_webview_hidden(true);
@@ -3680,17 +3842,35 @@ impl BrowserWorkspace {
             BrowserEngineKind::WkWebView => {
                 #[cfg(target_os = "macos")]
                 {
-                    let hidden = self.is_occluded();
-                    let cur_url = self.current_url.clone();
-                    if let Some(ref mut wv) = self.wkwebview {
-                        let backend: Arc<dyn BrowserSessionBackend> = wv.backend();
-                        wv.set_hidden(hidden);
-                        if !cur_url.is_empty() {
-                            wv.load_url_if_changed(&cur_url);
+                    let show_active = self.is_wkwebview_surface_visible();
+                    let active_key = self.active_wkwebview_tab_key();
+                    let cur_url = if !self.current_url.is_empty() {
+                        self.current_url.clone()
+                    } else {
+                        self.url_input.clone()
+                    };
+                    for (k, wv) in self.wkwebviews.iter_mut() {
+                        if *k != active_key {
+                            wv.set_allow_first_responder(false);
+                            wv.set_hidden(true);
                         }
+                    }
+                    let existing_backend: Option<Arc<dyn BrowserSessionBackend>> =
+                        if let Some(wv) = self.wkwebviews.get_mut(&active_key) {
+                            wv.set_hidden(!show_active);
+                            if !cur_url.is_empty() {
+                                wv.load_url_if_changed(&cur_url);
+                            }
+                            Some(wv.backend() as Arc<dyn BrowserSessionBackend>)
+                        } else {
+                            if !cur_url.is_empty() && self.pending_wkwebview_cookies.is_none() {
+                                self.wkwebview_pending_urls
+                                    .insert(active_key.clone(), cur_url);
+                            }
+                            None
+                        };
+                    if let Some(backend) = existing_backend {
                         self.register_current_backend_with_registry(backend, cx);
-                    } else if !cur_url.is_empty() {
-                        self.wkwebview_pending_url = Some(cur_url);
                     }
                 }
             }
@@ -3816,14 +3996,16 @@ impl BrowserWorkspace {
         #[cfg(target_os = "macos")]
         if self.active_engine == BrowserEngineKind::WkWebView && !Self::is_headless_or_offline_env()
         {
-            if let Some(ref mut wv) = self.wkwebview {
+            let tab_key = self.active_wkwebview_tab_key();
+            if let Some(wv) = self.wkwebviews.get_mut(&tab_key) {
                 wv.load_url(&target);
+                self.wkwebview_pending_urls.remove(&tab_key);
                 self.current_url = target;
                 self.sync_active_tab_from_fields(cx);
                 cx.notify();
                 return;
             }
-            self.wkwebview_pending_url = Some(target.clone());
+            self.wkwebview_pending_urls.insert(tab_key, target.clone());
             self.current_url = target;
             self.sync_active_tab_from_fields(cx);
             cx.notify();
@@ -3950,7 +4132,7 @@ impl BrowserWorkspace {
         #[cfg(target_os = "macos")]
         if self.active_engine == BrowserEngineKind::WkWebView && !Self::is_headless_or_offline_env()
         {
-            if let Some(ref mut wv) = self.wkwebview {
+            if let Some(wv) = self.active_wkwebview_mut() {
                 let _ = wv.go_back();
             }
             cx.notify();
@@ -3992,7 +4174,7 @@ impl BrowserWorkspace {
         #[cfg(target_os = "macos")]
         if self.active_engine == BrowserEngineKind::WkWebView && !Self::is_headless_or_offline_env()
         {
-            if let Some(ref mut wv) = self.wkwebview {
+            if let Some(wv) = self.active_wkwebview_mut() {
                 let _ = wv.go_forward();
             }
             cx.notify();
@@ -4051,9 +4233,15 @@ impl BrowserWorkspace {
         #[cfg(target_os = "macos")]
         if self.active_engine == BrowserEngineKind::WkWebView && !Self::is_headless_or_offline_env()
         {
-            if let Some(ref mut wv) = self.wkwebview {
+            self.is_loading = true;
+            self.last_error = None;
+            if let Some(tab) = self.session.active_tab_mut() {
+                tab.loading = true;
+            }
+            if let Some(wv) = self.active_wkwebview_mut() {
                 wv.reload();
             }
+            cx.emit(BrowserWorkspaceEvent::TabsUpdated);
             cx.notify();
             return;
         }
@@ -4079,6 +4267,13 @@ impl BrowserWorkspace {
         if self.active_engine == BrowserEngineKind::CefEngine {
             if let Some(tid) = self.active_cef_tab_id() {
                 self.cef_host.stop(tid);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if self.active_engine == BrowserEngineKind::WkWebView && !Self::is_headless_or_offline_env()
+        {
+            if let Some(wv) = self.active_wkwebview_mut() {
+                wv.stop_loading();
             }
         }
         if let Some(tab) = self.session.active_tab_mut() {
@@ -4210,6 +4405,14 @@ impl BrowserWorkspace {
         };
 
         if !trimmed_sid.is_empty() {
+            #[cfg(target_os = "macos")]
+            if let Some(wv) = self.wkwebviews.get(trimmed_sid) {
+                let u = sanitize_url(&wv.current_url());
+                let t = sanitize_title(&wv.page_title());
+                if u.is_some() || t.is_some() {
+                    return (u, t);
+                }
+            }
             if let Some(&cef_tid) = self.tab_cef_ids.get(trimmed_sid) {
                 if let Some(ct) = self.cef_host.tab(cef_tid) {
                     let u = sanitize_url(&ct.url);
@@ -4233,6 +4436,20 @@ impl BrowserWorkspace {
             .map(|o| o.host().to_ascii_lowercase())
         {
             for tab in &self.session.tabs {
+                #[cfg(target_os = "macos")]
+                if let Some(wv) = self.wkwebviews.get(&tab.id) {
+                    let candidate_url =
+                        sanitize_url(&wv.current_url()).or_else(|| sanitize_url(&tab.url));
+                    if let Some(ref u) = candidate_url {
+                        if let Ok(o) = bot_browser::NormalizedOrigin::parse(u) {
+                            if o.host().eq_ignore_ascii_case(&hint_host) {
+                                let title = sanitize_title(&wv.page_title())
+                                    .or_else(|| sanitize_title(&tab.title));
+                                return (candidate_url, title);
+                            }
+                        }
+                    }
+                }
                 let live_ct = self
                     .tab_cef_ids
                     .get(&tab.id)
@@ -4255,6 +4472,16 @@ impl BrowserWorkspace {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        if self.active_engine == BrowserEngineKind::WkWebView {
+            if let Some(wv) = self.active_wkwebview() {
+                let u = sanitize_url(&wv.current_url());
+                let t = sanitize_title(&wv.page_title());
+                if u.is_some() || t.is_some() {
+                    return (u, t);
+                }
+            }
+        }
         if let Some(tid) = self.active_cef_tab_id() {
             if let Some(ct) = self.cef_host.tab(tid) {
                 let u = sanitize_url(&ct.url);
@@ -4270,9 +4497,10 @@ impl BrowserWorkspace {
         )
     }
 
-    /// Binds a live CEF tab matching `session_id` (or `url_hint` host, or active navigated tab)
-    /// into `self.session_registry` under `session_id` so a resumed/restarted bot attaches directly
-    /// to the exact tab where the user just logged in instead of opening a fresh blank tab.
+    /// Binds a live browser tab (CEF or macOS `WKWebView`) matching `session_id` (or `url_hint`
+    /// host, or active navigated tab) into `self.session_registry` under `session_id` so a
+    /// resumed/restarted bot attaches directly to the exact tab where the user just logged in
+    /// instead of opening a fresh blank tab.
     pub fn bind_live_cef_tab_for_session(
         &mut self,
         session_id: &str,
@@ -4285,7 +4513,7 @@ impl BrowserWorkspace {
         Option<String>,
     )> {
         let trimmed_sid = session_id.trim();
-        if trimmed_sid.is_empty() || self.active_engine != BrowserEngineKind::CefEngine {
+        if trimmed_sid.is_empty() {
             return None;
         }
         let hint_url = url_hint
@@ -4294,6 +4522,76 @@ impl BrowserWorkspace {
         let hint_host = hint_url
             .and_then(|u| bot_browser::NormalizedOrigin::parse(u).ok())
             .map(|o| o.host().to_ascii_lowercase());
+
+        #[cfg(target_os = "macos")]
+        if self.active_engine == BrowserEngineKind::WkWebView && !Self::is_headless_or_offline_env()
+        {
+            let mut matched_key = self
+                .wkwebviews
+                .contains_key(trimmed_sid)
+                .then(|| trimmed_sid.to_string());
+            if matched_key.is_none() {
+                if let Some(ref host) = hint_host {
+                    for (k, wv) in &self.wkwebviews {
+                        let candidate_url = wv.current_url();
+                        if let Ok(o) = bot_browser::NormalizedOrigin::parse(&candidate_url) {
+                            if o.host().eq_ignore_ascii_case(host) {
+                                matched_key = Some(k.clone());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if matched_key.is_none() {
+                let active_key = self.active_wkwebview_tab_key();
+                if let Some(wv) = self.wkwebviews.get(&active_key) {
+                    let cur = wv.current_url();
+                    let u = cur.trim();
+                    if !u.is_empty()
+                        && !u.eq_ignore_ascii_case("about:blank")
+                        && !u.eq_ignore_ascii_case(BROWSER_NEW_TAB_URL)
+                    {
+                        matched_key = Some(active_key);
+                    }
+                }
+            }
+            if matched_key.is_none() && open_if_missing {
+                if let Ok(backend) = self.ensure_wkwebview_tab_for_bot_session(trimmed_sid, cx) {
+                    let sess = self
+                        .session_registry
+                        .register_active_backend(trimmed_sid.to_string(), backend);
+                    let live_url = self
+                        .wkwebviews
+                        .get(trimmed_sid)
+                        .map(|w| w.current_url())
+                        .filter(|u| !u.trim().is_empty() && !u.eq_ignore_ascii_case("about:blank"));
+                    let live_title = self
+                        .wkwebviews
+                        .get(trimmed_sid)
+                        .map(|w| w.page_title())
+                        .filter(|t| !t.trim().is_empty());
+                    return Some((sess, live_url, live_title));
+                }
+            }
+            let key = matched_key?;
+            let wv = self.wkwebviews.get(&key)?;
+            let backend: Arc<dyn BrowserSessionBackend> = wv.backend();
+            let live_url = Some(wv.current_url())
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("about:blank"));
+            let live_title = Some(wv.page_title())
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty());
+            let sess = self
+                .session_registry
+                .register_active_backend(trimmed_sid.to_string(), backend);
+            return Some((sess, live_url, live_title));
+        }
+
+        if self.active_engine != BrowserEngineKind::CefEngine {
+            return None;
+        }
 
         let mut resolved_cef_tid = self.tab_cef_ids.get(trimmed_sid).copied();
 
@@ -4403,7 +4701,7 @@ impl BrowserWorkspace {
             tab.recording = self.recorder.is_dom_recording;
         }
         #[cfg(target_os = "macos")]
-        if let Some(ref wv) = self.wkwebview {
+        for wv in self.wkwebviews.values() {
             wv.set_dom_recording(self.recorder.is_dom_recording);
         }
         cx.emit(BrowserWorkspaceEvent::TabsUpdated);
@@ -4645,6 +4943,11 @@ impl BrowserWorkspace {
         self.can_go_back = false;
         self.can_go_forward = false;
         self.sync_cdp_surface_interactivity(cx);
+        #[cfg(target_os = "macos")]
+        if self.active_engine == BrowserEngineKind::WkWebView {
+            // Hide previous tab's native WKWebView immediately so the newly opened tab attaches cleanly.
+            self.set_native_webview_hidden(true);
+        }
         let opened_directly_in_cef = if self.active_engine == BrowserEngineKind::CefEngine {
             let existed = self.tab_cef_ids.contains_key(&tab_id);
             let _ = self.ensure_cef_tab_for_key(&tab_id, &resolved_url, cx);
@@ -4667,7 +4970,7 @@ impl BrowserWorkspace {
     }
 
     /// Switches to an existing tab in `self.session` and synchronizes the active engine
-    /// (preserving live CEF tabs or attaching directly to a live `BrowserSessionRegistry` session).
+    /// (preserving live CEF/WKWebView tabs or attaching directly to a live `BrowserSessionRegistry` session).
     pub fn activate_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) -> bool {
         self.close_all_browser_popovers();
         let already_active = self.session.active_tab_id.as_deref() == Some(tab_id);
@@ -4678,16 +4981,49 @@ impl BrowserWorkspace {
             let tab_meta = self.session.tab_by_id(tab_id).cloned();
             let backend = live_sess.backend();
             let mode = live_sess.control_mode();
+            #[cfg(target_os = "macos")]
+            let (live_url, live_title, live_back, live_fwd) =
+                if let Some(wv) = self.wkwebviews.get(tab_id) {
+                    let u = wv.current_url();
+                    let t = wv.page_title();
+                    (
+                        (!u.trim().is_empty() && !u.eq_ignore_ascii_case("about:blank"))
+                            .then_some(u)
+                            .or_else(|| tab_meta.as_ref().map(|m| m.url.clone())),
+                        (!t.trim().is_empty())
+                            .then_some(t)
+                            .or_else(|| tab_meta.as_ref().map(|m| m.title.clone())),
+                        Some(wv.can_go_back()),
+                        Some(wv.can_go_forward()),
+                    )
+                } else {
+                    (
+                        tab_meta.as_ref().map(|t| t.url.clone()),
+                        tab_meta.as_ref().map(|t| t.title.clone()),
+                        None,
+                        None,
+                    )
+                };
+            #[cfg(not(target_os = "macos"))]
+            let (live_url, live_title) = (
+                tab_meta.as_ref().map(|t| t.url.clone()),
+                tab_meta.as_ref().map(|t| t.title.clone()),
+            );
             self.attach_live_bot_session(
                 tab_id.to_string(),
                 backend,
                 live_sess,
-                tab_meta.as_ref().map(|t| t.url.clone()),
-                tab_meta.as_ref().map(|t| t.title.clone()),
+                live_url,
+                live_title,
                 None,
                 Some(mode),
                 cx,
             );
+            #[cfg(target_os = "macos")]
+            if let (Some(b), Some(f)) = (live_back, live_fwd) {
+                self.can_go_back = b;
+                self.can_go_forward = f;
+            }
             return true;
         }
         // Switching to a regular user tab: detach any prior bot tab's automation listener and
@@ -4722,6 +5058,44 @@ impl BrowserWorkspace {
                     }
                 } else if !already_active && !tab.url.is_empty() {
                     self.navigate(&tab.url, cx);
+                }
+            } else if self.active_engine == BrowserEngineKind::WkWebView
+                && cfg!(target_os = "macos")
+                && !Self::is_headless_or_offline_env()
+            {
+                #[cfg(target_os = "macos")]
+                {
+                    for (k, wv) in self.wkwebviews.iter_mut() {
+                        if k != tab_id {
+                            wv.set_allow_first_responder(false);
+                            wv.set_hidden(true);
+                        }
+                    }
+                    let existing_backend: Option<Arc<dyn BrowserSessionBackend>> =
+                        if let Some(wv) = self.wkwebviews.get(tab_id) {
+                            let cur = wv.current_url();
+                            if !cur.trim().is_empty() && !cur.eq_ignore_ascii_case("about:blank") {
+                                self.current_url = cur.clone();
+                                self.url_input = cur;
+                            }
+                            let title = wv.page_title();
+                            if !title.trim().is_empty() {
+                                self.page_title = title;
+                            }
+                            self.can_go_back = wv.can_go_back();
+                            self.can_go_forward = wv.can_go_forward();
+                            self.is_loading = wv.is_loading();
+                            Some(wv.backend() as Arc<dyn BrowserSessionBackend>)
+                        } else {
+                            if !tab.url.trim().is_empty() {
+                                self.wkwebview_pending_urls
+                                    .insert(tab_id.to_string(), tab.url.clone());
+                            }
+                            None
+                        };
+                    if let Some(backend) = existing_backend {
+                        self.register_current_backend_with_registry(backend, cx);
+                    }
                 }
             } else if !already_active && !tab.url.is_empty() {
                 self.navigate(&tab.url, cx);
@@ -4801,13 +5175,23 @@ impl BrowserWorkspace {
     pub fn close_tabs(&mut self, tab_ids: &[String], cx: &mut Context<Self>) -> usize {
         self.close_all_browser_popovers();
         let prev_active = self.session.active_tab_id.clone();
-        // Drop GPU images and close CEF engine tabs for closing tabs
+        // Drop GPU images and close CEF / macOS WKWebView instances for closing tabs
         let mut closing_previews = Vec::new();
         for id in tab_ids {
             if let Some(cef_tid) = self.tab_cef_ids.remove(id) {
                 self.cef_host.set_tab_ui_attached(cef_tid, false);
                 self.cef_host.close_tab(cef_tid);
             }
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(mut wv) = self.wkwebviews.remove(id) {
+                    wv.destroy();
+                }
+                self.wkwebview_listeners.remove(id);
+                self.wkwebview_pending_urls.remove(id);
+            }
+            self.wkwebview_zooms.remove(id);
+            self.session_registry.unregister_backend(id);
             if let Some(tab) = self.session.tab_by_id_mut(id) {
                 if let Some(img) = tab.preview.image.take() {
                     closing_previews.push(img);
@@ -4829,6 +5213,7 @@ impl BrowserWorkspace {
             self.can_go_back = false;
             self.can_go_forward = false;
             self.is_loading = false;
+            self.set_native_webview_hidden(true);
             self.sync_cdp_surface_interactivity(cx);
             cx.emit(BrowserWorkspaceEvent::TabsUpdated);
             cx.emit(BrowserWorkspaceEvent::BackToChat {
@@ -5358,13 +5743,17 @@ impl BrowserWorkspace {
         #[cfg(target_os = "macos")]
         if self.active_engine == BrowserEngineKind::WkWebView && !Self::is_headless_or_offline_env()
         {
-            if let Some(mut old_wv) = self.wkwebview.take() {
+            for (tab_key, mut old_wv) in std::mem::take(&mut self.wkwebviews) {
                 old_wv.destroy();
+                self.session_registry.unregister_backend(&tab_key);
             }
-            self.wkwebview_listener_started = false;
+            self.wkwebview_listeners.clear();
+            self.wkwebview_pending_urls.clear();
             self.active_backend = None;
             if !self.current_url.is_empty() {
-                self.wkwebview_pending_url = Some(self.current_url.clone());
+                let active_key = self.active_wkwebview_tab_key();
+                self.wkwebview_pending_urls
+                    .insert(active_key, self.current_url.clone());
             }
             self.pending_profile_cookie_restore = true;
             cx.notify();
@@ -6235,19 +6624,130 @@ impl BrowserWorkspace {
     }
 
     #[cfg(target_os = "macos")]
-    fn drain_wkwebview_events(&mut self, cx: &mut Context<Self>) {
-        let events = match self.wkwebview.as_ref() {
+    fn spawn_wkwebview_listener_for_tab(
+        &mut self,
+        tab_key: String,
+        mut wakeup_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+        cx: &mut Context<Self>,
+    ) {
+        self.wkwebview_listeners.insert(tab_key.clone());
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            while wakeup_rx.recv().await.is_some() {
+                let alive = weak
+                    .update(app, |this, cx| {
+                        this.drain_wkwebview_events_for_tab(&tab_key, cx);
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn build_wkwebview_config(&self) -> WkWebViewConfig {
+        let profile_id = self.wkwebview_profile_id();
+        let is_dark = self.palette.openbot_palette().scheme.is_dark();
+        WkWebViewConfig::browser_profile(&profile_id)
+            .with_dark_mode(is_dark)
+            .with_downloads_dir(Some(self.cef_host.downloads_dir()))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn maybe_migrate_cef_cookies_to_wkwebview_once(
+        &mut self,
+        tab_key: &str,
+        backend: Arc<dyn BrowserSessionBackend>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cef_cookie_migration_started || Self::is_headless_or_offline_env() {
+            return;
+        }
+        self.cef_cookie_migration_started = true;
+        let marker = self.data_dir.join("wkwebview_cef_cookies_migrated_v1");
+        if marker.exists() {
+            return;
+        }
+        let profile_dir = self.cef_host.profile_dir();
+        let has_cef_cookies = [
+            profile_dir.join("Cookies"),
+            profile_dir.join("Network").join("Cookies"),
+            profile_dir.join("Default").join("Cookies"),
+            profile_dir.join("Default").join("Network").join("Cookies"),
+        ]
+        .iter()
+        .any(|p| p.is_file());
+        if !has_cef_cookies || !self.cef_host.is_installed() {
+            if let Some(parent) = marker.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&marker, b"none\n");
+            return;
+        }
+        let cef_host = Arc::clone(&self.cef_host);
+        let handle = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
+        let tab_key_owned = tab_key.to_string();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let imported = run_on_tokio(&handle, async move {
+                if !cef_host.is_connected() {
+                    let host_conn = Arc::clone(&cef_host);
+                    let _ = tokio::task::spawn_blocking(move || host_conn.ensure_connected()).await;
+                }
+                let cookies = if cef_host.is_connected() {
+                    cef_host.list_profile_cookies_async().await.unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if cookies.is_empty() {
+                    return 0usize;
+                }
+                let converted: Vec<bot_browser::BrowserCookie> = cookies
+                    .iter()
+                    .map(BrowserWorkspace::wire_cookie_to_browser_cookie)
+                    .collect();
+                let count = backend.import_cookies(&converted).await.unwrap_or(0);
+                if let Some(parent) = marker.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&marker, format!("migrated:{count}\n"));
+                count
+            })
+            .await
+            .unwrap_or(0);
+            if imported > 0 {
+                let _ = weak.update(app, |this, cx| {
+                    if let Some(wv) = this.wkwebviews.get_mut(&tab_key_owned) {
+                        let cur = wv.current_url();
+                        if !cur.trim().is_empty() && !cur.eq_ignore_ascii_case("about:blank") {
+                            wv.reload();
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn drain_wkwebview_events_for_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let events = match self.wkwebviews.get(tab_id) {
             Some(wv) => wv.drain_webview_events(),
             None => return,
         };
         if events.is_empty() {
             return;
         }
+        let is_active = self.active_wkwebview_tab_key() == tab_id;
         let is_ai_controlling = matches!(
             self.control_mode(),
             BrowserControlMode::AiControlling { .. }
         );
         let mut finished_loading = false;
+        let mut notify_shell_tabs = false;
+        let mut pending_new_tabs: Vec<String> = Vec::new();
         for ev in events {
             match ev {
                 WkWebViewEvent::NavigationChanged {
@@ -6255,69 +6755,204 @@ impl BrowserWorkspace {
                     can_go_back,
                     can_go_forward,
                 } => {
-                    self.current_url = url.clone();
-                    if self.active_input != ActiveBrowserInput::AddressBar {
-                        self.url_input = url.clone();
+                    if let Some(tab) = self.session.tab_by_id_mut(tab_id) {
+                        if !url.trim().is_empty() {
+                            tab.record_navigation(&url);
+                        }
+                        tab.can_go_back = can_go_back;
+                        tab.can_go_forward = can_go_forward;
                     }
-                    self.can_go_back = can_go_back;
-                    self.can_go_forward = can_go_forward;
-                    if self.recorder.is_dom_recording && !is_ai_controlling {
-                        if self.last_recorded_nav_url.as_deref() != Some(url.as_str()) {
-                            self.flush_pending_dom_fill();
-                            self.last_recorded_nav_url = Some(url.clone());
-                            if let Some(ref session) = self.automation_session {
-                                session.record_navigate(&url, 0);
+                    if !url.trim().is_empty() {
+                        self.session.record_visit(&url, "");
+                    }
+                    notify_shell_tabs = true;
+                    if is_active {
+                        self.current_url = url.clone();
+                        if self.active_input != ActiveBrowserInput::AddressBar {
+                            self.url_input = url.clone();
+                        }
+                        self.can_go_back = can_go_back;
+                        self.can_go_forward = can_go_forward;
+                        if self.recorder.is_dom_recording && !is_ai_controlling {
+                            if self.last_recorded_nav_url.as_deref() != Some(url.as_str()) {
+                                self.flush_pending_dom_fill();
+                                self.last_recorded_nav_url = Some(url.clone());
+                                if let Some(ref session) = self.automation_session {
+                                    session.record_navigate(&url, 0);
+                                }
                             }
                         }
                     }
                 }
                 WkWebViewEvent::TitleChanged { title } => {
-                    self.page_title = title;
+                    if let Some(tab) = self.session.tab_by_id_mut(tab_id) {
+                        if !title.trim().is_empty() {
+                            tab.title = title.clone();
+                        }
+                    }
+                    notify_shell_tabs = true;
+                    if is_active {
+                        self.page_title = title;
+                    }
                 }
                 WkWebViewEvent::LoadingChanged { is_loading } => {
-                    if self.is_loading && !is_loading {
-                        finished_loading = true;
+                    if let Some(tab) = self.session.tab_by_id_mut(tab_id) {
+                        tab.loading = is_loading;
                     }
-                    self.is_loading = is_loading;
+                    notify_shell_tabs = true;
+                    if is_active {
+                        if self.is_loading && !is_loading {
+                            finished_loading = true;
+                        }
+                        self.is_loading = is_loading;
+                    }
                 }
                 WkWebViewEvent::NavigationFailed { url, error } => {
-                    self.is_loading = false;
-                    self.last_error = Some(format!("Navigation failed ({url}): {error}"));
-                    if let Some(tab) = self.session.active_tab_mut() {
+                    if let Some(tab) = self.session.tab_by_id_mut(tab_id) {
+                        tab.loading = false;
                         tab.diagnostic_error_count = tab.diagnostic_error_count.saturating_add(1);
+                    }
+                    notify_shell_tabs = true;
+                    if is_active {
+                        self.is_loading = false;
+                        self.last_error = Some(format!("Navigation failed ({url}): {error}"));
                     }
                 }
                 WkWebViewEvent::PopupRequested { url } => {
-                    self.status_banner = Some(format!("Opened popup in tab: {url}"));
+                    if is_active {
+                        self.status_banner = Some(format!("Opened popup: {url}"));
+                    }
+                }
+                WkWebViewEvent::OpenInNewTab { url } => {
+                    let trimmed = url.trim();
+                    if !trimmed.is_empty() {
+                        pending_new_tabs.push(trimmed.to_string());
+                    }
+                }
+                WkWebViewEvent::DownloadUpdated {
+                    id,
+                    name,
+                    path,
+                    source_url,
+                    mime,
+                    bytes,
+                    completed,
+                    failed_error,
+                } => {
+                    let state = if failed_error.is_some() {
+                        bot_browser::engine::DownloadState::Failed
+                    } else if completed {
+                        bot_browser::engine::DownloadState::Completed
+                    } else {
+                        bot_browser::engine::DownloadState::Pending
+                    };
+                    let file = bot_browser::engine::DownloadFile {
+                        id,
+                        name,
+                        mime,
+                        bytes,
+                        total_bytes: completed.then_some(bytes),
+                        state,
+                        path,
+                        error: failed_error,
+                        source_url,
+                        user_save: false,
+                        auto_open: false,
+                    };
+                    cx.emit(BrowserWorkspaceEvent::DownloadUpdated(file));
+                    notify_shell_tabs = true;
                 }
                 WkWebViewEvent::RecordedDomAction(dom_ev) => {
-                    if !self.recorder.is_dom_recording || is_ai_controlling {
+                    if !is_active || !self.recorder.is_dom_recording || is_ai_controlling {
                         continue;
                     }
                     self.apply_recorded_dom_action(dom_ev);
                 }
                 WkWebViewEvent::BecameFirstResponder => {
-                    if let Some(ref wv) = self.wkwebview {
-                        wv.clear_became_first_responder();
-                    }
-                    if !self.is_workspace_occluded()
+                    if is_active
+                        && self.is_wkwebview_surface_visible()
                         && self.active_input != ActiveBrowserInput::None
                     {
                         self.assign_active_input(ActiveBrowserInput::None);
                     }
+                    notify_shell_tabs = true;
                 }
                 WkWebViewEvent::BridgeMessage { .. } => {}
             }
         }
-        self.sync_active_tab_from_fields(cx);
-        if finished_loading {
-            self.capture_active_tab_preview(cx);
+        if is_active {
+            self.sync_active_tab_from_fields(cx);
+            if finished_loading {
+                self.capture_active_tab_preview(cx);
+            }
+        } else if notify_shell_tabs {
+            cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+        }
+        for new_url in pending_new_tabs {
+            let _ = self.open_new_tab(Some(&new_url), Some(tab_id.to_string()), false, None, cx);
         }
         cx.notify();
     }
 
     #[cfg(target_os = "macos")]
-    fn sync_native_wkwebview(
+    pub fn ensure_wkwebview_tab_for_bot_session(
+        &mut self,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<Arc<dyn BrowserSessionBackend>, String> {
+        if Self::is_headless_or_offline_env() {
+            return Err("WKWebView unavailable in headless/offline environment".to_string());
+        }
+        let trimmed_sid = session_id.trim();
+        if trimmed_sid.is_empty() {
+            return Err("empty browser session id".to_string());
+        }
+        if let Some(wv) = self.wkwebviews.get(trimmed_sid) {
+            return Ok(wv.backend() as Arc<dyn BrowserSessionBackend>);
+        }
+        let parent_addr = self
+            .wkwebview_host_ns_view
+            .filter(|&a| a != 0)
+            .ok_or_else(|| "macOS host window NSView not ready for WKWebView".to_string())?;
+        let cfg = self.build_wkwebview_config();
+        let (wv, wakeup_rx) = EmbeddedWkWebView::attach_to_parent_ns_view_addr(parent_addr, cfg)
+            .ok_or_else(|| "failed to attach macOS WKWebView to host window".to_string())?;
+        let backend: Arc<dyn BrowserSessionBackend> = wv.backend();
+        wv.set_dom_recording(self.recorder.is_dom_recording);
+        if let Some(&z) = self.wkwebview_zooms.get(trimmed_sid) {
+            let mut wv_mut = wv;
+            wv_mut.set_page_zoom(z);
+            self.wkwebviews.insert(trimmed_sid.to_string(), wv_mut);
+        } else {
+            self.wkwebviews.insert(trimmed_sid.to_string(), wv);
+        }
+        if self.session.tab_by_id(trimmed_sid).is_none() {
+            if self.has_only_untouched_default_tab() && !self.wkwebviews.contains_key("tab_1") {
+                self.session.tabs[0].id = trimmed_sid.to_string();
+                self.session.active_tab_id = Some(trimmed_sid.to_string());
+            } else {
+                let entry = BrowserTabEntry::new(
+                    trimmed_sid.to_string(),
+                    BROWSER_NEW_TAB_URL.to_string(),
+                    Some(self.dock.active_agent.agent_id.clone()),
+                    None,
+                    self.active_profile_id.clone(),
+                );
+                self.session.tabs.push(entry);
+                if self.session.active_tab_id.is_none() {
+                    self.session.active_tab_id = Some(trimmed_sid.to_string());
+                }
+            }
+        }
+        self.spawn_wkwebview_listener_for_tab(trimmed_sid.to_string(), wakeup_rx, cx);
+        self.maybe_migrate_cef_cookies_to_wkwebview_once(trimmed_sid, Arc::clone(&backend), cx);
+        cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+        cx.notify();
+        Ok(backend)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn sync_native_wkwebview(
         &mut self,
         window: &mut Window,
         bounds: Bounds<Pixels>,
@@ -6327,51 +6962,66 @@ impl BrowserWorkspace {
         if Self::is_headless_or_offline_env() {
             return;
         }
-        if let Some(ref wv) = self.wkwebview {
-            if !wv.matches_window(window) {
-                if let Some(mut old) = self.wkwebview.take() {
+        if let Some(addr) = EmbeddedWkWebView::window_parent_ns_view_addr(window) {
+            self.wkwebview_host_ns_view = Some(addr);
+        }
+        let active_key = self.active_wkwebview_tab_key();
+        let stale_keys: Vec<String> = self
+            .wkwebviews
+            .iter()
+            .filter_map(|(k, wv)| (!wv.matches_window(window)).then(|| k.clone()))
+            .collect();
+        if !stale_keys.is_empty() {
+            for k in stale_keys {
+                if let Some(mut old) = self.wkwebviews.remove(&k) {
+                    let cur = old.current_url();
+                    if !cur.trim().is_empty() && !cur.eq_ignore_ascii_case("about:blank") {
+                        self.wkwebview_pending_urls.insert(k.clone(), cur);
+                    }
                     old.destroy();
                 }
-                self.wkwebview_listener_started = false;
-                self.active_backend = None;
-                if !self.current_url.is_empty() {
-                    self.wkwebview_pending_url = Some(self.current_url.clone());
-                }
+                self.wkwebview_listeners.remove(&k);
+            }
+            self.active_backend = None;
+        }
+
+        // Always hide non-active tabs so only the foreground tab paints inside the viewport.
+        for (k, wv) in self.wkwebviews.iter_mut() {
+            if *k != active_key {
+                wv.set_allow_first_responder(false);
+                wv.set_hidden(true);
             }
         }
-        if self.wkwebview.is_none() {
-            let profile_id = self.wkwebview_profile_id();
-            let cfg = WkWebViewConfig::browser_profile(&profile_id);
-            if let Some((wv, mut wakeup_rx)) = EmbeddedWkWebView::attach_with_config(window, cfg) {
+
+        if !self.wkwebviews.contains_key(&active_key) {
+            let cfg = self.build_wkwebview_config();
+            if let Some((mut wv, wakeup_rx)) = EmbeddedWkWebView::attach_with_config(window, cfg) {
                 let backend: Arc<dyn BrowserSessionBackend> = wv.backend();
                 let backend_for_handoff = Arc::clone(&backend);
+                let backend_for_migration = Arc::clone(&backend);
                 wv.set_dom_recording(self.recorder.is_dom_recording);
-                self.wkwebview = Some(wv);
+                if let Some(&zoom) = self.wkwebview_zooms.get(&active_key) {
+                    wv.set_page_zoom(zoom);
+                }
+                self.wkwebviews.insert(active_key.clone(), wv);
+                self.active_session_id = active_key.clone();
                 self.register_current_backend_with_registry(backend, cx);
                 if self.pending_profile_cookie_restore {
                     self.pending_profile_cookie_restore = false;
                     self.restore_active_profile_cookies(cx);
                 }
-                if !self.wkwebview_listener_started {
-                    self.wkwebview_listener_started = true;
-                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                        while wakeup_rx.recv().await.is_some() {
-                            let alive = weak
-                                .update(app, |this, cx| {
-                                    this.drain_wkwebview_events(cx);
-                                })
-                                .is_ok();
-                            if !alive {
-                                break;
-                            }
-                        }
-                    })
-                    .detach();
-                }
+                self.spawn_wkwebview_listener_for_tab(active_key.clone(), wakeup_rx, cx);
+
                 if let Some((cookies, url_after)) = self.pending_wkwebview_cookies.take() {
-                    let pending_fallback = self.wkwebview_pending_url.take();
-                    let nav_url = url_after.or(pending_fallback);
+                    let pending_fallback = self.wkwebview_pending_urls.remove(&active_key);
+                    let tab_fallback = self
+                        .session
+                        .tab_by_id(&active_key)
+                        .map(|t| t.url.clone())
+                        .filter(|u| !u.trim().is_empty());
+                    let nav_url = url_after.or(pending_fallback).or(tab_fallback);
                     let handle_imp = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
+                    let key_after = active_key.clone();
                     cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                         if !cookies.is_empty() {
                             let _ = run_on_tokio(&handle_imp, async move {
@@ -6380,25 +7030,46 @@ impl BrowserWorkspace {
                             .await;
                         }
                         let _ = weak.update(app, |this, cx| {
-                            if let (Some(wv), Some(u)) =
-                                (&mut this.wkwebview, nav_url.as_deref())
-                            {
+                            if let (Some(wv), Some(u)) = (
+                                this.wkwebviews.get_mut(&key_after),
+                                nav_url.as_deref(),
+                            ) {
                                 wv.load_url(u);
                             }
                             cx.notify();
                         });
                     })
                     .detach();
-                } else if let Some(pending) = self.wkwebview_pending_url.take() {
-                    if let Some(ref mut wv) = self.wkwebview {
-                        wv.load_url(&pending);
+                } else {
+                    let pending = self
+                        .wkwebview_pending_urls
+                        .remove(&active_key)
+                        .or_else(|| {
+                            self.session
+                                .tab_by_id(&active_key)
+                                .map(|t| t.url.clone())
+                                .filter(|u| !u.trim().is_empty())
+                        })
+                        .or_else(|| {
+                            (!self.current_url.trim().is_empty()).then(|| self.current_url.clone())
+                        });
+                    if let (Some(wv), Some(url)) =
+                        (self.wkwebviews.get_mut(&active_key), pending.as_deref())
+                    {
+                        wv.load_url(url);
                     }
+                    self.maybe_migrate_cef_cookies_to_wkwebview_once(
+                        &active_key,
+                        backend_for_migration,
+                        cx,
+                    );
                 }
             }
         }
-        self.drain_wkwebview_events(cx);
-        if let Some(ref mut wv) = self.wkwebview {
-            wv.set_allow_first_responder(visible);
+        self.drain_wkwebview_events_for_tab(&active_key, cx);
+        let allow_focus = visible && !self.has_focused_text_input();
+        if let Some(wv) = self.wkwebviews.get_mut(&active_key) {
+            wv.set_allow_first_responder(allow_focus);
             wv.sync_bounds(bounds, visible);
         }
     }

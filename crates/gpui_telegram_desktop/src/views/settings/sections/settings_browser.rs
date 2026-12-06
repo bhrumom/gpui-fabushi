@@ -1069,81 +1069,105 @@ impl Render for SettingsBrowserSections {
         let tab_count = diag.map(|d| d.tab_count).unwrap_or(0);
         let history_count = diag.map(|d| d.history_count).unwrap_or(0);
 
-        let (status_badge_text, status_badge_color, failure_detail) = match &status {
-            EngineStatus::Ready => {
-                let txt = if chromium_major > 0 {
-                    if is_zh {
-                        format!("运行中 · Chromium {chromium_major}")
-                    } else {
-                        format!("Running · Chromium {chromium_major}")
-                    }
-                } else {
-                    tr_str(&lang, "运行中", "Running").to_string()
-                };
-                (txt, ob.success(), None)
-            }
-            EngineStatus::Connecting => (
-                tr_str(&lang, "正在启动引擎…", "Starting engine…").to_string(),
-                ob.accent(),
-                None,
-            ),
-            EngineStatus::Downloading {
-                downloaded_bytes,
-                total_bytes,
-            } => {
-                let done_mb = (*downloaded_bytes as f64 / 1_000_000.0).floor() as u64;
-                let txt = match total_bytes.filter(|&t| t > 0) {
-                    Some(tot) => {
-                        let tot_mb = ((tot as f64 / 1_000_000.0).round() as u64).max(1);
-                        if is_zh {
-                            format!("正在下载 ({done_mb} / {tot_mb} MB)…")
-                        } else {
-                            format!("Downloading ({done_mb} / {tot_mb} MB)…")
-                        }
-                    }
-                    None => {
-                        if is_zh {
-                            format!("正在下载 ({done_mb} MB)…")
-                        } else {
-                            format!("Downloading ({done_mb} MB)…")
-                        }
-                    }
-                };
-                (txt, ob.accent(), None)
-            }
-            EngineStatus::Verifying => (
-                tr_str(&lang, "正在校验与解压…", "Verifying & unpacking…").to_string(),
-                ob.accent(),
-                None,
-            ),
-            EngineStatus::Paused(reason) => (
-                reason.describe(is_zh).to_string(),
-                ob.warning(),
-                None,
-            ),
-            EngineStatus::Installed => (
-                tr_str(&lang, "已安装（待机）", "Installed (idle)").to_string(),
-                ob.text_secondary(),
-                None,
-            ),
-            EngineStatus::NotInstalled | EngineStatus::Unchecked => (
-                tr_str(&lang, "未安装", "Not installed").to_string(),
-                ob.text_muted(),
-                None,
-            ),
-            EngineStatus::Failed(failure) => (
-                tr_str(&lang, "启动异常", "Error").to_string(),
-                ob.danger(),
-                Some((failure.fault.describe(is_zh), failure.detail.clone())),
-            ),
-            EngineStatus::Unsupported => (
-                tr_str(&lang, "当前平台不支持", "Unsupported platform").to_string(),
-                ob.text_muted(),
-                None,
-            ),
-        };
+        let using_native_wk = self.prefs.prefers_native_wkwebview();
 
-        let engine_subtitle = if matches!(status, EngineStatus::Ready) {
+        let (engine_title, status_badge_text, status_badge_color, failure_detail) =
+            if using_native_wk {
+                (
+                    tr_str(&lang, "系统原生 WebKit 引擎", "Native macOS WebKit Engine"),
+                    tr_str(&lang, "已就绪 · 硬件视频解码", "Ready · Hardware Video").to_string(),
+                    ob.success(),
+                    None,
+                )
+            } else {
+                let (badge_text, badge_color, fail_detail) = match &status {
+                    EngineStatus::Ready => {
+                        let txt = if chromium_major > 0 {
+                            if is_zh {
+                                format!("运行中 · Chromium {chromium_major}")
+                            } else {
+                                format!("Running · Chromium {chromium_major}")
+                            }
+                        } else {
+                            tr_str(&lang, "运行中", "Running").to_string()
+                        };
+                        (txt, ob.success(), None)
+                    }
+                    EngineStatus::Connecting => (
+                        tr_str(&lang, "正在启动引擎…", "Starting engine…").to_string(),
+                        ob.accent(),
+                        None,
+                    ),
+                    EngineStatus::Downloading {
+                        downloaded_bytes,
+                        total_bytes,
+                    } => {
+                        let done_mb = (*downloaded_bytes as f64 / 1_000_000.0).floor() as u64;
+                        let txt = match total_bytes.filter(|&t| t > 0) {
+                            Some(tot) => {
+                                let tot_mb = ((tot as f64 / 1_000_000.0).round() as u64).max(1);
+                                if is_zh {
+                                    format!("正在下载 ({done_mb} / {tot_mb} MB)…")
+                                } else {
+                                    format!("Downloading ({done_mb} / {tot_mb} MB)…")
+                                }
+                            }
+                            None => {
+                                if is_zh {
+                                    format!("正在下载 ({done_mb} MB)…")
+                                } else {
+                                    format!("Downloading ({done_mb} MB)…")
+                                }
+                            }
+                        };
+                        (txt, ob.accent(), None)
+                    }
+                    EngineStatus::Verifying => (
+                        tr_str(&lang, "正在校验与解压…", "Verifying & unpacking…").to_string(),
+                        ob.accent(),
+                        None,
+                    ),
+                    EngineStatus::Paused(reason) => (
+                        reason.describe(is_zh).to_string(),
+                        ob.warning(),
+                        None,
+                    ),
+                    EngineStatus::Installed => (
+                        tr_str(&lang, "已安装（待机）", "Installed (idle)").to_string(),
+                        ob.text_secondary(),
+                        None,
+                    ),
+                    EngineStatus::NotInstalled | EngineStatus::Unchecked => (
+                        tr_str(&lang, "未安装", "Not installed").to_string(),
+                        ob.text_muted(),
+                        None,
+                    ),
+                    EngineStatus::Failed(failure) => (
+                        tr_str(&lang, "启动异常", "Error").to_string(),
+                        ob.danger(),
+                        Some((failure.fault.describe(is_zh), failure.detail.clone())),
+                    ),
+                    EngineStatus::Unsupported => (
+                        tr_str(&lang, "当前平台不支持", "Unsupported platform").to_string(),
+                        ob.text_muted(),
+                        None,
+                    ),
+                };
+                (
+                    tr_str(&lang, "Fabushi Chromium 引擎", "Fabushi Chromium Engine"),
+                    badge_text,
+                    badge_color,
+                    fail_detail,
+                )
+            };
+
+        let engine_subtitle = if using_native_wk {
+            if is_zh {
+                "直接使用 macOS 原生 WebKit：内置 H.264 / HEVC / AAC / MP4 / HLS 硬件视频解码、原生 Passkeys、文件上传与下载、多标签页，零额外下载。".to_string()
+            } else {
+                "Uses macOS Native WebKit: hardware H.264/HEVC/AAC/MP4/HLS video playback, native Passkeys, file uploads/downloads, and multi-tab browsing with zero extra download.".to_string()
+            }
+        } else if matches!(status, EngineStatus::Ready) {
             if is_zh {
                 format!(
                     "CEF {expected_ver} ({target_key}) · PID {engine_pid} · {tab_count} 个标签页 · 磁盘占用 {}",
@@ -1182,150 +1206,285 @@ impl Render for SettingsBrowserSections {
 
         // Action bar inside the Engine card
         let mut engine_actions: Vec<AnyElement> = Vec::new();
-        match &status {
-            EngineStatus::Ready => {
-                engine_actions.push(pill_button(
-                    "settings-browser-open-btn",
-                    tr_str(&lang, "打开浏览器", "Open Browser"),
-                    true,
-                    false,
-                    false,
-                    pal,
-                    |this: &mut Self, _| {
-                        this.emit_event(SettingsBrowserEvent::OpenBrowserWorkspace);
-                    },
-                    cx,
-                ));
-                engine_actions.push(pill_button(
-                    "settings-browser-restart-btn",
-                    tr_str(&lang, "重启引擎", "Restart Engine"),
-                    false,
-                    false,
-                    is_downloading_or_busy,
-                    pal,
-                    |this: &mut Self, _| {
-                        this.confirm_uninstall = false;
-                        this.emit_event(SettingsBrowserEvent::RestartEngine);
-                    },
-                    cx,
-                ));
-            }
-            EngineStatus::Installed => {
-                engine_actions.push(pill_button(
-                    "settings-browser-open-btn",
-                    tr_str(&lang, "打开浏览器", "Open Browser"),
-                    true,
-                    false,
-                    false,
-                    pal,
-                    |this: &mut Self, _| {
-                        this.emit_event(SettingsBrowserEvent::OpenBrowserWorkspace);
-                    },
-                    cx,
-                ));
-                engine_actions.push(pill_button(
-                    "settings-browser-start-btn",
-                    tr_str(&lang, "立即启动", "Start Engine"),
-                    false,
-                    false,
-                    is_downloading_or_busy,
-                    pal,
-                    |this: &mut Self, _| {
-                        this.emit_event(SettingsBrowserEvent::DownloadOrStartEngine);
-                    },
-                    cx,
-                ));
-            }
-            EngineStatus::Failed(_) => {
-                engine_actions.push(pill_button(
-                    "settings-browser-retry-btn",
-                    tr_str(&lang, "重试启动", "Retry"),
-                    true,
-                    false,
-                    is_downloading_or_busy,
-                    pal,
-                    |this: &mut Self, _| {
-                        this.emit_event(SettingsBrowserEvent::DownloadOrStartEngine);
-                    },
-                    cx,
-                ));
-            }
-            EngineStatus::Unsupported => {}
-            _ => {
-                engine_actions.push(pill_button(
-                    "settings-browser-install-btn",
-                    if is_downloading_or_busy {
-                        tr_str(&lang, "处理中…", "Working…")
-                    } else {
-                        tr_str(&lang, "下载并安装引擎", "Download Engine")
-                    },
-                    true,
-                    false,
-                    is_downloading_or_busy,
-                    pal,
-                    |this: &mut Self, _| {
-                        this.emit_event(SettingsBrowserEvent::DownloadOrStartEngine);
-                    },
-                    cx,
-                ));
-            }
-        }
-
-        if (is_installed || matches!(status, EngineStatus::Failed(_))) && !is_env_override {
+        if using_native_wk {
             engine_actions.push(pill_button(
-                "settings-browser-reinstall-btn",
-                tr_str(&lang, "修复并重装", "Repair & Reinstall"),
+                "settings-browser-open-btn",
+                tr_str(&lang, "打开浏览器", "Open Browser"),
+                true,
                 false,
                 false,
-                is_downloading_or_busy,
                 pal,
                 |this: &mut Self, _| {
-                    this.confirm_uninstall = false;
-                    this.emit_event(SettingsBrowserEvent::ReinstallEngine);
+                    this.emit_event(SettingsBrowserEvent::OpenBrowserWorkspace);
                 },
                 cx,
             ));
-            if self.confirm_uninstall {
+            if is_installed && !is_env_override {
+                if self.confirm_uninstall {
+                    engine_actions.push(pill_button(
+                        "settings-browser-uninstall-confirm-btn",
+                        tr_str(&lang, "确认清理 CEF 缓存", "Confirm Remove CEF"),
+                        false,
+                        true,
+                        is_downloading_or_busy,
+                        pal,
+                        |this: &mut Self, _| {
+                            this.confirm_uninstall = false;
+                            this.emit_event(SettingsBrowserEvent::UninstallEngine);
+                        },
+                        cx,
+                    ));
+                    engine_actions.push(pill_button(
+                        "settings-browser-uninstall-cancel-btn",
+                        tr_str(&lang, "取消", "Cancel"),
+                        false,
+                        false,
+                        false,
+                        pal,
+                        |this: &mut Self, _| {
+                            this.confirm_uninstall = false;
+                        },
+                        cx,
+                    ));
+                } else {
+                    engine_actions.push(pill_button(
+                        "settings-browser-uninstall-btn",
+                        tr_str(&lang, "清理旧版 CEF 释放空间", "Remove CEF Cache"),
+                        false,
+                        true,
+                        is_downloading_or_busy,
+                        pal,
+                        |this: &mut Self, _| {
+                            this.confirm_uninstall = true;
+                        },
+                        cx,
+                    ));
+                }
+            }
+        } else {
+            match &status {
+                EngineStatus::Ready => {
+                    engine_actions.push(pill_button(
+                        "settings-browser-open-btn",
+                        tr_str(&lang, "打开浏览器", "Open Browser"),
+                        true,
+                        false,
+                        false,
+                        pal,
+                        |this: &mut Self, _| {
+                            this.emit_event(SettingsBrowserEvent::OpenBrowserWorkspace);
+                        },
+                        cx,
+                    ));
+                    engine_actions.push(pill_button(
+                        "settings-browser-restart-btn",
+                        tr_str(&lang, "重启引擎", "Restart Engine"),
+                        false,
+                        false,
+                        is_downloading_or_busy,
+                        pal,
+                        |this: &mut Self, _| {
+                            this.confirm_uninstall = false;
+                            this.emit_event(SettingsBrowserEvent::RestartEngine);
+                        },
+                        cx,
+                    ));
+                }
+                EngineStatus::Installed => {
+                    engine_actions.push(pill_button(
+                        "settings-browser-open-btn",
+                        tr_str(&lang, "打开浏览器", "Open Browser"),
+                        true,
+                        false,
+                        false,
+                        pal,
+                        |this: &mut Self, _| {
+                            this.emit_event(SettingsBrowserEvent::OpenBrowserWorkspace);
+                        },
+                        cx,
+                    ));
+                    engine_actions.push(pill_button(
+                        "settings-browser-start-btn",
+                        tr_str(&lang, "立即启动", "Start Engine"),
+                        false,
+                        false,
+                        is_downloading_or_busy,
+                        pal,
+                        |this: &mut Self, _| {
+                            this.emit_event(SettingsBrowserEvent::DownloadOrStartEngine);
+                        },
+                        cx,
+                    ));
+                }
+                EngineStatus::Failed(_) => {
+                    engine_actions.push(pill_button(
+                        "settings-browser-retry-btn",
+                        tr_str(&lang, "重试启动", "Retry"),
+                        true,
+                        false,
+                        is_downloading_or_busy,
+                        pal,
+                        |this: &mut Self, _| {
+                            this.emit_event(SettingsBrowserEvent::DownloadOrStartEngine);
+                        },
+                        cx,
+                    ));
+                }
+                EngineStatus::Unsupported => {}
+                _ => {
+                    engine_actions.push(pill_button(
+                        "settings-browser-install-btn",
+                        if is_downloading_or_busy {
+                            tr_str(&lang, "处理中…", "Working…")
+                        } else {
+                            tr_str(&lang, "下载并安装引擎", "Download Engine")
+                        },
+                        true,
+                        false,
+                        is_downloading_or_busy,
+                        pal,
+                        |this: &mut Self, _| {
+                            this.emit_event(SettingsBrowserEvent::DownloadOrStartEngine);
+                        },
+                        cx,
+                    ));
+                }
+            }
+
+            if (is_installed || matches!(status, EngineStatus::Failed(_))) && !is_env_override {
                 engine_actions.push(pill_button(
-                    "settings-browser-uninstall-confirm-btn",
-                    tr_str(&lang, "确认卸载引擎", "Confirm Uninstall"),
+                    "settings-browser-reinstall-btn",
+                    tr_str(&lang, "修复并重装", "Repair & Reinstall"),
                     false,
-                    true,
+                    false,
                     is_downloading_or_busy,
                     pal,
                     |this: &mut Self, _| {
                         this.confirm_uninstall = false;
-                        this.emit_event(SettingsBrowserEvent::UninstallEngine);
+                        this.emit_event(SettingsBrowserEvent::ReinstallEngine);
                     },
                     cx,
                 ));
-                engine_actions.push(pill_button(
-                    "settings-browser-uninstall-cancel-btn",
-                    tr_str(&lang, "取消", "Cancel"),
-                    false,
-                    false,
-                    false,
-                    pal,
-                    |this: &mut Self, _| {
-                        this.confirm_uninstall = false;
-                    },
-                    cx,
-                ));
-            } else {
-                engine_actions.push(pill_button(
-                    "settings-browser-uninstall-btn",
-                    tr_str(&lang, "卸载释放空间", "Uninstall"),
-                    false,
-                    true,
-                    is_downloading_or_busy,
-                    pal,
-                    |this: &mut Self, _| {
-                        this.confirm_uninstall = true;
-                    },
-                    cx,
-                ));
+                if self.confirm_uninstall {
+                    engine_actions.push(pill_button(
+                        "settings-browser-uninstall-confirm-btn",
+                        tr_str(&lang, "确认卸载引擎", "Confirm Uninstall"),
+                        false,
+                        true,
+                        is_downloading_or_busy,
+                        pal,
+                        |this: &mut Self, _| {
+                            this.confirm_uninstall = false;
+                            this.emit_event(SettingsBrowserEvent::UninstallEngine);
+                        },
+                        cx,
+                    ));
+                    engine_actions.push(pill_button(
+                        "settings-browser-uninstall-cancel-btn",
+                        tr_str(&lang, "取消", "Cancel"),
+                        false,
+                        false,
+                        false,
+                        pal,
+                        |this: &mut Self, _| {
+                            this.confirm_uninstall = false;
+                        },
+                        cx,
+                    ));
+                } else {
+                    engine_actions.push(pill_button(
+                        "settings-browser-uninstall-btn",
+                        tr_str(&lang, "卸载释放空间", "Uninstall"),
+                        false,
+                        true,
+                        is_downloading_or_busy,
+                        pal,
+                        |this: &mut Self, _| {
+                            this.confirm_uninstall = true;
+                        },
+                        cx,
+                    ));
+                }
             }
         }
+
+        // macOS engine selector pills (Native WebKit default vs optional Chromium CEF 156)
+        let macos_engine_switcher: Option<AnyElement> = cfg!(target_os = "macos").then(|| {
+            let options: [(&'static str, &'static str, &'static str, bool); 2] = [
+                (
+                    "wkwebview",
+                    "原生 WebKit（推荐）",
+                    "Native WebKit (Recommended)",
+                    using_native_wk,
+                ),
+                ("cef", "Chromium CEF 156", "Chromium CEF 156", !using_native_wk),
+            ];
+            let pills: Vec<AnyElement> = options
+                .into_iter()
+                .map(|(id_val, zh_label, en_label, selected)| {
+                    let hover_bg = ob.bg_control_hover();
+                    div()
+                        .id(SharedString::from(format!("settings-browser-engine-{id_val}")))
+                        .cursor_pointer()
+                        .h(px(pal.scaled_px(27.0)))
+                        .px(px(pal.scaled_px(10.0)))
+                        .rounded(px(pal.scaled_px(7.0)))
+                        .bg(if selected {
+                            ob.surface_light()
+                        } else {
+                            ob.bg_control()
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            ob.surface_light()
+                        } else {
+                            ob.border_hairline()
+                        })
+                        .when(!selected, |el| el.hover(move |s| s.bg(hover_bg)))
+                        .flex()
+                        .items_center()
+                        .text_size(px(pal.scaled_px(11.5)))
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if selected {
+                            ob.text_on_light()
+                        } else {
+                            ob.text_primary()
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.confirm_uninstall = false;
+                                if this.prefs.resolved_engine_id() != id_val {
+                                    this.prefs.preferred_engine = id_val.to_string();
+                                    this.emit_prefs_changed();
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child(if is_zh { zh_label } else { en_label })
+                        .into_any_element()
+                })
+                .collect();
+
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(pal.scaled_px(8.0)))
+                .child(
+                    div()
+                        .text_size(px(pal.scaled_px(11.5)))
+                        .text_color(ob.text_secondary())
+                        .child(tr_str(&lang, "渲染内核", "Engine")),
+                )
+                .children(pills)
+                .into_any_element()
+        });
 
         let engine_header_row = div()
             .w_full()
@@ -1372,11 +1531,7 @@ impl Render for SettingsBrowserSections {
                                                     .text_size(px(pal.scaled_px(13.5)))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(ob.text_primary())
-                                                    .child(tr_str(
-                                                        &lang,
-                                                        "Fabushi Chromium 引擎",
-                                                        "Fabushi Chromium Engine",
-                                                    )),
+                                                    .child(engine_title),
                                             )
                                             .child(
                                                 div()
@@ -1401,6 +1556,7 @@ impl Render for SettingsBrowserSections {
                             ),
                     ),
             )
+            .when_some(macos_engine_switcher, |col, switcher| col.child(switcher))
             .when_some(failure_detail, |col, (desc, stderr_opt)| {
                 col.child(
                     div()

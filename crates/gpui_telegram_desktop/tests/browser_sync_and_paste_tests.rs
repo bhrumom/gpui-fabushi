@@ -689,6 +689,7 @@ fn run_cef_surface_view_transition_and_atomic_visibility_sync(cx: &mut App) {
                 tokio_handle: None,
                 palette,
                 language_id: "zh-CN".to_string(),
+                preferred_engine: "cef".to_string(),
             },
             wcx,
         )

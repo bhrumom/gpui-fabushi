@@ -59,14 +59,35 @@ pub enum BrowserEngineKind {
 
 impl BrowserEngineKind {
     pub fn default_for_platform() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            if !crate::components::bots::EmbeddedWkWebView::is_headless_or_offline_test_env() {
+                return Self::WkWebView;
+            }
+        }
+        Self::CefEngine
+    }
+
+    pub fn from_preference(preferred_engine: &str, headless_or_offline: bool) -> Self {
+        let normalized = preferred_engine.trim().to_ascii_lowercase();
+        #[cfg(target_os = "macos")]
+        {
+            if !headless_or_offline && normalized != "cef" && normalized != "chromium" {
+                return Self::WkWebView;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (normalized, headless_or_offline);
+        }
         Self::CefEngine
     }
 
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::CefEngine => "Fabushi Browser Engine",
+            Self::CefEngine => "Fabushi Chromium Engine",
             Self::RustCdp => "Rust CDP",
-            Self::WkWebView => "WKWebView",
+            Self::WkWebView => "Native WebKit",
         }
     }
 
@@ -92,3 +113,40 @@ pub struct BrowserViewportStats {
     pub frame_revision: u64,
     pub has_frame: bool,
 }
+
+#[cfg(test)]
+mod browser_engine_kind_tests {
+    use super::BrowserEngineKind;
+
+    #[test]
+    fn from_preference_honors_platform_and_headless_mode() {
+        assert_eq!(
+            BrowserEngineKind::from_preference("cef", false),
+            BrowserEngineKind::CefEngine
+        );
+        assert_eq!(
+            BrowserEngineKind::from_preference("chromium", false),
+            BrowserEngineKind::CefEngine
+        );
+        assert_eq!(
+            BrowserEngineKind::from_preference("auto", true),
+            BrowserEngineKind::CefEngine
+        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                BrowserEngineKind::from_preference("auto", false),
+                BrowserEngineKind::WkWebView
+            );
+            assert_eq!(
+                BrowserEngineKind::from_preference("wkwebview", false),
+                BrowserEngineKind::WkWebView
+            );
+        } else {
+            assert_eq!(
+                BrowserEngineKind::from_preference("auto", false),
+                BrowserEngineKind::CefEngine
+            );
+        }
+    }
+}
+

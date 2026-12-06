@@ -22,7 +22,7 @@ use bot_browser::orchestrator::{
 use bot_browser::script_app::ScriptAppMetadata;
 use bot_browser::types::{
     BotBrowserError, BrowserBackendKind, BrowserSnapshot, BrowserTransientEvent, NormalizedOrigin,
-    ReusePolicy, SemanticLocator, TakeoverReason,
+    PageProtectionSignals, ReusePolicy, SemanticLocator, TakeoverReason,
 };
 use browser_policy::{
     OriginDecision, evaluate_origin_policy, is_local_or_loopback_host, is_public_http_url,
@@ -2106,21 +2106,314 @@ async fn enforce_origin_policy_and_approval(
     }
 }
 
-/// Host-enforced post-action verification executed after navigation and page-mutating actions:
-/// 1. Re-verifies authoritative final URL/Origin against `OriginPolicyConfig` (catches redirects).
-/// 2. Automatically wipes `uploads/` whenever the authoritative origin changes cross-origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtectedPageGuardMode {
+    /// Read-only inspection (`browser_snapshot`, `browser_scroll`, `browser_wait_for`,
+    /// `browser_screenshot`) or immediate post-takeover resume (`takeover_resume`):
+    /// still enforces cross-origin `uploads/` cleanup, post-redirect origin/SSRF checks, and
+    /// `HostFactsCollector` sync, NEVER pops up a blocking takeover modal or discards the read,
+    /// and attaches a non-blocking host advisory notice if protected-page signals are present.
+    ObserveOnly,
+    /// Page navigation (`browser_navigate`, `back`, `forward`, `reload`):
+    /// hard-suspends on `PaymentRequired` and `CaptchaChallenge`; on `AuthRequired` returns a
+    /// non-blocking advisory notice so diagnostic/read-only navigation never forces an unsolicited
+    /// login modal, while directing the agent to call `browser_request_takeover` if the user's
+    /// task actually requires signing in.
+    Navigation,
+    /// Page-mutating interaction (`browser_click`, `browser_type`, `browser_press_key`,
+    /// `browser_select_option`, `browser_upload_file`):
+    /// hard-suspends on all protected pages (`PaymentRequired`, `CaptchaChallenge`, `AuthRequired`).
+    EnforceAll,
+}
+
+enum PostActionHostOutcome {
+    Clean,
+    AdvisoryNotice(String),
+    TakeoverResumed(String),
+}
+
+fn should_suspend_for_protected_reason(
+    mode: ProtectedPageGuardMode,
+    reason: &TakeoverReason,
+) -> bool {
+    match mode {
+        ProtectedPageGuardMode::ObserveOnly => false,
+        ProtectedPageGuardMode::Navigation => matches!(
+            reason,
+            TakeoverReason::Payment { .. } | TakeoverReason::Captcha { .. }
+        ),
+        ProtectedPageGuardMode::EnforceAll => true,
+    }
+}
+
+fn format_protected_page_advisory_notice(reason: &TakeoverReason) -> String {
+    match reason {
+        TakeoverReason::Login { origin, signal, .. } => format!(
+            "[Host notice: AUTH_REQUIRED detected on {origin} ({signal}). Read-only inspection succeeded without blocking; do NOT type credentials or attempt to sign in. Call browser_request_takeover ONLY if the user's task actually requires logging in; if the user only asked to inspect or diagnose the page, report what you observe directly.]"
+        ),
+        TakeoverReason::Payment { origin, signal } => format!(
+            "[Host notice: PAYMENT_REQUIRED detected on {origin} ({signal}). Read-only inspection succeeded; do NOT click pay/confirm or enter payment details — human takeover is mandatory for any payment action.]"
+        ),
+        TakeoverReason::Captcha { origin, signal } => format!(
+            "[Host notice: CAPTCHA_CHALLENGE detected on {origin} ({signal}). Read-only inspection succeeded; do NOT attempt to solve or bypass the CAPTCHA — call browser_request_takeover if the user needs to complete it.]"
+        ),
+        TakeoverReason::SensitiveAction {
+            origin,
+            description,
+        } => format!(
+            "[Host notice: SENSITIVE_ACTION detected on {origin} ({description}). Read-only inspection succeeded; call browser_request_takeover before performing sensitive actions.]"
+        ),
+        TakeoverReason::DomainApproval { origin, host, .. } => {
+            format!("[Host notice: DOMAIN_APPROVAL noted for {host} ({origin}).]")
+        }
+    }
+}
+
+fn resolve_vault_available_for_origin(
+    ctx: &HermesToolContext,
+    sess: &Arc<BrowserAutomationSession>,
+    true_origin: Option<&str>,
+) -> bool {
+    resolve_orchestrator_for_session(ctx, sess)
+        .and_then(|orch| {
+            true_origin.and_then(|o| {
+                NormalizedOrigin::parse(o).ok().and_then(|norm| {
+                    orch.vault()
+                        .list_for_origin(norm.as_str())
+                        .ok()
+                        .map(|items| !items.is_empty())
+                })
+            })
+        })
+        .unwrap_or(false)
+}
+
+async fn execute_protected_page_takeover(
+    tool_name: &str,
+    sess: &Arc<BrowserAutomationSession>,
+    ctx: &HermesToolContext,
+    reason: TakeoverReason,
+    live_url: String,
+    live_title: String,
+    true_origin: Option<String>,
+) -> Result<String, String> {
+    let backend = sess.backend();
+    let code = reason.code();
+    let desc = match &reason {
+        TakeoverReason::Payment { origin, signal } => format!(
+            "PAYMENT_REQUIRED: Mandatory human takeover for payment/checkout page on {origin} ({signal})"
+        ),
+        TakeoverReason::Captcha { origin, signal } => format!(
+            "CAPTCHA_CHALLENGE: Mandatory human takeover for anti-bot/CAPTCHA challenge on {origin} ({signal}). Do NOT attempt to bypass."
+        ),
+        TakeoverReason::Login { origin, signal, .. } => format!(
+            "AUTH_REQUIRED: Mandatory human takeover for authentication/login page on {origin} ({signal})"
+        ),
+        TakeoverReason::SensitiveAction {
+            origin,
+            description,
+        } => format!("SENSITIVE_ACTION: Mandatory human takeover on {origin}: {description}"),
+        TakeoverReason::DomainApproval { origin, host, .. } => {
+            format!("DOMAIN_APPROVAL: Approval required for {host} ({origin})")
+        }
+    };
+
+    if let Some(ref facts) = ctx.browser_host_facts {
+        facts.record_takeover(reason.clone());
+    }
+    if let Some(ref ptx) = ctx.browser_parent_event_tx {
+        let _ = ptx
+            .send(HermesEvent::BrowserTakeoverRequired {
+                subagent_session_id: ctx.browser_subagent_session_id.clone(),
+                browser_session_id: sess.session_id().to_string(),
+                reason: reason.clone(),
+            })
+            .await;
+    }
+    emit_session_live_frame_with_title(
+        sess,
+        Some(&live_url),
+        Some(&live_title),
+        &format!("需人工接管 · {code}"),
+        true,
+        Some(desc.clone()),
+        None,
+    )
+    .await;
+
+    let outcome = sess
+        .request_structured_takeover_and_wait(&desc, Some(reason), true, true)
+        .await
+        .map_err(|e| format!("{code}: {e}"))?;
+
+    let resumed_url = outcome.current_url.clone().unwrap_or(live_url);
+    let resumed_title = outcome.page_title.clone().unwrap_or(live_title);
+    let resumed_origin = NormalizedOrigin::parse(&resumed_url)
+        .ok()
+        .map(|o| o.as_str().to_string());
+    let origin_changed_in_takeover = resumed_origin != true_origin;
+    if let (Some(sandbox), Some(orig)) = (ctx.browser_sandbox.as_ref(), resumed_origin.as_deref()) {
+        if let Ok(cleanup) = sandbox.on_origin_changed(orig) {
+            if cleanup.removed_files > 0 {
+                if let Some(ref facts) = ctx.browser_host_facts {
+                    facts.record_uploads_cleaned(cleanup.removed_files);
+                }
+            }
+        }
+    }
+    if origin_changed_in_takeover
+        && should_enforce_origin_policy(ctx)
+        && !resumed_url.is_empty()
+        && !resumed_url.eq_ignore_ascii_case("about:blank")
+    {
+        if let Err(err) =
+            enforce_origin_policy_and_approval(tool_name, &resumed_url, ctx, sess).await
+        {
+            if let Some(ref sandbox) = ctx.browser_sandbox {
+                if let Ok(cleanup) = sandbox.clear_uploads() {
+                    if cleanup.removed_files > 0 {
+                        if let Some(ref facts) = ctx.browser_host_facts {
+                            facts.record_uploads_cleaned(cleanup.removed_files);
+                        }
+                    }
+                }
+            }
+            let _ = backend.navigate("about:blank").await;
+            return Err(err);
+        }
+    }
+    if let Some(ref facts) = ctx.browser_host_facts {
+        if let Some(ref orig) = resumed_origin {
+            if origin_changed_in_takeover {
+                facts.record_navigation_observation(
+                    "takeover_resume",
+                    orig.clone(),
+                    &resumed_url,
+                    Some(&resumed_title),
+                );
+            } else {
+                facts.update_current_page(&resumed_url, Some(orig.clone()), &resumed_title);
+            }
+        } else {
+            facts.update_current_page(&resumed_url, None, &resumed_title);
+        }
+    }
+    let fresh_snapshot = match outcome.snapshot {
+        Some(mut snap) => {
+            redact_snapshot_for_observation(&mut snap);
+            Some(snap)
+        }
+        None => tokio::time::timeout(std::time::Duration::from_secs(4), backend.snapshot_dom())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|mut snap| {
+                redact_snapshot_for_observation(&mut snap);
+                snap
+            }),
+    };
+    if let Some(snap) = fresh_snapshot {
+        let rendered = format_snapshot_compact_for_llm(&snap, 80, 2000, false);
+        return Ok(format!(
+            "[Host takeover completed ({code}) — refreshed live page]\n{rendered}"
+        ));
+    }
+    Ok(format!(
+        "[Host takeover completed ({code}) — refreshed live page]\nURL: {}\nTitle: {}",
+        redact_url_for_trace(&resumed_url),
+        resumed_title,
+    ))
+}
+
+/// Pre-action guard executed before page-mutating browser tools (`click`, `type`, `press_key`,
+/// `select_option`, `upload_file`). Hard-suspends BEFORE the mutation reaches the page if the
+/// current page is a `PaymentRequired` (`PAYMENT_REQUIRED`) or `CaptchaChallenge`
+/// (`CAPTCHA_CHALLENGE`) page.
+///
+/// `AuthRequired` is not pre-blocked before `click` so the user/agent can still dismiss login
+/// popups when viewing public content; credential typing is already refused pre-action by
+/// `is_sensitive_locator`, and post-action `ProtectedPageGuardMode::EnforceAll` still suspends
+/// if mutating interaction remains on an auth wall.
+async fn pre_action_block_payment_or_captcha(
+    tool_name: &str,
+    sess: &Arc<BrowserAutomationSession>,
+    ctx: &HermesToolContext,
+) -> Result<Option<String>, String> {
+    if !should_enforce_origin_policy(ctx) {
+        return Ok(None);
+    }
+    let backend = sess.backend();
+    let live_url = tokio::time::timeout(std::time::Duration::from_secs(3), backend.current_url())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    if live_url.is_empty() || live_url.eq_ignore_ascii_case("about:blank") {
+        return Ok(None);
+    }
+    let signals_opt = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        backend.inspect_page_protection_signals(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+    let Some(signals) = signals_opt else {
+        return Ok(None);
+    };
+    let true_origin = NormalizedOrigin::parse(&live_url)
+        .ok()
+        .map(|o| o.as_str().to_string());
+    let Some(reason) = signals.detect_takeover_reason(false) else {
+        return Ok(None);
+    };
+    if !matches!(
+        reason,
+        TakeoverReason::Payment { .. } | TakeoverReason::Captcha { .. }
+    ) {
+        return Ok(None);
+    }
+    let live_title = tokio::time::timeout(std::time::Duration::from_secs(3), backend.page_title())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    let resumed = execute_protected_page_takeover(
+        tool_name,
+        sess,
+        ctx,
+        reason,
+        live_url,
+        live_title,
+        true_origin,
+    )
+    .await?;
+    Ok(Some(resumed))
+}
+
+/// Host-enforced post-action verification executed after browser tools:
+/// 1. Automatically wipes `uploads/` whenever the authoritative origin changes cross-origin.
+/// 2. Re-verifies authoritative final URL/Origin against `OriginPolicyConfig` on navigation or
+///    cross-origin redirect (catches redirects / SSRF).
 /// 3. Records authoritative navigation/page facts into `HostFactsCollector`.
-/// 4. Runs `classify_protected_page` / `detect_takeover_reason` and hard-suspends on
-///    `BrowserControlGate` if the page is a Payment (`PAYMENT_REQUIRED`), Login, or Captcha page.
+/// 4. Evaluates `classify_protected_page` / `detect_takeover_reason` according to `guard_mode`:
+///    - `ObserveOnly`: never blocks read-only observations or takeover resumes; attaches a
+///      non-blocking host advisory notice if protected-page signals are present.
+///    - `Navigation`: hard-suspends on Payment/CAPTCHA; returns a non-blocking advisory notice
+///      on Auth/Login so inspecting a page never forces an unsolicited login popup.
+///    - `EnforceAll`: hard-suspends on Payment/CAPTCHA/Login after page-mutating actions.
+#[allow(clippy::too_many_arguments)]
 async fn post_action_host_enforce_and_record(
     tool_name: &str,
     action_label: &str,
     is_navigation: bool,
+    guard_mode: ProtectedPageGuardMode,
+    pre_collected_signals: Option<PageProtectionSignals>,
     sess: &Arc<BrowserAutomationSession>,
     ctx: &HermesToolContext,
     observed_url: Option<&str>,
     observed_title: Option<&str>,
-) -> Result<Option<String>, String> {
+) -> Result<PostActionHostOutcome, String> {
     let backend = sess.backend();
     let live_url = tokio::time::timeout(std::time::Duration::from_secs(3), backend.current_url())
         .await
@@ -2214,175 +2507,57 @@ async fn post_action_host_enforce_and_record(
         }
     }
 
-    // 4. Host-mandatory protected-page takeover guard (Payment / Captcha / Login).
+    // 4. Protected-page takeover / advisory guard (Payment / Captcha / Login).
     if should_enforce_origin_policy(ctx)
         && !live_url.is_empty()
         && !live_url.eq_ignore_ascii_case("about:blank")
     {
-        let signals_opt = tokio::time::timeout(
-            std::time::Duration::from_secs(4),
-            backend.inspect_page_protection_signals(),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok);
+        let mut signals_opt = if let Some(mut pre) = pre_collected_signals {
+            if !live_url.is_empty() {
+                pre.url = live_url.clone();
+            }
+            if let Some(ref orig) = true_origin {
+                pre.origin = orig.clone();
+            }
+            if !live_title.is_empty() && pre.title.trim().is_empty() {
+                pre.title = live_title.clone();
+            }
+            Some(pre)
+        } else {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                backend.inspect_page_protection_signals(),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        };
 
-        if let Some(signals) = signals_opt {
-            let vault_available = resolve_orchestrator_for_session(ctx, sess)
-                .and_then(|orch| {
-                    true_origin.as_deref().and_then(|o| {
-                        NormalizedOrigin::parse(o).ok().and_then(|norm| {
-                            orch.vault()
-                                .list_for_origin(norm.as_str())
-                                .ok()
-                                .map(|items| !items.is_empty())
-                        })
-                    })
-                })
-                .unwrap_or(false);
-
+        if let Some(signals) = signals_opt.take() {
+            let vault_available =
+                resolve_vault_available_for_origin(ctx, sess, true_origin.as_deref());
             if let Some(reason) = signals.detect_takeover_reason(vault_available) {
-                let code = reason.code();
-                let desc = match &reason {
-                    TakeoverReason::Payment { origin, signal } => format!(
-                        "PAYMENT_REQUIRED: Mandatory human takeover for payment/checkout page on {origin} ({signal})"
-                    ),
-                    TakeoverReason::Captcha { origin, signal } => format!(
-                        "CAPTCHA_CHALLENGE: Mandatory human takeover for anti-bot/CAPTCHA challenge on {origin} ({signal}). Do NOT attempt to bypass."
-                    ),
-                    TakeoverReason::Login { origin, signal, .. } => format!(
-                        "AUTH_REQUIRED: Mandatory human takeover for authentication/login page on {origin} ({signal})"
-                    ),
-                    TakeoverReason::SensitiveAction {
-                        origin,
-                        description,
-                    } => format!(
-                        "SENSITIVE_ACTION: Mandatory human takeover on {origin}: {description}"
-                    ),
-                    TakeoverReason::DomainApproval { origin, host, .. } => {
-                        format!("DOMAIN_APPROVAL: Approval required for {host} ({origin})")
-                    }
-                };
-
-                if let Some(ref facts) = ctx.browser_host_facts {
-                    facts.record_takeover(reason.clone());
+                if !should_suspend_for_protected_reason(guard_mode, &reason) {
+                    return Ok(PostActionHostOutcome::AdvisoryNotice(
+                        format_protected_page_advisory_notice(&reason),
+                    ));
                 }
-                if let Some(ref ptx) = ctx.browser_parent_event_tx {
-                    let _ = ptx
-                        .send(HermesEvent::BrowserTakeoverRequired {
-                            subagent_session_id: ctx.browser_subagent_session_id.clone(),
-                            browser_session_id: sess.session_id().to_string(),
-                            reason: reason.clone(),
-                        })
-                        .await;
-                }
-                emit_session_live_frame_with_title(
+                let resumed = execute_protected_page_takeover(
+                    tool_name,
                     sess,
-                    Some(&live_url),
-                    Some(&live_title),
-                    &format!("需人工接管 · {code}"),
-                    true,
-                    Some(desc.clone()),
-                    None,
+                    ctx,
+                    reason,
+                    live_url,
+                    live_title,
+                    true_origin,
                 )
-                .await;
-
-                let outcome = sess
-                    .request_structured_takeover_and_wait(&desc, Some(reason), true, true)
-                    .await
-                    .map_err(|e| format!("{code}: {e}"))?;
-
-                let resumed_url = outcome.current_url.clone().unwrap_or(live_url);
-                let resumed_title = outcome.page_title.clone().unwrap_or(live_title);
-                let resumed_origin = NormalizedOrigin::parse(&resumed_url)
-                    .ok()
-                    .map(|o| o.as_str().to_string());
-                let origin_changed_in_takeover = resumed_origin != true_origin;
-                if let (Some(sandbox), Some(orig)) =
-                    (ctx.browser_sandbox.as_ref(), resumed_origin.as_deref())
-                {
-                    if let Ok(cleanup) = sandbox.on_origin_changed(orig) {
-                        if cleanup.removed_files > 0 {
-                            if let Some(ref facts) = ctx.browser_host_facts {
-                                facts.record_uploads_cleaned(cleanup.removed_files);
-                            }
-                        }
-                    }
-                }
-                if origin_changed_in_takeover
-                    && should_enforce_origin_policy(ctx)
-                    && !resumed_url.is_empty()
-                    && !resumed_url.eq_ignore_ascii_case("about:blank")
-                {
-                    if let Err(err) =
-                        enforce_origin_policy_and_approval(tool_name, &resumed_url, ctx, sess).await
-                    {
-                        if let Some(ref sandbox) = ctx.browser_sandbox {
-                            if let Ok(cleanup) = sandbox.clear_uploads() {
-                                if cleanup.removed_files > 0 {
-                                    if let Some(ref facts) = ctx.browser_host_facts {
-                                        facts.record_uploads_cleaned(cleanup.removed_files);
-                                    }
-                                }
-                            }
-                        }
-                        let _ = backend.navigate("about:blank").await;
-                        return Err(err);
-                    }
-                }
-                if let Some(ref facts) = ctx.browser_host_facts {
-                    if let Some(ref orig) = resumed_origin {
-                        if origin_changed_in_takeover {
-                            facts.record_navigation_observation(
-                                "takeover_resume",
-                                orig.clone(),
-                                &resumed_url,
-                                Some(&resumed_title),
-                            );
-                        } else {
-                            facts.update_current_page(
-                                &resumed_url,
-                                Some(orig.clone()),
-                                &resumed_title,
-                            );
-                        }
-                    } else {
-                        facts.update_current_page(&resumed_url, None, &resumed_title);
-                    }
-                }
-                let fresh_snapshot = match outcome.snapshot {
-                    Some(mut snap) => {
-                        redact_snapshot_for_observation(&mut snap);
-                        Some(snap)
-                    }
-                    None => tokio::time::timeout(
-                        std::time::Duration::from_secs(4),
-                        backend.snapshot_dom(),
-                    )
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .map(|mut snap| {
-                        redact_snapshot_for_observation(&mut snap);
-                        snap
-                    }),
-                };
-                if let Some(snap) = fresh_snapshot {
-                    let rendered = format_snapshot_compact_for_llm(&snap, 80, 2000, false);
-                    return Ok(Some(format!(
-                        "[Host takeover completed ({code}) — refreshed live page]\n{rendered}"
-                    )));
-                }
-                return Ok(Some(format!(
-                    "[Host takeover completed ({code}) — refreshed live page]\nURL: {}\nTitle: {}",
-                    redact_url_for_trace(&resumed_url),
-                    resumed_title,
-                )));
+                .await?;
+                return Ok(PostActionHostOutcome::TakeoverResumed(resumed));
             }
         }
     }
 
-    Ok(None)
+    Ok(PostActionHostOutcome::Clean)
 }
 
 async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
@@ -2463,6 +2638,8 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
                         "browser_navigate",
                         &nav_action,
                         true,
+                        ProtectedPageGuardMode::Navigation,
+                        None,
                         sess,
                         ctx,
                         (!final_url.is_empty()).then_some(final_url.as_str()),
@@ -2470,10 +2647,13 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
                     )
                     .await
                     {
-                        Ok(Some(resumed_snapshot)) => {
+                        Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
                             final_output = resumed_snapshot;
                         }
-                        Ok(None) => {}
+                        Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
+                            final_output = format!("{final_output}\n\n{note}");
+                        }
+                        Ok(PostActionHostOutcome::Clean) => {}
                         Err(err) => {
                             return HermesToolResult::err("browser_navigate", err);
                         }
@@ -2629,6 +2809,8 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
                     "browser_navigate",
                     "navigate",
                     true,
+                    ProtectedPageGuardMode::Navigation,
+                    None,
                     sess,
                     ctx,
                     Some(&final_url),
@@ -2636,10 +2818,13 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
                 )
                 .await
                 {
-                    Ok(Some(resumed_snapshot)) => {
+                    Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
                         final_output = resumed_snapshot;
                     }
-                    Ok(None) => {}
+                    Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
+                        final_output = format!("{final_output}\n\n{note}");
+                    }
+                    Ok(PostActionHostOutcome::Clean) => {}
                     Err(err) => {
                         return HermesToolResult::err("browser_navigate", err);
                     }
@@ -2740,10 +2925,14 @@ async fn tool_browser_snapshot(args: Value, ctx: &HermesToolContext) -> HermesTo
                     loc,
                     Some(snapshot.url.clone()),
                 );
-                let tool_res = match post_action_host_enforce_and_record(
+                let mut tool_res = snapshot_to_tool_result(&snapshot);
+                let pre_signals = PageProtectionSignals::from_snapshot(&snapshot);
+                match post_action_host_enforce_and_record(
                     "browser_snapshot",
                     "snapshot",
                     false,
+                    ProtectedPageGuardMode::ObserveOnly,
+                    Some(pre_signals),
                     sess,
                     ctx,
                     Some(&snapshot.url),
@@ -2751,14 +2940,19 @@ async fn tool_browser_snapshot(args: Value, ctx: &HermesToolContext) -> HermesTo
                 )
                 .await
                 {
-                    Ok(Some(resumed_snapshot)) => HermesToolResult::ok(
-                        "browser_snapshot",
-                        resumed_snapshot,
-                        Some(json!({ "ok": true, "takeover_resumed": true })),
-                    ),
-                    Ok(None) => snapshot_to_tool_result(&snapshot),
+                    Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
+                        tool_res = HermesToolResult::ok(
+                            "browser_snapshot",
+                            resumed_snapshot,
+                            Some(json!({ "ok": true, "takeover_resumed": true })),
+                        );
+                    }
+                    Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
+                        tool_res.output = format!("{}\n\n{note}", tool_res.output);
+                    }
+                    Ok(PostActionHostOutcome::Clean) => {}
                     Err(err) => return HermesToolResult::err("browser_snapshot", err),
-                };
+                }
                 attach_resumed_context(tool_res, &gate_info)
             }
             Err(e) => {
@@ -2826,6 +3020,26 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
             Ok(g) => g,
             Err(e) => return HermesToolResult::err("browser_click", e.to_string()),
         };
+        match pre_action_block_payment_or_captcha("browser_click", sess, ctx).await {
+            Ok(Some(resumed_snapshot)) => {
+                sess.emit_step_completed(gate_info.step_index, "browser_click", 0, opt_loc, None);
+                return attach_resumed_context(
+                    HermesToolResult::ok(
+                        "browser_click",
+                        resumed_snapshot,
+                        Some(
+                            json!({ "ok": true, "takeover_resumed": true, "action_skipped_for_takeover": true }),
+                        ),
+                    ),
+                    &gate_info,
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                sess.emit_step_failed(gate_info.step_index, "browser_click", 0, &err);
+                return HermesToolResult::err("browser_click", err);
+            }
+        }
         let backend = sess.backend();
         let baseline = capture_pre_action_baseline(backend.as_ref()).await;
         let start = Instant::now();
@@ -2951,6 +3165,8 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     "browser_click",
                     "click",
                     false,
+                    ProtectedPageGuardMode::EnforceAll,
+                    None,
                     sess,
                     ctx,
                     page_url.as_deref(),
@@ -2958,10 +3174,13 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                 )
                 .await
                 {
-                    Ok(Some(resumed_snapshot)) => {
+                    Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
                         final_output = resumed_snapshot;
                     }
-                    Ok(None) => {}
+                    Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
+                        final_output = format!("{final_output}\n\n{note}");
+                    }
+                    Ok(PostActionHostOutcome::Clean) => {}
                     Err(err) => return HermesToolResult::err("browser_click", err),
                 }
                 attach_resumed_context(
@@ -3225,6 +3444,38 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
             return HermesToolResult::err("browser_type", err_msg);
         }
 
+        match pre_action_block_payment_or_captcha("browser_type", sess, ctx).await {
+            Ok(Some(resumed_snapshot)) => {
+                sess.emit_step_completed(
+                    gate_info.step_index,
+                    "browser_type",
+                    start.elapsed().as_millis() as u64,
+                    opt_loc,
+                    None,
+                );
+                return attach_resumed_context(
+                    HermesToolResult::ok(
+                        "browser_type",
+                        resumed_snapshot,
+                        Some(
+                            json!({ "ok": true, "takeover_resumed": true, "action_skipped_for_takeover": true }),
+                        ),
+                    ),
+                    &gate_info,
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                sess.emit_step_failed(
+                    gate_info.step_index,
+                    "browser_type",
+                    start.elapsed().as_millis() as u64,
+                    &err,
+                );
+                return HermesToolResult::err("browser_type", err);
+            }
+        }
+
         let backend = sess.backend();
         let baseline = capture_pre_action_baseline(backend.as_ref()).await;
         let use_orch = matches!(sess.source(), SessionBackendSource::Orchestrator { .. })
@@ -3344,6 +3595,8 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     "browser_type",
                     "type",
                     false,
+                    ProtectedPageGuardMode::EnforceAll,
+                    None,
                     sess,
                     ctx,
                     page_url.as_deref(),
@@ -3351,10 +3604,13 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 )
                 .await
                 {
-                    Ok(Some(resumed_snapshot)) => {
+                    Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
                         final_output = resumed_snapshot;
                     }
-                    Ok(None) => {}
+                    Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
+                        final_output = format!("{final_output}\n\n{note}");
+                    }
+                    Ok(PostActionHostOutcome::Clean) => {}
                     Err(err) => return HermesToolResult::err("browser_type", err),
                 }
                 attach_resumed_context(
@@ -3625,6 +3881,28 @@ async fn tool_browser_screenshot(args: Value, ctx: &HermesToolContext) -> Hermes
         structured["device_pixel_ratio"] = json!(d);
     }
 
+    if let Some(ref sess) = session_opt {
+        match post_action_host_enforce_and_record(
+            "browser_screenshot",
+            "screenshot",
+            false,
+            ProtectedPageGuardMode::ObserveOnly,
+            None,
+            sess,
+            ctx,
+            None,
+            None,
+        )
+        .await
+        {
+            Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
+                summary = format!("{summary}\n\n{note}");
+            }
+            Ok(PostActionHostOutcome::Clean) | Ok(PostActionHostOutcome::TakeoverResumed(_)) => {}
+            Err(err) => return HermesToolResult::err("browser_screenshot", err),
+        }
+    }
+
     let b64 = base64_encode(&png_bytes);
     let res = HermesToolResult::ok("browser_screenshot", summary, Some(structured)).with_artifact(
         HermesToolArtifact {
@@ -3667,6 +3945,26 @@ async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesT
             Ok(g) => g,
             Err(e) => return HermesToolResult::err("browser_press_key", e.to_string()),
         };
+        match pre_action_block_payment_or_captcha("browser_press_key", sess, ctx).await {
+            Ok(Some(resumed_snapshot)) => {
+                sess.emit_step_completed(gate_info.step_index, "browser_press_key", 0, None, None);
+                return attach_resumed_context(
+                    HermesToolResult::ok(
+                        "browser_press_key",
+                        resumed_snapshot,
+                        Some(
+                            json!({ "ok": true, "takeover_resumed": true, "action_skipped_for_takeover": true }),
+                        ),
+                    ),
+                    &gate_info,
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                sess.emit_step_failed(gate_info.step_index, "browser_press_key", 0, &err);
+                return HermesToolResult::err("browser_press_key", err);
+            }
+        }
         let backend = sess.backend();
         let baseline = capture_pre_action_baseline(backend.as_ref()).await;
         let start = Instant::now();
@@ -3724,6 +4022,8 @@ async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesT
                     "browser_press_key",
                     "press_key",
                     false,
+                    ProtectedPageGuardMode::EnforceAll,
+                    None,
                     sess,
                     ctx,
                     page_url.as_deref(),
@@ -3731,10 +4031,13 @@ async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesT
                 )
                 .await
                 {
-                    Ok(Some(resumed_snapshot)) => {
+                    Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
                         final_output = resumed_snapshot;
                     }
-                    Ok(None) => {}
+                    Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
+                        final_output = format!("{final_output}\n\n{note}");
+                    }
+                    Ok(PostActionHostOutcome::Clean) => {}
                     Err(err) => return HermesToolResult::err("browser_press_key", err),
                 }
                 attach_resumed_context(
@@ -3828,6 +4131,8 @@ async fn tool_browser_scroll(args: Value, ctx: &HermesToolContext) -> HermesTool
                     "browser_scroll",
                     "scroll",
                     false,
+                    ProtectedPageGuardMode::ObserveOnly,
+                    None,
                     sess,
                     ctx,
                     page_url.as_deref(),
@@ -3835,10 +4140,13 @@ async fn tool_browser_scroll(args: Value, ctx: &HermesToolContext) -> HermesTool
                 )
                 .await
                 {
-                    Ok(Some(resumed_snapshot)) => {
+                    Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
                         final_output = resumed_snapshot;
                     }
-                    Ok(None) => {}
+                    Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
+                        final_output = format!("{final_output}\n\n{note}");
+                    }
+                    Ok(PostActionHostOutcome::Clean) => {}
                     Err(err) => return HermesToolResult::err("browser_scroll", err),
                 }
                 attach_resumed_context(
@@ -4001,6 +4309,8 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                                 "browser_wait_for",
                                 "wait_for",
                                 false,
+                                ProtectedPageGuardMode::ObserveOnly,
+                                None,
                                 sess,
                                 ctx,
                                 Some(&obs.url),
@@ -4008,10 +4318,13 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                             )
                             .await
                             {
-                                Ok(Some(resumed_snapshot)) => {
+                                Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
                                     final_output = resumed_snapshot;
                                 }
-                                Ok(None) => {}
+                                Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
+                                    final_output = format!("{final_output}\n\n{note}");
+                                }
+                                Ok(PostActionHostOutcome::Clean) => {}
                                 Err(err) => return HermesToolResult::err("browser_wait_for", err),
                             }
                             return attach_resumed_context(
@@ -4070,6 +4383,8 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                                 "browser_wait_for",
                                 "wait_for",
                                 false,
+                                ProtectedPageGuardMode::ObserveOnly,
+                                None,
                                 sess,
                                 ctx,
                                 Some(&obs.url),
@@ -4077,10 +4392,13 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                             )
                             .await
                             {
-                                Ok(Some(resumed_snapshot)) => {
+                                Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
                                     final_output = resumed_snapshot;
                                 }
-                                Ok(None) => {}
+                                Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
+                                    final_output = format!("{final_output}\n\n{note}");
+                                }
+                                Ok(PostActionHostOutcome::Clean) => {}
                                 Err(err) => return HermesToolResult::err("browser_wait_for", err),
                             }
                             return attach_resumed_context(
@@ -4133,6 +4451,8 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                         "browser_wait_for",
                         "wait_for_timeout",
                         false,
+                        ProtectedPageGuardMode::ObserveOnly,
+                        None,
                         sess,
                         ctx,
                         fb.url.as_deref(),
@@ -4140,7 +4460,7 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                     )
                     .await
                     {
-                        Ok(Some(resumed_snapshot)) => {
+                        Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
                             return attach_resumed_context(
                                 HermesToolResult::ok(
                                     "browser_wait_for",
@@ -4150,7 +4470,15 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                                 &gate_info,
                             );
                         }
-                        Ok(None) => return HermesToolResult::err("browser_wait_for", fb.output),
+                        Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
+                            return HermesToolResult::err(
+                                "browser_wait_for",
+                                format!("{}\n\n{note}", fb.output),
+                            );
+                        }
+                        Ok(PostActionHostOutcome::Clean) => {
+                            return HermesToolResult::err("browser_wait_for", fb.output);
+                        }
                         Err(err) => return HermesToolResult::err("browser_wait_for", err),
                     }
                 }
@@ -4198,6 +4526,8 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                     "browser_wait_for",
                     "wait_for",
                     false,
+                    ProtectedPageGuardMode::ObserveOnly,
+                    None,
                     sess,
                     ctx,
                     page_url.as_deref(),
@@ -4205,10 +4535,13 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                 )
                 .await
                 {
-                    Ok(Some(resumed_snapshot)) => {
+                    Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
                         final_output = resumed_snapshot;
                     }
-                    Ok(None) => {}
+                    Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
+                        final_output = format!("{final_output}\n\n{note}");
+                    }
+                    Ok(PostActionHostOutcome::Clean) => {}
                     Err(err) => return HermesToolResult::err("browser_wait_for", err),
                 }
                 attach_resumed_context(
@@ -4328,6 +4661,32 @@ async fn tool_browser_select_option(args: Value, ctx: &HermesToolContext) -> Her
             Ok(g) => g,
             Err(e) => return HermesToolResult::err("browser_select_option", e.to_string()),
         };
+        match pre_action_block_payment_or_captcha("browser_select_option", sess, ctx).await {
+            Ok(Some(resumed_snapshot)) => {
+                sess.emit_step_completed(
+                    gate_info.step_index,
+                    "browser_select_option",
+                    0,
+                    Some(locator),
+                    None,
+                );
+                return attach_resumed_context(
+                    HermesToolResult::ok(
+                        "browser_select_option",
+                        resumed_snapshot,
+                        Some(
+                            json!({ "ok": true, "takeover_resumed": true, "action_skipped_for_takeover": true }),
+                        ),
+                    ),
+                    &gate_info,
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                sess.emit_step_failed(gate_info.step_index, "browser_select_option", 0, &err);
+                return HermesToolResult::err("browser_select_option", err);
+            }
+        }
         let backend = sess.backend();
         let baseline = capture_pre_action_baseline(backend.as_ref()).await;
         let start = Instant::now();
@@ -4395,6 +4754,8 @@ async fn tool_browser_select_option(args: Value, ctx: &HermesToolContext) -> Her
                     "browser_select_option",
                     "select_option",
                     false,
+                    ProtectedPageGuardMode::EnforceAll,
+                    None,
                     sess,
                     ctx,
                     page_url.as_deref(),
@@ -4402,10 +4763,13 @@ async fn tool_browser_select_option(args: Value, ctx: &HermesToolContext) -> Her
                 )
                 .await
                 {
-                    Ok(Some(resumed_snapshot)) => {
+                    Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
                         final_output = resumed_snapshot;
                     }
-                    Ok(None) => {}
+                    Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
+                        final_output = format!("{final_output}\n\n{note}");
+                    }
+                    Ok(PostActionHostOutcome::Clean) => {}
                     Err(err) => return HermesToolResult::err("browser_select_option", err),
                 }
                 attach_resumed_context(
@@ -5340,19 +5704,28 @@ async fn tool_browser_request_takeover(args: Value, ctx: &HermesToolContext) -> 
     });
 
     let start = Instant::now();
-    let structured_takeover = if ctx.browser_subagent_session_id.is_some() {
-        let cur_origin = sess
-            .backend()
-            .current_url()
-            .await
+    let structured_takeover = if should_enforce_origin_policy(ctx) {
+        let cur_url = sess.backend().current_url().await.ok().unwrap_or_default();
+        let cur_origin_opt = NormalizedOrigin::parse(&cur_url)
             .ok()
-            .and_then(|u| NormalizedOrigin::parse(&u).ok())
-            .map(|o| o.as_str().to_string())
+            .map(|o| o.as_str().to_string());
+        let cur_origin = cur_origin_opt
+            .clone()
             .unwrap_or_else(|| "unknown".to_string());
-        let tr = TakeoverReason::SensitiveAction {
+        let vault_available =
+            resolve_vault_available_for_origin(ctx, sess, cur_origin_opt.as_deref());
+        let detected_reason = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            sess.backend().inspect_page_protection_signals(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|signals| signals.detect_takeover_reason(vault_available));
+        let tr = detected_reason.unwrap_or_else(|| TakeoverReason::SensitiveAction {
             origin: cur_origin,
             description: reason.to_string(),
-        };
+        });
         if let Some(ref facts) = ctx.browser_host_facts {
             facts.record_takeover(tr.clone());
         }
@@ -5387,14 +5760,19 @@ async fn tool_browser_request_takeover(args: Value, ctx: &HermesToolContext) -> 
                 None,
                 outcome.current_url.clone(),
             );
-            // On takeover resume, run unified host post-action enforcement (cross-origin upload
-            // wipe, secondary origin policy verification, host facts sync, and protected-page guard).
+            // On takeover resume, run unified host verification in ObserveOnly mode: still wipes
+            // `uploads/` and re-verifies origin policy on cross-origin transitions + syncs
+            // HostFacts, without re-suspending in a takeover loop if the page still shows an auth
+            // error screen.
             let mut post_takeover_snapshot: Option<String> = None;
+            let mut post_takeover_notice: Option<String> = None;
             if outcome.resumed {
                 match post_action_host_enforce_and_record(
                     "browser_request_takeover",
                     "takeover_resume",
                     false,
+                    ProtectedPageGuardMode::ObserveOnly,
+                    None,
                     sess,
                     ctx,
                     outcome.current_url.as_deref(),
@@ -5402,16 +5780,19 @@ async fn tool_browser_request_takeover(args: Value, ctx: &HermesToolContext) -> 
                 )
                 .await
                 {
-                    Ok(Some(resumed_snapshot)) => {
+                    Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
                         post_takeover_snapshot = Some(resumed_snapshot);
                     }
-                    Ok(None) => {}
+                    Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
+                        post_takeover_notice = Some(note);
+                    }
+                    Ok(PostActionHostOutcome::Clean) => {}
                     Err(err) => {
                         return HermesToolResult::err("browser_request_takeover", err);
                     }
                 }
             }
-            let msg = if let Some(refreshed) = post_takeover_snapshot {
+            let mut msg = if let Some(refreshed) = post_takeover_snapshot {
                 refreshed
             } else if outcome.resumed {
                 let base = format!(
@@ -5451,6 +5832,9 @@ async fn tool_browser_request_takeover(args: Value, ctx: &HermesToolContext) -> 
                     outcome.session_id, outcome.reason
                 )
             };
+            if let Some(note) = post_takeover_notice {
+                msg = format!("{msg}\n\n{note}");
+            }
             let mut res = HermesToolResult::ok(
                 "browser_request_takeover",
                 msg,
@@ -5588,6 +5972,33 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
         Err(e) => return HermesToolResult::err("browser_upload_file", e.to_string()),
     };
 
+    match pre_action_block_payment_or_captcha("browser_upload_file", sess, ctx).await {
+        Ok(Some(resumed_snapshot)) => {
+            sess.emit_step_completed(
+                gate_info.step_index,
+                "browser_upload_file",
+                0,
+                Some(locator),
+                None,
+            );
+            return attach_resumed_context(
+                HermesToolResult::ok(
+                    "browser_upload_file",
+                    resumed_snapshot,
+                    Some(
+                        json!({ "ok": true, "takeover_resumed": true, "action_skipped_for_takeover": true }),
+                    ),
+                ),
+                &gate_info,
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            sess.emit_step_failed(gate_info.step_index, "browser_upload_file", 0, &err);
+            return HermesToolResult::err("browser_upload_file", err);
+        }
+    }
+
     let backend = sess.backend();
     let start = Instant::now();
     let upload_res = backend
@@ -5613,6 +6024,8 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
                 "browser_upload_file",
                 "upload_file",
                 false,
+                ProtectedPageGuardMode::EnforceAll,
+                None,
                 sess,
                 ctx,
                 page_url.as_deref(),
@@ -5620,10 +6033,13 @@ async fn tool_browser_upload_file(args: Value, ctx: &HermesToolContext) -> Herme
             )
             .await
             {
-                Ok(Some(resumed_snapshot)) => {
+                Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
                     summary = format!("{summary}\n{resumed_snapshot}");
                 }
-                Ok(None) => {}
+                Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
+                    summary = format!("{summary}\n\n{note}");
+                }
+                Ok(PostActionHostOutcome::Clean) => {}
                 Err(err) => {
                     return HermesToolResult::err("browser_upload_file", err);
                 }
@@ -8239,4 +8655,506 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     base64::engine::general_purpose::STANDARD
         .decode(clean.as_bytes())
         .map_err(|e| format!("Invalid base64: {e}"))
+}
+
+#[cfg(test)]
+mod protected_page_takeover_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use bot_browser::backend::{
+        ActionOutcome, BrowserCookie, BrowserHealthReport, NavigationResult,
+    };
+    use bot_browser::host_facts::HostFactsCollector;
+    use bot_browser::types::DomNodeSnapshot;
+    use browser_policy::OriginPolicyConfig;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::mpsc;
+
+    use crate::hermes::browser_session::BrowserSessionRegistry;
+
+    struct MockProtectedBackend {
+        url: StdMutex<String>,
+        title: StdMutex<String>,
+        text_excerpt: StdMutex<String>,
+        has_password_input: StdMutex<bool>,
+        has_card_input: StdMutex<bool>,
+        click_count: AtomicUsize,
+    }
+
+    impl MockProtectedBackend {
+        fn new(url: &str, title: &str, text: &str, has_password: bool, has_card: bool) -> Self {
+            Self {
+                url: StdMutex::new(url.to_string()),
+                title: StdMutex::new(title.to_string()),
+                text_excerpt: StdMutex::new(text.to_string()),
+                has_password_input: StdMutex::new(has_password),
+                has_card_input: StdMutex::new(has_card),
+                click_count: AtomicUsize::new(0),
+            }
+        }
+
+        fn ok_outcome(op: &str) -> ActionOutcome {
+            ActionOutcome {
+                ok: true,
+                operation: op.to_string(),
+                duration_ms: 1,
+                matched_strategy: Some("mock".to_string()),
+                matched_selector: None,
+                x: None,
+                y: None,
+                extracted_text: None,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl BrowserSessionBackend for MockProtectedBackend {
+        fn backend_kind(&self) -> BrowserBackendKind {
+            BrowserBackendKind::MockCdp
+        }
+
+        async fn navigate(&self, url: &str) -> Result<NavigationResult, BotBrowserError> {
+            *self.url.lock().unwrap() = url.to_string();
+            let origin = NormalizedOrigin::parse(url)
+                .map(|o| o.as_str().to_string())
+                .unwrap_or_else(|_| url.to_string());
+            Ok(NavigationResult {
+                url: url.to_string(),
+                origin,
+                title: self.title.lock().unwrap().clone(),
+                duration_ms: 5,
+                backend: BrowserBackendKind::MockCdp,
+            })
+        }
+
+        async fn go_back(&self) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+        async fn go_forward(&self) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+        async fn reload(&self) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+        async fn current_url(&self) -> Result<String, BotBrowserError> {
+            Ok(self.url.lock().unwrap().clone())
+        }
+        async fn page_title(&self) -> Result<String, BotBrowserError> {
+            Ok(self.title.lock().unwrap().clone())
+        }
+
+        async fn snapshot_dom(&self) -> Result<BrowserSnapshot, BotBrowserError> {
+            let url = self.url.lock().unwrap().clone();
+            let origin = NormalizedOrigin::parse(&url)
+                .map(|o| o.as_str().to_string())
+                .unwrap_or_else(|_| url.clone());
+            let mut elements = Vec::new();
+            if *self.has_password_input.lock().unwrap() {
+                elements.push(DomNodeSnapshot {
+                    ref_id: "e1".to_string(),
+                    tag: "input".to_string(),
+                    selector: "input[name='password']".to_string(),
+                    input_type: Some("password".to_string()),
+                    name: Some("password".to_string()),
+                    is_password: true,
+                    value: Some("super-secret-value".to_string()),
+                    ..Default::default()
+                });
+            }
+            if *self.has_card_input.lock().unwrap() {
+                elements.push(DomNodeSnapshot {
+                    ref_id: "e2".to_string(),
+                    tag: "input".to_string(),
+                    selector: "input[name='cardnumber']".to_string(),
+                    input_type: Some("text".to_string()),
+                    name: Some("cardnumber".to_string()),
+                    ..Default::default()
+                });
+            }
+            Ok(BrowserSnapshot {
+                url,
+                origin,
+                title: self.title.lock().unwrap().clone(),
+                text_excerpt: self.text_excerpt.lock().unwrap().clone(),
+                interactive_elements: elements,
+                ..Default::default()
+            })
+        }
+
+        async fn eval_js(&self, _script: &str) -> Result<Value, BotBrowserError> {
+            Ok(json!({}))
+        }
+
+        async fn click_locator(
+            &self,
+            _locator: &SemanticLocator,
+        ) -> Result<ActionOutcome, BotBrowserError> {
+            self.click_count.fetch_add(1, Ordering::SeqCst);
+            Ok(Self::ok_outcome("click"))
+        }
+
+        async fn fill_locator(
+            &self,
+            _locator: &SemanticLocator,
+            _value: &str,
+            _is_secret: bool,
+        ) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(Self::ok_outcome("fill"))
+        }
+
+        async fn press_key(&self, _key: &str) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(Self::ok_outcome("press_key"))
+        }
+
+        async fn scroll(&self, _dx: f64, _dy: f64) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(Self::ok_outcome("scroll"))
+        }
+
+        async fn wait_for_locator(
+            &self,
+            _locator: &SemanticLocator,
+            _timeout_ms: u64,
+        ) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(Self::ok_outcome("wait"))
+        }
+
+        async fn capture_screenshot(&self) -> Result<Vec<u8>, BotBrowserError> {
+            Ok(vec![137, 80, 78, 71, 13, 10, 26, 10])
+        }
+
+        async fn export_cookies(
+            &self,
+            _domain_filter: Option<&str>,
+        ) -> Result<Vec<BrowserCookie>, BotBrowserError> {
+            Ok(Vec::new())
+        }
+
+        async fn import_cookies(
+            &self,
+            _cookies: &[BrowserCookie],
+        ) -> Result<usize, BotBrowserError> {
+            Ok(0)
+        }
+
+        async fn dispatch_pointer_event(
+            &self,
+            _event: PointerInputEvent,
+        ) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+
+        async fn dispatch_key_event(&self, _event: KeyInputEvent) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+
+        async fn health_report(&self) -> BrowserHealthReport {
+            BrowserHealthReport::healthy_minimal(
+                BrowserBackendKind::MockCdp,
+                self.url.lock().unwrap().clone(),
+                self.title.lock().unwrap().clone(),
+            )
+        }
+
+        async fn inspect_page_protection_signals(
+            &self,
+        ) -> Result<PageProtectionSignals, BotBrowserError> {
+            let url = self.url.lock().unwrap().clone();
+            let origin = NormalizedOrigin::parse(&url)
+                .map(|o| o.as_str().to_string())
+                .unwrap_or_default();
+            Ok(PageProtectionSignals {
+                url,
+                origin,
+                title: self.title.lock().unwrap().clone(),
+                visible_text_excerpt: self.text_excerpt.lock().unwrap().clone(),
+                has_password_input: *self.has_password_input.lock().unwrap(),
+                has_otp_input: false,
+                has_card_input: *self.has_card_input.lock().unwrap(),
+                iframe_origins: Vec::new(),
+            })
+        }
+    }
+
+    fn build_test_ctx(
+        backend: Arc<MockProtectedBackend>,
+        allowlist: Vec<String>,
+    ) -> (
+        tempfile::TempDir,
+        HermesToolContext,
+        Arc<BrowserSessionRegistry>,
+        Arc<HostFactsCollector>,
+        mpsc::Receiver<HermesEvent>,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = Arc::new(BrowserSessionRegistry::new());
+        reg.set_origin_policy(OriginPolicyConfig {
+            allowlist,
+            allow_loopback_dev: true,
+            ..Default::default()
+        });
+        reg.register_active_backend("tab-1", backend);
+        let facts = Arc::new(HostFactsCollector::new("bsub_test", "tab-1"));
+        let (tx, rx) = mpsc::channel(32);
+
+        let mut ctx = HermesToolContext::new(tmp.path());
+        ctx.session_id = "tab-1".to_string();
+        ctx.browser_sessions = Some(Arc::clone(&reg));
+        ctx.browser_host_facts = Some(Arc::clone(&facts));
+        ctx.browser_subagent_session_id = Some("bsub_test".to_string());
+        ctx.browser_subagent_tab_session_id = Some("tab-1".to_string());
+        ctx.browser_parent_event_tx = Some(tx);
+        (tmp, ctx, reg, facts, rx)
+    }
+
+    #[tokio::test]
+    async fn browser_snapshot_reads_login_error_page_without_blocking_takeover() {
+        let backend = Arc::new(MockProtectedBackend::new(
+            "https://x.com/i/flow/login",
+            "X - 登录",
+            "看看正在发生什么 电子邮箱或用户名 出现意外错误。请重试。",
+            true,
+            false,
+        ));
+        let (_tmp, ctx, _reg, facts, mut rx) = build_test_ctx(backend, vec!["x.com".to_string()]);
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            execute_web_media_tool("browser_snapshot", json!({}), &ctx),
+        )
+        .await
+        .expect("browser_snapshot must never block waiting for login takeover");
+
+        assert!(res.success, "expected ok snapshot, got: {}", res.output);
+        assert!(res.output.contains("出现意外错误。请重试。"));
+        assert!(!res.output.contains("super-secret-value"));
+        assert!(res.output.contains("AUTH_REQUIRED"));
+        assert!(res.output.contains("Read-only inspection succeeded"));
+        assert!(
+            rx.try_recv().is_err(),
+            "read-only snapshot must NOT emit BrowserTakeoverRequired"
+        );
+        let host_snap = facts.snapshot();
+        assert_eq!(host_snap.current_origin.as_deref(), Some("https://x.com"));
+        assert!(host_snap.takeovers_triggered.is_empty());
+    }
+
+    #[tokio::test]
+    async fn browser_navigate_to_auth_page_emits_advisory_without_unsolicited_login_popup() {
+        let backend = Arc::new(MockProtectedBackend::new(
+            "about:blank",
+            "Sign In",
+            "出现意外错误。请重试。",
+            true,
+            false,
+        ));
+        let (_tmp, ctx, _reg, facts, mut rx) =
+            build_test_ctx(backend, vec!["http://127.0.0.1:8080".to_string()]);
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            execute_web_media_tool(
+                "browser_navigate",
+                json!({ "url": "http://127.0.0.1:8080/login" }),
+                &ctx,
+            ),
+        )
+        .await
+        .expect("navigating to login page to inspect must not block with unsolicited popup");
+
+        assert!(res.success, "expected ok navigate, got: {}", res.output);
+        assert!(res.output.contains("AUTH_REQUIRED"));
+        assert!(res.output.contains("browser_request_takeover"));
+        assert!(
+            rx.try_recv().is_err(),
+            "navigation to auth page must NOT auto-emit BrowserTakeoverRequired"
+        );
+        assert!(facts.snapshot().takeovers_triggered.is_empty());
+    }
+
+    #[tokio::test]
+    async fn browser_navigate_to_payment_page_still_requires_mandatory_takeover() {
+        let backend = Arc::new(MockProtectedBackend::new(
+            "about:blank",
+            "Checkout",
+            "Complete your payment",
+            false,
+            true,
+        ));
+        let (_tmp, ctx, reg, facts, mut rx) =
+            build_test_ctx(backend, vec!["http://127.0.0.1:8080".to_string()]);
+
+        let sess = reg.get_session("tab-1").unwrap();
+        let resumer = tokio::spawn(async move {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+                .await
+                .expect("expected BrowserTakeoverRequired event")
+                .expect("channel open");
+            assert!(matches!(
+                ev,
+                HermesEvent::BrowserTakeoverRequired {
+                    reason: TakeoverReason::Payment { .. },
+                    ..
+                }
+            ));
+            sess.user_resume_ai();
+        });
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            execute_web_media_tool(
+                "browser_navigate",
+                json!({ "url": "http://127.0.0.1:8080/checkout" }),
+                &ctx,
+            ),
+        )
+        .await
+        .expect("payment takeover should resume after user confirms");
+
+        resumer.await.unwrap();
+        assert!(res.success, "expected resumed ok, got: {}", res.output);
+        assert!(res.output.contains("PAYMENT_REQUIRED"));
+        assert!(
+            facts
+                .snapshot()
+                .takeovers_triggered
+                .iter()
+                .any(|t| matches!(t, TakeoverReason::Payment { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_click_on_payment_page_blocks_before_executing_click() {
+        let backend = Arc::new(MockProtectedBackend::new(
+            "https://checkout.stripe.com/c/pay/cs_test",
+            "Stripe Checkout",
+            "Pay $49.00",
+            false,
+            true,
+        ));
+        let (_tmp, ctx, reg, _facts, mut rx) = build_test_ctx(
+            Arc::clone(&backend),
+            vec!["checkout.stripe.com".to_string()],
+        );
+
+        let sess = reg.get_session("tab-1").unwrap();
+        let resumer = tokio::spawn(async move {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+                .await
+                .expect("expected BrowserTakeoverRequired event")
+                .expect("channel open");
+            assert!(matches!(
+                ev,
+                HermesEvent::BrowserTakeoverRequired {
+                    reason: TakeoverReason::Payment { .. },
+                    ..
+                }
+            ));
+            sess.user_resume_ai();
+        });
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            execute_web_media_tool("browser_click", json!({ "selector": "#pay-now" }), &ctx),
+        )
+        .await
+        .expect("payment click guard should resume");
+
+        resumer.await.unwrap();
+        assert!(res.success);
+        assert_eq!(
+            backend.click_count.load(Ordering::SeqCst),
+            0,
+            "click must NEVER execute on a payment page before human takeover"
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_click_on_login_page_still_enforces_login_takeover() {
+        let backend = Arc::new(MockProtectedBackend::new(
+            "https://x.com/i/flow/login",
+            "X - 登录",
+            "Sign in to X",
+            true,
+            false,
+        ));
+        let (_tmp, ctx, reg, _facts, mut rx) = build_test_ctx(backend, vec!["x.com".to_string()]);
+
+        let sess = reg.get_session("tab-1").unwrap();
+        let resumer = tokio::spawn(async move {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+                .await
+                .expect("expected BrowserTakeoverRequired event")
+                .expect("channel open");
+            assert!(matches!(
+                ev,
+                HermesEvent::BrowserTakeoverRequired {
+                    reason: TakeoverReason::Login { .. },
+                    ..
+                }
+            ));
+            sess.user_resume_ai();
+        });
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            execute_web_media_tool("browser_click", json!({ "selector": "#next-btn" }), &ctx),
+        )
+        .await
+        .expect("login click takeover should resume");
+
+        resumer.await.unwrap();
+        assert!(res.success);
+        assert!(res.output.contains("AUTH_REQUIRED"));
+    }
+
+    #[tokio::test]
+    async fn browser_request_takeover_emits_structured_login_and_does_not_loop_on_resume() {
+        let backend = Arc::new(MockProtectedBackend::new(
+            "https://x.com/i/flow/login",
+            "X - 登录",
+            "出现意外错误。请重试。",
+            true,
+            false,
+        ));
+        let (_tmp, ctx, reg, _facts, mut rx) = build_test_ctx(backend, vec!["x.com".to_string()]);
+
+        let sess = reg.get_session("tab-1").unwrap();
+        let resumer = tokio::spawn(async move {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+                .await
+                .expect("expected BrowserTakeoverRequired event")
+                .expect("channel open");
+            assert!(matches!(
+                ev,
+                HermesEvent::BrowserTakeoverRequired {
+                    reason: TakeoverReason::Login { .. },
+                    ..
+                }
+            ));
+            sess.user_resume_ai();
+            rx
+        });
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            execute_web_media_tool(
+                "browser_request_takeover",
+                json!({ "reason": "请在 x.com 完成登录" }),
+                &ctx,
+            ),
+        )
+        .await
+        .expect(
+            "resuming while still on failing login screen must NOT loop into a second takeover",
+        );
+
+        let mut rx = resumer.await.unwrap();
+        assert!(res.success, "expected ok resume, got: {}", res.output);
+        assert!(res.output.contains("出现意外错误。请重试。"));
+        assert!(
+            rx.try_recv().is_err(),
+            "takeover_resume must NOT emit a second BrowserTakeoverRequired"
+        );
+    }
 }

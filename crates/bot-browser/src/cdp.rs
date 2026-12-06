@@ -1910,6 +1910,47 @@ impl CdpBridge {
   const iframeOrigins = [];
   const seenIframes = new Set();
 
+  function isInputVisible(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.hidden || el.disabled) return false;
+    if (typeof el.getAttribute === "function") {
+      if (el.getAttribute("aria-hidden") === "true" || el.hasAttribute("inert")) return false;
+    }
+    if (typeof el.closest === "function") {
+      try {
+        if (el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+      } catch (_) {}
+    }
+    let isZeroOpacity = false;
+    try {
+      const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      if (win && typeof win.getComputedStyle === "function") {
+        const style = win.getComputedStyle(el);
+        if (style) {
+          if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") {
+            return false;
+          }
+          if (style.opacity === "0") {
+            isZeroOpacity = true;
+          }
+        }
+      }
+    } catch (_) {}
+    if (isZeroOpacity && typeof el.tabIndex === "number" && el.tabIndex < 0) {
+      return false;
+    }
+    try {
+      if (typeof el.getBoundingClientRect === "function") {
+        const rect = el.getBoundingClientRect();
+        if (rect && rect.width <= 1 && rect.height <= 1) return false;
+        const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        const scrollX = (win && typeof win.scrollX === "number") ? win.scrollX : 0;
+        if (rect && scrollX === 0 && rect.right < -500) return false;
+      }
+    } catch (_) {}
+    return true;
+  }
+
   function inspectDoc(doc, depth) {
     if (!doc || depth > 3) return;
     let inputs = [];
@@ -1917,6 +1958,7 @@ impl CdpBridge {
     for (const el of inputs) {
       const t = String((typeof el.getAttribute === "function" ? el.getAttribute("type") : "") || el.type || "").toLowerCase();
       if (t === "hidden") continue;
+      if (!isInputVisible(el)) continue;
       const ac = String((typeof el.getAttribute === "function" ? el.getAttribute("autocomplete") : "") || "").toLowerCase();
       const nm = String((typeof el.getAttribute === "function" ? el.getAttribute("name") : "") || "").toLowerCase();
       const id = String((typeof el.getAttribute === "function" ? el.getAttribute("id") : "") || "").toLowerCase();

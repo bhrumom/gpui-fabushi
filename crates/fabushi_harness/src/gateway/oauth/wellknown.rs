@@ -17,6 +17,7 @@ use url::Url;
 pub const WELLKNOWN_FETCH_TIMEOUT_SECS: u64 = 15;
 pub const WELLKNOWN_OPENCODE_PATH: &str = "/.well-known/opencode";
 pub const WELLKNOWN_FABUSHI_PATH: &str = "/.well-known/fabushi";
+pub const MAX_WELLKNOWN_BODY_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WellKnownAuth {
@@ -59,6 +60,8 @@ pub enum WellKnownError {
     InvalidManifest(String),
     #[error("well-known remote_config fetch failed for '{url}': {detail}")]
     RemoteConfigFailed { url: String, detail: String },
+    #[error("unsafe well-known URL '{url}': {detail}")]
+    UnsafeUrl { url: String, detail: String },
 }
 
 /// Normalizes an origin URL down to `scheme://host[:port]` without trailing slash.
@@ -326,7 +329,7 @@ impl WellKnownRegistry {
                 detail: e.to_string(),
             })?;
 
-        let final_resp = if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let mut final_resp = if resp.status() == reqwest::StatusCode::NOT_FOUND {
             let fallback_url = format!("{normalized_origin}{WELLKNOWN_FABUSHI_PATH}");
             tokio::time::timeout(timeout, client.get(&fallback_url).send())
                 .await
@@ -349,13 +352,18 @@ impl WellKnownRegistry {
             });
         }
 
-        let body = final_resp
-            .text()
-            .await
-            .map_err(|e| WellKnownError::FetchFailed {
-                origin: normalized_origin.to_string(),
-                detail: format!("failed reading body: {e}"),
-            })?;
+        let body_bytes = crate::security::http_client::read_body_bounded(
+            &mut final_resp,
+            MAX_WELLKNOWN_BODY_BYTES,
+        )
+        .await
+        .map_err(|e| WellKnownError::FetchFailed {
+            origin: normalized_origin.to_string(),
+            detail: format!("failed reading body: {e}"),
+        })?;
+        let body = String::from_utf8(body_bytes).map_err(|e| {
+            WellKnownError::InvalidManifest(format!("UTF-8 decode error: {e}"))
+        })?;
         let manifest: WellKnownManifest = serde_json::from_str(&body)
             .map_err(|e| WellKnownError::InvalidManifest(format!("JSON parse error: {e}")))?;
         validate_manifest(&manifest)?;
@@ -366,6 +374,7 @@ impl WellKnownRegistry {
         client: &reqwest::Client,
         manifest: &WellKnownManifest,
         env_lookup: &(dyn Fn(&str) -> Option<String> + Sync),
+        allow_private_remote_config: bool,
     ) -> Result<Option<Value>, WellKnownError> {
         let base_cfg = manifest
             .config
@@ -377,52 +386,187 @@ impl WellKnownRegistry {
         };
 
         let resolved_url = substitute_env_placeholders_str(&remote.url, env_lookup);
-        let mut req = client.get(&resolved_url);
-        for (k, v) in &remote.headers {
-            let resolved_v = substitute_env_placeholders_str(v, env_lookup);
-            req = req.header(k.as_str(), resolved_v);
+        let parsed = Url::parse(resolved_url.trim()).map_err(|e| WellKnownError::UnsafeUrl {
+            url: resolved_url.clone(),
+            detail: format!("invalid remote_config URL: {e}"),
+        })?;
+        match parsed.scheme() {
+            "http" | "https" => {}
+            other => {
+                return Err(WellKnownError::UnsafeUrl {
+                    url: resolved_url,
+                    detail: format!("unsupported scheme '{other}' in remote_config.url"),
+                });
+            }
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(WellKnownError::UnsafeUrl {
+                url: resolved_url,
+                detail: "embedded credentials in remote_config.url are forbidden".to_string(),
+            });
         }
 
         let timeout = Duration::from_secs(WELLKNOWN_FETCH_TIMEOUT_SECS);
-        let resp = tokio::time::timeout(timeout, req.send())
+        let remote_bytes: Vec<u8> = if !allow_private_remote_config {
+            if parsed.scheme() != "https" {
+                return Err(WellKnownError::UnsafeUrl {
+                    url: resolved_url,
+                    detail: "remote_config.url must use https".to_string(),
+                });
+            }
+            crate::security::policy::SafeHttpPolicy::validate_url_syntax(&resolved_url).map_err(
+                |e| WellKnownError::UnsafeUrl {
+                    url: resolved_url.clone(),
+                    detail: e.to_string(),
+                },
+            )?;
+            let mut header_map = reqwest::header::HeaderMap::new();
+            for (k, v) in &remote.headers {
+                let resolved_v = substitute_env_placeholders_str(v, env_lookup);
+                let name = reqwest::header::HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
+                    WellKnownError::InvalidManifest(format!(
+                        "invalid remote_config header name '{k}': {e}"
+                    ))
+                })?;
+                let val = reqwest::header::HeaderValue::from_str(&resolved_v).map_err(|e| {
+                    WellKnownError::InvalidManifest(format!(
+                        "invalid remote_config header value for '{k}': {e}"
+                    ))
+                })?;
+                header_map.insert(name, val);
+            }
+            let safe_client = crate::security::http_client::SafeHttpClient::default_pooled()
+                .map_err(|e| WellKnownError::RemoteConfigFailed {
+                    url: resolved_url.clone(),
+                    detail: e.to_string(),
+                })?;
+            let safe_resp = tokio::time::timeout(
+                timeout,
+                safe_client.send_once(
+                    reqwest::Method::GET,
+                    &resolved_url,
+                    Some(header_map),
+                    None,
+                    MAX_WELLKNOWN_BODY_BYTES,
+                ),
+            )
             .await
             .map_err(|_| WellKnownError::RemoteConfigFailed {
                 url: resolved_url.clone(),
                 detail: format!("timed out after {WELLKNOWN_FETCH_TIMEOUT_SECS}s"),
             })?
-            .map_err(|e| WellKnownError::RemoteConfigFailed {
-                url: resolved_url.clone(),
-                detail: e.to_string(),
+            .map_err(|e| match e {
+                crate::security::policy::HttpPolicyError::UrlNotPublic { .. }
+                | crate::security::policy::HttpPolicyError::InvalidUrl { .. }
+                | crate::security::policy::HttpPolicyError::MissingHostOrPort { .. }
+                | crate::security::policy::HttpPolicyError::NonPublicResolvedIp { .. } => {
+                    WellKnownError::UnsafeUrl {
+                        url: resolved_url.clone(),
+                        detail: e.to_string(),
+                    }
+                }
+                other => WellKnownError::RemoteConfigFailed {
+                    url: resolved_url.clone(),
+                    detail: other.to_string(),
+                },
             })?;
-
-        if !resp.status().is_success() {
-            return Err(WellKnownError::RemoteConfigFailed {
-                url: resolved_url,
-                detail: format!("HTTP {}", resp.status()),
-            });
-        }
-        let remote_val: Value =
-            resp.json()
+            if !safe_resp.status.is_success() {
+                return Err(WellKnownError::RemoteConfigFailed {
+                    url: resolved_url,
+                    detail: format!("HTTP {}", safe_resp.status),
+                });
+            }
+            safe_resp.body
+        } else {
+            // Even when private/loopback endpoints are permitted, always block cloud link-local IMDS.
+            let is_imds = match parsed.host() {
+                Some(url::Host::Ipv4(v4)) => v4.is_link_local(),
+                Some(url::Host::Ipv6(v6)) => {
+                    (v6.segments()[0] & 0xffc0) == 0xfe80
+                        || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
+                }
+                Some(url::Host::Domain(d)) => {
+                    let norm = d.trim().trim_end_matches('.').to_ascii_lowercase();
+                    norm == "metadata" || norm == "metadata.google.internal"
+                }
+                None => true,
+            };
+            if is_imds {
+                return Err(WellKnownError::UnsafeUrl {
+                    url: resolved_url,
+                    detail: "link-local / cloud metadata targets are forbidden in remote_config.url"
+                        .to_string(),
+                });
+            }
+            let mut req = client.get(&resolved_url);
+            for (k, v) in &remote.headers {
+                let resolved_v = substitute_env_placeholders_str(v, env_lookup);
+                req = req.header(k.as_str(), resolved_v);
+            }
+            let mut resp = tokio::time::timeout(timeout, req.send())
+                .await
+                .map_err(|_| WellKnownError::RemoteConfigFailed {
+                    url: resolved_url.clone(),
+                    detail: format!("timed out after {WELLKNOWN_FETCH_TIMEOUT_SECS}s"),
+                })?
+                .map_err(|e| WellKnownError::RemoteConfigFailed {
+                    url: resolved_url.clone(),
+                    detail: e.to_string(),
+                })?;
+            if !resp.status().is_success() {
+                return Err(WellKnownError::RemoteConfigFailed {
+                    url: resolved_url,
+                    detail: format!("HTTP {}", resp.status()),
+                });
+            }
+            crate::security::http_client::read_body_bounded(&mut resp, MAX_WELLKNOWN_BODY_BYTES)
                 .await
                 .map_err(|e| WellKnownError::RemoteConfigFailed {
-                    url: resolved_url,
-                    detail: format!("JSON parse error: {e}"),
-                })?;
+                    url: resolved_url.clone(),
+                    detail: format!("failed reading remote_config body: {e}"),
+                })?
+        };
+
+        let remote_val: Value = serde_json::from_slice(&remote_bytes).map_err(|e| {
+            WellKnownError::RemoteConfigFailed {
+                url: resolved_url,
+                detail: format!("JSON parse error: {e}"),
+            }
+        })?;
         let substituted_remote = substitute_env_placeholders(&remote_val, env_lookup);
         Ok(merge_json_configs(base_cfg, Some(substituted_remote)))
     }
 
-    /// Fetches, validates, resolves, and registers a well-known origin (strict live fetch).
+    /// Fetches, validates, resolves, and registers a well-known origin (strict live fetch,
+    /// fail-closed SSRF policy on `remote_config.url`).
     pub async fn register_origin(
         &self,
         client: &reqwest::Client,
         origin: &str,
         env_lookup: &(dyn Fn(&str) -> Option<String> + Sync),
     ) -> Result<WellKnownEntry, WellKnownError> {
+        self.register_origin_with_policy(client, origin, env_lookup, false)
+            .await
+    }
+
+    /// Fetches, validates, resolves, and registers a well-known origin with explicit
+    /// `remote_config.url` private-network policy control.
+    pub async fn register_origin_with_policy(
+        &self,
+        client: &reqwest::Client,
+        origin: &str,
+        env_lookup: &(dyn Fn(&str) -> Option<String> + Sync),
+        allow_private_remote_config: bool,
+    ) -> Result<WellKnownEntry, WellKnownError> {
         let normalized = normalize_wellknown_origin(origin)?;
         let manifest = Self::fetch_manifest_live(client, &normalized).await?;
-        let resolved_config =
-            Self::resolve_config_for_manifest(client, &manifest, env_lookup).await?;
+        let resolved_config = Self::resolve_config_for_manifest(
+            client,
+            &manifest,
+            env_lookup,
+            allow_private_remote_config,
+        )
+        .await?;
         let entry = WellKnownEntry {
             origin: normalized.clone(),
             manifest,
@@ -442,9 +586,35 @@ impl WellKnownRegistry {
         origin: &str,
         env_lookup: &(dyn Fn(&str) -> Option<String> + Sync),
     ) -> Result<WellKnownEntry, WellKnownError> {
+        self.load_origin_with_offline_fallback_with_policy(client, origin, env_lookup, false)
+            .await
+    }
+
+    /// Attempts a live refresh of `origin` with explicit `remote_config.url` policy control,
+    /// falling back to the cached entry only on transient fetch errors (never on unsafe URLs).
+    pub async fn load_origin_with_offline_fallback_with_policy(
+        &self,
+        client: &reqwest::Client,
+        origin: &str,
+        env_lookup: &(dyn Fn(&str) -> Option<String> + Sync),
+        allow_private_remote_config: bool,
+    ) -> Result<WellKnownEntry, WellKnownError> {
         let normalized = normalize_wellknown_origin(origin)?;
-        match self.register_origin(client, &normalized, env_lookup).await {
+        match self
+            .register_origin_with_policy(
+                client,
+                &normalized,
+                env_lookup,
+                allow_private_remote_config,
+            )
+            .await
+        {
             Ok(entry) => Ok(entry),
+            Err(
+                live_err @ (WellKnownError::UnsafeUrl { .. }
+                | WellKnownError::InvalidManifest(_)
+                | WellKnownError::InvalidOrigin(_, _)),
+            ) => Err(live_err),
             Err(live_err) => {
                 if let Some(cached) = self.get_cached_entry(&normalized) {
                     self.entries.write().insert(normalized, cached.clone());

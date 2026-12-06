@@ -23,7 +23,7 @@ use crate::routes::marketplace_support::{
     call_http_mcp_endpoint_jsonrpc, exchange_github_oauth_code_at, execute_native_connector_tool,
     generate_pkce_s256, native_connector_tools, probe_http_mcp_endpoint, redact_secrets,
     refresh_github_user_token_at, resolve_github_app_config, resolve_github_client_secret,
-    verify_native_connector,
+    resolve_native_connector_base_url, verify_native_connector,
 };
 use axum::{
     body::Bytes,
@@ -52,6 +52,41 @@ use crate::server::{AppState, AuthBearer};
 
 fn build_http_client() -> reqwest::Client {
     crate::security::ssrf::shared_http_client().clone()
+}
+
+async fn ssrf_client_for_url(
+    raw_url: &str,
+    allow_private_nets: bool,
+) -> Result<reqwest::Client, String> {
+    let validated =
+        crate::security::ssrf::validate_outbound_url(raw_url, allow_private_nets).await?;
+    crate::security::ssrf::ssrf_http_client_for(
+        &validated,
+        false,
+        Duration::from_secs(10),
+        Duration::from_secs(30),
+    )
+    .map_err(|e| format!("Failed to construct HTTP client: {e}"))
+}
+
+fn should_skip_native_connector_http_ssrf(
+    connector_id: &str,
+    credential: Option<&str>,
+    metadata: &BTreeMap<String, String>,
+) -> bool {
+    let cid = connector_id.trim().to_ascii_lowercase();
+    if matches!(cid.as_str(), "onepassword" | "bitwarden" | "protonpass") {
+        return true;
+    }
+    cid == "x"
+        && metadata.get("mode").map(String::as_str) == Some("agent_assistant")
+        && credential.map(str::trim).unwrap_or("").is_empty()
+        && metadata
+            .get("api_base_url")
+            .map(String::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
 }
 
 fn to_proto_tools(tools: &[McpDiscoveredTool]) -> Vec<MarketplaceToolSchemaDto> {
@@ -136,6 +171,7 @@ async fn try_refresh_github_connection_and_persist(
     mcp_registry: &Arc<RwLock<McpRegistry>>,
     user_id: gpui_telegram_core::types::UserId,
     hydrated: &mut HydratedMarketplaceConnection,
+    allow_private_nets: bool,
 ) -> bool {
     if !try_refresh_github_token_in_place(client, hydrated).await {
         return false;
@@ -164,10 +200,11 @@ async fn try_refresh_github_connection_and_persist(
     ) {
         hydrated.dto = dto;
         sync_mcp_servers_db_row(db, user_id.0, &hydrated.dto, &server_id);
-        register_live_connection_in_mcp_registry_with_db(
+        register_live_connection_in_mcp_registry_with_policy(
             mcp_registry,
             Some(Arc::clone(db)),
             hydrated,
+            allow_private_nets,
         );
     }
     true
@@ -219,12 +256,21 @@ fn mark_connection_unhealthy_in_db_and_registry(
 }
 
 /// Same as [`register_live_connection_in_mcp_registry`], plus dynamic DB credential lookup and
-/// automatic GitHub 401 refresh + single retry so live MCP tool handlers never get stuck with
-/// stale credentials after a token refresh.
+/// automatic GitHub 401 refresh + single retry (defaults to strict `allow_private_nets = false`).
 pub fn register_live_connection_in_mcp_registry_with_db(
     mcp_registry: &Arc<RwLock<McpRegistry>>,
     db_opt: Option<Arc<ServerDatabase>>,
     conn: &HydratedMarketplaceConnection,
+) {
+    register_live_connection_in_mcp_registry_with_policy(mcp_registry, db_opt, conn, false);
+}
+
+/// Registers live executable `McpToolHandler`s into `mcp_registry` with explicit SSRF policy.
+pub fn register_live_connection_in_mcp_registry_with_policy(
+    mcp_registry: &Arc<RwLock<McpRegistry>>,
+    db_opt: Option<Arc<ServerDatabase>>,
+    conn: &HydratedMarketplaceConnection,
+    allow_private_nets: bool,
 ) {
     let server_id = conn
         .dto
@@ -418,7 +464,6 @@ pub fn register_live_connection_in_mcp_registry_with_db(
                 let db_for_call = db_for_call.clone();
                 let reg_for_call = Arc::clone(&reg_for_call);
                 run_async_blocking(async move {
-                    let client = build_http_client();
                     let mut live_hydrated = db_for_call.as_ref().and_then(|db| {
                         db.get_marketplace_user_connection_with_secret(owner_uid, &app_id)
                             .ok()
@@ -427,6 +472,19 @@ pub fn register_live_connection_in_mcp_registry_with_db(
                     let (cred, meta) = match &live_hydrated {
                         Some(h) => (h.secret.credential.clone(), h.dto.metadata.clone()),
                         None => (fallback_cred, fallback_meta),
+                    };
+                    let client = if should_skip_native_connector_http_ssrf(
+                        &cid,
+                        Some(cred.as_str()),
+                        &meta,
+                    ) {
+                        build_http_client()
+                    } else if let Some(base_url) = resolve_native_connector_base_url(&cid, &meta) {
+                        ssrf_client_for_url(&base_url, allow_private_nets)
+                            .await
+                            .map_err(|reason| format!("SSRF blocked: {reason}"))?
+                    } else {
+                        build_http_client()
                     };
                     match execute_native_connector_tool(&client, &cid, &cred, &meta, &tname, &args)
                         .await
@@ -441,6 +499,7 @@ pub fn register_live_connection_in_mcp_registry_with_db(
                                         &reg_for_call,
                                         owner_uid,
                                         h,
+                                        allow_private_nets,
                                     )
                                     .await
                                     {
@@ -499,7 +558,6 @@ pub fn register_live_connection_in_mcp_registry_with_db(
                 let app_id = app_id.clone();
                 let db_for_call = db_for_call.clone();
                 run_async_blocking(async move {
-                    let client = build_http_client();
                     let (ep, hdrs) = match db_for_call.as_ref().and_then(|db| {
                         db.get_marketplace_user_connection_with_secret(owner_uid, &app_id)
                             .ok()
@@ -518,6 +576,9 @@ pub fn register_live_connection_in_mcp_registry_with_db(
                         ),
                         None => (fallback_ep, fallback_hdrs),
                     };
+                    let client = ssrf_client_for_url(&ep, allow_private_nets)
+                        .await
+                        .map_err(|reason| format!("SSRF blocked: {reason}"))?;
                     let args_obj = if args.is_object() { args } else { json!({}) };
                     call_http_mcp_endpoint_jsonrpc(
                         &client,
@@ -585,17 +646,31 @@ where
 }
 
 /// Restores all persisted marketplace connections (healthy AND unhealthy `needs_reauth`/`error`
-/// rows) into `mcp_registry` on boot so AI always has accurate visibility into connector health.
+/// rows) into `mcp_registry` on boot (defaults to strict `allow_private_nets = false`).
 pub fn hydrate_marketplace_connections_into_mcp_registry(
     db: &Arc<ServerDatabase>,
     mcp_registry: &Arc<RwLock<McpRegistry>>,
+) -> usize {
+    hydrate_marketplace_connections_into_mcp_registry_with_ssrf(db, mcp_registry, false)
+}
+
+/// Restores all persisted marketplace connections into `mcp_registry` with explicit SSRF policy.
+pub fn hydrate_marketplace_connections_into_mcp_registry_with_ssrf(
+    db: &Arc<ServerDatabase>,
+    mcp_registry: &Arc<RwLock<McpRegistry>>,
+    allow_private_nets: bool,
 ) -> usize {
     let Ok(rows) = db.list_all_marketplace_connections_with_secrets() else {
         return 0;
     };
     let count = rows.len();
     for conn in &rows {
-        register_live_connection_in_mcp_registry_with_db(mcp_registry, Some(Arc::clone(db)), conn);
+        register_live_connection_in_mcp_registry_with_policy(
+            mcp_registry,
+            Some(Arc::clone(db)),
+            conn,
+            allow_private_nets,
+        );
     }
     count
 }
@@ -711,24 +786,32 @@ pub async fn marketplace_apps_publish(
         }
     };
 
-    if req.verify_before_publish && req.transport.eq_ignore_ascii_case("http") {
-        let Some(ref target_url) = req.url else {
+    if req.transport.eq_ignore_ascii_case("http") {
+        if let Some(ref target_url) = req.url {
+            let client =
+                match ssrf_client_for_url(target_url, state.config.ssrf_allow_private_nets).await {
+                    Ok(c) => c,
+                    Err(reason) => return err_resp(StatusCode::BAD_REQUEST, "ssrf_blocked", &reason),
+                };
+            if req.verify_before_publish {
+                let probe =
+                    probe_http_mcp_endpoint(&client, "publish-probe", &req.name, target_url, &[])
+                        .await;
+                if probe.status == "error" {
+                    return err_resp(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "mcp_unreachable",
+                        probe.error.as_deref().unwrap_or(
+                            "Failed to reach MCP server endpoint during pre-publish verification.",
+                        ),
+                    );
+                }
+            }
+        } else if req.verify_before_publish {
             return err_resp(
                 StatusCode::BAD_REQUEST,
                 "missing_url",
                 "HTTP MCP connector requires a valid url.",
-            );
-        };
-        let client = build_http_client();
-        let probe =
-            probe_http_mcp_endpoint(&client, "publish-probe", &req.name, target_url, &[]).await;
-        if probe.status == "error" {
-            return err_resp(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "mcp_unreachable",
-                probe.error.as_deref().unwrap_or(
-                    "Failed to reach MCP server endpoint during pre-publish verification.",
-                ),
             );
         }
     }
@@ -833,7 +916,6 @@ pub async fn marketplace_connections_connect(
         .to_string();
 
     let server_id = mcp_server_id_for_user_app(auth.user_id.0, app_id);
-    let client = build_http_client();
     let now_ms = Utc::now().timestamp_millis();
 
     // Branch A: Native OpenBot Connector (`Slack`, `Discord`, `Telegram`, `WhatsApp`, `GitHub`, `X`, Vault CLIs)
@@ -863,6 +945,25 @@ pub async fn marketplace_connections_connect(
                     Some(now_ms),
                 )
             } else {
+                let client = if should_skip_native_connector_http_ssrf(
+                    &connector_id,
+                    req.credential.as_deref(),
+                    &req.metadata,
+                ) {
+                    build_http_client()
+                } else if let Some(base_url) =
+                    resolve_native_connector_base_url(&connector_id, &req.metadata)
+                {
+                    match ssrf_client_for_url(&base_url, state.config.ssrf_allow_private_nets).await
+                    {
+                        Ok(c) => c,
+                        Err(reason) => {
+                            return err_resp(StatusCode::BAD_REQUEST, "ssrf_blocked", &reason);
+                        }
+                    }
+                } else {
+                    build_http_client()
+                };
                 match verify_native_connector(
                     &client,
                     &connector_id,
@@ -936,7 +1037,7 @@ pub async fn marketplace_connections_connect(
             .increment_marketplace_app_installs(app_id)
             .unwrap_or(0);
         sync_mcp_servers_db_row(&state.db, auth.user_id.0, &dto, &server_id);
-        register_live_connection_in_mcp_registry_with_db(
+        register_live_connection_in_mcp_registry_with_policy(
             &state.mcp_registry,
             Some(Arc::clone(&state.db)),
             &HydratedMarketplaceConnection {
@@ -944,6 +1045,7 @@ pub async fn marketplace_connections_connect(
                 dto: dto.clone(),
                 secret,
             },
+            state.config.ssrf_allow_private_nets,
         );
         return (
             StatusCode::OK,
@@ -1046,64 +1148,72 @@ pub async fn marketplace_connections_connect(
     let mut www_authenticate: Option<String> = None;
     let mut verified_at_ms = (!discovered_tools.is_empty()).then_some(now_ms);
 
-    if effective_transport == "http" && req.verify_live {
-        let Some(ref target_url) = endpoint else {
+    if effective_transport == "http" {
+        if let Some(ref target_url) = endpoint {
+            let client =
+                match ssrf_client_for_url(target_url, state.config.ssrf_allow_private_nets).await {
+                    Ok(c) => c,
+                    Err(reason) => return err_resp(StatusCode::BAD_REQUEST, "ssrf_blocked", &reason),
+                };
+            if req.verify_live {
+                let kv_headers: Vec<McpKeyValue> = headers
+                    .iter()
+                    .map(|h| McpKeyValue {
+                        key: h.key.clone(),
+                        value: h.value.clone(),
+                    })
+                    .collect();
+                let probe = probe_http_mcp_endpoint(
+                    &client,
+                    &server_id,
+                    &effective_name,
+                    target_url,
+                    &kv_headers,
+                )
+                .await;
+                match probe.status.as_str() {
+                    "ready" => {
+                        status = "connected".to_string();
+                        discovered_tools = to_proto_tools(&probe.tool_defs);
+                        last_error = None;
+                        verified_at_ms = Some(now_ms);
+                    }
+                    "needs_sign_in" => {
+                        status = "needs_sign_in".to_string();
+                        discovered_tools.clear();
+                        last_error = probe.error;
+                        requires_oauth = true;
+                        www_authenticate = probe.www_authenticate;
+                        verified_at_ms = None;
+                    }
+                    "needs_key" => {
+                        return err_resp(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "mcp_auth_failed",
+                            probe
+                                .error
+                                .as_deref()
+                                .unwrap_or("MCP server rejected the supplied API key or token."),
+                        );
+                    }
+                    _ => {
+                        return err_resp(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "mcp_probe_failed",
+                            probe
+                                .error
+                                .as_deref()
+                                .unwrap_or("Failed to handshake with MCP server."),
+                        );
+                    }
+                }
+            }
+        } else if req.verify_live {
             return err_resp(
                 StatusCode::BAD_REQUEST,
                 "missing_endpoint",
                 "HTTP MCP plugin is missing its endpoint URL.",
             );
-        };
-        let kv_headers: Vec<McpKeyValue> = headers
-            .iter()
-            .map(|h| McpKeyValue {
-                key: h.key.clone(),
-                value: h.value.clone(),
-            })
-            .collect();
-        let probe = probe_http_mcp_endpoint(
-            &client,
-            &server_id,
-            &effective_name,
-            target_url,
-            &kv_headers,
-        )
-        .await;
-        match probe.status.as_str() {
-            "ready" => {
-                status = "connected".to_string();
-                discovered_tools = to_proto_tools(&probe.tool_defs);
-                last_error = None;
-                verified_at_ms = Some(now_ms);
-            }
-            "needs_sign_in" => {
-                status = "needs_sign_in".to_string();
-                discovered_tools.clear();
-                last_error = probe.error;
-                requires_oauth = true;
-                www_authenticate = probe.www_authenticate;
-                verified_at_ms = None;
-            }
-            "needs_key" => {
-                return err_resp(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "mcp_auth_failed",
-                    probe
-                        .error
-                        .as_deref()
-                        .unwrap_or("MCP server rejected the supplied API key or token."),
-                );
-            }
-            _ => {
-                return err_resp(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "mcp_probe_failed",
-                    probe
-                        .error
-                        .as_deref()
-                        .unwrap_or("Failed to handshake with MCP server."),
-                );
-            }
         }
     }
 
@@ -1162,7 +1272,7 @@ pub async fn marketplace_connections_connect(
 
     let install_count = if status == "connected" {
         sync_mcp_servers_db_row(&state.db, auth.user_id.0, &dto, &server_id);
-        register_live_connection_in_mcp_registry_with_db(
+        register_live_connection_in_mcp_registry_with_policy(
             &state.mcp_registry,
             Some(Arc::clone(&state.db)),
             &HydratedMarketplaceConnection {
@@ -1170,6 +1280,7 @@ pub async fn marketplace_connections_connect(
                 dto: dto.clone(),
                 secret,
             },
+            state.config.ssrf_allow_private_nets,
         );
         state
             .db
@@ -1208,7 +1319,6 @@ pub async fn marketplace_connection_probe(
         return err_resp(StatusCode::NOT_FOUND, "not_found", "Connection not found.");
     };
 
-    let client = build_http_client();
     let now_ms = Utc::now().timestamp_millis();
     let server_id = hydrated
         .dto
@@ -1228,11 +1338,29 @@ pub async fn marketplace_connection_probe(
                     .unwrap_or(&app_id)
                     .to_string()
             });
+        let cred_opt =
+            (!hydrated.secret.credential.is_empty()).then_some(hydrated.secret.credential.as_str());
+        let client = if should_skip_native_connector_http_ssrf(
+            &connector_id,
+            cred_opt,
+            &hydrated.dto.metadata,
+        ) {
+            build_http_client()
+        } else if let Some(base_url) =
+            resolve_native_connector_base_url(&connector_id, &hydrated.dto.metadata)
+        {
+            match ssrf_client_for_url(&base_url, state.config.ssrf_allow_private_nets).await {
+                Ok(c) => c,
+                Err(reason) => return err_resp(StatusCode::BAD_REQUEST, "ssrf_blocked", &reason),
+            }
+        } else {
+            build_http_client()
+        };
         let mut verify_res = verify_native_connector(
             &client,
             &connector_id,
             hydrated.dto.account_label.as_deref().unwrap_or(""),
-            (!hydrated.secret.credential.is_empty()).then_some(hydrated.secret.credential.as_str()),
+            cred_opt,
             &hydrated.dto.metadata,
         )
         .await;
@@ -1274,7 +1402,7 @@ pub async fn marketplace_connection_probe(
                     && !hydrated.secret.credential.trim().is_empty())
                 .then(|| hydrated.secret.credential.clone());
                 sync_mcp_servers_db_row(&state.db, auth.user_id.0, &dto, &server_id);
-                register_live_connection_in_mcp_registry_with_db(
+                register_live_connection_in_mcp_registry_with_policy(
                     &state.mcp_registry,
                     Some(Arc::clone(&state.db)),
                     &HydratedMarketplaceConnection {
@@ -1282,6 +1410,7 @@ pub async fn marketplace_connection_probe(
                         dto: dto.clone(),
                         secret: hydrated.secret,
                     },
+                    state.config.ssrf_allow_private_nets,
                 );
                 return (
                     StatusCode::OK,
@@ -1339,6 +1468,10 @@ pub async fn marketplace_connection_probe(
     }
 
     let endpoint = hydrated.dto.endpoint.as_deref().unwrap_or("");
+    let client = match ssrf_client_for_url(endpoint, state.config.ssrf_allow_private_nets).await {
+        Ok(c) => c,
+        Err(reason) => return err_resp(StatusCode::BAD_REQUEST, "ssrf_blocked", &reason),
+    };
     let kv_headers: Vec<McpKeyValue> = hydrated
         .secret
         .headers
@@ -1383,7 +1516,7 @@ pub async fn marketplace_connection_probe(
         Err(err) => return map_telegram_err(err),
     };
     sync_mcp_servers_db_row(&state.db, auth.user_id.0, &dto, &server_id);
-    register_live_connection_in_mcp_registry_with_db(
+    register_live_connection_in_mcp_registry_with_policy(
         &state.mcp_registry,
         Some(Arc::clone(&state.db)),
         &HydratedMarketplaceConnection {
@@ -1391,6 +1524,7 @@ pub async fn marketplace_connection_probe(
             dto: dto.clone(),
             secret: hydrated.secret,
         },
+        state.config.ssrf_allow_private_nets,
     );
 
     (
@@ -1441,7 +1575,6 @@ pub async fn marketplace_connection_call(
         return err_resp(StatusCode::NOT_FOUND, "not_found", "Connection not found.");
     };
 
-    let client = build_http_client();
     let res = if hydrated.dto.kind == "connector" {
         let connector_id = hydrated
             .dto
@@ -1454,6 +1587,22 @@ pub async fn marketplace_connection_call(
                     .unwrap_or(&app_id)
                     .to_string()
             });
+        let client = if should_skip_native_connector_http_ssrf(
+            &connector_id,
+            Some(hydrated.secret.credential.as_str()),
+            &hydrated.dto.metadata,
+        ) {
+            build_http_client()
+        } else if let Some(base_url) =
+            resolve_native_connector_base_url(&connector_id, &hydrated.dto.metadata)
+        {
+            match ssrf_client_for_url(&base_url, state.config.ssrf_allow_private_nets).await {
+                Ok(c) => c,
+                Err(reason) => return err_resp(StatusCode::BAD_REQUEST, "ssrf_blocked", &reason),
+            }
+        } else {
+            build_http_client()
+        };
         match execute_native_connector_tool(
             &client,
             &connector_id,
@@ -1473,6 +1622,7 @@ pub async fn marketplace_connection_call(
                         &state.mcp_registry,
                         auth.user_id,
                         &mut hydrated,
+                        state.config.ssrf_allow_private_nets,
                     )
                     .await
                 {
@@ -1509,6 +1659,10 @@ pub async fn marketplace_connection_call(
         }
     } else if hydrated.dto.transport.eq_ignore_ascii_case("http") {
         let ep = hydrated.dto.endpoint.as_deref().unwrap_or("");
+        let client = match ssrf_client_for_url(ep, state.config.ssrf_allow_private_nets).await {
+            Ok(c) => c,
+            Err(reason) => return err_resp(StatusCode::BAD_REQUEST, "ssrf_blocked", &reason),
+        };
         let kv_headers: Vec<McpKeyValue> = hydrated
             .secret
             .headers
@@ -2324,7 +2478,7 @@ pub async fn marketplace_connector_oauth_start(
                                             &dto,
                                             &server_id,
                                         );
-                                        register_live_connection_in_mcp_registry_with_db(
+                                        register_live_connection_in_mcp_registry_with_policy(
                                             &bg_state.mcp_registry,
                                             Some(Arc::clone(&bg_state.db)),
                                             &HydratedMarketplaceConnection {
@@ -2332,6 +2486,7 @@ pub async fn marketplace_connector_oauth_start(
                                                 dto: dto.clone(),
                                                 secret,
                                             },
+                                            bg_state.config.ssrf_allow_private_nets,
                                         );
                                         if !chat_id.is_empty() {
                                             let _ = client.post(format!("{tg_base}/bot{bot_token}/sendMessage"))
@@ -2550,7 +2705,7 @@ pub async fn marketplace_github_oauth_callback(
         .increment_marketplace_app_installs(app_id)
         .unwrap_or(0);
     sync_mcp_servers_db_row(&state.db, attempt.user_id.0, &dto, &server_id);
-    register_live_connection_in_mcp_registry_with_db(
+    register_live_connection_in_mcp_registry_with_policy(
         &state.mcp_registry,
         Some(Arc::clone(&state.db)),
         &HydratedMarketplaceConnection {
@@ -2558,6 +2713,7 @@ pub async fn marketplace_github_oauth_callback(
             dto: dto.clone(),
             secret,
         },
+        state.config.ssrf_allow_private_nets,
     );
     let repo_count = verified
         .metadata
@@ -2821,7 +2977,7 @@ pub async fn marketplace_slack_oauth_callback(
         .increment_marketplace_app_installs(app_id)
         .unwrap_or(0);
     sync_mcp_servers_db_row(&state.db, attempt.user_id.0, &dto, &server_id);
-    register_live_connection_in_mcp_registry_with_db(
+    register_live_connection_in_mcp_registry_with_policy(
         &state.mcp_registry,
         Some(Arc::clone(&state.db)),
         &HydratedMarketplaceConnection {
@@ -2829,6 +2985,7 @@ pub async fn marketplace_slack_oauth_callback(
             dto: dto.clone(),
             secret,
         },
+        state.config.ssrf_allow_private_nets,
     );
     state
         .marketplace_oauth_broker
@@ -3065,7 +3222,7 @@ pub async fn marketplace_discord_oauth_callback(
         .increment_marketplace_app_installs(app_id)
         .unwrap_or(0);
     sync_mcp_servers_db_row(&state.db, attempt.user_id.0, &dto, &server_id);
-    register_live_connection_in_mcp_registry_with_db(
+    register_live_connection_in_mcp_registry_with_policy(
         &state.mcp_registry,
         Some(Arc::clone(&state.db)),
         &HydratedMarketplaceConnection {
@@ -3073,6 +3230,7 @@ pub async fn marketplace_discord_oauth_callback(
             dto: dto.clone(),
             secret,
         },
+        state.config.ssrf_allow_private_nets,
     );
     state
         .marketplace_oauth_broker

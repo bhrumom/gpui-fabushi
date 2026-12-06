@@ -31,7 +31,8 @@ use crate::server::AppState;
 use super::oauth_connect::StartOAuthResponse;
 use super::store::{InsertCredentialInput, derive_credential_key, insert_credential};
 use super::{
-    DriverEndpointOverride, OAuthAttemptExtra, build_http_client, validate_safe_upstream_url,
+    DriverEndpointOverride, OAuthAttemptExtra, validate_and_build_ssrf_http_client,
+    validate_safe_upstream_url,
 };
 
 pub(crate) struct StartDeviceFlowParams<'a> {
@@ -99,7 +100,10 @@ pub(crate) async fn start_device_flow_attempt(
                 .get("enterpriseUrl")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let parsed = match validate_safe_upstream_url(ent_raw, true) {
+            let parsed = match validate_safe_upstream_url(
+                ent_raw,
+                state.config.ssrf_allow_private_nets,
+            ) {
                 Ok(u) => u,
                 Err(msg) => {
                     return err_resp(StatusCode::BAD_REQUEST, "invalid_enterprise_url", &msg);
@@ -137,7 +141,7 @@ pub(crate) async fn start_device_flow_attempt(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let base = if let Some(s) = server_raw {
-            match validate_safe_upstream_url(s, true) {
+            match validate_safe_upstream_url(s, state.config.ssrf_allow_private_nets) {
                 Ok(u) => u.as_str().trim_end_matches('/').to_string(),
                 Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_server_url", &msg),
             }
@@ -166,9 +170,16 @@ pub(crate) async fn start_device_flow_attempt(
         (dc, tu)
     };
 
-    let http = match build_http_client(Some(&device_code_url)) {
-        Ok(c) => c,
-        Err(msg) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "http_client_error", &msg),
+    let (_, http) = match validate_and_build_ssrf_http_client(
+        &device_code_url,
+        state.config.ssrf_allow_private_nets,
+        Duration::from_secs(5),
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "unsafe_upstream_url", &msg),
     };
 
     let (device_code, user_code, verification_uri, authorize_url, poll_interval_secs, ttl_ms) =
@@ -373,9 +384,23 @@ pub(crate) async fn poll_and_maybe_finalize_device(
             .fail_oauth_attempt(attempt_id, "Missing device_code", now_ms);
         return DevicePollStep::Terminal;
     };
-    let http = match build_http_client(Some(token_url)) {
-        Ok(c) => c,
-        Err(_) => return DevicePollStep::StillPending { extra_delay_ms: 0 },
+    let (_, http) = match validate_and_build_ssrf_http_client(
+        token_url,
+        state.config.ssrf_allow_private_nets,
+        Duration::from_secs(5),
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(msg) => {
+            let _ = state.oauth_attempts.fail_oauth_attempt(
+                attempt_id,
+                format!("Device token endpoint blocked by SSRF policy: {msg}"),
+                now_ms,
+            );
+            return DevicePollStep::Terminal;
+        }
     };
 
     let poll_res = if extra.is_codex_device {
@@ -472,7 +497,13 @@ async fn persist_device_token(
             .copilot_api_base_url
             .as_deref()
             .unwrap_or(GITHUB_API_BASE_URL);
-        let copilot_http = build_http_client(Some(api_base))?;
+        let (_, copilot_http) = validate_and_build_ssrf_http_client(
+            api_base,
+            state.config.ssrf_allow_private_nets,
+            Duration::from_secs(5),
+            Duration::from_secs(15),
+        )
+        .await?;
         let entitlement = verify_copilot_entitlement(&copilot_http, api_base, &tok.access_token)
             .await
             .map_err(|e| e.to_string())?;
@@ -530,6 +561,6 @@ async fn persist_device_token(
         },
     )
     .map_err(|e| e.to_string())?;
-    super::sync_active_integration_to_magpie(state, user_id, &summary.integration_id);
+    super::sync_active_integration_to_magpie(state, user_id, &summary.integration_id).await;
     Ok(summary.credential_id)
 }

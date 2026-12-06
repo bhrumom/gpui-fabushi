@@ -1103,6 +1103,74 @@ async fn create_api_key(
         (None, None) => None,
     };
 
+    // Enforce strict monotonic attenuation whenever the caller authenticates via a scoped API key:
+    // a child key can never broaden permission level, scopes, account kind, or expiration beyond its parent.
+    if let Some(ref parent_key) = caller.scoped_key {
+        if parent_key.account_kind == ApiKeyAccountKind::ServiceAccount
+            && body.account_kind != ApiKeyAccountKind::ServiceAccount
+        {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "insufficient_scope",
+                "Service-account API keys cannot mint personal API keys",
+            );
+        }
+
+        if let Some(parent_exp) = parent_key.expires_at_ms
+            && (expires_at_ms.is_none() || expires_at_ms.is_some_and(|exp| exp > parent_exp))
+        {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "insufficient_scope",
+                "Child API key expiration cannot exceed parent API key expiration",
+            );
+        }
+
+        if parent_key.permission_level != ApiKeyPermissionLevel::All {
+            match body.permission_level {
+                ApiKeyPermissionLevel::All => {
+                    return err_resp(
+                        StatusCode::FORBIDDEN,
+                        "insufficient_scope",
+                        "Scoped API key cannot mint an `all` permission API key",
+                    );
+                }
+                ApiKeyPermissionLevel::ReadOnly => {
+                    let can_grant_read_only =
+                        parent_key.permission_level == ApiKeyPermissionLevel::ReadOnly
+                            || (parent_key.scopes.contains(&ApiKeyResourceScope::ModelsRead)
+                                && parent_key.scopes.contains(&ApiKeyResourceScope::UsageRead));
+                    if !can_grant_read_only {
+                        return err_resp(
+                            StatusCode::FORBIDDEN,
+                            "insufficient_scope",
+                            "Parent API key lacks scopes required to mint a `read_only` API key",
+                        );
+                    }
+                }
+                ApiKeyPermissionLevel::Restricted => {
+                    let all_scopes_permitted =
+                        body.scopes
+                            .iter()
+                            .all(|req_scope| match parent_key.permission_level {
+                                ApiKeyPermissionLevel::All => true,
+                                ApiKeyPermissionLevel::ReadOnly => req_scope.is_read_only_allowed(),
+                                ApiKeyPermissionLevel::Restricted => {
+                                    parent_key.scopes.contains(req_scope)
+                                }
+                            });
+                    if !all_scopes_permitted {
+                        return err_resp(
+                            StatusCode::FORBIDDEN,
+                            "insufficient_scope",
+                            "Requested scopes exceed parent API key scopes",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let input = CreateApiKeyInput {
         workspace_id: caller.workspace_id.clone(),
         owner_user_id: caller.user_id,

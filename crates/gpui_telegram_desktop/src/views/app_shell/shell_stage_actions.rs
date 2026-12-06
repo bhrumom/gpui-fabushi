@@ -467,6 +467,21 @@ pub(crate) fn attach_media_viewer_overlay(
             }
             if open_ed {
                 if let Some(it) = cur_item {
+                    let active_chat = resolve_active_target_chat_id(
+                        shell.stage.read(cx).active_chat_id,
+                        shell.sidebar.read(cx).active_chat_id,
+                    );
+                    if active_chat.is_some_and(|cid| {
+                        shell.block_if_e2ee_plaintext_unsupported(
+                            cid,
+                            "端到端加密聊天暂不支持编辑并发送未加密媒体",
+                            "Unencrypted edited media sending is disabled in E2EE chats",
+                            cx,
+                        )
+                    }) {
+                        cx.notify();
+                        return;
+                    }
                     shell.overlays.pending_media_editor_source =
                         Some((it.url.clone(), it.is_video, it.caption.clone()));
                     let initial_caption = it.caption.unwrap_or_default();
@@ -738,8 +753,7 @@ impl AppShell {
         if already_saved {
             return;
         }
-        let is_e2ee_chat =
-            self.e2ee_state.is_secret_chat(chat_id) || self.e2ee_state.is_encrypted_group(chat_id);
+        let is_e2ee_chat = self.is_e2ee_chat(chat_id);
         let flushed_gen = self
             .session_sync
             .bump_draft_op_gen_and_clear_in_flight(chat_id);
@@ -789,15 +803,17 @@ impl AppShell {
                 if trimmed_empty {
                     let _ = weak.update(app, |shell, _| {
                         if fence.is_valid(shell)
-                            && shell
-                                .session_sync
-                                .is_current_draft_op_gen(chat_id, flushed_gen)
+                            && (shell.is_e2ee_chat(chat_id)
+                                || shell
+                                    .session_sync
+                                    .is_current_draft_op_gen(chat_id, flushed_gen))
                         {
                             shell
                                 .client
                                 .local_store
                                 .set_draft(ChatId(chat_id as i64), None);
                         } else if fence.is_valid(shell)
+                            && !shell.is_e2ee_chat(chat_id)
                             && !shell
                                 .session_sync
                                 .has_unmodified_in_flight_send_draft(chat_id)
@@ -861,7 +877,7 @@ impl AppShell {
             .insert(chat_id, text.clone());
         self.sidebar
             .update(cx, |sb, _| sb.set_draft(chat_id, text.clone()));
-        if self.e2ee_state.is_secret_chat(chat_id) || self.e2ee_state.is_encrypted_group(chat_id) {
+        if self.is_e2ee_chat(chat_id) {
             // E2EE Secret Chats & Encrypted Groups keep drafts strictly in-memory; never sync to server or SQLite.
             self.session_sync.draft_debounce_gen =
                 self.session_sync.draft_debounce_gen.wrapping_add(1);
@@ -898,8 +914,7 @@ impl AppShell {
             let should_save = weak
                 .read_with(app, |shell, _| {
                     fence.is_valid(shell)
-                        && !shell.e2ee_state.is_secret_chat(chat_id)
-                        && !shell.e2ee_state.is_encrypted_group(chat_id)
+                        && !shell.is_e2ee_chat(chat_id)
                         && shell.session_sync.draft_debounce_gen == debounce_gen
                         && shell.session_sync.is_current_draft_op_gen(chat_id, op_gen)
                         && shell.session_sync.last_saved_draft_by_chat.get(&chat_id) != Some(&text)
@@ -918,7 +933,12 @@ impl AppShell {
                     if !fence.is_valid(shell) {
                         return;
                     }
-                    if shell.session_sync.is_current_draft_op_gen(chat_id, op_gen) {
+                    if shell.is_e2ee_chat(chat_id) {
+                        shell
+                            .client
+                            .local_store
+                            .set_draft(ChatId(chat_id as i64), None);
+                    } else if shell.session_sync.is_current_draft_op_gen(chat_id, op_gen) {
                         if text.trim().is_empty() {
                             shell
                                 .client
@@ -1691,7 +1711,7 @@ impl AppShell {
             let in_flight_send_draft = self
                 .session_sync
                 .has_unmodified_in_flight_send_draft(chat_id);
-            let cached_draft = if in_flight_send_draft {
+            let cached_draft = if in_flight_send_draft || self.is_e2ee_chat(chat_id) {
                 String::new()
             } else {
                 self.client
@@ -1778,6 +1798,7 @@ impl AppShell {
         let lang = self.active_lang_id().to_string();
         let contacts = self.session_sync.contacts_list.clone();
         let active_topic_id = self.active_topic_id_for_chat(chat_id);
+        let is_e2ee_target = self.is_e2ee_chat(chat_id);
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             if !call_fence.preflight_ui(&weak, app).await {
                 return;
@@ -1799,7 +1820,21 @@ impl AppShell {
                 call_fence.client.get_chat_members_with_token(&call_fence.token, call_fence.client_epoch, cid_i64),
                 call_fence.client.list_invites_with_token(&call_fence.token, call_fence.client_epoch, cid_i64),
                 call_fence.client.list_pinned_messages_with_token(&call_fence.token, call_fence.client_epoch, cid_i64),
-                call_fence.client.get_draft_in_topic_with_token(&call_fence.token, call_fence.client_epoch, cid_i64, active_topic_id),
+                async {
+                    if is_e2ee_target {
+                        Ok(None)
+                    } else {
+                        call_fence
+                            .client
+                            .get_draft_in_topic_with_token(
+                                &call_fence.token,
+                                call_fence.client_epoch,
+                                cid_i64,
+                                active_topic_id,
+                            )
+                            .await
+                    }
+                },
                 call_fence.client.get_channel_statistics_with_token(&call_fence.token, call_fence.client_epoch, cid_i64),
                 call_fence.client.http_client.get_send_as_peers(&call_fence.token, cid_i64),
                 call_fence.client.http_client.list_scheduled_messages(&call_fence.token, cid_i64),
@@ -2386,7 +2421,14 @@ impl AppShell {
                     && !shell
                         .session_sync
                         .has_unmodified_in_flight_send_draft(chat_id);
-                if draft_unchanged {
+                if shell.is_e2ee_chat(chat_id) {
+                    // E2EE Secret Chats & Encrypted Groups NEVER load server drafts or persist
+                    // plaintext drafts to SQLite.
+                    shell
+                        .client
+                        .local_store
+                        .set_draft(ChatId(chat_id as i64), None);
+                } else if draft_unchanged {
                     if let Some(dr) = draft {
                         shell
                             .client
@@ -2525,6 +2567,7 @@ impl AppShell {
     /// (either via explicit `NoForwards` protection or because it is an E2EE Secret Chat).
     pub fn is_chat_no_forwards(&self, chat_id: u64, cx: &gpui::App) -> bool {
         self.e2ee_state.is_secret_chat(chat_id)
+            || self.e2ee_state.destroyed_secret_chat_ids.contains(&chat_id)
             || self.stage.read(cx).is_chat_no_forwards(chat_id)
             || self
                 .downloads_manager
@@ -3253,11 +3296,20 @@ impl AppShell {
             self.set_composer_focused(true, cx);
         }
         if let Some((mid, existing)) = edit_req {
-            self.composer.update(cx, |c, ccx| {
-                c.begin_edit(mid, existing);
-                ccx.notify();
-            });
-            self.set_composer_focused(true, cx);
+            if !active_chat.is_some_and(|cid| {
+                self.block_if_e2ee_plaintext_unsupported(
+                    cid,
+                    "端到端加密聊天暂不支持编辑消息",
+                    "Message editing is disabled in E2EE chats",
+                    cx,
+                )
+            }) {
+                self.composer.update(cx, |c, ccx| {
+                    c.begin_edit(mid, existing);
+                    ccx.notify();
+                });
+                self.set_composer_focused(true, cx);
+            }
         }
         if let Some(ids) = fwd_ids {
             let preview_snippet = format!("{} {}", ids.len(), tr_str(lang, "条消息", "messages"));
@@ -3324,7 +3376,21 @@ impl AppShell {
             }
         }
         if let Some(mid) = tr_id {
-            if let Some(original_text) = self.stage.read(cx).copy_message_text(mid) {
+            if active_chat.is_some_and(|cid| {
+                self.block_if_e2ee_plaintext_unsupported(
+                    cid,
+                    "端到端加密聊天暂不支持云端翻译",
+                    "Cloud translation is disabled in E2EE chats",
+                    cx,
+                )
+            }) {
+                self.stage.update(cx, |st, scx| {
+                    if let Some(meta) = st.message_meta.get_mut(&mid) {
+                        meta.show_translation = false;
+                        scx.notify();
+                    }
+                });
+            } else if let Some(original_text) = self.stage.read(cx).copy_message_text(mid) {
                 let target_lang_code = if lang.starts_with("zh") { "en" } else { "zh" };
                 let target_lang_label = if target_lang_code == "zh" {
                     "简体中文"
@@ -3816,49 +3882,73 @@ impl AppShell {
             }
         }
         if let (Some((mid, item_id, completed)), Some(cid)) = (todo_toggle, active_chat) {
-            if let Some(fence) = self.capture_client_fence() {
-                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                    if !fence.preflight_ui(&weak, app).await {
-                        return;
-                    }
-                    let c = fence.client.clone();
-                    let tok = fence.token.clone();
-                    let res = fence
-                        .client
-                        .runtime()
-                        .spawn(async move {
-                            c.http_client
-                                .toggle_todo_item(&tok, cid as i64, mid as i64, &item_id, completed)
-                                .await
-                        })
-                        .await
-                        .ok()
-                        .and_then(Result::ok);
-                    if let Some(updated) = res {
-                        let _ = weak.update(app, |s, cx| {
-                            if fence.is_valid(s) {
-                                s.stage.update(cx, |st, scx| {
-                                    if let Some(m) = st.messages.iter_mut().find(|m| m.id == mid) {
-                                        m.content = MessageContent::Todo(updated.todo.clone());
-                                        st.row_height_cache.mark_dirty();
-                                    }
-                                    scx.notify();
-                                });
-                            }
-                        });
-                    }
-                })
-                .detach();
+            if !self.block_if_e2ee_plaintext_unsupported(
+                cid,
+                "端到端加密聊天暂不支持未加密任务清单操作",
+                "Unencrypted checklist actions are disabled in E2EE chats",
+                cx,
+            ) {
+                if let Some(fence) = self.capture_client_fence() {
+                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                        if !fence.preflight_ui(&weak, app).await {
+                            return;
+                        }
+                        let c = fence.client.clone();
+                        let tok = fence.token.clone();
+                        let res = fence
+                            .client
+                            .runtime()
+                            .spawn(async move {
+                                c.http_client
+                                    .toggle_todo_item(
+                                        &tok,
+                                        cid as i64,
+                                        mid as i64,
+                                        &item_id,
+                                        completed,
+                                    )
+                                    .await
+                            })
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
+                        if let Some(updated) = res {
+                            let _ = weak.update(app, |s, cx| {
+                                if fence.is_valid(s) {
+                                    s.stage.update(cx, |st, scx| {
+                                        if let Some(m) =
+                                            st.messages.iter_mut().find(|m| m.id == mid)
+                                        {
+                                            m.content = MessageContent::Todo(updated.todo.clone());
+                                            st.row_height_cache.mark_dirty();
+                                        }
+                                        scx.notify();
+                                    });
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                }
             }
         }
         if let Some(mid) = todo_append_prompt {
-            self.open_modal_dialog(
-                tr_str(lang, "添加任务项", "Add Checklist Item"),
-                ModalDialogKind::AppendTodoItem { msg_id: mid },
-                400.0,
-                300.0,
-                cx,
-            );
+            if !active_chat.is_some_and(|cid| {
+                self.block_if_e2ee_plaintext_unsupported(
+                    cid,
+                    "端到端加密聊天暂不支持未加密任务清单操作",
+                    "Unencrypted checklist actions are disabled in E2EE chats",
+                    cx,
+                )
+            }) {
+                self.open_modal_dialog(
+                    tr_str(lang, "添加任务项", "Add Checklist Item"),
+                    ModalDialogKind::AppendTodoItem { msg_id: mid },
+                    400.0,
+                    300.0,
+                    cx,
+                );
+            }
         }
         if let Some((mid, filter_emoji)) = reaction_voters_req {
             let raw_map = self
@@ -3950,24 +4040,31 @@ impl AppShell {
             use crate::views::conversation_stage::ScheduledQueueUiAction;
             match s_act {
                 ScheduledQueueUiAction::Edit(sid) => {
-                    let existing_text = self
-                        .stage
-                        .read(cx)
-                        .scheduled_messages
-                        .iter()
-                        .find(|m| m.scheduled_id == sid)
-                        .map(|m| m.text.clone())
-                        .unwrap_or_default();
-                    self.open_modal_dialog(
-                        tr_str(lang, "编辑定时消息", "Edit Scheduled Message"),
-                        ModalDialogKind::ScheduleMessage {
-                            text: existing_text,
-                            editing_scheduled_id: Some(sid),
-                        },
-                        440.0,
-                        420.0,
+                    if !self.block_if_e2ee_plaintext_unsupported(
+                        cid,
+                        "端到端加密聊天暂不支持未加密定时消息编辑",
+                        "Unencrypted scheduled message editing is disabled in E2EE chats",
                         cx,
-                    );
+                    ) {
+                        let existing_text = self
+                            .stage
+                            .read(cx)
+                            .scheduled_messages
+                            .iter()
+                            .find(|m| m.scheduled_id == sid)
+                            .map(|m| m.text.clone())
+                            .unwrap_or_default();
+                        self.open_modal_dialog(
+                            tr_str(lang, "编辑定时消息", "Edit Scheduled Message"),
+                            ModalDialogKind::ScheduleMessage {
+                                text: existing_text,
+                                editing_scheduled_id: Some(sid),
+                            },
+                            440.0,
+                            420.0,
+                            cx,
+                        );
+                    }
                 }
                 ScheduledQueueUiAction::Refresh
                 | ScheduledQueueUiAction::SendNow(_)

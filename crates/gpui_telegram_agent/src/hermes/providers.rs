@@ -22,10 +22,20 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
+
+/// Returns `true` for internal provider control headers (`x-adc-*`, `x-codex-*`, `x-vertex-*`)
+/// that must never be accepted from untrusted HTTP callers on multi-tenant server routes.
+pub fn is_forbidden_internal_provider_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.starts_with("x-adc-")
+        || lower.starts_with("x-codex-")
+        || lower.starts_with("x-vertex-")
+}
 
 /// Wire protocol modes supported natively by the Hermes multi-provider runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1261,6 +1271,8 @@ pub struct ProviderRouter {
     route_metrics: Arc<Mutex<RouteRuntimeMetrics>>,
     http_client: Arc<std::sync::RwLock<reqwest::Client>>,
     http_client_proxy_fp: Arc<std::sync::RwLock<String>>,
+    pinned_http_client: Arc<std::sync::RwLock<Option<reqwest::Client>>>,
+    multi_tenant_server_mode: Arc<AtomicBool>,
     vertex_managers: Arc<Mutex<HashMap<String, (Arc<VertexTokenManager>, bool)>>>,
     codex_managers: Arc<Mutex<HashMap<String, Arc<CodexTokenManager>>>>,
 }
@@ -1493,6 +1505,9 @@ pub struct ProviderRouterState {
     pub synced_codex_oauths: HashMap<String, CodexOAuthCredentials>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub provider_health: HashMap<String, ProviderAvailabilityStatus>,
+    /// Runtime-only multi-tenant server isolation flag mirrored from `ProviderRouter`.
+    #[serde(skip)]
+    pub multi_tenant_server_mode: bool,
 }
 
 /// Returns `true` when `p` is safe to sync across devices (or to a remote server).
@@ -1731,39 +1746,137 @@ impl ProviderRouter {
                 synced_vertex_adcs: HashMap::new(),
                 synced_codex_oauths: HashMap::new(),
                 provider_health: HashMap::new(),
+                multi_tenant_server_mode: false,
             })),
             route_metrics: Arc::new(Mutex::new(RouteRuntimeMetrics::default())),
             http_client,
             http_client_proxy_fp,
+            pinned_http_client: Arc::new(std::sync::RwLock::new(None)),
+            multi_tenant_server_mode: Arc::new(AtomicBool::new(false)),
             vertex_managers: Arc::new(Mutex::new(HashMap::new())),
             codex_managers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    fn build_http_client_with_ip_preference(
+    fn build_http_client_with_ip_preference_mode(
         pref: fabushi_harness::gateway::IpPreference,
+        no_redirects: bool,
     ) -> reqwest::Client {
-        fabushi_harness::gateway::build_proxy_aware_http_client_builder_with_ip_preference(pref)
-            .connect_timeout(Duration::from_secs(15))
-            .user_agent("hermes-rust/1.0")
-            .build()
-            .unwrap_or_else(|_| {
+        let mut builder =
+            fabushi_harness::gateway::build_proxy_aware_http_client_builder_with_ip_preference(pref)
+                .connect_timeout(Duration::from_secs(15))
+                .user_agent("hermes-rust/1.0");
+        if no_redirects {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        builder.build().unwrap_or_else(|_| {
+            let mut fallback = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .user_agent("hermes-rust/1.0");
+            if no_redirects {
+                fallback = fallback.redirect(reqwest::redirect::Policy::none());
+            }
+            fallback.build().unwrap_or_else(|_| {
                 fabushi_harness::gateway::build_proxy_aware_http_client_with_ip_preference(
                     pref,
                     Some(Duration::from_secs(15)),
                     None,
                 )
             })
+        })
+    }
+
+    fn build_http_client_with_ip_preference(
+        pref: fabushi_harness::gateway::IpPreference,
+    ) -> reqwest::Client {
+        Self::build_http_client_with_ip_preference_mode(pref, false)
     }
 
     fn build_http_client() -> reqwest::Client {
         Self::build_http_client_with_ip_preference(fabushi_harness::gateway::default_ip_preference())
     }
 
+    fn build_http_client_for_self(&self) -> reqwest::Client {
+        Self::build_http_client_with_ip_preference_mode(
+            fabushi_harness::gateway::default_ip_preference(),
+            self.is_multi_tenant_server_mode(),
+        )
+    }
+
+    /// Enables or disables multi-tenant server hardening on this `ProviderRouter`.
+    /// When enabled:
+    /// - Host filesystem credential fallbacks (`$CODEX_HOME/auth.json`, `~/.codex/auth.json`,
+    ///   `GOOGLE_APPLICATION_CREDENTIALS`, `~/.config/gcloud/application_default_credentials.json`,
+    ///   `x-codex-source-path`, `x-adc-source-path`) are strictly disabled.
+    /// - Internal control header token URL overrides (`x-codex-token-url`, `x-vertex-token-url`)
+    ///   are never honored.
+    /// - Pooled HTTP clients disable automatic HTTP redirect following (`Policy::none()`).
+    pub fn set_multi_tenant_server_mode(&self, enabled: bool) {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.multi_tenant_server_mode = enabled;
+            if enabled {
+                guard.providers.retain(|k, _| {
+                    !k.trim().eq_ignore_ascii_case("local_hermes") || k == "local_hermes"
+                });
+                for p in guard.providers.values_mut() {
+                    if p.id == "local_hermes" {
+                        p.api_mode = ApiMode::LocalHermes;
+                        p.base_url.clear();
+                    }
+                    p.headers
+                        .retain(|k, _| !is_forbidden_internal_provider_header(k));
+                }
+                for s in &mut guard.subscriptions {
+                    s.source_path.clear();
+                    s.headers
+                        .retain(|k, _| !is_forbidden_internal_provider_header(k));
+                }
+            }
+        }
+        let prev = self
+            .multi_tenant_server_mode
+            .swap(enabled, Ordering::SeqCst);
+        if prev != enabled {
+            self.refresh_http_client_pool_only();
+        }
+    }
+
+    /// Returns `true` when multi-tenant server isolation hardening is active.
+    pub fn is_multi_tenant_server_mode(&self) -> bool {
+        self.multi_tenant_server_mode.load(Ordering::SeqCst)
+    }
+
+    /// Overrides this router's HTTP transport with an SSRF-validated, DNS-pinned, no-redirect
+    /// client (used by multi-tenant server probe paths so redirects/DNS-rebinding cannot bypass SSRF).
+    pub fn set_pinned_http_client(&self, client: reqwest::Client) {
+        *self
+            .pinned_http_client
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(client);
+    }
+
+    /// Returns `true` when this router has been pinned to an explicit SSRF-safe HTTP client.
+    pub fn has_pinned_http_client(&self) -> bool {
+        self.pinned_http_client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
     /// Returns a cloned handle to the current proxy-aware HTTP client, automatically rebuilding
     /// the connection pool whenever OS/app/shell proxy settings change at runtime (because
     /// `hyper-util` pools connections by destination authority rather than proxy URL).
     pub fn http_client(&self) -> reqwest::Client {
+        if let Some(pinned) = self
+            .pinned_http_client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+        {
+            return pinned;
+        }
         let current_fp = fabushi_harness::gateway::current_proxy_fingerprint();
         let needs_rebuild = {
             let fp_guard = self
@@ -1773,7 +1886,7 @@ impl ProviderRouter {
             *fp_guard != current_fp
         };
         if needs_rebuild {
-            let fresh = Self::build_http_client();
+            let fresh = self.build_http_client_for_self();
             *self.http_client.write().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
             *self
                 .http_client_proxy_fp
@@ -1790,7 +1903,7 @@ impl ProviderRouter {
     /// Rebuilds the pooled `reqwest::Client` (evicting stale keep-alive sockets) without clearing
     /// OS proxy or sticky-route caches.
     pub fn refresh_http_client_pool_only(&self) {
-        let fresh = Self::build_http_client();
+        let fresh = self.build_http_client_for_self();
         *self.http_client.write().unwrap_or_else(|e| e.into_inner()) = fresh;
         *self
             .http_client_proxy_fp
@@ -2133,7 +2246,20 @@ impl ProviderRouter {
         self.set_fallback_chain(chain);
     }
 
-    pub fn register_provider(&self, config: ProviderConfig) {
+    pub fn register_provider(&self, mut config: ProviderConfig) {
+        let multi_tenant = self.is_multi_tenant_server_mode();
+        if multi_tenant {
+            if config.id.trim().eq_ignore_ascii_case("local_hermes")
+                && (config.id != "local_hermes"
+                    || config.api_mode != ApiMode::LocalHermes
+                    || !config.base_url.trim().is_empty())
+            {
+                return;
+            }
+            config
+                .headers
+                .retain(|k, _| !is_forbidden_internal_provider_header(k));
+        }
         let (old_adc_path, old_codex_path, config_changed) = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let old = guard.providers.get(&config.id);
@@ -2165,7 +2291,7 @@ impl ProviderRouter {
             || config.id.contains("vertex");
 
         let id = config.id.clone();
-        let disk_creds_for_evict = if new_adc_path.is_none() && is_vertex_cfg {
+        let disk_creds_for_evict = if !multi_tenant && new_adc_path.is_none() && is_vertex_cfg {
             resolve_vertex_disk_credentials(&config)
         } else {
             None
@@ -2375,16 +2501,40 @@ impl ProviderRouter {
         guard.synced_vertex_adcs = state.synced_vertex_adcs.clone();
         guard.synced_codex_oauths = state.synced_codex_oauths.clone();
         guard.provider_health = state.provider_health.clone();
+        let multi_tenant = self.is_multi_tenant_server_mode();
+        guard.multi_tenant_server_mode = multi_tenant;
+        if multi_tenant {
+            guard.providers.retain(|k, _| {
+                !k.trim().eq_ignore_ascii_case("local_hermes") || k == "local_hermes"
+            });
+            for p in guard.providers.values_mut() {
+                if p.id == "local_hermes" {
+                    p.api_mode = ApiMode::LocalHermes;
+                    p.base_url.clear();
+                }
+                p.headers
+                    .retain(|k, _| !is_forbidden_internal_provider_header(k));
+            }
+            for s in &mut guard.subscriptions {
+                s.source_path.clear();
+                s.headers
+                    .retain(|k, _| !is_forbidden_internal_provider_header(k));
+            }
+        }
         let synced_adcs: Vec<(String, VertexAdcCredentials, Option<String>)> = state
             .synced_vertex_adcs
             .iter()
             .map(|(pid, adc)| {
-                let token_url = state
-                    .providers
-                    .get(pid)
-                    .and_then(|p| p.headers.get("x-vertex-token-url"))
-                    .filter(|u| is_loopback_server_url(u))
-                    .cloned();
+                let token_url = if multi_tenant {
+                    None
+                } else {
+                    state
+                        .providers
+                        .get(pid)
+                        .and_then(|p| p.headers.get("x-vertex-token-url"))
+                        .filter(|u| is_loopback_server_url(u))
+                        .cloned()
+                };
                 (pid.clone(), adc.clone(), token_url)
             })
             .collect();
@@ -2406,8 +2556,10 @@ impl ProviderRouter {
                 if let Some(cid) = oauth.client_id.filter(|s| !s.trim().is_empty()) {
                     mgr = mgr.with_client_id(cid);
                 }
-                if let Some(url) = oauth.token_url.filter(|s| !s.trim().is_empty()) {
-                    mgr = mgr.with_token_url(url);
+                if !multi_tenant {
+                    if let Some(url) = oauth.token_url.filter(|s| !s.trim().is_empty()) {
+                        mgr = mgr.with_token_url(url);
+                    }
                 }
                 self.register_codex_token_manager(&pid, mgr);
             }
@@ -2417,6 +2569,9 @@ impl ProviderRouter {
     /// Synchronizes both `ProviderRouterState` and shared token managers (`VertexTokenManager`,
     /// `CodexTokenManager`) from an upstream `ProviderRouter`.
     pub fn sync_from_router(&self, upstream: &ProviderRouter) {
+        if upstream.is_multi_tenant_server_mode() {
+            self.set_multi_tenant_server_mode(true);
+        }
         let state = upstream.snapshot();
         self.sync_from_state(&state);
         if let (Ok(up_vm), Ok(mut my_vm)) =
@@ -2482,23 +2637,27 @@ impl ProviderRouter {
         s: &SubscriptionAccount,
         now_ms: i64,
     ) -> bool {
+        let allow_host_disk = !guard.multi_tenant_server_mode;
         let has_refresh_backing = guard.synced_vertex_adcs.contains_key(&s.id)
             || guard.synced_codex_oauths.contains_key(&s.id)
-            || (matches!(
-                s.kind,
-                SubscriptionKind::GoogleVertex | SubscriptionKind::CodexChatGpt
-            ) && !s.source_path.trim().is_empty()
+            || (allow_host_disk
+                && matches!(
+                    s.kind,
+                    SubscriptionKind::GoogleVertex | SubscriptionKind::CodexChatGpt
+                )
+                && !s.source_path.trim().is_empty()
                 && std::path::Path::new(&s.source_path).is_file())
-            || guard.providers.get(&s.id).is_some_and(|p| {
-                p.enabled
-                    && (p
-                        .headers
-                        .get("x-adc-source-path")
-                        .is_some_and(|path| std::path::Path::new(path).is_file())
-                        || p.headers
-                            .get("x-codex-source-path")
-                            .is_some_and(|path| std::path::Path::new(path).is_file()))
-            });
+            || (allow_host_disk
+                && guard.providers.get(&s.id).is_some_and(|p| {
+                    p.enabled
+                        && (p
+                            .headers
+                            .get("x-adc-source-path")
+                            .is_some_and(|path| std::path::Path::new(path).is_file())
+                            || p.headers
+                                .get("x-codex-source-path")
+                                .is_some_and(|path| std::path::Path::new(path).is_file()))
+                }));
         if has_refresh_backing {
             return false;
         }
@@ -2534,6 +2693,7 @@ impl ProviderRouter {
                 return false;
             }
         }
+        let allow_host_disk = !guard.multi_tenant_server_mode;
         !p.credentials.is_empty()
             || guard.synced_vertex_adcs.contains_key(&p.id)
             || guard.synced_codex_oauths.contains_key(&p.id)
@@ -2543,15 +2703,18 @@ impl ProviderRouter {
                         .access_token
                         .as_deref()
                         .is_some_and(|t| !t.trim().is_empty())
-                        || (!s.source_path.trim().is_empty()
+                        || (allow_host_disk
+                            && !s.source_path.trim().is_empty()
                             && std::path::Path::new(&s.source_path).is_file()))
             })
-            || p.headers
-                .get("x-adc-source-path")
-                .is_some_and(|path| std::path::Path::new(path).is_file())
-            || p.headers
-                .get("x-codex-source-path")
-                .is_some_and(|path| std::path::Path::new(path).is_file())
+            || (allow_host_disk
+                && (p
+                    .headers
+                    .get("x-adc-source-path")
+                    .is_some_and(|path| std::path::Path::new(path).is_file())
+                    || p.headers
+                        .get("x-codex-source-path")
+                        .is_some_and(|path| std::path::Path::new(path).is_file())))
     }
 
     fn is_subscription_backed(guard: &ProviderRouterState, s: &SubscriptionAccount) -> bool {
@@ -2562,6 +2725,7 @@ impl ProviderRouter {
         if Self::is_subscription_expired_without_refresh(guard, s, now_ms) {
             return false;
         }
+        let allow_host_disk = !guard.multi_tenant_server_mode;
         guard.providers.get(&s.id).is_none_or(|p| p.enabled)
             && (s
                 .access_token
@@ -2573,18 +2737,20 @@ impl ProviderRouter {
                     .providers
                     .get(&s.id)
                     .is_some_and(|p| p.enabled && !p.credentials.is_empty())
-                || (!s.source_path.trim().is_empty()
+                || (allow_host_disk
+                    && !s.source_path.trim().is_empty()
                     && std::path::Path::new(&s.source_path).is_file())
-                || guard.providers.get(&s.id).is_some_and(|p| {
-                    p.enabled
-                        && (p
-                            .headers
-                            .get("x-adc-source-path")
-                            .is_some_and(|path| std::path::Path::new(path).is_file())
-                            || p.headers
-                                .get("x-codex-source-path")
-                                .is_some_and(|path| std::path::Path::new(path).is_file()))
-                }))
+                || (allow_host_disk
+                    && guard.providers.get(&s.id).is_some_and(|p| {
+                        p.enabled
+                            && (p
+                                .headers
+                                .get("x-adc-source-path")
+                                .is_some_and(|path| std::path::Path::new(path).is_file())
+                                || p.headers
+                                    .get("x-codex-source-path")
+                                    .is_some_and(|path| std::path::Path::new(path).is_file()))
+                    })))
     }
 
     /// Computes the effective availability status for a provider or subscription ID from
@@ -3321,6 +3487,18 @@ impl ProviderRouter {
             .unwrap_or(&resolved.default_model)
             .to_string();
 
+        let multi_tenant = self.is_multi_tenant_server_mode();
+        if multi_tenant
+            && provider_id.trim().eq_ignore_ascii_case("local_hermes")
+            && (provider_id != "local_hermes"
+                || api_mode != ApiMode::LocalHermes
+                || !base_url.trim().is_empty())
+        {
+            return Err(ProviderError::Configuration(
+                "Built-in local_hermes provider cannot be reassigned to an external API mode or base_url".to_string(),
+            ));
+        }
+
         let existing = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.providers.get(&provider_id).cloned()
@@ -3348,8 +3526,14 @@ impl ProviderRouter {
             let k = hk.trim();
             let v = hv.trim();
             if !k.is_empty() && !v.is_empty() {
+                if multi_tenant && is_forbidden_internal_provider_header(k) {
+                    continue;
+                }
                 headers.insert(k.to_string(), v.to_string());
             }
+        }
+        if multi_tenant {
+            headers.retain(|k, _| !is_forbidden_internal_provider_header(k));
         }
 
         let mut fallback_models = Vec::new();
@@ -3422,7 +3606,7 @@ impl ProviderRouter {
                 if let Ok(mut vm) = self.vertex_managers.lock() {
                     vm.remove(&provider_id);
                 }
-            } else if new_adc.is_none() {
+            } else if !multi_tenant && new_adc.is_none() {
                 if let Some(dc) = resolve_vertex_disk_credentials(&cfg) {
                     if let Ok(mut vm) = self.vertex_managers.lock() {
                         let stale = vm.get(&provider_id).is_some_and(|(mgr, auto)| {
@@ -3520,6 +3704,16 @@ impl ProviderRouter {
         provider_id: &str,
         cfg: &ProviderConfig,
     ) -> Option<Arc<CodexTokenManager>> {
+        if self.is_multi_tenant_server_mode() {
+            // Multi-tenant server instances MUST NEVER read host disk credentials
+            // (`x-codex-source-path`, `$CODEX_HOME/auth.json`, `~/.codex/auth.json`)
+            // or honor caller-injected `x-codex-token-url` overrides.
+            let guard = self
+                .codex_managers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            return guard.get(provider_id).cloned();
+        }
         let login_id_opt = provider_id.strip_prefix("magpie_codex:");
         let is_magpie_codex = login_id_opt.is_some();
 
@@ -3601,6 +3795,19 @@ impl ProviderRouter {
         provider_id: &str,
         cfg: &ProviderConfig,
     ) -> Option<Arc<VertexTokenManager>> {
+        if self.is_multi_tenant_server_mode() {
+            // Multi-tenant server instances MUST NEVER read host disk ADC credentials
+            // (`x-adc-source-path`, `GOOGLE_APPLICATION_CREDENTIALS`, `~/.config/gcloud/...`).
+            // Only explicitly synced per-user Vertex ADC managers (`auto_from_disk == false`) are usable.
+            let guard = self
+                .vertex_managers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            return guard
+                .get(provider_id)
+                .filter(|(_, auto_from_disk)| !*auto_from_disk)
+                .map(|(mgr, _)| Arc::clone(mgr));
+        }
         let disk_creds = resolve_vertex_disk_credentials(cfg);
 
         {
@@ -3808,7 +4015,9 @@ impl ProviderRouter {
 
             for item in items {
                 let mut acc = item.account;
-                if acc.id.trim().is_empty() {
+                if acc.id.trim().is_empty()
+                    || acc.id.trim().eq_ignore_ascii_case("local_hermes")
+                {
                     continue;
                 }
                 acc.access_token = item.access_token.clone().or(acc.access_token);
@@ -3816,10 +4025,20 @@ impl ProviderRouter {
                     acc.headers = item.raw_headers.clone();
                 }
 
+                let multi_tenant = self.is_multi_tenant_server_mode();
+                if multi_tenant {
+                    acc.source_path.clear();
+                }
                 let mut cfg = subscription_to_provider_config(&acc);
                 // Remote-synced subscriptions must never attempt local disk lookups on the server
                 cfg.headers.remove("x-adc-source-path");
                 cfg.headers.remove("x-codex-source-path");
+                if multi_tenant {
+                    acc.headers
+                        .retain(|k, _| !is_forbidden_internal_provider_header(k));
+                    cfg.headers
+                        .retain(|k, _| !is_forbidden_internal_provider_header(k));
+                }
                 if let Some(ref reg) = item.region_id {
                     if !reg.trim().is_empty() {
                         cfg.region_id = Some(reg.trim().to_string());
@@ -3837,11 +4056,14 @@ impl ProviderRouter {
                     }
                 }
 
-                let loopback_vertex_token_url = cfg
-                    .headers
-                    .get("x-vertex-token-url")
-                    .filter(|u| is_loopback_server_url(u))
-                    .cloned();
+                let loopback_vertex_token_url = if multi_tenant {
+                    None
+                } else {
+                    cfg.headers
+                        .get("x-vertex-token-url")
+                        .filter(|u| is_loopback_server_url(u))
+                        .cloned()
+                };
 
                 // Detect whether credentials/endpoints actually changed so fresh logins clear
                 // previous failures, while re-syncing the exact same revoked/expired credential
@@ -3978,10 +4200,13 @@ impl ProviderRouter {
             }
         }
 
+        let multi_tenant = self.is_multi_tenant_server_mode();
         for (pid, adc, token_url) in vertex_to_register {
             let mut mgr = VertexTokenManager::new(adc);
-            if let Some(url) = token_url {
-                mgr = mgr.with_token_url(url);
+            if !multi_tenant {
+                if let Some(url) = token_url {
+                    mgr = mgr.with_token_url(url);
+                }
             }
             self.register_vertex_token_manager(&pid, mgr);
         }
@@ -3990,8 +4215,10 @@ impl ProviderRouter {
             if let Some(cid) = oauth.client_id.filter(|s| !s.trim().is_empty()) {
                 mgr = mgr.with_client_id(cid);
             }
-            if let Some(url) = oauth.token_url.filter(|s| !s.trim().is_empty()) {
-                mgr = mgr.with_token_url(url);
+            if !multi_tenant {
+                if let Some(url) = oauth.token_url.filter(|s| !s.trim().is_empty()) {
+                    mgr = mgr.with_token_url(url);
+                }
             }
             if let Some(acc) = access_tok {
                 if let Some(exp_ms) = extract_jwt_exp_ms(&acc) {
@@ -5193,7 +5420,10 @@ impl ProviderRouter {
             .offline_rule_bot_allowed
             || env_truthy("FABUSHI_ALLOW_LOCAL_RULE_BOT")
             || env_truthy("HERMES_ALLOW_LOCAL_RULE_BOT");
-        if cfg.api_mode == ApiMode::LocalHermes {
+        if cfg.api_mode == ApiMode::LocalHermes
+            || (self.is_multi_tenant_server_mode()
+                && cfg.id.trim().eq_ignore_ascii_case("local_hermes"))
+        {
             let has_sub = self.has_active_subscription()
                 || !self
                     .inner
@@ -5241,7 +5471,8 @@ impl ProviderRouter {
                 .await;
             let should_retry_network = match &res {
                 Err(first_err) => {
-                    !is_offline_test_mode()
+                    !self.has_pinned_http_client()
+                        && !is_offline_test_mode()
                         && !fabushi_harness::gateway::is_loopback_server_url(base_url)
                         && !first_err.to_string().contains(" (tried ")
                         && is_retryable_pre_response_network_error(first_err)
@@ -5266,7 +5497,10 @@ impl ProviderRouter {
                                 fabushi_harness::gateway::IpPreference::Ipv4First
                             }
                         };
-                        Self::build_http_client_with_ip_preference(alt_pref)
+                        Self::build_http_client_with_ip_preference_mode(
+                            alt_pref,
+                            self.is_multi_tenant_server_mode(),
+                        )
                     } else {
                         self.http_client()
                     };
@@ -7861,6 +8095,16 @@ async fn send_provider_http_json_with_recovery(
         ),
         Err(_) => (true, "operation timed out".to_string()),
     };
+
+    if router
+        .is_some_and(|r| r.has_pinned_http_client() || r.is_multi_tenant_server_mode())
+    {
+        return Err(ProviderError::Transport(if first_was_timeout {
+            format!("Request to {safe_url} timed out")
+        } else {
+            format!("Request to {safe_url} failed: {first_cause}")
+        }));
+    }
 
     // For loopback / offline tests, avoid multiplying intentional timeout-test delays, while
     // still recovering from a single stale/reset keep-alive socket.

@@ -72,8 +72,8 @@ pub use drivers_extended::{
     build_snowflake_authorize_url, cloud_and_local_builtin_integrations,
     default_revoke_endpoint_for_integration, digitalocean_fragment_bootstrap_html,
     discover_local_runtimes, extended_builtin_integrations, gitlab_revoke_url,
-    resolve_xai_expiry_ms, revoke_provider_credential, snowflake_basic_auth_header,
-    verify_poe_issuer,
+    probe_local_runtime, resolve_xai_expiry_ms, revoke_provider_credential,
+    snowflake_basic_auth_header, verify_poe_issuer,
 };
 pub use flows::{
     AttemptError, AttemptState, AttemptStatus, AttemptTime, CommandAttempt, CompleteAttemptResult,

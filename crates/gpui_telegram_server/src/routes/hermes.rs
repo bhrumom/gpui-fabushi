@@ -3124,6 +3124,38 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
     req.caller_is_admin = caller_scope.is_admin;
     req.caller_owns_bot = Some(owns_bot);
 
+    let stream_provs = target_engine.resolve_providers(req.user_id.as_deref());
+    if crate::routes::magpie_api::validate_router_providers_for_execution(
+        state,
+        &stream_provs,
+        None,
+        req.model.as_deref(),
+    )
+    .await
+    .is_err()
+    {
+        if let Some(g) = exec_guard.as_mut() {
+            g.mark_failed("ssrf_blocked: Provider base_url blocked by outbound SSRF policy");
+        }
+        let mut err_consumer = StreamConsumerState::new();
+        err_consumer.terminal_error =
+            Some("⚠️ **无法启动 AI 回复**：当前供应商地址被服务器安全策略拦截".to_string());
+        flush_streamed_bot_message(
+            state,
+            &params,
+            &mut err_consumer,
+            true,
+            is_group_chat,
+            allow_stay_silent,
+            &agent_label,
+        );
+        state
+            .webmcp_broker
+            .mark_idle_for_bot(params.sender_id, params.bot_user_id);
+        typing_guard.finish();
+        return;
+    }
+
     let mut rx = match target_engine.start_turn_stream(req) {
         Ok(rx) => rx,
         Err(err) => {
@@ -3853,6 +3885,18 @@ pub async fn hermes_turns_create(
         images: Vec::new(),
         ..Default::default()
     };
+
+    let turn_provs = engine.resolve_providers(req.user_id.as_deref());
+    if let Err(resp) = crate::routes::magpie_api::validate_router_providers_for_execution(
+        &state,
+        &turn_provs,
+        provider,
+        req.model.as_deref(),
+    )
+    .await
+    {
+        return resp;
+    }
 
     match engine.run_turn(req).await {
         Ok(res) => {
@@ -6798,9 +6842,29 @@ pub async fn hermes_providers_put(
         );
     }
 
+    for field in ["headers", "custom_headers"] {
+        if let Some(obj) = payload.get(field).and_then(|v| v.as_object()) {
+            for key in obj.keys() {
+                if gpui_telegram_agent::hermes::providers::is_forbidden_internal_provider_header(
+                    key,
+                ) {
+                    return err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "forbidden_provider_header",
+                        &format!(
+                            "Header '{}' is reserved for internal use and is not permitted",
+                            key.trim()
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
     let uid = auth.user_id.0.to_string();
     let core = state.fabushi_core();
     let user_provs = core.providers_for_user(&uid);
+    user_provs.set_multi_tenant_server_mode(true);
     let snap_before = user_provs.snapshot();
     let mut cfg = snap_before
         .providers
@@ -6858,6 +6922,32 @@ pub async fn hermes_providers_put(
         cfg.enabled = enabled;
     }
 
+    if provider_id.eq_ignore_ascii_case("local_hermes")
+        && (provider_id != "local_hermes"
+            || cfg.api_mode != ApiMode::LocalHermes
+            || !cfg.base_url.trim().is_empty())
+    {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_provider_id",
+            "Built-in local_hermes provider cannot be reassigned to an external API mode or base_url",
+        );
+    }
+
+    if cfg.api_mode != ApiMode::LocalHermes {
+        if let Err(reason) = crate::security::ssrf::validate_outbound_url(
+            &cfg.base_url,
+            state.config.ssrf_allow_private_nets,
+        )
+        .await
+        {
+            return err_resp(StatusCode::BAD_REQUEST, "ssrf_blocked", &reason);
+        }
+    }
+
+    cfg.headers.retain(|k, _| {
+        !gpui_telegram_agent::hermes::providers::is_forbidden_internal_provider_header(k)
+    });
     user_provs.register_provider(cfg);
     if let Some(api_key) = payload
         .get("api_key")
@@ -8139,6 +8229,18 @@ pub async fn hermes_talk_turn(
         ..Default::default()
     };
 
+    let talk_provs = run_engine.resolve_providers(req.user_id.as_deref());
+    if let Err(resp) = crate::routes::magpie_api::validate_router_providers_for_execution(
+        &state,
+        &talk_provs,
+        None,
+        req.model.as_deref(),
+    )
+    .await
+    {
+        return resp;
+    }
+
     let res = match run_engine.run_turn(req).await {
         Ok(r) => r,
         Err(e) => return map_telegram_err(e),
@@ -8389,6 +8491,18 @@ pub async fn openai_chat_completions(
         images: Vec::new(),
         ..Default::default()
     };
+
+    let oai_provs = sess_engine.resolve_providers(req.user_id.as_deref());
+    if let Err(resp) = crate::routes::magpie_api::validate_router_providers_for_execution(
+        &state,
+        &oai_provs,
+        None,
+        req.model.as_deref(),
+    )
+    .await
+    {
+        return resp;
+    }
 
     if stream_flag {
         struct AbortTaskOnDrop<T>(Option<tokio::task::JoinHandle<T>>);

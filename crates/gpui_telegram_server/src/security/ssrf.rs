@@ -242,6 +242,11 @@ pub fn build_ssrf_safe_http_client(
     if validated.host.parse::<IpAddr>().is_err() && !validated.resolved_addrs.is_empty() {
         builder = builder.resolve_to_addrs(&validated.host, &validated.resolved_addrs);
     }
+    if !validated.resolved_addrs.is_empty()
+        && validated.resolved_addrs.iter().all(|a| a.ip().is_loopback())
+    {
+        builder = builder.no_proxy();
+    }
     builder.build()
 }
 
@@ -297,7 +302,10 @@ pub fn ssrf_http_client_for(
     connect_timeout: Duration,
     total_timeout: Duration,
 ) -> Result<reqwest::Client, reqwest::Error> {
-    if validated.host.parse::<IpAddr>().is_ok() {
+    if let Ok(ip) = validated.host.parse::<IpAddr>() {
+        if !streaming && ip.is_loopback() {
+            return Ok(shared_loopback_http_client().clone());
+        }
         let base = if streaming {
             shared_streaming_http_client()
         } else {

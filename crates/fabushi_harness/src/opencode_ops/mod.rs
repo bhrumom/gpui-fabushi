@@ -12,6 +12,7 @@ pub mod permissions;
 pub mod snapshot;
 pub mod tool_io;
 pub mod workflows;
+pub(crate) mod worktree_manager;
 
 /// Combined LSP + post-edit auto-formatter namespace preserved for backwards compatibility.
 pub mod lsp_format {

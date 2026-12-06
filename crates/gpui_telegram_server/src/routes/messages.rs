@@ -1029,6 +1029,14 @@ pub async fn send_for_chat(
     if let Err(r) = validate_msg_content(&content) {
         return r;
     }
+    let is_secret_chat = state.db.get_secret_chat(chat_id).ok().flatten().is_some();
+    if is_secret_chat && !matches!(content, MessageContent::Encrypted(_)) {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "e2ee_plaintext_forbidden",
+            "Secret chats only accept E2EE Encrypted messages",
+        );
+    }
     if let MessageContent::Encrypted(ref env) = content {
         if env.sender_user_id != auth_user.0 {
             return err_resp(
@@ -1133,6 +1141,13 @@ pub async fn send_for_chat(
         .and_then(|v| v.as_str())
         .map(String::from);
     if let Some(ref qt) = quote_text {
+        if is_secret_chat && !qt.trim().is_empty() {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "e2ee_plaintext_forbidden",
+                "Plaintext quote_text is forbidden in Secret Chats",
+            );
+        }
         if qt.chars().count() > 1024 {
             return err_resp(
                 StatusCode::BAD_REQUEST,

@@ -252,6 +252,7 @@ impl UserProviderRegistry {
 fn seed_from_platform_base(platform_base: &ProviderRouter) -> ProviderRouter {
     let base_snap = platform_base.snapshot();
     let router = ProviderRouter::new();
+    router.set_multi_tenant_server_mode(platform_base.is_multi_tenant_server_mode());
     router.set_allow_local_fallback(base_snap.allow_local_fallback);
     router.set_routing_strategy(base_snap.routing_strategy);
 

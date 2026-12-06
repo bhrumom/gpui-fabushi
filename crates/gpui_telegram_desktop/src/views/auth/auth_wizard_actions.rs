@@ -615,16 +615,7 @@ impl AuthWizardView {
     }
 
     pub fn open_alipay_browser_url(url: &str) -> bool {
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
-            return false;
-        }
-        #[cfg(target_os = "macos")]
-        let cmd = std::process::Command::new("open").arg(url).spawn();
-        #[cfg(target_os = "linux")]
-        let cmd = std::process::Command::new("xdg-open").arg(url).spawn();
-        #[cfg(target_os = "windows")]
-        let cmd = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
-        cmd.is_ok()
+        crate::views::app_shell::provider_reauth::open_external_url_in_system_browser(url).is_ok()
     }
 
     pub fn open_alipay_web_auth(&mut self, cx: &mut Context<Self>) {

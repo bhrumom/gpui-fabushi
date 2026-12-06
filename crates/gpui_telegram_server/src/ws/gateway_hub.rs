@@ -1036,6 +1036,16 @@ impl GatewayHub {
                 .as_ref()
                 .is_some_and(|m| crate::db::ServerDatabase::is_admin_member_role(&m.role));
 
+        if db.get_secret_chat(chat_id).ok().flatten().is_some()
+            && !matches!(content, MessageContent::Encrypted(_))
+        {
+            return Err((
+                403,
+                "Secret chats only accept E2EE Encrypted messages".into(),
+                Some("e2ee_plaintext_forbidden".into()),
+            ));
+        }
+
         if let Err(msg) = crate::messaging::permissions::check_channel_post_allowed(
             &chat,
             user_id,
@@ -1657,6 +1667,21 @@ impl GatewayHub {
                                 )
                             {
                                 let _ = reply_tx.send(WsServerFrame::Error { code: 403, message: "Cannot edit another user's message without edit_messages permission".into(), details: None });
+                                return;
+                            }
+                            let existing_is_encrypted =
+                                serde_json::from_str::<MessageContent>(&rec.content_json)
+                                    .is_ok_and(|c| matches!(c, MessageContent::Encrypted(_)));
+                            let is_secret_chat =
+                                db.get_secret_chat(req.chat_id).ok().flatten().is_some();
+                            if (existing_is_encrypted || is_secret_chat)
+                                && !matches!(req.content, MessageContent::Encrypted(_))
+                            {
+                                let _ = reply_tx.send(WsServerFrame::Error {
+                                    code: 403,
+                                    message: "Cannot replace an E2EE encrypted message or secret chat message with plaintext content".into(),
+                                    details: Some("e2ee_plaintext_forbidden".into()),
+                                });
                                 return;
                             }
                             prev_content_snapshot = Some((rec.sender_id, rec.content_json));

@@ -72,7 +72,36 @@ impl OAuthAttemptManager {
             }
         }
 
+        const SAFE_COMMAND_ENV_ALLOWLIST: &[&str] = &[
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+            "TERM",
+            "SYSTEMROOT",
+            "WINDIR",
+            "PATHEXT",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "USERPROFILE",
+        ];
+
         let mut cmd = tokio::process::Command::new(program);
+        cmd.env_clear();
+        for key in SAFE_COMMAND_ENV_ALLOWLIST {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

@@ -749,7 +749,11 @@ async fn webhooks_create(
     match ws.ops.bots().create_webhook(bot_id, name, &raw_secret) {
         Ok(rec) => {
             state.register_harness_webhook_owner(rec.id.clone(), auth.user_id);
-            created_json(rec)
+            let mut out = serde_json::to_value(&rec).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("secret".to_string(), Value::String(raw_secret));
+            }
+            created_json(out)
         }
         Err(e) => ops_err(e),
     }
@@ -770,18 +774,58 @@ async fn webhooks_delete(
     }
 }
 
+fn extract_webhook_secret(headers: &axum::http::HeaderMap) -> Option<String> {
+    for name in ["x-webhook-secret", "x-fabushi-webhook-secret"] {
+        if let Some(raw) = headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(raw.to_string());
+        }
+    }
+    if let Some(auth_val) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        if auth_val.len() > 7 && auth_val[..7].eq_ignore_ascii_case("bearer ") {
+            let token = auth_val[7..].trim();
+            if !token.is_empty() {
+                return Some(token.to_string());
+            }
+        }
+    }
+    None
+}
+
 async fn webhooks_ingest(
     State(state): State<Arc<AppState>>,
     Path(hook_id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    // Security: require a non-empty webhook secret header BEFORE scanning user workspaces
+    // to block unauthenticated hook_id enumeration and workspace scan DoS.
+    let Some(provided_secret) = extract_webhook_secret(&headers) else {
+        return ops_err(ServerOpsError::Unauthorized(
+            "missing webhook signing secret".into(),
+        ));
+    };
     let Some(ws) = state.resolve_harness_workspace_for_webhook(&hook_id, None) else {
-        return ops_err(ServerOpsError::NotFound(format!("webhook `{hook_id}`")));
+        return ops_err(ServerOpsError::Unauthorized(
+            "invalid webhook credentials".into(),
+        ));
     };
     let event = str_field(&body, &["event", "type"])
         .unwrap_or("webhook")
         .to_string();
-    match ws.ops.bots().ingest_webhook(&hook_id, event, body) {
+    match ws
+        .ops
+        .bots()
+        .ingest_webhook(&hook_id, Some(&provided_secret), event, body)
+    {
         Ok(call) => ok_json(call),
         Err(e) => ops_err(e),
     }
@@ -1127,6 +1171,117 @@ async fn worktrees_list(auth: AuthBearer, State(state): State<Arc<AppState>>) ->
     }
 }
 
+/// Strictly confines a caller-supplied repository path inside the caller's isolated harness
+/// workspace directory (`ws.data_dir`), blocking empty/NUL strings, `..` traversal, symlinks
+/// (including dangling symlinks) pointing outside the workspace, and arbitrary host paths.
+fn confine_workspace_repo_path(
+    ws_root: &std::path::Path,
+    raw_path: &str,
+) -> Result<PathBuf, Response> {
+    use std::path::{Component, Path as FsPath};
+
+    std::fs::create_dir_all(ws_root).map_err(|e| {
+        crate::routes::err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "workspace_error",
+            &format!("Failed to prepare user workspace root: {e}"),
+        )
+    })?;
+    let canon_ws_dir = std::fs::canonicalize(ws_root).map_err(|e| {
+        crate::routes::err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "workspace_error",
+            &format!("Failed to canonicalize user workspace root: {e}"),
+        )
+    })?;
+
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(crate::routes::err_resp(
+            StatusCode::FORBIDDEN,
+            "workspace_path_escape",
+            "Repository path must be non-empty and contain no NUL bytes",
+        ));
+    }
+
+    let input = FsPath::new(trimmed);
+    for comp in input.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(crate::routes::err_resp(
+                StatusCode::FORBIDDEN,
+                "workspace_path_escape",
+                "Parent directory traversal (`..`) is forbidden",
+            ));
+        }
+    }
+
+    let candidate = if input.is_absolute() {
+        input.to_path_buf()
+    } else {
+        canon_ws_dir.join(input)
+    };
+
+    let resolved = if candidate.exists() {
+        std::fs::canonicalize(&candidate).map_err(|_| {
+            crate::routes::err_resp(
+                StatusCode::FORBIDDEN,
+                "workspace_path_escape",
+                "Requested repository path is outside the caller's isolated workspace root",
+            )
+        })?
+    } else {
+        // Canonicalize the nearest existing ancestor so symlinks (including dangling ones)
+        // cannot escape the isolated workspace root.
+        let mut ancestor = candidate.as_path();
+        let mut tail = Vec::new();
+        while !ancestor.exists() {
+            if std::fs::symlink_metadata(ancestor).is_ok() {
+                return Err(crate::routes::err_resp(
+                    StatusCode::FORBIDDEN,
+                    "workspace_path_escape",
+                    "Symlink targets outside the caller's isolated workspace root are forbidden",
+                ));
+            }
+            let Some(name) = ancestor.file_name() else {
+                return Err(crate::routes::err_resp(
+                    StatusCode::FORBIDDEN,
+                    "workspace_path_escape",
+                    "Requested repository path escapes user workspace root",
+                ));
+            };
+            tail.push(name.to_os_string());
+            ancestor = ancestor.parent().unwrap_or_else(|| FsPath::new(""));
+            if ancestor.as_os_str().is_empty() {
+                return Err(crate::routes::err_resp(
+                    StatusCode::FORBIDDEN,
+                    "workspace_path_escape",
+                    "Requested repository path escapes user workspace root",
+                ));
+            }
+        }
+        let mut rebuilt = std::fs::canonicalize(ancestor).map_err(|_| {
+            crate::routes::err_resp(
+                StatusCode::FORBIDDEN,
+                "workspace_path_escape",
+                "Requested repository path is outside the caller's isolated workspace root",
+            )
+        })?;
+        for seg in tail.into_iter().rev() {
+            rebuilt.push(seg);
+        }
+        rebuilt
+    };
+
+    if !resolved.starts_with(&canon_ws_dir) {
+        return Err(crate::routes::err_resp(
+            StatusCode::FORBIDDEN,
+            "workspace_path_escape",
+            "Requested repository path is outside the caller's isolated workspace root",
+        ));
+    }
+    Ok(resolved)
+}
+
 async fn worktrees_create(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
@@ -1136,17 +1291,44 @@ async fn worktrees_create(
         Ok(ws) => ws,
         Err(r) => return r,
     };
-    let repo_root = str_field(&body, &["repo_root", "repoRoot", "path"])
-        .map(PathBuf::from)
-        .unwrap_or_else(|| ws.data_dir.clone());
+    let canon_ws_dir = match confine_workspace_repo_path(&ws.data_dir, ".") {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let explicit_repo_root = ["repo_root", "repoRoot", "path"]
+        .iter()
+        .find_map(|k| body.get(*k).filter(|v| !v.is_null()));
+    let repo_root = match explicit_repo_root {
+        Some(raw_val) => {
+            let Some(raw_str) = raw_val.as_str() else {
+                return crate::routes::err_resp(
+                    StatusCode::FORBIDDEN,
+                    "workspace_path_escape",
+                    "Repository path must be a valid string inside the caller's isolated workspace",
+                );
+            };
+            match confine_workspace_repo_path(&ws.data_dir, raw_str) {
+                Ok(confined) => confined,
+                Err(resp) => return resp,
+            }
+        }
+        None => canon_ws_dir.clone(),
+    };
     let branch = str_field(&body, &["branch"]);
     let label = str_field(&body, &["label"]).map(str::to_string);
     match ws
         .ops
         .workspace()
-        .create_worktree(&repo_root, branch, label)
+        .create_worktree_confined(&repo_root, &canon_ws_dir, branch, label)
     {
         Ok(wt) => created_json(wt),
+        Err(ServerOpsError::Workspace(
+            fabushi_harness::workspace::WorkspaceError::PathEscape { .. },
+        )) => crate::routes::err_resp(
+            StatusCode::FORBIDDEN,
+            "workspace_path_escape",
+            "Resolved git repository escapes the caller's isolated workspace root",
+        ),
         Err(e) => ops_err(e),
     }
 }
@@ -1197,7 +1379,7 @@ async fn worktrees_delete(
     match ws.ops.workspace().delete_worktree(&id) {
         Ok(true) => ok_json(json!({ "deleted": true, "id": id })),
         Ok(false) => {
-            let owner_id = format!("user_{}", auth.user_id.0);
+            let owner_id = auth.user_id.0.to_string();
             let removed = state
                 .opencode_runtime
                 .worktrees

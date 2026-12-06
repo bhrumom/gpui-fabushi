@@ -1574,7 +1574,7 @@ pub fn parse_miniapp_uri(raw: &str) -> Option<(String, String, Option<String>)> 
 /// rejecting wrapper URIs (`gpui-miniapp://`, `tg://`, `t.me/`) and unsafe schemes (`javascript:`, `data:`, `file:`, `//`).
 pub fn sanitize_webapp_custom_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) || trimmed.contains('\\') {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -1690,4 +1690,31 @@ pub struct MiniAppTakeoverEvent {
     pub user_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_snapshot: Option<serde_json::Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_webapp_custom_url_blocks_origin_escape_and_control_chars() {
+        assert_eq!(sanitize_webapp_custom_url("/\\evil.com/phish"), None);
+        assert_eq!(sanitize_webapp_custom_url("/\\\\evil.com/phish"), None);
+        assert_eq!(sanitize_webapp_custom_url("/safe/path\\..\\evil"), None);
+        assert_eq!(sanitize_webapp_custom_url("https://\\evil.com"), None);
+        assert_eq!(sanitize_webapp_custom_url("http://\\evil.com"), None);
+        assert_eq!(sanitize_webapp_custom_url("https://good.com\\@evil.com"), None);
+        assert_eq!(sanitize_webapp_custom_url("http://good.com\\@evil.com"), None);
+        assert_eq!(sanitize_webapp_custom_url("/path\r\nInjected"), None);
+        assert_eq!(sanitize_webapp_custom_url("/path\0nul"), None);
+        assert_eq!(sanitize_webapp_custom_url("//evil.com/phish"), None);
+        assert_eq!(
+            sanitize_webapp_custom_url("/miniapps/demo/page?tab=1"),
+            Some("/miniapps/demo/page?tab=1".to_string())
+        );
+        assert_eq!(
+            sanitize_webapp_custom_url("https://connect.ombhrum.com/app/home"),
+            Some("https://connect.ombhrum.com/app/home".to_string())
+        );
+    }
 }

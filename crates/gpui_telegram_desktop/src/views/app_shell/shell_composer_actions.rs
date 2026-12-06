@@ -757,6 +757,7 @@ impl AppShell {
                 let should_clear_server_draft = weak
                     .read_with(app, |s, _| {
                         fence.is_valid(s)
+                            && !s.is_e2ee_chat(chat_id)
                             && send_draft_gen
                                 .is_some_and(|g| s.session_sync.is_current_draft_op_gen(chat_id, g))
                             && s.session_sync
@@ -817,8 +818,7 @@ impl AppShell {
                                 .update(cx, |sb, _| sb.set_draft(chat_id, String::new()));
                         } else if cleared_server_draft
                             && !s.session_sync.has_unmodified_in_flight_send_draft(chat_id)
-                            && !s.e2ee_state.is_secret_chat(chat_id)
-                            && !s.e2ee_state.is_encrypted_group(chat_id)
+                            && !s.is_e2ee_chat(chat_id)
                         {
                             s.session_sync.last_saved_draft_by_chat.remove(&chat_id);
                             let cur_text = s
@@ -896,8 +896,7 @@ impl AppShell {
                                 sb.set_draft(chat_id, trimmed.clone());
                                 sb_cx.notify();
                             });
-                            let is_e2ee_chat = s.e2ee_state.is_secret_chat(chat_id)
-                                || s.e2ee_state.is_encrypted_group(chat_id);
+                            let is_e2ee_chat = s.is_e2ee_chat(chat_id);
                             if !is_e2ee_chat {
                                 s.client.local_store.set_draft(
                                     gpui_telegram_core::types::ChatId(chat_id as i64),
@@ -951,7 +950,14 @@ impl AppShell {
                                             if !retry_fence.is_valid(shell) {
                                                 return;
                                             }
-                                            if ok
+                                            if shell.is_e2ee_chat(chat_id) {
+                                                shell.client.local_store.set_draft(
+                                                    gpui_telegram_core::types::ChatId(
+                                                        chat_id as i64,
+                                                    ),
+                                                    None,
+                                                );
+                                            } else if ok
                                                 && shell
                                                     .session_sync
                                                     .is_current_draft_op_gen(chat_id, retry_gen)
@@ -1044,19 +1050,12 @@ impl AppShell {
         ) else {
             return;
         };
-        if self.e2ee_state.is_secret_chat(chat_id) || self.e2ee_state.is_encrypted_group(chat_id) {
-            let lang = self.active_lang_id();
-            self.show_chat_toast(
-                chat_id,
-                tr_str(
-                    lang,
-                    "端到端加密聊天暂不支持发送未加密附件",
-                    "Unencrypted attachments are disabled in E2EE Secret Chats",
-                )
-                .to_string(),
-                3000,
-                cx,
-            );
+        if self.block_if_e2ee_plaintext_unsupported(
+            chat_id,
+            "端到端加密聊天暂不支持发送未加密附件",
+            "Unencrypted attachments are disabled in E2EE Secret Chats",
+            cx,
+        ) {
             return;
         }
         let Some(fence) = self.capture_client_fence() else {
@@ -1655,55 +1654,76 @@ impl AppShell {
             self.send_rich_text_options(text, false, Some(sched_ms), cx);
         }
         if let Some(text) = open_schedule_modal {
-            self.open_modal_dialog(
-                tr_str(lang, "定时发送消息", "Schedule Message"),
-                ModalDialogKind::ScheduleMessage {
-                    text,
-                    editing_scheduled_id: None,
-                },
-                440.0,
-                420.0,
-                cx,
-            );
+            if !active_chat.is_some_and(|cid| {
+                self.block_if_e2ee_plaintext_unsupported(
+                    cid,
+                    "端到端加密聊天暂不支持未加密定时消息弹窗",
+                    "Unencrypted scheduled message dialog is disabled in E2EE chats",
+                    cx,
+                )
+            }) {
+                self.open_modal_dialog(
+                    tr_str(lang, "定时发送消息", "Schedule Message"),
+                    ModalDialogKind::ScheduleMessage {
+                        text,
+                        editing_scheduled_id: None,
+                    },
+                    440.0,
+                    420.0,
+                    cx,
+                );
+            }
         }
         if let Some((mid, new_text)) = edit_commit {
             if let Some(cid) = active_chat {
-                let (wire_text, proto_entities) =
-                    crate::views::stage::entities::parse_composer_markup_to_entities(&new_text);
-                let rich_entities: Vec<_> = proto_entities
-                    .iter()
-                    .map(crate::views::stage::entities::proto_entity_to_rich)
-                    .collect();
-                self.stage.update(cx, |st, _| {
-                    st.edit_message_text(mid, wire_text.clone());
-                    st.message_meta.entry(mid).or_default().entities = rich_entities;
-                });
-                if let Some(fence) = self.capture_client_fence() {
-                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                        if !fence.preflight_ui(&weak, app).await {
-                            return;
-                        }
-                        let task_client = fence.client.clone();
-                        let exp_tok = fence.token.clone();
-                        let exp_epoch = fence.client_epoch;
-                        let _ = fence
-                            .client
-                            .runtime()
-                            .spawn(async move {
-                                let _ = task_client
-                                    .edit_message_with_token(
-                                        &exp_tok,
-                                        exp_epoch,
-                                        cid as i64,
-                                        mid as i64,
-                                        wire_text,
-                                        proto_entities,
-                                    )
-                                    .await;
-                            })
-                            .await;
-                    })
-                    .detach();
+                if self.block_if_e2ee_plaintext_unsupported(
+                    cid,
+                    "端到端加密聊天暂不支持编辑消息",
+                    "Message editing is disabled in E2EE chats",
+                    cx,
+                ) {
+                    self.composer.update(cx, |c, ccx| {
+                        c.cancel_reply_or_edit();
+                        ccx.notify();
+                    });
+                } else {
+                    let (wire_text, proto_entities) =
+                        crate::views::stage::entities::parse_composer_markup_to_entities(&new_text);
+                    let rich_entities: Vec<_> = proto_entities
+                        .iter()
+                        .map(crate::views::stage::entities::proto_entity_to_rich)
+                        .collect();
+                    self.stage.update(cx, |st, _| {
+                        st.edit_message_text(mid, wire_text.clone());
+                        st.message_meta.entry(mid).or_default().entities = rich_entities;
+                    });
+                    if let Some(fence) = self.capture_client_fence() {
+                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                            if !fence.preflight_ui(&weak, app).await {
+                                return;
+                            }
+                            let task_client = fence.client.clone();
+                            let exp_tok = fence.token.clone();
+                            let exp_epoch = fence.client_epoch;
+                            let _ = fence
+                                .client
+                                .runtime()
+                                .spawn(async move {
+                                    let _ = task_client
+                                        .edit_message_with_token(
+                                            &exp_tok,
+                                            exp_epoch,
+                                            cid as i64,
+                                            mid as i64,
+                                            wire_text,
+                                            proto_entities,
+                                        )
+                                        .await;
+                                })
+                                .await;
+                        })
+                        .detach();
+                    }
                 }
             }
         }
@@ -1714,89 +1734,108 @@ impl AppShell {
             self.append_non_composer_outgoing_text(emoji, cx);
         }
         if let Some(st_payload) = sticker_typed {
-            if let (Some(cid), Some(fence)) = (active_chat, self.capture_client_fence()) {
-                let content =
-                    ProtoMessageContent::Sticker(gpui_telegram_proto::message::StickerItem {
-                        file_id: st_payload.file_id.clone(),
-                        emoji: Some(st_payload.emoji.clone()),
-                        set_name: st_payload.set_name.clone(),
-                        width: st_payload.width,
-                        height: st_payload.height,
-                        is_animated: st_payload.is_animated,
-                        is_video: st_payload.is_video,
-                        mime_type: Some(st_payload.mime_type.clone()),
-                        thumbnail: None,
-                        size_bytes: 0,
-                    });
-                let preview = format!("{} Sticker", st_payload.emoji);
-                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                    if !fence.preflight_ui(&weak, app).await {
-                        return;
-                    }
-                    let send_client = fence.client.clone();
-                    let tok = fence.token.clone();
-                    let ep = fence.client_epoch;
-                    let _ = fence
-                        .client
-                        .runtime()
-                        .spawn(async move {
-                            let req = RichSendMessageRequest {
-                                chat_id: cid as i64,
-                                text: Some(preview),
-                                content: Some(content),
-                                client_nonce: Some(send_client.next_client_nonce()),
-                                ..Default::default()
-                            };
-                            let _ = send_client
-                                .send_message_durable_with_token(&tok, ep, req)
-                                .await;
-                        })
-                        .await;
-                    let _ = weak.update(app, |s, cx| {
-                        if fence.is_valid(s) && s.stage.read(cx).active_chat_id == Some(cid) {
-                            s.load_historical_messages(cid, cx);
+            if let Some(cid) = active_chat {
+                if self.block_if_e2ee_plaintext_unsupported(
+                    cid,
+                    "端到端加密聊天暂不支持发送未加密贴纸、骰子或动图",
+                    "Unencrypted stickers, dice, and GIFs are disabled in E2EE chats",
+                    cx,
+                ) {
+                    // Blocked in E2EE chats.
+                } else if let Some(fence) = self.capture_client_fence() {
+                    let content =
+                        ProtoMessageContent::Sticker(gpui_telegram_proto::message::StickerItem {
+                            file_id: st_payload.file_id.clone(),
+                            emoji: Some(st_payload.emoji.clone()),
+                            set_name: st_payload.set_name.clone(),
+                            width: st_payload.width,
+                            height: st_payload.height,
+                            is_animated: st_payload.is_animated,
+                            is_video: st_payload.is_video,
+                            mime_type: Some(st_payload.mime_type.clone()),
+                            thumbnail: None,
+                            size_bytes: 0,
+                        });
+                    let preview = format!("{} Sticker", st_payload.emoji);
+                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                        if !fence.preflight_ui(&weak, app).await {
+                            return;
                         }
-                    });
-                })
-                .detach();
+                        let send_client = fence.client.clone();
+                        let tok = fence.token.clone();
+                        let ep = fence.client_epoch;
+                        let _ = fence
+                            .client
+                            .runtime()
+                            .spawn(async move {
+                                let req = RichSendMessageRequest {
+                                    chat_id: cid as i64,
+                                    text: Some(preview),
+                                    content: Some(content),
+                                    client_nonce: Some(send_client.next_client_nonce()),
+                                    ..Default::default()
+                                };
+                                let _ = send_client
+                                    .send_message_durable_with_token(&tok, ep, req)
+                                    .await;
+                            })
+                            .await;
+                        let _ = weak.update(app, |s, cx| {
+                            if fence.is_valid(s) && s.stage.read(cx).active_chat_id == Some(cid) {
+                                s.load_historical_messages(cid, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
             }
         }
         if let Some(d) = dice {
-            if let (Some(cid), Some(fence)) = (active_chat, self.capture_client_fence()) {
-                let content = ProtoMessageContent::Dice(gpui_telegram_proto::message::DiceItem {
-                    emoji: d.clone(),
-                    value: 0,
-                });
-                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                    if !fence.preflight_ui(&weak, app).await {
-                        return;
-                    }
-                    let send_client = fence.client.clone();
-                    let tok = fence.token.clone();
-                    let ep = fence.client_epoch;
-                    let _ = fence
-                        .client
-                        .runtime()
-                        .spawn(async move {
-                            let req = RichSendMessageRequest {
-                                chat_id: cid as i64,
-                                text: Some(d),
-                                content: Some(content),
-                                client_nonce: Some(send_client.next_client_nonce()),
-                                ..Default::default()
-                            };
-                            let _ = send_client
-                                .send_message_durable_with_token(&tok, ep, req)
-                                .await;
-                        })
-                        .await;
-                    let _ = weak.update(app, |s, cx| {
-                        if fence.is_valid(s) && s.stage.read(cx).active_chat_id == Some(cid) {
-                            s.load_historical_messages(cid, cx);
+            if let Some(cid) = active_chat {
+                if self.block_if_e2ee_plaintext_unsupported(
+                    cid,
+                    "端到端加密聊天暂不支持发送未加密贴纸、骰子或动图",
+                    "Unencrypted stickers, dice, and GIFs are disabled in E2EE chats",
+                    cx,
+                ) {
+                    // Blocked in E2EE chats.
+                } else if let Some(fence) = self.capture_client_fence() {
+                    let content =
+                        ProtoMessageContent::Dice(gpui_telegram_proto::message::DiceItem {
+                            emoji: d.clone(),
+                            value: 0,
+                        });
+                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                        if !fence.preflight_ui(&weak, app).await {
+                            return;
                         }
-                    });
-                })
-                .detach();
+                        let send_client = fence.client.clone();
+                        let tok = fence.token.clone();
+                        let ep = fence.client_epoch;
+                        let _ = fence
+                            .client
+                            .runtime()
+                            .spawn(async move {
+                                let req = RichSendMessageRequest {
+                                    chat_id: cid as i64,
+                                    text: Some(d),
+                                    content: Some(content),
+                                    client_nonce: Some(send_client.next_client_nonce()),
+                                    ..Default::default()
+                                };
+                                let _ = send_client
+                                    .send_message_durable_with_token(&tok, ep, req)
+                                    .await;
+                            })
+                            .await;
+                        let _ = weak.update(app, |s, cx| {
+                            if fence.is_valid(s) && s.stage.read(cx).active_chat_id == Some(cid) {
+                                s.load_historical_messages(cid, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
             }
         }
         let resolved_gif = gif_typed.or_else(|| {
@@ -1813,50 +1852,60 @@ impl AppShell {
             )
         });
         if let Some(gf) = resolved_gif {
-            if let (Some(cid), Some(fence)) = (active_chat, self.capture_client_fence()) {
-                let content =
-                    ProtoMessageContent::Animation(gpui_telegram_proto::message::AnimationItem {
-                        file_id: gf.file_id.clone(),
-                        file_name: None,
-                        mime_type: gf.mime_type.clone(),
-                        width: gf.width,
-                        height: gf.height,
-                        duration_seconds: gf.duration_secs,
-                        size_bytes: 0,
-                        thumbnail: None,
-                        caption: gf.title.clone(),
-                    });
-                let preview = gf.title.clone().unwrap_or_else(|| "GIF".to_string());
-                cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                    if !fence.preflight_ui(&weak, app).await {
-                        return;
-                    }
-                    let send_client = fence.client.clone();
-                    let tok = fence.token.clone();
-                    let ep = fence.client_epoch;
-                    let _ = fence
-                        .client
-                        .runtime()
-                        .spawn(async move {
-                            let req = RichSendMessageRequest {
-                                chat_id: cid as i64,
-                                text: Some(preview),
-                                content: Some(content),
-                                client_nonce: Some(send_client.next_client_nonce()),
-                                ..Default::default()
-                            };
-                            let _ = send_client
-                                .send_message_durable_with_token(&tok, ep, req)
-                                .await;
-                        })
-                        .await;
-                    let _ = weak.update(app, |s, cx| {
-                        if fence.is_valid(s) && s.stage.read(cx).active_chat_id == Some(cid) {
-                            s.load_historical_messages(cid, cx);
+            if let Some(cid) = active_chat {
+                if self.block_if_e2ee_plaintext_unsupported(
+                    cid,
+                    "端到端加密聊天暂不支持发送未加密贴纸、骰子或动图",
+                    "Unencrypted stickers, dice, and GIFs are disabled in E2EE chats",
+                    cx,
+                ) {
+                    // Blocked in E2EE chats.
+                } else if let Some(fence) = self.capture_client_fence() {
+                    let content = ProtoMessageContent::Animation(
+                        gpui_telegram_proto::message::AnimationItem {
+                            file_id: gf.file_id.clone(),
+                            file_name: None,
+                            mime_type: gf.mime_type.clone(),
+                            width: gf.width,
+                            height: gf.height,
+                            duration_seconds: gf.duration_secs,
+                            size_bytes: 0,
+                            thumbnail: None,
+                            caption: gf.title.clone(),
+                        },
+                    );
+                    let preview = gf.title.clone().unwrap_or_else(|| "GIF".to_string());
+                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                        if !fence.preflight_ui(&weak, app).await {
+                            return;
                         }
-                    });
-                })
-                .detach();
+                        let send_client = fence.client.clone();
+                        let tok = fence.token.clone();
+                        let ep = fence.client_epoch;
+                        let _ = fence
+                            .client
+                            .runtime()
+                            .spawn(async move {
+                                let req = RichSendMessageRequest {
+                                    chat_id: cid as i64,
+                                    text: Some(preview),
+                                    content: Some(content),
+                                    client_nonce: Some(send_client.next_client_nonce()),
+                                    ..Default::default()
+                                };
+                                let _ = send_client
+                                    .send_message_durable_with_token(&tok, ep, req)
+                                    .await;
+                            })
+                            .await;
+                        let _ = weak.update(app, |s, cx| {
+                            if fence.is_valid(s) && s.stage.read(cx).active_chat_id == Some(cid) {
+                                s.load_historical_messages(cid, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
             }
         }
         if let Some(query_opt) = refresh_stickers {
@@ -1976,41 +2025,77 @@ impl AppShell {
             );
         }
         if open_poll {
-            self.open_modal_dialog(
-                tr_str(lang, "创建投票", "Create Poll"),
-                ModalDialogKind::CreatePoll,
-                440.0,
-                540.0,
-                cx,
-            );
+            if !active_chat.is_some_and(|cid| {
+                self.block_if_e2ee_plaintext_unsupported(
+                    cid,
+                    "端到端加密聊天暂不支持创建未加密投票",
+                    "Unencrypted polls are disabled in E2EE chats",
+                    cx,
+                )
+            }) {
+                self.open_modal_dialog(
+                    tr_str(lang, "创建投票", "Create Poll"),
+                    ModalDialogKind::CreatePoll,
+                    440.0,
+                    540.0,
+                    cx,
+                );
+            }
         }
         if open_todo {
-            self.open_modal_dialog(
-                tr_str(lang, "创建任务清单", "Create Checklist"),
-                ModalDialogKind::CreateTodo,
-                440.0,
-                460.0,
-                cx,
-            );
+            if !active_chat.is_some_and(|cid| {
+                self.block_if_e2ee_plaintext_unsupported(
+                    cid,
+                    "端到端加密聊天暂不支持创建未加密任务清单",
+                    "Unencrypted checklists are disabled in E2EE chats",
+                    cx,
+                )
+            }) {
+                self.open_modal_dialog(
+                    tr_str(lang, "创建任务清单", "Create Checklist"),
+                    ModalDialogKind::CreateTodo,
+                    440.0,
+                    460.0,
+                    cx,
+                );
+            }
         }
         if open_loc {
-            self.open_modal_dialog(
-                tr_str(lang, "发送位置", "Send Location"),
-                ModalDialogKind::SendLocation,
-                420.0,
-                420.0,
-                cx,
-            );
+            if !active_chat.is_some_and(|cid| {
+                self.block_if_e2ee_plaintext_unsupported(
+                    cid,
+                    "端到端加密聊天暂不支持发送未加密位置",
+                    "Unencrypted location sharing is disabled in E2EE chats",
+                    cx,
+                )
+            }) {
+                self.open_modal_dialog(
+                    tr_str(lang, "发送位置", "Send Location"),
+                    ModalDialogKind::SendLocation,
+                    420.0,
+                    420.0,
+                    cx,
+                );
+            }
         }
         if open_contact {
-            self.refresh_contacts(cx);
-            self.open_modal_dialog(
-                tr_str(lang, "分享联系人", "Share Contact"),
-                ModalDialogKind::ShareContact,
-                420.0,
-                440.0,
-                cx,
-            );
+            if !active_chat.is_some_and(|cid| {
+                self.block_if_e2ee_plaintext_unsupported(
+                    cid,
+                    "端到端加密聊天暂不支持分享未加密联系人",
+                    "Unencrypted contact sharing is disabled in E2EE chats",
+                    cx,
+                )
+            }) {
+                self.refresh_contacts(cx);
+                self.open_modal_dialog(
+                    tr_str(lang, "分享联系人", "Share Contact"),
+                    ModalDialogKind::ShareContact,
+                    420.0,
+                    440.0,
+                    cx,
+                );
+            }
         }
 
         let (

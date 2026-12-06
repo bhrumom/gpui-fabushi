@@ -43,11 +43,24 @@ class TestFabushiCommunityAndAtproto(unittest.TestCase):
         self.assertEqual(st_feed, 200, f"GET /api/v1/community/feed failed: {st_feed} {feed}")
 
         tag = f"fabushi_{secrets.token_hex(3)}"
+        st_comm, created_comm, _ = self.harness.http.json(
+            "POST",
+            "/api/v1/community/communities",
+            {
+                "slug": tag,
+                "name": f"Fabushi E2E {tag}",
+                "description": "Unified community verification smoke community",
+                "category": "tech",
+            },
+            token=self.token,
+        )
+        self.assertIn(st_comm, (200, 201), f"POST /api/v1/community/communities failed: {st_comm} {created_comm}")
+
         st_post, created, _ = self.harness.http.json(
             "POST",
             "/api/v1/community/posts",
             {
-                "community_slug": "general",
+                "community_slug": tag,
                 "title": f"Fabushi E2E Smoke {tag}",
                 "body": f"Unified community verification payload {tag}",
                 "tags": ["fabushi", "e2e"],
@@ -56,22 +69,22 @@ class TestFabushiCommunityAndAtproto(unittest.TestCase):
         )
         self.assertIn(st_post, (200, 201), f"POST /api/v1/community/posts failed: {st_post} {created}")
         post_id = created.get("post_id") or created.get("id") or (created.get("post") or {}).get("post_id")
-        if post_id:
-            st_like, _, _ = self.harness.http.json(
-                "POST", f"/api/v1/community/posts/{post_id}/like", {"liked": True}, token=self.token
-            )
-            self.assertIn(st_like, (200, 201), f"like post failed: {st_like}")
-            st_bm, _, _ = self.harness.http.json(
-                "POST", f"/api/v1/community/posts/{post_id}/bookmark", {"bookmarked": True}, token=self.token
-            )
-            self.assertIn(st_bm, (200, 201), f"bookmark post failed: {st_bm}")
-            st_cmt, _, _ = self.harness.http.json(
-                "POST",
-                "/api/v1/community/comments",
-                {"post_id": post_id, "body": f"Reply on {tag}"},
-                token=self.token,
-            )
-            self.assertIn(st_cmt, (200, 201), f"comment post failed: {st_cmt}")
+        self.assertTrue(post_id, f"missing post_id in created post: {created}")
+        st_like, _, _ = self.harness.http.json(
+            "POST", f"/api/v1/community/posts/{post_id}/like", {}, token=self.token
+        )
+        self.assertIn(st_like, (200, 201), f"like post failed: {st_like}")
+        st_bm, _, _ = self.harness.http.json(
+            "POST", f"/api/v1/community/posts/{post_id}/bookmark", {"folder": "default"}, token=self.token
+        )
+        self.assertIn(st_bm, (200, 201), f"bookmark post failed: {st_bm}")
+        st_cmt, _, _ = self.harness.http.json(
+            "POST",
+            f"/api/v1/community/posts/{post_id}/comments",
+            {"body": f"Reply on {tag}"},
+            token=self.token,
+        )
+        self.assertIn(st_cmt, (200, 201), f"comment post failed: {st_cmt}")
 
     def test_atproto_xrpc_health_and_search(self) -> None:
         st_h, _, _ = self.harness.http.request("GET", "/xrpc/_health")

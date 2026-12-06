@@ -59,19 +59,24 @@ class TestFabushiBillingAndSubscriptions(unittest.TestCase):
             "/api/v1/billing/budgets",
             {
                 "name": "Fabushi E2E Monthly Cap",
-                "limit_micros": 10_000_000,
-                "period": "monthly",
-                "hard_stop": False,
+                "audience_type": "workspace",
+                "monthly_limit_micros": 10_000_000,
+                "enabled": True,
             },
             token=self.token,
         )
         self.assertIn(st_c, (200, 201), f"POST /api/v1/billing/budgets failed: {st_c} {created}")
-        budget_id = created.get("id") or (created.get("budget") or {}).get("id")
-        if budget_id:
-            st_d, _, _ = self.harness.http.request(
-                "DELETE", f"/api/v1/billing/budgets/{budget_id}", token=self.token
-            )
-            self.assertIn(st_d, (200, 204), f"DELETE budget {budget_id} failed: {st_d}")
+        budget_id = (
+            created.get("policy_id")
+            or created.get("id")
+            or (created.get("budget") or {}).get("policy_id")
+            or (created.get("budget") or {}).get("id")
+        )
+        self.assertTrue(budget_id, f"missing policy_id/id in created budget: {created}")
+        st_d, _, _ = self.harness.http.request(
+            "DELETE", f"/api/v1/billing/budgets/{budget_id}", token=self.token
+        )
+        self.assertIn(st_d, (200, 204), f"DELETE budget {budget_id} failed: {st_d}")
 
     def test_billing_unauthenticated_and_forged_webhooks_rejected(self) -> None:
         st_unauth, _, _ = self.harness.http.request("GET", "/api/v1/billing/summary")

@@ -1079,12 +1079,19 @@ impl AppShell {
         self.overlays.last_sidebar_selection_revision = self.sidebar.read(cx).selection_revision;
 
         if let Some(cid) = restored_chat_id {
-            let cached_draft = self
-                .client
-                .local_store
-                .get_draft(ChatId(cid as i64))
-                .map(|d| d.text)
-                .unwrap_or_default();
+            let cached_draft = if self.is_e2ee_chat(cid)
+                || crate::views::app_shell::ShellE2eeState::is_e2ee_chat_in_local_store(
+                    &self.client.local_store,
+                    cid,
+                ) {
+                String::new()
+            } else {
+                self.client
+                    .local_store
+                    .get_draft(ChatId(cid as i64))
+                    .map(|d| d.text)
+                    .unwrap_or_default()
+            };
             if !cached_draft.is_empty() {
                 self.session_sync
                     .last_draft_text_by_chat
@@ -4220,10 +4227,14 @@ impl AppShell {
             .get(&chat_id)
             .cloned()
             .or_else(|| {
-                self.client
-                    .local_store
-                    .get_draft(ChatId(chat_id as i64))
-                    .map(|d| d.text)
+                if self.is_e2ee_chat(chat_id) {
+                    None
+                } else {
+                    self.client
+                        .local_store
+                        .get_draft(ChatId(chat_id as i64))
+                        .map(|d| d.text)
+                }
             })
             .unwrap_or_default();
         let cached_send_as_list = self
@@ -4276,10 +4287,14 @@ impl AppShell {
                 .get(&cid)
                 .cloned()
                 .or_else(|| {
-                    self.client
-                        .local_store
-                        .get_draft(ChatId(cid as i64))
-                        .map(|d| d.text)
+                    if self.is_e2ee_chat(cid) {
+                        None
+                    } else {
+                        self.client
+                            .local_store
+                            .get_draft(ChatId(cid as i64))
+                            .map(|d| d.text)
+                    }
                 })
                 .unwrap_or_default()
         });

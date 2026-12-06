@@ -2932,6 +2932,15 @@ fn handle_edit_message_text(
             "Bad Request: message can't be edited",
         );
     }
+    let existing_is_encrypted = serde_json::from_str::<MessageContent>(&existing.content_json)
+        .is_ok_and(|c| matches!(c, MessageContent::Encrypted(_)));
+    if existing_is_encrypted || state.db.get_secret_chat(cid).ok().flatten().is_some() {
+        return bot_err(
+            StatusCode::FORBIDDEN,
+            403,
+            "Forbidden: cannot overwrite encrypted or secret chat message with plaintext",
+        );
+    }
 
     let entities = parse_message_entities_from_params(params, text_raw);
     let mut pts_update = match state.message_pipeline.edit_message(

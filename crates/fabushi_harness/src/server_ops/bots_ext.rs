@@ -5,6 +5,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::mcp::{
@@ -50,12 +51,13 @@ impl FabushiBotsOps {
                 ),
             ));
         }
-        if raw_secret.trim().is_empty() {
+        let clean_secret = raw_secret.trim();
+        if clean_secret.is_empty() {
             return Err(ServerOpsError::InvalidArgument(
                 "webhook creation failed: `raw_secret` cannot be empty. Fix: provide a non-empty signing secret or omit `secret` on HTTP creation to auto-generate one".into(),
             ));
         }
-        let secret_sha256 = hex::encode(Sha256::digest(raw_secret.as_bytes()));
+        let secret_sha256 = hex::encode(Sha256::digest(clean_secret.as_bytes()));
         let rec = WebhookRecord {
             id: format!("wh_{}", Uuid::new_v4().simple()),
             bot_id: clean_bot_id.to_string(),
@@ -81,12 +83,33 @@ impl FabushiBotsOps {
     pub fn ingest_webhook(
         &self,
         hook_id: &str,
+        provided_secret: Option<&str>,
         event: String,
         payload: Value,
     ) -> Result<WebhookCallRecord, ServerOpsError> {
         let rec: WebhookRecord = self
             .load_json(&format!("ops:webhook:{hook_id}"))?
             .ok_or_else(|| ServerOpsError::NotFound(format!("webhook `{hook_id}`")))?;
+        let expected = hex::decode(rec.secret_sha256.trim()).map_err(|_| {
+            ServerOpsError::Unauthorized(
+                "webhook signing secret is not configured; ingest rejected".into(),
+            )
+        })?;
+        if expected.len() != 32 {
+            return Err(ServerOpsError::Unauthorized(
+                "webhook signing secret is not configured; ingest rejected".into(),
+            ));
+        }
+        let secret = provided_secret
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ServerOpsError::Unauthorized("missing webhook signing secret".into()))?;
+        let presented = Sha256::digest(secret.as_bytes());
+        if !bool::from(expected.as_slice().ct_eq(presented.as_slice())) {
+            return Err(ServerOpsError::Unauthorized(
+                "invalid webhook signing secret".into(),
+            ));
+        }
         if !rec.enabled {
             return Err(ServerOpsError::PermissionDenied(format!(
                 "webhook `{hook_id}` is disabled. Fix: re-enable the webhook before ingesting events"

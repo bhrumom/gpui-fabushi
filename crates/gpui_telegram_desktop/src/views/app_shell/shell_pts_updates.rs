@@ -1461,7 +1461,7 @@ impl AppShell {
                             d.reply_to_msg_id.is_some() || d.text == *streaming_txt
                         })
                 });
-                if !is_bot_streaming_draft {
+                if !is_bot_streaming_draft && !self.is_e2ee_chat(target_u64) {
                     let text = draft.map(|d| d.text).unwrap_or_default();
                     if target_u64 > 0 {
                         self.session_sync

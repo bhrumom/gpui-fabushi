@@ -1223,22 +1223,39 @@ impl AppShell {
                     } else {
                         format!("{base}/{path}")
                     };
-                    cx.write_to_clipboard(ClipboardItem::new_string(full_url.clone()));
-                    #[cfg(target_os = "macos")]
-                    let _ = std::process::Command::new("open").arg(&full_url).spawn();
-                    #[cfg(target_os = "linux")]
-                    let _ = std::process::Command::new("xdg-open")
-                        .arg(&full_url)
-                        .spawn();
-                    self.show_toast(
-                        format!(
-                            "{}: {}",
-                            tr_str(&lang, "已在浏览器打开/复制链接", "Opened / Copied URL"),
-                            full_url
-                        ),
-                        2600,
-                        cx,
-                    );
+                    match crate::views::app_shell::provider_reauth::validate_external_browser_url(
+                        &full_url,
+                    ) {
+                        Ok(validated) => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(validated.clone()));
+                            let _ = crate::views::app_shell::provider_reauth::open_external_url_in_system_browser(&validated);
+                            self.show_toast(
+                                format!(
+                                    "{}: {}",
+                                    tr_str(
+                                        &lang,
+                                        "已在浏览器打开/复制链接",
+                                        "Opened / Copied URL"
+                                    ),
+                                    validated
+                                ),
+                                2600,
+                                cx,
+                            );
+                        }
+                        Err(_) => {
+                            self.show_toast(
+                                tr_str(
+                                    &lang,
+                                    "已拦截不安全的外部链接",
+                                    "Blocked unsafe external URL",
+                                )
+                                .to_string(),
+                                2600,
+                                cx,
+                            );
+                        }
+                    }
                 }
                 BotWebViewPendingAction::UninstallApp {
                     bot_username,

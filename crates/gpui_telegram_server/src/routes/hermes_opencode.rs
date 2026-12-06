@@ -298,6 +298,13 @@ fn confine_user_workspace_path(
         let mut ancestor = candidate.as_path();
         let mut tail = Vec::new();
         while !ancestor.exists() {
+            if std::fs::symlink_metadata(ancestor).is_ok() {
+                return Err(err_resp(
+                    StatusCode::FORBIDDEN,
+                    "workspace_path_escape",
+                    "Symlink targets outside the caller's isolated workspace root are forbidden",
+                ));
+            }
             let Some(name) = ancestor.file_name() else {
                 return Err(err_resp(
                     StatusCode::FORBIDDEN,
@@ -440,7 +447,14 @@ fn map_goal_err(err: GoalError) -> Response {
 
 fn map_worktree_err(err: WorktreeError) -> Response {
     match err {
-        WorktreeError::InvalidRepo(_) | WorktreeError::InvalidBranch(_) => err_resp(
+        WorktreeError::PathEscape(_) => err_resp(
+            StatusCode::FORBIDDEN,
+            "workspace_path_escape",
+            &err.to_string(),
+        ),
+        WorktreeError::InvalidRepo(_)
+        | WorktreeError::InvalidBranch(_)
+        | WorktreeError::InvalidBaseRef(_) => err_resp(
             StatusCode::BAD_REQUEST,
             "invalid_worktree_request",
             &err.to_string(),
@@ -1130,6 +1144,10 @@ pub async fn worktrees_create_post(
             "repo_path or directory is required",
         );
     };
+    let canon_user_root = match confine_user_workspace_path(&state, auth.user_id, ".") {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let confined_repo = match confine_user_workspace_path(&state, auth.user_id, repo_str) {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -1138,9 +1156,10 @@ pub async fn worktrees_create_post(
     let base_ref = body.get("base_ref").and_then(Value::as_str);
     let owner_id = auth.user_id.0.to_string();
 
-    match state.opencode_runtime.worktrees.create_worktree(
+    match state.opencode_runtime.worktrees.create_worktree_confined(
         &owner_id,
         &confined_repo,
+        &canon_user_root,
         branch,
         base_ref,
     ) {
@@ -1171,6 +1190,10 @@ pub async fn worktrees_list_get(
     Query(q): Query<WorktreeListQuery>,
 ) -> Response {
     let owner_id = auth.user_id.0.to_string();
+    let canon_user_root = match confine_user_workspace_path(&state, auth.user_id, ".") {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let repo_filter = match q
         .repo_path
         .as_deref()
@@ -1186,9 +1209,10 @@ pub async fn worktrees_list_get(
     };
     let branch_query = q.branch.as_deref().or(q.q.as_deref());
 
-    let items = state.opencode_runtime.worktrees.list_worktrees(
+    let items = state.opencode_runtime.worktrees.list_worktrees_confined(
         &owner_id,
         repo_filter.as_deref(),
+        &canon_user_root,
         branch_query,
     );
     let branches = repo_filter
@@ -1197,7 +1221,7 @@ pub async fn worktrees_list_get(
             state
                 .opencode_runtime
                 .worktrees
-                .search_branches(repo, branch_query)
+                .search_branches_confined(repo, &canon_user_root, branch_query)
                 .ok()
         })
         .unwrap_or_default();

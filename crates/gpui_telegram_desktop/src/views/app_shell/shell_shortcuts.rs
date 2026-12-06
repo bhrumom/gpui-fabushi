@@ -733,13 +733,27 @@ impl AppShell {
                 true
             }
             "p" => {
-                self.open_modal_dialog(
-                    tr_str(lang, "创建投票", "Create Poll"),
-                    ModalDialogKind::CreatePoll,
-                    420.0,
-                    480.0,
-                    cx,
-                );
+                let active_chat =
+                    crate::views::app_shell::shell_actions::resolve_active_target_chat_id(
+                        self.stage.read(cx).active_chat_id,
+                        self.sidebar.read(cx).active_chat_id,
+                    );
+                if !active_chat.is_some_and(|cid| {
+                    self.block_if_e2ee_plaintext_unsupported(
+                        cid,
+                        "端到端加密聊天暂不支持创建未加密投票",
+                        "Unencrypted polls are disabled in E2EE chats",
+                        cx,
+                    )
+                }) {
+                    self.open_modal_dialog(
+                        tr_str(lang, "创建投票", "Create Poll"),
+                        ModalDialogKind::CreatePoll,
+                        420.0,
+                        480.0,
+                        cx,
+                    );
+                }
                 true
             }
             digit => {

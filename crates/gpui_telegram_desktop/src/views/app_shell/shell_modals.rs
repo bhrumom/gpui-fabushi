@@ -564,44 +564,55 @@ impl AppShell {
                 poll_type,
                 options,
             } => {
-                if let (Some(chat_id), Some(fence)) = (active_chat, self.capture_client_fence()) {
-                    let is_anon =
-                        matches!(poll_type, crate::views::stage::cards::PollType::Anonymous);
-                    let is_quiz = matches!(poll_type, crate::views::stage::cards::PollType::Quiz);
-                    let req = CreatePollHttpRequest {
-                        question,
-                        options: options.into_iter().map(|o| o.text).collect(),
-                        is_anonymous: is_anon,
-                        multiple_choice: false,
-                        is_quiz,
-                        correct_option_id: if is_quiz { Some(0) } else { None },
-                        solution: None,
-                        topic_id: self.active_topic_id_for_chat(chat_id),
-                        client_nonce: Some(client.next_client_nonce()),
-                    };
-                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                        if !fence.preflight_ui(&weak, app).await {
-                            return;
-                        }
-                        let _ = fence
-                            .client
-                            .create_poll_with_token(
-                                &fence.token,
-                                fence.client_epoch,
-                                chat_id as i64,
-                                &req,
-                            )
-                            .await;
-                        let _ = weak.update(app, |s, cx| {
-                            if !fence.is_valid(s) {
+                if let Some(chat_id) = active_chat {
+                    if self.block_if_e2ee_plaintext_unsupported(
+                        chat_id,
+                        "端到端加密聊天暂不支持创建未加密投票",
+                        "Unencrypted polls are disabled in E2EE chats",
+                        cx,
+                    ) {
+                        return;
+                    }
+                    if let Some(fence) = self.capture_client_fence() {
+                        let is_anon =
+                            matches!(poll_type, crate::views::stage::cards::PollType::Anonymous);
+                        let is_quiz =
+                            matches!(poll_type, crate::views::stage::cards::PollType::Quiz);
+                        let req = CreatePollHttpRequest {
+                            question,
+                            options: options.into_iter().map(|o| o.text).collect(),
+                            is_anonymous: is_anon,
+                            multiple_choice: false,
+                            is_quiz,
+                            correct_option_id: if is_quiz { Some(0) } else { None },
+                            solution: None,
+                            topic_id: self.active_topic_id_for_chat(chat_id),
+                            client_nonce: Some(client.next_client_nonce()),
+                        };
+                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                            if !fence.preflight_ui(&weak, app).await {
                                 return;
                             }
-                            if s.stage.read(cx).active_chat_id == Some(chat_id) {
-                                s.load_historical_messages(chat_id, cx);
-                            }
-                        });
-                    })
-                    .detach();
+                            let _ = fence
+                                .client
+                                .create_poll_with_token(
+                                    &fence.token,
+                                    fence.client_epoch,
+                                    chat_id as i64,
+                                    &req,
+                                )
+                                .await;
+                            let _ = weak.update(app, |s, cx| {
+                                if !fence.is_valid(s) {
+                                    return;
+                                }
+                                if s.stage.read(cx).active_chat_id == Some(chat_id) {
+                                    s.load_historical_messages(chat_id, cx);
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                 }
             }
             ModalActionOutcome::ForwardToChat {
@@ -611,6 +622,14 @@ impl AppShell {
                 ..
             } => {
                 let pending_community_share = self.community_pending_share.take();
+                if self.block_if_e2ee_plaintext_unsupported(
+                    target_chat_id,
+                    "端到端加密聊天暂不支持转发或分享未加密消息",
+                    "Unencrypted forwarding and sharing into E2EE chats are disabled",
+                    cx,
+                ) {
+                    return;
+                }
                 let Some(fence) = self.capture_client_fence() else {
                     return;
                 };
@@ -1753,6 +1772,18 @@ impl AppShell {
                 uncompressed_file,
                 caption,
             } => {
+                if active_chat.is_some_and(|chat_id| {
+                    self.block_if_e2ee_plaintext_unsupported(
+                        chat_id,
+                        "端到端加密聊天暂不支持编辑并发送未加密媒体",
+                        "Unencrypted edited media sending is disabled in E2EE chats",
+                        cx,
+                    )
+                }) {
+                    self.overlays.pending_media_editor_source = None;
+                    cx.notify();
+                    return;
+                }
                 let source = self
                     .overlays
                     .pending_media_editor_source
@@ -2157,75 +2188,86 @@ impl AppShell {
                 shuffle_options,
                 poll_type,
             } => {
-                if let (Some(chat_id), Some(fence)) = (active_chat, self.capture_client_fence()) {
-                    let is_quiz = matches!(poll_type, crate::views::stage::cards::PollType::Quiz);
-                    let req = gpui_telegram_client::net::CreatePollExtendedRequest {
-                        question,
-                        options: options.into_iter().map(|o| o.text).collect(),
-                        is_anonymous,
-                        multiple_choice: allows_multiple_answers && !is_quiz,
-                        is_quiz,
-                        correct_option_id: if is_quiz {
-                            correct_option_id.or(Some(0))
-                        } else {
-                            None
-                        },
-                        solution,
-                        solution_entities: Vec::new(),
-                        close_period,
-                        close_date: close_period
-                            .map(|s| chrono::Utc::now().timestamp() + i64::from(s)),
-                        shuffle_options,
-                        revoting_disabled,
-                        open_answers: false,
-                        allow_adding_options: false,
-                        hide_results_until_close,
-                        topic_id: self.active_topic_id_for_chat(chat_id),
-                        client_nonce: Some(client.next_client_nonce()),
-                    };
-                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                        if !fence.preflight_ui(&weak, app).await {
-                            return;
-                        }
-                        let c = fence.client.clone();
-                        let tok = fence.token.clone();
-                        let res = fence
-                            .client
-                            .runtime()
-                            .spawn(async move {
-                                c.http_client
-                                    .create_poll_extended(&tok, chat_id as i64, &req)
-                                    .await
-                            })
-                            .await
-                            .ok()
-                            .and_then(Result::ok);
-                        let _ = weak.update(app, |s, cx| {
-                            if !fence.is_valid(s) {
+                if let Some(chat_id) = active_chat {
+                    if self.block_if_e2ee_plaintext_unsupported(
+                        chat_id,
+                        "端到端加密聊天暂不支持创建未加密投票",
+                        "Unencrypted polls are disabled in E2EE chats",
+                        cx,
+                    ) {
+                        return;
+                    }
+                    if let Some(fence) = self.capture_client_fence() {
+                        let is_quiz =
+                            matches!(poll_type, crate::views::stage::cards::PollType::Quiz);
+                        let req = gpui_telegram_client::net::CreatePollExtendedRequest {
+                            question,
+                            options: options.into_iter().map(|o| o.text).collect(),
+                            is_anonymous,
+                            multiple_choice: allows_multiple_answers && !is_quiz,
+                            is_quiz,
+                            correct_option_id: if is_quiz {
+                                correct_option_id.or(Some(0))
+                            } else {
+                                None
+                            },
+                            solution,
+                            solution_entities: Vec::new(),
+                            close_period,
+                            close_date: close_period
+                                .map(|s| chrono::Utc::now().timestamp() + i64::from(s)),
+                            shuffle_options,
+                            revoting_disabled,
+                            open_answers: false,
+                            allow_adding_options: false,
+                            hide_results_until_close,
+                            topic_id: self.active_topic_id_for_chat(chat_id),
+                            client_nonce: Some(client.next_client_nonce()),
+                        };
+                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                            if !fence.preflight_ui(&weak, app).await {
                                 return;
                             }
-                            if let Some(created) = res {
-                                let msg_u64 = u64::try_from(created.message_id).unwrap_or(0);
-                                if msg_u64 > 0 {
-                                    s.stage.update(cx, |st, scx| {
-                                        let meta = st.message_meta.entry(msg_u64).or_default();
-                                        crate::views::app_shell::shell_truth::apply_poll_card_meta(
-                                            meta,
-                                            &created.poll,
-                                        );
-                                        meta.poll_hide_results_until_close =
-                                            hide_results_until_close;
-                                        meta.poll_revoting_disabled = revoting_disabled;
-                                        scx.notify();
-                                    });
+                            let c = fence.client.clone();
+                            let tok = fence.token.clone();
+                            let res = fence
+                                .client
+                                .runtime()
+                                .spawn(async move {
+                                    c.http_client
+                                        .create_poll_extended(&tok, chat_id as i64, &req)
+                                        .await
+                                })
+                                .await
+                                .ok()
+                                .and_then(Result::ok);
+                            let _ = weak.update(app, |s, cx| {
+                                if !fence.is_valid(s) {
+                                    return;
                                 }
-                            }
-                            if s.stage.read(cx).active_chat_id == Some(chat_id) {
-                                s.load_historical_messages(chat_id, cx);
-                            }
-                        });
-                    })
-                    .detach();
+                                if let Some(created) = res {
+                                    let msg_u64 = u64::try_from(created.message_id).unwrap_or(0);
+                                    if msg_u64 > 0 {
+                                        s.stage.update(cx, |st, scx| {
+                                            let meta = st.message_meta.entry(msg_u64).or_default();
+                                            crate::views::app_shell::shell_truth::apply_poll_card_meta(
+                                                meta,
+                                                &created.poll,
+                                            );
+                                            meta.poll_hide_results_until_close =
+                                                hide_results_until_close;
+                                            meta.poll_revoting_disabled = revoting_disabled;
+                                            scx.notify();
+                                        });
+                                    }
+                                }
+                                if s.stage.read(cx).active_chat_id == Some(chat_id) {
+                                    s.load_historical_messages(chat_id, cx);
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                 }
             }
             ModalActionOutcome::ForwardMessagesExtended {
@@ -2261,6 +2303,14 @@ impl AppShell {
                         2600,
                         cx,
                     );
+                    return;
+                }
+                if self.block_if_e2ee_plaintext_unsupported(
+                    target_chat_id,
+                    "端到端加密聊天暂不支持转发或分享未加密消息",
+                    "Unencrypted forwarding and sharing into E2EE chats are disabled",
+                    cx,
+                ) {
                     return;
                 }
                 let Some(fence) = self.capture_client_fence() else {
@@ -2333,6 +2383,23 @@ impl AppShell {
                     )
                     .to_string();
                 let msg_ctx = self.modal_container.read(cx).dialog.translate_message_ctx;
+                let target_cid = msg_ctx
+                    .and_then(|(c, _)| u64::try_from(c).ok())
+                    .or(active_chat);
+                if target_cid.is_some_and(|cid| {
+                    self.block_if_e2ee_plaintext_unsupported(
+                        cid,
+                        "端到端加密聊天暂不支持云端翻译",
+                        "Cloud translation is disabled in E2EE chats",
+                        cx,
+                    )
+                }) {
+                    self.modal_container.update(cx, |m, mcx| {
+                        m.dialog.translate_loading = false;
+                        mcx.notify();
+                    });
+                    return;
+                }
                 if let Some(fence) = self.capture_client_fence() {
                     let req = gpui_telegram_client::net::TranslateMessageRequest {
                         text: Some(original_text),
@@ -2424,91 +2491,103 @@ impl AppShell {
                 silent,
                 editing_scheduled_id,
             } => {
-                if let (Some(cid), Some(fence)) = (active_chat, self.capture_client_fence()) {
-                    let (wire_text, ents) =
-                        crate::views::stage::entities::parse_composer_markup_to_entities(&text);
-                    let lang = self.active_lang_id().to_string();
-                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                        if !fence.preflight_ui(&weak, app).await {
-                            return;
-                        }
-                        let c = fence.client.clone();
-                        let tok = fence.token.clone();
-                        let updated_list = fence
-                            .client
-                            .runtime()
-                            .spawn(async move {
-                                if let Some(sid) = editing_scheduled_id {
-                                    let edit_req =
-                                        gpui_telegram_client::net::EditScheduledMessageRequest {
-                                            text: Some(wire_text.clone()),
-                                            content: Some(
-                                                gpui_telegram_proto::message::MessageContent::Text {
-                                                    text: wire_text,
-                                                    entities: ents.clone(),
-                                                },
-                                            ),
-                                            entities: ents,
-                                            scheduled_at_ms: Some(scheduled_at_ms),
-                                            send_when_online: Some(send_when_online),
-                                            schedule_repeat_period: repeat_period_seconds,
-                                            silent: Some(silent),
-                                        };
-                                    let _ = c
-                                        .http_client
-                                        .edit_scheduled_message(&tok, cid as i64, sid, &edit_req)
-                                        .await;
-                                } else {
-                                    let send_req =
-                                        gpui_telegram_client::net::ExtendedSendMessageRequest {
-                                            chat_id: cid as i64,
-                                            text: Some(wire_text.clone()),
-                                            content: Some(
-                                                gpui_telegram_proto::message::MessageContent::Text {
-                                                    text: wire_text,
-                                                    entities: ents.clone(),
-                                                },
-                                            ),
-                                            entities: ents,
-                                            silent,
-                                            scheduled_at_ms: Some(scheduled_at_ms),
-                                            send_when_online,
-                                            schedule_repeat_period: repeat_period_seconds,
-                                            client_nonce: Some(c.next_client_nonce()),
-                                            ..Default::default()
-                                        };
-                                    let _ =
-                                        c.http_client.send_message_extended(&tok, &send_req).await;
-                                }
-                                c.http_client
-                                    .list_scheduled_messages(&tok, cid as i64)
-                                    .await
-                                    .ok()
-                            })
-                            .await
-                            .ok()
-                            .flatten();
-                        let _ = weak.update(app, |s, cx| {
-                            if !fence.is_valid(s) {
+                if let Some(cid) = active_chat {
+                    if self.block_if_e2ee_plaintext_unsupported(
+                        cid,
+                        "端到端加密聊天暂不支持未加密定时消息",
+                        "Unencrypted scheduled messages are disabled in E2EE chats",
+                        cx,
+                    ) {
+                        return;
+                    }
+                    if let Some(fence) = self.capture_client_fence() {
+                        let (wire_text, ents) =
+                            crate::views::stage::entities::parse_composer_markup_to_entities(&text);
+                        let lang = self.active_lang_id().to_string();
+                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                            if !fence.preflight_ui(&weak, app).await {
                                 return;
                             }
-                            if let Some(items) = updated_list {
-                                s.stage.update(cx, |st, scx| {
-                                    if st.active_chat_id == Some(cid) {
-                                        st.scheduled_messages = items;
-                                        scx.notify();
+                            let c = fence.client.clone();
+                            let tok = fence.token.clone();
+                            let updated_list = fence
+                                .client
+                                .runtime()
+                                .spawn(async move {
+                                    if let Some(sid) = editing_scheduled_id {
+                                        let edit_req =
+                                            gpui_telegram_client::net::EditScheduledMessageRequest {
+                                                text: Some(wire_text.clone()),
+                                                content: Some(
+                                                    gpui_telegram_proto::message::MessageContent::Text {
+                                                        text: wire_text,
+                                                        entities: ents.clone(),
+                                                    },
+                                                ),
+                                                entities: ents,
+                                                scheduled_at_ms: Some(scheduled_at_ms),
+                                                send_when_online: Some(send_when_online),
+                                                schedule_repeat_period: repeat_period_seconds,
+                                                silent: Some(silent),
+                                            };
+                                        let _ = c
+                                            .http_client
+                                            .edit_scheduled_message(&tok, cid as i64, sid, &edit_req)
+                                            .await;
+                                    } else {
+                                        let send_req =
+                                            gpui_telegram_client::net::ExtendedSendMessageRequest {
+                                                chat_id: cid as i64,
+                                                text: Some(wire_text.clone()),
+                                                content: Some(
+                                                    gpui_telegram_proto::message::MessageContent::Text {
+                                                        text: wire_text,
+                                                        entities: ents.clone(),
+                                                    },
+                                                ),
+                                                entities: ents,
+                                                silent,
+                                                scheduled_at_ms: Some(scheduled_at_ms),
+                                                send_when_online,
+                                                schedule_repeat_period: repeat_period_seconds,
+                                                client_nonce: Some(c.next_client_nonce()),
+                                                ..Default::default()
+                                            };
+                                        let _ = c
+                                            .http_client
+                                            .send_message_extended(&tok, &send_req)
+                                            .await;
                                     }
-                                });
-                            }
-                            s.show_chat_toast(
-                                cid,
-                                tr_str(&lang, "已加入定时发送队列", "Message scheduled"),
-                                2200,
-                                cx,
-                            );
-                        });
-                    })
-                    .detach();
+                                    c.http_client
+                                        .list_scheduled_messages(&tok, cid as i64)
+                                        .await
+                                        .ok()
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                            let _ = weak.update(app, |s, cx| {
+                                if !fence.is_valid(s) {
+                                    return;
+                                }
+                                if let Some(items) = updated_list {
+                                    s.stage.update(cx, |st, scx| {
+                                        if st.active_chat_id == Some(cid) {
+                                            st.scheduled_messages = items;
+                                            scx.notify();
+                                        }
+                                    });
+                                }
+                                s.show_chat_toast(
+                                    cid,
+                                    tr_str(&lang, "已加入定时发送队列", "Message scheduled"),
+                                    2200,
+                                    cx,
+                                );
+                            });
+                        })
+                        .detach();
+                    }
                 }
             }
             ModalActionOutcome::SendLocationSubmitted {
@@ -2518,79 +2597,92 @@ impl AppShell {
                 venue_title,
                 venue_address,
             } => {
-                if let (Some(cid), Some(fence)) = (active_chat, self.capture_client_fence()) {
-                    let (content, preview) = if let Some(period) = live_period_seconds {
-                        let exp = chrono::Utc::now().timestamp_millis() + i64::from(period) * 1000;
-                        (
-                            gpui_telegram_proto::message::MessageContent::LiveLocation(
-                                gpui_telegram_proto::message::LiveLocationItem {
-                                    latitude,
-                                    longitude,
-                                    horizontal_accuracy: None,
-                                    live_period_seconds: period,
-                                    heading: None,
-                                    proximity_alert_radius: None,
-                                    expires_at_ms: Some(exp),
-                                },
-                            ),
-                            "📍 Live Location".to_string(),
-                        )
-                    } else if let Some(title) = venue_title {
-                        let addr = venue_address.unwrap_or_default();
-                        let p = format!("📍 {title}");
-                        (
-                            gpui_telegram_proto::message::MessageContent::Venue(
-                                gpui_telegram_proto::message::VenueItem {
-                                    latitude,
-                                    longitude,
-                                    title,
-                                    address: addr,
-                                    foursquare_id: None,
-                                    foursquare_type: None,
-                                },
-                            ),
-                            p,
-                        )
-                    } else {
-                        (
-                            gpui_telegram_proto::message::MessageContent::Location(
-                                gpui_telegram_proto::message::LocationItem {
-                                    latitude,
-                                    longitude,
-                                    horizontal_accuracy: None,
-                                },
-                            ),
-                            format!("📍 {:.4}, {:.4}", latitude, longitude),
-                        )
-                    };
-                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                        if !fence.preflight_ui(&weak, app).await {
-                            return;
-                        }
-                        let c = fence.client.clone();
-                        let tok = fence.token.clone();
-                        let ep = fence.client_epoch;
-                        let _ = fence
-                            .client
-                            .runtime()
-                            .spawn(async move {
-                                let req = RichSendMessageRequest {
-                                    chat_id: cid as i64,
-                                    text: Some(preview),
-                                    content: Some(content),
-                                    client_nonce: Some(c.next_client_nonce()),
-                                    ..Default::default()
-                                };
-                                let _ = c.send_message_durable_with_token(&tok, ep, req).await;
-                            })
-                            .await;
-                        let _ = weak.update(app, |s, cx| {
-                            if fence.is_valid(s) && s.stage.read(cx).active_chat_id == Some(cid) {
-                                s.load_historical_messages(cid, cx);
+                if let Some(cid) = active_chat {
+                    if self.block_if_e2ee_plaintext_unsupported(
+                        cid,
+                        "端到端加密聊天暂不支持发送未加密位置",
+                        "Unencrypted location sharing is disabled in E2EE chats",
+                        cx,
+                    ) {
+                        return;
+                    }
+                    if let Some(fence) = self.capture_client_fence() {
+                        let (content, preview) = if let Some(period) = live_period_seconds {
+                            let exp =
+                                chrono::Utc::now().timestamp_millis() + i64::from(period) * 1000;
+                            (
+                                gpui_telegram_proto::message::MessageContent::LiveLocation(
+                                    gpui_telegram_proto::message::LiveLocationItem {
+                                        latitude,
+                                        longitude,
+                                        horizontal_accuracy: None,
+                                        live_period_seconds: period,
+                                        heading: None,
+                                        proximity_alert_radius: None,
+                                        expires_at_ms: Some(exp),
+                                    },
+                                ),
+                                "📍 Live Location".to_string(),
+                            )
+                        } else if let Some(title) = venue_title {
+                            let addr = venue_address.unwrap_or_default();
+                            let p = format!("📍 {title}");
+                            (
+                                gpui_telegram_proto::message::MessageContent::Venue(
+                                    gpui_telegram_proto::message::VenueItem {
+                                        latitude,
+                                        longitude,
+                                        title,
+                                        address: addr,
+                                        foursquare_id: None,
+                                        foursquare_type: None,
+                                    },
+                                ),
+                                p,
+                            )
+                        } else {
+                            (
+                                gpui_telegram_proto::message::MessageContent::Location(
+                                    gpui_telegram_proto::message::LocationItem {
+                                        latitude,
+                                        longitude,
+                                        horizontal_accuracy: None,
+                                    },
+                                ),
+                                format!("📍 {:.4}, {:.4}", latitude, longitude),
+                            )
+                        };
+                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                            if !fence.preflight_ui(&weak, app).await {
+                                return;
                             }
-                        });
-                    })
-                    .detach();
+                            let c = fence.client.clone();
+                            let tok = fence.token.clone();
+                            let ep = fence.client_epoch;
+                            let _ = fence
+                                .client
+                                .runtime()
+                                .spawn(async move {
+                                    let req = RichSendMessageRequest {
+                                        chat_id: cid as i64,
+                                        text: Some(preview),
+                                        content: Some(content),
+                                        client_nonce: Some(c.next_client_nonce()),
+                                        ..Default::default()
+                                    };
+                                    let _ = c.send_message_durable_with_token(&tok, ep, req).await;
+                                })
+                                .await;
+                            let _ = weak.update(app, |s, cx| {
+                                if fence.is_valid(s)
+                                    && s.stage.read(cx).active_chat_id == Some(cid)
+                                {
+                                    s.load_historical_messages(cid, cx);
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                 }
             }
             ModalActionOutcome::ShareContactSubmitted {
@@ -2599,92 +2691,121 @@ impl AppShell {
                 last_name,
                 user_id,
             } => {
-                if let (Some(cid), Some(fence)) = (active_chat, self.capture_client_fence()) {
-                    let preview = format!("👤 {first_name}");
-                    let content = gpui_telegram_proto::message::MessageContent::Contact(
-                        gpui_telegram_proto::message::ContactItem {
-                            phone_number,
-                            first_name,
-                            last_name,
-                            user_id,
-                            vcard: None,
-                        },
-                    );
-                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                        if !fence.preflight_ui(&weak, app).await {
-                            return;
-                        }
-                        let c = fence.client.clone();
-                        let tok = fence.token.clone();
-                        let ep = fence.client_epoch;
-                        let _ = fence
-                            .client
-                            .runtime()
-                            .spawn(async move {
-                                let req = RichSendMessageRequest {
-                                    chat_id: cid as i64,
-                                    text: Some(preview),
-                                    content: Some(content),
-                                    client_nonce: Some(c.next_client_nonce()),
-                                    ..Default::default()
-                                };
-                                let _ = c.send_message_durable_with_token(&tok, ep, req).await;
-                            })
-                            .await;
-                        let _ = weak.update(app, |s, cx| {
-                            if fence.is_valid(s) && s.stage.read(cx).active_chat_id == Some(cid) {
-                                s.load_historical_messages(cid, cx);
+                if let Some(cid) = active_chat {
+                    if self.block_if_e2ee_plaintext_unsupported(
+                        cid,
+                        "端到端加密聊天暂不支持分享未加密联系人",
+                        "Unencrypted contact sharing is disabled in E2EE chats",
+                        cx,
+                    ) {
+                        return;
+                    }
+                    if let Some(fence) = self.capture_client_fence() {
+                        let preview = format!("👤 {first_name}");
+                        let content = gpui_telegram_proto::message::MessageContent::Contact(
+                            gpui_telegram_proto::message::ContactItem {
+                                phone_number,
+                                first_name,
+                                last_name,
+                                user_id,
+                                vcard: None,
+                            },
+                        );
+                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                            if !fence.preflight_ui(&weak, app).await {
+                                return;
                             }
-                        });
-                    })
-                    .detach();
+                            let c = fence.client.clone();
+                            let tok = fence.token.clone();
+                            let ep = fence.client_epoch;
+                            let _ = fence
+                                .client
+                                .runtime()
+                                .spawn(async move {
+                                    let req = RichSendMessageRequest {
+                                        chat_id: cid as i64,
+                                        text: Some(preview),
+                                        content: Some(content),
+                                        client_nonce: Some(c.next_client_nonce()),
+                                        ..Default::default()
+                                    };
+                                    let _ = c.send_message_durable_with_token(&tok, ep, req).await;
+                                })
+                                .await;
+                            let _ = weak.update(app, |s, cx| {
+                                if fence.is_valid(s)
+                                    && s.stage.read(cx).active_chat_id == Some(cid)
+                                {
+                                    s.load_historical_messages(cid, cx);
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                 }
             }
             ModalActionOutcome::CreateTodoSubmitted { title, items } => {
-                if let (Some(cid), Some(fence)) = (active_chat, self.capture_client_fence()) {
-                    let todo_items: Vec<gpui_telegram_proto::cards::TodoItem> = items
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, t)| {
-                            gpui_telegram_proto::cards::TodoItem::new(format!("item_{}", i + 1), t)
-                        })
-                        .collect();
-                    let todo = gpui_telegram_proto::cards::TodoCard::new(
-                        format!("todo_{}", self.client.next_client_nonce()),
-                        title.clone(),
-                        todo_items,
-                    );
-                    let preview = format!("☑️ {title}");
-                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                        if !fence.preflight_ui(&weak, app).await {
-                            return;
-                        }
-                        let c = fence.client.clone();
-                        let tok = fence.token.clone();
-                        let ep = fence.client_epoch;
-                        let _ = fence
-                            .client
-                            .runtime()
-                            .spawn(async move {
-                                let req = RichSendMessageRequest {
-                                    chat_id: cid as i64,
-                                    text: Some(preview),
-                                    content: Some(
-                                        gpui_telegram_proto::message::MessageContent::Todo(todo),
-                                    ),
-                                    client_nonce: Some(c.next_client_nonce()),
-                                    ..Default::default()
-                                };
-                                let _ = c.send_message_durable_with_token(&tok, ep, req).await;
+                if let Some(cid) = active_chat {
+                    if self.block_if_e2ee_plaintext_unsupported(
+                        cid,
+                        "端到端加密聊天暂不支持创建未加密任务清单",
+                        "Unencrypted checklists are disabled in E2EE chats",
+                        cx,
+                    ) {
+                        return;
+                    }
+                    if let Some(fence) = self.capture_client_fence() {
+                        let todo_items: Vec<gpui_telegram_proto::cards::TodoItem> = items
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, t)| {
+                                gpui_telegram_proto::cards::TodoItem::new(
+                                    format!("item_{}", i + 1),
+                                    t,
+                                )
                             })
-                            .await;
-                        let _ = weak.update(app, |s, cx| {
-                            if fence.is_valid(s) && s.stage.read(cx).active_chat_id == Some(cid) {
-                                s.load_historical_messages(cid, cx);
+                            .collect();
+                        let todo = gpui_telegram_proto::cards::TodoCard::new(
+                            format!("todo_{}", self.client.next_client_nonce()),
+                            title.clone(),
+                            todo_items,
+                        );
+                        let preview = format!("☑️ {title}");
+                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                            if !fence.preflight_ui(&weak, app).await {
+                                return;
                             }
-                        });
-                    })
-                    .detach();
+                            let c = fence.client.clone();
+                            let tok = fence.token.clone();
+                            let ep = fence.client_epoch;
+                            let _ = fence
+                                .client
+                                .runtime()
+                                .spawn(async move {
+                                    let req = RichSendMessageRequest {
+                                        chat_id: cid as i64,
+                                        text: Some(preview),
+                                        content: Some(
+                                            gpui_telegram_proto::message::MessageContent::Todo(
+                                                todo,
+                                            ),
+                                        ),
+                                        client_nonce: Some(c.next_client_nonce()),
+                                        ..Default::default()
+                                    };
+                                    let _ = c.send_message_durable_with_token(&tok, ep, req).await;
+                                })
+                                .await;
+                            let _ = weak.update(app, |s, cx| {
+                                if fence.is_valid(s)
+                                    && s.stage.read(cx).active_chat_id == Some(cid)
+                                {
+                                    s.load_historical_messages(cid, cx);
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                 }
             }
             ModalActionOutcome::AppendTodoItemSubmitted {
@@ -2692,49 +2813,59 @@ impl AppShell {
                 title,
                 assignee,
             } => {
-                if let (Some(cid), Some(fence)) = (active_chat, self.capture_client_fence()) {
-                    let input = gpui_telegram_client::net::NewTodoItemInput {
-                        id: None,
-                        title,
-                        assignee,
-                    };
-                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                        if !fence.preflight_ui(&weak, app).await {
-                            return;
-                        }
-                        let c = fence.client.clone();
-                        let tok = fence.token.clone();
-                        let res = fence
-                            .client
-                            .runtime()
-                            .spawn(async move {
-                                c.http_client
-                                    .append_todo_items(&tok, cid as i64, msg_id as i64, &[input])
-                                    .await
-                            })
-                            .await
-                            .ok()
-                            .and_then(Result::ok);
-                        if let Some(updated) = res {
-                            let _ = weak.update(app, |s, cx| {
-                                if fence.is_valid(s) {
-                                    s.stage.update(cx, |st, scx| {
-                                        if let Some(m) =
-                                            st.messages.iter_mut().find(|m| m.id == msg_id)
-                                        {
-                                            m.content =
-                                                crate::views::stage::cards::MessageContent::Todo(
-                                                    updated.todo.clone(),
-                                                );
-                                            st.row_height_cache.mark_dirty();
-                                        }
-                                        scx.notify();
-                                    });
-                                }
-                            });
-                        }
-                    })
-                    .detach();
+                if let Some(cid) = active_chat {
+                    if self.block_if_e2ee_plaintext_unsupported(
+                        cid,
+                        "端到端加密聊天暂不支持未加密任务清单操作",
+                        "Unencrypted checklist actions are disabled in E2EE chats",
+                        cx,
+                    ) {
+                        return;
+                    }
+                    if let Some(fence) = self.capture_client_fence() {
+                        let input = gpui_telegram_client::net::NewTodoItemInput {
+                            id: None,
+                            title,
+                            assignee,
+                        };
+                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                            if !fence.preflight_ui(&weak, app).await {
+                                return;
+                            }
+                            let c = fence.client.clone();
+                            let tok = fence.token.clone();
+                            let res = fence
+                                .client
+                                .runtime()
+                                .spawn(async move {
+                                    c.http_client
+                                        .append_todo_items(&tok, cid as i64, msg_id as i64, &[input])
+                                        .await
+                                })
+                                .await
+                                .ok()
+                                .and_then(Result::ok);
+                            if let Some(updated) = res {
+                                let _ = weak.update(app, |s, cx| {
+                                    if fence.is_valid(s) {
+                                        s.stage.update(cx, |st, scx| {
+                                            if let Some(m) =
+                                                st.messages.iter_mut().find(|m| m.id == msg_id)
+                                            {
+                                                m.content =
+                                                    crate::views::stage::cards::MessageContent::Todo(
+                                                        updated.todo.clone(),
+                                                    );
+                                                st.row_height_cache.mark_dirty();
+                                            }
+                                            scx.notify();
+                                        });
+                                    }
+                                });
+                            }
+                        })
+                        .detach();
+                    }
                 }
             }
             ModalActionOutcome::AddSavedTagSubmitted {
@@ -3814,6 +3945,14 @@ impl AppShell {
                     self.stage.read(cx).active_chat_id,
                     self.sidebar.read(cx).active_chat_id,
                 ) {
+                    if self.block_if_e2ee_plaintext_unsupported(
+                        cid,
+                        "端到端加密聊天暂不支持共享未加密会话对象",
+                        "Unencrypted peer sharing is disabled in E2EE chats",
+                        cx,
+                    ) {
+                        return;
+                    }
                     if let Some(fence) = self.capture_client_fence() {
                         let summary = format!(
                             "Shared {} {} (#{}, req #{})",

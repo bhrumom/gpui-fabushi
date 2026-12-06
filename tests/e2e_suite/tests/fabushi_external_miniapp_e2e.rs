@@ -27,17 +27,28 @@ fn resolve_publish_cli_binary() -> PathBuf {
     } else {
         "publish_fabushi_miniapp"
     };
-    let candidate = exe
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|p| p.join(bin_name))
-        .expect("target debug/release dir");
-    assert!(
-        candidate.exists(),
-        "publish_fabushi_miniapp binary not found at {}; run `cargo build -p fabushi_miniapp --features server --bin publish_fabushi_miniapp` first",
-        candidate.display()
+    let mut searched = Vec::new();
+    for ancestor in exe.ancestors().skip(1).take(6) {
+        let cand = ancestor.join(bin_name);
+        if cand.is_file() {
+            return cand;
+        }
+        searched.push(cand);
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(workspace_root) = manifest_dir.parent().and_then(|p| p.parent()) {
+        for profile in ["debug", "release"] {
+            let cand = workspace_root.join("target").join(profile).join(bin_name);
+            if cand.is_file() {
+                return cand;
+            }
+            searched.push(cand);
+        }
+    }
+    panic!(
+        "publish_fabushi_miniapp binary not found (checked {:?}); run `cargo build -p fabushi_miniapp --features server --bin publish_fabushi_miniapp` first",
+        searched
     );
-    candidate
 }
 
 fn count_fabushi_tables_in_im_db(state: &AppState) -> i64 {
@@ -630,7 +641,7 @@ async fn external_fabushi_miniapp_e2e_with_two_servers_and_bot_api_receipts() {
     // 10. Confirm IM server DB still has 0 fabushi_* tables while external fabushi.db stores user data
     assert_eq!(count_fabushi_tables_in_im_db(&im_state), 0);
     let stored_profile = {
-        let conn = ext_state.db.lock();
+        let conn = ext_state.db.lock().expect("lock external fabushi db");
         storage::get_profile(&conn, end_uid as i64).expect("query external fabushi profile")
     };
     assert_eq!(stored_profile.total_transfer_count, 1);

@@ -337,10 +337,7 @@ impl AppShell {
                     .send_message_durable_with_token(&fence.token, fence.client_epoch, http_req)
                     .await;
                 let is_e2ee_chat = weak_shell
-                    .read_with(app, |shell, _| {
-                        shell.e2ee_state.is_secret_chat(active_chat_id)
-                            || shell.e2ee_state.is_encrypted_group(active_chat_id)
-                    })
+                    .read_with(app, |shell, _| shell.is_e2ee_chat(active_chat_id))
                     .unwrap_or(false);
                 if clear_composer_draft
                     && !is_e2ee_chat

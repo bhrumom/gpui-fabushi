@@ -347,14 +347,16 @@ impl AppState {
         &self,
         user_id: UserId,
     ) -> Result<Arc<gpui_telegram_agent::hermes::HermesEngine>, Response> {
-        self.harness.try_agent_for_user(
+        let engine = self.harness.try_agent_for_user(
             user_id,
             &self.config.default_agent_model,
             self.computers.clone(),
             self.db.clone(),
             Arc::clone(&self.permission_dock),
             Arc::clone(&self.mcp_registry),
-        )
+        )?;
+        engine.share_user_providers_from(&self.fabushi_core());
+        Ok(engine)
     }
 
     /// Canonical accessor returning a strictly account-isolated Fabushi workspace context
@@ -824,9 +826,10 @@ impl AppState {
         ));
         let mcp_registry = Arc::new(std::sync::RwLock::new(hydrated_mcp));
         let hydrated_live_conns =
-            crate::routes::marketplace::hydrate_marketplace_connections_into_mcp_registry(
+            crate::routes::marketplace::hydrate_marketplace_connections_into_mcp_registry_with_ssrf(
                 &db,
                 &mcp_registry,
+                config.ssrf_allow_private_nets,
             );
         if hydrated_live_conns > 0 {
             tracing::info!(
@@ -837,6 +840,10 @@ impl AppState {
         fabushi_bots.set_group_workspace_bridge(group_workspace_bridge);
         fabushi_bots.set_permission_dock(Arc::clone(&permission_dock));
         fabushi_bots.set_mcp_registry(Arc::clone(&mcp_registry));
+        fabushi_bots
+            .core_engine()
+            .providers()
+            .set_multi_tenant_server_mode(true);
 
         let teammate_bridge = Arc::new(ServerFabushiTeammateBridge {
             db: db.clone(),
@@ -1080,11 +1087,14 @@ impl AppState {
                 }
             });
         }
-        let wellknown_cache_dir =
-            std::path::PathBuf::from(&config.media_storage_path).join("wellknown_cache");
-        let wellknown_registry = Arc::new(fabushi_harness::gateway::WellKnownRegistry::new(Some(
+        let wellknown_cache_dir = if config.is_in_memory() {
+            None
+        } else {
+            Some(std::path::PathBuf::from(&config.media_storage_path).join("wellknown_cache"))
+        };
+        let wellknown_registry = Arc::new(fabushi_harness::gateway::WellKnownRegistry::new(
             wellknown_cache_dir,
-        )));
+        ));
         let opencode_data_root = if config.is_in_memory() {
             harness_workspace_root.join("opencode")
         } else {
@@ -5525,10 +5535,33 @@ impl gpui_telegram_agent::hermes::toolsets::FabushiTeammateHandler for ServerFab
             }
         } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let target_clone = Arc::clone(&target);
+            let state_opt = self.state_weak.get().and_then(|w| w.upgrade());
             handle.spawn(async move {
                 let started = std::time::Instant::now();
                 let mut req = gpui_telegram_agent::hermes::HermesTurnRequest::new(&handoff_prompt);
                 req.source = "teammate_handoff".to_string();
+                if let Some(app_state) = state_opt {
+                    let handoff_provs = target_clone
+                        .hermes()
+                        .resolve_providers(req.user_id.as_deref());
+                    if crate::routes::magpie_api::validate_router_providers_for_execution(
+                        &app_state,
+                        &handoff_provs,
+                        None,
+                        req.model.as_deref(),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        tracing::warn!(
+                            target_agent_id = %target_clone.agent_id,
+                            phase = "teammate_handoff_turn",
+                            error_code = "ssrf_blocked",
+                            "Blocked background teammate handoff turn due to unsafe provider base_url"
+                        );
+                        return;
+                    }
+                }
                 if let Err(err) = target_clone.hermes().run_turn(req).await {
                     tracing::error!(
                         target_agent_id = %target_clone.agent_id,
@@ -9589,6 +9622,19 @@ async fn chats_agent_runs(
     req.caller_allowed_chat_ids = Some(caller_scope.allowed_chat_ids);
     req.caller_is_admin = caller_scope.is_admin;
     req.caller_owns_bot = Some(owns_bot);
+
+    let run_provs = target_hermes.resolve_providers(req.user_id.as_deref());
+    if let Err(resp) = crate::routes::magpie_api::validate_router_providers_for_execution(
+        &state,
+        &run_provs,
+        None,
+        req.model.as_deref(),
+    )
+    .await
+    {
+        typing_guard.finish();
+        return resp;
+    }
 
     let turn_res = target_hermes.run_turn(req).await;
     typing_guard.finish();

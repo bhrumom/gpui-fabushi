@@ -2283,12 +2283,33 @@ impl AppShell {
 
     pub fn toggle_voice_recording(&mut self, start: bool, cx: &mut Context<Self>) {
         if start {
-            if self.rtc_talk.talk_mode_overlay.is_some() && self.rtc_talk.active_talk_session_is_ai
-            {
+            let in_ai_talk = self.rtc_talk.talk_mode_overlay.is_some()
+                && self.rtc_talk.active_talk_session_is_ai;
+            if in_ai_talk {
                 self.rtc_talk.talk_coordinator.handle_barge_in();
                 self.rtc_talk.audio_player.stop();
                 if let Some(ov) = self.rtc_talk.talk_mode_overlay.clone() {
                     ov.update(cx, |o, _| o.set_state(TalkModeState::Listening));
+                }
+            } else if let Some(chat_id) = resolve_active_target_chat_id(
+                self.stage.read(cx).active_chat_id,
+                self.sidebar.read(cx).active_chat_id,
+            ) {
+                if self.block_if_e2ee_plaintext_unsupported(
+                    chat_id,
+                    "端到端加密聊天暂不支持发送未加密语音消息",
+                    "Unencrypted voice messages are disabled in E2EE chats",
+                    cx,
+                ) {
+                    self.composer.update(cx, |c, ccx| {
+                        c.voice_gesture.cancel();
+                        c.voice_gesture.waveform_samples.clear();
+                        c.voice_gesture.state =
+                            crate::views::composer::VoiceGestureState::Idle;
+                        ccx.notify();
+                    });
+                    cx.notify();
+                    return;
                 }
             }
             if let Err(err) = self.rtc_talk.voice_recorder.start() {
@@ -2358,6 +2379,14 @@ impl AppShell {
         ) else {
             return;
         };
+        if self.block_if_e2ee_plaintext_unsupported(
+            chat_id,
+            "端到端加密聊天暂不支持发送未加密语音消息",
+            "Unencrypted voice messages are disabled in E2EE chats",
+            cx,
+        ) {
+            return;
+        }
         let Some((my_id, fence)) = self.build_session_fence() else {
             return;
         };

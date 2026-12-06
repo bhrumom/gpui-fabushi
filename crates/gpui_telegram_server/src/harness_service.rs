@@ -456,6 +456,7 @@ impl FabushiHarnessService {
             )
         })?;
         let engine = Arc::new(created);
+        engine.providers().set_multi_tenant_server_mode(true);
         engine.set_bound_agent_id(format!("user_{}_core", user_id.0));
         engine.set_computer_provider(computers);
         engine.set_agentic_backend(db);

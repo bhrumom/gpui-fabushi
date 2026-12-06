@@ -978,6 +978,19 @@ pub async fn draft_put(
     if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) {
         return r;
     }
+    if state
+        .db
+        .get_secret_chat(ChatId(chat_id))
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "e2ee_plaintext_forbidden",
+            "Plaintext cloud drafts are forbidden in Secret Chats",
+        );
+    }
     let payload = match parse_json_object(&body) {
         Ok(v) => v,
         Err(r) => return r,

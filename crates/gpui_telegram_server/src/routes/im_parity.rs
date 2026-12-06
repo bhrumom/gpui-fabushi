@@ -312,6 +312,30 @@ async fn scheduled_update_impl(
         None
     };
     if let Some(ref c) = parsed_new_content {
+        let existing_is_encrypted = serde_json::from_str::<MessageContent>(&existing.content_json)
+            .is_ok_and(|orig| matches!(orig, MessageContent::Encrypted(_)));
+        let is_secret_chat = state
+            .db
+            .get_secret_chat(ChatId(chat_id))
+            .ok()
+            .flatten()
+            .is_some();
+        if (existing_is_encrypted || is_secret_chat) && !matches!(c, MessageContent::Encrypted(_)) {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "e2ee_plaintext_forbidden",
+                "Cannot replace an E2EE encrypted or secret chat scheduled message with plaintext content",
+            );
+        }
+        if let MessageContent::Encrypted(env) = c {
+            if env.sender_user_id != auth.user_id.0 {
+                return err_resp(
+                    StatusCode::FORBIDDEN,
+                    "e2ee_sender_mismatch",
+                    "EncryptedEnvelope sender_user_id must match authenticated user",
+                );
+            }
+        }
         let restrictions =
             effective_member_restrictions(&state.db, &chat, member_opt.as_ref(), is_admin, now_ms);
         if let Err(msg) = check_content_restrictions(restrictions, c) {
@@ -1473,6 +1497,19 @@ async fn messages_forward_batch(
             Ok(c) => c,
             Err(r) => return r,
         };
+    if state
+        .db
+        .get_secret_chat(ChatId(to_cid))
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "e2ee_plaintext_forbidden",
+            "Cannot forward plaintext messages into a Secret Chat",
+        );
+    }
     let mut dst_dm_peer_uid: Option<UserId> = None;
     if matches!(dst_chat.chat_type, 0 | 4) {
         if let Ok(members) = state.db.get_chat_members(ChatId(to_cid)) {
@@ -1730,19 +1767,21 @@ async fn messages_forward_batch(
                     UpdateEvent::NewMessage(m) => m.id,
                     _ => MsgId(0),
                 };
-                if pts_update.pts_count > 0 && !matches!(content, MessageContent::Encrypted(_)) {
-                    let preview = extract_message_content_text(&content);
-                    state
-                        .search_indexer
-                        .index_message_nonblocking(SearchDocument::new(
-                            new_mid.0.to_string(),
-                            to_cid.to_string(),
-                            auth.user_id.0.to_string(),
-                            pts_update.timestamp_ms,
-                            preview,
-                            content_media_type(&content).map(str::to_string),
-                        ));
-                    state.search_indexer.commit_nonblocking();
+                if pts_update.pts_count > 0 {
+                    if !matches!(content, MessageContent::Encrypted(_)) {
+                        let preview = extract_message_content_text(&content);
+                        state
+                            .search_indexer
+                            .index_message_nonblocking(SearchDocument::new(
+                                new_mid.0.to_string(),
+                                to_cid.to_string(),
+                                auth.user_id.0.to_string(),
+                                pts_update.timestamp_ms,
+                                preview,
+                                content_media_type(&content).map(str::to_string),
+                            ));
+                        state.search_indexer.commit_nonblocking();
+                    }
                     broadcast_chat_pts(&state, ChatId(to_cid), pts_update.clone());
                 }
                 if let Ok(Some(rec)) = state.db.get_message(ChatId(to_cid), new_mid) {
@@ -1773,6 +1812,19 @@ async fn todo_toggle(
 ) -> Response {
     if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) {
         return r;
+    }
+    if state
+        .db
+        .get_secret_chat(ChatId(chat_id))
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "e2ee_plaintext_forbidden",
+            "Unencrypted checklists are forbidden in Secret Chats",
+        );
     }
     let payload = match parse_json_object(&body) {
         Ok(v) => v,
@@ -1831,6 +1883,19 @@ async fn todo_append(
 ) -> Response {
     if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) {
         return r;
+    }
+    if state
+        .db
+        .get_secret_chat(ChatId(chat_id))
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "e2ee_plaintext_forbidden",
+            "Unencrypted checklists are forbidden in Secret Chats",
+        );
     }
     let payload = match parse_json_object(&body) {
         Ok(v) => v,
@@ -2240,6 +2305,52 @@ async fn messages_translate(
         .filter(|s| !s.is_empty())
         .unwrap_or("auto");
 
+    let opt_cid = payload
+        .get("chat_id")
+        .and_then(|v| v.as_i64())
+        .filter(|&c| c > 0);
+    let opt_mid = payload
+        .get("message_id")
+        .and_then(|v| v.as_i64())
+        .filter(|&m| m > 0);
+    if let (Some(cid), Some(mid)) = (opt_cid, opt_mid) {
+        if check_active_membership(&state, ChatId(cid), auth.user_id).is_ok()
+            && let Some(rec) = state
+                .db
+                .get_message(ChatId(cid), MsgId(mid))
+                .ok()
+                .flatten()
+                .filter(|r| r.deleted_at_ms.is_none())
+            && !state
+                .db
+                .is_message_hidden_for_user(auth.user_id, ChatId(cid), MsgId(mid))
+                .unwrap_or(false)
+            && MessagePipeline::record_to_item(&rec)
+                .is_ok_and(|item| matches!(item.content, MessageContent::Encrypted(_)))
+        {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "encrypted_message",
+                "Cannot translate E2EE encrypted messages on server",
+            );
+        }
+    }
+    if let Some(cid) = opt_cid {
+        if state
+            .db
+            .get_secret_chat(ChatId(cid))
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "e2ee_plaintext_forbidden",
+                "Cannot translate messages from a Secret Chat on server",
+            );
+        }
+    }
+
     let source_text = if let Some(txt) = payload
         .get("text")
         .and_then(|v| v.as_str())
@@ -2247,16 +2358,7 @@ async fn messages_translate(
         .filter(|s| !s.is_empty())
     {
         txt.to_string()
-    } else if let (Some(cid), Some(mid)) = (
-        payload
-            .get("chat_id")
-            .and_then(|v| v.as_i64())
-            .filter(|&c| c > 0),
-        payload
-            .get("message_id")
-            .and_then(|v| v.as_i64())
-            .filter(|&m| m > 0),
-    ) {
+    } else if let (Some(cid), Some(mid)) = (opt_cid, opt_mid) {
         if let Err(r) = check_active_membership(&state, ChatId(cid), auth.user_id) {
             return r;
         }

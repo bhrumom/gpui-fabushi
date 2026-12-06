@@ -116,6 +116,31 @@ async fn edit_impl(
             );
         }
     }
+    let existing_is_encrypted = serde_json::from_str::<MessageContent>(&msg.content_json)
+        .is_ok_and(|c| matches!(c, MessageContent::Encrypted(_)));
+    let is_secret_chat = state
+        .db
+        .get_secret_chat(ChatId(chat_id))
+        .ok()
+        .flatten()
+        .is_some();
+    if (existing_is_encrypted || is_secret_chat) && !matches!(content, MessageContent::Encrypted(_))
+    {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "e2ee_plaintext_forbidden",
+            "Cannot replace an E2EE encrypted message or secret chat message with plaintext content",
+        );
+    }
+    if let MessageContent::Encrypted(ref env) = content {
+        if env.sender_user_id != auth.user_id.0 {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "e2ee_sender_mismatch",
+                "EncryptedEnvelope sender_user_id must match authenticated user",
+            );
+        }
+    }
     let before_json: Value = serde_json::from_str(&msg.content_json).unwrap_or(Value::Null);
     match state
         .message_pipeline
@@ -164,14 +189,16 @@ async fn edit_impl(
                 Some(&serde_json::to_value(&content).unwrap_or(Value::Null)),
             );
             let edited_at_ms = chrono::Utc::now().timestamp_millis();
-            crate::routes::telegram_bot_api::record_edited_message_for_bots(
-                state,
-                ChatId(chat_id),
-                MsgId(msg_id),
-                auth.user_id,
-                &preview_text,
-                edited_at_ms,
-            );
+            if !matches!(content, MessageContent::Encrypted(_)) {
+                crate::routes::telegram_bot_api::record_edited_message_for_bots(
+                    state,
+                    ChatId(chat_id),
+                    MsgId(msg_id),
+                    auth.user_id,
+                    &preview_text,
+                    edited_at_ms,
+                );
+            }
             (StatusCode::OK, Json(json!({ "success": true, "chat_id": chat_id, "message_id": msg_id, "pts": pts_update.pts, "edited_at_ms": edited_at_ms, "text": preview_text, "content": content }))).into_response()
         }
         Err(e) => map_telegram_err(e),
@@ -549,6 +576,19 @@ pub async fn polls_create(
         Ok(c) => c,
         Err(r) => return r,
     };
+    if state
+        .db
+        .get_secret_chat(ChatId(chat_id))
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "e2ee_plaintext_forbidden",
+            "Unencrypted polls are forbidden in Secret Chats",
+        );
+    }
     let now_ms = chrono::Utc::now().timestamp_millis();
     if let Err(msg) = crate::messaging::permissions::check_channel_post_allowed(
         &c,

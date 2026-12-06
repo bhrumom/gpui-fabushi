@@ -380,24 +380,20 @@ pub async fn call_http_mcp_endpoint_jsonrpc(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let init_text = init_resp.text().await.map_err(|e| {
-        (
-            MarketplaceDriverError::Http(e.to_string()),
-            init_www_auth.clone(),
-        )
-    })?;
-
     if init_status.as_u16() == 401 || init_status.as_u16() == 403 {
         return Err((
             MarketplaceDriverError::Unauthorized(format!(
-                "MCP HTTP server '{}' rejected authorization ({}): {}",
+                "MCP HTTP server '{}' rejected authorization (HTTP {})",
                 server_name,
                 init_status.as_u16(),
-                init_text.trim()
             )),
             init_www_auth,
         ));
     }
+
+    let _ = crate::security::ssrf::read_response_bytes_bounded(init_resp, 256 * 1024)
+        .await
+        .map_err(|e| (MarketplaceDriverError::Http(e), init_www_auth.clone()))?;
 
     if init_status.is_success() {
         // Send best-effort `notifications/initialized` notification if session was established.
@@ -434,20 +430,13 @@ pub async fn call_http_mcp_endpoint_jsonrpc(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
         .or(init_www_auth);
-    let text = resp.text().await.map_err(|e| {
-        (
-            MarketplaceDriverError::Http(e.to_string()),
-            www_auth.clone(),
-        )
-    })?;
 
     if status.as_u16() == 401 || status.as_u16() == 403 {
         return Err((
             MarketplaceDriverError::Unauthorized(format!(
-                "MCP HTTP server '{}' rejected authorization ({}): {}",
+                "MCP HTTP server '{}' rejected authorization (HTTP {})",
                 server_name,
                 status.as_u16(),
-                text.trim()
             )),
             www_auth,
         ));
@@ -455,14 +444,23 @@ pub async fn call_http_mcp_endpoint_jsonrpc(
     if !status.is_success() {
         return Err((
             MarketplaceDriverError::Http(format!(
-                "MCP HTTP server '{}' returned HTTP {}: {}",
+                "MCP HTTP server '{}' returned HTTP {}",
                 server_name,
                 status.as_u16(),
-                text.trim()
             )),
             www_auth,
         ));
     }
+
+    let body_bytes = crate::security::ssrf::read_response_bytes_bounded(resp, 4 * 1024 * 1024)
+        .await
+        .map_err(|e| (MarketplaceDriverError::Http(e), www_auth.clone()))?;
+    let text = String::from_utf8(body_bytes).map_err(|e| {
+        (
+            MarketplaceDriverError::Execution(format!("Invalid UTF-8 MCP response: {e}")),
+            www_auth.clone(),
+        )
+    })?;
 
     parse_jsonrpc_response_for_id(&text, Some(2))
         .or_else(|_| parse_jsonrpc_response(&text))
@@ -897,6 +895,28 @@ fn api_base<'a>(metadata: &'a BTreeMap<String, String>, default: &'a str) -> Str
         .filter(|s| !s.is_empty())
         .unwrap_or(default)
         .to_string()
+}
+
+/// Resolves the exact outbound HTTP base URL used by `verify_native_connector` and
+/// `execute_native_connector_tool` so callers can enforce SSRF validation before dispatch.
+/// Returns `None` for local CLI vault connectors (`onepassword`, `bitwarden`, `protonpass`).
+pub fn resolve_native_connector_base_url(
+    connector_id: &str,
+    metadata: &BTreeMap<String, String>,
+) -> Option<String> {
+    match connector_id.trim().to_ascii_lowercase().as_str() {
+        "telegram" => Some(self_hosted_bot_api_base(metadata)),
+        "slack" => Some(api_base(metadata, "https://slack.com/api")),
+        "discord" => Some(api_base(metadata, "https://discord.com/api/v10")),
+        "github" => Some(api_base(metadata, "https://api.github.com")),
+        "x" => Some(api_base(metadata, "https://api.x.com/2")),
+        "whatsapp" => Some(api_base(metadata, "https://graph.facebook.com/v21.0")),
+        "onepassword" | "bitwarden" | "protonpass" => None,
+        _ => metadata
+            .get("api_base_url")
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty()),
+    }
 }
 
 /// Live-verifies credentials for one of the 9 native OpenBot connectors against its authentic

@@ -343,7 +343,7 @@ async fn test_server_orca_bots_ide_and_webhooks_strict_account_isolation() {
     assert_eq!(st, StatusCode::OK);
     assert!(!bob_arts.to_string().contains("Alice Spec"));
 
-    // 3. Alice creates an Orca Webhook -> invisible to Bob; external ingest routes strictly to Alice
+    // 3. Alice creates an Orca Webhook -> invisible to Bob; external ingest requires signing secret
     let (st, hook) = api(
         &app,
         Method::POST,
@@ -351,19 +351,24 @@ async fn test_server_orca_bots_ide_and_webhooks_strict_account_isolation() {
         Some(&alice_tok),
         Some(json!({
             "bot_id": bot_id,
-            "name": "Alice Hook",
-            "require_signature": false
+            "name": "Alice Hook"
         })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "create webhook failed: {hook}");
     let hook_id = hook["id"].as_str().unwrap().to_string();
+    let hook_secret = hook["secret"]
+        .as_str()
+        .expect("secret returned once on webhook creation")
+        .to_string();
+    assert!(!hook_secret.trim().is_empty());
 
     let (st, bob_hooks) = api(&app, Method::GET, "/api/v1/orca/webhooks", Some(&bob_tok), None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(!bob_hooks.to_string().contains(&hook_id));
 
-    let (st, ingest) = api(
+    // Unauthenticated ingest MUST fail closed with 401.
+    let (st, _) = api(
         &app,
         Method::POST,
         &format!("/api/v1/orca/webhooks/{hook_id}/ingest"),
@@ -371,7 +376,32 @@ async fn test_server_orca_bots_ide_and_webhooks_strict_account_isolation() {
         Some(json!({ "event": "push" })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "webhook ingest failed: {ingest}");
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Wrong X-Webhook-Secret MUST fail closed with 401.
+    let wrong_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/v1/orca/webhooks/{hook_id}/ingest"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-webhook-secret", "wrong-secret-value")
+        .body(Body::from(json!({ "event": "push" }).to_string()))
+        .unwrap();
+    let wrong_res = app.clone().oneshot(wrong_req).await.unwrap();
+    assert_eq!(wrong_res.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid X-Webhook-Secret MUST succeed and route strictly to Alice.
+    let auth_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/v1/orca/webhooks/{hook_id}/ingest"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-webhook-secret", &hook_secret)
+        .body(Body::from(json!({ "event": "push" }).to_string()))
+        .unwrap();
+    let auth_res = app.clone().oneshot(auth_req).await.unwrap();
+    let auth_st = auth_res.status();
+    let auth_bytes = to_bytes(auth_res.into_body(), usize::MAX).await.unwrap();
+    let ingest: Value = serde_json::from_slice(&auth_bytes).unwrap_or(Value::Null);
+    assert_eq!(auth_st, StatusCode::OK, "webhook ingest failed: {ingest}");
 
     let (st, alice_calls) = api(
         &app,

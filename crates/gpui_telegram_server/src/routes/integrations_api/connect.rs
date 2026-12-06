@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     body::Bytes,
@@ -14,10 +15,9 @@ use axum::{
 use chrono::Utc;
 use fabushi_harness::gateway::oauth::{
     AttemptError, AttemptState, ClaudeConfigDirRotator, ConnectMethod, ConnectMethodKind,
-    CredentialValue, FormFieldType, LMSTUDIO_DEFAULT_BASE_URL, LocalRuntimeOverrides,
-    OLLAMA_DEFAULT_BASE_URL, VLLM_DEFAULT_BASE_URL, discover_local_runtimes, validate_form_answers,
+    CredentialValue, FormFieldType, LMSTUDIO_DEFAULT_BASE_URL, OLLAMA_DEFAULT_BASE_URL,
+    VLLM_DEFAULT_BASE_URL, probe_local_runtime, validate_form_answers,
 };
-use parking_lot::RwLock;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -26,8 +26,8 @@ use crate::server::{AppState, AuthBearer};
 
 use super::store::{InsertCredentialInput, derive_credential_key, insert_credential};
 use super::{
-    CommandAttemptMeta, build_http_client, integration_id_matches, is_loopback_host,
-    resolve_integration, validate_safe_upstream_url,
+    integration_id_matches, resolve_integration, validate_and_build_ssrf_http_client,
+    validate_metadata_urls, validate_safe_upstream_url,
 };
 
 #[derive(Debug, Deserialize)]
@@ -62,18 +62,6 @@ pub struct ConnectExternalRequest {
     pub base_url: Option<String>,
     #[serde(default)]
     pub discover: Option<bool>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct StartCommandRequest {
-    #[serde(default, alias = "methodID")]
-    method_id: Option<String>,
-    #[serde(default)]
-    label: Option<String>,
-    #[serde(default)]
-    activate: Option<bool>,
-    #[serde(default)]
-    metadata: BTreeMap<String, Value>,
 }
 
 pub(crate) fn select_connect_method<'a>(
@@ -127,7 +115,7 @@ pub async fn connect_key(
     Path(id): Path<String>,
     Json(req): Json<ConnectKeyRequest>,
 ) -> Response {
-    let Some(resolved) = resolve_integration(&state, &id) else {
+    let Some(resolved) = resolve_integration(&state, auth.user_id, &id) else {
         return err_resp(
             StatusCode::NOT_FOUND,
             "integration_not_found",
@@ -167,6 +155,9 @@ pub async fn connect_key(
     for (k, v) in strip_secret_fields_for_metadata(method, &validated_fields) {
         metadata.insert(k, v);
     }
+    if let Err(msg) = validate_metadata_urls(&metadata, state.config.ssrf_allow_private_nets) {
+        return err_resp(StatusCode::BAD_REQUEST, "unsafe_upstream_url", &msg);
+    }
 
     let key = match derive_credential_key(&state) {
         Ok(k) => k,
@@ -180,21 +171,34 @@ pub async fn connect_key(
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("{} API Key", resolved.info.name));
 
+    let cred_value = CredentialValue::Key {
+        api_key: trimmed_key.to_string(),
+    };
+    if let Err(resp) = super::credentials::validate_credential_outbound_policy(
+        &state,
+        &resolved.info.id,
+        &metadata,
+        &cred_value,
+    )
+    .await
+    {
+        return resp;
+    }
+
     let input = InsertCredentialInput {
         credential_id: None,
         user_id: auth.user_id,
         integration_id: resolved.info.id.clone(),
         label,
         method_id: method.id.clone(),
-        value: CredentialValue::Key {
-            api_key: trimmed_key.to_string(),
-        },
+        value: cred_value,
         metadata,
         activate: req.activate,
     };
     match insert_credential(&state.db, &key, input) {
         Ok(summary) => {
-            super::sync_active_integration_to_magpie(&state, auth.user_id, &summary.integration_id);
+            super::sync_active_integration_to_magpie(&state, auth.user_id, &summary.integration_id)
+                .await;
             (StatusCode::CREATED, Json(summary)).into_response()
         }
         Err(e) => map_telegram_err(e),
@@ -246,7 +250,7 @@ pub async fn connect_external(
     Path(id): Path<String>,
     Json(req): Json<ConnectExternalRequest>,
 ) -> Response {
-    let Some(resolved) = resolve_integration(&state, &id) else {
+    let Some(resolved) = resolve_integration(&state, auth.user_id, &id) else {
         return err_resp(
             StatusCode::NOT_FOUND,
             "integration_not_found",
@@ -323,7 +327,10 @@ pub async fn connect_external(
             .filter(|s| !s.is_empty())
             .unwrap_or(default_url);
 
-        let parsed = match validate_safe_upstream_url(requested_url, true) {
+        let parsed = match validate_safe_upstream_url(
+            requested_url,
+            state.config.ssrf_allow_private_nets,
+        ) {
             Ok(u) => u,
             Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_endpoint", &msg),
         };
@@ -332,27 +339,26 @@ pub async fn connect_external(
         validated_fields.insert("tools_enabled_default".to_string(), json!(int_id != "vllm"));
 
         let should_probe = req.discover.unwrap_or(req.base_url.is_some());
-        if should_probe && is_loopback_host(&parsed) {
-            if let Ok(http) = build_http_client(Some(&clean_endpoint)) {
-                let mut overrides = LocalRuntimeOverrides {
-                    probe_timeout_ms: Some(1_000),
-                    ..Default::default()
-                };
-                match int_id {
-                    "ollama" => overrides.ollama_base_url = Some(clean_endpoint.clone()),
-                    "lmstudio" => overrides.lmstudio_base_url = Some(clean_endpoint.clone()),
-                    _ => overrides.vllm_base_url = Some(clean_endpoint.clone()),
-                }
-                let discovered = discover_local_runtimes(&http, Some(&overrides)).await;
-                if let Some(rt) = discovered.into_iter().find(|r| r.integration_id == int_id) {
-                    validated_fields.insert("reachable".to_string(), json!(rt.reachable));
-                    validated_fields.insert("discovered_models".to_string(), json!(rt.models));
-                    validated_fields.insert(
-                        "tools_enabled_default".to_string(),
-                        json!(rt.tools_enabled_default),
-                    );
-                }
-            }
+        if should_probe {
+            let (_, http) = match validate_and_build_ssrf_http_client(
+                &clean_endpoint,
+                state.config.ssrf_allow_private_nets,
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_endpoint", &msg),
+            };
+            let rt =
+                probe_local_runtime(&http, int_id, &clean_endpoint, Duration::from_secs(1)).await;
+            validated_fields.insert("reachable".to_string(), json!(rt.reachable));
+            validated_fields.insert("discovered_models".to_string(), json!(rt.models));
+            validated_fields.insert(
+                "tools_enabled_default".to_string(),
+                json!(rt.tools_enabled_default),
+            );
         }
     }
 
@@ -373,6 +379,9 @@ pub async fn connect_external(
             metadata.insert(extra_key.to_string(), v.clone());
         }
     }
+    if let Err(msg) = validate_metadata_urls(&metadata, state.config.ssrf_allow_private_nets) {
+        return err_resp(StatusCode::BAD_REQUEST, "unsafe_upstream_url", &msg);
+    }
 
     let key = match derive_credential_key(&state) {
         Ok(k) => k,
@@ -386,22 +395,35 @@ pub async fn connect_external(
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("{} ({})", resolved.info.name, method.label));
 
+    let cred_value = CredentialValue::External {
+        method_id: method.id.clone(),
+        settings: validated_fields,
+    };
+    if let Err(resp) = super::credentials::validate_credential_outbound_policy(
+        &state,
+        &resolved.info.id,
+        &metadata,
+        &cred_value,
+    )
+    .await
+    {
+        return resp;
+    }
+
     let input = InsertCredentialInput {
         credential_id: None,
         user_id: auth.user_id,
         integration_id: resolved.info.id.clone(),
         label,
         method_id: method.id.clone(),
-        value: CredentialValue::External {
-            method_id: method.id.clone(),
-            settings: validated_fields,
-        },
+        value: cred_value,
         metadata,
         activate: req.activate,
     };
     match insert_credential(&state.db, &key, input) {
         Ok(summary) => {
-            super::sync_active_integration_to_magpie(&state, auth.user_id, &summary.integration_id);
+            super::sync_active_integration_to_magpie(&state, auth.user_id, &summary.integration_id)
+                .await;
             (StatusCode::CREATED, Json(summary)).into_response()
         }
         Err(e) => map_telegram_err(e),
@@ -409,133 +431,16 @@ pub async fn connect_external(
 }
 
 pub async fn start_command(
-    auth: AuthBearer,
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    body: Bytes,
+    _auth: AuthBearer,
+    State(_state): State<Arc<AppState>>,
+    Path(_id): Path<String>,
+    _body: Bytes,
 ) -> Response {
-    let now_ms = Utc::now().timestamp_millis();
-    state.oauth_attempts.scrub_at(now_ms);
-    state
-        .integrations_runtime
-        .prune_evicted(&state.oauth_attempts);
-
-    let req: StartCommandRequest = if body.is_empty() {
-        StartCommandRequest::default()
-    } else {
-        let raw_val: Value = match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(e) => {
-                return err_resp(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_json",
-                    &format!("Malformed JSON: {e}"),
-                );
-            }
-        };
-        // Security: NEVER execute arbitrary user-supplied commands from request body!
-        if raw_val.get("command").is_some() || raw_val.get("args").is_some() {
-            return err_resp(
-                StatusCode::BAD_REQUEST,
-                "arbitrary_command_rejected",
-                "Client-supplied commands are forbidden; only registered integration Command methods may execute",
-            );
-        }
-        match serde_json::from_value(raw_val) {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                return err_resp(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_payload",
-                    &format!("Invalid connect/command request: {e}"),
-                );
-            }
-        }
-    };
-
-    let Some(resolved) = resolve_integration(&state, &id) else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            "integration_not_found",
-            &format!("Unknown integration '{id}'"),
-        );
-    };
-    let method = match select_connect_method(
-        &resolved.info.methods,
-        ConnectMethodKind::Command,
-        req.method_id.as_deref(),
-    ) {
-        Ok(m) => m,
-        Err(resp) => return resp,
-    };
-    if method.command.is_empty() {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "empty_registered_command",
-            "Registered integration Command method has an empty command specification",
-        );
-    }
-
-    let attempt = match state.oauth_attempts.start_command_attempt(
-        &resolved.info.id,
-        &method.id,
-        &method.command,
-        &BTreeMap::new(),
-        now_ms,
-        None,
-    ) {
-        Ok(a) => a,
-        Err(AttemptError::CommandError(msg)) => {
-            return err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "command_spawn_failed",
-                &msg,
-            );
-        }
-        Err(e) => {
-            return err_resp(
-                StatusCode::BAD_REQUEST,
-                "command_start_failed",
-                &e.to_string(),
-            );
-        }
-    };
-
-    let mut metadata = req.metadata;
-    metadata.insert("origin".to_string(), json!(resolved.info.id));
-    let env_var = method.env_vars.first().cloned();
-    if let Some(ref ev) = env_var {
-        metadata.insert("env".to_string(), json!(ev));
-    }
-
-    state.integrations_runtime.insert_command_meta(
-        attempt.attempt_id.clone(),
-        CommandAttemptMeta {
-            user_id: auth.user_id.0,
-            integration_id: resolved.info.id.clone(),
-            method_id: method.id.clone(),
-            label: req.label,
-            activate: req.activate,
-            env_var,
-            metadata,
-            saved_credential_id: Arc::new(RwLock::new(None)),
-            finalization_lock: Arc::new(tokio::sync::Mutex::new(())),
-        },
-    );
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "attempt_id": attempt.attempt_id,
-            "attemptID": attempt.attempt_id,
-            "integration_id": attempt.integration_id,
-            "method_id": attempt.method_id,
-            "status": attempt.status,
-            "message": attempt.message,
-            "time": attempt.time,
-        })),
+    err_resp(
+        StatusCode::FORBIDDEN,
+        "command_auth_disabled_on_server",
+        "Server-side subprocess execution via connect/command is disabled. Run organization auth commands locally on your client and submit the resulting token.",
     )
-        .into_response()
 }
 
 pub async fn get_command_attempt(
@@ -612,7 +517,8 @@ pub async fn get_command_attempt(
                             &state,
                             auth.user_id,
                             &summary.integration_id,
-                        );
+                        )
+                        .await;
                         *meta.saved_credential_id.write() = Some(summary.credential_id.clone());
                         status.credential_id = Some(summary.credential_id);
                     }

@@ -19,6 +19,8 @@ pub enum ServerOpsError {
     InvalidArgument(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
     #[error("permission denied: {0}")]
     PermissionDenied(String),
     #[error("service unavailable: {0}")]
@@ -39,11 +41,20 @@ impl ServerOpsError {
             Self::NotFound(_) => "not_found",
             Self::InvalidArgument(_) => "invalid_argument",
             Self::Conflict(_) => "conflict",
+            Self::Unauthorized(_) => "unauthorized",
             Self::PermissionDenied(_) => "permission_denied",
             Self::Unavailable(_) => "unavailable",
-            Self::Storage(_) | Self::Memory(_) | Self::Workspace(_) | Self::Serde(_) => {
-                "internal_error"
-            }
+            Self::Workspace(ws_err) => match ws_err {
+                crate::workspace::WorkspaceError::PathEscape { .. } => "workspace_path_escape",
+                crate::workspace::WorkspaceError::NotAGitRepository { .. }
+                | crate::workspace::WorkspaceError::InvalidWorkspaceDir { .. }
+                | crate::workspace::WorkspaceError::InvalidBranchName { .. }
+                | crate::workspace::WorkspaceError::UnbornHead { .. } => "invalid_argument",
+                crate::workspace::WorkspaceError::BranchAlreadyCheckedOut { .. }
+                | crate::workspace::WorkspaceError::UnregisteredExistingPath { .. } => "conflict",
+                _ => "internal_error",
+            },
+            Self::Storage(_) | Self::Memory(_) | Self::Serde(_) => "internal_error",
         }
     }
 
@@ -52,9 +63,20 @@ impl ServerOpsError {
             Self::NotFound(_) => 404,
             Self::InvalidArgument(_) => 400,
             Self::Conflict(_) => 409,
+            Self::Unauthorized(_) => 401,
             Self::PermissionDenied(_) => 403,
             Self::Unavailable(_) => 503,
-            Self::Storage(_) | Self::Memory(_) | Self::Workspace(_) | Self::Serde(_) => 500,
+            Self::Workspace(ws_err) => match ws_err {
+                crate::workspace::WorkspaceError::PathEscape { .. } => 403,
+                crate::workspace::WorkspaceError::NotAGitRepository { .. }
+                | crate::workspace::WorkspaceError::InvalidWorkspaceDir { .. }
+                | crate::workspace::WorkspaceError::InvalidBranchName { .. }
+                | crate::workspace::WorkspaceError::UnbornHead { .. } => 400,
+                crate::workspace::WorkspaceError::BranchAlreadyCheckedOut { .. }
+                | crate::workspace::WorkspaceError::UnregisteredExistingPath { .. } => 409,
+                _ => 500,
+            },
+            Self::Storage(_) | Self::Memory(_) | Self::Serde(_) => 500,
         }
     }
 
@@ -70,11 +92,31 @@ impl ServerOpsError {
             Self::Conflict(_) => {
                 "Choose a unique identifier or update the existing resource via PATCH instead of POST."
             }
+            Self::Unauthorized(_) => {
+                "Provide the webhook signing secret via `X-Webhook-Secret` or `Authorization: Bearer <secret>` and retry."
+            }
             Self::PermissionDenied(_) => {
                 "Verify ownership, resource enabled state, and required approval grants before retrying."
             }
             Self::Unavailable(_) => {
                 "Verify required backend dependencies or provider credentials are configured under Fabushi settings and retry."
+            }
+            Self::Workspace(crate::workspace::WorkspaceError::PathEscape { .. }) => {
+                "Specify a Git repository strictly inside your isolated workspace root."
+            }
+            Self::Workspace(
+                crate::workspace::WorkspaceError::NotAGitRepository { .. }
+                | crate::workspace::WorkspaceError::InvalidWorkspaceDir { .. }
+                | crate::workspace::WorkspaceError::InvalidBranchName { .. }
+                | crate::workspace::WorkspaceError::UnbornHead { .. },
+            ) => {
+                "Pass a valid Git repository directory with at least one commit and a valid branch name."
+            }
+            Self::Workspace(
+                crate::workspace::WorkspaceError::BranchAlreadyCheckedOut { .. }
+                | crate::workspace::WorkspaceError::UnregisteredExistingPath { .. },
+            ) => {
+                "Choose an unused branch name or clean up existing worktrees and retry."
             }
             Self::Storage(_) | Self::Memory(_) | Self::Workspace(_) | Self::Serde(_) => {
                 "Retry once; if the issue persists, inspect server logs correlated by `x-request-id`."

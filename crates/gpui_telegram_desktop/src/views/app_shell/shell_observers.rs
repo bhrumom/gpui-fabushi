@@ -1880,70 +1880,126 @@ impl AppShell {
                             }
                         }
                         BotKeyboardButtonKind::RequestPhone => {
-                            shell.refresh_contacts(cx);
-                            let own_name = shell
-                                .session_sync
-                                .username
-                                .clone()
-                                .unwrap_or_else(|| "Me".to_string());
-                            let own_phone = shell
-                                .settings_router
-                                .read(cx)
-                                .settings_main
-                                .as_ref()
-                                .map(|m| m.read(cx).profile.phone.clone())
-                                .unwrap_or_default();
-                            shell.open_modal_dialog(
-                                tr_str(lang, "分享联系方式", "Share Contact"),
-                                ModalDialogKind::ShareContact,
-                                420.0,
-                                440.0,
-                                cx,
-                            );
-                            shell.modal_container.update(cx, |m, mcx| {
-                                if !own_phone.trim().is_empty() {
-                                    m.dialog.primary_input = own_phone;
-                                }
-                                if !own_name.trim().is_empty() {
-                                    m.dialog.secondary_input = own_name;
-                                }
-                                mcx.notify();
-                            });
-                        }
-                        BotKeyboardButtonKind::RequestLocation => {
-                            shell.open_modal_dialog(
-                                tr_str(lang, "发送位置", "Send Location"),
-                                ModalDialogKind::SendLocation,
-                                420.0,
-                                420.0,
-                                cx,
-                            );
-                        }
-                        BotKeyboardButtonKind::RequestPoll => {
-                            shell.open_modal_dialog(
-                                tr_str(lang, "创建投票", "Create Poll"),
-                                ModalDialogKind::CreatePoll,
-                                440.0,
-                                540.0,
-                                cx,
-                            );
-                        }
-                        BotKeyboardButtonKind::RequestPollKind(kind) => {
-                            let is_quiz = kind
-                                .as_deref()
-                                .is_some_and(|k| k.eq_ignore_ascii_case("quiz"));
-                            shell.open_modal_dialog(
-                                tr_str(lang, "创建投票", "Create Poll"),
-                                ModalDialogKind::CreatePoll,
-                                440.0,
-                                540.0,
-                                cx,
-                            );
-                            if is_quiz {
+                            let active_chat =
+                                crate::views::app_shell::shell_actions::resolve_active_target_chat_id(
+                                    shell.stage.read(cx).active_chat_id,
+                                    shell.sidebar.read(cx).active_chat_id,
+                                );
+                            if !active_chat.is_some_and(|cid| {
+                                shell.block_if_e2ee_plaintext_unsupported(
+                                    cid,
+                                    "端到端加密聊天暂不支持分享未加密联系人",
+                                    "Unencrypted contact sharing is disabled in E2EE chats",
+                                    cx,
+                                )
+                            }) {
+                                shell.refresh_contacts(cx);
+                                let own_name = shell
+                                    .session_sync
+                                    .username
+                                    .clone()
+                                    .unwrap_or_else(|| "Me".to_string());
+                                let own_phone = shell
+                                    .settings_router
+                                    .read(cx)
+                                    .settings_main
+                                    .as_ref()
+                                    .map(|m| m.read(cx).profile.phone.clone())
+                                    .unwrap_or_default();
+                                shell.open_modal_dialog(
+                                    tr_str(lang, "分享联系方式", "Share Contact"),
+                                    ModalDialogKind::ShareContact,
+                                    420.0,
+                                    440.0,
+                                    cx,
+                                );
                                 shell.modal_container.update(cx, |m, mcx| {
-                                    m.dialog.poll_quiz_mode = true;
+                                    if !own_phone.trim().is_empty() {
+                                        m.dialog.primary_input = own_phone;
+                                    }
+                                    if !own_name.trim().is_empty() {
+                                        m.dialog.secondary_input = own_name;
+                                    }
                                     mcx.notify();
                                 });
+                            }
+                        }
+                        BotKeyboardButtonKind::RequestLocation => {
+                            let active_chat =
+                                crate::views::app_shell::shell_actions::resolve_active_target_chat_id(
+                                    shell.stage.read(cx).active_chat_id,
+                                    shell.sidebar.read(cx).active_chat_id,
+                                );
+                            if !active_chat.is_some_and(|cid| {
+                                shell.block_if_e2ee_plaintext_unsupported(
+                                    cid,
+                                    "端到端加密聊天暂不支持发送未加密位置",
+                                    "Unencrypted location sharing is disabled in E2EE chats",
+                                    cx,
+                                )
+                            }) {
+                                shell.open_modal_dialog(
+                                    tr_str(lang, "发送位置", "Send Location"),
+                                    ModalDialogKind::SendLocation,
+                                    420.0,
+                                    420.0,
+                                    cx,
+                                );
+                            }
+                        }
+                        BotKeyboardButtonKind::RequestPoll => {
+                            let active_chat =
+                                crate::views::app_shell::shell_actions::resolve_active_target_chat_id(
+                                    shell.stage.read(cx).active_chat_id,
+                                    shell.sidebar.read(cx).active_chat_id,
+                                );
+                            if !active_chat.is_some_and(|cid| {
+                                shell.block_if_e2ee_plaintext_unsupported(
+                                    cid,
+                                    "端到端加密聊天暂不支持创建未加密投票",
+                                    "Unencrypted polls are disabled in E2EE chats",
+                                    cx,
+                                )
+                            }) {
+                                shell.open_modal_dialog(
+                                    tr_str(lang, "创建投票", "Create Poll"),
+                                    ModalDialogKind::CreatePoll,
+                                    440.0,
+                                    540.0,
+                                    cx,
+                                );
+                            }
+                        }
+                        BotKeyboardButtonKind::RequestPollKind(kind) => {
+                            let active_chat =
+                                crate::views::app_shell::shell_actions::resolve_active_target_chat_id(
+                                    shell.stage.read(cx).active_chat_id,
+                                    shell.sidebar.read(cx).active_chat_id,
+                                );
+                            if !active_chat.is_some_and(|cid| {
+                                shell.block_if_e2ee_plaintext_unsupported(
+                                    cid,
+                                    "端到端加密聊天暂不支持创建未加密投票",
+                                    "Unencrypted polls are disabled in E2EE chats",
+                                    cx,
+                                )
+                            }) {
+                                let is_quiz = kind
+                                    .as_deref()
+                                    .is_some_and(|k| k.eq_ignore_ascii_case("quiz"));
+                                shell.open_modal_dialog(
+                                    tr_str(lang, "创建投票", "Create Poll"),
+                                    ModalDialogKind::CreatePoll,
+                                    440.0,
+                                    540.0,
+                                    cx,
+                                );
+                                if is_quiz {
+                                    shell.modal_container.update(cx, |m, mcx| {
+                                        m.dialog.poll_quiz_mode = true;
+                                        mcx.notify();
+                                    });
+                                }
                             }
                         }
                         BotKeyboardButtonKind::RequestPeer {
@@ -1952,48 +2008,64 @@ impl AppShell {
                             user_is_bot,
                             max_quantity,
                         } => {
-                            let mut candidates: Vec<(u64, String, bool)> = shell
-                                .session_sync
-                                .contacts_list
-                                .iter()
-                                .map(|c| {
-                                    let name = format!(
-                                        "{} {}",
-                                        c.first_name.trim(),
-                                        c.last_name.as_deref().unwrap_or("").trim()
-                                    )
-                                    .trim()
-                                    .to_string();
-                                    (
-                                        c.user_id,
-                                        if name.is_empty() {
-                                            c.username.clone().unwrap_or_else(|| format!("User #{}", c.user_id))
-                                        } else {
-                                            name
-                                        },
-                                        false,
-                                    )
-                                })
-                                .collect();
-                            for (cid, rc) in &shell.session_sync.rich_chats_by_id {
-                                let pid = rc.peer_user_id.unwrap_or(*cid);
-                                if pid > 0 && !candidates.iter().any(|(id, _, _)| *id == pid) {
-                                    candidates.push((pid, rc.title.clone(), rc.is_bot));
+                            let active_chat =
+                                crate::views::app_shell::shell_actions::resolve_active_target_chat_id(
+                                    shell.stage.read(cx).active_chat_id,
+                                    shell.sidebar.read(cx).active_chat_id,
+                                );
+                            if !active_chat.is_some_and(|cid| {
+                                shell.block_if_e2ee_plaintext_unsupported(
+                                    cid,
+                                    "端到端加密聊天暂不支持共享未加密会话对象",
+                                    "Unencrypted peer sharing is disabled in E2EE chats",
+                                    cx,
+                                )
+                            }) {
+                                let mut candidates: Vec<(u64, String, bool)> = shell
+                                    .session_sync
+                                    .contacts_list
+                                    .iter()
+                                    .map(|c| {
+                                        let name = format!(
+                                            "{} {}",
+                                            c.first_name.trim(),
+                                            c.last_name.as_deref().unwrap_or("").trim()
+                                        )
+                                        .trim()
+                                        .to_string();
+                                        (
+                                            c.user_id,
+                                            if name.is_empty() {
+                                                c.username
+                                                    .clone()
+                                                    .unwrap_or_else(|| format!("User #{}", c.user_id))
+                                            } else {
+                                                name
+                                            },
+                                            false,
+                                        )
+                                    })
+                                    .collect();
+                                for (cid, rc) in &shell.session_sync.rich_chats_by_id {
+                                    let pid = rc.peer_user_id.unwrap_or(*cid);
+                                    if pid > 0 && !candidates.iter().any(|(id, _, _)| *id == pid) {
+                                        candidates.push((pid, rc.title.clone(), rc.is_bot));
+                                    }
                                 }
+                                shell.open_modal_dialog(
+                                    tr_str(lang, "选择共享对象", "Choose Requested Peer"),
+                                    ModalDialogKind::ChooseRequestedPeer {
+                                        request_id,
+                                        peer_type,
+                                        user_is_bot,
+                                        max_quantity,
+                                        candidates,
+                                    },
+                                    420.0,
+                                    460.0,
+                                    cx,
+                                );
                             }
-                            shell.open_modal_dialog(
-                                tr_str(lang, "选择共享对象", "Choose Requested Peer"),
-                                ModalDialogKind::ChooseRequestedPeer {
-                                    request_id,
-                                    peer_type,
-                                    user_is_bot,
-                                    max_quantity,
-                                    candidates,
-                                },
-                                420.0,
-                                460.0,
-                                cx,
-                            );
                         }
                         BotKeyboardButtonKind::Buy => {
                             let balance_stars = shell

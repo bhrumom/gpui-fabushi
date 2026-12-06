@@ -1018,23 +1018,34 @@ impl DesktopLocalIpcHandler {
                 }
                 "msg.send" => {
                     let chat_id = p.get("chat_id").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let text = p
-                        .get("text")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let reply_to = p
-                        .get("reply_to")
-                        .or_else(|| p.get("reply_to_id"))
-                        .and_then(|v| v.as_u64());
-                    let http_req = gpui_telegram_client::net::SendMessageHttpRequest {
+                    if crate::views::app_shell::shell_e2ee::ShellE2eeState::is_e2ee_chat_in_local_store(
+                        &client.local_store,
                         chat_id,
-                        text,
-                        reply_to,
-                    };
-                    match client.http_client.send_message(&token, &http_req).await {
-                        Ok(sent) => Self::ipc_ok_serialized(id, &sent),
-                        Err(e) => LocalIpcResponse::err(id, "msg_send_failed", e.to_string()),
+                    ) {
+                        LocalIpcResponse::err(
+                            id,
+                            "e2ee_plaintext_forbidden",
+                            "Plaintext IPC msg.send is forbidden for E2EE chats",
+                        )
+                    } else {
+                        let text = p
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let reply_to = p
+                            .get("reply_to")
+                            .or_else(|| p.get("reply_to_id"))
+                            .and_then(|v| v.as_u64());
+                        let http_req = gpui_telegram_client::net::SendMessageHttpRequest {
+                            chat_id,
+                            text,
+                            reply_to,
+                        };
+                        match client.http_client.send_message(&token, &http_req).await {
+                            Ok(sent) => Self::ipc_ok_serialized(id, &sent),
+                            Err(e) => LocalIpcResponse::err(id, "msg_send_failed", e.to_string()),
+                        }
                     }
                 }
                 _ => LocalIpcResponse::err(

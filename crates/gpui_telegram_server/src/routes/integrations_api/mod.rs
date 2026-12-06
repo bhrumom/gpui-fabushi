@@ -104,6 +104,7 @@ pub struct IntegrationsRuntime {
     driver_overrides: Arc<RwLock<HashMap<String, DriverEndpointOverride>>>,
     oauth_extras: Arc<RwLock<HashMap<String, OAuthAttemptExtra>>>,
     command_owners: Arc<RwLock<HashMap<String, CommandAttemptMeta>>>,
+    user_wellknown_registries: Arc<RwLock<HashMap<u64, Arc<WellKnownRegistry>>>>,
 }
 
 impl IntegrationsRuntime {
@@ -151,6 +152,23 @@ impl IntegrationsRuntime {
         self.command_owners
             .write()
             .retain(|id, _| attempts.command_attempt_status(id).is_some());
+    }
+
+    /// Returns a strictly per-user `WellKnownRegistry` so user-registered manifests and
+    /// resolved configs can never leak across tenants.
+    pub fn wellknown_registry_for_user(
+        &self,
+        user_id: u64,
+        base_cache_dir: Option<&std::path::Path>,
+    ) -> Arc<WellKnownRegistry> {
+        if let Some(existing) = self.user_wellknown_registries.read().get(&user_id) {
+            return Arc::clone(existing);
+        }
+        let mut map = self.user_wellknown_registries.write();
+        Arc::clone(map.entry(user_id).or_insert_with(|| {
+            let user_dir = base_cache_dir.map(|d| d.join(format!("u_{user_id}")));
+            Arc::new(WellKnownRegistry::new(user_dir))
+        }))
     }
 }
 
@@ -293,8 +311,13 @@ pub(crate) struct ResolvedIntegration {
     pub resolved_config: Option<Value>,
 }
 
-/// Resolves an integration by built-in ID (or canonical alias) or registered well-known origin.
-pub(crate) fn resolve_integration(state: &AppState, raw_id: &str) -> Option<ResolvedIntegration> {
+/// Resolves an integration by built-in ID (or canonical alias) or the caller's own
+/// registered well-known origin.
+pub(crate) fn resolve_integration(
+    state: &AppState,
+    user_id: gpui_telegram_core::types::UserId,
+    raw_id: &str,
+) -> Option<ResolvedIntegration> {
     let trimmed = raw_id.trim();
     if trimmed.is_empty() {
         return None;
@@ -305,14 +328,17 @@ pub(crate) fn resolve_integration(state: &AppState, raw_id: &str) -> Option<Reso
             resolved_config: None,
         });
     }
-    if let Some(entry) = state.wellknown_registry.get_cached_entry(trimmed) {
+    let user_wk = state
+        .integrations_runtime
+        .wellknown_registry_for_user(user_id.0, state.wellknown_registry.cache_dir());
+    if let Some(entry) = user_wk.get_cached_entry(trimmed) {
         return Some(ResolvedIntegration {
             info: WellKnownRegistry::to_integration_info(&entry),
             resolved_config: entry.resolved_config,
         });
     }
     let normalized = normalize_wellknown_origin(trimmed).ok();
-    for entry in state.wellknown_registry.list_entries() {
+    for entry in user_wk.list_entries() {
         if entry.origin.eq_ignore_ascii_case(trimmed)
             || normalized
                 .as_deref()
@@ -354,13 +380,13 @@ pub use crate::routes::magpie_api::sync_active_integration_to_magpie;
 /// non-loopback hosts.
 pub(crate) fn validate_safe_upstream_url(
     raw: &str,
-    allow_http_loopback: bool,
+    allow_private_nets: bool,
 ) -> Result<Url, String> {
-    let parsed = Url::parse(raw.trim()).map_err(|e| format!("invalid URL '{raw}': {e}"))?;
+    let (parsed, _, _) = crate::security::ssrf::validate_url_syntax(raw, allow_private_nets)?;
     let loopback = is_loopback_host(&parsed);
     match parsed.scheme() {
         "https" => {}
-        "http" if allow_http_loopback && loopback => {}
+        "http" if allow_private_nets && loopback => {}
         "http" => {
             return Err("plain HTTP is only permitted for loopback hosts; use HTTPS".to_string());
         }
@@ -368,24 +394,51 @@ pub(crate) fn validate_safe_upstream_url(
             return Err(format!("unsupported URL scheme '{other}'"));
         }
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("embedded credentials in upstream URL are forbidden".to_string());
-    }
-    if !(allow_http_loopback && loopback) {
-        crate::security::ssrf::validate_url_syntax(raw, false)?;
-    }
     Ok(parsed)
 }
 
-pub(crate) fn build_http_client(target_url: Option<&str>) -> Result<reqwest::Client, String> {
-    if target_url
-        .and_then(|u| Url::parse(u).ok())
-        .is_some_and(|u| is_loopback_host(&u))
-    {
-        Ok(crate::security::ssrf::shared_loopback_http_client().clone())
-    } else {
-        Ok(crate::security::ssrf::shared_http_client().clone())
+pub(crate) fn validate_metadata_urls(
+    metadata: &BTreeMap<String, Value>,
+    allow_private_nets: bool,
+) -> Result<(), String> {
+    for key in [
+        "instanceUrl",
+        "enterpriseUrl",
+        "baseUrl",
+        "base_url",
+        "endpoint",
+        "server",
+    ] {
+        if let Some(raw) = metadata
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_safe_upstream_url(raw, allow_private_nets)
+                .map_err(|reason| format!("metadata.{key}: {reason}"))?;
+        }
     }
+    Ok(())
+}
+
+pub(crate) async fn validate_and_build_ssrf_http_client(
+    raw_url: &str,
+    allow_private_nets: bool,
+    connect_timeout: std::time::Duration,
+    total_timeout: std::time::Duration,
+) -> Result<(crate::security::ssrf::ValidatedOutboundUrl, reqwest::Client), String> {
+    let _ = validate_safe_upstream_url(raw_url, allow_private_nets)?;
+    let validated =
+        crate::security::ssrf::validate_outbound_url(raw_url, allow_private_nets).await?;
+    let client = crate::security::ssrf::ssrf_http_client_for(
+        &validated,
+        false,
+        connect_timeout,
+        total_timeout,
+    )
+    .map_err(|e| format!("http client error: {e}"))?;
+    Ok((validated, client))
 }
 
 pub(crate) fn attach_user_connections(
@@ -432,7 +485,10 @@ async fn list_integrations(auth: AuthBearer, State(state): State<Arc<AppState>>)
         let creds = grouped.get(&k).map(Vec::as_slice).unwrap_or(&[]);
         views.push(attach_user_connections(info, None, creds));
     }
-    let mut wk_entries = state.wellknown_registry.list_entries();
+    let user_wk = state
+        .integrations_runtime
+        .wellknown_registry_for_user(auth.user_id.0, state.wellknown_registry.cache_dir());
+    let mut wk_entries = user_wk.list_entries();
     wk_entries.sort_by(|a, b| a.origin.cmp(&b.origin));
     for entry in wk_entries {
         let info = WellKnownRegistry::to_integration_info(&entry);
@@ -454,7 +510,7 @@ async fn get_integration(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
-    let Some(resolved) = resolve_integration(&state, &id) else {
+    let Some(resolved) = resolve_integration(&state, auth.user_id, &id) else {
         return err_resp(
             StatusCode::NOT_FOUND,
             "integration_not_found",

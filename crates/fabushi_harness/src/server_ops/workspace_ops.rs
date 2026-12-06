@@ -88,6 +88,26 @@ impl FabushiWorkspaceOps {
         branch: Option<&str>,
         label: Option<String>,
     ) -> Result<WorktreeEntry, ServerOpsError> {
+        self.create_worktree_inner(repo_root, None, branch, label)
+    }
+
+    pub fn create_worktree_confined(
+        &self,
+        repo_root: &Path,
+        confine_root: &Path,
+        branch: Option<&str>,
+        label: Option<String>,
+    ) -> Result<WorktreeEntry, ServerOpsError> {
+        self.create_worktree_inner(repo_root, Some(confine_root), branch, label)
+    }
+
+    fn create_worktree_inner(
+        &self,
+        repo_root: &Path,
+        confine_root: Option<&Path>,
+        branch: Option<&str>,
+        label: Option<String>,
+    ) -> Result<WorktreeEntry, ServerOpsError> {
         if !repo_root.is_dir() {
             return Err(ServerOpsError::InvalidArgument(
                 crate::engine::p0::format_actionable_error(
@@ -100,13 +120,23 @@ impl FabushiWorkspaceOps {
             ));
         }
         let id = format!("wt_{}", Uuid::new_v4().simple());
-        let lease = WorkspaceManager::acquire_git_worktree(
-            repo_root,
-            &self.worktrees_root,
-            &id,
-            branch,
-            false,
-        )?;
+        let lease = match confine_root {
+            Some(root) => WorkspaceManager::acquire_git_worktree_confined(
+                repo_root,
+                root,
+                &self.worktrees_root,
+                &id,
+                branch,
+                false,
+            )?,
+            None => WorkspaceManager::acquire_git_worktree(
+                repo_root,
+                &self.worktrees_root,
+                &id,
+                branch,
+                false,
+            )?,
+        };
         let now = Utc::now().to_rfc3339();
         let resolved_branch = match lease.kind() {
             WorkspaceLeaseKind::GitWorktree { branch, .. } => branch.clone(),

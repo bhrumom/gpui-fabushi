@@ -29,6 +29,7 @@ pub const E2EE_LOW_OTPK_THRESHOLD: usize = 5;
 pub const E2EE_PLAINTEXT_CACHE_META_KEY: &str = "e2ee_decrypted_plaintexts_v1";
 pub const E2EE_SECRET_CHATS_META_KEY: &str = "e2ee_secret_chats_v1";
 pub const E2EE_ENCRYPTED_GROUPS_META_KEY: &str = "e2ee_encrypted_groups_v1";
+pub const E2EE_DESTROYED_SECRET_CHATS_META_KEY: &str = "e2ee_destroyed_secret_chats_v1";
 const MAX_CACHED_PLAINTEXTS: usize = 4096;
 
 #[derive(Debug, Clone, Default)]
@@ -39,6 +40,7 @@ pub struct ShellE2eeState {
     pub probed_non_secret_chats: HashSet<u64>,
     pub probing_secret_chats: HashSet<u64>,
     pub encrypted_group_chat_ids: HashSet<u64>,
+    pub destroyed_secret_chat_ids: HashSet<u64>,
     pub decrypted_plaintexts: HashMap<(u64, u64), String>,
     pub pending_outgoing_plaintexts: HashMap<u64, VecDeque<(u64, String)>>,
     pub processed_skd_ids: HashSet<(u64, u64)>,
@@ -57,6 +59,7 @@ impl ShellE2eeState {
         self.probed_non_secret_chats.clear();
         self.probing_secret_chats.clear();
         self.encrypted_group_chat_ids.clear();
+        self.destroyed_secret_chat_ids.clear();
         self.decrypted_plaintexts.clear();
         self.pending_outgoing_plaintexts.clear();
         self.processed_skd_ids.clear();
@@ -68,11 +71,20 @@ impl ShellE2eeState {
             if let Ok(map) = serde_json::from_str::<HashMap<String, SecretChatDto>>(&raw) {
                 for (k, sc) in map {
                     if let Ok(cid) = k.parse::<u64>() {
-                        if sc.state != "destroyed" {
+                        if sc.state == "destroyed" {
+                            self.destroyed_secret_chat_ids.insert(cid);
+                        } else {
                             self.probed_non_secret_chats.remove(&cid);
                             self.secret_chats_by_id.insert(cid, sc);
                         }
                     }
+                }
+            }
+        }
+        if let Some(raw) = store.get_cache_meta(E2EE_DESTROYED_SECRET_CHATS_META_KEY) {
+            if let Ok(ids) = serde_json::from_str::<Vec<u64>>(&raw) {
+                for cid in ids {
+                    self.destroyed_secret_chat_ids.insert(cid);
                 }
             }
         }
@@ -145,6 +157,14 @@ impl ShellE2eeState {
         ids.sort_unstable();
         if let Ok(json) = serde_json::to_string(&ids) {
             store.set_cache_meta(E2EE_ENCRYPTED_GROUPS_META_KEY, &json);
+        }
+    }
+
+    pub fn persist_destroyed_secret_chats(&self, store: &LocalStore) {
+        let mut ids: Vec<u64> = self.destroyed_secret_chat_ids.iter().copied().collect();
+        ids.sort_unstable();
+        if let Ok(json) = serde_json::to_string(&ids) {
+            store.set_cache_meta(E2EE_DESTROYED_SECRET_CHATS_META_KEY, &json);
         }
     }
 
@@ -223,8 +243,14 @@ impl ShellE2eeState {
                     .insert(sc.participant_user_id, k.clone());
             }
         }
+        if sc.state == "destroyed" {
+            self.destroyed_secret_chat_ids.insert(cid);
+        } else {
+            self.destroyed_secret_chat_ids.remove(&cid);
+        }
         self.secret_chats_by_id.insert(cid, sc);
         self.persist_secret_chats(store);
+        self.persist_destroyed_secret_chats(store);
         if ttl_gt_zero {
             // Scrub any previously persisted entries for this TTL>0 Secret Chat from disk.
             self.persist_plaintexts(store);
@@ -259,6 +285,31 @@ impl ShellE2eeState {
 
     pub fn is_encrypted_group(&self, chat_id: u64) -> bool {
         self.encrypted_group_chat_ids.contains(&chat_id)
+    }
+
+    pub fn is_e2ee_chat_in_local_store(store: &LocalStore, chat_id: u64) -> bool {
+        if let Some(raw) = store.get_cache_meta(E2EE_SECRET_CHATS_META_KEY) {
+            if let Ok(map) = serde_json::from_str::<HashMap<String, SecretChatDto>>(&raw) {
+                if map.contains_key(&chat_id.to_string()) {
+                    return true;
+                }
+            }
+        }
+        if let Some(raw) = store.get_cache_meta(E2EE_DESTROYED_SECRET_CHATS_META_KEY) {
+            if let Ok(ids) = serde_json::from_str::<Vec<u64>>(&raw) {
+                if ids.contains(&chat_id) {
+                    return true;
+                }
+            }
+        }
+        if let Some(raw) = store.get_cache_meta(E2EE_ENCRYPTED_GROUPS_META_KEY) {
+            if let Ok(ids) = serde_json::from_str::<Vec<u64>>(&raw) {
+                if ids.contains(&chat_id) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -511,11 +562,43 @@ pub fn build_secret_chat_inspector_snapshot(
 }
 
 impl AppShell {
+    pub fn is_e2ee_chat(&self, chat_id: u64) -> bool {
+        self.e2ee_state.is_secret_chat(chat_id)
+            || self.e2ee_state.is_encrypted_group(chat_id)
+            || self.e2ee_state.destroyed_secret_chat_ids.contains(&chat_id)
+    }
+
+    pub(crate) fn block_if_e2ee_plaintext_unsupported(
+        &mut self,
+        chat_id: u64,
+        zh: &str,
+        en: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_e2ee_chat(chat_id) {
+            return false;
+        }
+        let lang = self.active_lang_id();
+        let msg = tr_str(lang, zh, en).to_string();
+        if self.is_chat_visible_for_toast(chat_id, cx) {
+            self.show_chat_toast(chat_id, msg, 3000, cx);
+        } else {
+            self.show_toast(msg, 3000, cx);
+        }
+        true
+    }
+
     /// Hydrates cached E2EE state and publishes initial 20 OTPKs + Ed25519-signed SPK once per auth generation.
     pub fn bootstrap_e2ee_on_session_auth(&mut self, cx: &mut Context<Self>) {
         self.e2ee_state
             .hydrate_from_local_store(&self.client.local_store);
-        let secret_cids: Vec<u64> = self.e2ee_state.secret_chats_by_id.keys().copied().collect();
+        let secret_cids: Vec<u64> = self
+            .e2ee_state
+            .secret_chats_by_id
+            .keys()
+            .chain(self.e2ee_state.destroyed_secret_chat_ids.iter())
+            .copied()
+            .collect();
         for sc_cid in secret_cids {
             self.enforce_secret_chat_no_forwards(sc_cid, cx);
         }
@@ -600,15 +683,13 @@ impl AppShell {
                 match res {
                     Ok(sc) => {
                         if sc.state == "destroyed" {
-                            shell
-                                .e2ee_state
-                                .purge_chat(chat_id, &shell.client.local_store);
-                        } else {
-                            shell
-                                .e2ee_state
-                                .upsert_secret_chat(sc, &shell.client.local_store);
-                            shell.enforce_secret_chat_no_forwards(chat_id, cx);
+                            shell.apply_secret_chat_destroyed_locally(chat_id, cx);
+                            return;
                         }
+                        shell
+                            .e2ee_state
+                            .upsert_secret_chat(sc, &shell.client.local_store);
+                        shell.enforce_secret_chat_no_forwards(chat_id, cx);
                         if shell.stage.read(cx).active_chat_id == Some(chat_id) {
                             shell.push_e2ee_state_to_inspector_and_stage(chat_id, cx);
                         }
@@ -626,7 +707,9 @@ impl AppShell {
 
     /// Marks Secret Chats as `NoForwards` across both `ConversationStage` and `DownloadsManagerView`.
     pub fn enforce_secret_chat_no_forwards(&mut self, chat_id: u64, cx: &mut Context<Self>) {
-        if self.e2ee_state.is_secret_chat(chat_id) {
+        if self.e2ee_state.is_secret_chat(chat_id)
+            || self.e2ee_state.destroyed_secret_chat_ids.contains(&chat_id)
+        {
             self.stage.update(cx, |st, _| {
                 st.set_chat_no_forwards(chat_id, true);
             });
@@ -681,11 +764,27 @@ impl AppShell {
     }
 
     pub fn apply_secret_chat_destroyed_locally(&mut self, chat_id: u64, cx: &mut Context<Self>) {
+        self.e2ee_state.destroyed_secret_chat_ids.insert(chat_id);
+        self.e2ee_state
+            .persist_destroyed_secret_chats(&self.client.local_store);
         self.e2ee_state
             .purge_chat(chat_id, &self.client.local_store);
+        self.session_sync.last_draft_text_by_chat.remove(&chat_id);
+        self.session_sync.last_saved_draft_by_chat.remove(&chat_id);
+        self.session_sync
+            .bump_draft_op_gen_and_clear_in_flight(chat_id);
+        self.session_sync.draft_debounce_gen = self.session_sync.draft_debounce_gen.wrapping_add(1);
+        self.client
+            .local_store
+            .set_draft(ChatId(chat_id as i64), None);
         self.clear_persisted_local_messages_for_chat(chat_id);
         self.client.local_store.remove_chat(ChatId(chat_id as i64));
         if self.stage.read(cx).active_chat_id == Some(chat_id) {
+            self.composer.update(cx, |c, ccx| {
+                c.clear();
+                c.cancel_reply_or_edit();
+                ccx.notify();
+            });
             self.stage.update(cx, |st, scx| {
                 st.messages.clear();
                 st.chat_histories.remove(&chat_id);
@@ -704,6 +803,7 @@ impl AppShell {
             });
         }
         self.sidebar.update(cx, |sb, sbcx| {
+            sb.set_draft(chat_id, String::new());
             sb.dialogs.retain(|d| d.id != chat_id);
             sb.recompute_folder_badges();
             sbcx.notify();
@@ -752,6 +852,10 @@ impl AppShell {
             {
                 let _ = weak.update(app, |shell, cx| {
                     if !fence.is_valid(shell) {
+                        return;
+                    }
+                    if sc.state == "destroyed" {
+                        shell.apply_secret_chat_destroyed_locally(chat_u64, cx);
                         return;
                     }
                     shell
@@ -1150,6 +1254,28 @@ impl AppShell {
                     self.e2ee_state.encrypted_group_chat_ids.insert(chat_id);
                 } else {
                     self.e2ee_state.encrypted_group_chat_ids.remove(&chat_id);
+                    // Scrub any in-memory E2EE-authored draft so disabling group E2EE can never
+                    // subsequently flush or upload sensitive text in cleartext.
+                    self.session_sync.last_draft_text_by_chat.remove(&chat_id);
+                    self.session_sync.last_saved_draft_by_chat.remove(&chat_id);
+                    self.session_sync
+                        .bump_draft_op_gen_and_clear_in_flight(chat_id);
+                    self.session_sync.draft_debounce_gen =
+                        self.session_sync.draft_debounce_gen.wrapping_add(1);
+                    self.client
+                        .local_store
+                        .set_draft(ChatId(chat_id as i64), None);
+                    self.sidebar.update(cx, |sb, sbcx| {
+                        sb.set_draft(chat_id, String::new());
+                        sbcx.notify();
+                    });
+                    if self.stage.read(cx).active_chat_id == Some(chat_id) {
+                        self.composer.update(cx, |c, ccx| {
+                            c.clear();
+                            c.cancel_reply_or_edit();
+                            ccx.notify();
+                        });
+                    }
                 }
                 self.e2ee_state
                     .persist_encrypted_groups(&self.client.local_store);
@@ -1186,6 +1312,21 @@ impl AppShell {
         reply_ref: Option<ReplyReference>,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.e2ee_state.destroyed_secret_chat_ids.contains(&chat_id) {
+            let lang = self.active_lang_id();
+            self.show_chat_toast(
+                chat_id,
+                tr_str(
+                    lang,
+                    "此私密聊天已销毁",
+                    "This Secret Chat has been destroyed",
+                )
+                .to_string(),
+                2800,
+                cx,
+            );
+            return true;
+        }
         let is_secret = self.e2ee_state.is_secret_chat(chat_id);
         let is_enc_group = self.e2ee_state.is_encrypted_group(chat_id);
         if !is_secret && !is_enc_group {
@@ -1504,6 +1645,21 @@ impl AppShell {
         reply_to: Option<i64>,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.e2ee_state.destroyed_secret_chat_ids.contains(&chat_id) {
+            let lang = self.active_lang_id();
+            self.show_chat_toast(
+                chat_id,
+                tr_str(
+                    lang,
+                    "此私密聊天已销毁",
+                    "This Secret Chat has been destroyed",
+                )
+                .to_string(),
+                2800,
+                cx,
+            );
+            return true;
+        }
         let is_secret = self.e2ee_state.is_secret_chat(chat_id);
         let is_enc_group = self.e2ee_state.is_encrypted_group(chat_id);
         if !is_secret && !is_enc_group {

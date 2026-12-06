@@ -914,11 +914,14 @@ impl LocalStore {
                 false
             }
         };
-        if let (Some(db), Some(cid)) = (&self.sqlite, cid_u64) {
-            db.delete_cached_dialog_summary(cid);
-            db.delete_cached_rich_chat(cid);
-            if clear_last_active {
-                db.save_meta_value(META_KEY_LAST_ACTIVE_CHAT_ID, None);
+        if let Some(db) = &self.sqlite {
+            db.set_draft(chat_id, None);
+            if let Some(cid) = cid_u64 {
+                db.delete_cached_dialog_summary(cid);
+                db.delete_cached_rich_chat(cid);
+                if clear_last_active {
+                    db.save_meta_value(META_KEY_LAST_ACTIVE_CHAT_ID, None);
+                }
             }
         }
     }
@@ -2007,15 +2010,31 @@ impl LocalStore {
                     if let Some(parent) = key_path.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
-                    if std::fs::write(&key_path, generated).is_ok() {
+                    let wrote = {
                         #[cfg(unix)]
                         {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = std::fs::set_permissions(
-                                &key_path,
-                                std::fs::Permissions::from_mode(0o600),
-                            );
+                            use std::io::Write;
+                            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                            std::fs::OpenOptions::new()
+                                .create(true)
+                                .write(true)
+                                .truncate(true)
+                                .mode(0o600)
+                                .open(&key_path)
+                                .and_then(|mut f| {
+                                    let _ = f.set_permissions(std::fs::Permissions::from_mode(
+                                        0o600,
+                                    ));
+                                    f.write_all(&generated)
+                                })
+                                .is_ok()
                         }
+                        #[cfg(not(unix))]
+                        {
+                            std::fs::write(&key_path, generated).is_ok()
+                        }
+                    };
+                    if wrote {
                         key_opt = Some(generated);
                     }
                 }

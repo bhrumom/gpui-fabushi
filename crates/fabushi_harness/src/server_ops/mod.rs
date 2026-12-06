@@ -239,4 +239,76 @@ mod tests {
             .expect_err("line=0 must fail");
         assert_eq!(ann_err.code(), "invalid_argument");
     }
+
+    #[tokio::test]
+    async fn webhook_ingest_enforces_constant_time_secret_and_fails_closed_on_missing_or_corrupt_hash()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(FabushiStateDb::open(dir.path().join("state.db")).expect("db"));
+        let mem = Arc::new(
+            FabushiMemoryService::open(
+                dir.path().join("l1"),
+                Arc::clone(&db),
+                dir.path().join("search.db"),
+                L1MemoryLimits::default(),
+            )
+            .expect("mem"),
+        );
+        let ops = FabushiServerOps::new(Arc::clone(&db), mem, dir.path().join("wt"));
+
+        let hook = ops
+            .bots()
+            .create_webhook("bot_1".into(), "Signed Hook".into(), "top-secret-key-42")
+            .expect("create webhook");
+
+        // 1. Missing secret -> 401 Unauthorized.
+        let err_missing = ops
+            .bots()
+            .ingest_webhook(&hook.id, None, "push".into(), json!({}))
+            .expect_err("missing secret must fail");
+        assert_eq!(err_missing.http_status_code(), 401);
+        assert_eq!(err_missing.code(), "unauthorized");
+
+        // 2. Wrong secret -> 401 Unauthorized.
+        let err_wrong = ops
+            .bots()
+            .ingest_webhook(&hook.id, Some("wrong-key"), "push".into(), json!({}))
+            .expect_err("wrong secret must fail");
+        assert_eq!(err_wrong.http_status_code(), 401);
+        assert_eq!(err_wrong.code(), "unauthorized");
+
+        // 3. Valid secret -> succeeds and persists call record.
+        let call = ops
+            .bots()
+            .ingest_webhook(
+                &hook.id,
+                Some("top-secret-key-42"),
+                "push".into(),
+                json!({ "ok": true }),
+            )
+            .expect("valid secret must succeed");
+        assert_eq!(call.status, "accepted");
+        assert_eq!(ops.bots().list_webhook_calls(&hook.id).expect("calls").len(), 1);
+
+        // 4. Corrupt / empty stored secret_sha256 -> fails closed with 401 Unauthorized.
+        for bad_hash in ["", "not-hex!!!", "deadbeef"] {
+            let mut corrupt = hook.clone();
+            corrupt.secret_sha256 = bad_hash.to_string();
+            let raw = serde_json::to_string(&corrupt).expect("serialize");
+            db.kv_set(&format!("ops:webhook:{}", hook.id), &raw)
+                .expect("write corrupt webhook");
+            let err_corrupt = ops
+                .bots()
+                .ingest_webhook(
+                    &hook.id,
+                    Some("top-secret-key-42"),
+                    "push".into(),
+                    json!({}),
+                )
+                .expect_err("corrupt secret_sha256 must fail closed");
+            assert_eq!(err_corrupt.http_status_code(), 401);
+            assert_eq!(err_corrupt.code(), "unauthorized");
+        }
+    }
 }
+

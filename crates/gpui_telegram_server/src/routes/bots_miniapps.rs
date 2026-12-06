@@ -7356,6 +7356,18 @@ pub async fn miniapps_action(
         h_req.caller_owns_bot = Some(owns_bot);
         h_req.skip_slash_commands = true;
 
+        let copilot_provs = engine.resolve_providers(h_req.user_id.as_deref());
+        if let Err(resp) = crate::routes::magpie_api::validate_router_providers_for_execution(
+            &state,
+            &copilot_provs,
+            None,
+            h_req.model.as_deref(),
+        )
+        .await
+        {
+            return resp;
+        }
+
         let (ok, ai_reply, next_state, toast) = match engine.run_turn(h_req).await {
             Ok(res) if !res.response_text.trim().is_empty() => {
                 let raw = res.response_text.trim();

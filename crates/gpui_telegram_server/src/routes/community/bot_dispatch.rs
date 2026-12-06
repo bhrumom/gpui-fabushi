@@ -423,15 +423,26 @@ pub async fn generate_bot_reply_text(
                     skip_slash_commands: true,
                     ..Default::default()
                 };
-                if let Ok(Ok(turn)) = tokio::time::timeout(
-                    std::time::Duration::from_secs(6),
-                    inst.hermes().run_turn(req),
+                let bot_provs = inst.hermes().resolve_providers(req.user_id.as_deref());
+                if crate::routes::magpie_api::validate_router_providers_for_execution(
+                    state,
+                    &bot_provs,
+                    None,
+                    req.model.as_deref(),
                 )
                 .await
+                .is_ok()
                 {
-                    let txt = turn.response_text.trim().to_string();
-                    if !txt.is_empty() {
-                        candidate = Some(txt);
+                    if let Ok(Ok(turn)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(6),
+                        inst.hermes().run_turn(req),
+                    )
+                    .await
+                    {
+                        let txt = turn.response_text.trim().to_string();
+                        if !txt.is_empty() {
+                            candidate = Some(txt);
+                        }
                     }
                 }
             }

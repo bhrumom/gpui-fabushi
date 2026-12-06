@@ -40,6 +40,11 @@ pub enum WorkspaceError {
     UnregisteredExistingPath { path: PathBuf, repo_root: PathBuf },
     #[error("failed to acquire cross-process lock `{lock_path}`: {reason}")]
     LockFailed { lock_path: PathBuf, reason: String },
+    #[error("resolved git repository `{path}` escapes confined workspace `{confine_root}`")]
+    PathEscape {
+        path: PathBuf,
+        confine_root: PathBuf,
+    },
     #[error("git command `{command}` failed: {stderr}")]
     GitCommandFailed { command: String, stderr: String },
     #[error("filesystem I/O error: {0}")]
@@ -201,17 +206,33 @@ impl WorkspaceManager {
     /// Acquires both an in-process per-repo mutex and a cross-process `fs2` exclusive file lock,
     /// then strictly runs `git worktree prune` -> `git worktree list --porcelain` -> check/add.
     pub fn acquire_git_worktree(
-        repo_root: &Path,
-        worktrees_root: &Path,
-        lease_slug: &str,
-        preferred_branch: Option<&str>,
-        auto_cleanup_on_drop: bool,
+        repo_root: &Path, worktrees_root: &Path, lease_slug: &str,
+        preferred_branch: Option<&str>, auto_cleanup_on_drop: bool,
+    ) -> Result<WorkspaceLease, WorkspaceError> {
+        Self::acquire_git_worktree_inner(
+            repo_root, None, worktrees_root, lease_slug, preferred_branch, auto_cleanup_on_drop,
+        )
+    }
+
+    /// Confined variant of [`Self::acquire_git_worktree`] for multi-tenant server routes:
+    /// prevents `git rev-parse` from walking upward above `confine_root` or following `.git`
+    /// gitlinks outside `confine_root`.
+    pub fn acquire_git_worktree_confined(
+        repo_root: &Path, confine_root: &Path, worktrees_root: &Path, lease_slug: &str,
+        preferred_branch: Option<&str>, auto_cleanup_on_drop: bool,
+    ) -> Result<WorkspaceLease, WorkspaceError> {
+        Self::acquire_git_worktree_inner(
+            repo_root, Some(confine_root), worktrees_root, lease_slug, preferred_branch,
+            auto_cleanup_on_drop,
+        )
+    }
+
+    fn acquire_git_worktree_inner(
+        repo_root: &Path, confine_root: Option<&Path>, worktrees_root: &Path, lease_slug: &str,
+        preferred_branch: Option<&str>, auto_cleanup_on_drop: bool,
     ) -> Result<WorkspaceLease, WorkspaceError> {
         let canonical_in = canonical_existing_dir(repo_root)?;
-        let actual_root =
-            git_repo_root(&canonical_in).ok_or_else(|| WorkspaceError::NotAGitRepository {
-                path: canonical_in.clone(),
-            })?;
+        let actual_root = resolve_git_repo_root(&canonical_in, confine_root)?;
 
         DualRepoLock::with_lock(&actual_root, worktrees_root, || {
             // Ensure repository has an initial commit so worktree creation succeeds cleanly.
@@ -299,12 +320,12 @@ impl WorkspaceManager {
                 }
                 run_git_ok(
                     &actual_root,
-                    &["worktree", "add", &target_str, &desired_branch],
+                    &["worktree", "add", "--", &target_str, &desired_branch],
                 )?;
             } else {
                 run_git_ok(
                     &actual_root,
-                    &["worktree", "add", "-b", &desired_branch, &target_str],
+                    &["worktree", "add", "-b", &desired_branch, "--", &target_str],
                 )?;
             }
 
@@ -335,10 +356,7 @@ impl WorkspaceManager {
         force: bool,
     ) -> Result<(), WorkspaceError> {
         let canonical_in = canonical_existing_dir(repo_root)?;
-        let actual_root =
-            git_repo_root(&canonical_in).ok_or_else(|| WorkspaceError::NotAGitRepository {
-                path: canonical_in.clone(),
-            })?;
+        let actual_root = resolve_git_repo_root(&canonical_in, None)?;
         DualRepoLock::with_lock(&actual_root, worktrees_root, || {
             let canonical_wt_root = normalize_git_path(
                 std::fs::canonicalize(worktrees_root)
@@ -361,6 +379,7 @@ impl WorkspaceManager {
                 if force {
                     args.push("--force");
                 }
+                args.push("--");
                 args.push(&path_str);
                 if let Err(git_err) = run_git_ok(&actual_root, &args) {
                     if !force {
@@ -387,10 +406,7 @@ impl WorkspaceManager {
     /// Lists all active worktrees registered on `repo_root`.
     pub fn list_worktrees(repo_root: &Path) -> Result<Vec<WorktreeEntry>, WorkspaceError> {
         let canonical_in = canonical_existing_dir(repo_root)?;
-        let actual_root =
-            git_repo_root(&canonical_in).ok_or_else(|| WorkspaceError::NotAGitRepository {
-                path: canonical_in.clone(),
-            })?;
+        let actual_root = resolve_git_repo_root(&canonical_in, None)?;
         list_worktrees_unlocked(&actual_root)
     }
 
@@ -401,10 +417,7 @@ impl WorkspaceManager {
         worktrees_root: &Path,
     ) -> Result<OrphanCleanupReport, WorkspaceError> {
         let canonical_in = canonical_existing_dir(repo_root)?;
-        let actual_root =
-            git_repo_root(&canonical_in).ok_or_else(|| WorkspaceError::NotAGitRepository {
-                path: canonical_in.clone(),
-            })?;
+        let actual_root = resolve_git_repo_root(&canonical_in, None)?;
         DualRepoLock::with_lock(&actual_root, worktrees_root, || {
             run_git_ok(&actual_root, &["worktree", "prune"])?;
             let pruned_metadata = true;
@@ -550,60 +563,78 @@ fn canonical_existing_dir(path: &Path) -> Result<PathBuf, WorkspaceError> {
         })
 }
 
-fn git_repo_root(path: &Path) -> Option<PathBuf> {
-    let out = run_git_ok(path, &["rev-parse", "--show-toplevel"]).ok()?;
-    let trimmed = out.trim();
-    if trimmed.is_empty() {
-        return None;
+fn resolve_git_repo_root(
+    canonical_in: &Path, confine_root: Option<&Path>,
+) -> Result<PathBuf, WorkspaceError> {
+    let canon_confine = match confine_root {
+        Some(root) => {
+            let c = canonical_existing_dir(root)?;
+            if !canonical_in.starts_with(&c) {
+                return Err(WorkspaceError::PathEscape { path: canonical_in.to_path_buf(), confine_root: c });
+            }
+            Some(c)
+        }
+        None => None,
+    };
+    let ceiling = canon_confine
+        .as_ref()
+        .and_then(|c| c.parent())
+        .map(|p| normalize_git_path(p.to_path_buf()));
+    let out = run_git_raw_with_ceiling(
+        canonical_in, ceiling.as_deref(), &["rev-parse", "--show-toplevel", "--git-common-dir"],
+    )?;
+    if !out.status.success() {
+        return Err(WorkspaceError::NotAGitRepository { path: canonical_in.to_path_buf() });
     }
-    std::fs::canonicalize(trimmed)
-        .ok()
-        .map(normalize_git_path)
-        .or_else(|| Some(normalize_git_path(PathBuf::from(trimmed))))
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(toplevel_raw) = lines.next() else {
+        return Err(WorkspaceError::NotAGitRepository { path: canonical_in.to_path_buf() });
+    };
+    let actual_root = normalize_git_path(
+        std::fs::canonicalize(toplevel_raw).unwrap_or_else(|_| PathBuf::from(toplevel_raw)),
+    );
+    if let Some(ref c) = canon_confine {
+        let common_raw = lines.next().unwrap_or("");
+        let p = PathBuf::from(common_raw);
+        let common_path = if p.is_relative() { canonical_in.join(p) } else { p };
+        let actual_common =
+            normalize_git_path(std::fs::canonicalize(&common_path).unwrap_or(common_path));
+        if common_raw.is_empty() || !actual_root.starts_with(c) || !actual_common.starts_with(c) {
+            return Err(WorkspaceError::PathEscape { path: actual_root, confine_root: c.clone() });
+        }
+    }
+    Ok(actual_root)
 }
 
 fn current_branch_name(cwd: &Path) -> Option<String> {
     let out = run_git_ok(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
     let trimmed = out.trim();
-    if trimmed.is_empty() || trimmed == "HEAD" {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    if trimmed.is_empty() || trimmed == "HEAD" { None } else { Some(trimmed.to_string()) }
 }
 
 fn list_worktrees_unlocked(repo_root: &Path) -> Result<Vec<WorktreeEntry>, WorkspaceError> {
     let out = run_git_ok(repo_root, &["worktree", "list", "--porcelain"])?;
     let mut entries = Vec::new();
     let mut current: Option<WorktreeEntry> = None;
-
     for raw_line in out.lines() {
         let line = raw_line.trim_end_matches('\r');
         if line.is_empty() {
-            if let Some(entry) = current.take() {
-                entries.push(entry);
-            }
+            if let Some(entry) = current.take() { entries.push(entry); }
             continue;
         }
         if let Some(path_str) = line.strip_prefix("worktree ") {
-            if let Some(prev) = current.take() {
-                entries.push(prev);
-            }
+            if let Some(prev) = current.take() { entries.push(prev); }
             let p = PathBuf::from(path_str);
             let canonical = normalize_git_path(std::fs::canonicalize(&p).unwrap_or(p));
             current = Some(WorktreeEntry {
-                path: canonical,
-                head: None,
-                branch: None,
-                is_bare: false,
-                is_prunable: false,
+                path: canonical, head: None, branch: None, is_bare: false, is_prunable: false,
             });
         } else if let Some(entry) = current.as_mut() {
             if let Some(head) = line.strip_prefix("HEAD ") {
                 entry.head = Some(head.to_string());
             } else if let Some(branch_ref) = line.strip_prefix("branch ") {
-                let short = branch_ref.strip_prefix("refs/heads/").unwrap_or(branch_ref);
-                entry.branch = Some(short.to_string());
+                entry.branch = Some(branch_ref.strip_prefix("refs/heads/").unwrap_or(branch_ref).to_string());
             } else if line == "bare" {
                 entry.is_bare = true;
             } else if line.starts_with("prunable") {
@@ -611,19 +642,27 @@ fn list_worktrees_unlocked(repo_root: &Path) -> Result<Vec<WorktreeEntry>, Works
             }
         }
     }
-    if let Some(entry) = current.take() {
-        entries.push(entry);
-    }
+    if let Some(entry) = current.take() { entries.push(entry); }
     Ok(entries)
 }
 
-fn run_git_raw(cwd: &Path, args: &[&str]) -> Result<std::process::Output, WorkspaceError> {
+const GIT_ENV_SCRUB_KEYS: &[&str] = &[
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES",
+];
+
+fn run_git_raw_with_ceiling(
+    cwd: &Path, ceiling: Option<&Path>, args: &[&str],
+) -> Result<std::process::Output, WorkspaceError> {
     let clean_cwd = normalize_git_path(cwd.to_path_buf());
-    Command::new("git")
-        .current_dir(&clean_cwd)
-        .args(args)
-        .output()
-        .map_err(WorkspaceError::Io)
+    let mut cmd = Command::new("git");
+    for key in GIT_ENV_SCRUB_KEYS { cmd.env_remove(key); }
+    if let Some(ceil) = ceiling { cmd.env("GIT_CEILING_DIRECTORIES", ceil); }
+    cmd.current_dir(&clean_cwd).args(args).output().map_err(WorkspaceError::Io)
+}
+
+fn run_git_raw(cwd: &Path, args: &[&str]) -> Result<std::process::Output, WorkspaceError> {
+    run_git_raw_with_ceiling(cwd, None, args)
 }
 
 fn run_git_ok(cwd: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
@@ -642,8 +681,7 @@ fn repo_hash_12(repo_root: &Path) -> String {
     let canonical = normalize_git_path(
         std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf()),
     );
-    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
-    hex::encode(digest)[..12].to_string()
+    hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()))[..12].to_string()
 }
 
 const MAX_SLUG_BYTES: usize = 64;
@@ -652,34 +690,23 @@ const MAX_BRANCH_NAME_BYTES: usize = 200;
 fn sanitize_slug(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(MAX_SLUG_BYTES));
     for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
-            out.push(ch);
-        } else {
-            out.push('-');
-        }
+        out.push(if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') { ch } else { '-' });
     }
     let trimmed = out.trim_matches(|c| c == '.' || c == '-');
     let cleaned = if trimmed.is_empty() || trimmed == ".." {
         "lease".to_string()
     } else {
         let mut s = trimmed.to_string();
-        while s.contains("..") {
-            s = s.replace("..", "-");
-        }
+        while s.contains("..") { s = s.replace("..", "-"); }
         let s = s.trim_matches(|c| c == '.' || c == '-');
-        if s.is_empty() {
-            "lease".to_string()
-        } else {
-            s.to_string()
-        }
+        if s.is_empty() { "lease".to_string() } else { s.to_string() }
     };
     if cleaned.len() <= MAX_SLUG_BYTES {
         cleaned
     } else {
         let digest = hex::encode(Sha256::digest(raw.as_bytes()));
         let prefix = cleaned[..MAX_SLUG_BYTES - 13].trim_end_matches(|c| c == '.' || c == '-');
-        let prefix = if prefix.is_empty() { "lease" } else { prefix };
-        format!("{prefix}-{}", &digest[..12])
+        format!("{}-{}", if prefix.is_empty() { "lease" } else { prefix }, &digest[..12])
     }
 }
 
@@ -688,26 +715,15 @@ fn sanitize_branch_name(raw: &str) -> Result<String, WorkspaceError> {
     let invalid = trimmed.is_empty()
         || trimmed.len() > MAX_BRANCH_NAME_BYTES
         || trimmed == "@"
-        || trimmed.starts_with('-')
-        || trimmed.starts_with('.')
-        || trimmed.ends_with('.')
-        || trimmed.starts_with('/')
-        || trimmed.ends_with('/')
+        || trimmed.starts_with(['-', '.', '/'])
+        || trimmed.ends_with(['.', '/'])
         || trimmed.contains("..")
         || trimmed.contains("//")
         || trimmed.contains("@{")
-        || trimmed.chars().any(|c| {
-            c.is_whitespace()
-                || c.is_control()
-                || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
-        })
-        || trimmed
-            .split('/')
-            .any(|seg| seg.is_empty() || seg.starts_with('.') || seg.ends_with(".lock"));
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+        || trimmed.split('/').any(|seg| seg.is_empty() || seg.starts_with('.') || seg.ends_with(".lock"));
     if invalid {
-        return Err(WorkspaceError::InvalidBranchName {
-            branch: trimmed.to_string(),
-        });
+        return Err(WorkspaceError::InvalidBranchName { branch: trimmed.to_string() });
     }
     Ok(trimmed.to_string())
 }

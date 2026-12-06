@@ -60,9 +60,10 @@ pub use oauth::{
     WellKnownRegistry, WellKnownRemoteConfig, builtin_integrations, compute_ath,
     discover_local_runtimes, driver_for_integration, execute_dpop_request_with_retry,
     generate_oauth_state, get_builtin_integration, normalize_htu, open_ai_oauth_vault_envelope,
-    parse_http_date_secs, parse_legacy_opencode_auth_json, revoke_provider_credential,
-    seal_ai_oauth_vault_envelope, start_loopback_listener, substitute_env_placeholders,
-    validate_form_answers, verify_copilot_entitlement, verify_proof, verify_rs256_jwt_with_jwks,
+    parse_http_date_secs, parse_legacy_opencode_auth_json, probe_local_runtime,
+    revoke_provider_credential, seal_ai_oauth_vault_envelope, start_loopback_listener,
+    substitute_env_placeholders, validate_form_answers, verify_copilot_entitlement, verify_proof,
+    verify_rs256_jwt_with_jwks,
 };
 pub use presets::{
     MagpiePreset, PresetKind, PresetRegion, ProtocolKind, ResolvedPresetEndpoint, all_presets,

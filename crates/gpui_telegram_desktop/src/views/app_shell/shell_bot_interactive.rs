@@ -446,13 +446,20 @@ impl AppShell {
         offset: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(fence) = self.capture_client_fence() else {
-            return;
-        };
         let active_chat = resolve_active_target_chat_id(
             self.stage.read(cx).active_chat_id,
             self.sidebar.read(cx).active_chat_id,
         );
+        if active_chat.is_some_and(|cid| self.is_e2ee_chat(cid)) {
+            self.composer.update(cx, |c, ccx| {
+                c.inline_bot_loading = false;
+                ccx.notify();
+            });
+            return;
+        }
+        let Some(fence) = self.capture_client_fence() else {
+            return;
+        };
         self.session_sync.inline_query_debounce_gen =
             self.session_sync.inline_query_debounce_gen.wrapping_add(1);
         let debounce_gen = self.session_sync.inline_query_debounce_gen;
@@ -524,19 +531,12 @@ impl AppShell {
         ) else {
             return;
         };
-        if self.e2ee_state.is_secret_chat(cid) || self.e2ee_state.is_encrypted_group(cid) {
-            let lang = self.active_lang_id();
-            self.show_chat_toast(
-                cid,
-                tr_str(
-                    lang,
-                    "端到端加密私密聊天不支持发送未加密的内联机器人消息",
-                    "Unencrypted inline bot messages are disabled in E2EE Secret Chats",
-                )
-                .to_string(),
-                3000,
-                cx,
-            );
+        if self.block_if_e2ee_plaintext_unsupported(
+            cid,
+            "端到端加密私密聊天不支持发送未加密的内联机器人消息",
+            "Unencrypted inline bot messages are disabled in E2EE Secret Chats",
+            cx,
+        ) {
             return;
         }
         let Some(fence) = self.capture_client_fence() else {

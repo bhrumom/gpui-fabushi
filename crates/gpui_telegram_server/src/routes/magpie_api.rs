@@ -35,6 +35,7 @@ use gpui_telegram_agent::hermes::providers::{
     ProviderRequest, ProviderResponse, ProviderRouter, ProviderRouterState, ProviderStreamEvent,
     ProviderToolCall, ProviderToolSpec, SubscriptionAccount, SubscriptionKind, TokenUsage,
     classify_provider_auth_error_code, format_provider_unavailable_reason,
+    is_forbidden_internal_provider_header,
 };
 use gpui_telegram_core::types::{ChatId, UserId};
 use gpui_telegram_proto::{
@@ -168,10 +169,28 @@ fn is_loopback_bind_host(host: &str) -> bool {
     matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1")
 }
 
+fn reject_forbidden_provider_headers(headers: &HashMap<String, String>) -> Result<(), Response> {
+    for key in headers.keys() {
+        if is_forbidden_internal_provider_header(key) {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                "forbidden_provider_header",
+                &format!(
+                    "Header '{}' is reserved for internal use and is not permitted",
+                    key.trim()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn user_router(state: &AppState, user_id: UserId) -> ProviderRouter {
-    state
+    let router = state
         .fabushi_core()
-        .providers_for_user(&user_id.0.to_string())
+        .providers_for_user(&user_id.0.to_string());
+    router.set_multi_tenant_server_mode(true);
+    router
 }
 
 fn build_magpie_state_json_for_user(state: &AppState, user_id: UserId) -> Value {
@@ -432,14 +451,48 @@ fn integration_defaults(
     }
 }
 
+/// Resolves the default outbound base URL for `integration_id` (from `integration_defaults`,
+/// matching Magpie preset endpoints, or a well-known HTTP(S) origin ID).
+pub(crate) fn resolved_integration_default_base_url(integration_id: &str) -> Option<String> {
+    let canonical_id =
+        crate::routes::integrations_api::store::normalize_stored_integration_id(integration_id);
+    if canonical_id.is_empty() {
+        return None;
+    }
+    if canonical_id.starts_with("http://") || canonical_id.starts_with("https://") {
+        return Some(canonical_id);
+    }
+    let (preset_opt, _, _, default_base_url, _, _) = integration_defaults(&canonical_id);
+    let resolved_preset_id = preset_opt
+        .map(ToOwned::to_owned)
+        .or_else(|| fabushi_harness::gateway::find_preset(&canonical_id).map(|p| p.id.clone()));
+    if let Some(ref preset_id) = resolved_preset_id {
+        if let Some(resolved) =
+            fabushi_harness::gateway::resolve_preset_endpoints(preset_id, None, None)
+        {
+            let trimmed = resolved.base_url.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    let trimmed = default_base_url.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// Bridges the user's active encrypted credential for `integration_id` in V51 `provider_credentials`
 /// straight into the user's live Magpie [`ProviderRouter`] (`state.fabushi_core().providers_for_user`)
 /// and persists the encrypted router snapshot so accounts linked via `/api/v1/integrations/*`
 /// immediately appear in Magpie/Hermes routing and `GET /api/v1/hermes/magpie/state`.
 ///
-/// When all credentials for `integration_id` have been removed, evicts the corresponding provider
-/// from the user's `ProviderRouter` and reconciles the active provider cleanly.
-pub fn sync_active_integration_to_magpie(state: &AppState, user_id: UserId, integration_id: &str) {
+/// When all credentials for `integration_id` have been removed (or when the resolved provider
+/// `base_url` violates outbound SSRF policy), evicts the corresponding provider from the user's
+/// `ProviderRouter` and reconciles the active provider cleanly.
+pub async fn sync_active_integration_to_magpie(
+    state: &AppState,
+    user_id: UserId,
+    integration_id: &str,
+) {
     use crate::routes::integrations_api::store::{
         derive_credential_key, get_credential_decrypted, list_credentials,
         normalize_stored_integration_id,
@@ -447,7 +500,7 @@ pub fn sync_active_integration_to_magpie(state: &AppState, user_id: UserId, inte
     use fabushi_harness::gateway::CredentialValue;
 
     let canonical_id = normalize_stored_integration_id(integration_id);
-    if canonical_id.is_empty() {
+    if canonical_id.is_empty() || canonical_id.eq_ignore_ascii_case("local_hermes") {
         return;
     }
     let Ok(key) = derive_credential_key(state) else {
@@ -458,6 +511,9 @@ pub fn sync_active_integration_to_magpie(state: &AppState, user_id: UserId, inte
         Err(_) => return,
     };
     let provider_id = magpie_provider_id_for_integration(&canonical_id);
+    if provider_id.eq_ignore_ascii_case("local_hermes") {
+        return;
+    }
     let router = user_router(state, user_id);
 
     let Some(active_summary) = creds.iter().find(|c| c.active).or_else(|| creds.first()) else {
@@ -498,7 +554,10 @@ pub fn sync_active_integration_to_magpie(state: &AppState, user_id: UserId, inte
     if meta_base_url.is_none()
         && (canonical_id.starts_with("http://") || canonical_id.starts_with("https://"))
     {
-        if let Some(entry) = state.wellknown_registry.get_cached_entry(&canonical_id) {
+        let user_wk = state
+            .integrations_runtime
+            .wellknown_registry_for_user(user_id.0, state.wellknown_registry.cache_dir());
+        if let Some(entry) = user_wk.get_cached_entry(&canonical_id) {
             if let Some(url_str) = entry
                 .resolved_config
                 .as_ref()
@@ -569,11 +628,53 @@ pub fn sync_active_integration_to_magpie(state: &AppState, user_id: UserId, inte
         }
     };
 
+    let evict_unsafe_provider = |router: &ProviderRouter, provider_id: &str| {
+        if router.remove_provider(provider_id) {
+            router.reconcile_active_provider();
+            persist_user_router(state, user_id);
+        }
+    };
+
+    if let Some(ref url) = meta_base_url {
+        if validate_provider_base_url(state, url).await.is_err() {
+            evict_unsafe_provider(&router, &provider_id);
+            return;
+        }
+    }
+
     let (preset_opt, default_name, default_mode, default_base_url, default_model, default_no_key) =
         integration_defaults(&canonical_id);
     let resolved_preset_id: Option<String> = preset_opt
         .map(ToOwned::to_owned)
         .or_else(|| fabushi_harness::gateway::find_preset(&canonical_id).map(|p| p.id.clone()));
+    let region_opt = active_summary
+        .metadata
+        .get("region")
+        .or_else(|| active_summary.metadata.get("region_id"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+
+    // Pre-validate the effective resolved base_url BEFORE mutating `router` via `apply_magpie_preset`,
+    // preventing loopback-default presets (`ollama`, `lmstudio`, `vllm`, etc.) from ever being
+    // registered when `ssrf_allow_private_nets == false`.
+    let candidate_base_url = meta_base_url
+        .clone()
+        .or_else(|| {
+            resolved_preset_id.as_deref().and_then(|pid| {
+                fabushi_harness::gateway::resolve_preset_endpoints(pid, region_opt.as_deref(), None)
+                    .map(|r| r.base_url)
+                    .filter(|s| !s.trim().is_empty())
+            })
+        })
+        .unwrap_or_else(|| default_base_url.to_string());
+    if default_mode != ApiMode::LocalHermes
+        && validate_provider_base_url(state, &candidate_base_url)
+            .await
+            .is_err()
+    {
+        evict_unsafe_provider(&router, &provider_id);
+        return;
+    }
 
     let display_name = if !default_name.is_empty() {
         if active_summary.label.trim().is_empty() {
@@ -587,15 +688,12 @@ pub fn sync_active_integration_to_magpie(state: &AppState, user_id: UserId, inte
         canonical_id.clone()
     };
 
+    extra_headers.retain(|k, _| !is_forbidden_internal_provider_header(k));
+
     let mut cfg = if let Some(preset_id) = resolved_preset_id {
         let input = MagpiePresetApplyInput {
             preset_id,
-            region_id: active_summary
-                .metadata
-                .get("region")
-                .or_else(|| active_summary.metadata.get("region_id"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
+            region_id: region_opt,
             api_key: secret_opt.clone(),
             model_override: meta_model.clone(),
             base_url_override: meta_base_url.clone(),
@@ -631,6 +729,25 @@ pub fn sync_active_integration_to_magpie(state: &AppState, user_id: UserId, inte
         }
     };
 
+    if cfg.id.eq_ignore_ascii_case("local_hermes")
+        && (cfg.api_mode != ApiMode::LocalHermes || !cfg.base_url.trim().is_empty())
+    {
+        return;
+    }
+
+    // Belt-and-suspenders post-resolution validation on the final `cfg.base_url` before registering
+    // or activating in the user's ProviderRouter (evicting any stale/applied entry on failure).
+    if cfg.api_mode != ApiMode::LocalHermes
+        && validate_provider_base_url(state, &cfg.base_url)
+            .await
+            .is_err()
+    {
+        evict_unsafe_provider(&router, &cfg.id);
+        return;
+    }
+
+    cfg.headers
+        .retain(|k, _| !is_forbidden_internal_provider_header(k));
     cfg.enabled = true;
     cfg.is_subscription = is_subscription;
     cfg.no_key_required = no_key_required || default_no_key;
@@ -799,13 +916,16 @@ fn apply_custom_or_existing_provider(
     {
         cfg.region_id = Some(region_id.to_string());
     }
+    reject_forbidden_provider_headers(&req.custom_headers)?;
     for (hk, hv) in &req.custom_headers {
         let k = hk.trim();
         let v = hv.trim();
-        if !k.is_empty() && !v.is_empty() {
+        if !k.is_empty() && !v.is_empty() && !is_forbidden_internal_provider_header(k) {
             cfg.headers.insert(k.to_string(), v.to_string());
         }
     }
+    cfg.headers
+        .retain(|k, _| !is_forbidden_internal_provider_header(k));
     if let Some(api_key) = req
         .api_key
         .as_deref()
@@ -814,6 +934,18 @@ fn apply_custom_or_existing_provider(
     {
         cfg.credentials =
             CredentialPool::with_single_key(format!("{pid}_api_key"), api_key.to_string());
+    }
+
+    if pid.eq_ignore_ascii_case("local_hermes")
+        && (pid != "local_hermes"
+            || cfg.api_mode != ApiMode::LocalHermes
+            || !cfg.base_url.trim().is_empty())
+    {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_provider_id",
+            "Built-in local_hermes provider cannot be reassigned to an external API mode or base_url",
+        ));
     }
 
     let chosen_model = cfg.default_model.clone();
@@ -845,18 +977,232 @@ fn apply_custom_or_existing_provider(
     Ok(cfg)
 }
 
+pub(crate) async fn validate_provider_base_url(
+    state: &AppState,
+    raw_url: &str,
+) -> Result<crate::security::ssrf::ValidatedOutboundUrl, Response> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_base_url",
+            "Provider base_url cannot be empty",
+        ));
+    }
+    crate::security::ssrf::validate_outbound_url(trimmed, state.config.ssrf_allow_private_nets)
+        .await
+        .map_err(|reason| err_resp(StatusCode::BAD_REQUEST, "ssrf_blocked", &reason))
+}
+
+/// Belt-and-suspenders execution-time SSRF guard for any `ProviderRouter` turn/completion.
+///
+/// Validates EVERY non-`LocalHermes` provider that could be invoked during execution:
+/// - Explicitly requested `provider_id` or provider resolved from `explicit_model` (including
+///   `provider/model` prefixes, `model_profiles`, and `group/<id>` routing group members),
+/// - Active provider (`active_provider_id`),
+/// - Every provider referenced in `fallback_chain`,
+/// - Auto-selected subscription or extra fallback provider when applicable.
+pub(crate) async fn validate_router_providers_for_execution(
+    state: &AppState,
+    router: &ProviderRouter,
+    explicit_provider_id: Option<&str>,
+    explicit_model: Option<&str>,
+) -> Result<(), Response> {
+    router.set_multi_tenant_server_mode(true);
+    let snap = router.snapshot();
+    let mut candidate_ids = std::collections::BTreeSet::<String>::new();
+
+    if let Some(pid) = explicit_provider_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        candidate_ids.insert(pid.to_string());
+    }
+    if let Some(model_raw) = explicit_model.map(str::trim).filter(|s| !s.is_empty()) {
+        let group_key = model_raw.strip_prefix("group/").unwrap_or(model_raw);
+        if let Some(group) = snap.routing_groups.get(group_key) {
+            for member in &group.members {
+                let target = member.target.trim();
+                if target.is_empty() {
+                    continue;
+                }
+                if snap.providers.contains_key(target) {
+                    candidate_ids.insert(target.to_string());
+                }
+                if let Some((prefix, _)) = target.split_once('/') {
+                    let p_clean = prefix.trim();
+                    if snap.providers.contains_key(p_clean) {
+                        candidate_ids.insert(p_clean.to_string());
+                    }
+                }
+                if let Some(profile) = snap.model_profiles.get(target) {
+                    if !profile.provider_id.trim().is_empty() {
+                        candidate_ids.insert(profile.provider_id.clone());
+                    }
+                }
+            }
+        }
+        if let Some(profile) = snap.model_profiles.get(model_raw) {
+            if !profile.provider_id.trim().is_empty() {
+                candidate_ids.insert(profile.provider_id.clone());
+            }
+        }
+        if let Some((prefix, _)) = model_raw.split_once('/') {
+            let p_clean = prefix.trim();
+            if snap.providers.contains_key(p_clean) {
+                candidate_ids.insert(p_clean.to_string());
+            }
+        }
+    }
+    if !snap.active_provider_id.trim().is_empty() {
+        candidate_ids.insert(snap.active_provider_id.clone());
+    }
+    for target in &snap.fallback_chain {
+        if !target.provider_id.trim().is_empty() {
+            candidate_ids.insert(target.provider_id.clone());
+        }
+    }
+    if router.needs_provider_selection() || snap.active_provider_id == "local_hermes" {
+        if let Some(best_sub) = router.find_best_available_subscription() {
+            candidate_ids.insert(best_sub);
+        }
+    }
+    if snap.active_provider_id == "magpie_local" || snap.active_provider_id == "codex_oauth" {
+        for p in snap.providers.values() {
+            if ProviderRouter::provider_availability_in_state(&snap, &p.id).usable {
+                candidate_ids.insert(p.id.clone());
+            }
+        }
+    }
+
+    for pid in candidate_ids {
+        if let Some(cfg) = snap.providers.get(&pid)
+            && cfg.api_mode != ApiMode::LocalHermes
+        {
+            validate_provider_base_url(state, &cfg.base_url).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn upsert_provider_impl(
     state: Arc<AppState>,
     user_id: UserId,
     req: MagpieUpsertProviderRequest,
     path_id_override: Option<String>,
 ) -> Response {
-    let router = user_router(&state, user_id);
+    if let Err(resp) = reject_forbidden_provider_headers(&req.custom_headers) {
+        return resp;
+    }
     let preset_id_clean = req
         .preset_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let explicit_pid = path_id_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            req.provider_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if preset_id_clean.is_some()
+        && (explicit_pid.is_some_and(|p| p.eq_ignore_ascii_case("local_hermes"))
+            || preset_id_clean.is_some_and(|p| p.eq_ignore_ascii_case("local_hermes")))
+    {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_provider_id",
+            "Built-in local_hermes provider cannot be reassigned to an external API mode or base_url",
+        );
+    }
+    if preset_id_clean.is_none()
+        && explicit_pid.is_some_and(|p| p.eq_ignore_ascii_case("local_hermes"))
+    {
+        let has_non_empty_base = req
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let has_non_local_mode = req
+            .api_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|raw| ApiMode::parse(raw) != Some(ApiMode::LocalHermes));
+        if explicit_pid != Some("local_hermes") || has_non_empty_base || has_non_local_mode {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_provider_id",
+                "Built-in local_hermes provider cannot be reassigned to an external API mode or base_url",
+            );
+        }
+    }
+    if let Some(raw_base) = req
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Err(resp) = validate_provider_base_url(&state, raw_base).await {
+            return resp;
+        }
+    }
+    let router = user_router(&state, user_id);
+
+    // Pre-validate preset default base_url BEFORE mutating `user_router` so SSRF-blocked local
+    // presets (e.g. `ollama`) can never be registered or probed later.
+    let parsed_preset_protocol = if let Some(preset_id) = preset_id_clean {
+        let protocol_override = match req.api_mode.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => match ApiMode::parse(raw) {
+                Some(m) => Some(m),
+                None => {
+                    return err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_api_mode",
+                        &format!("Unsupported api_mode '{raw}'"),
+                    );
+                }
+            },
+            _ => None,
+        };
+        if let Some(preset) = fabushi_harness::gateway::find_preset(preset_id) {
+            let preferred_proto = protocol_override.and_then(|m| m.to_protocol_kind());
+            if let Some(resolved) = fabushi_harness::gateway::resolve_preset_endpoints(
+                &preset.id,
+                req.region_id.as_deref(),
+                preferred_proto,
+            ) {
+                let effective_pid = explicit_pid.unwrap_or(&preset.id);
+                if effective_pid.eq_ignore_ascii_case("local_hermes") {
+                    return err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_provider_id",
+                        "Built-in local_hermes provider cannot be reassigned to an external API mode or base_url",
+                    );
+                }
+                let effective_base = req
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(resolved.base_url.trim());
+                if !effective_base.is_empty() {
+                    if let Err(resp) = validate_provider_base_url(&state, effective_base).await {
+                        return resp;
+                    }
+                }
+            }
+        }
+        protocol_override
+    } else {
+        None
+    };
+
+    let snap_before = router.snapshot();
 
     let mut req_no_activate = MagpieUpsertProviderRequest {
         preset_id: req.preset_id.clone(),
@@ -876,26 +1222,13 @@ async fn upsert_provider_impl(
     let want_activate = req.activate;
 
     let saved_cfg = if let Some(preset_id) = preset_id_clean {
-        let protocol_override = match req.api_mode.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => match ApiMode::parse(raw) {
-                Some(m) => Some(m),
-                None => {
-                    return err_resp(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_api_mode",
-                        &format!("Unsupported api_mode '{raw}'"),
-                    );
-                }
-            },
-            _ => None,
-        };
         let input = MagpiePresetApplyInput {
             preset_id: preset_id.to_string(),
             region_id: req.region_id.clone(),
             api_key: req.api_key.clone(),
             model_override: req.default_model.clone(),
             base_url_override: req.base_url.clone(),
-            protocol_override,
+            protocol_override: parsed_preset_protocol,
             custom_headers: req.custom_headers.clone(),
             provider_id_override: path_id_override.clone().or_else(|| req.provider_id.clone()),
             display_name_override: req.name.clone(),
@@ -933,11 +1266,22 @@ async fn upsert_provider_impl(
         }
     };
 
+    if saved_cfg.api_mode != ApiMode::LocalHermes {
+        if let Err(resp) = validate_provider_base_url(&state, &saved_cfg.base_url).await {
+            if let Some(prev) = snap_before.providers.get(&saved_cfg.id).cloned() {
+                router.register_provider(prev);
+            } else {
+                router.remove_provider(&saved_cfg.id);
+            }
+            return resp;
+        }
+    }
+
     if let Some(allow_local) = req.allow_local_fallback {
         router.set_allow_local_fallback(allow_local);
     }
 
-    if saved_cfg.id != "local_hermes" {
+    if saved_cfg.api_mode != ApiMode::LocalHermes {
         let avail = router
             .verify_provider_availability(&saved_cfg.id, true)
             .await;
@@ -1166,8 +1510,31 @@ pub async fn magpie_provider_probe(
             .into_response();
     }
 
+    let validated = match validate_provider_base_url(&state, &cfg.base_url).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let pinned_client = match crate::security::ssrf::ssrf_http_client_for(
+        &validated,
+        false,
+        Duration::from_secs(10),
+        Duration::from_secs(30),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "http_client_error",
+                &err.to_string(),
+            );
+        }
+    };
+
     let tmp_router = ProviderRouter::new();
+    tmp_router.set_multi_tenant_server_mode(true);
     tmp_router.sync_from_router(&u_router);
+    tmp_router.set_fallback_chain(Vec::new());
+    tmp_router.set_pinned_http_client(pinned_client);
     tmp_router.set_allow_local_fallback(false);
     tmp_router.register_provider(ProviderConfig {
         enabled: true,
@@ -1275,7 +1642,21 @@ pub async fn magpie_provider_refresh(
     });
     let _sync_guard = ACTIVATE_SYNC_LOCK.lock().await;
     let router = user_router(&state, auth.user_id);
-    let rescan_local = is_loopback_bind_host(&state.config.host);
+    {
+        let snap_pre = router.snapshot();
+        let resolved_id = router
+            .resolve_subscription_target_id(clean_id)
+            .unwrap_or_else(|| clean_id.to_string());
+        if let Some(cfg) = snap_pre.providers.get(&resolved_id)
+            && cfg.api_mode != ApiMode::LocalHermes
+        {
+            if let Err(resp) = validate_provider_base_url(&state, &cfg.base_url).await {
+                return resp;
+            }
+        }
+    }
+    let rescan_local =
+        is_loopback_bind_host(&state.config.host) && state.config.ssrf_allow_private_nets;
     let (target_id, avail, activated) = router
         .refresh_and_verify_provider(clean_id, rescan_local, req.activate, req.model.as_deref())
         .await;
@@ -1307,12 +1688,13 @@ pub async fn magpie_subscriptions_scan(
     // Only scan host-local OS credential paths when running on a local loopback server.
     // On multi-tenant remote cloud servers (`0.0.0.0`), subscriptions come strictly from each
     // user's client-side `POST /subscriptions/sync` so server OS credentials can never leak.
-    let scanned_at_ms = if is_loopback_bind_host(&state.config.host) {
-        let reg = router.refresh_local_subscriptions();
-        reg.scanned_at_ms
-    } else {
-        Utc::now().timestamp_millis()
-    };
+    let scanned_at_ms =
+        if is_loopback_bind_host(&state.config.host) && state.config.ssrf_allow_private_nets {
+            let reg = router.refresh_local_subscriptions();
+            reg.scanned_at_ms
+        } else {
+            Utc::now().timestamp_millis()
+        };
     let _ = router.verify_all_providers_availability(true).await;
     persist_user_router(&state, auth.user_id);
     let snap = router.snapshot();
@@ -1352,11 +1734,59 @@ pub async fn magpie_subscriptions_sync(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MagpieSubscriptionsSyncRequest>,
 ) -> Response {
-    let syncable: Vec<ClientSubscriptionSyncItem> = req
-        .subscriptions
-        .into_iter()
-        .filter(fabushi_harness::gateway::is_cross_device_syncable_subscription)
-        .collect();
+    let mut syncable: Vec<ClientSubscriptionSyncItem> = Vec::with_capacity(req.subscriptions.len());
+    for mut item in req.subscriptions {
+        if !fabushi_harness::gateway::is_cross_device_syncable_subscription(&item) {
+            continue;
+        }
+        if item.account.id.trim().eq_ignore_ascii_case("local_hermes") {
+            continue;
+        }
+        // Strip all internal control headers (`x-adc-*`, `x-codex-*`, `x-vertex-*`)
+        // and client filesystem paths (`source_path`) unconditionally from untrusted
+        // sync inputs so callers cannot inject token refresh URLs or probe host files.
+        item.account.source_path.clear();
+        item.raw_headers
+            .retain(|k, _| !is_forbidden_internal_provider_header(k));
+        item.account
+            .headers
+            .retain(|k, _| !is_forbidden_internal_provider_header(k));
+        if let Some(raw_base) = item
+            .account
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if crate::security::ssrf::validate_outbound_url(
+                raw_base,
+                state.config.ssrf_allow_private_nets,
+            )
+            .await
+            .is_err()
+            {
+                continue;
+            }
+        }
+        if let Some(tok_url) = item
+            .codex_oauth
+            .as_ref()
+            .and_then(|c| c.token_url.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if crate::security::ssrf::validate_outbound_url(
+                tok_url,
+                state.config.ssrf_allow_private_nets,
+            )
+            .await
+            .is_err()
+            {
+                continue;
+            }
+        }
+        syncable.push(item);
+    }
     let synced_count = syncable.len();
     let router = user_router(&state, auth.user_id);
     router.prune_non_cross_device_subscriptions();
@@ -1546,6 +1976,16 @@ pub async fn magpie_subscription_activate(
             &format!("Subscription or provider '{}' not found", id.trim()),
         );
     };
+    {
+        let snap_pre = router.snapshot();
+        if let Some(cfg) = snap_pre.providers.get(&target_id)
+            && cfg.api_mode != ApiMode::LocalHermes
+        {
+            if let Err(resp) = validate_provider_base_url(&state, &cfg.base_url).await {
+                return resp;
+            }
+        }
+    }
     let avail = router.verify_provider_availability(&target_id, true).await;
     if !avail.usable {
         router.reconcile_active_provider();
@@ -1803,6 +2243,11 @@ fn register_imported_spec(
     spec: &ImportedProviderSpec,
     activate: bool,
 ) -> Result<String, ProviderError> {
+    if spec.id.trim().eq_ignore_ascii_case("local_hermes") {
+        return Err(ProviderError::Configuration(
+            "Built-in local_hermes provider cannot be overwritten via import".to_string(),
+        ));
+    }
     if let Some(ref preset_id) = spec.preset_id {
         let cfg = router.apply_magpie_preset(MagpiePresetApplyInput {
             preset_id: preset_id.clone(),
@@ -1920,12 +2365,80 @@ pub async fn magpie_import(
         );
     }
 
+    for spec in &specs {
+        if spec.id.trim().eq_ignore_ascii_case("local_hermes")
+            || spec
+                .preset_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|p| p.eq_ignore_ascii_case("local_hermes"))
+        {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_provider_id",
+                "Built-in local_hermes provider cannot be reassigned to an external API mode or base_url",
+            );
+        }
+        if !spec.base_url.trim().is_empty() {
+            if let Err(resp) = validate_provider_base_url(&state, &spec.base_url).await {
+                return resp;
+            }
+        } else if let Some(preset_id) = spec
+            .preset_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let resolved_url = fabushi_harness::gateway::find_preset(preset_id)
+                .and_then(|preset| {
+                    fabushi_harness::gateway::resolve_preset_endpoints(
+                        &preset.id,
+                        spec.region_id.as_deref(),
+                        Some(spec.protocol),
+                    )
+                })
+                .map(|r| r.base_url)
+                .unwrap_or_default();
+            if let Err(resp) = validate_provider_base_url(&state, &resolved_url).await {
+                return resp;
+            }
+        } else if let Err(resp) = validate_provider_base_url(&state, &spec.base_url).await {
+            return resp;
+        }
+        if let Some(chat_url) = spec
+            .chat_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Err(resp) = validate_provider_base_url(&state, chat_url).await {
+                return resp;
+            }
+        }
+    }
+
     let router = user_router(&state, auth.user_id);
+    let snap_before = router.snapshot();
     let mut imported_ids = Vec::with_capacity(specs.len());
     for (idx, spec) in specs.iter().enumerate() {
         let should_activate = req.activate && idx == 0;
         match register_imported_spec(&router, spec, should_activate) {
-            Ok(pid) => imported_ids.push(pid),
+            Ok(pid) => {
+                if let Some(cfg) = router.snapshot().providers.get(&pid).cloned()
+                    && cfg.api_mode != ApiMode::LocalHermes
+                {
+                    if let Err(resp) = validate_provider_base_url(&state, &cfg.base_url).await {
+                        if let Some(prev) = snap_before.providers.get(&pid).cloned() {
+                            router.register_provider(prev);
+                        } else {
+                            router.remove_provider(&pid);
+                        }
+                        router.reconcile_active_provider();
+                        return resp;
+                    }
+                }
+                imported_ids.push(pid);
+            }
             Err(err) => {
                 return err_resp(StatusCode::BAD_REQUEST, "import_failed", &err.to_string());
             }
@@ -4358,10 +4871,73 @@ async fn execute_provider_router_completion(
         prov_req.model.clone()
     };
 
+    let exec_router = {
+        let snap_pre = router.snapshot();
+        let target_pid = snap_pre
+            .model_profiles
+            .get(&model_hint)
+            .map(|p| p.provider_id.as_str())
+            .unwrap_or(snap_pre.active_provider_id.as_str());
+        if let Err(resp) = validate_router_providers_for_execution(
+            &state,
+            &router,
+            Some(target_pid),
+            Some(&model_hint),
+        )
+        .await
+        {
+            if let Some(ref mut ctx) = metering {
+                ctx.guard.release_now();
+            }
+            return resp;
+        }
+        if let Some(cfg) = snap_pre.providers.get(target_pid)
+            && cfg.api_mode != ApiMode::LocalHermes
+        {
+            let validated = match validate_provider_base_url(&state, &cfg.base_url).await {
+                Ok(v) => v,
+                Err(resp) => {
+                    if let Some(ref mut ctx) = metering {
+                        ctx.guard.release_now();
+                    }
+                    return resp;
+                }
+            };
+            let timeout_secs = cfg.timeout_secs.max(30);
+            match crate::security::ssrf::ssrf_http_client_for(
+                &validated,
+                false,
+                Duration::from_secs(15),
+                Duration::from_secs(timeout_secs),
+            ) {
+                Ok(pinned_client) => {
+                    let pinned = ProviderRouter::new();
+                    pinned.set_multi_tenant_server_mode(true);
+                    pinned.sync_from_router(&router);
+                    pinned.set_pinned_http_client(pinned_client);
+                    pinned
+                }
+                Err(err) => {
+                    if let Some(ref mut ctx) = metering {
+                        ctx.guard.release_now();
+                    }
+                    return err_resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "http_client_error",
+                        &err.to_string(),
+                    );
+                }
+            }
+        } else {
+            router.set_multi_tenant_server_mode(true);
+            router.clone()
+        }
+    };
+
     if stream_flag {
         let (tx, rx) = mpsc::channel::<ProviderStreamEvent>(64);
         let task = tokio::spawn(async move {
-            router.complete(prov_req, Some(tx)).await.map(|resp| {
+            exec_router.complete(prov_req, Some(tx)).await.map(|resp| {
                 let u = provider_response_to_unified(&resp);
                 let tokens = provider_response_tokens(&resp);
                 SettledGatewayResponse {
@@ -4375,7 +4951,7 @@ async fn execute_provider_router_completion(
         return stream_gateway_sse(state, uid, model_hint, format, rx, task, metering);
     }
 
-    match router.complete(prov_req, None).await {
+    match exec_router.complete(prov_req, None).await {
         Ok(resp) => {
             if let Some(u_id) = uid {
                 record_gateway_usage_event(&state, u_id, &resp);

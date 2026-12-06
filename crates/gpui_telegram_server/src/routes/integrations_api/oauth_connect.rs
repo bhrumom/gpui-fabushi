@@ -34,7 +34,9 @@ use super::connect::{select_connect_method, strip_secret_fields_for_metadata};
 use super::oauth_device::{StartDeviceFlowParams, start_device_flow_attempt};
 pub use super::oauth_lifecycle::{cancel_oauth_attempt, complete_oauth_attempt, get_oauth_attempt};
 use super::store::{derive_credential_key, get_credential_decrypted, list_credentials};
-use super::{OAuthAttemptExtra, resolve_integration, validate_safe_upstream_url};
+use super::{
+    OAuthAttemptExtra, resolve_integration, validate_metadata_urls, validate_safe_upstream_url,
+};
 
 #[derive(Debug, Default, Deserialize)]
 struct StartOAuthRequest {
@@ -166,7 +168,7 @@ pub async fn start_oauth(
         }
     };
 
-    let Some(resolved) = resolve_integration(&state, &id) else {
+    let Some(resolved) = resolve_integration(&state, auth.user_id, &id) else {
         return err_resp(
             StatusCode::NOT_FOUND,
             "integration_not_found",
@@ -193,6 +195,9 @@ pub async fn start_oauth(
         }
     };
 
+    if let Err(msg) = validate_metadata_urls(&req.metadata, state.config.ssrf_allow_private_nets) {
+        return err_resp(StatusCode::BAD_REQUEST, "unsafe_upstream_url", &msg);
+    }
     let mut metadata = req.metadata;
     for (k, v) in strip_secret_fields_for_metadata(method, &validated_fields) {
         metadata.insert(k, v);
@@ -476,19 +481,29 @@ async fn start_browser_pkce_attempt(
                 .get("instanceUrl")
                 .and_then(Value::as_str)
                 .unwrap_or(GITLAB_DEFAULT_INSTANCE_URL);
-            match validate_safe_upstream_url(inst_raw, true) {
+            match validate_safe_upstream_url(inst_raw, state.config.ssrf_allow_private_nets) {
                 Ok(u) => {
                     let base = u.as_str().trim_end_matches('/').to_string();
-                    if override_cfg.and_then(|o| o.token_url.as_ref()).is_none() {
-                        token_url = Some(format!("{base}/oauth/token"));
-                    }
-                    build_gitlab_authorize_url(
+                    match crate::security::ssrf::validate_outbound_url(
                         &base,
-                        &client_id,
-                        &redirect_uri,
-                        &pkce,
-                        &state_param,
+                        state.config.ssrf_allow_private_nets,
                     )
+                    .await
+                    {
+                        Ok(_) => {
+                            if override_cfg.and_then(|o| o.token_url.as_ref()).is_none() {
+                                token_url = Some(format!("{base}/oauth/token"));
+                            }
+                            build_gitlab_authorize_url(
+                                &base,
+                                &client_id,
+                                &redirect_uri,
+                                &pkce,
+                                &state_param,
+                            )
+                        }
+                        Err(msg) => Err(msg),
+                    }
                 }
                 Err(msg) => Err(msg),
             }
@@ -501,21 +516,32 @@ async fn start_browser_pkce_attempt(
                 .get("account")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let role = validated_fields.get("role").and_then(Value::as_str);
-            if override_cfg.and_then(|o| o.token_url.as_ref()).is_none() {
-                let clean_acct = acct.trim().trim_end_matches(".snowflakecomputing.com");
-                token_url = Some(format!(
-                    "https://{clean_acct}.snowflakecomputing.com/oauth/token-request"
-                ));
+            let clean_acct = acct.trim().trim_end_matches(".snowflakecomputing.com");
+            let valid_acct = !clean_acct.is_empty()
+                && !clean_acct.starts_with('.')
+                && !clean_acct.ends_with('.')
+                && !clean_acct.contains("..")
+                && clean_acct
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+            if !valid_acct {
+                Err("invalid Snowflake account identifier".to_string())
+            } else {
+                let role = validated_fields.get("role").and_then(Value::as_str);
+                if override_cfg.and_then(|o| o.token_url.as_ref()).is_none() {
+                    token_url = Some(format!(
+                        "https://{clean_acct}.snowflakecomputing.com/oauth/token-request"
+                    ));
+                }
+                build_snowflake_authorize_url(
+                    clean_acct,
+                    &client_id,
+                    &redirect_uri,
+                    &pkce,
+                    &state_param,
+                    role,
+                )
             }
-            build_snowflake_authorize_url(
-                acct,
-                &client_id,
-                &redirect_uri,
-                &pkce,
-                &state_param,
-                role,
-            )
         }
         _ => Err(format!(
             "No browser OAuth flow implemented for '{integration_id}'"

@@ -292,3 +292,130 @@ fn cleanup_orphan_worktrees_unlinks_symlinks_without_deleting_external_target() 
         "idle REPO_LOCKS entry leaked after DualRepoLock release"
     );
 }
+
+#[test]
+fn acquire_git_worktree_confined_blocks_parent_repo_walk_and_gitlink_escape() {
+    let host_parent_git = init_temp_git_repo();
+    std::fs::write(host_parent_git.path().join("SECRET_HOST.txt"), "top-secret").expect("secret");
+    run_git_ok(host_parent_git.path(), &["add", "SECRET_HOST.txt"]).expect("add");
+    run_git_ok(host_parent_git.path(), &["commit", "-m", "secret"]).expect("commit");
+
+    let ws_dir = host_parent_git.path().join("server_runtime").join("u_1");
+    let wt_root = host_parent_git.path().join("server_runtime").join("wt_root");
+    std::fs::create_dir_all(&ws_dir).expect("mkdir ws_dir");
+    std::fs::create_dir_all(&wt_root).expect("mkdir wt_root");
+
+    // 1. Non-git ws_dir nested inside host_parent_git MUST fail with NotAGitRepository (no upward walk!).
+    let parent_err = WorkspaceManager::acquire_git_worktree_confined(
+        &ws_dir,
+        &ws_dir,
+        &wt_root,
+        "escape-walk",
+        Some("wt-escape"),
+        false,
+    )
+    .expect_err("confined worktree must not walk upward to host_parent_git");
+    assert!(
+        matches!(parent_err, WorkspaceError::NotAGitRepository { .. }),
+        "expected NotAGitRepository, got {parent_err:?}"
+    );
+    let host_wt_dir = host_parent_git.path().join(".git").join("worktrees");
+    assert!(
+        !host_wt_dir.exists() || std::fs::read_dir(&host_wt_dir).unwrap().count() == 0,
+        "host_parent_git/.git/worktrees must remain untouched"
+    );
+
+    // 2. .git gitlink file inside ws_dir pointing to host_parent_git/.git MUST fail with PathEscape.
+    let evil_gitlink_dir = ws_dir.join("evil_gitlink");
+    std::fs::create_dir_all(&evil_gitlink_dir).expect("mkdir evil_gitlink");
+    let host_git_dir = normalize_git_path(
+        std::fs::canonicalize(host_parent_git.path().join(".git")).expect("canon host .git"),
+    );
+    std::fs::write(
+        evil_gitlink_dir.join(".git"),
+        format!("gitdir: {}\n", host_git_dir.display()),
+    )
+    .expect("write gitlink");
+    let gitlink_err = WorkspaceManager::acquire_git_worktree_confined(
+        &evil_gitlink_dir,
+        &ws_dir,
+        &wt_root,
+        "escape-gitlink",
+        Some("wt-gitlink"),
+        false,
+    )
+    .expect_err("gitlink escaping confine_root must fail");
+    assert!(
+        matches!(gitlink_err, WorkspaceError::PathEscape { .. }),
+        "expected PathEscape for gitlink escape, got {gitlink_err:?}"
+    );
+
+    // 3. Positive controls: confined child repo + subdir inside it succeed.
+    let legit_repo = ws_dir.join("legit_repo");
+    let legit_sub = legit_repo.join("sub");
+    std::fs::create_dir_all(&legit_sub).expect("mkdir legit_sub");
+    run_git_ok(&legit_repo, &["init"]).expect("git init");
+    run_git_ok(&legit_repo, &["config", "user.email", "t@fabushi.local"]).expect("email");
+    run_git_ok(&legit_repo, &["config", "user.name", "Test"]).expect("name");
+    std::fs::write(legit_repo.join("INSIDE.txt"), "ok").expect("write");
+    run_git_ok(&legit_repo, &["add", "INSIDE.txt"]).expect("add");
+    run_git_ok(&legit_repo, &["commit", "-m", "init"]).expect("commit");
+
+    let lease_root = WorkspaceManager::acquire_git_worktree_confined(
+        &legit_repo,
+        &ws_dir,
+        &wt_root,
+        "legit-root",
+        Some("wt-legit-root"),
+        false,
+    )
+    .expect("confined child repo should succeed");
+    assert!(lease_root.working_dir().join("INSIDE.txt").is_file());
+    assert!(!lease_root.working_dir().join("SECRET_HOST.txt").exists());
+    lease_root.release(true).expect("release legit_root");
+
+    let lease_sub = WorkspaceManager::acquire_git_worktree_confined(
+        &legit_sub,
+        &ws_dir,
+        &wt_root,
+        "legit-sub",
+        Some("wt-legit-sub"),
+        false,
+    )
+    .expect("confined child repo subdir should succeed");
+    lease_sub.release(true).expect("release legit_sub");
+
+    // 4. Positive control: ws_dir itself initialized as a git repo succeeds for ws_dir and ws_dir/nested.
+    let self_repo_ws = host_parent_git.path().join("server_runtime").join("u_2");
+    let self_nested = self_repo_ws.join("nested");
+    std::fs::create_dir_all(&self_nested).expect("mkdir self_nested");
+    run_git_ok(&self_repo_ws, &["init"]).expect("git init self");
+    run_git_ok(&self_repo_ws, &["config", "user.email", "t@fabushi.local"]).expect("email");
+    run_git_ok(&self_repo_ws, &["config", "user.name", "Test"]).expect("name");
+    std::fs::write(self_repo_ws.join("SELF.txt"), "ok").expect("write self");
+    run_git_ok(&self_repo_ws, &["add", "SELF.txt"]).expect("add self");
+    run_git_ok(&self_repo_ws, &["commit", "-m", "init self"]).expect("commit self");
+
+    let lease_self = WorkspaceManager::acquire_git_worktree_confined(
+        &self_repo_ws,
+        &self_repo_ws,
+        &wt_root,
+        "self-root",
+        Some("wt-self-root"),
+        false,
+    )
+    .expect("ws_dir itself as git repo should succeed");
+    lease_self.release(true).expect("release self_root");
+
+    let lease_self_nested = WorkspaceManager::acquire_git_worktree_confined(
+        &self_nested,
+        &self_repo_ws,
+        &wt_root,
+        "self-nested",
+        Some("wt-self-nested"),
+        false,
+    )
+    .expect("subdir inside ws_dir git repo should succeed");
+    lease_self_nested.release(true).expect("release self_nested");
+}
+

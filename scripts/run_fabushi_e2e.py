@@ -11,6 +11,7 @@ import json
 import os
 import py_compile
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -28,11 +29,22 @@ SUITES: dict[str, list[str]] = {
 
 def compile_check_all_e2e_python() -> list[Path]:
     checked: list[Path] = []
-    for path in sorted(E2E_DIR.glob("*.py")):
-        py_compile.compile(str(path), doraise=True)
-        checked.append(path)
-    py_compile.compile(str(Path(__file__).resolve()), doraise=True)
-    checked.append(Path(__file__).resolve())
+    with tempfile.TemporaryDirectory(prefix="fabushi_e2e_pycompile_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        for idx, path in enumerate(sorted(E2E_DIR.glob("*.py"))):
+            py_compile.compile(
+                str(path),
+                cfile=str(tmp_root / f"{idx}_{path.stem}.pyc"),
+                doraise=True,
+            )
+            checked.append(path)
+        runner = Path(__file__).resolve()
+        py_compile.compile(
+            str(runner),
+            cfile=str(tmp_root / f"runner_{runner.stem}.pyc"),
+            doraise=True,
+        )
+        checked.append(runner)
     return checked
 
 

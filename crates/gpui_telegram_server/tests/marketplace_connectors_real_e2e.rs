@@ -31,6 +31,7 @@ fn boot_server_on_path(db_path: &std::path::Path, media_dir: &std::path::Path) -
     cfg.media_storage_path = media_dir.to_string_lossy().to_string();
     cfg.host = "127.0.0.1".to_string();
     cfg.port = 0;
+    cfg.ssrf_allow_private_nets = true;
 
     let state = Arc::new(AppState::try_new(cfg).expect("boot AppState"));
     let router = build_router_with_state(Arc::clone(&state));

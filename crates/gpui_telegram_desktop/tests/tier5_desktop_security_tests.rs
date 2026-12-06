@@ -3,6 +3,7 @@
 //! Uses isolated headless GPUI subprocess execution so each GPUI `AppShell` test owns an
 //! independent `Application::headless()` instance, loopback HTTP capture server, and temp config dir.
 
+use fabushi_remote_engine::ipc::LocalIpcHandler;
 use futures::FutureExt;
 use gpui::{App, AppContext, Application, AsyncApp, Entity};
 use gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID;
@@ -11,6 +12,7 @@ use gpui_telegram_client::net::m2_dtos::{InlineBotResultItemDto, SecretChatDto};
 use gpui_telegram_client::{AuthResponse, ClientConfig, TelegramClient};
 use gpui_telegram_core::types::{ChatId, MessageId, PeerId};
 use gpui_telegram_desktop::theme::TelegramAssetSource;
+use gpui_telegram_desktop::views::app_shell::desktop_ipc_host::DesktopLocalIpcHandler;
 use gpui_telegram_desktop::views::app_shell::provider_reauth::{
     validate_external_browser_url, validate_external_browser_url_for_os,
 };
@@ -21,6 +23,7 @@ use gpui_telegram_desktop::views::auth::local_passkey_store::{
 use gpui_telegram_desktop::views::boxes::modal_types::ModalActionOutcome;
 use gpui_telegram_desktop::views::chat_sidebar::{DialogDeliveryStatus, DialogItemModel};
 use gpui_telegram_desktop::views::composer::emoji_suggestions_widget::EmojiSuggestionsWidget;
+use gpui_telegram_desktop::views::composer::selector_ui::PendingStickerSend;
 use gpui_telegram_desktop::views::drawer::downloads_manager::{
     ManagedTransferItem, ManagedTransferStatus, TransferDirection,
 };
@@ -34,6 +37,7 @@ use gpui_telegram_desktop::views::settings::settings_router::SettingsRouterEvent
 use gpui_telegram_desktop::views::stage::audio_player_bar::AudioBarTrack;
 use gpui_telegram_desktop::views::stage::cards::{
     DeliveryStatus, InlineButtonType, MessageContent, MessageDirection, MessageItemModel,
+    PollOption, PollType,
 };
 use gpui_telegram_desktop::views::stage::entities_render::RichTextAction;
 use gpui_telegram_desktop::views::stage::selectable_text::{
@@ -45,6 +49,7 @@ use gpui_telegram_proto::message::DeleteTombstone;
 use gpui_telegram_proto::miniapp_contracts::{
     MiniAppEntry, MiniAppLaunchMode, MiniAppThemeParams, MiniAppUiSchema,
 };
+use gpui_telegram_proto::remote_control_contracts::LocalIpcRequest;
 use gpui_telegram_proto::sync::UpdateEvent;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -89,6 +94,9 @@ fn dispatch_headless_target(target: &str) -> ! {
             Runner::Sync(t5_fe_05_body)
         }
         "t5_fe_07_miniapp_no_external_link_hijack" => Runner::Sync(t5_fe_07_miniapp_body),
+        "t5_fe_01_b_destroyed_secret_chat_probe_race_and_post_destroy_sinks_fail_closed" => {
+            Runner::Async(|app| Box::pin(t5_fe_01_b_body(app)))
+        }
         other => {
             eprintln!("[t5_sec] unknown child target: {other}");
             std::process::exit(2);
@@ -205,11 +213,18 @@ fn spawn_capture_server() -> (String, Arc<Mutex<Vec<(String, String, String)>>>)
                     .split_once("\r\n\r\n")
                     .map(|(_, b)| b.to_string())
                     .unwrap_or_default();
-                cap.lock().unwrap().push((method, path.clone(), body));
-                let resp_body = if path.contains("/hermes/approvals/") {
+                if method == "GET" && (path.contains("/draft") || path.contains("/pins")) {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                cap.lock().unwrap().push((method.clone(), path.clone(), body));
+                let resp_body = if path.contains("/hermes/approvals/")
+                    || path.contains("/fabushi/approvals/")
+                {
                     r#"{"approval_id":"apr_legit_1","tool_name":"shell","status":"approved"}"#
-                } else if path.contains("/hermes/command") {
+                } else if path.contains("/hermes/command") || path.contains("/fabushi/command") {
                     r#"{"command":"/status","output":"ok","reply_text":"ok"}"#
+                } else if method == "GET" && path.contains("/chats/777/draft") {
+                    r#"{"chat_id":777,"draft":{"chat_id":777,"text":"SERVER_INJECTED_SECRET_DRAFT_777","entities":[],"reply_to_msg_id":null,"topic_id":null,"date_ms":1}}"#
                 } else if path.contains("/messages") {
                     r#"[]"#
                 } else {
@@ -309,6 +324,7 @@ async fn t5_fe_01_body(app: AsyncApp) {
     let (base_url, captured) = spawn_capture_server();
     let db_dir = tempfile::tempdir().expect("db tempdir");
     let client = new_disk_backed_client(base_url, db_dir.path());
+    let ipc_client = Arc::clone(&client);
     let _rt = client.runtime().enter();
 
     let shell: Entity<AppShell> = app
@@ -319,7 +335,11 @@ async fn t5_fe_01_body(app: AsyncApp) {
                 s.session_sync.user_id = Some(101);
                 s.session_sync.session_token = Some("tok_t5_sec".into());
                 s.sidebar.update(cx, |sb, _| {
-                    sb.dialogs = vec![make_dialog(777, "Secret Peer", "Personal")];
+                    sb.dialogs = vec![
+                        make_dialog(777, "Secret Peer", "Personal"),
+                        make_dialog(779, "Encrypted Group", "Groups"),
+                        make_dialog(800, "Regular Chat", "Personal"),
+                    ];
                     sb.select_dialog(777);
                 });
                 s.stage.update(cx, |st, _| {
@@ -355,6 +375,8 @@ async fn t5_fe_01_body(app: AsyncApp) {
                     },
                     &s.client.local_store,
                 );
+                s.e2ee_state.encrypted_group_chat_ids.insert(779);
+                s.e2ee_state.persist_encrypted_groups(&s.client.local_store);
                 s.push_e2ee_state_to_inspector_and_stage(777, cx);
                 s
             })
@@ -460,6 +482,491 @@ async fn t5_fe_01_body(app: AsyncApp) {
             };
             s.handle_inline_bot_result_choose("evil_inline_bot".into(), None, "q".into(), inline_item, cx);
             s.upload_and_send_paths_with_caption(vec![attach_file.clone()], Some("cap".into()), cx);
+
+            // 8. P1-FE-01: Block Edit (entry + commit) in Secret Chat 777 without mutating local stage
+            s.stage.update(cx, |st, _| {
+                st.add_message(make_text_msg(
+                    500,
+                    101,
+                    MessageDirection::Outgoing,
+                    "SECRET_ORIGINAL_500",
+                ));
+                st.message_meta.entry(500).or_default();
+            });
+            s.stage.update(cx, |st, scx| {
+                st.handle_context_action(ContextMenuAction::Edit(500), scx);
+            });
+            s.handle_stage_pending_actions(cx);
+            assert!(
+                s.composer.read(cx).editing_message.is_none(),
+                "Edit entry must be blocked in Secret Chat 777"
+            );
+            s.composer.update(cx, |c, _| {
+                c.begin_edit(500, "SECRET_ORIGINAL_500".into());
+                c.pending_edit_commit = Some((500, "CANARY_EDITED_SECRET_PIN_9999".into()));
+            });
+            s.handle_composer_pending_actions(cx);
+            assert!(
+                s.composer.read(cx).editing_message.is_none(),
+                "Blocked E2EE edit_commit must cancel composer edit mode"
+            );
+            let msg500_text = s
+                .stage
+                .read(cx)
+                .messages
+                .iter()
+                .find(|m| m.id == 500)
+                .and_then(|m| match &m.content {
+                    MessageContent::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                });
+            assert_eq!(
+                msg500_text.as_deref(),
+                Some("SECRET_ORIGINAL_500"),
+                "Blocked E2EE edit_commit must NOT mutate local stage message"
+            );
+
+            // 9. Block Typed Sticker / Dice / GIF in Secret Chat 777
+            s.composer.update(cx, |c, _| {
+                c.pending_send_sticker_typed = Some(PendingStickerSend {
+                    file_id: "stk_secret_1".into(),
+                    emoji: "🤫".into(),
+                    set_name: Some("CANARY_STK_SET".into()),
+                    width: 512,
+                    height: 512,
+                    is_animated: false,
+                    is_video: false,
+                    mime_type: "image/webp".into(),
+                });
+                c.pending_send_dice = Some("🎲".into());
+                c.pending_send_gif = Some((1, "https://cdn.example/CANARY_GIF.gif".into()));
+            });
+            s.handle_composer_pending_actions(cx);
+
+            // 10. Block Voice Recording (start=true & start=false) in Secret Chat 777
+            s.composer.update(cx, |c, _| {
+                c.voice_gesture.on_press_start(0.0, 0.0);
+            });
+            s.toggle_voice_recording(true, cx);
+            assert!(
+                !s.rtc_talk.voice_recorder.is_recording(),
+                "Voice recorder must NOT start in Secret Chat 777"
+            );
+            assert!(
+                !s.composer.read(cx).is_recording_voice(),
+                "Composer voice gesture must reset in Secret Chat 777"
+            );
+            s.toggle_voice_recording(false, cx);
+
+            // 11. Block Location/Venue, Contact, Poll, Extended Poll, Todo, AppendTodo, TodoToggle,
+            //     SendEditedMedia, ScheduleMessageSubmitted (new + edit), ChooseRequestedPeerSelected
+            s.handle_modal_outcome(
+                ModalActionOutcome::SendLocationSubmitted {
+                    latitude: 37.7749,
+                    longitude: -122.4194,
+                    live_period_seconds: None,
+                    venue_title: Some("CANARY_SECRET_SAFEHOUSE".into()),
+                    venue_address: Some("123 Classified St".into()),
+                },
+                cx,
+            );
+            s.handle_modal_outcome(
+                ModalActionOutcome::ShareContactSubmitted {
+                    phone_number: "+15550199999".into(),
+                    first_name: "CANARY_SECRET_INFORMANT".into(),
+                    last_name: None,
+                    user_id: Some(909),
+                },
+                cx,
+            );
+            s.handle_modal_outcome(
+                ModalActionOutcome::CreatePollSubmitted {
+                    question: "CANARY_SECRET_POLL_Q".into(),
+                    poll_type: PollType::Regular,
+                    options: vec![
+                        PollOption {
+                            id: 0,
+                            text: "CANARY_OPT_A".into(),
+                            votes: 0,
+                            percentage: 0.0,
+                            is_selected: false,
+                            is_correct: false,
+                        },
+                        PollOption {
+                            id: 1,
+                            text: "CANARY_OPT_B".into(),
+                            votes: 0,
+                            percentage: 0.0,
+                            is_selected: false,
+                            is_correct: false,
+                        },
+                    ],
+                },
+                cx,
+            );
+            s.handle_modal_outcome(
+                ModalActionOutcome::CreatePollExtendedSubmitted {
+                    question: "CANARY_SECRET_EXT_POLL".into(),
+                    poll_type: PollType::Quiz,
+                    options: vec![PollOption {
+                        id: 0,
+                        text: "CANARY_EXT_OPT_A".into(),
+                        votes: 0,
+                        percentage: 0.0,
+                        is_selected: false,
+                        is_correct: true,
+                    }],
+                    allows_multiple_answers: false,
+                    is_anonymous: true,
+                    correct_option_id: Some(0),
+                    solution: Some("CANARY_POLL_SOLUTION".into()),
+                    close_period: Some(60),
+                    hide_results_until_close: false,
+                    revoting_disabled: false,
+                    shuffle_options: false,
+                },
+                cx,
+            );
+            s.handle_modal_outcome(
+                ModalActionOutcome::CreateTodoSubmitted {
+                    title: "CANARY_SECRET_TODO".into(),
+                    items: vec!["CANARY_TODO_ITEM".into()],
+                },
+                cx,
+            );
+            s.handle_modal_outcome(
+                ModalActionOutcome::AppendTodoItemSubmitted {
+                    msg_id: 500,
+                    title: "CANARY_APPEND_TODO".into(),
+                    assignee: Some("agent".into()),
+                },
+                cx,
+            );
+            s.stage.update(cx, |st, _| {
+                st.pending_todo_toggle = Some((500, "item_1".into(), true));
+            });
+            s.handle_stage_pending_actions(cx);
+            s.overlays.pending_media_editor_source = Some((
+                attach_file.display().to_string(),
+                false,
+                Some("CANARY_EDITED_MEDIA".into()),
+            ));
+            s.handle_modal_outcome(
+                ModalActionOutcome::SendEditedMedia {
+                    is_video: false,
+                    aspect_label: "1:1".into(),
+                    rotation_deg: 0,
+                    has_spoiler: false,
+                    uncompressed_file: false,
+                    caption: "CANARY_EDITED_CAPTION".into(),
+                },
+                cx,
+            );
+            assert!(
+                s.overlays.pending_media_editor_source.is_none(),
+                "Blocked SendEditedMedia must clear pending_media_editor_source"
+            );
+            s.handle_modal_outcome(
+                ModalActionOutcome::ScheduleMessageSubmitted {
+                    text: "CANARY_SCHED_SECRET".into(),
+                    scheduled_at_ms: 9_999_999_999_000,
+                    send_when_online: false,
+                    repeat_period_seconds: None,
+                    silent: false,
+                    editing_scheduled_id: None,
+                },
+                cx,
+            );
+            s.handle_modal_outcome(
+                ModalActionOutcome::ScheduleMessageSubmitted {
+                    text: "CANARY_SCHED_EDIT_SECRET".into(),
+                    scheduled_at_ms: 9_999_999_999_000,
+                    send_when_online: false,
+                    repeat_period_seconds: None,
+                    silent: false,
+                    editing_scheduled_id: Some(91),
+                },
+                cx,
+            );
+            s.handle_modal_outcome(
+                ModalActionOutcome::ChooseRequestedPeerSelected {
+                    request_id: 7,
+                    peer_type: "user".into(),
+                    peer_id: 202,
+                    peer_name: "CANARY_REQ_PEER".into(),
+                },
+                cx,
+            );
+
+            // 12. Block Inline Bot Query Fetch side-channel in Secret Chat 777
+            s.composer.update(cx, |c, _| c.inline_bot_loading = true);
+            s.handle_inline_bot_query_fetch(
+                "somebot".into(),
+                "CANARY_SECRET_INLINE_QUERY_999".into(),
+                None,
+                cx,
+            );
+            assert!(
+                !s.composer.read(cx).inline_bot_loading,
+                "Inline bot query must be suppressed in E2EE Secret Chat 777"
+            );
+
+            // 13. Block Cloud Translate in BOTH Secret Chat 777 and E2EE Encrypted Group 779 (no_forwards == false)
+            s.stage.update(cx, |st, scx| {
+                st.handle_context_action(ContextMenuAction::Translate(500), scx);
+            });
+            s.handle_stage_pending_actions(cx);
+            assert!(
+                !s.stage
+                    .read(cx)
+                    .message_meta
+                    .get(&500)
+                    .is_some_and(|m| m.show_translation),
+                "show_translation must reset to false in Secret Chat 777"
+            );
+            s.modal_container.update(cx, |m, _| {
+                m.dialog.translate_message_ctx = Some((777, 500));
+                m.dialog.translate_loading = true;
+            });
+            s.handle_modal_outcome(
+                ModalActionOutcome::RequestTranslateLanguage {
+                    original_text: "CANARY_TR_SECRET_777".into(),
+                    target_lang_label: "English".into(),
+                    target_lang_code: "en".into(),
+                },
+                cx,
+            );
+            assert!(!s.modal_container.read(cx).dialog.translate_loading);
+        })
+        .unwrap();
+
+    // Let GPUI's composer observer & 450ms draft debounce window run while Secret Chat 777 is
+    // still active with "TOP_SECRET_DRAFT_EXFIL_999" in the composer; must emit 0 /draft calls.
+    app.background_executor()
+        .timer(Duration::from_millis(500))
+        .await;
+
+    shell
+        .update(&mut app.clone(), |s, cx| {
+            // Switch to E2EE Encrypted Group 779 (no_forwards == false), clearing composer as
+            // sync_selected_chat_inspector_and_stage does on real chat switches.
+            s.composer.update(cx, |c, _| c.clear());
+            s.sidebar.update(cx, |sb, _| sb.select_dialog(779));
+            s.stage.update(cx, |st, _| {
+                st.set_chat(779, "Encrypted Group", "3 members", "EG", 0x3A7AFE);
+                st.add_message(make_text_msg(
+                    600,
+                    101,
+                    MessageDirection::Outgoing,
+                    "CANARY_GROUP_E2EE_SECRET_PLAINTEXT",
+                ));
+                st.message_meta.entry(600).or_default();
+            });
+            assert!(
+                !s.stage.read(cx).is_chat_no_forwards(779),
+                "E2EE Encrypted Group 779 has no_forwards == false"
+            );
+            s.stage.update(cx, |st, scx| {
+                st.handle_context_action(ContextMenuAction::Edit(600), scx);
+            });
+            s.handle_stage_pending_actions(cx);
+            assert!(
+                s.composer.read(cx).editing_message.is_none(),
+                "Edit entry must be blocked in E2EE Encrypted Group 779"
+            );
+            s.composer.update(cx, |c, _| {
+                c.pending_edit_commit = Some((600, "CANARY_GROUP_EDIT_LEAK".into()));
+            });
+            s.handle_composer_pending_actions(cx);
+            s.stage.update(cx, |st, scx| {
+                st.handle_context_action(ContextMenuAction::Translate(600), scx);
+            });
+            s.handle_stage_pending_actions(cx);
+            assert!(
+                !s.stage
+                    .read(cx)
+                    .message_meta
+                    .get(&600)
+                    .is_some_and(|m| m.show_translation),
+                "show_translation must reset to false in E2EE Encrypted Group 779"
+            );
+            s.modal_container.update(cx, |m, _| {
+                m.dialog.translate_message_ctx = Some((779, 600));
+                m.dialog.translate_loading = true;
+            });
+            s.handle_modal_outcome(
+                ModalActionOutcome::RequestTranslateLanguage {
+                    original_text: "CANARY_GROUP_E2EE_SECRET_PLAINTEXT".into(),
+                    target_lang_label: "English".into(),
+                    target_lang_code: "en".into(),
+                },
+                cx,
+            );
+            assert!(!s.modal_container.read(cx).dialog.translate_loading);
+
+            // 14. Block Community Post Share & Forward INTO Secret Chat 777 & E2EE Group 779 from regular chat 800
+            s.composer.update(cx, |c, _| c.clear());
+            s.session_sync
+                .last_draft_text_by_chat
+                .insert(800, String::new());
+            s.session_sync
+                .last_saved_draft_by_chat
+                .insert(800, String::new());
+            s.sidebar.update(cx, |sb, _| sb.select_dialog(800));
+            s.stage.update(cx, |st, _| {
+                st.set_chat(800, "Regular Chat", "Online", "RC", 0x3A7AFE);
+                st.add_message(make_text_msg(
+                    801,
+                    101,
+                    MessageDirection::Outgoing,
+                    "REGULAR_CHAT_MSG_801",
+                ));
+            });
+            assert!(!s.stage.read(cx).is_chat_no_forwards(800));
+            s.community_pending_share = Some((
+                "post_1".into(),
+                "CANARY_COMMUNITY_SHARE_INTO_E2EE".into(),
+            ));
+            s.handle_modal_outcome(
+                ModalActionOutcome::ForwardToChat {
+                    target_chat_id: 777,
+                    message_ids: vec![],
+                    show_sender: true,
+                    extra_caption: "CANARY_SHARE_CAP".into(),
+                },
+                cx,
+            );
+            s.handle_modal_outcome(
+                ModalActionOutcome::ForwardToChat {
+                    target_chat_id: 777,
+                    message_ids: vec![801],
+                    show_sender: true,
+                    extra_caption: "CANARY_FWD_CAP".into(),
+                },
+                cx,
+            );
+            s.handle_modal_outcome(
+                ModalActionOutcome::ForwardMessagesExtended {
+                    target_chat_id: 777,
+                    message_ids: vec![801],
+                    show_sender: true,
+                    drop_media_captions: false,
+                    silent: false,
+                    extra_caption: "CANARY_FWD_EXT_CAP".into(),
+                },
+                cx,
+            );
+            s.handle_modal_outcome(
+                ModalActionOutcome::ForwardMessagesExtended {
+                    target_chat_id: 779,
+                    message_ids: vec![801],
+                    show_sender: true,
+                    drop_media_captions: false,
+                    silent: false,
+                    extra_caption: "CANARY_FWD_GROUP_E2EE_CAP".into(),
+                },
+                cx,
+            );
+        })
+        .unwrap();
+
+    // 15. Local IPC msg.send fails closed for E2EE Secret Chat 777 & Encrypted Group 779
+    assert!(ShellE2eeState::is_e2ee_chat_in_local_store(
+        &ipc_client.local_store,
+        777
+    ));
+    assert!(ShellE2eeState::is_e2ee_chat_in_local_store(
+        &ipc_client.local_store,
+        779
+    ));
+    assert!(!ShellE2eeState::is_e2ee_chat_in_local_store(
+        &ipc_client.local_store,
+        800
+    ));
+    let ipc_handler = DesktopLocalIpcHandler::new(Arc::clone(&ipc_client));
+    for &e2ee_cid in &[777u64, 779u64] {
+        let resp = ipc_handler
+            .handle(LocalIpcRequest {
+                id: format!("ipc_e2ee_{e2ee_cid}"),
+                method: "msg.send".into(),
+                params: serde_json::json!({
+                    "chat_id": e2ee_cid,
+                    "text": "CANARY_IPC_MSG_SEND_LEAK"
+                }),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            !resp.success,
+            "IPC msg.send must fail closed for E2EE chat {e2ee_cid}"
+        );
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code.as_str()),
+            Some("e2ee_plaintext_forbidden"),
+            "IPC msg.send error code mismatch for E2EE chat {e2ee_cid}: {:?}",
+            resp.error
+        );
+    }
+
+    // 16. P1-FE-02 Vector 1: Open Secret Chat 777 via sync_selected_chat_inspector_and_stage
+    //     and type while its 9-way HTTP join (with 80ms GET /draft latency) is in flight;
+    //     completing the join must NEVER persist the secret draft to SQLite or load server draft.
+    shell
+        .update(&mut app.clone(), |s, cx| {
+            s.sync_selected_chat_inspector_and_stage(777, cx);
+            s.composer
+                .update(cx, |c, _| c.set_text("RACE_E2EE_SECRET_DRAFT_777"));
+            s.handle_composer_draft_change(cx);
+        })
+        .unwrap();
+
+    app.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+
+    shell
+        .update(&mut app.clone(), |s, cx| {
+            assert!(
+                s.client.local_store.get_draft(ChatId(777)).is_none(),
+                "P1-FE-02 Vector 1: Secret Chat 777 draft must NEVER persist to in-memory/SQLite store after sync join"
+            );
+            let reopened = LocalStore::open_with_dir(db_dir.path()).unwrap();
+            assert!(
+                reopened.get_draft(ChatId(777)).is_none(),
+                "P1-FE-02 Vector 1: Reopened SQLite store must NOT contain Secret Chat 777 draft"
+            );
+            assert!(
+                !dir_contains_raw_bytes(db_dir.path(), b"RACE_E2EE_SECRET_DRAFT_777"),
+                "P1-FE-02 Vector 1: Cleartext Secret Chat draft must NEVER hit disk"
+            );
+            assert!(
+                !dir_contains_raw_bytes(db_dir.path(), b"SERVER_INJECTED_SECRET_DRAFT_777"),
+                "P1-FE-02 Vector 1: Server draft for Secret Chat 777 must NEVER be persisted to disk"
+            );
+            assert_eq!(
+                s.composer.read(cx).text(),
+                "RACE_E2EE_SECRET_DRAFT_777",
+                "Server draft must not overwrite user's in-memory Secret Chat draft"
+            );
+
+            // 17. P1-FE-02 Vector 2: Destroy Secret Chat 777 while draft is in composer, then
+            //     switch to Regular Chat 800; composer must be cleared, SQLite draft must be None,
+            //     and zero PUT /api/v1/chats/777/draft requests may be emitted.
+            s.apply_secret_chat_destroyed_locally(777, cx);
+            assert!(
+                s.composer.read(cx).text().is_empty(),
+                "P1-FE-02 Vector 2: Destroying active Secret Chat 777 must clear composer"
+            );
+            assert!(
+                s.client.local_store.get_draft(ChatId(777)).is_none(),
+                "P1-FE-02 Vector 2: Destroyed Secret Chat 777 must have no local_store draft"
+            );
+            let reopened_after_destroy = LocalStore::open_with_dir(db_dir.path()).unwrap();
+            assert!(
+                reopened_after_destroy.get_draft(ChatId(777)).is_none(),
+                "P1-FE-02 Vector 2: Reopened SQLite store must have no draft for destroyed Secret Chat 777"
+            );
+            s.sync_selected_chat_inspector_and_stage(800, cx);
         })
         .unwrap();
 
@@ -469,15 +976,35 @@ async fn t5_fe_01_body(app: AsyncApp) {
 
     let reqs = captured.lock().unwrap();
     assert!(
-        !reqs.iter().any(|(_, p, _)| p.contains("/draft")),
-        "Secret Chat must NEVER upload cloud draft: {:?}",
+        !reqs.iter().any(|(m, p, _)| {
+            p.contains("/chats/777/draft")
+                || p.contains("/chats/779/draft")
+                || (m != "GET" && p.contains("/draft"))
+        }),
+        "Secret Chat / E2EE Group must NEVER fetch or upload cloud drafts: {:?}",
         *reqs
     );
     assert!(
-        !reqs
-            .iter()
-            .any(|(m, p, _)| m == "POST" && (p.contains("/messages") || p.contains("/media"))),
-        "Secret Chat must block unencrypted inline-bot & attachment sends: {:?}",
+        !reqs.iter().any(|(m, p, _)| {
+            (m == "PUT" && p.contains("/messages"))
+                || (m == "POST"
+                    && (p.contains("/messages")
+                        || p.contains("/media")
+                        || p.contains("/polls")))
+                || p.contains("/todo")
+                || p.contains("/translate")
+                || p.contains("/forward")
+                || (m != "GET" && p.contains("/scheduled"))
+                || p.contains("/inline")
+        }),
+        "E2EE chats must NEVER emit plaintext edits, rich/media sends, polls, todos, forwards, schedules, translates, or inline queries: {:?}",
+        *reqs
+    );
+    assert!(
+        !reqs.iter().any(|(_, _, body)| {
+            body.contains("CANARY_") || body.contains("RACE_E2EE_SECRET_DRAFT_777")
+        }),
+        "No E2EE canary or secret draft string may EVER appear in any outbound HTTP body: {:?}",
         *reqs
     );
 }
@@ -561,8 +1088,10 @@ async fn t5_fe_02_body(app: AsyncApp) {
     {
         let reqs = captured.lock().unwrap();
         assert!(
-            !reqs.iter().any(|(_, p, _)| p.contains("/api/v1/hermes/")),
-            "Untrusted external bot MUST NEVER invoke Hermes RPCs: {:?}",
+            !reqs
+                .iter()
+                .any(|(_, p, _)| p.contains("/api/v1/hermes/") || p.contains("/api/v1/fabushi/")),
+            "Untrusted external bot MUST NEVER invoke Fabushi/Hermes RPCs: {:?}",
             *reqs
         );
         assert!(
@@ -601,9 +1130,10 @@ async fn t5_fe_02_body(app: AsyncApp) {
 
     let reqs = captured.lock().unwrap();
     assert!(
-        reqs.iter()
-            .any(|(m, p, _)| m == "POST" && p.contains("/api/v1/hermes/approvals/apr_legit_1/decide")),
-        "Trusted official Hermes bot must preserve approval callback flow: {:?}",
+        reqs.iter().any(|(m, p, _)| {
+            m == "POST" && p.contains("/api/v1/fabushi/approvals/apr_legit_1/decide")
+        }),
+        "Trusted official Fabushi bot must preserve approval callback flow: {:?}",
         *reqs
     );
 }
@@ -1111,3 +1641,279 @@ fn t5_fe_07_miniapp_body(cx: &mut App) {
         ));
     });
 }
+
+fn spawn_destroyed_secret_chat_capture_server(
+) -> (String, Arc<Mutex<Vec<(String, String, String)>>>) {
+    let captured: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_srv = Arc::clone(&captured);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind destroyed-sc capture server");
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let cap = Arc::clone(&cap_srv);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 16384];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let body = req
+                    .split_once("\r\n\r\n")
+                    .map(|(_, b)| b.to_string())
+                    .unwrap_or_default();
+                if method == "GET" && path.contains("/secret-chats/777") {
+                    std::thread::sleep(Duration::from_millis(15));
+                } else if method == "GET" && (path.contains("/pins") || path.contains("/draft")) {
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                cap.lock().unwrap().push((method.clone(), path.clone(), body));
+                let resp_body = if method == "GET" && path.contains("/secret-chats/777") {
+                    r#"{"chat_id":777,"initiator_user_id":101,"participant_user_id":202,"state":"destroyed","initiator_public_key_b64":null,"participant_public_key_b64":null,"key_fingerprint":null,"ttl_seconds":0,"rekey_epoch":0,"updated_at_ms":2}"#
+                } else if path.contains("/messages") {
+                    r#"[]"#
+                } else {
+                    r#"{"ok":true}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+    (format!("http://{addr}"), captured)
+}
+
+#[test]
+fn t5_fe_01_b_destroyed_secret_chat_probe_race_and_post_destroy_sinks_fail_closed() {
+    run_in_headless_subprocess(
+        "t5_fe_01_b_destroyed_secret_chat_probe_race_and_post_destroy_sinks_fail_closed",
+    );
+}
+
+async fn t5_fe_01_b_body(app: AsyncApp) {
+    let (base_url, captured) = spawn_destroyed_secret_chat_capture_server();
+    let db_dir = tempfile::tempdir().expect("db tempdir");
+    let client = new_disk_backed_client(base_url, db_dir.path());
+    let ipc_client = Arc::clone(&client);
+    let _rt = client.runtime().enter();
+
+    let shell: Entity<AppShell> = app
+        .update(|cx| {
+            cx.new(|cx| {
+                let mut s = AppShell::new_with_client(client, cx);
+                s.is_authenticated = true;
+                s.session_sync.user_id = Some(101);
+                s.session_sync.session_token = Some("tok_t5_sec".into());
+                s.sidebar.update(cx, |sb, _| {
+                    sb.dialogs = vec![
+                        make_dialog(777, "Secret Peer", "Personal"),
+                        make_dialog(800, "Regular Chat", "Personal"),
+                    ];
+                    sb.select_dialog(777);
+                });
+                s.stage.update(cx, |st, _| {
+                    st.set_chat(777, "Secret Peer", "Online", "SP", 0x3A7AFE);
+                });
+                s.e2ee_state.upsert_secret_chat(
+                    SecretChatDto {
+                        chat_id: 777,
+                        initiator_user_id: 101,
+                        participant_user_id: 202,
+                        state: "ready".into(),
+                        initiator_public_key_b64: None,
+                        participant_public_key_b64: None,
+                        key_fingerprint: None,
+                        ttl_seconds: 0,
+                        rekey_epoch: 0,
+                        updated_at_ms: 1,
+                    },
+                    &s.client.local_store,
+                );
+                s.push_e2ee_state_to_inspector_and_stage(777, cx);
+                s
+            })
+        })
+        .unwrap();
+
+    // Part 1 — [P1-FE-02-B]: Remote GET /api/v1/secret-chats/777 returns state="destroyed"
+    // while user types "RACE_OFFLINE_DESTROY_SECRET_777" during 120ms /pins join latency.
+    shell
+        .update(&mut app.clone(), |s, cx| {
+            s.sync_selected_chat_inspector_and_stage(777, cx);
+            s.composer
+                .update(cx, |c, _| c.set_text("RACE_OFFLINE_DESTROY_SECRET_777"));
+            s.handle_composer_draft_change(cx);
+        })
+        .unwrap();
+
+    app.background_executor()
+        .timer(Duration::from_millis(380))
+        .await;
+
+    shell
+        .update(&mut app.clone(), |s, cx| {
+            assert!(
+                s.is_e2ee_chat(777),
+                "[P1-FE-02-B] Destroyed Secret Chat 777 must remain classified as E2EE"
+            );
+            assert!(
+                s.e2ee_state.destroyed_secret_chat_ids.contains(&777),
+                "[P1-FE-02-B] Destroyed Secret Chat 777 must be recorded in destroyed_secret_chat_ids"
+            );
+            assert!(
+                s.composer.read(cx).text().is_empty(),
+                "[P1-FE-02-B] Composer must be cleared when GET /secret-chats/777 reports destroyed"
+            );
+            assert!(
+                s.client.local_store.get_draft(ChatId(777)).is_none(),
+                "[P1-FE-02-B] In-memory LocalStore draft for destroyed Secret Chat 777 must be None"
+            );
+            let reopened = LocalStore::open_with_dir(db_dir.path()).unwrap();
+            assert!(
+                reopened.get_draft(ChatId(777)).is_none(),
+                "[P1-FE-02-B] Reopened SQLite store must have None draft for destroyed Secret Chat 777"
+            );
+            assert!(
+                ShellE2eeState::is_e2ee_chat_in_local_store(&reopened, 777),
+                "[P1-FE-02-B] Destroyed Secret Chat 777 tombstone must persist in LocalStore"
+            );
+            assert!(
+                !dir_contains_raw_bytes(db_dir.path(), b"RACE_OFFLINE_DESTROY_SECRET_777"),
+                "[P1-FE-02-B] Secret draft bytes must NEVER appear in SQLite/WAL/SHM files"
+            );
+
+            // Switch to Regular Chat 800; must NOT flush any draft for destroyed Secret Chat 777.
+            s.sync_selected_chat_inspector_and_stage(800, cx);
+        })
+        .unwrap();
+
+    app.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+
+    // Part 2 — [P1-FE-01-B]: After apply_secret_chat_destroyed_locally(777, cx), even if chat 777
+    // remains active in stage/sidebar, append_outgoing_text, send_rich_text_options,
+    // upload_and_send_paths_with_caption, handle_inline_bot_result_choose, and IPC msg.send
+    // MUST ALL fail closed with 0 POST /api/v1/messages/send and 0 POST /api/v1/media/upload!
+    let classified_file = db_dir.path().join("classified_after_destroy.txt");
+    std::fs::write(&classified_file, b"EXPLOIT_B3_CLASSIFIED_FILE_BYTES").unwrap();
+
+    shell
+        .update(&mut app.clone(), |s, cx| {
+            // Re-select chat 777 in sidebar & stage to mirror post-destroy active view / refresh_chats.
+            s.sidebar.update(cx, |sb, _| {
+                if !sb.dialogs.iter().any(|d| d.id == 777) {
+                    sb.dialogs.push(make_dialog(777, "Secret Peer", "Personal"));
+                }
+                sb.select_dialog(777);
+            });
+            s.stage.update(cx, |st, _| {
+                st.set_chat(777, "Secret Peer", "Destroyed", "SP", 0x3A7AFE);
+            });
+            s.apply_secret_chat_destroyed_locally(777, cx);
+            // Re-insert into sidebar.dialogs so append_outgoing_text cannot short-circuit on missing dialog.
+            s.sidebar.update(cx, |sb, _| {
+                sb.dialogs.push(make_dialog(777, "Secret Peer", "Personal"));
+                sb.select_dialog(777);
+            });
+            assert!(s.is_e2ee_chat(777));
+            assert!(s.e2ee_state.destroyed_secret_chat_ids.contains(&777));
+            assert!(!s.e2ee_state.is_secret_chat(777));
+
+            s.append_outgoing_text("EXPLOIT_B1_POST_DESTROY_PLAIN_MSG".into(), cx);
+            s.send_rich_text_options("EXPLOIT_B2_POST_DESTROY_RICH_MSG".into(), true, None, cx);
+            s.upload_and_send_paths_with_caption(
+                vec![classified_file.clone()],
+                Some("EXPLOIT_B3_SECRET_CAPTION".into()),
+                cx,
+            );
+            let inline_item = InlineBotResultItemDto {
+                id: "res_destroyed".into(),
+                result_type: "article".into(),
+                title: Some("DestroyedLeak".into()),
+                description: None,
+                url: None,
+                thumbnail_url: None,
+                file_id: None,
+                caption: None,
+                input_message_content: Some(serde_json::json!({
+                    "message_text": "EXPLOIT_B4_POST_DESTROY_INLINE_MSG"
+                })),
+                reply_markup: None,
+                extra: serde_json::Map::new(),
+            };
+            s.handle_inline_bot_result_choose(
+                "evil_inline_bot".into(),
+                None,
+                "q".into(),
+                inline_item,
+                cx,
+            );
+        })
+        .unwrap();
+
+    // IPC msg.send on destroyed Secret Chat 777 must ALSO fail closed client-side!
+    let ipc_handler = DesktopLocalIpcHandler::new(Arc::clone(&ipc_client));
+    let ipc_resp = ipc_handler
+        .handle(LocalIpcRequest {
+            id: "ipc_destroyed_777".into(),
+            method: "msg.send".into(),
+            params: serde_json::json!({
+                "chat_id": 777,
+                "text": "EXPLOIT_B5_POST_DESTROY_IPC_MSG"
+            }),
+            ..Default::default()
+        })
+        .await;
+    assert!(
+        !ipc_resp.success,
+        "IPC msg.send must fail closed on destroyed Secret Chat 777"
+    );
+    assert_eq!(
+        ipc_resp.error.as_ref().map(|e| e.code.as_str()),
+        Some("e2ee_plaintext_forbidden")
+    );
+
+    app.background_executor()
+        .timer(Duration::from_millis(400))
+        .await;
+
+    assert!(
+        !dir_contains_raw_bytes(db_dir.path(), b"RACE_OFFLINE_DESTROY_SECRET_777"),
+        "[P1-FE-02-B] Final SQLite/WAL/SHM scan must contain 0 secret draft bytes"
+    );
+
+    let reqs = captured.lock().unwrap();
+    assert!(
+        !reqs
+            .iter()
+            .any(|(m, p, _)| m == "PUT" && p.contains("/chats/777/draft")),
+        "[P1-FE-02-B] Must emit 0 PUT /api/v1/chats/777/draft requests: {:?}",
+        *reqs
+    );
+    assert!(
+        !reqs.iter().any(|(m, p, _)| {
+            m == "POST"
+                && (p.contains("/messages/send")
+                    || p.contains("/messages")
+                    || p.contains("/media/upload"))
+        }),
+        "[P1-FE-01-B] Post-destroy Secret Chat 777 must emit 0 POST /messages* and 0 POST /media/upload requests: {:?}",
+        *reqs
+    );
+    assert!(
+        !reqs.iter().any(|(_, _, body)| {
+            body.contains("RACE_OFFLINE_DESTROY_SECRET_777")
+                || body.contains("EXPLOIT_B")
+                || body.contains("CLASSIFIED_FILE_BYTES")
+        }),
+        "Zero secret draft or post-destroy payload bytes may appear in any outbound HTTP body: {:?}",
+        *reqs
+    );
+}
+

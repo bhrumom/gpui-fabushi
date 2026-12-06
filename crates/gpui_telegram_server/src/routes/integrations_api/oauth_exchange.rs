@@ -25,7 +25,7 @@ use super::store::{
     CredentialSummary, InsertCredentialInput, derive_credential_key, get_credential_summary,
     insert_credential,
 };
-use super::{OAuthAttemptExtra, build_http_client};
+use super::{OAuthAttemptExtra, validate_and_build_ssrf_http_client};
 
 pub(crate) async fn finalize_oauth_outcome(
     state: &Arc<AppState>,
@@ -146,7 +146,7 @@ pub(crate) async fn finalize_oauth_outcome(
         )
     })?;
 
-    super::sync_active_integration_to_magpie(state, user_id, &summary.integration_id);
+    super::sync_active_integration_to_magpie(state, user_id, &summary.integration_id).await;
     *extra.saved_credential_id.write() = Some(summary.credential_id.clone());
     let _ = state.oauth_attempts.mark_oauth_attempt_complete(
         &ctx.attempt_id,
@@ -192,8 +192,14 @@ async fn exchange_authorization_code(
         ));
     };
 
-    let http = build_http_client(Some(token_url))
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "http_client_error", e))?;
+    let (_, http) = validate_and_build_ssrf_http_client(
+        token_url,
+        state.config.ssrf_allow_private_nets,
+        Duration::from_secs(5),
+        Duration::from_secs(15),
+    )
+    .await
+    .map_err(|reason| (StatusCode::BAD_REQUEST, "unsafe_upstream_url", reason))?;
     let client_id = extra.client_id.as_deref().unwrap_or("");
     let redirect_uri = ctx.redirect_uri.as_deref().unwrap_or("");
     let verifier = ctx.pkce_verifier.as_deref().unwrap_or("");
@@ -545,8 +551,14 @@ async fn finalize_parsed_token_response(
             .filter(|s| !s.is_empty())
             && let Some(ref jwks_url) = extra.jwks_url
         {
-            let jwks_http = build_http_client(Some(jwks_url))
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "http_client_error", e))?;
+            let (_, jwks_http) = validate_and_build_ssrf_http_client(
+                jwks_url,
+                state.config.ssrf_allow_private_nets,
+                Duration::from_secs(5),
+                Duration::from_secs(15),
+            )
+            .await
+            .map_err(|reason| (StatusCode::BAD_REQUEST, "unsafe_upstream_url", reason))?;
             let jwks_resp =
                 tokio::time::timeout(Duration::from_secs(10), jwks_http.get(jwks_url).send())
                     .await

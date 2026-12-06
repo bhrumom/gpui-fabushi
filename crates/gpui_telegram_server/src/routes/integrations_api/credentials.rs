@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     body::Bytes,
@@ -12,9 +13,10 @@ use axum::{
     response::{IntoResponse, Json, Response},
 };
 use chrono::Utc;
+use fabushi_harness::gateway::oauth::default_revoke_endpoint_for_integration;
 use fabushi_harness::gateway::{
-    CredentialValue, CredentialsExportPayload, RevokeRequest, parse_legacy_opencode_auth_json,
-    revoke_provider_credential,
+    CredentialValue, CredentialsExportPayload, RevokeReport, RevokeRequest,
+    parse_legacy_opencode_auth_json, revoke_provider_credential,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -22,7 +24,7 @@ use serde_json::{Value, json};
 use crate::routes::{err_resp, map_telegram_err};
 use crate::server::{AppState, AuthBearer};
 
-use super::build_http_client;
+use super::validate_and_build_ssrf_http_client;
 use super::store::{
     ImportCredentialItem, InsertCredentialInput, UpdateCredentialInput,
     activate_credential as db_activate_credential, delete_credential as db_delete_credential,
@@ -64,6 +66,40 @@ pub struct PatchCredentialRequest {
     pub activate: Option<bool>,
 }
 
+const CREDENTIAL_METADATA_SSRF_KEYS: &[&str] = &[
+    "baseUrl",
+    "base_url",
+    "endpoint",
+    "server",
+    "url",
+    "apiUrl",
+    "api_url",
+    "tokenUrl",
+    "token_url",
+    "issuer",
+    "origin",
+    "chatUrl",
+    "chat_url",
+];
+
+const EXTERNAL_SETTINGS_URL_KEYS: &[&str] = &[
+    "baseUrl",
+    "base_url",
+    "endpoint",
+    "instanceUrl",
+    "enterpriseUrl",
+    "server",
+    "url",
+    "apiUrl",
+    "api_url",
+    "tokenUrl",
+    "token_url",
+    "issuer",
+    "origin",
+    "chatUrl",
+    "chat_url",
+];
+
 fn validate_credential_value(value: &CredentialValue) -> Result<(), &'static str> {
     match value {
         CredentialValue::Key { api_key } => {
@@ -82,6 +118,168 @@ fn validate_credential_value(value: &CredentialValue) -> Result<(), &'static str
             }
         }
     }
+    Ok(())
+}
+
+fn has_explicit_endpoint_url(
+    metadata: &BTreeMap<String, Value>,
+    value: &CredentialValue,
+) -> bool {
+    const KEYS: &[&str] = &["baseUrl", "base_url", "endpoint", "instanceUrl", "server"];
+    let in_meta = KEYS.iter().any(|k| {
+        metadata
+            .get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    });
+    if in_meta {
+        return true;
+    }
+    if let CredentialValue::External { settings, .. } = value {
+        return KEYS.iter().any(|k| {
+            settings
+                .get(*k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+        });
+    }
+    false
+}
+
+/// Validates ALL URL fields in credential `metadata`, `CredentialValue::External { settings }`,
+/// well-known origin `integration_id`, AND rejects loopback-default integrations (`ollama`,
+/// `lmstudio`, `vllm`, etc.) when `!state.config.ssrf_allow_private_nets` and no valid external
+/// endpoint URL is supplied.
+pub(crate) async fn validate_credential_outbound_policy(
+    state: &AppState,
+    integration_id: &str,
+    metadata: &BTreeMap<String, Value>,
+    value: &CredentialValue,
+) -> Result<(), Response> {
+    let allow_private = state.config.ssrf_allow_private_nets;
+
+    // Preserve `unsafe_upstream_url` error code for instanceUrl/enterpriseUrl while enforcing
+    // full DNS + SSRF outbound URL validation.
+    for key in ["instanceUrl", "enterpriseUrl"] {
+        if let Some(raw) = metadata
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Err(reason) = super::validate_safe_upstream_url(raw, allow_private) {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "unsafe_upstream_url",
+                    &format!("metadata.{key}: {reason}"),
+                ));
+            }
+            if let Err(reason) =
+                crate::security::ssrf::validate_outbound_url(raw, allow_private).await
+            {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "unsafe_upstream_url",
+                    &format!("metadata.{key}: {reason}"),
+                ));
+            }
+        }
+    }
+
+    for key in CREDENTIAL_METADATA_SSRF_KEYS {
+        if let Some(raw) = metadata
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Err(reason) = super::validate_safe_upstream_url(raw, allow_private) {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "ssrf_blocked",
+                    &format!("metadata.{key}: {reason}"),
+                ));
+            }
+            if let Err(reason) =
+                crate::security::ssrf::validate_outbound_url(raw, allow_private).await
+            {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "ssrf_blocked",
+                    &format!("metadata.{key}: {reason}"),
+                ));
+            }
+        }
+    }
+
+    if let CredentialValue::External { settings, .. } = value {
+        for key in EXTERNAL_SETTINGS_URL_KEYS {
+            if let Some(raw) = settings
+                .get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Err(reason) = super::validate_safe_upstream_url(raw, allow_private) {
+                    return Err(err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "ssrf_blocked",
+                        &format!("value.settings.{key}: {reason}"),
+                    ));
+                }
+                if let Err(reason) =
+                    crate::security::ssrf::validate_outbound_url(raw, allow_private).await
+                {
+                    return Err(err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "ssrf_blocked",
+                        &format!("value.settings.{key}: {reason}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    let trimmed_id = integration_id.trim();
+    if trimmed_id.starts_with("http://") || trimmed_id.starts_with("https://") {
+        if let Err(reason) = super::validate_safe_upstream_url(trimmed_id, allow_private) {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                "ssrf_blocked",
+                &format!("integration_id: {reason}"),
+            ));
+        }
+        if let Err(reason) =
+            crate::security::ssrf::validate_outbound_url(trimmed_id, allow_private).await
+        {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                "ssrf_blocked",
+                &format!("integration_id: {reason}"),
+            ));
+        }
+    }
+
+    if !has_explicit_endpoint_url(metadata, value) {
+        if let Some(default_url) =
+            crate::routes::magpie_api::resolved_integration_default_base_url(trimmed_id)
+        {
+            if let Err(reason) =
+                crate::security::ssrf::validate_url_syntax(&default_url, allow_private)
+            {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "ssrf_blocked",
+                    &format!(
+                        "Integration '{trimmed_id}' defaults to blocked endpoint '{default_url}' ({reason}); supply a valid external HTTPS baseUrl"
+                    ),
+                ));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -148,6 +346,11 @@ pub async fn create_credential(
     if let Err(msg) = validate_credential_value(&req.value) {
         return err_resp(StatusCode::BAD_REQUEST, "invalid_credential_value", msg);
     }
+    if let Err(resp) =
+        validate_credential_outbound_policy(&state, integration_id, &req.metadata, &req.value).await
+    {
+        return resp;
+    }
     let key = match derive_credential_key(&state) {
         Ok(k) => k,
         Err(e) => return map_telegram_err(e),
@@ -179,7 +382,8 @@ pub async fn create_credential(
     };
     match insert_credential(&state.db, &key, input) {
         Ok(summary) => {
-            super::sync_active_integration_to_magpie(&state, auth.user_id, &summary.integration_id);
+            super::sync_active_integration_to_magpie(&state, auth.user_id, &summary.integration_id)
+                .await;
             (StatusCode::CREATED, Json(summary)).into_response()
         }
         Err(e) => map_telegram_err(e),
@@ -201,6 +405,29 @@ pub async fn patch_credential(
         Ok(k) => k,
         Err(e) => return map_telegram_err(e),
     };
+    let existing = match get_credential_decrypted(&state.db, &key, auth.user_id, &id) {
+        Ok(Some(cred)) => cred,
+        Ok(None) => {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "credential_not_found",
+                "Credential not found",
+            );
+        }
+        Err(e) => return map_telegram_err(e),
+    };
+    let effective_meta = req.metadata.as_ref().unwrap_or(&existing.summary.metadata);
+    let effective_val = req.value.as_ref().unwrap_or(&existing.value);
+    if let Err(resp) = validate_credential_outbound_policy(
+        &state,
+        &existing.summary.integration_id,
+        effective_meta,
+        effective_val,
+    )
+    .await
+    {
+        return resp;
+    }
     let input = UpdateCredentialInput {
         label: req.label,
         metadata: req.metadata,
@@ -209,7 +436,8 @@ pub async fn patch_credential(
     };
     match update_credential(&state.db, &key, auth.user_id, &id, input) {
         Ok(Some(summary)) => {
-            super::sync_active_integration_to_magpie(&state, auth.user_id, &summary.integration_id);
+            super::sync_active_integration_to_magpie(&state, auth.user_id, &summary.integration_id)
+                .await;
             (StatusCode::OK, Json(summary)).into_response()
         }
         Ok(None) => err_resp(
@@ -267,17 +495,41 @@ pub async fn delete_credential(
             let endpoint_override = state
                 .integrations_runtime
                 .revoke_override_for(&existing.summary.integration_id);
-            let target_hint = endpoint_override.as_deref().or(instance_url.as_deref());
-            if let Ok(http) = build_http_client(target_hint) {
-                let req = RevokeRequest {
-                    integration_id: existing.summary.integration_id.clone(),
-                    token,
-                    token_type_hint: hint,
-                    client_id: client_id.clone(),
-                    instance_url,
-                    endpoint_override,
-                };
-                Some(revoke_provider_credential(&http, &req).await)
+            let concrete_revoke_url = endpoint_override.clone().or_else(|| {
+                default_revoke_endpoint_for_integration(
+                    &existing.summary.integration_id,
+                    instance_url.as_deref(),
+                )
+            });
+            if let Some(ref revoke_url) = concrete_revoke_url {
+                match validate_and_build_ssrf_http_client(
+                    revoke_url,
+                    state.config.ssrf_allow_private_nets,
+                    Duration::from_secs(3),
+                    Duration::from_secs(5),
+                )
+                .await
+                {
+                    Ok((_, http)) => {
+                        let req = RevokeRequest {
+                            integration_id: existing.summary.integration_id.clone(),
+                            token,
+                            token_type_hint: hint,
+                            client_id: client_id.clone(),
+                            instance_url,
+                            endpoint_override,
+                        };
+                        Some(revoke_provider_credential(&http, &req).await)
+                    }
+                    Err(reason) => Some(RevokeReport {
+                        integration_id: existing.summary.integration_id.clone(),
+                        endpoint: None,
+                        attempted: false,
+                        succeeded: false,
+                        http_status: None,
+                        warning: Some(format!("remote revoke blocked by SSRF policy: {reason}")),
+                    }),
+                }
             } else {
                 None
             }
@@ -287,7 +539,8 @@ pub async fn delete_credential(
 
     match db_delete_credential(&state.db, auth.user_id, &id) {
         Ok(Some(outcome)) => {
-            super::sync_active_integration_to_magpie(&state, auth.user_id, &outcome.integration_id);
+            super::sync_active_integration_to_magpie(&state, auth.user_id, &outcome.integration_id)
+                .await;
             (
                 StatusCode::OK,
                 Json(json!({
@@ -319,9 +572,31 @@ pub async fn activate_credential(
         Ok(k) => k,
         Err(e) => return map_telegram_err(e),
     };
+    let existing = match get_credential_decrypted(&state.db, &key, auth.user_id, &id) {
+        Ok(Some(cred)) => cred,
+        Ok(None) => {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "credential_not_found",
+                "Credential not found",
+            );
+        }
+        Err(e) => return map_telegram_err(e),
+    };
+    if let Err(resp) = validate_credential_outbound_policy(
+        &state,
+        &existing.summary.integration_id,
+        &existing.summary.metadata,
+        &existing.value,
+    )
+    .await
+    {
+        return resp;
+    }
     match db_activate_credential(&state.db, &key, auth.user_id, &id) {
         Ok(Some(summary)) => {
-            super::sync_active_integration_to_magpie(&state, auth.user_id, &summary.integration_id);
+            super::sync_active_integration_to_magpie(&state, auth.user_id, &summary.integration_id)
+                .await;
             (StatusCode::OK, Json(summary)).into_response()
         }
         Ok(None) => err_resp(
@@ -449,6 +724,16 @@ pub async fn import_credentials(
         if let Err(msg) = validate_credential_value(&item.value) {
             return err_resp(StatusCode::BAD_REQUEST, "invalid_credential_value", msg);
         }
+        if let Err(resp) = validate_credential_outbound_policy(
+            &state,
+            &item.integration_id,
+            &item.metadata,
+            &item.value,
+        )
+        .await
+        {
+            return resp;
+        }
     }
 
     let key = match derive_credential_key(&state) {
@@ -464,7 +749,8 @@ pub async fn import_credentials(
                         &state,
                         auth.user_id,
                         &cred.integration_id,
-                    );
+                    )
+                    .await;
                 }
             }
             (

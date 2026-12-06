@@ -695,5 +695,30 @@ async fn probe_single_local_runtime(
     }
 }
 
+/// Probes a single local zero-auth inference runtime without touching any other localhost ports.
+pub async fn probe_local_runtime(
+    client: &reqwest::Client,
+    integration_id: &str,
+    base_url: &str,
+    timeout: Duration,
+) -> DiscoveredLocalRuntime {
+    let normalized = integration_id.trim().to_ascii_lowercase();
+    let (probe_path, tools_enabled_default) = match normalized.as_str() {
+        "ollama" => ("/api/tags", true),
+        "lmstudio" => ("/v1/models", true),
+        "vllm" => ("/v1/models", false),
+        _ => ("/v1/models", false),
+    };
+    probe_single_local_runtime(
+        client,
+        integration_id,
+        base_url,
+        probe_path,
+        tools_enabled_default,
+        timeout,
+    )
+    .await
+}
+
 mod part_2;
 pub use part_2::*;

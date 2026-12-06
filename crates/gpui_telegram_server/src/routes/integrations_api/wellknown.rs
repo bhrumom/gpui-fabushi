@@ -82,17 +82,29 @@ pub async fn register_wellknown(
             );
         }
     };
-    let env_lookup = |var: &str| std::env::var(var).ok();
+    // Security: NEVER expose server process environment variables to untrusted remote manifests.
+    let env_lookup = |_var: &str| -> Option<String> { None };
+    let user_wk = state
+        .integrations_runtime
+        .wellknown_registry_for_user(auth.user_id.0, state.wellknown_registry.cache_dir());
 
     let entry_res = if req.offline_fallback == Some(true) {
-        state
-            .wellknown_registry
-            .load_origin_with_offline_fallback(&client, &normalized, &env_lookup)
+        user_wk
+            .load_origin_with_offline_fallback_with_policy(
+                &client,
+                &normalized,
+                &env_lookup,
+                state.config.ssrf_allow_private_nets,
+            )
             .await
     } else {
-        state
-            .wellknown_registry
-            .register_origin(&client, &normalized, &env_lookup)
+        user_wk
+            .register_origin_with_policy(
+                &client,
+                &normalized,
+                &env_lookup,
+                state.config.ssrf_allow_private_nets,
+            )
             .await
     };
 
@@ -100,6 +112,9 @@ pub async fn register_wellknown(
         Ok(e) => e,
         Err(WellKnownError::InvalidOrigin(_, detail)) => {
             return err_resp(StatusCode::BAD_REQUEST, "invalid_wellknown_origin", &detail);
+        }
+        Err(WellKnownError::UnsafeUrl { detail, .. }) => {
+            return err_resp(StatusCode::BAD_REQUEST, "unsafe_remote_config_url", &detail);
         }
         Err(WellKnownError::InvalidManifest(detail)) => {
             return err_resp(

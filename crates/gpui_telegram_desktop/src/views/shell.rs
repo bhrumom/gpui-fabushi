@@ -2245,6 +2245,7 @@ impl AppShell {
                         (sc.balance_stars as i64, sc.ton_balance, ledger)
                     })
             });
+        let cached_usage_rings = self.apple_sidebar.read(cx).usage_ring_metrics.clone();
         let shared_runtime = self.ensure_native_openbot_runtime();
         let created = cx.new(|_| {
             let mut ws = OpenBotWorkspaceShell::with_data_dir(&data_dir);
@@ -2252,6 +2253,9 @@ impl AppShell {
             ws.sync_color_scheme(scheme);
             ws.sync_locale(&lang);
             ws.set_window_width(width_px);
+            if !cached_usage_rings.is_empty() {
+                ws.usage_rings = cached_usage_rings;
+            }
             if let Some(rt) = shared_runtime {
                 ws.set_workflow_runtime(rt);
             }

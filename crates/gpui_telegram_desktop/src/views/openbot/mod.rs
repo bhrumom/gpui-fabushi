@@ -32,10 +32,9 @@ pub use channel_editor::{
     ChannelEditorState,
 };
 pub use channel_view::{
-    AwaitingReplyEntry, AwaitingReplyState, ChannelStoppedTasksState,
-    StoppedChannelTaskBannerItem, UNAVAILABLE_CHANNEL_AUTHOR_LABEL,
-    render_tucked_awaiting_replies_section, render_tucked_stopped_tasks_section,
-    resolve_channel_author_label,
+    AwaitingReplyEntry, AwaitingReplyState, ChannelStoppedTasksState, StoppedChannelTaskBannerItem,
+    UNAVAILABLE_CHANNEL_AUTHOR_LABEL, render_tucked_awaiting_replies_section,
+    render_tucked_stopped_tasks_section, resolve_channel_author_label,
 };
 pub use command_palette::{
     CommandPaletteAction, CommandPaletteState, MOD_HOLD_TAB_HINT_DELAY_MS, ModHoldTabHintState,
@@ -50,8 +49,8 @@ pub use context_usage::{
 };
 pub use conversation::{MessagePreviewResult, compute_message_preview};
 pub use diff_panel::{
-    DiffFileEntry, DiffLoadState, DiffPanelAction, DiffPanelState, DiffScopeTab,
-    render_diff_panel_interactive, render_diff_panel,
+    DiffFileEntry, DiffLoadState, DiffPanelAction, DiffPanelState, DiffScopeTab, render_diff_panel,
+    render_diff_panel_interactive,
 };
 pub use queue_and_voice::{
     COMPOSER_REPLY_PREVIEW_MIN_HEIGHT_PX, ComposerNoticeState, ComposerStackInput,
@@ -59,10 +58,11 @@ pub use queue_and_voice::{
 };
 pub use secondary_pages::{
     CreditLedgerEntry, LibraryPanelState, MachineResourcesMetrics, StorageUsageMetrics,
-    UsageAgentRow, UsageAndCreditsState, UsageAndCreditsUiAction, UsageBreakdownTab,
-    UsageDailyRow, UsageMetricMode, UsageModelRow, UsageOpenPopover, UsageSkillRow,
-    load_openbot_host_analytics_scoped, render_library_panel, render_usage_and_credits,
-    render_usage_and_credits_interactive,
+    UsageAgentRow, UsageAndCreditsState, UsageAndCreditsUiAction, UsageBreakdownTab, UsageDailyRow,
+    UsageMetricMode, UsageModelRow, UsageOpenPopover, UsageSkillRow,
+    load_openbot_host_analytics_scoped, render_credits_wallet_interactive, render_library_panel,
+    render_usage_and_credits, render_usage_and_credits_interactive,
+    render_usage_and_credits_interactive_with_rings,
 };
 pub use shell_state::{
     OpenBotPage, OpenBotShellState, PageRailHideableItem, PageRailState, ServerPlatform,
@@ -80,9 +80,7 @@ pub use steps_and_trace::{
     TraceSpanIcon, TraceSpanItem, TraceSpanKind, TraceWaterfallState, format_turn_duration,
     render_interactive_trace_waterfall_modal, render_radial_progress,
 };
-pub use ui_probe::{
-    ALL_UI_PROBE_SCENARIOS, LiveFusionSnapshot, UiProbeError, evaluate_ui_probe,
-};
+pub use ui_probe::{ALL_UI_PROBE_SCENARIOS, LiveFusionSnapshot, UiProbeError, evaluate_ui_probe};
 pub use workflow_canvas::{WorkflowCanvasState, render_workflow_window_topbar};
 pub use workspace_shell::{
     ActiveOpenBotTarget, OpenBotWorkspaceEvent, OpenBotWorkspaceShell, WorkspaceAgentEntry,

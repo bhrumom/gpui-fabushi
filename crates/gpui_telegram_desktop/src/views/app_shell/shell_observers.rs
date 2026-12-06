@@ -3868,6 +3868,15 @@ impl AppShell {
             sb.set_credits_balance_label(Some(formatted_balance));
             scx.notify();
         });
+        if let Some(ws) = self.openbot_workspace.clone() {
+            let credits = credit_balance_micros.max(0) / 10_000;
+            ws.update(cx, |w, wcx| {
+                if w.usage_credits.wallet_balance_credits != credits {
+                    w.usage_credits.wallet_balance_credits = credits;
+                    wcx.notify();
+                }
+            });
+        }
     }
 
     /// Attaches [`BillingClient`] to the unified `SettingsBillingSections` center and composer
@@ -3987,7 +3996,8 @@ impl AppShell {
             .openbot_workspace
             .as_ref()
             .map(|ws| ws.read(cx).usage_rings.clone())
-            .unwrap_or_default();
+            .filter(|rings| !rings.is_empty())
+            .unwrap_or_else(|| self.apple_sidebar.read(cx).usage_ring_metrics.clone());
         cx.new(|vcx| {
             let mut view = UsageDialogView::new(pal, &lang);
             view.open();

@@ -15,7 +15,8 @@ use crate::theme::openbot_palette::{OpenBotColorScheme, OpenBotPalette};
 
 use super::secondary_pages::{
     CreditLedgerEntry, LibraryPanelState, UsageAndCreditsState, UsageAndCreditsUiAction,
-    render_library_panel, render_usage_and_credits_interactive,
+    UsageOpenPopover, render_credits_wallet_interactive, render_library_panel,
+    render_usage_and_credits_interactive_with_rings,
 };
 use super::shell_state::{OpenBotPage, OpenBotShellState, ServerPlatform, UsageRingMetric};
 use super::workflow_canvas::WorkflowCanvasState;
@@ -197,20 +198,118 @@ impl OpenBotWorkspaceShell {
         false
     }
 
-    fn on_usage_action(&mut self, action: UsageAndCreditsUiAction, cx: &mut Context<Self>) {
-        match &action {
+    /// Applies a [`UsageAndCreditsUiAction`] directly to `self.usage_credits` / `self.active_page`.
+    /// Returns `(changed, should_emit_event)`.
+    pub fn apply_usage_action_state(&mut self, action: &UsageAndCreditsUiAction) -> (bool, bool) {
+        match action {
             UsageAndCreditsUiAction::SelectRangeDays(days) => {
                 self.usage_credits.selected_range_days = (*days).clamp(1, 365);
+                self.usage_credits.open_popover = UsageOpenPopover::None;
+                self.usage_credits.machine_popover_open = false;
+                self.usage_credits.hovered_chart_bucket = None;
+                self.usage_credits.is_loading = true;
+                self.usage_credits.sync_error = None;
+                (true, true)
+            }
+            UsageAndCreditsUiAction::SelectMetricMode(mode) => {
+                self.usage_credits.metric_mode = *mode;
+                self.usage_credits.open_popover = UsageOpenPopover::None;
+                self.usage_credits.machine_popover_open = false;
+                self.usage_credits.hovered_chart_bucket = None;
+                (true, true)
             }
             UsageAndCreditsUiAction::SelectAgentFilter(agent_id) => {
                 self.usage_credits.selected_agent_id = agent_id.clone();
+                self.usage_credits.open_popover = UsageOpenPopover::None;
+                self.usage_credits.machine_popover_open = false;
+                self.usage_credits.hovered_chart_bucket = None;
+                self.usage_credits.is_loading = true;
+                self.usage_credits.sync_error = None;
+                (true, true)
+            }
+            UsageAndCreditsUiAction::SelectBreakdownTab(tab) => {
+                self.usage_credits.breakdown_tab = *tab;
+                (true, true)
+            }
+            UsageAndCreditsUiAction::ToggleMachinePopover => {
+                let next_open = self.usage_credits.open_popover != UsageOpenPopover::Machine
+                    && !self.usage_credits.machine_popover_open;
+                self.usage_credits.open_popover = if next_open {
+                    UsageOpenPopover::Machine
+                } else {
+                    UsageOpenPopover::None
+                };
+                self.usage_credits.machine_popover_open = next_open;
+                (true, true)
+            }
+            UsageAndCreditsUiAction::TogglePopover(pop) => {
+                let next = if self.usage_credits.open_popover == *pop {
+                    UsageOpenPopover::None
+                } else {
+                    *pop
+                };
+                self.usage_credits.open_popover = next;
+                self.usage_credits.machine_popover_open = next == UsageOpenPopover::Machine;
+                (true, true)
+            }
+            UsageAndCreditsUiAction::ClosePopovers => {
+                self.usage_credits.open_popover = UsageOpenPopover::None;
+                self.usage_credits.machine_popover_open = false;
+                (true, true)
+            }
+            UsageAndCreditsUiAction::HoverChartBucket(idx) => {
+                if self.usage_credits.hovered_chart_bucket == *idx {
+                    return (false, false);
+                }
+                self.usage_credits.hovered_chart_bucket = *idx;
+                (true, false)
+            }
+            UsageAndCreditsUiAction::HoverMachineMeter(hovered) => {
+                if self.usage_credits.machine_meter_hovered == *hovered {
+                    return (false, false);
+                }
+                self.usage_credits.machine_meter_hovered = *hovered;
+                (true, false)
             }
             UsageAndCreditsUiAction::OpenStorage => {
+                self.usage_credits.open_popover = UsageOpenPopover::None;
+                self.usage_credits.machine_popover_open = false;
                 self.select_page(OpenBotPage::Library);
+                (true, true)
             }
-            _ => {}
+            UsageAndCreditsUiAction::ToggleAboutEstimates => {
+                self.usage_credits.about_estimates_open = !self.usage_credits.about_estimates_open;
+                (true, true)
+            }
+            UsageAndCreditsUiAction::Refresh => {
+                self.usage_credits.open_popover = UsageOpenPopover::None;
+                self.usage_credits.machine_popover_open = false;
+                self.usage_credits.is_loading = true;
+                self.usage_credits.sync_error = None;
+                (true, true)
+            }
+            UsageAndCreditsUiAction::BuyCredits => {
+                self.usage_credits.open_popover = UsageOpenPopover::None;
+                self.usage_credits.machine_popover_open = false;
+                self.usage_credits.sync_error = None;
+                (true, true)
+            }
+            UsageAndCreditsUiAction::MoveCredits => {
+                self.usage_credits.open_popover = UsageOpenPopover::None;
+                self.usage_credits.machine_popover_open = false;
+                (true, true)
+            }
         }
-        cx.emit(OpenBotWorkspaceEvent::UsageAction(action));
+    }
+
+    fn on_usage_action(&mut self, action: UsageAndCreditsUiAction, cx: &mut Context<Self>) {
+        let (changed, emit_event) = self.apply_usage_action_state(&action);
+        if !changed {
+            return;
+        }
+        if emit_event {
+            cx.emit(OpenBotWorkspaceEvent::UsageAction(action));
+        }
         cx.notify();
     }
 }
@@ -220,7 +319,15 @@ impl Render for OpenBotWorkspaceShell {
         let palette = self.palette.clone();
         let is_zh = self.lang_id.starts_with("zh");
         let body: Div = match self.active_page {
-            OpenBotPage::Usage | OpenBotPage::Credits => render_usage_and_credits_interactive(
+            OpenBotPage::Usage => render_usage_and_credits_interactive_with_rings(
+                &self.usage_credits,
+                &self.usage_rings,
+                &palette,
+                &self.lang_id,
+                cx,
+                Self::on_usage_action,
+            ),
+            OpenBotPage::Credits => render_credits_wallet_interactive(
                 &self.usage_credits,
                 &palette,
                 &self.lang_id,

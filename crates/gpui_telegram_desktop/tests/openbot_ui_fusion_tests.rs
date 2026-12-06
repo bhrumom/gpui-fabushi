@@ -120,7 +120,10 @@ fn unified_workspace_shell_telemetry_and_ui_probe_smoke() {
     let machine = MachineResourcesMetrics::default();
     usage.apply_machine_metrics(machine);
     let lib = LibraryPanelState::default();
-    assert_eq!(lib.storage.used_bytes, StorageUsageMetrics::default().used_bytes);
+    assert_eq!(
+        lib.storage.used_bytes,
+        StorageUsageMetrics::default().used_bytes
+    );
 
     let _shell = OpenBotShellState::default();
     let _tone = UsageTone::Neutral;
@@ -129,4 +132,70 @@ fn unified_workspace_shell_telemetry_and_ui_probe_smoke() {
     let dir = tempfile::tempdir().expect("tempdir");
     let res = evaluate_ui_probe("avatar-horizon-cull", dir.path(), None);
     assert!(res.is_ok(), "ui_probe should evaluate cleanly: {res:?}");
+}
+
+#[test]
+fn workspace_shell_usage_actions_cover_all_interactive_controls() {
+    use gpui_telegram_desktop::views::openbot::secondary_pages::{
+        UsageAndCreditsUiAction, UsageBreakdownTab, UsageMetricMode, UsageOpenPopover,
+    };
+
+    let mut ws = OpenBotWorkspaceShell::new();
+    ws.select_page(OpenBotPage::Usage);
+
+    assert_eq!(
+        ws.apply_usage_action_state(&UsageAndCreditsUiAction::TogglePopover(
+            UsageOpenPopover::Machine,
+        )),
+        (true, true)
+    );
+    assert_eq!(ws.usage_credits.open_popover, UsageOpenPopover::Machine);
+    assert!(ws.usage_credits.machine_popover_open);
+
+    assert_eq!(
+        ws.apply_usage_action_state(&UsageAndCreditsUiAction::SelectMetricMode(
+            UsageMetricMode::Tokens,
+        )),
+        (true, true)
+    );
+    assert_eq!(ws.usage_credits.metric_mode, UsageMetricMode::Tokens);
+    assert_eq!(ws.usage_credits.open_popover, UsageOpenPopover::None);
+    assert!(!ws.usage_credits.machine_popover_open);
+
+    assert_eq!(
+        ws.apply_usage_action_state(&UsageAndCreditsUiAction::SelectBreakdownTab(
+            UsageBreakdownTab::Models,
+        )),
+        (true, true)
+    );
+    assert_eq!(ws.usage_credits.breakdown_tab, UsageBreakdownTab::Models);
+
+    assert_eq!(
+        ws.apply_usage_action_state(&UsageAndCreditsUiAction::SelectRangeDays(90)),
+        (true, true)
+    );
+    assert_eq!(ws.usage_credits.selected_range_days, 90);
+    assert!(ws.usage_credits.is_loading);
+
+    assert_eq!(
+        ws.apply_usage_action_state(&UsageAndCreditsUiAction::HoverChartBucket(Some(3))),
+        (true, false)
+    );
+    assert_eq!(ws.usage_credits.hovered_chart_bucket, Some(3));
+    assert_eq!(
+        ws.apply_usage_action_state(&UsageAndCreditsUiAction::HoverChartBucket(Some(3))),
+        (false, false)
+    );
+
+    assert_eq!(
+        ws.apply_usage_action_state(&UsageAndCreditsUiAction::ToggleAboutEstimates),
+        (true, true)
+    );
+    assert!(ws.usage_credits.about_estimates_open);
+
+    assert_eq!(
+        ws.apply_usage_action_state(&UsageAndCreditsUiAction::OpenStorage),
+        (true, true)
+    );
+    assert_eq!(ws.active_page, OpenBotPage::Library);
 }

@@ -60,14 +60,23 @@ use gpui_telegram_proto::user_vault::{
 use parking_lot::RwLock as SyncRwLock;
 use zeroize::{Zeroize as _, Zeroizing};
 
+use crate::components::bots::bot_attach_web_view::{
+    extract_projected_miniapp_short_name, format_miniapp_tool_display_label,
+};
 use crate::i18n::tr_str;
+use crate::views::app_shell::local_miniapp_bridge::{
+    ActiveOverlayMiniAppSnapshot, CompositeDesktopPlatformImBridge, LocalDesktopMiniAppBridge,
+    build_bound_miniapp_contexts_for_bot,
+};
 use crate::views::app_shell::local_subscription_bridge::{
     discover_local_subscriptions_for_server, discovered_subscriptions_fingerprint,
     has_usable_local_fabushi_provider_for_user, hydrate_local_subscriptions_into_fabushi_for_user,
 };
 use crate::views::app_shell::shell_actions::{peer_avatar_color, resolve_active_target_chat_id};
 use crate::views::app_shell::shell_settings_sync::format_ms_human;
-use crate::views::app_shell::shell_state::reconcile_stage_message_list;
+use crate::views::app_shell::shell_state::{
+    LocalMiniAppBridgeState, miniapp_cache_key, reconcile_stage_message_list,
+};
 use crate::views::app_shell::shell_truth::ClientCallFence;
 use crate::views::app_shell::shell_truth::{derive_initials, format_authoritative_timestamp};
 use crate::views::auth::PendingAuthVaultBootstrap;
@@ -1047,6 +1056,18 @@ pub fn build_local_fabushi_host(
     fabushi_dir: &Path,
     orchestrator: Arc<BotBrowserOrchestrator>,
 ) -> Result<Arc<FabushiBotHost>, String> {
+    build_local_fabushi_host_with_miniapp_bridge(
+        fabushi_dir,
+        orchestrator,
+        Arc::new(SyncRwLock::new(LocalMiniAppBridgeState::default())),
+    )
+}
+
+pub fn build_local_fabushi_host_with_miniapp_bridge(
+    fabushi_dir: &Path,
+    orchestrator: Arc<BotBrowserOrchestrator>,
+    miniapp_bridge_state: Arc<SyncRwLock<LocalMiniAppBridgeState>>,
+) -> Result<Arc<FabushiBotHost>, String> {
     let workspace_root = fabushi_dir.join("workspace");
     fs::create_dir_all(&workspace_root)
         .map_err(|e| format!("Failed creating local Fabushi workspace dir: {e}"))?;
@@ -1067,6 +1088,8 @@ pub fn build_local_fabushi_host(
             .map_err(|e| format!("Failed creating local FabushiBotHost: {e}"))?,
     );
     host.set_bot_browser(orchestrator);
+    let local_bridge = Arc::new(LocalDesktopMiniAppBridge::new_shared(miniapp_bridge_state));
+    host.set_platform_im_bridge(local_bridge);
     Ok(host)
 }
 
@@ -1967,8 +1990,9 @@ impl AppShell {
     }
 
     /// Attaches an in-process `FabushiBotHost`, immediately wiring the unified `FabushiWorkflowService`,
-    /// active `BotBrowserOrchestrator`, `DesktopPlatformImBridge` (Fabushi Community + IM tools),
-    /// and shared desktop `McpRegistry` (Marketplace connectors + MCP tools) if attached.
+    /// active `BotBrowserOrchestrator`, `CompositeDesktopPlatformImBridge` (`DesktopPlatformImBridge`
+    /// for Fabushi Community + IM tools composed with `LocalDesktopMiniAppBridge` for FAMAP v1 WebMCP
+    /// tools), and shared desktop `McpRegistry` (Marketplace connectors + MCP tools) if attached.
     pub fn attach_local_fabushi_host(&mut self, host: Arc<FabushiBotHost>) {
         let harness = self.ensure_fabushi_harness();
         host.set_workflow_service(harness.workflow_service());
@@ -1981,7 +2005,13 @@ impl AppShell {
                 None,
             ),
         );
-        host.set_platform_im_bridge(im_bridge);
+        let miniapp_bridge = Arc::new(LocalDesktopMiniAppBridge::new_shared(Arc::clone(
+            &self.miniapps.local_bridge_state,
+        )));
+        host.set_platform_im_bridge(Arc::new(CompositeDesktopPlatformImBridge::new(
+            im_bridge,
+            miniapp_bridge,
+        )));
         if let Some(ref orch) = self.bot_browser.orchestrator {
             harness.attach_browser_orchestrator(Arc::clone(orch));
             host.set_bot_browser(Arc::clone(orch));
@@ -2013,6 +2043,94 @@ impl AppShell {
         self.sync_local_fabushi_provider_preferences();
     }
 
+    /// Starts (idempotently) the GPUI foreground listener draining in-process Local Fabushi Bot
+    /// WebMCP & human takeover requests into `AppShell::launch_miniapp_for_webmcp`.
+    pub fn ensure_local_webmcp_bridge_listener(&mut self, cx: &mut Context<Self>) {
+        let already_wired = {
+            let guard = self.miniapps.local_bridge_state.read();
+            guard.webmcp_tx.is_some()
+                && guard.takeover_tx.is_some()
+                && self.miniapps.local_webmcp_listener_generation > 0
+        };
+        if already_wired {
+            return;
+        }
+        self.miniapps.local_webmcp_listener_generation = self
+            .miniapps
+            .local_webmcp_listener_generation
+            .wrapping_add(1)
+            .max(1);
+        let expected_gen = self.miniapps.local_webmcp_listener_generation;
+
+        let (webmcp_tx, mut webmcp_rx) = tokio::sync::mpsc::unbounded_channel::<(
+            gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpCommand,
+            tokio::sync::oneshot::Sender<
+                gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpResponse,
+            >,
+        )>();
+        let (takeover_tx, mut takeover_rx) = tokio::sync::mpsc::unbounded_channel::<(
+            gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpCommand,
+            tokio::sync::oneshot::Sender<
+                gpui_telegram_proto::miniapp_contracts::MiniAppTakeoverEvent,
+            >,
+        )>();
+        {
+            let mut guard = self.miniapps.local_bridge_state.write();
+            guard.webmcp_tx = Some(webmcp_tx);
+            guard.takeover_tx = Some(takeover_tx);
+        }
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            while let Some((cmd, resp_tx)) = webmcp_rx.recv().await {
+                let keep_going = weak
+                    .update(app, |shell, cx| {
+                        if shell.miniapps.local_webmcp_listener_generation != expected_gen {
+                            let _ = resp_tx.send(
+                                gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpResponse {
+                                    request_id: cmd.request_id,
+                                    ok: false,
+                                    error: Some("Desktop Mini App bridge session reset".into()),
+                                    ..Default::default()
+                                },
+                            );
+                            return false;
+                        }
+                        shell
+                            .miniapps
+                            .local_webmcp_waiters
+                            .insert(cmd.request_id.clone(), resp_tx);
+                        shell.launch_miniapp_for_webmcp(cmd, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            while let Some((cmd, resp_tx)) = takeover_rx.recv().await {
+                let keep_going = weak
+                    .update(app, |shell, cx| {
+                        if shell.miniapps.local_webmcp_listener_generation != expected_gen {
+                            return false;
+                        }
+                        let key = miniapp_cache_key(&cmd.bot_username, &cmd.short_name);
+                        shell.miniapps.local_takeover_waiters.insert(key, resp_tx);
+                        shell.launch_miniapp_for_webmcp(cmd, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Attaches an in-process `FabushiBotHost` and immediately synchronizes it into any
     /// already-open `BrowserWorkspace` instance plus live Marketplace connectors, MCP tools,
     /// the unified background workflow scheduler, and `DesktopPlatformImBridge`.
@@ -2024,6 +2142,8 @@ impl AppShell {
         self.sync_desktop_platform_im_identities(cx);
         self.attach_local_fabushi_host(Arc::clone(&host));
         self.attach_desktop_platform_im_bridge_with_events(&host, cx);
+        self.ensure_local_webmcp_bridge_listener(cx);
+        self.sync_local_miniapp_bridge_snapshot(cx);
         self.ensure_extension_bridge_started(cx);
         self.register_browser_origin_allow_always_persistence_hook(&host, cx);
         self.spawn_watch_runtime_listener(host, cx);
@@ -2193,9 +2313,10 @@ impl AppShell {
         let _ = harness.start_workflow_scheduler_on(self.client.runtime().handle());
     }
 
-    /// Wires `DesktopPlatformImBridge` with an unbounded UI event channel onto `host` so every
-    /// community post/comment/vote emitted by a local desktop bot immediately refreshes
-    /// `CommunityWorkspace` and unread badges.
+    /// Wires `DesktopPlatformImBridge` with an unbounded UI event channel onto `host` (composed with
+    /// `LocalDesktopMiniAppBridge` via `CompositeDesktopPlatformImBridge`) so every community
+    /// post/comment/vote emitted by a local desktop bot immediately refreshes `CommunityWorkspace`
+    /// and unread badges while keeping live FAMAP v1 WebMCP tool dispatch active.
     pub fn attach_desktop_platform_im_bridge_with_events(
         &mut self,
         host: &Arc<FabushiBotHost>,
@@ -2209,13 +2330,20 @@ impl AppShell {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<
             super::desktop_platform_im_bridge::DesktopCommunityBridgeEvent,
         >();
-        let bridge = Arc::new(
+        let im_bridge = Arc::new(
             super::desktop_platform_im_bridge::DesktopPlatformImBridge::new(
                 Arc::clone(&self.client),
                 Arc::clone(&self.bot_browser.platform_im_identities),
                 Some(tx),
             ),
         );
+        let miniapp_bridge = Arc::new(LocalDesktopMiniAppBridge::new_shared(Arc::clone(
+            &self.miniapps.local_bridge_state,
+        )));
+        let bridge = Arc::new(CompositeDesktopPlatformImBridge::new(
+            im_bridge,
+            miniapp_bridge,
+        ));
         host.set_platform_im_bridge(bridge);
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             while let Some(ev) = rx.recv().await {
@@ -5385,6 +5513,8 @@ impl AppShell {
         if self.bot_browser.watch_listener_generation == 0 {
             self.spawn_watch_runtime_listener(Arc::clone(&host), cx);
         }
+        self.ensure_local_webmcp_bridge_listener(cx);
+        self.sync_local_miniapp_bridge_snapshot(cx);
         if !prompt.trim_start().starts_with("[REACTIVE_WAKEUP]") {
             self.bot_browser.consecutive_auto_wakeups.insert(chat_id, 0);
         }
@@ -5427,6 +5557,78 @@ impl AppShell {
         let bot_user_id = target.bot_user_id;
         let bot_display_name = target.display_name.clone();
         let provision_spec = target.provision_spec.clone();
+        let bot_username_resolved = provision_spec
+            .as_ref()
+            .map(|s| s.username.trim().trim_start_matches('@').to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.miniapps
+                    .fabushi_bots
+                    .iter()
+                    .find(|fb| fb.bot_user_id == bot_user_id)
+                    .map(|fb| fb.username.trim().trim_start_matches('@').to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                self.miniapps
+                    .bot_profiles_cache
+                    .values()
+                    .find(|p| p.bot.bot_user_id == bot_user_id)
+                    .map(|p| p.bot.username.trim().trim_start_matches('@').to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                self.session_sync
+                    .rich_chats_by_id
+                    .get(&chat_id)
+                    .and_then(|rc| rc.peer_username.as_deref().or(rc.username.as_deref()))
+                    .map(|u| u.trim().trim_start_matches('@').to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        let preferred_miniapp_entity = bot_username_resolved
+            .as_deref()
+            .and_then(|target_un| {
+                self.all_miniapp_entities().into_iter().find(|ov| {
+                    ov.read(cx)
+                        .bot_username
+                        .trim()
+                        .trim_start_matches('@')
+                        .eq_ignore_ascii_case(target_un)
+                })
+            })
+            .or_else(|| self.miniapps.miniapp_overlay.clone());
+        let active_overlay_owned = preferred_miniapp_entity.as_ref().map(|ov| {
+            let w = ov.read(cx);
+            (
+                w.bot_username.trim().trim_start_matches('@').to_string(),
+                w.current_short_name(),
+                w.last_webmcp_state_summary.clone(),
+                w.webmcp_discovered_tools.clone(),
+                w.webmcp_discovered_resources.clone(),
+            )
+        });
+        let active_overlay_snap = active_overlay_owned.as_ref().map(
+            |(bot_un, short, state_snap, tools, resources)| ActiveOverlayMiniAppSnapshot {
+                bot_username: bot_un.as_str(),
+                short_name: short.as_str(),
+                live_state_summary: state_snap.as_ref(),
+                discovered_tools: tools.as_slice(),
+                discovered_resources: resources.as_slice(),
+            },
+        );
+        let bound_miniapps = build_bound_miniapp_contexts_for_bot(
+            bot_user_id,
+            bot_username_resolved.as_deref(),
+            &self.miniapps.catalog_miniapps,
+            &self.miniapps.installed_miniapps,
+            &self.miniapps.recent_mini_apps,
+            &self.miniapps.live_state_summaries,
+            active_overlay_snap,
+        );
+        let miniapp_titles_by_short: HashMap<String, String> = bound_miniapps
+            .iter()
+            .map(|app| (app.short_name.to_ascii_lowercase(), app.title.clone()))
+            .collect();
         let explicit_profile_model = self
             .computers
             .bot_profiles
@@ -5467,6 +5669,8 @@ impl AppShell {
             ) {
                 TraceSpanIcon::Edit
             } else if lower.starts_with("browser_")
+                || lower.starts_with("miniapp__")
+                || lower.starts_with("webmcp_")
                 || matches!(lower.as_str(), "web_extract" | "http_request" | "fetch")
             {
                 TraceSpanIcon::Web
@@ -5604,6 +5808,7 @@ impl AppShell {
                 req.user_id = Some(user_id.to_string());
                 req.source = "desktop_local_fabushi".to_string();
                 req.preset = Some(ToolsetPreset::Full);
+                req.bound_miniapps = bound_miniapps;
                 if let Some(model_override) = bot_preferred_model {
                     req.model = Some(model_override);
                 }
@@ -6265,7 +6470,23 @@ impl AppShell {
                         active_text_accumulated.clear();
 
                         let (human_label, activity_kind) =
-                            human_step_label(&tool_name, &arguments, is_zh);
+                            if let Some(short) = extract_projected_miniapp_short_name(&tool_name) {
+                                let title_opt = miniapp_titles_by_short
+                                    .get(&short.to_ascii_lowercase())
+                                    .map(String::as_str);
+                                let display =
+                                    format_miniapp_tool_display_label(&tool_name, title_opt);
+                                (
+                                    if is_zh {
+                                        format!("正在执行 {display}")
+                                    } else {
+                                        format!("Running {display}")
+                                    },
+                                    "tool",
+                                )
+                            } else {
+                                human_step_label(&tool_name, &arguments, is_zh)
+                            };
                         let cmd_preview = extract_command_preview(&tool_name, &arguments);
                         let trace_label = cmd_preview
                             .clone()
@@ -6377,7 +6598,21 @@ impl AppShell {
                             }
                         }
 
-                        let review_lbl = tool_review_label(&tool_name, is_zh);
+                        let review_lbl =
+                            if let Some(short) = extract_projected_miniapp_short_name(&tool_name) {
+                                let title_opt = miniapp_titles_by_short
+                                    .get(&short.to_ascii_lowercase())
+                                    .map(String::as_str);
+                                let display =
+                                    format_miniapp_tool_display_label(&tool_name, title_opt);
+                                if is_zh {
+                                    format!("已完成 {display}，正在整理结果…")
+                                } else {
+                                    format!("Finished {display}, reviewing…")
+                                }
+                            } else {
+                                tool_review_label(&tool_name, is_zh)
+                            };
                         let steps_snap = live_steps.clone();
                         let _ = weak.update(app, |shell, cx| {
                             if !fence.is_valid(shell) {

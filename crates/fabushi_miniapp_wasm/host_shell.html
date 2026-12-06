@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
   <title>全球法布施 / 禅房</title>
+  <link rel="fabushi-manifest" href="/.well-known/fabushi-miniapp.json" />
   <style>
     :root{--bg:#0B0E14;--bg2:#1B263B;--text:#E8EAF6;--purple:#7B1FA2;--pink:#E91E63;--gold:#FFD700;--zen:#D4AF37;--glass:rgba(255,255,255,.10);--border:rgba(255,255,255,.15)}
     *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -804,6 +805,107 @@
 
   let resolveBootReady = () => {};
   const bootReadyPromise = new Promise(resolve => { resolveBootReady = resolve; });
+  let webMcpRegistered = false;
+
+  const getModelContext = () => (window.FabushiMiniApp && window.FabushiMiniApp.modelContext) || navigator.modelContext || null;
+
+  const CANONICAL_SUTRAS = ['金刚经', '心经', '法华经', '华严经', '楞严经', '圆觉经', '维摩诘经', '地藏经'];
+  const SUTRA_ALIASES = {
+    diamond_sutra: ['金刚般若波罗蜜经', 'Diamond Sutra'],
+    heart_sutra: ['般若波罗蜜多心经', 'Heart Sutra'],
+    lotus_sutra: ['妙法莲华经', 'Lotus Sutra'],
+    avatamsaka_sutra: ['大方广佛华严经', 'Avatamsaka Sutra'],
+    surangama_sutra: ['大佛顶首楞严经', 'Surangama Sutra'],
+    yuanjue_sutra: ['大方广圆觉修多罗了义经', 'Yuanjue Sutra'],
+    vimalakirti_sutra: ['维摩诘所说经', 'Vimalakirti Sutra'],
+    ksitigarbha_sutra: ['地藏菩萨本愿经', 'Ksitigarbha Sutra'],
+  };
+
+  function normalizeScripture(raw) {
+    return String(raw == null ? '' : raw).replace(/[《》〈〉<>"'“”「」『』【】[\]()\s]+/g, '').trim();
+  }
+
+  function isSpecificQuery(clean) {
+    if (!clean) return false;
+    return /^[\x00-\x7F]+$/.test(clean) ? clean.length >= 4 : clean.length >= 2;
+  }
+
+  function matchSutra(query) {
+    const clean = normalizeScripture(query);
+    if (!clean) return null;
+    const lower = clean.toLowerCase();
+    const sutras = (lastVm && lastVm.sutras) || [];
+    // Pass 1: exact title, ID, or canonical alias match.
+    let found = sutras.find(su => {
+      if (su.title === clean || String(su.id || '').toLowerCase() === lower) return true;
+      const aliases = SUTRA_ALIASES[su.id] || [];
+      return aliases.some(a => normalizeScripture(a).toLowerCase() === lower);
+    });
+    if (found) return found;
+    // Pass 2: query contains canonical title (e.g. "发送金刚经").
+    found = sutras.find(su => clean.includes(su.title));
+    if (found) return found;
+    if (!isSpecificQuery(clean)) return null;
+    // Pass 3: unique canonical title contains query (e.g. "金刚").
+    const titleMatches = sutras.filter(su => su.title.includes(clean));
+    if (titleMatches.length === 1) return titleMatches[0];
+    // Pass 4: unique canonical alias match.
+    const aliasMatches = sutras.filter(su => {
+      const aliases = SUTRA_ALIASES[su.id] || [];
+      return aliases.some(a => {
+        const na = normalizeScripture(a).toLowerCase();
+        return na.includes(lower) || lower.includes(na);
+      });
+    });
+    if (aliasMatches.length === 1) return aliasMatches[0];
+    return null;
+  }
+
+  function matchDharmaPackage(query) {
+    const raw = String(query == null ? '' : query).trim();
+    if (!raw) return null;
+    const clean = normalizeScripture(raw);
+    const lower = clean.toLowerCase();
+    const pkgs = (lastVm && lastVm.dharma_packages) || [];
+    const exact = pkgs.find(p => p.key === raw || p.display_name === raw || p.display_name === clean);
+    if (exact) return exact;
+    if (!isSpecificQuery(clean)) return null;
+    return pkgs.find(p => {
+      const dn = normalizeScripture(p.display_name).toLowerCase();
+      const ky = normalizeScripture(p.key).toLowerCase();
+      return dn.includes(lower) || lower.includes(dn) || ky.includes(lower);
+    }) || null;
+  }
+
+  function resolveTargetCountries(targetCountry) {
+    const raw = String(targetCountry == null ? '' : targetCountry).trim();
+    if (!raw) return { ok: true, codes: null };
+    if (lastVm && lastVm.region_search_query) {
+      dispatch({ type: 'set_region_search_query', query: '' });
+    }
+    const countries = (lastVm && lastVm.region_countries) || [];
+    const parts = raw.split(/[,，、;；]+/).map(s => s.trim()).filter(Boolean);
+    const codes = [];
+    for (const seg of parts) {
+      const upper = seg.toUpperCase();
+      if (upper === 'ALL' || upper === 'WORLD' || upper === 'GLOBAL' || seg === '全球' || seg === '全世界' || seg === '全部' || seg === '所有国家' || seg === '全球所有节点') {
+        return { ok: true, codes: ['ALL'] };
+      }
+      const lower = seg.toLowerCase();
+      let matched = countries.find(c => String(c.code || '').toUpperCase() === upper);
+      if (!matched) {
+        matched = countries.find(c => c.name_zh === seg || String(c.name_en || '').toLowerCase() === lower);
+      }
+      if (!matched && seg.length >= 2) {
+        matched = countries.find(c => String(c.name_zh || '').includes(seg) || String(c.name_en || '').toLowerCase().includes(lower));
+      }
+      if (!matched) {
+        return { ok: false, error: `未找到目标国家/地区节点「${seg}」，请传入 ALL 或两位 ISO 国家代码（如 CN / US / JP / SG）` };
+      }
+      if (!codes.includes(matched.code)) codes.push(matched.code);
+    }
+    return { ok: true, codes: codes.length ? codes : ['ALL'] };
+  }
 
   const ensureReady = async () => {
     if (bootError) throw new Error('全球法布施 WASM 加载失败: ' + bootError);
@@ -961,18 +1063,511 @@
   ];
   for (const t of flagshipTools) toolMap.set(t.name, t);
 
+  let hostBridgeToolsRegistered = false;
   function registerFabushiWebMcpTools() {
-    if (navigator.modelContext && typeof navigator.modelContext.setStateProvider === 'function') {
-      navigator.modelContext.setStateProvider(snapshotSummary);
+    const syncHostBridgeTools = () => {
+      if (!hostBridgeToolsRegistered && hostBridge.isAvailable()) {
+        hostBridgeToolsRegistered = true;
+        hostBridge.call('ai.registerTools', {
+          tools: Array.from(toolMap.values()).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+        }, 1000).catch(() => { hostBridgeToolsRegistered = false; });
+      }
+    };
+    const mc = getModelContext();
+    if (webMcpRegistered || !mc || typeof mc.registerTool !== 'function') {
+      syncHostBridgeTools();
+      return;
     }
-    if (navigator.modelContext && typeof navigator.modelContext.registerTool === 'function') {
-      for (const tool of flagshipTools) navigator.modelContext.registerTool(tool);
+    webMcpRegistered = true;
+
+    if (typeof mc.setStateProvider === 'function') {
+      mc.setStateProvider(snapshotSummary);
     }
-    if (hostBridge.isAvailable()) {
-      hostBridge.call('ai.registerTools', {
-        tools: flagshipTools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
-      }, 1000).catch(() => {});
+
+    const sutrasDesc = CANONICAL_SUTRAS.join('、');
+    const tools = [
+      {
+        name: 'fabushi_get_status',
+        title: '查询法布施与修行状态',
+        description: '读取全球法布施小程序当前实时状态（标签页、正在发送的经文与地区、累计字节、禅修会话与功德档案）',
+        inputSchema: { type: 'object', properties: {} },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        execution_surface: 'hybrid',
+        ui_mode: 'silent',
+        intents: ['查询法布施状态', '查看我的功德', '查询修行统计', '当前发送进度'],
+        examples: ['查询我当前的法布施进度'],
+        execute: async () => {
+          await ensureReady();
+          const snap = snapshotSummary();
+          return Object.assign({ ok: true, summary: (snap && snap.status_text) || '全球法布施已就绪', state_summary: snap }, snap || {});
+        },
+      },
+      {
+        name: 'fabushi_list_sutras',
+        title: '列出全部佛经与法宝包',
+        description: `列出全球法布施内置的 8 部规范佛经（${sutrasDesc}）与 12 个 R2 法宝包目录`,
+        inputSchema: { type: 'object', properties: {} },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        execution_surface: 'hybrid',
+        ui_mode: 'silent',
+        intents: ['有哪些佛经', '列出佛经目录', '有哪些法宝包', '支持发送哪些经典'],
+        examples: ['列出所有可以布施的经典'],
+        execute: async () => {
+          await ensureReady();
+          const sutras = (lastVm.sutras || []).map(su => ({
+            id: su.id,
+            title: su.title,
+            category: su.category,
+            char_count: (su.content || '').length,
+          }));
+          const dharma_packages = (lastVm.dharma_packages || []).map(p => ({
+            key: p.key,
+            display_name: p.display_name,
+            size_bytes: p.size_bytes,
+            uploaded: p.uploaded,
+          }));
+          return {
+            ok: true,
+            summary: `全球法布施内置 ${sutras.length} 部规范佛经（${sutras.map(s => s.title).join('、')}）与 ${dharma_packages.length} 个 R2 法宝包。`,
+            sutras,
+            dharma_packages,
+            total_sutras: sutras.length,
+            total_packages: dharma_packages.length,
+            state_summary: snapshotSummary(),
+          };
+        },
+      },
+      {
+        name: 'fabushi_read_sutra',
+        title: '诵读佛经原文',
+        description: `读取指定规范佛经的原文与部类详情（支持 8 部规范佛经：${sutrasDesc}）`,
+        inputSchema: {
+          type: 'object',
+          required: ['sutra'],
+          properties: {
+            sutra: { type: 'string', enum: CANONICAL_SUTRAS, description: `要阅读的佛经名称（${sutrasDesc}）` },
+            open_reader: { type: 'boolean', description: '是否同步在小程序界面打开藏经阁阅读弹窗（默认 false）' },
+          },
+        },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        execution_surface: 'hybrid',
+        ui_mode: 'silent',
+        intents: ['读金刚经', '查看心经原文', '诵读经文', '藏经阁读经'],
+        examples: ['给我读一下金刚经原文', '查看心经全文'],
+        execute: async ({ sutra, open_reader = false } = {}) => {
+          await ensureReady();
+          const matched = matchSutra(sutra);
+          const available = (lastVm.sutras || []).map(su => su.title);
+          if (!matched) {
+            return {
+              ok: false,
+              error: `未找到该经典: ${String(sutra || '')}`,
+              available_sutras: available,
+              summary: `未找到经典「${String(sutra || '')}」。可用规范佛经：${available.join('、')}`,
+              state_summary: snapshotSummary(),
+            };
+          }
+          if (open_reader === true) {
+            dispatch({ type: 'open_sutra_reader', open: true, title: matched.title });
+          }
+          return {
+            ok: true,
+            id: matched.id,
+            title: matched.title,
+            category: matched.category,
+            content: matched.content,
+            char_count: (matched.content || '').length,
+            summary: `《${matched.title}》（${matched.category}）原文，共 ${(matched.content || '').length} 字。`,
+            state_summary: snapshotSummary(),
+          };
+        },
+      },
+      {
+        name: 'fabushi_send_dharma',
+        title: '发起全球法布施',
+        description: `在小程序界面选择指定经典（${sutrasDesc}）、R2 法宝包或自定义经文与目标国家/全球节点（ALL），并发起全球法布施传输`,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            sutra: { type: 'string', enum: CANONICAL_SUTRAS, description: `要布施的规范佛经（${sutrasDesc}；与 dharma_package / custom_text 三选一，默认 心经）` },
+            dharma_package: { type: 'string', description: '要布施的 12 种 R2 法宝包名称或对象键（可选）' },
+            custom_text: { type: 'string', description: '自定义法布施经文、佛号或链接（可选）' },
+            target_country: { type: 'string', description: '目标地区 ISO 代码或中文名，ALL 代表全球（默认 ALL，如 CN / US / JP）' },
+            looping: { type: 'boolean', description: '是否开启循环布施（默认 false）' },
+          },
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+        execution_surface: 'hybrid',
+        ui_mode: 'pip',
+        intents: ['发送金刚经', '向全球发送心经', '布施佛经', '全球法布施', '发送经文', '弘法传递'],
+        examples: ['发送金刚经', '向全球发送心经', '布施地藏经到中国'],
+        execute: async ({ sutra, dharma_package, custom_text, target_country, looping } = {}) => {
+          await ensureReady();
+          const availableSutras = (lastVm.sutras || []).map(su => su.title);
+          const availablePackages = (lastVm.dharma_packages || []).map(p => p.display_name);
+
+          let matchedSutra = null;
+          let matchedPkg = null;
+          let cleanCustom = '';
+
+          const hasPkg = dharma_package != null && String(dharma_package).trim() !== '';
+          const hasCustom = custom_text != null && String(custom_text).trim() !== '';
+          const hasSutra = sutra != null && String(sutra).trim() !== '';
+
+          if (hasPkg) {
+            matchedPkg = matchDharmaPackage(dharma_package);
+            if (!matchedPkg) {
+              return {
+                ok: false,
+                dispatched: false,
+                error: `未找到该法宝包: ${String(dharma_package)}`,
+                available_packages: availablePackages,
+                summary: `未找到 R2 法宝包「${String(dharma_package)}」`,
+                state_summary: snapshotSummary(),
+              };
+            }
+          } else if (hasCustom) {
+            cleanCustom = String(custom_text).trim();
+          } else if (hasSutra) {
+            matchedSutra = matchSutra(sutra);
+            if (!matchedSutra) {
+              return {
+                ok: false,
+                dispatched: false,
+                error: `未找到该经典: ${String(sutra)}`,
+                available_sutras: availableSutras,
+                summary: `未找到经典「${String(sutra)}」。全球法布施支持 8 部规范佛经：${availableSutras.join('、')}；如需发送其他文字请改用 custom_text。`,
+                state_summary: snapshotSummary(),
+              };
+            }
+          } else {
+            matchedSutra = matchSutra('心经') || (lastVm.sutras || [])[0] || null;
+            if (!matchedSutra) {
+              return {
+                ok: false,
+                dispatched: false,
+                error: '未找到可用的规范佛经目录',
+                available_sutras: availableSutras,
+                state_summary: snapshotSummary(),
+              };
+            }
+          }
+
+          const targetRes = resolveTargetCountries(target_country);
+          if (!targetRes.ok) {
+            return {
+              ok: false,
+              dispatched: false,
+              error: targetRes.error,
+              summary: targetRes.error,
+              state_summary: snapshotSummary(),
+            };
+          }
+
+          dispatch({ type: 'select_tab', tab: 'home' });
+          dispatch({ type: 'activate_dharma_mode' });
+          dispatch({ type: 'set_composer_text', text: '' });
+          dispatch({ type: 'clear_selected_content' });
+
+          let contentLabel = '';
+          if (matchedPkg) {
+            dispatch({ type: 'select_dharma_package', key: matchedPkg.key });
+            contentLabel = matchedPkg.display_name;
+          } else if (cleanCustom) {
+            dispatch({ type: 'set_composer_text', text: cleanCustom });
+            contentLabel = cleanCustom.length > 36 ? cleanCustom.slice(0, 36) + '…' : cleanCustom;
+          } else {
+            dispatch({ type: 'select_dharma_sutra', title: matchedSutra.title });
+            contentLabel = matchedSutra.title;
+          }
+
+          // Use idempotent `apply_region_selection` instead of `toggle_region_country` so repeating e.g. "CN" never unselects it.
+          const targetCodes = targetRes.codes || ((lastVm.country_list && lastVm.country_list.length) ? lastVm.country_list.slice() : ['ALL']);
+          dispatch({
+            type: 'apply_region_selection',
+            country_codes: targetCodes,
+            field_energy: !!lastVm.is_field_energy_mode,
+            local_loopback: !!lastVm.is_local_loopback_enabled,
+          });
+
+          if (typeof looping === 'boolean' && lastVm.is_looping !== looping) {
+            dispatch({ type: 'toggle_looping' });
+          }
+
+          dispatch({ type: 'submit_composer' });
+
+          const snap = snapshotSummary();
+          if (!lastVm || !lastVm.is_transferring) {
+            const errMsg = (lastVm && lastVm.toast_message) || '法布施未能启动，请检查经典与地区配置';
+            return {
+              ok: false,
+              dispatched: false,
+              error: errMsg,
+              summary: errMsg,
+              state_summary: snap,
+            };
+          }
+
+          const resolvedTarget = targetCodes.join(',');
+          const summary = `已启动全球法布施：《${contentLabel}》 → ${lastVm.region_summary || resolvedTarget}${lastVm.is_looping ? '（循环模式）' : ''}`;
+          return {
+            ok: true,
+            dispatched: true,
+            sutra: matchedSutra ? matchedSutra.title : null,
+            dharma_package: matchedPkg ? matchedPkg.display_name : null,
+            content_title: contentLabel,
+            target_country: resolvedTarget,
+            looping: !!lastVm.is_looping,
+            summary,
+            state_summary: snap,
+            status: snap,
+          };
+        },
+      },
+      {
+        name: 'fabushi_stop_dharma',
+        title: '停止全球法布施',
+        description: '停止当前正在进行的全球法布施传输',
+        inputSchema: { type: 'object', properties: {} },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        execution_surface: 'hybrid',
+        ui_mode: 'pip',
+        intents: ['停止法布施', '停止发送经文', '结束法布施'],
+        examples: ['停止法布施'],
+        execute: async () => {
+          await ensureReady();
+          const wasTransferring = !!lastVm.is_transferring;
+          const prevScripture = lastVm.current_sending_scripture || '';
+          dispatch({ type: 'stop_transfer' });
+          const snap = snapshotSummary();
+          const summary = wasTransferring
+            ? `已停止《${prevScripture || '经典'}》的全球法布施传输。`
+            : '当前没有正在进行的法布施传输。';
+          return Object.assign({ ok: true, stopped: wasTransferring, summary, state_summary: snap }, snap || {});
+        },
+      },
+      {
+        name: 'fabushi_start_zen_practice',
+        title: '进入禅室开始共修',
+        description: '切换到净心禅室并开启实时诵持/打坐共修会话（若尚未选定主修功课且传入 sutra，将自动选定并开启共修）',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            sutra: { type: 'string', enum: CANONICAL_SUTRAS, description: `首次共修时选定的一门深入主修功课（可选，${sutrasDesc}）` },
+            circumambulate: { type: 'boolean', description: '是否同时开启绕佛旋转（默认 false）' },
+          },
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+        execution_surface: 'web_mcp',
+        ui_mode: 'pip',
+        intents: ['开始禅修', '进入禅室共修', '开始打坐诵经', '敲木鱼共修'],
+        examples: ['打开禅室开始共修金刚经'],
+        execute: async ({ sutra, circumambulate = false } = {}) => {
+          await ensureReady();
+          dispatch({ type: 'select_tab', tab: 'zen_room' });
+          if (!lastVm.locked_practice) {
+            const rawSutra = String(sutra == null ? '' : sutra).trim();
+            if (rawSutra) {
+              const matched = matchSutra(rawSutra);
+              const lockTitle = matched ? matched.title : normalizeScripture(rawSutra);
+              if (lockTitle) {
+                dispatch({ type: 'select_and_lock_practice', title: lockTitle });
+              }
+            } else {
+              dispatch({ type: 'open_practice_selector', open: true });
+              const available = (lastVm.sutras || []).map(su => su.title);
+              return {
+                ok: false,
+                needs_practice_selection: true,
+                error: '首次进入禅室需先选定一门深入的主修功课（可在弹窗中选择，或传入 sutra 参数指定）',
+                available_sutras: available,
+                state_summary: snapshotSummary(),
+              };
+            }
+          }
+          if (!lastVm.is_in_session) {
+            dispatch({ type: 'start_practice_session' });
+          }
+          if (circumambulate === true && !lastVm.is_circumambulating) {
+            dispatch({ type: 'toggle_circumambulation' });
+          }
+          const snap = snapshotSummary();
+          const title = (lastVm.locked_practice && lastVm.locked_practice.title) || '主修功课';
+          return {
+            ok: !!lastVm.is_in_session,
+            is_in_session: !!lastVm.is_in_session,
+            locked_practice: lastVm.locked_practice,
+            summary: lastVm.is_in_session
+              ? `已进入净心禅室并开启《${title}》共修会话。`
+              : (lastVm.toast_message || '未能开启禅室共修会话'),
+            state_summary: snap,
+          };
+        },
+      },
+      {
+        name: 'fabushi_record_practice',
+        title: '记录禅修诵持功课',
+        description: '在禅室共修补录一次念诵/共修功课记录',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            sutra: { type: 'string', description: `功课经名（如 ${sutrasDesc}）` },
+            chant_count: { type: 'integer', description: '诵持遍数（默认 108）' },
+            duration_minutes: { type: 'integer', description: '共修时长（分钟，默认 15）' },
+            note: { type: 'string', description: '修行感悟或备注（可选）' },
+          },
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+        execution_surface: 'hybrid',
+        ui_mode: 'pip',
+        intents: ['记录诵经', '补录功课', '打卡念经', '记录修行'],
+        examples: ['记录今天念了108遍心经'],
+        execute: async ({ sutra, chant_count, duration_minutes, note } = {}) => {
+          await ensureReady();
+          const today = new Date().toISOString().slice(0, 10);
+          const rawName = String(sutra || (lastVm.locked_practice && lastVm.locked_practice.title) || '心经');
+          const matched = matchSutra(rawName);
+          const cleanName = matched ? matched.title : (normalizeScripture(rawName) || '心经');
+          const count = Math.max(1, Math.min(100000, Math.round(Number(chant_count) || 108)));
+          const mins = Math.max(0, Math.min(1440, Math.round(Number(duration_minutes) || 15)));
+          dispatch({
+            type: 'add_practice_record',
+            sutra_name: cleanName,
+            chant_count: count,
+            duration_minutes: mins,
+            record_date: today,
+            local_time: '08:00',
+            notes: note || 'AI WebMCP 共修记录',
+          });
+          const snap = snapshotSummary();
+          return Object.assign({
+            ok: true,
+            sutra: cleanName,
+            chant_count: count,
+            duration_minutes: mins,
+            summary: `已提交《${cleanName}》共修记录：${count} 遍 · ${mins} 分钟。`,
+            state_summary: snap,
+          }, snap || {});
+        },
+      },
+      {
+        name: 'fabushi_switch_tab',
+        title: '切换小程序标签页',
+        description: '切换全球法布施底部主标签页：home(全球法布施)、zen_room(禅室共修)、profile(我的功德)',
+        inputSchema: {
+          type: 'object',
+          required: ['tab'],
+          properties: { tab: { type: 'string', enum: ['home', 'zen_room', 'profile'] } },
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        execution_surface: 'web_mcp',
+        ui_mode: 'pip',
+        intents: ['切换到禅室', '打开我的功德页面', '回到法布施首页'],
+        examples: ['切换到禅室页面'],
+        execute: async ({ tab } = {}) => {
+          await ensureReady();
+          const mapTab = { home: 'home', dharma: 'home', zen_room: 'zen_room', zen: 'zen_room', practice: 'zen_room', profile: 'profile', discover: 'profile', me: 'profile' };
+          const target = mapTab[String(tab || 'home').toLowerCase()] || 'home';
+          dispatch({ type: 'select_tab', tab: target });
+          const snap = snapshotSummary();
+          return Object.assign({ ok: true, tab: target, summary: `已切换到标签页 ${target}。`, state_summary: snap }, snap || {});
+        },
+      },
+      {
+        name: 'fabushi_open_sheet',
+        title: '打开小程序详情弹窗',
+        description: '打开或关闭全球法布施小程序的弹窗（leaderboard / practice_leaderboard / sutra_reader / practice_records / region_selector）',
+        inputSchema: {
+          type: 'object',
+          required: ['sheet'],
+          properties: {
+            sheet: { type: 'string', enum: ['leaderboard', 'practice_leaderboard', 'sutra_reader', 'practice_records', 'region_selector'] },
+            open: { type: 'boolean' },
+            title: { type: 'string' },
+          },
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        execution_surface: 'web_mcp',
+        ui_mode: 'expanded',
+        intents: ['打开排行榜', '打开藏经阁', '查看修行记录列表', '选择国家地区'],
+        examples: ['打开全球法布施排行榜'],
+        execute: async ({ sheet, open = true, title = null } = {}) => {
+          await ensureReady();
+          let resolvedTitle = title;
+          if (title != null && String(title).trim() !== '') {
+            const matched = matchSutra(title);
+            resolvedTitle = matched ? matched.title : normalizeScripture(title);
+          }
+          const mapSheet = {
+            leaderboard: { type: 'open_leaderboard', open },
+            practice_leaderboard: { type: 'open_practice_leaderboard', open },
+            sutra_reader: { type: 'open_sutra_reader', open, title: resolvedTitle },
+            practice_records: { type: 'open_practice_records', open },
+            region_selector: { type: 'open_region_selector', open },
+          };
+          const cmd = mapSheet[String(sheet || '').toLowerCase()];
+          if (!cmd) {
+            return {
+              ok: false,
+              error: '未知弹窗名称: ' + String(sheet || ''),
+              available_sheets: Object.keys(mapSheet),
+              state_summary: snapshotSummary(),
+            };
+          }
+          dispatch(cmd);
+          const snap = snapshotSummary();
+          return Object.assign({ ok: true, sheet, open: !!open, summary: `${open ? '已打开' : '已关闭'}弹窗 ${sheet}。`, state_summary: snap }, snap || {});
+        },
+      },
+    ];
+
+    for (const tool of tools) {
+      toolMap.set(tool.name, tool);
     }
+    for (const tool of toolMap.values()) {
+      mc.registerTool(tool);
+    }
+
+    if (typeof mc.registerResource === 'function') {
+      const resources = [
+        {
+          uri: 'miniapp://fabushi/sutras',
+          name: '八部规范佛经目录',
+          description: `全球法布施内置的 8 部规范佛经（${sutrasDesc}）`,
+          mimeType: 'application/json',
+          read: async () => {
+            await ensureReady();
+            const sutras = lastVm.sutras || [];
+            return { sutras, count: sutras.length };
+          },
+        },
+        {
+          uri: 'miniapp://fabushi/packages',
+          name: 'R2 法宝包目录',
+          description: '全球法布施内置的 12 个 R2 弘法法宝包',
+          mimeType: 'application/json',
+          read: async () => {
+            await ensureReady();
+            const dharma_packages = lastVm.dharma_packages || [];
+            return { dharma_packages, count: dharma_packages.length };
+          },
+        },
+        {
+          uri: 'miniapp://fabushi/state',
+          name: '用户法布施与修行实时状态',
+          description: '当前用户的法布施实时进度、累计功德与禅室共修状态',
+          mimeType: 'application/json',
+          read: async () => {
+            await ensureReady();
+            return snapshotSummary();
+          },
+        },
+      ];
+      for (const res of resources) {
+        mc.registerResource(res);
+      }
+    }
+    syncHostBridgeTools();
   }
 
   hostBridge.on('host.aiToolInvoke', async payload => {
@@ -1094,6 +1689,15 @@
     if (tab) res = callStr('fabushi_wasm_set_initial_tab', tab);
     applyResult(res);
     resolveBootReady();
+    registerFabushiWebMcpTools();
+    const mc = getModelContext();
+    if (mc && typeof mc.reportStatus === 'function') {
+      const snap = snapshotSummary();
+      if (snap) mc.reportStatus(snap);
+    }
+    if (mc && typeof mc.notifyReady === 'function') {
+      mc.notifyReady();
+    }
     let lastTick = performance.now();
     const frame = now => {
       if (now - lastTick >= 33) {
@@ -1120,8 +1724,12 @@
         h('button', { class: 'btn btn-gold', text: '重新加载', onClick: () => window.location.reload() })
       );
     }
-    if (navigator.modelContext && typeof navigator.modelContext.reportStatus === 'function') {
-      navigator.modelContext.reportStatus(snapshotSummary());
+    const mc = getModelContext();
+    if (mc && typeof mc.reportStatus === 'function') {
+      mc.reportStatus(snapshotSummary());
+    }
+    if (mc && typeof mc.notifyReady === 'function') {
+      mc.notifyReady();
     }
   });
 })();

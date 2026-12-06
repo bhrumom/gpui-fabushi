@@ -11,6 +11,9 @@ use gpui_telegram_proto::miniapp_contracts::MiniAppControlMode;
 use gpui_telegram_proto::sync::{ChatActionEvent, TypingAction, UpdateEvent};
 use gpui_telegram_webrtc::SignalingFrame;
 
+use crate::components::bots::bot_attach_web_view::{
+    extract_projected_miniapp_short_name, format_miniapp_tool_display_label,
+};
 use crate::i18n::tr_str;
 use crate::theme::TdesktopThemePalette;
 use crate::views::app_shell::shell_actions::{map_chat_members_to_inspector, peer_avatar_color};
@@ -2038,20 +2041,28 @@ impl AppShell {
                     let is_idle = state.trim().is_empty() || state.eq_ignore_ascii_case("idle");
                     let is_streaming_draft = state.eq_ignore_ascii_case("streaming_draft");
                     let lang = self.active_lang_id();
+                    let formatted_detail = detail.map(|raw| {
+                        if let Some(short) = extract_projected_miniapp_short_name(&raw) {
+                            let app_title = self.resolve_miniapp_title_by_short_name(short);
+                            format_miniapp_tool_display_label(&raw, app_title.as_deref())
+                        } else {
+                            raw
+                        }
+                    });
                     let sidebar_indicator = if is_idle {
                         None
                     } else if is_streaming_draft {
                         Some(tr_str(lang, "正在流式回复...", "Streaming reply...").to_string())
                     } else {
                         Some(match state.as_str() {
-                            "tool" => detail
+                            "tool" => formatted_detail
                                 .as_deref()
                                 .map(|t| format!("正在调用 {t}..."))
                                 .unwrap_or_else(|| "正在调用工具...".to_string()),
-                            "writing" => detail
+                            "writing" => formatted_detail
                                 .clone()
                                 .unwrap_or_else(|| "正在组织回复...".to_string()),
-                            _ => detail
+                            _ => formatted_detail
                                 .clone()
                                 .unwrap_or_else(|| "AI 正在思考...".to_string()),
                         })
@@ -2078,7 +2089,7 @@ impl AppShell {
                     });
                     self.stage.update(cx, |st, st_cx| {
                         if is_streaming_draft {
-                            if let Some(ref draft_txt) = detail {
+                            if let Some(ref draft_txt) = formatted_detail {
                                 st.set_streaming_bot_draft(
                                     target_chat_u64,
                                     bot_user_id.0,
@@ -2093,7 +2104,7 @@ impl AppShell {
                                 st.is_bot_chat = true;
                             }
                             if !is_streaming_draft {
-                                st.set_bot_activity(&state, detail);
+                                st.set_bot_activity(&state, formatted_detail);
                             }
                             st_cx.notify();
                         }
@@ -2117,7 +2128,50 @@ impl AppShell {
                 status_text,
                 active_tool,
             } => {
+                let lang = self.active_lang_id();
                 let clean_un = bot_username.trim().trim_start_matches('@').to_string();
+                let was_user_takeover = self
+                    .miniapps
+                    .floating_pip_status
+                    .as_ref()
+                    .is_some_and(|ps| ps.mode == MiniAppControlMode::UserTakeover)
+                    || self.miniapps.miniapp_overlay.as_ref().is_some_and(|ov| {
+                        let w = ov.read(cx);
+                        w.bot_username
+                            .trim_start_matches('@')
+                            .eq_ignore_ascii_case(&clean_un)
+                            && w.current_short_name().eq_ignore_ascii_case(&short_name)
+                            && w.control_mode == MiniAppControlMode::UserTakeover
+                    });
+                let is_minimized_pip = self.miniapps.is_miniapp_minimized
+                    || self.miniapps.miniapp_overlay.as_ref().is_some_and(|ov| {
+                        let w = ov.read(cx);
+                        w.is_floating_pip && !w.is_open
+                    });
+                let effective_status_text = if mode == MiniAppControlMode::Idle
+                    && is_minimized_pip
+                    && !was_user_takeover
+                    && (status_text.trim().is_empty()
+                        || status_text.contains("AI 操控中")
+                        || status_text.contains("AI 正在操控"))
+                {
+                    tr_str(lang, "已完成 · 可展开查看", "Done · Expand to view").to_string()
+                } else {
+                    status_text.clone()
+                };
+                let effective_active_tool = if mode == MiniAppControlMode::Idle {
+                    None
+                } else {
+                    active_tool.map(|t| {
+                        let title_opt = (!app_title.trim().is_empty())
+                            .then(|| app_title.clone())
+                            .or_else(|| {
+                                extract_projected_miniapp_short_name(&t)
+                                    .and_then(|s| self.resolve_miniapp_title_by_short_name(s))
+                            });
+                        format_miniapp_tool_display_label(&t, title_opt.as_deref())
+                    })
+                };
                 let next_status = crate::views::app_shell::shell_state::FloatingPipStatus {
                     bot_username: clean_un.clone(),
                     short_name: short_name.clone(),
@@ -2125,8 +2179,8 @@ impl AppShell {
                     bot_user_id: bot_user_id.0,
                     app_title,
                     mode,
-                    status_text: status_text.clone(),
-                    active_tool: active_tool.clone(),
+                    status_text: effective_status_text.clone(),
+                    active_tool: effective_active_tool.clone(),
                 };
                 self.miniapps.floating_pip_status = if mode == MiniAppControlMode::Idle
                     && !self.miniapps.is_miniapp_minimized
@@ -2146,7 +2200,11 @@ impl AppShell {
                     };
                     if matches {
                         ov.update(cx, |w, wcx| {
-                            w.apply_control_status(mode, &status_text, active_tool.as_deref());
+                            w.apply_control_status(
+                                mode,
+                                &effective_status_text,
+                                effective_active_tool.as_deref(),
+                            );
                             wcx.notify();
                         });
                     }

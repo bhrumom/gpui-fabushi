@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use bot_browser::{
@@ -172,457 +172,61 @@ pub const TELEGRAM_WEBVIEW_PROXY_BOOT_JS: &str = r#"
       }
     }
   };
-  window.addEventListener('message', function(ev) {
-    try {
-      var d = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
-      if (!d || typeof d !== 'object') return;
-      if (d.type && String(d.type).indexOf('gpui_webmcp_') === 0) return;
-      if (d.direction === 'host_to_app') return;
-      if (d.type === 'telegram_web_app_event' && hasTgAppFrame()) return;
-      if (d.eventType) {
-        postBridgeEvent(d.eventType, d.eventData);
-      }
-    } catch (e) {}
-  });
-  (function installEarlyWebMcp() {
-    var existing = window.__GPUI_WEBMCP__ || {};
-    var toolsMap = existing._tools || {};
-    var stateProvider = typeof existing._stateProvider === 'function' ? existing._stateProvider : null;
-    var pageErrors = Array.isArray(existing._pageErrors) ? existing._pageErrors : [];
-    var pendingToolWaiters = [];
-    var toolsChangedTimer = null;
-    var domReadyAt = (document.readyState === 'interactive' || document.readyState === 'complete') ? Date.now() : 0;
-    function pushPageError(msg) {
-      var clean = String(msg || '').replace(/\s+/g, ' ').trim().slice(0, 240);
-      if (!clean) return;
-      if (pageErrors.length && pageErrors[pageErrors.length - 1] === clean) return;
-      pageErrors.push(clean);
-      if (pageErrors.length > 5) pageErrors.shift();
-    }
-    if (!window.__gpuiWebMcpErrorListenersInstalled) {
-      window.__gpuiWebMcpErrorListenersInstalled = true;
-      window.addEventListener('error', function(ev) {
-        try {
-          var m = (ev && ev.message) || (ev && ev.error && ev.error.message) || 'Page script error';
-          pushPageError(m);
-        } catch (_) {}
-      });
-      window.addEventListener('unhandledrejection', function(ev) {
-        try {
-          var r = ev && ev.reason;
-          var m = (r && r.message) ? r.message : String(r || 'Unhandled promise rejection');
-          pushPageError(m);
-        } catch (_) {}
-      });
-    }
-    function readVisibleToast() {
+  if (isTopFrame) {
+    window.addEventListener('message', function(ev) {
       try {
-        var sels = ['#toast', '[role="alert"]', '.toast', '.error-banner'];
-        for (var i = 0; i < sels.length; i++) {
-          var el = document.querySelector(sels[i]);
-          if (!el) continue;
-          var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
-          if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) continue;
-          var txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 240);
-          if (txt) return txt;
+        var d = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
+        if (!d || typeof d !== 'object') return;
+        if (d.type && String(d.type).indexOf('gpui_webmcp_') === 0) return;
+        if (d.direction === 'host_to_app') return;
+        if (d.type === 'telegram_web_app_event' && hasTgAppFrame()) return;
+        if (d.eventType) {
+          postBridgeEvent(d.eventType, d.eventData);
         }
-      } catch (_) {}
-      return '';
-    }
-    function enrichSummaryWithDiagnostics(summary) {
-      var out = (summary && typeof summary === 'object') ? Object.assign({}, summary) : {};
-      var toast = readVisibleToast();
-      if (toast && !out.visible_toast) out.visible_toast = toast;
-      if (pageErrors.length && !out.page_errors) out.page_errors = pageErrors.slice();
-      return out;
-    }
-    function readStateSummary() {
-      try {
-        if (typeof stateProvider === 'function') {
-          var provided = stateProvider();
-          if (provided && typeof provided === 'object') return enrichSummaryWithDiagnostics(provided);
-        }
-        if (window.STATE && typeof window.STATE === 'object') return enrichSummaryWithDiagnostics(window.STATE);
-      } catch (_) {}
-      return enrichSummaryWithDiagnostics({
-        kind: 'external_webview',
-        title: document.title || '',
-        url: String(window.location && window.location.href || '')
-      });
-    }
-    function inspectPage() {
-      var controls = [];
-      try {
-        var nodes = document.querySelectorAll('button, a, input, select, textarea, [role="button"], .chip');
-        for (var i = 0; i < nodes.length && controls.length < 48; i++) {
-          var el = nodes[i];
-          controls.push({
-            index: i,
-            tag: (el.tagName || '').toLowerCase(),
-            id: el.id || null,
-            type: el.type || null,
-            placeholder: el.placeholder || null,
-            text: (el.innerText || el.textContent || el.value || '').trim().slice(0, 64),
-            disabled: !!el.disabled
-          });
-        }
-      } catch (_) {}
-      var res = { title: document.title || '', controls: controls, state_summary: readStateSummary() };
-      var toast = readVisibleToast();
-      if (toast) res.visible_toast = toast;
-      if (pageErrors.length) res.page_errors = pageErrors.slice();
-      return res;
-    }
-    function builtins() {
-      return {
-        get_state: {
-          name: 'get_state',
-          description: '读取当前页面运行状态或摘要',
-          inputSchema: { type: 'object', properties: {} },
-          annotations: { readOnlyHint: true },
-          execute: function() { return readStateSummary(); }
-        },
-        page_inspect: {
-          name: 'page_inspect',
-          description: '探测当前页面可交互控件与结构',
-          inputSchema: { type: 'object', properties: {} },
-          annotations: { readOnlyHint: true },
-          execute: function() { return inspectPage(); }
-        },
-        page_click: {
-          name: 'page_click',
-          description: '点击匹配 selector 或文案的控件',
-          inputSchema: { type: 'object', properties: { selector: { type: 'string' }, text: { type: 'string' } } },
-          execute: function(args) {
-            var a = args || {};
-            var t = a.selector ? document.querySelector(String(a.selector)) : null;
-            if (!t && a.text) {
-              var needle = String(a.text).trim();
-              var els = document.querySelectorAll('button, a, [role="button"], .chip, .card, .btn');
-              for (var i = 0; i < els.length; i++) {
-                if ((els[i].innerText || els[i].textContent || '').indexOf(needle) !== -1) { t = els[i]; break; }
-              }
-            }
-            if (!t) throw new Error('未找到可点击目标元素');
-            t.click();
-            return { clicked: (t.innerText || t.id || t.tagName || '').trim().slice(0, 80), state: readStateSummary() };
-          }
-        },
-        page_fill: {
-          name: 'page_fill',
-          description: '填写输入框或更新组件值',
-          inputSchema: { type: 'object', required: ['value'], properties: { selector: { type: 'string' }, widget_id: { type: 'string' }, value: {} } },
-          execute: function(args) {
-            var a = args || {};
-            if (a.widget_id && typeof window.dispatchAction === 'function') {
-              return Promise.resolve(window.dispatchAction('widget_event', a.widget_id, a.value)).then(function() {
-                return { updated_widget: a.widget_id, state: readStateSummary() };
-              });
-            }
-            var inp = a.selector ? document.querySelector(String(a.selector)) : document.querySelector('input, textarea, select');
-            if (!inp) throw new Error('未找到输入框');
-            inp.value = a.value == null ? '' : String(a.value);
-            inp.dispatchEvent(new Event('input', { bubbles: true }));
-            inp.dispatchEvent(new Event('change', { bubbles: true }));
-            return { filled: inp.id || inp.tagName, value: inp.value, state: readStateSummary() };
-          }
-        },
-        page_press_main_button: {
-          name: 'page_press_main_button',
-          description: '触发 MainButton 点击',
-          inputSchema: { type: 'object', properties: {} },
-          execute: function() {
-            if (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.MainButton && window.Telegram.WebApp.MainButton._fireClick) {
-              window.Telegram.WebApp.MainButton._fireClick();
-            }
-            return { pressed: 'main_button', state: readStateSummary() };
-          }
-        },
-        page_press_secondary_button: {
-          name: 'page_press_secondary_button',
-          description: '触发 SecondaryButton 点击',
-          inputSchema: { type: 'object', properties: {} },
-          execute: function() {
-            if (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.SecondaryButton && window.Telegram.WebApp.SecondaryButton._fireClick) {
-              window.Telegram.WebApp.SecondaryButton._fireClick();
-            }
-            return { pressed: 'secondary_button', state: readStateSummary() };
-          }
-        }
-      };
-    }
-    function listDescriptors() {
-      var merged = {};
-      var b = builtins();
-      for (var bk in b) if (Object.prototype.hasOwnProperty.call(b, bk)) merged[bk] = b[bk];
-      for (var tk in toolsMap) if (Object.prototype.hasOwnProperty.call(toolsMap, tk)) merged[tk] = toolsMap[tk];
-      return Object.keys(merged).map(function(name) {
-        var t = merged[name];
-        return { name: t.name, description: String(t.description || ''), input_schema: t.inputSchema || { type: 'object', properties: {} }, read_only: !!(t.annotations && t.annotations.readOnlyHint) };
-      });
-    }
-    function wakeToolWaiters(toolName) {
-      if (!pendingToolWaiters.length) return;
-      var remaining = [];
-      for (var i = 0; i < pendingToolWaiters.length; i++) {
-        var w = pendingToolWaiters[i];
-        var found = toolsMap[w.toolName] || builtins()[w.toolName];
-        if ((w.toolName === toolName || found) && found && typeof found.execute === 'function') {
-          if (w.timer) clearTimeout(w.timer);
-          try { w.resolve(found); } catch (_) {}
-        } else {
-          remaining.push(w);
-        }
-      }
-      pendingToolWaiters = remaining;
-    }
-    function waitForTool(toolName, maxWaitMs) {
-      var b = builtins();
-      var existingTool = toolsMap[toolName] || b[toolName];
-      if (existingTool && typeof existingTool.execute === 'function') {
-        return Promise.resolve(existingTool);
-      }
-      var budget = Number(maxWaitMs || 2500);
-      if (domReadyAt > 0 && document.readyState === 'complete' && (Date.now() - domReadyAt) > 1200) {
-        budget = Math.min(budget, 1200);
-      }
-      return new Promise(function(resolve) {
-        var entry = { toolName: String(toolName || ''), resolve: resolve, timer: null };
-        entry.timer = setTimeout(function() {
-          pendingToolWaiters = pendingToolWaiters.filter(function(item) { return item !== entry; });
-          var latest = toolsMap[entry.toolName] || builtins()[entry.toolName] || null;
-          resolve(latest);
-        }, budget);
-        pendingToolWaiters.push(entry);
-      });
-    }
-    function scheduleToolsChanged() {
-      if (toolsChangedTimer) clearTimeout(toolsChangedTimer);
-      toolsChangedTimer = setTimeout(function() {
-        toolsChangedTimer = null;
-        var descriptors = listDescriptors();
-        var curUrl = String(window.location && window.location.href || '');
-        if (!isTopFrame && window.parent && window.parent !== window) {
-          try {
-            window.parent.postMessage({
-              type: 'gpui_webmcp_tools_changed',
-              url: curUrl,
-              tools: descriptors
-            }, '*');
-          } catch (_) {}
-        } else if (!hasTgAppFrame()) {
-          postBridgeEvent('gpui_webmcp_tools_changed', {
-            url: curUrl,
-            in_iframe: false,
-            tools: descriptors
-          });
-        }
-      }, 0);
-    }
-    function registerTool(def) {
-      if (!def || !def.name || typeof def.execute !== 'function') return;
-      var name = String(def.name);
-      toolsMap[name] = def;
-      wakeToolWaiters(name);
-      scheduleToolsChanged();
-    }
-    function setStateProvider(fn) {
-      stateProvider = typeof fn === 'function' ? fn : null;
-      if (window.__GPUI_WEBMCP__ && window.__GPUI_WEBMCP__._isEarlyShim) {
-        window.__GPUI_WEBMCP__._stateProvider = stateProvider;
-      }
-    }
-    function reportStatus(statusOrSummary) {
-      var payload = {};
-      if (typeof statusOrSummary === 'string') {
-        payload = { status_text: statusOrSummary };
-      } else if (statusOrSummary && typeof statusOrSummary === 'object') {
-        payload = Object.assign({}, statusOrSummary);
-      }
-      if (!isTopFrame && window.parent && window.parent !== window) {
-        try {
-          window.parent.postMessage({ type: 'gpui_webmcp_state_update', payload: payload }, '*');
-        } catch (_) {}
-      } else {
-        postBridgeEvent('webmcp_state_update', payload);
-      }
-    }
-    function emitReadySignal() {
-      var curUrl = String(window.location && window.location.href || '');
-      if (!isTopFrame && window.parent && window.parent !== window) {
-        try {
-          window.parent.postMessage({
-            type: 'gpui_webmcp_ready',
-            url: curUrl,
-            tools: listDescriptors(),
-            state_summary: readStateSummary()
-          }, '*');
-        } catch (_) {}
-        return true;
-      }
-      if (hasTgAppFrame()) {
-        return false;
-      }
-      postBridgeEvent('__gpui_webmcp_page_ready', {
-        url: curUrl,
-        in_iframe: false,
-        tools: listDescriptors(),
-        state_summary: readStateSummary()
-      });
-      return true;
-    }
-    var mc = {
-      registerTool: registerTool,
-      unregisterTool: function(n) { delete toolsMap[String(n || '')]; scheduleToolsChanged(); },
-      provideContext: function(c) {
-        toolsMap = {};
-        var arr = (c && Array.isArray(c.tools)) ? c.tools : [];
-        for (var i = 0; i < arr.length; i++) registerTool(arr[i]);
-        if (c && typeof c.getState === 'function') setStateProvider(c.getState);
-        scheduleToolsChanged();
-      },
-      clearContext: function() { toolsMap = {}; setStateProvider(null); scheduleToolsChanged(); },
-      setStateProvider: setStateProvider,
-      reportStatus: reportStatus
-    };
-    try {
-      if (!navigator.modelContext) Object.defineProperty(navigator, 'modelContext', { value: mc, configurable: true });
-      else {
-        navigator.modelContext.registerTool = mc.registerTool;
-        navigator.modelContext.unregisterTool = mc.unregisterTool;
-        navigator.modelContext.provideContext = mc.provideContext;
-        navigator.modelContext.clearContext = mc.clearContext;
-        navigator.modelContext.setStateProvider = mc.setStateProvider;
-        navigator.modelContext.reportStatus = mc.reportStatus;
-      }
-    } catch (_) {}
-    if (!window.__GPUI_WEBMCP__ || !window.__GPUI_WEBMCP__._isHostWrapper) {
-      window.__GPUI_WEBMCP__ = {
-        _isEarlyShim: true,
-        _tools: toolsMap,
-        _stateProvider: stateProvider,
-        _pageErrors: pageErrors,
-        discover: listDescriptors,
-        readState: readStateSummary,
-        checkReady: emitReadySignal,
-        invoke: function(requestId, operation, toolName, args, replyTarget) {
-          function reply(ok, result, err) {
-            var respPayload = {
-              request_id: String(requestId || ''),
-              ok: !!ok,
-              result: result == null ? {} : result,
-              error: err ? String(err) : null,
-              tools: (operation === 'discover' || !ok) ? listDescriptors() : [],
-              state_summary: readStateSummary(),
-              control_mode: 'ai_controlling'
-            };
-            if (replyTarget && typeof replyTarget.postMessage === 'function') {
-              try {
-                replyTarget.postMessage({
-                  type: 'gpui_webmcp_response',
-                  request_id: respPayload.request_id,
-                  payload: respPayload
-                }, '*');
-                return;
-              } catch (_) {}
-            }
-            postBridgeEvent('webmcp_response', respPayload);
-          }
-          try {
-            if (operation === 'discover') { reply(true, { count: listDescriptors().length }, null); return; }
-            if (operation === 'get_state') { reply(true, readStateSummary(), null); return; }
-            var b = builtins();
-            var t = toolsMap[toolName] || b[toolName];
-            if (!t || typeof t.execute !== 'function') {
-              if (toolName) {
-                waitForTool(String(toolName), 2500).then(function(found) {
-                  if (!found || typeof found.execute !== 'function') {
-                    reply(false, {}, '未注册的 WebMCP 工具: ' + String(toolName || ''));
-                    return;
-                  }
-                  try {
-                    Promise.resolve(found.execute(args || {})).then(function(r) { reply(true, r, null); }).catch(function(e) { reply(false, {}, e && e.message ? e.message : String(e)); });
-                  } catch (e) {
-                    reply(false, {}, e && e.message ? e.message : String(e));
-                  }
-                });
-                return;
-              }
-              reply(false, {}, '未注册的 WebMCP 工具: ' + String(toolName || ''));
-              return;
-            }
-            Promise.resolve(t.execute(args || {})).then(function(r) { reply(true, r, null); }).catch(function(e) { reply(false, {}, e && e.message ? e.message : String(e)); });
-          } catch (e) { reply(false, {}, e && e.message ? e.message : String(e)); }
-        }
-      };
-    }
-    if (!isTopFrame) {
-      window.addEventListener('message', function(ev) {
-        try {
-          var d = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
-          if (!d || typeof d !== 'object') return;
-          if (d.type === 'gpui_webmcp_invoke') {
-            var target = ev.source || window.parent;
-            if (window.__GPUI_WEBMCP__ && typeof window.__GPUI_WEBMCP__.invoke === 'function') {
-              window.__GPUI_WEBMCP__.invoke(d.request_id, d.operation, d.tool_name, d.arguments, target);
-            }
-          } else if (d.type === 'gpui_webmcp_ping_ready') {
-            if (document.readyState === 'interactive' || document.readyState === 'complete') {
-              emitReadySignal();
-            }
-          }
-        } catch (_) {}
-      });
-      var sendUnready = function() {
-        try {
-          if (window.parent && window.parent !== window) {
-            window.parent.postMessage({
-              type: 'gpui_webmcp_unready',
-              url: String(window.location && window.location.href || '')
-            }, '*');
-          }
-        } catch (_) {}
-      };
-      window.addEventListener('pagehide', sendUnready);
-      window.addEventListener('beforeunload', sendUnready);
-    }
-    window.addEventListener('DOMContentLoaded', function() {
-      domReadyAt = Date.now();
-      emitReadySignal();
+      } catch (e) {}
     });
-    if (document.readyState === 'interactive' || document.readyState === 'complete') {
-      domReadyAt = Date.now();
-      emitReadySignal();
-    }
-    if (isTopFrame) {
-      var visualDirtyTimer = null;
-      var emitVisualDirtyNow = function() {
-        if (visualDirtyTimer !== null) {
-          clearTimeout(visualDirtyTimer);
-          visualDirtyTimer = null;
-        }
-        postBridgeEvent('__gpui_visual_dirty', {});
-      };
-      var notifyVisualDirty = function() {
-        if (visualDirtyTimer !== null) return;
-        visualDirtyTimer = setTimeout(function() {
-          visualDirtyTimer = null;
-          postBridgeEvent('__gpui_visual_dirty', {});
-        }, 400);
-      };
-      window.addEventListener('click', notifyVisualDirty, { passive: true, capture: true });
-      window.addEventListener('scroll', notifyVisualDirty, { passive: true, capture: true });
-      window.addEventListener('keyup', notifyVisualDirty, { passive: true, capture: true });
-      window.addEventListener('hashchange', notifyVisualDirty, { passive: true });
-      window.addEventListener('popstate', notifyVisualDirty, { passive: true });
-      window.addEventListener('blur', emitVisualDirtyNow, { passive: true });
-      if (document.documentElement) {
-        document.documentElement.addEventListener('mouseleave', emitVisualDirtyNow, { passive: true });
+    var visualDirtyTimer = null;
+    var emitVisualDirtyNow = function() {
+      if (visualDirtyTimer !== null) {
+        clearTimeout(visualDirtyTimer);
+        visualDirtyTimer = null;
       }
+      postBridgeEvent('__gpui_visual_dirty', {});
+    };
+    var notifyVisualDirty = function() {
+      if (visualDirtyTimer !== null) return;
+      visualDirtyTimer = setTimeout(function() {
+        visualDirtyTimer = null;
+        postBridgeEvent('__gpui_visual_dirty', {});
+      }, 400);
+    };
+    window.addEventListener('click', notifyVisualDirty, { passive: true, capture: true });
+    window.addEventListener('scroll', notifyVisualDirty, { passive: true, capture: true });
+    window.addEventListener('keyup', notifyVisualDirty, { passive: true, capture: true });
+    window.addEventListener('hashchange', notifyVisualDirty, { passive: true });
+    window.addEventListener('popstate', notifyVisualDirty, { passive: true });
+    window.addEventListener('blur', emitVisualDirtyNow, { passive: true });
+    if (document.documentElement) {
+      document.documentElement.addEventListener('mouseleave', emitVisualDirtyNow, { passive: true });
     }
-  })();
+  }
 })();
 "#;
+
+static TELEGRAM_WEBVIEW_PROXY_BOOT_FULL_JS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{}\n{}",
+        TELEGRAM_WEBVIEW_PROXY_BOOT_JS,
+        fabushi_harness::miniapp::FABUSHI_WEBMCP_BRIDGE_JS
+    )
+});
+
+/// Returns the canonical WKWebView boot script combining the native `TelegramWebviewProxy`
+/// postEvent bridge with the idempotent v2 `FABUSHI_WEBMCP_BRIDGE_JS` shared with
+/// `/js/telegram-web-app.js` (preventing shim clobbering across frames).
+pub fn telegram_webview_proxy_boot_js() -> &'static str {
+    TELEGRAM_WEBVIEW_PROXY_BOOT_FULL_JS.as_str()
+}
 
 pub const WK_DOM_RECORDER_JS: &str = r#"
 (function() {
@@ -4542,7 +4146,7 @@ impl EmbeddedWkWebView {
             let _: *mut Object = msg_send![ucc, retain];
 
             if config.inject_telegram_proxy {
-                let boot_js = alloc_nsstring(TELEGRAM_WEBVIEW_PROXY_BOOT_JS);
+                let boot_js = alloc_nsstring(telegram_webview_proxy_boot_js());
                 let user_script: *mut Object = msg_send![script_cls, alloc];
                 let user_script: *mut Object = msg_send![
                     user_script,

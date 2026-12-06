@@ -89,7 +89,7 @@ pub use gpui_telegram_proto::tailnet_contracts::{
 pub use tailnet::{derive_peer_cipher_keys, TailnetEngine, TailnetIdentity};
 pub use api_miniapps::{
     compute_telegram_init_data_hash, parse_init_data_check_string,
-    verify_telegram_init_data_hmac, GlobalCatalogSearchResponse,
+    verify_telegram_init_data_hmac, GlobalCatalogSearchResponse, MiniAppManifestResponse,
 };
 pub use gpui_telegram_proto::computer_contracts::{
     ApproveComputerCommandRequest, AuthorizedControllerEntry, AuthorizedControllerKind,
@@ -111,10 +111,12 @@ pub use gpui_telegram_proto::miniapp_contracts::{
     BotCommandSpec, BotRegistryEntry, BotTokenResponse, ChatCallbackRequest, CloudStorageItem,
     CreateBotRequest, CreateMiniAppRequest, InstallMiniAppRequest, LaunchMiniAppRequest,
     MiniAppActionButton, MiniAppActionKind, MiniAppActionRequest, MiniAppActionResponse,
-    MiniAppEntry, MiniAppInitDataDto, MiniAppLaunchContext, MiniAppLaunchMode,
-    MiniAppManifestDto, MiniAppThemeParams, MiniAppUiSchema, MiniAppUiWidget, MiniAppWidgetType,
+    MiniAppCapabilitiesSyncPayload, MiniAppCapabilityManifest, MiniAppEntry, MiniAppInitDataDto,
+    MiniAppLaunchContext, MiniAppLaunchMode, MiniAppManifestDto, MiniAppResourceSpec,
+    MiniAppThemeParams, MiniAppToolSpec, MiniAppUiSchema, MiniAppUiWidget, MiniAppWidgetType,
     NaturalLanguageCreateRequest, NaturalLanguageCreateResponse, PeerBotActionResult,
-    ValidateInitDataRequest, ValidateInitDataResponse,
+    UpdateMiniAppManifestRequest, ValidateInitDataRequest, ValidateInitDataResponse,
+    WebMcpToolDescriptor,
 };
 
 pub use gpui_telegram_proto::contracts::{

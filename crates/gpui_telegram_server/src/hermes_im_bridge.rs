@@ -33,8 +33,8 @@ use gpui_telegram_proto::creations::{
 };
 use gpui_telegram_proto::message::{MessageContent, MessageItem, ReplyHeader};
 use gpui_telegram_proto::miniapp_contracts::{
-    MiniAppActionRequest, MiniAppManifestDto, MiniAppUiSchema, MiniAppWebMcpCommand,
-    WebMcpToolDescriptor,
+    MiniAppActionRequest, MiniAppManifestDto, MiniAppResourceSpec, MiniAppUiSchema,
+    MiniAppWebMcpCommand, WebMcpToolDescriptor,
 };
 use gpui_telegram_proto::sync::{PtsUpdate, ReactionEvent, UpdateEvent};
 use gpui_telegram_proto::ws::WsServerFrame;
@@ -354,34 +354,34 @@ impl ServerPlatformImBridge {
 
     fn headless_webmcp_catalog(app: &MiniAppRecord) -> Vec<WebMcpToolDescriptor> {
         vec![
-            WebMcpToolDescriptor {
-                name: "get_state".to_string(),
-                description: format!("读取 {} 小程序当前界面状态与字段", app.title),
-                input_schema: json!({ "type": "object", "properties": {} }),
-                read_only: true,
-            },
-            WebMcpToolDescriptor {
-                name: "page_inspect".to_string(),
-                description: "探测当前网页可交互元素（按钮、输入框、表单项）".to_string(),
-                input_schema: json!({ "type": "object", "properties": {} }),
-                read_only: true,
-            },
-            WebMcpToolDescriptor {
-                name: "page_click".to_string(),
-                description: "点击网页内匹配 selector 或按钮文案的元素".to_string(),
-                input_schema: json!({
+            WebMcpToolDescriptor::basic(
+                "get_state",
+                format!("读取 {} 小程序当前界面状态与字段", app.title),
+                json!({ "type": "object", "properties": {} }),
+                true,
+            ),
+            WebMcpToolDescriptor::basic(
+                "page_inspect",
+                "探测当前网页可交互元素（按钮、输入框、表单项）",
+                json!({ "type": "object", "properties": {} }),
+                true,
+            ),
+            WebMcpToolDescriptor::basic(
+                "page_click",
+                "点击网页内匹配 selector 或按钮文案的元素",
+                json!({
                     "type": "object",
                     "properties": {
                         "selector": { "type": "string" },
                         "text": { "type": "string" }
                     }
                 }),
-                read_only: false,
-            },
-            WebMcpToolDescriptor {
-                name: "page_fill".to_string(),
-                description: "填写输入框或更新指定组件值".to_string(),
-                input_schema: json!({
+                false,
+            ),
+            WebMcpToolDescriptor::basic(
+                "page_fill",
+                "填写输入框或更新指定组件值",
+                json!({
                     "type": "object",
                     "required": ["value"],
                     "properties": {
@@ -390,15 +390,58 @@ impl ServerPlatformImBridge {
                         "value": {}
                     }
                 }),
-                read_only: false,
-            },
-            WebMcpToolDescriptor {
-                name: "page_press_main_button".to_string(),
-                description: "点击 Mini App 底部主操作按钮".to_string(),
-                input_schema: json!({ "type": "object", "properties": {} }),
-                read_only: false,
-            },
+                false,
+            ),
+            WebMcpToolDescriptor::basic(
+                "page_press_main_button",
+                "点击 Mini App 底部主操作按钮",
+                json!({ "type": "object", "properties": {} }),
+                false,
+            ),
         ]
+    }
+
+    fn merged_offline_webmcp_catalog(
+        app: &MiniAppRecord,
+    ) -> (Vec<WebMcpToolDescriptor>, Vec<MiniAppResourceSpec>) {
+        let declared_proto = crate::miniapp_famap::parse_record_manifest(app);
+        let declared_hm = declared_proto
+            .as_ref()
+            .map(crate::miniapp_famap::proto_manifest_to_harness);
+        let rt_tools_hm: Vec<fabushi_harness::miniapp::MiniAppToolSpec> =
+            crate::miniapp_famap::parse_record_discovered_tools(app)
+                .iter()
+                .map(|t| crate::miniapp_famap::proto_tool_to_harness(&t.to_tool_spec()))
+                .collect();
+        let rt_res_hm: Vec<fabushi_harness::miniapp::MiniAppResourceSpec> =
+            crate::miniapp_famap::parse_record_discovered_resources(app)
+                .iter()
+                .map(crate::miniapp_famap::proto_resource_to_harness)
+                .collect();
+
+        let merged = fabushi_harness::miniapp::merge_capabilities(
+            declared_hm.as_ref(),
+            &rt_tools_hm,
+            &rt_res_hm,
+        );
+        let mut tools: Vec<WebMcpToolDescriptor> = merged
+            .tools
+            .iter()
+            .map(|t| crate::miniapp_famap::harness_tool_to_proto(&t.spec).to_webmcp_descriptor())
+            .collect();
+        let mut seen: std::collections::HashSet<String> =
+            tools.iter().map(|t| t.name.clone()).collect();
+        for fallback in Self::headless_webmcp_catalog(app) {
+            if seen.insert(fallback.name.clone()) {
+                tools.push(fallback);
+            }
+        }
+        let resources: Vec<MiniAppResourceSpec> = merged
+            .resources
+            .iter()
+            .map(|r| crate::miniapp_famap::harness_resource_to_proto(&r.spec))
+            .collect();
+        (tools, resources)
     }
 
     fn execute_headless_webmcp_tool(
@@ -2543,58 +2586,100 @@ impl PlatformImBridge for ServerPlatformImBridge {
                                 "正在发现 {} 的 WebMCP 工具...",
                                 app.title
                             )),
+                            resource_uri: None,
                         };
                         if let Some(resp) = broker.dispatch_to_client(caller_uid, cmd, DEFAULT_WEBMCP_RPC_TIMEOUT)
                             .await.map_err(|rpc_err| {
                                 format!("小程序「{}」桌面窗口未在超时时间内响应（{rpc_err}），请确认用户已打开小程序且页面加载正常后重试", app.title)
                             })?
                         {
-                            if !resp.ok { return Err(resp.error.unwrap_or_else(|| "WebMCP discover failed".into())); }
-                            let page_error = extract_webmcp_page_error(resp.state_summary.as_ref());
-                            let mut payload = json!({
-                                "success": true,
-                                "mode": "live_webmcp",
-                                "webview_connected": true,
-                                "bot_username": app.bot_username,
-                                "short_name": app.short_name,
-                                "app_title": app.title,
-                                "tools": resp.tools,
-                                "state_summary": resp.state_summary,
-                            });
-                            if let Some(err) = page_error {
-                                if let Some(obj) = payload.as_object_mut() {
-                                    obj.insert(
-                                        "warning".to_string(),
-                                        json!(format!(
-                                            "Mini App page reported an error: {err}. Do NOT claim Mini App actions succeeded; report this exact error to the user."
-                                        )),
-                                    );
-                                    obj.insert("page_error".to_string(), json!(err));
+                            crate::miniapp_famap::cache_live_webmcp_response(
+                                &self.db,
+                                caller_uid.0 as i64,
+                                &app,
+                                &resp,
+                            );
+                            if resp.ok {
+                                let page_error =
+                                    extract_webmcp_page_error(resp.state_summary.as_ref());
+                                let mut payload = json!({
+                                    "success": true,
+                                    "mode": "live_webmcp",
+                                    "execution_surface": "web_mcp",
+                                    "webview_connected": true,
+                                    "observed_origin": resp.observed_origin,
+                                    "iframe_origin": resp.iframe_origin,
+                                    "registered_web_url": app.web_url,
+                                    "takeover_triggered": false,
+                                    "app_ready": resp.app_ready,
+                                    "bot_username": app.bot_username,
+                                    "short_name": app.short_name,
+                                    "app_title": app.title,
+                                    "tools": resp.tools,
+                                    "resources": resp.resources.unwrap_or_default(),
+                                    "state_summary": resp.state_summary,
+                                });
+                                if let Some(err) = page_error {
+                                    if let Some(obj) = payload.as_object_mut() {
+                                        obj.insert(
+                                            "warning".to_string(),
+                                            json!(format!(
+                                                "Mini App page reported an error: {err}. Do NOT claim Mini App actions succeeded; report this exact error to the user."
+                                            )),
+                                        );
+                                        obj.insert("page_error".to_string(), json!(err));
+                                    }
                                 }
+                                return Ok(payload);
                             }
-                            return Ok(payload);
+                            if !crate::miniapp_famap::is_desktop_webview_unavailable_error(
+                                resp.error.as_deref(),
+                            ) {
+                                return Err(resp
+                                    .error
+                                    .unwrap_or_else(|| "WebMCP discover failed".into()));
+                            }
                         }
                     }
-                    let catalog = Self::headless_webmcp_catalog(&app);
-                    let state_res = self.execute_headless_webmcp_tool(
-                        &app,
-                        caller_uid,
-                        chat_id,
-                        "get_state",
-                        &json!({}),
-                    )?;
+                    let (catalog, resources) = Self::merged_offline_webmcp_catalog(&app);
+                    let cached_live_state = self
+                        .db
+                        .get_latest_mini_app_live_state(caller_uid.0 as i64, &app.app_id)
+                        .ok()
+                        .flatten();
+                    let state_res = if let Some(st) = cached_live_state {
+                        st
+                    } else {
+                        self.execute_headless_webmcp_tool(
+                            &app,
+                            caller_uid,
+                            chat_id,
+                            "get_state",
+                            &json!({}),
+                        )?
+                    };
+                    let has_server_action =
+                        crate::miniapp_famap::parse_record_manifest(&app)
+                            .and_then(|m| m.server_action_url)
+                            .is_some();
                     Ok(json!({
                         "success": true,
                         "mode": "headless_fallback",
+                        "execution_surface": if has_server_action { "hybrid" } else { "web_mcp" },
                         "webview_connected": false,
+                        "observed_origin": Value::Null,
+                        "iframe_origin": Value::Null,
+                        "registered_web_url": app.web_url,
+                        "takeover_triggered": false,
                         "notice": format!(
-                            "当前没有已连接的桌面小程序 WebView，仅列出通用无头工具。如需执行「{}」页面专属工具，请提示用户在桌面端打开「{}」小程序。",
+                            "当前没有已连接的桌面小程序 WebView，已返回声明/缓存的能力目录与通用无头工具。如需在页面内实时交互「{}」，请提示用户在桌面端打开「{}」小程序。",
                             app.title, app.title
                         ),
                         "bot_username": app.bot_username,
                         "short_name": app.short_name,
                         "app_title": app.title,
                         "tools": catalog,
+                        "resources": resources,
                         "state_summary": state_res,
                     }))
                 }
@@ -2613,63 +2698,118 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     let (app, target_chat) =
                         self.resolve_target_miniapp(args, &caller, caller_uid)?;
                     let chat_id = target_chat.map(|c| c.0).unwrap_or(0);
+                    let force_server_action =
+                        crate::miniapp_famap::is_server_action_only_tool(&app, tool);
 
-                    if let Some(broker) = self.webmcp_broker.upgrade() {
-                        let cmd = MiniAppWebMcpCommand {
-                            request_id: format!("wmcp_{}", Uuid::new_v4().simple()),
-                            bot_username: app.bot_username.clone(),
-                            short_name: app.short_name.clone(),
-                            chat_id,
-                            bot_user_id: app.bot_user_id,
-                            app_title: app.title.clone(),
-                            operation: "call_tool".to_string(),
-                            tool_name: Some(tool.to_string()),
-                            arguments: tool_args.clone(),
-                            status_message: status_msg,
-                        };
-                        if let Some(resp) = broker.dispatch_to_client(caller_uid, cmd, DEFAULT_WEBMCP_RPC_TIMEOUT)
-                            .await.map_err(|rpc_err| {
-                                format!("小程序「{}」桌面窗口未在超时时间内响应（{rpc_err}），请确认用户已打开小程序且页面加载正常后重试", app.title)
-                            })?
-                        {
-                            let page_error = extract_webmcp_page_error(resp.state_summary.as_ref());
-                            if !resp.ok {
-                                let registered_tools: Vec<String> = resp.tools.iter().map(|t| t.name.clone())
-                                    .filter(|n| !n.trim().is_empty()).collect();
-                                let mut err_msg = resp.error
-                                    .unwrap_or_else(|| format!("WebMCP tool '{tool}' failed"));
-                                if let Some(page_err) = page_error {
-                                    err_msg.push_str(&format!("（小程序页面异常: {page_err}）"));
-                                }
-                                if !registered_tools.is_empty() {
-                                    err_msg.push_str(&format!(" | 当前已注册工具: [{}]", registered_tools.join(", ")));
+                    if !force_server_action {
+                        if let Some(broker) = self.webmcp_broker.upgrade() {
+                            let cmd = MiniAppWebMcpCommand {
+                                request_id: format!("wmcp_{}", Uuid::new_v4().simple()),
+                                bot_username: app.bot_username.clone(),
+                                short_name: app.short_name.clone(),
+                                chat_id,
+                                bot_user_id: app.bot_user_id,
+                                app_title: app.title.clone(),
+                                operation: "call_tool".to_string(),
+                                tool_name: Some(tool.to_string()),
+                                arguments: tool_args.clone(),
+                                status_message: status_msg,
+                                resource_uri: None,
+                            };
+                            if let Some(resp) = broker.dispatch_to_client(caller_uid, cmd, DEFAULT_WEBMCP_RPC_TIMEOUT)
+                                .await.map_err(|rpc_err| {
+                                    format!("小程序「{}」桌面窗口未在超时时间内响应（{rpc_err}），请确认用户已打开小程序且页面加载正常后重试", app.title)
+                                })?
+                            {
+                                crate::miniapp_famap::cache_live_webmcp_response(
+                                    &self.db,
+                                    caller_uid.0 as i64,
+                                    &app,
+                                    &resp,
+                                );
+                                let page_error =
+                                    extract_webmcp_page_error(resp.state_summary.as_ref());
+                                if !resp.ok {
+                                    if !crate::miniapp_famap::is_desktop_webview_unavailable_error(
+                                        resp.error.as_deref(),
+                                    ) {
+                                        let registered_tools: Vec<String> = resp.tools.iter().map(|t| t.name.clone())
+                                            .filter(|n| !n.trim().is_empty()).collect();
+                                        let mut err_msg = resp.error
+                                            .unwrap_or_else(|| format!("WebMCP tool '{tool}' failed"));
+                                        if let Some(page_err) = page_error {
+                                            err_msg.push_str(&format!("（小程序页面异常: {page_err}）"));
+                                        }
+                                        if !registered_tools.is_empty() {
+                                            err_msg.push_str(&format!(" | 当前已注册工具: [{}]", registered_tools.join(", ")));
+                                        } else {
+                                            err_msg.push_str(&format!(" | 请先在桌面端打开或刷新「{}」小程序窗口后重试，严禁声称操作已成功", app.title));
+                                        }
+                                        return Err(err_msg);
+                                    }
                                 } else {
-                                    err_msg.push_str(&format!(" | 请先在桌面端打开或刷新「{}」小程序窗口后重试，严禁声称操作已成功", app.title));
+                                    let mut payload = json!({
+                                        "success": true,
+                                        "mode": "live_webmcp",
+                                        "execution_surface": "web_mcp",
+                                        "observed_origin": resp.observed_origin,
+                                        "iframe_origin": resp.iframe_origin,
+                                        "registered_web_url": app.web_url,
+                                        "takeover_triggered": false,
+                                        "bot_username": app.bot_username,
+                                        "short_name": app.short_name,
+                                        "app_title": app.title,
+                                        "tool_name": tool,
+                                        "result": resp.result,
+                                        "state_summary": resp.state_summary,
+                                    });
+                                    if let Some(err) = page_error {
+                                        if let Some(obj) = payload.as_object_mut() {
+                                            obj.insert(
+                                                "warning".to_string(),
+                                                json!(format!(
+                                                    "Mini App page reported an error: {err}. Do NOT claim Mini App actions succeeded; report this exact error to the user."
+                                                )),
+                                            );
+                                            obj.insert("page_error".to_string(), json!(err));
+                                        }
+                                    }
+                                    return Ok(payload);
                                 }
-                                return Err(err_msg);
                             }
-                            let mut payload = json!({
-                                "success": true,
-                                "mode": "live_webmcp",
-                                "bot_username": app.bot_username,
-                                "short_name": app.short_name,
-                                "tool_name": tool,
-                                "result": resp.result,
-                                "state_summary": resp.state_summary,
-                            });
-                            if let Some(err) = page_error {
-                                if let Some(obj) = payload.as_object_mut() {
-                                    obj.insert(
-                                        "warning".to_string(),
-                                        json!(format!(
-                                            "Mini App page reported an error: {err}. Do NOT claim Mini App actions succeeded; report this exact error to the user."
-                                        )),
-                                    );
-                                    obj.insert("page_error".to_string(), json!(err));
-                                }
-                            }
-                            return Ok(payload);
                         }
+                    }
+
+                    // Headless ServerAction / Hybrid fallback when WebView is unavailable or tool is ServerAction-only.
+                    if let Some((endpoint_url, _spec)) =
+                        crate::miniapp_famap::resolve_server_action_endpoint(
+                            &app,
+                            "call_tool",
+                            Some(tool),
+                        )
+                    {
+                        let bot = self
+                            .db
+                            .get_bot_by_user_id(app.bot_user_id)
+                            .map_err(|e| e.to_string())?
+                            .ok_or_else(|| {
+                                format!(
+                                    "Companion bot {} not found for Mini App '{}/{}'",
+                                    app.bot_user_id, app.bot_username, app.short_name
+                                )
+                            })?;
+                        return crate::miniapp_famap::invoke_miniapp_server_action(
+                            &self.db,
+                            &app,
+                            &bot,
+                            caller_uid,
+                            chat_id,
+                            &endpoint_url,
+                            tool,
+                            &tool_args,
+                            None,
+                        )
+                        .await;
                     }
 
                     const HEADLESS_SUPPORTED_TOOLS: [&str; 10] = [
@@ -2698,11 +2838,169 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     Ok(json!({
                         "success": true,
                         "mode": "headless_fallback",
+                        "execution_surface": "web_mcp",
+                        "observed_origin": Value::Null,
+                        "iframe_origin": Value::Null,
+                        "registered_web_url": app.web_url,
+                        "takeover_triggered": false,
                         "bot_username": app.bot_username,
                         "short_name": app.short_name,
+                        "app_title": app.title,
                         "tool_name": tool,
                         "result": fallback_res,
                     }))
+                }
+                "webmcp_read_resource" => {
+                    let resource_uri = args
+                        .get("resource_uri")
+                        .or_else(|| args.get("uri"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "'resource_uri' is required".to_string())?;
+                    if !fabushi_harness::miniapp::is_valid_resource_uri(resource_uri) {
+                        return Err(format!("Invalid Mini-App resource_uri '{resource_uri}'"));
+                    }
+                    let (app, target_chat) =
+                        self.resolve_target_miniapp(args, &caller, caller_uid)?;
+                    let chat_id = target_chat.map(|c| c.0).unwrap_or(0);
+
+                    if let Some(broker) = self.webmcp_broker.upgrade() {
+                        let cmd = MiniAppWebMcpCommand {
+                            request_id: format!("wmcp_{}", Uuid::new_v4().simple()),
+                            bot_username: app.bot_username.clone(),
+                            short_name: app.short_name.clone(),
+                            chat_id,
+                            bot_user_id: app.bot_user_id,
+                            app_title: app.title.clone(),
+                            operation: "read_resource".to_string(),
+                            tool_name: None,
+                            arguments: json!({ "resource_uri": resource_uri }),
+                            status_message: Some(format!(
+                                "正在读取 {} 资源: {}",
+                                app.title, resource_uri
+                            )),
+                            resource_uri: Some(resource_uri.to_string()),
+                        };
+                        if let Some(resp) = broker
+                            .dispatch_to_client(caller_uid, cmd, DEFAULT_WEBMCP_RPC_TIMEOUT)
+                            .await
+                            .map_err(|rpc_err| {
+                                format!(
+                                    "小程序「{}」桌面窗口未在超时时间内响应资源读取（{rpc_err}）",
+                                    app.title
+                                )
+                            })?
+                        {
+                            crate::miniapp_famap::cache_live_webmcp_response(
+                                &self.db,
+                                caller_uid.0 as i64,
+                                &app,
+                                &resp,
+                            );
+                            if resp.ok {
+                                return Ok(json!({
+                                    "success": true,
+                                    "mode": "live_webmcp",
+                                    "execution_surface": "web_mcp",
+                                    "observed_origin": resp.observed_origin,
+                                    "iframe_origin": resp.iframe_origin,
+                                    "registered_web_url": app.web_url,
+                                    "takeover_triggered": false,
+                                    "bot_username": app.bot_username,
+                                    "short_name": app.short_name,
+                                    "app_title": app.title,
+                                    "resource_uri": resource_uri,
+                                    "result": resp.result,
+                                    "state_summary": resp.state_summary,
+                                }));
+                            }
+                            if !crate::miniapp_famap::is_desktop_webview_unavailable_error(
+                                resp.error.as_deref(),
+                            ) {
+                                return Err(resp.error.unwrap_or_else(|| {
+                                    format!("Failed reading Mini-App resource '{resource_uri}'")
+                                }));
+                            }
+                        }
+                    }
+
+                    if let Some((endpoint_url, _)) =
+                        crate::miniapp_famap::resolve_server_action_endpoint(
+                            &app,
+                            "read_resource",
+                            None,
+                        )
+                    {
+                        if let Ok(Some(bot)) = self.db.get_bot_by_user_id(app.bot_user_id) {
+                            match crate::miniapp_famap::invoke_miniapp_server_action(
+                                &self.db,
+                                &app,
+                                &bot,
+                                caller_uid,
+                                chat_id,
+                                &endpoint_url,
+                                "read_resource",
+                                &json!({ "resource_uri": resource_uri }),
+                                Some(resource_uri),
+                            )
+                            .await
+                            {
+                                Ok(res) => return Ok(res),
+                                Err(err) => {
+                                    if let Some(cached) =
+                                        crate::miniapp_famap::lookup_cached_resource_spec(
+                                            &app,
+                                            resource_uri,
+                                        )
+                                    {
+                                        return Ok(json!({
+                                            "success": true,
+                                            "mode": "inline_preview",
+                                            "execution_surface": "web_mcp",
+                                            "observed_origin": Value::Null,
+                                            "iframe_origin": Value::Null,
+                                            "registered_web_url": app.web_url,
+                                            "takeover_triggered": false,
+                                            "bot_username": app.bot_username,
+                                            "short_name": app.short_name,
+                                            "app_title": app.title,
+                                            "resource_uri": resource_uri,
+                                            "resource": cached,
+                                            "content": cached.inline_preview,
+                                            "fallback_reason": err,
+                                        }));
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(cached) =
+                        crate::miniapp_famap::lookup_cached_resource_spec(&app, resource_uri)
+                    {
+                        return Ok(json!({
+                            "success": true,
+                            "mode": "inline_preview",
+                            "execution_surface": "web_mcp",
+                            "observed_origin": Value::Null,
+                            "iframe_origin": Value::Null,
+                            "registered_web_url": app.web_url,
+                            "takeover_triggered": false,
+                            "bot_username": app.bot_username,
+                            "short_name": app.short_name,
+                            "app_title": app.title,
+                            "resource_uri": resource_uri,
+                            "resource": cached,
+                            "content": cached.inline_preview,
+                        }));
+                    }
+
+                    Err(format!(
+                        "无法读取小程序资源 '{resource_uri}'：当前没有已连接的桌面 WebView，且「{}」未声明 server_action_url 或缓存该资源的预览内容",
+                        app.title
+                    ))
                 }
                 "miniapp_request_takeover" => {
                     let reason = args
@@ -2730,9 +3028,23 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             DEFAULT_TAKEOVER_WAIT_TIMEOUT,
                         )
                         .await?;
+                    if let Some(ref st) = evt.state_snapshot {
+                        if let Ok(st_str) = serde_json::to_string(st) {
+                            if st_str.len() <= crate::miniapp_famap::MAX_CACHED_STATE_JSON_BYTES {
+                                let _ = self.db.upsert_mini_app_live_state(
+                                    caller_uid.0 as i64,
+                                    &app.app_id,
+                                    &st_str,
+                                );
+                            }
+                        }
+                    }
                     Ok(json!({
                         "success": true,
                         "resumed": true,
+                        "execution_surface": "web_mcp",
+                        "registered_web_url": app.web_url,
+                        "takeover_triggered": true,
                         "bot_username": app.bot_username,
                         "short_name": app.short_name,
                         "mode": evt.mode,

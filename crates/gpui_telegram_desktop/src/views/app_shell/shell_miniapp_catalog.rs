@@ -6,12 +6,14 @@ use gpui::{AppContext, AsyncApp, Context, WeakEntity};
 use gpui_telegram_client::net::http_client::AddContactHttpRequest;
 use gpui_telegram_proto::miniapp_contracts::{
     AcceptMiniAppTosRequest, BOTFATHER_USER_ID, BotPublicProfileDto, BotRegistryEntry,
-    FabushiBotSummaryDto, MiniAppEntry, MiniAppLaunchMode, parse_miniapp_uri,
+    FabushiBotSummaryDto, MiniAppCapabilitiesSyncPayload, MiniAppControlMode, MiniAppEntry,
+    MiniAppLaunchMode, MiniAppWebMcpCommand, MiniAppWebMcpResponse, parse_miniapp_uri,
     sanitize_webapp_custom_url,
 };
 
 use crate::components::bots::bot_attach_web_view::{
-    MiniAppPresentationMode, peer_types, peer_types_mask_from_strings,
+    MiniAppPresentationMode, format_miniapp_tool_display_label, peer_types,
+    peer_types_mask_from_strings,
 };
 use crate::components::bots::fapp_host::{
     fapp_catalog_item_matches_miniapp, fapp_catalog_item_online_target,
@@ -23,7 +25,7 @@ use crate::views::app_shell::peer_avatar_color;
 use crate::views::app_shell::shell_actions::resolve_active_target_chat_id;
 use crate::views::app_shell::shell_floating_tabs::{FloatingTabContent, SidePanelMiniAppTab};
 use crate::views::app_shell::shell_state::{
-    PendingMiniAppConfirm, PendingMiniAppLaunchChoice, ShellMiniAppState,
+    PendingMiniAppConfirm, PendingMiniAppLaunchChoice, ShellMiniAppState, miniapp_cache_key,
 };
 use crate::views::app_shell::shell_truth::{ClientCallFence, derive_initials};
 use crate::views::canonical_composer::BotSlashCommandItem;
@@ -32,6 +34,42 @@ use crate::views::composer::attachments_drawer::ComposerAttachMiniApp;
 use crate::views::nav_rail::NavDestination;
 use crate::views::openbot::side_panel::BROWSER_SIDE_PANEL_DEFAULT;
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
+
+fn preserve_cached_miniapp_capabilities(incoming: &mut [MiniAppEntry], existing: &[MiniAppEntry]) {
+    if existing.is_empty() || incoming.is_empty() {
+        return;
+    }
+    let prev_by_key: HashMap<String, &MiniAppEntry> = existing
+        .iter()
+        .map(|e| (miniapp_cache_key(&e.bot_username, &e.short_name), e))
+        .collect();
+    for entry in incoming.iter_mut() {
+        let key = miniapp_cache_key(&entry.bot_username, &entry.short_name);
+        if let Some(prev) = prev_by_key.get(&key) {
+            if entry.capability_manifest.is_none() && prev.capability_manifest.is_some() {
+                entry.capability_manifest = prev.capability_manifest.clone();
+            }
+            if entry.manifest_url.is_none() && prev.manifest_url.is_some() {
+                entry.manifest_url = prev.manifest_url.clone();
+            }
+            if entry.discovered_tools.is_empty()
+                && !prev.discovered_tools.is_empty()
+                && entry.capabilities_updated_at <= prev.capabilities_updated_at
+            {
+                entry.discovered_tools = prev.discovered_tools.clone();
+            }
+            if entry.discovered_resources.is_empty()
+                && !prev.discovered_resources.is_empty()
+                && entry.capabilities_updated_at <= prev.capabilities_updated_at
+            {
+                entry.discovered_resources = prev.discovered_resources.clone();
+            }
+            if entry.capabilities_updated_at == 0 && prev.capabilities_updated_at > 0 {
+                entry.capabilities_updated_at = prev.capabilities_updated_at;
+            }
+        }
+    }
+}
 
 fn mini_app_entry_to_sidebar_item(
     app_entry: &MiniAppEntry,
@@ -325,13 +363,25 @@ impl AppShell {
                 if !fence.is_valid(shell) {
                     return;
                 }
-                if let Ok(cat) = catalog_res {
+                if let Ok(mut cat) = catalog_res {
+                    preserve_cached_miniapp_capabilities(
+                        &mut cat,
+                        &shell.miniapps.catalog_miniapps,
+                    );
                     shell.miniapps.catalog_miniapps = cat;
                 }
-                if let Ok(inst) = installed_res {
+                if let Ok(mut inst) = installed_res {
+                    preserve_cached_miniapp_capabilities(
+                        &mut inst,
+                        &shell.miniapps.installed_miniapps,
+                    );
                     shell.miniapps.installed_miniapps = inst;
                 }
-                if let Ok(rec) = recent_res {
+                if let Ok(mut rec) = recent_res {
+                    preserve_cached_miniapp_capabilities(
+                        &mut rec,
+                        &shell.miniapps.recent_mini_apps,
+                    );
                     shell.miniapps.recent_mini_apps = rec;
                 }
                 if let Ok(att) = attach_res {
@@ -357,6 +407,7 @@ impl AppShell {
                 shell.sync_composer_and_inspector_miniapp_state(cx);
                 shell.sync_fabushi_bots_to_views(cx);
                 shell.sync_desktop_platform_im_identities(cx);
+                shell.sync_local_miniapp_bridge_snapshot(cx);
                 if shell.community_workspace.is_some() {
                     shell.sync_community_identities(cx);
                 } else {
@@ -1223,7 +1274,11 @@ impl AppShell {
                 if !fence.is_valid(shell) {
                     return;
                 }
-                if let Ok(rec) = recent_res {
+                if let Ok(mut rec) = recent_res {
+                    preserve_cached_miniapp_capabilities(
+                        &mut rec,
+                        &shell.miniapps.recent_mini_apps,
+                    );
                     shell.miniapps.recent_mini_apps = rec;
                     let mapped_recent = build_sidebar_recent_items(&shell.miniapps);
                     let main_app_uris = build_bot_main_app_uris(shell);
@@ -1232,6 +1287,7 @@ impl AppShell {
                         sb.set_bot_main_app_uris(main_app_uris);
                         sb_cx.notify();
                     });
+                    shell.sync_local_miniapp_bridge_snapshot(cx);
                 }
                 cx.notify();
             });
@@ -1585,8 +1641,151 @@ impl AppShell {
         );
     }
 
-    /// Launches a Mini-App overlay, optionally preserving a custom `web_app.url` deep link.
-    #[allow(clippy::too_many_arguments)]
+    /// Looks up a human-friendly Mini App title by `short_name` from live PiP status or cached lists.
+    pub fn resolve_miniapp_title_by_short_name(&self, short_name: &str) -> Option<String> {
+        let needle = short_name.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        if let Some(ref ps) = self.miniapps.floating_pip_status {
+            if ps.short_name.eq_ignore_ascii_case(needle) && !ps.app_title.trim().is_empty() {
+                return Some(ps.app_title.clone());
+            }
+        }
+        self.miniapps
+            .installed_miniapps
+            .iter()
+            .chain(self.miniapps.catalog_miniapps.iter())
+            .chain(self.miniapps.recent_mini_apps.iter())
+            .find(|app| app.short_name.eq_ignore_ascii_case(needle) && !app.title.trim().is_empty())
+            .map(|app| app.title.clone())
+    }
+
+    /// Applies proactive WebMCP capability & live state updates from `BotAttachWebView`
+    /// into local `ShellMiniAppState` caches and the shared `LocalDesktopMiniAppBridge` snapshot.
+    pub fn apply_miniapp_capabilities_sync(
+        &mut self,
+        payload: &MiniAppCapabilitiesSyncPayload,
+        cx: &gpui::App,
+    ) {
+        let clean_bot = payload.bot_username.trim().trim_start_matches('@');
+        let clean_short = payload.short_name.trim();
+        if clean_bot.is_empty() || clean_short.is_empty() {
+            return;
+        }
+        let key = miniapp_cache_key(clean_bot, clean_short);
+        let now_ts = chrono::Utc::now().timestamp();
+        let update_list = |entries: &mut Vec<MiniAppEntry>| {
+            for entry in entries.iter_mut() {
+                if miniapp_cache_key(&entry.bot_username, &entry.short_name) == key {
+                    if !payload.tools.is_empty() {
+                        entry.discovered_tools = payload.tools.clone();
+                    }
+                    if !payload.resources.is_empty() {
+                        entry.discovered_resources = payload.resources.clone();
+                    }
+                    entry.capabilities_updated_at = now_ts;
+                }
+            }
+        };
+        update_list(&mut self.miniapps.catalog_miniapps);
+        update_list(&mut self.miniapps.installed_miniapps);
+        update_list(&mut self.miniapps.recent_mini_apps);
+
+        if let Some(ref summary) = payload.state_summary {
+            self.miniapps
+                .live_state_summaries
+                .insert(key.clone(), summary.clone());
+        }
+        if payload.observed_origin.is_some() || payload.iframe_origin.is_some() {
+            self.miniapps.observed_origins.insert(
+                key,
+                (
+                    payload.observed_origin.clone(),
+                    payload.iframe_origin.clone(),
+                ),
+            );
+        }
+        self.sync_local_miniapp_bridge_snapshot(cx);
+    }
+
+    /// Publishes the latest cached Mini Apps, live state summaries, observed origins, and active
+    /// overlay identity into `self.miniapps.local_bridge_state` for in-process Local Fabushi Bots.
+    pub fn sync_local_miniapp_bridge_snapshot(&self, cx: &gpui::App) {
+        let mut merged: Vec<MiniAppEntry> = Vec::new();
+        let mut by_key: HashMap<String, usize> = HashMap::new();
+        for entry in self
+            .miniapps
+            .installed_miniapps
+            .iter()
+            .chain(self.miniapps.catalog_miniapps.iter())
+            .chain(self.miniapps.recent_mini_apps.iter())
+        {
+            let key = miniapp_cache_key(&entry.bot_username, &entry.short_name);
+            if let Some(&idx) = by_key.get(&key) {
+                let dst = &mut merged[idx];
+                if dst.capability_manifest.is_none() && entry.capability_manifest.is_some() {
+                    dst.capability_manifest = entry.capability_manifest.clone();
+                }
+                if dst.manifest_url.is_none() && entry.manifest_url.is_some() {
+                    dst.manifest_url = entry.manifest_url.clone();
+                }
+                if dst.discovered_tools.is_empty() && !entry.discovered_tools.is_empty() {
+                    dst.discovered_tools = entry.discovered_tools.clone();
+                }
+                if dst.discovered_resources.is_empty() && !entry.discovered_resources.is_empty() {
+                    dst.discovered_resources = entry.discovered_resources.clone();
+                }
+                if entry.capabilities_updated_at > dst.capabilities_updated_at {
+                    dst.capabilities_updated_at = entry.capabilities_updated_at;
+                }
+                if dst.web_url.trim().is_empty() && !entry.web_url.trim().is_empty() {
+                    dst.web_url = entry.web_url.clone();
+                }
+            } else {
+                by_key.insert(key, merged.len());
+                merged.push(entry.clone());
+            }
+        }
+        let active_key = self
+            .miniapps
+            .miniapp_overlay
+            .iter()
+            .cloned()
+            .chain(self.all_miniapp_entities())
+            .find_map(|ov| {
+                let w = ov.read(cx);
+                let b = w.bot_username.trim().trim_start_matches('@');
+                let s = w.current_short_name();
+                (!b.is_empty() && !s.trim().is_empty()).then(|| miniapp_cache_key(b, &s))
+            });
+
+        let mut guard = self.miniapps.local_bridge_state.write();
+        guard.miniapps = merged;
+        guard.live_state_summaries = self.miniapps.live_state_summaries.clone();
+        guard.observed_origins = self.miniapps.observed_origins.clone();
+        guard.active_overlay_key = active_key;
+    }
+
+    /// Fails any in-process Local Fabushi Bot WebMCP waiters whose queued commands were dropped.
+    pub fn fail_local_webmcp_waiters_for_commands(
+        &mut self,
+        cmds: &[MiniAppWebMcpCommand],
+        err_msg: &str,
+    ) {
+        for cmd in cmds {
+            if let Some(waiter) = self.miniapps.local_webmcp_waiters.remove(&cmd.request_id) {
+                let _ = waiter.send(MiniAppWebMcpResponse {
+                    request_id: cmd.request_id.clone(),
+                    ok: false,
+                    error: Some(err_msg.to_string()),
+                    control_mode: MiniAppControlMode::Idle,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
     /// Routes an incoming server WebMCP command either to the matching mounted Mini App overlay
     /// or auto-launches it silently in Floating PiP mode so AI can inspect and control it live.
     fn take_matching_pending_webmcp_commands(
@@ -1623,6 +1822,7 @@ impl AppShell {
         } else {
             gpui_telegram_proto::miniapp_contracts::MiniAppControlMode::AiControlling
         };
+        let app_title_opt = (!cmd.app_title.trim().is_empty()).then_some(cmd.app_title.as_str());
         let status_text = cmd
             .status_message
             .clone()
@@ -1630,10 +1830,16 @@ impl AppShell {
             .unwrap_or_else(|| {
                 if want_takeover {
                     "AI 请求您接管控制".to_string()
+                } else if cmd.operation == "read_resource" {
+                    format!(
+                        "AI 正在读取资源: {}",
+                        cmd.resource_uri.as_deref().unwrap_or(&cmd.operation)
+                    )
                 } else {
+                    let raw = cmd.tool_name.as_deref().unwrap_or(&cmd.operation);
                     format!(
                         "AI 正在操控: {}",
-                        cmd.tool_name.as_deref().unwrap_or(&cmd.operation)
+                        format_miniapp_tool_display_label(raw, app_title_opt)
                     )
                 }
             });
@@ -1646,7 +1852,10 @@ impl AppShell {
                 app_title: cmd.app_title.clone(),
                 mode,
                 status_text: status_text.clone(),
-                active_tool: cmd.tool_name.clone(),
+                active_tool: cmd
+                    .tool_name
+                    .clone()
+                    .or_else(|| (cmd.operation == "read_resource").then(|| cmd.resource_uri.clone()).flatten()),
             });
 
         let preferred_chat = (cmd.chat_id > 0).then_some(cmd.chat_id as u64);
@@ -2309,13 +2518,41 @@ impl AppShell {
                         let match_bot = ctx.app.bot_username.trim_start_matches('@').to_string();
                         let match_short = ctx.app.short_name.clone();
                         if !still_mounted {
-                            let _ = shell
-                                .take_matching_pending_webmcp_commands(&match_bot, &match_short);
-                            if !match_bot.eq_ignore_ascii_case(&bot_un)
-                                || !match_short.eq_ignore_ascii_case(&short)
-                            {
-                                let _ = shell
-                                    .take_matching_pending_webmcp_commands(&bot_un, &short);
+                            let same_target_active =
+                                shell.all_miniapp_entities().iter().any(|ov| {
+                                    let w = ov.read(cx);
+                                    let w_bot = w.bot_username.trim().trim_start_matches('@');
+                                    let w_short =
+                                        if w.is_loading && !w.launching_short_name.is_empty() {
+                                            w.launching_short_name.clone()
+                                        } else {
+                                            w.current_short_name()
+                                        };
+                                    (w_bot.eq_ignore_ascii_case(&bot_un)
+                                        && w_short.eq_ignore_ascii_case(&short))
+                                        || (!match_bot.is_empty()
+                                            && w_bot.eq_ignore_ascii_case(&match_bot)
+                                            && w_short.eq_ignore_ascii_case(&match_short))
+                                });
+                            if !same_target_active {
+                                let dropped = shell.take_matching_pending_webmcp_commands(
+                                    &match_bot,
+                                    &match_short,
+                                );
+                                shell.fail_local_webmcp_waiters_for_commands(
+                                    &dropped,
+                                    "Mini App launch was superseded",
+                                );
+                                if !match_bot.eq_ignore_ascii_case(&bot_un)
+                                    || !match_short.eq_ignore_ascii_case(&short)
+                                {
+                                    let dropped2 = shell
+                                        .take_matching_pending_webmcp_commands(&bot_un, &short);
+                                    shell.fail_local_webmcp_waiters_for_commands(
+                                        &dropped2,
+                                        "Mini App launch was superseded",
+                                    );
+                                }
                             }
                             return;
                         }
@@ -2376,14 +2613,21 @@ impl AppShell {
                             }
                             w_cx.notify();
                         });
+                        shell.sync_local_miniapp_bridge_snapshot(cx);
+                        if has_takeover {
+                            shell.reconcile_chat_scoped_toasts(cx);
+                        }
                         shell.refresh_recent_miniapps(cx);
                     }
                     Err(e) => {
-                        let _ = shell.take_matching_pending_webmcp_commands(&bot_un, &short);
+                        let err_msg = format!("Mini App launch failed: {}", e);
+                        let dropped =
+                            shell.take_matching_pending_webmcp_commands(&bot_un, &short);
+                        shell.fail_local_webmcp_waiters_for_commands(&dropped, &err_msg);
                         if let Some(ov_ent) = ov_weak.upgrade() {
                             shell.close_miniapp_entity(&ov_ent, cx);
                         }
-                        let err_msg = format!("Mini App launch failed: {}", e);
+                        shell.sync_local_miniapp_bridge_snapshot(cx);
                         if let Some(cid) = source_chat_id {
                             if shell.stage.read(cx).active_chat_id == Some(cid) {
                                 shell.show_chat_toast(cid, err_msg, 2600, cx);

@@ -282,6 +282,17 @@ async fn recover_token_via_botfather(
 }
 
 fn fabushi_ui_schema() -> Value {
+    let sutra_options: Vec<&str> = fabushi_miniapp::sutras::all_sutras()
+        .iter()
+        .map(|s| s.title.as_str())
+        .collect();
+    let default_sutra = sutra_options
+        .iter()
+        .copied()
+        .find(|&t| t == "心经")
+        .or_else(|| sutra_options.first().copied())
+        .unwrap_or("金刚经");
+
     json!({
         "title": MINIAPP_TITLE,
         "subtitle": "@fabushi_bot · 全球法布施与净心禅室",
@@ -314,8 +325,8 @@ fn fabushi_ui_schema() -> Value {
                 "id": "sutra",
                 "kind": "Select",
                 "label": "法宝经典",
-                "value": "心经",
-                "options": ["心经", "金刚经", "阿弥陀经", "大悲咒", "地藏经", "药师经", "法华经", "华严经"]
+                "value": default_sutra,
+                "options": sutra_options
             },
             {
                 "id": "target_country",
@@ -351,12 +362,27 @@ fn fabushi_ui_schema() -> Value {
     })
 }
 
+fn fabushi_ai_persona() -> String {
+    let sutras = fabushi_miniapp::sutras::all_sutras()
+        .iter()
+        .map(|s| s.title.as_str())
+        .collect::<Vec<_>>()
+        .join("、");
+    format!(
+        "你是「全球法布施 (@fabushi_bot)」官方慈悲修行伴生助手，与小程序「全球法布施」通过 FAMAP v1 深度协同。\
+         当用户要求发送/布施佛经（内置八部规范经典：{sutras}）、R2 法宝包或自定义经文、诵读经典原文、查询法布施进度与功德、进入禅室共修或补录诵经功课时，\
+         必须直接调用绑定的小程序工具（如 fabushi_send_dharma / fabushi_read_sutra / fabushi_list_sutras / fabushi_get_status / fabushi_start_zen_practice / fabushi_record_practice）实际执行；\
+         严禁未调用小程序工具就在纯文本中声称已发送经文或编造功德回执。"
+    )
+}
+
 async fn create_or_update_fabushi_bot(
     client: &reqwest::Client,
     base: &str,
     miniapp_url: &str,
     bearer: &str,
 ) -> Result<String, String> {
+    let ai_persona = fabushi_ai_persona();
     let create_res = client
         .post(format!("{base}/api/v1/bots"))
         .bearer_auth(bearer)
@@ -365,7 +391,7 @@ async fn create_or_update_fabushi_bot(
             "username": BOT_USERNAME,
             "description": MINIAPP_DESC,
             "about": "全球法布施官方伴生机器人 · 打开主应用开启净心修行与全球普渡法布施",
-            "ai_persona": "你是「全球法布施 (@fabushi_bot)」慈悲修行向导，协助行者进行全球法布施、八部经典持诵、禅室共修与修行功德查询。",
+            "ai_persona": ai_persona,
             "menu_button_text": BOT_DISPLAY_NAME,
             "menu_button_url": miniapp_url,
             "allow_attach_menu": true,
@@ -397,6 +423,7 @@ async fn create_or_update_fabushi_bot(
         .json(&json!({
             "display_name": BOT_DISPLAY_NAME,
             "description": MINIAPP_DESC,
+            "ai_persona": ai_persona,
             "title": "全球法布施官方伴生机器人"
         }))
         .send()
@@ -441,6 +468,11 @@ async fn publish_and_configure_bot_api(
         return Err(format!("setMyCommands rejected: {txt}"));
     }
 
+    let public_url = miniapp_url.trim_end_matches('/');
+    let manifest_url = format!("{public_url}/.well-known/fabushi-miniapp.json");
+    let capability_manifest =
+        fabushi_miniapp::manifest::fabushi_miniapp_capability_manifest(Some(public_url));
+
     let publish_res = client
         .post(format!("{base}/bot{bot_token}/publishMiniApp"))
         .json(&json!({
@@ -454,7 +486,9 @@ async fn publish_and_configure_bot_api(
             "is_attach_enabled": true,
             "header_color": "#0B0E14",
             "background_color": "#0B0E14",
-            "ui_schema": fabushi_ui_schema()
+            "ui_schema": fabushi_ui_schema(),
+            "capability_manifest": capability_manifest,
+            "manifest_url": manifest_url
         }))
         .send()
         .await
@@ -468,7 +502,7 @@ async fn publish_and_configure_bot_api(
         return Err(format!("publishMiniApp failed: {pub_status} {pub_body}"));
     }
     println!(
-        "Published external Mini App @{BOT_USERNAME}/{MINIAPP_SHORT_NAME} ({MINIAPP_TITLE}) -> {miniapp_url}"
+        "Published external Mini App @{BOT_USERNAME}/{MINIAPP_SHORT_NAME} ({MINIAPP_TITLE}) -> {miniapp_url} (manifest: {manifest_url})"
     );
 
     let menu_res = client
@@ -617,6 +651,25 @@ async fn verify_published_endpoints(
         if !wasm_bytes.starts_with(b"\0asm") {
             return Err(format!("{wasm_url} did not return valid WASM magic header"));
         }
+
+        let manifest_url = format!("{miniapp_url}/.well-known/fabushi-miniapp.json");
+        let res5 = client
+            .get(&manifest_url)
+            .send()
+            .await
+            .map_err(|e| format!("GET {manifest_url} failed: {e}"))?;
+        if res5.status() != reqwest::StatusCode::OK {
+            return Err(format!("{manifest_url} returned {}", res5.status()));
+        }
+        let manifest_val: Value = res5
+            .json()
+            .await
+            .map_err(|e| format!("parse {manifest_url} json: {e}"))?;
+        if manifest_val.get("schema_version").and_then(Value::as_u64) != Some(1) {
+            return Err(format!(
+                "{manifest_url} returned unexpected schema_version: {manifest_val}"
+            ));
+        }
     }
 
     println!(
@@ -682,5 +735,33 @@ async fn main() {
     if let Err(err) = result {
         eprintln!("publish_fabushi_miniapp failed: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_schema_sutra_options_match_canonical_sutras_without_drift() {
+        let schema = fabushi_ui_schema();
+        let sutra_widget = schema["widgets"]
+            .as_array()
+            .expect("widgets")
+            .iter()
+            .find(|w| w["id"] == "sutra")
+            .expect("sutra widget");
+        let opts: Vec<&str> = sutra_widget["options"]
+            .as_array()
+            .expect("options")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let canonical: Vec<&str> = fabushi_miniapp::sutras::all_sutras()
+            .iter()
+            .map(|s| s.title.as_str())
+            .collect();
+        assert_eq!(opts, canonical);
+        assert!(fabushi_ai_persona().contains("fabushi_send_dharma"));
     }
 }

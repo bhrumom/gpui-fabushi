@@ -886,6 +886,16 @@ pub struct MiniAppEntry {
     pub header_color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_manifest: Option<MiniAppCapabilityManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_url: Option<String>,
+    #[serde(default)]
+    pub discovered_tools: Vec<WebMcpToolDescriptor>,
+    #[serde(default)]
+    pub discovered_resources: Vec<MiniAppResourceSpec>,
+    #[serde(default)]
+    pub capabilities_updated_at: i64,
 }
 
 impl MiniAppEntry {
@@ -1255,6 +1265,21 @@ pub struct CreateMiniAppRequest {
     pub peer_types: Vec<String>,
     #[serde(default)]
     pub is_attach_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_manifest: Option<MiniAppCapabilityManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_url: Option<String>,
+}
+
+/// Request payload to update or refresh a Mini App's declarative FAMAP v1 capability manifest.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct UpdateMiniAppManifestRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_manifest: Option<MiniAppCapabilityManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_url: Option<String>,
+    #[serde(default)]
+    pub refresh_from_origin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1611,19 +1636,323 @@ pub fn sanitize_webapp_custom_url(raw: &str) -> Option<String> {
 }
 
 // ============================================================================
+// Fabushi AI-Native Mini-App Protocol (FAMAP v1) Capability & Sync Contracts
+// ============================================================================
+
+/// Canonical schema version for Fabushi AI-Native Mini-App Protocol (FAMAP v1) manifests.
+pub const FAMAP_MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+fn default_manifest_schema_version() -> u32 {
+    FAMAP_MANIFEST_SCHEMA_VERSION
+}
+
+/// Execution surface declared by a Mini App tool in FAMAP v1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MiniAppExecutionSurface {
+    #[default]
+    #[serde(alias = "webmcp")]
+    WebMcp,
+    ServerAction,
+    Hybrid,
+}
+
+/// Preferred client UI presentation mode when an AI agent invokes a Mini App tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MiniAppUiMode {
+    Silent,
+    #[default]
+    Pip,
+    Expanded,
+}
+
+/// User-approval requirement declared by a Mini App tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MiniAppApprovalPolicy {
+    #[default]
+    Never,
+    ConfirmOnce,
+    Always,
+}
+
+/// Routing aggressiveness for a companion bot bound to a Mini App.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MiniAppRoutingPolicy {
+    ExplicitOnly,
+    #[default]
+    DomainAssist,
+    PrimaryDomainSurface,
+}
+
+/// Behavioral and risk annotations for a Mini App tool (aligned with MCP/WebMCP hints).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MiniAppToolAnnotations {
+    #[serde(default, alias = "readOnly", alias = "readOnlyHint")]
+    pub read_only: bool,
+    #[serde(default, alias = "destructiveHint")]
+    pub destructive: bool,
+    #[serde(default, alias = "idempotentHint")]
+    pub idempotent: bool,
+    #[serde(default, alias = "openWorld", alias = "openWorldHint")]
+    pub open_world: bool,
+    #[serde(default, alias = "requiresApproval")]
+    pub requires_approval: MiniAppApprovalPolicy,
+}
+
+/// Canonical FAMAP v1 declarative tool specification in a Mini App capability manifest.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MiniAppToolSpec {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, alias = "inputSchema")]
+    pub input_schema: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "outputSchema")]
+    pub output_schema: Option<serde_json::Value>,
+    #[serde(default)]
+    pub annotations: MiniAppToolAnnotations,
+    #[serde(default, alias = "executionSurface")]
+    pub execution_surface: MiniAppExecutionSurface,
+    #[serde(default, alias = "uiMode")]
+    pub ui_mode: MiniAppUiMode,
+    #[serde(default)]
+    pub intents: Vec<String>,
+    #[serde(default)]
+    pub examples: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "serverActionPath")]
+    pub server_action_path: Option<String>,
+}
+
+impl MiniAppToolSpec {
+    /// Projects this declarative tool specification into a runtime [`WebMcpToolDescriptor`].
+    pub fn to_webmcp_descriptor(&self) -> WebMcpToolDescriptor {
+        WebMcpToolDescriptor::from(self)
+    }
+}
+
+/// Inspectable/readable resource declared or registered by a Mini App under FAMAP v1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MiniAppResourceSpec {
+    #[serde(default)]
+    pub uri: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, alias = "mimeType")]
+    pub mime_type: String,
+    #[serde(default = "default_true", alias = "readOnly")]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "inlinePreview")]
+    pub inline_preview: Option<String>,
+}
+
+impl Default for MiniAppResourceSpec {
+    fn default() -> Self {
+        Self {
+            uri: String::new(),
+            name: String::new(),
+            description: String::new(),
+            mime_type: String::new(),
+            read_only: true,
+            inline_preview: None,
+        }
+    }
+}
+
+/// Canonical FAMAP v1 declarative capability manifest (`/.well-known/fabushi-miniapp.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MiniAppCapabilityManifest {
+    #[serde(default = "default_manifest_schema_version")]
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub routing_policy: MiniAppRoutingPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_action_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_schema: Option<serde_json::Value>,
+    #[serde(default)]
+    pub tools: Vec<MiniAppToolSpec>,
+    #[serde(default)]
+    pub resources: Vec<MiniAppResourceSpec>,
+    #[serde(default)]
+    pub domain_keywords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_guidance: Option<String>,
+}
+
+impl Default for MiniAppCapabilityManifest {
+    fn default() -> Self {
+        Self {
+            schema_version: default_manifest_schema_version(),
+            app_id: None,
+            short_name: None,
+            title: None,
+            description: None,
+            routing_policy: MiniAppRoutingPolicy::default(),
+            server_action_url: None,
+            state_schema: None,
+            tools: Vec::new(),
+            resources: Vec::new(),
+            domain_keywords: Vec::new(),
+            prompt_guidance: None,
+        }
+    }
+}
+
+/// Structured follow-up action button returned inside a [`MiniAppRichToolResult`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MiniAppRichActionButton {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub action_type: String,
+    #[serde(default)]
+    pub payload: String,
+}
+
+/// Structured rich result envelope returned by a FAMAP v1 Mini App tool (WebMCP or ServerAction).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MiniAppRichToolResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub data: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_summary: Option<serde_json::Value>,
+    #[serde(default)]
+    pub buttons: Vec<MiniAppRichActionButton>,
+    #[serde(default)]
+    pub media_urls: Vec<String>,
+}
+
+/// Proactive Client -> Server capability sync payload (`WsClientFrame::MiniAppCapabilitiesSync`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MiniAppCapabilitiesSyncPayload {
+    #[serde(default)]
+    pub bot_username: String,
+    #[serde(default)]
+    pub short_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iframe_origin: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<WebMcpToolDescriptor>,
+    #[serde(default)]
+    pub resources: Vec<MiniAppResourceSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_summary: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_version: Option<u32>,
+}
+
+// ============================================================================
 // Universal Mini App WebMCP & Human Takeover Contracts
 // ============================================================================
 
 /// Descriptor of a WebMCP tool exposed by a Mini App (`navigator.modelContext`) or host fallback.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct WebMcpToolDescriptor {
     pub name: String,
     #[serde(default)]
     pub description: String,
-    #[serde(default)]
+    #[serde(default, alias = "inputSchema")]
     pub input_schema: serde_json::Value,
-    #[serde(default)]
+    #[serde(default, alias = "readOnly", alias = "readOnlyHint")]
     pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, alias = "destructiveHint")]
+    pub destructive: bool,
+    #[serde(default, alias = "idempotentHint")]
+    pub idempotent: bool,
+    #[serde(default, alias = "requiresApproval")]
+    pub requires_approval: MiniAppApprovalPolicy,
+    #[serde(default)]
+    pub intents: Vec<String>,
+    #[serde(default)]
+    pub examples: Vec<String>,
+    #[serde(default, alias = "executionSurface")]
+    pub execution_surface: MiniAppExecutionSurface,
+    #[serde(default, alias = "uiMode")]
+    pub ui_mode: MiniAppUiMode,
+}
+
+impl WebMcpToolDescriptor {
+    /// Creates a minimal WebMCP tool descriptor with FAMAP v1 defaults for optional fields.
+    pub fn basic(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_schema: serde_json::Value,
+        read_only: bool,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            input_schema,
+            read_only,
+            ..Default::default()
+        }
+    }
+
+    /// Converts this runtime WebMCP descriptor into a canonical FAMAP v1 [`MiniAppToolSpec`].
+    pub fn to_tool_spec(&self) -> MiniAppToolSpec {
+        MiniAppToolSpec {
+            name: self.name.clone(),
+            title: self.title.clone().unwrap_or_default(),
+            description: self.description.clone(),
+            input_schema: self.input_schema.clone(),
+            output_schema: None,
+            annotations: MiniAppToolAnnotations {
+                read_only: self.read_only,
+                destructive: self.destructive,
+                idempotent: self.idempotent,
+                open_world: false,
+                requires_approval: self.requires_approval,
+            },
+            execution_surface: self.execution_surface,
+            ui_mode: self.ui_mode,
+            intents: self.intents.clone(),
+            examples: self.examples.clone(),
+            server_action_path: None,
+        }
+    }
+}
+
+impl From<&MiniAppToolSpec> for WebMcpToolDescriptor {
+    fn from(spec: &MiniAppToolSpec) -> Self {
+        Self {
+            name: spec.name.clone(),
+            description: spec.description.clone(),
+            input_schema: spec.input_schema.clone(),
+            read_only: spec.annotations.read_only,
+            title: (!spec.title.trim().is_empty()).then(|| spec.title.clone()),
+            destructive: spec.annotations.destructive,
+            idempotent: spec.annotations.idempotent,
+            requires_approval: spec.annotations.requires_approval,
+            intents: spec.intents.clone(),
+            examples: spec.examples.clone(),
+            execution_surface: spec.execution_surface,
+            ui_mode: spec.ui_mode,
+        }
+    }
 }
 
 /// Live AI/user control state of an attached or floating Mini App.
@@ -1638,7 +1967,7 @@ pub enum MiniAppControlMode {
 }
 
 /// Command dispatched from server AI tool execution to a connected desktop client Mini App WebView.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct MiniAppWebMcpCommand {
     pub request_id: String,
     pub bot_username: String,
@@ -1649,7 +1978,7 @@ pub struct MiniAppWebMcpCommand {
     pub bot_user_id: i64,
     #[serde(default)]
     pub app_title: String,
-    /// `"discover"` | `"call_tool"` | `"get_state"` | `"request_takeover"`
+    /// `"discover"` | `"call_tool"` | `"get_state"` | `"read_resource"` | `"request_takeover"`
     pub operation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
@@ -1657,10 +1986,12 @@ pub struct MiniAppWebMcpCommand {
     pub arguments: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_uri: Option<String>,
 }
 
 /// Response returned from the client Mini App WebView back to the server WebMCP broker.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct MiniAppWebMcpResponse {
     pub request_id: String,
     pub ok: bool,
@@ -1674,6 +2005,14 @@ pub struct MiniAppWebMcpResponse {
     pub state_summary: Option<serde_json::Value>,
     #[serde(default)]
     pub control_mode: MiniAppControlMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Vec<MiniAppResourceSpec>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "observedOrigin")]
+    pub observed_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "iframeOrigin")]
+    pub iframe_origin: Option<String>,
+    #[serde(default, alias = "appReady")]
+    pub app_ready: bool,
 }
 
 /// Human takeover / handback lifecycle event emitted by the desktop client for a Mini App.
@@ -1695,6 +2034,7 @@ pub struct MiniAppTakeoverEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ws::WsClientFrame;
 
     #[test]
     fn test_sanitize_webapp_custom_url_blocks_origin_escape_and_control_chars() {
@@ -1716,5 +2056,487 @@ mod tests {
             sanitize_webapp_custom_url("https://connect.ombhrum.com/app/home"),
             Some("https://connect.ombhrum.com/app/home".to_string())
         );
+    }
+
+    #[test]
+    fn test_famap_v1_enums_serde_and_defaults() {
+        assert_eq!(
+            MiniAppExecutionSurface::default(),
+            MiniAppExecutionSurface::WebMcp
+        );
+        assert_eq!(MiniAppUiMode::default(), MiniAppUiMode::Pip);
+        assert_eq!(
+            MiniAppApprovalPolicy::default(),
+            MiniAppApprovalPolicy::Never
+        );
+        assert_eq!(
+            MiniAppRoutingPolicy::default(),
+            MiniAppRoutingPolicy::DomainAssist
+        );
+
+        let surfaces = [
+            (MiniAppExecutionSurface::WebMcp, "\"web_mcp\""),
+            (MiniAppExecutionSurface::ServerAction, "\"server_action\""),
+            (MiniAppExecutionSurface::Hybrid, "\"hybrid\""),
+        ];
+        for (variant, expected_json) in surfaces {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
+            assert_eq!(
+                serde_json::from_str::<MiniAppExecutionSurface>(expected_json).unwrap(),
+                variant
+            );
+        }
+        assert_eq!(
+            serde_json::from_str::<MiniAppExecutionSurface>("\"webmcp\"").unwrap(),
+            MiniAppExecutionSurface::WebMcp
+        );
+
+        let ui_modes = [
+            (MiniAppUiMode::Silent, "\"silent\""),
+            (MiniAppUiMode::Pip, "\"pip\""),
+            (MiniAppUiMode::Expanded, "\"expanded\""),
+        ];
+        for (variant, expected_json) in ui_modes {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
+            assert_eq!(
+                serde_json::from_str::<MiniAppUiMode>(expected_json).unwrap(),
+                variant
+            );
+        }
+
+        let approvals = [
+            (MiniAppApprovalPolicy::Never, "\"never\""),
+            (MiniAppApprovalPolicy::ConfirmOnce, "\"confirm_once\""),
+            (MiniAppApprovalPolicy::Always, "\"always\""),
+        ];
+        for (variant, expected_json) in approvals {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
+            assert_eq!(
+                serde_json::from_str::<MiniAppApprovalPolicy>(expected_json).unwrap(),
+                variant
+            );
+        }
+
+        let routing = [
+            (MiniAppRoutingPolicy::ExplicitOnly, "\"explicit_only\""),
+            (MiniAppRoutingPolicy::DomainAssist, "\"domain_assist\""),
+            (
+                MiniAppRoutingPolicy::PrimaryDomainSurface,
+                "\"primary_domain_surface\"",
+            ),
+        ];
+        for (variant, expected_json) in routing {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected_json);
+            assert_eq!(
+                serde_json::from_str::<MiniAppRoutingPolicy>(expected_json).unwrap(),
+                variant
+            );
+        }
+    }
+
+    #[test]
+    fn test_famap_v1_capability_manifest_roundtrip_and_defaults() {
+        let minimal_manifest: MiniAppCapabilityManifest = serde_json::from_str("{}").unwrap();
+        assert_eq!(minimal_manifest, MiniAppCapabilityManifest::default());
+        assert_eq!(minimal_manifest.schema_version, FAMAP_MANIFEST_SCHEMA_VERSION);
+        assert_eq!(
+            minimal_manifest.routing_policy,
+            MiniAppRoutingPolicy::DomainAssist
+        );
+        assert!(minimal_manifest.tools.is_empty());
+        assert!(minimal_manifest.resources.is_empty());
+
+        let minimal_resource: MiniAppResourceSpec = serde_json::from_str("{}").unwrap();
+        assert_eq!(minimal_resource, MiniAppResourceSpec::default());
+        assert!(minimal_resource.read_only);
+
+        let camel_resource: MiniAppResourceSpec = serde_json::from_str(
+            r#"{"uri":"miniapp://fabushi/sutras","name":"Sutras","mimeType":"application/json"}"#,
+        )
+        .unwrap();
+        assert_eq!(camel_resource.mime_type, "application/json");
+        assert!(camel_resource.read_only);
+
+        let hinted_annotations: MiniAppToolAnnotations = serde_json::from_str(
+            r#"{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true}"#,
+        )
+        .unwrap();
+        assert!(hinted_annotations.read_only);
+        assert!(!hinted_annotations.destructive);
+        assert!(hinted_annotations.idempotent);
+        assert!(hinted_annotations.open_world);
+        assert_eq!(
+            hinted_annotations.requires_approval,
+            MiniAppApprovalPolicy::Never
+        );
+
+        let manifest = MiniAppCapabilityManifest {
+            schema_version: 1,
+            app_id: Some("app_fabushi".to_string()),
+            short_name: Some("fabushi".to_string()),
+            title: Some("全球法布施".to_string()),
+            description: Some("向全球发送佛经与修持记录".to_string()),
+            routing_policy: MiniAppRoutingPolicy::PrimaryDomainSurface,
+            server_action_url: Some(
+                "https://fabushi.example.com/api/v1/fabushi-miniapp/agent-action".to_string(),
+            ),
+            state_schema: Some(serde_json::json!({
+                "type": "object",
+                "properties": { "is_transferring": { "type": "boolean" } }
+            })),
+            tools: vec![MiniAppToolSpec {
+                name: "fabushi_send_dharma".to_string(),
+                title: "发送法布施".to_string(),
+                description: "向全球或指定国家发送经典法布施".to_string(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "sutra": { "type": "string", "enum": ["金刚经", "心经"] },
+                        "target_country": { "type": "string" }
+                    }
+                }),
+                output_schema: Some(serde_json::json!({ "type": "object" })),
+                annotations: MiniAppToolAnnotations {
+                    read_only: false,
+                    destructive: false,
+                    idempotent: false,
+                    open_world: true,
+                    requires_approval: MiniAppApprovalPolicy::Never,
+                },
+                execution_surface: MiniAppExecutionSurface::Hybrid,
+                ui_mode: MiniAppUiMode::Pip,
+                intents: vec!["发送金刚经".to_string(), "布施佛经".to_string()],
+                examples: vec!["帮我向全球发送金刚经".to_string()],
+                server_action_path: Some("/send-dharma".to_string()),
+            }],
+            resources: vec![MiniAppResourceSpec {
+                uri: "miniapp://fabushi/sutras".to_string(),
+                name: "经典目录".to_string(),
+                description: "8部标准佛经列表".to_string(),
+                mime_type: "application/json".to_string(),
+                read_only: true,
+                inline_preview: Some("金刚经, 心经".to_string()),
+            }],
+            domain_keywords: vec!["金刚经".to_string(), "法布施".to_string()],
+            prompt_guidance: Some("直接调用 fabushi_send_dharma".to_string()),
+        };
+
+        let encoded = serde_json::to_string(&manifest).unwrap();
+        let decoded: MiniAppCapabilityManifest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, manifest);
+    }
+
+    #[test]
+    fn test_famap_v1_rich_result_update_request_and_sync_payload_roundtrip() {
+        let rich = MiniAppRichToolResult {
+            ok: true,
+            summary: "已开始向全球发送《金刚经》".to_string(),
+            data: serde_json::json!({ "sutra": "金刚经", "country": "GLOBAL" }),
+            state_summary: Some(serde_json::json!({ "is_transferring": true })),
+            buttons: vec![MiniAppRichActionButton {
+                text: "查看地球实时传输".to_string(),
+                action_type: "open_miniapp".to_string(),
+                payload: "gpui-miniapp://fabushi_bot/fabushi".to_string(),
+            }],
+            media_urls: vec!["https://fabushi.example.com/cards/lotus.png".to_string()],
+        };
+        let encoded = serde_json::to_string(&rich).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MiniAppRichToolResult>(&encoded).unwrap(),
+            rich
+        );
+        let minimal_rich: MiniAppRichToolResult = serde_json::from_str("{}").unwrap();
+        assert_eq!(minimal_rich, MiniAppRichToolResult::default());
+
+        let update_req = UpdateMiniAppManifestRequest {
+            capability_manifest: Some(MiniAppCapabilityManifest::default()),
+            manifest_url: Some("https://fabushi.example.com/.well-known/fabushi-miniapp.json".into()),
+            refresh_from_origin: true,
+        };
+        let encoded_req = serde_json::to_string(&update_req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<UpdateMiniAppManifestRequest>(&encoded_req).unwrap(),
+            update_req
+        );
+        let minimal_req: UpdateMiniAppManifestRequest = serde_json::from_str("{}").unwrap();
+        assert!(!minimal_req.refresh_from_origin);
+        assert!(minimal_req.capability_manifest.is_none());
+        assert!(minimal_req.manifest_url.is_none());
+    }
+
+    #[test]
+    fn test_legacy_webmcp_payloads_deserialize_backward_compatibly() {
+        // Legacy WebMcpToolDescriptor missing all 8 FAMAP v1 fields.
+        let legacy_tool_json = r#"{
+            "name": "get_state",
+            "description": "Read current Mini App UI state",
+            "input_schema": { "type": "object" },
+            "read_only": true
+        }"#;
+        let tool: WebMcpToolDescriptor = serde_json::from_str(legacy_tool_json).unwrap();
+        assert_eq!(tool.name, "get_state");
+        assert!(tool.read_only);
+        assert_eq!(tool.title, None);
+        assert!(!tool.destructive);
+        assert!(!tool.idempotent);
+        assert_eq!(tool.requires_approval, MiniAppApprovalPolicy::Never);
+        assert!(tool.intents.is_empty());
+        assert!(tool.examples.is_empty());
+        assert_eq!(tool.execution_surface, MiniAppExecutionSurface::WebMcp);
+        assert_eq!(tool.ui_mode, MiniAppUiMode::Pip);
+
+        // Legacy MiniAppWebMcpCommand missing resource_uri.
+        let legacy_cmd_json = r#"{
+            "request_id": "req_1",
+            "bot_username": "fabushi_bot",
+            "short_name": "fabushi",
+            "chat_id": 42,
+            "bot_user_id": 777002,
+            "app_title": "全球法布施",
+            "operation": "discover",
+            "arguments": {}
+        }"#;
+        let cmd: MiniAppWebMcpCommand = serde_json::from_str(legacy_cmd_json).unwrap();
+        assert_eq!(cmd.operation, "discover");
+        assert_eq!(cmd.resource_uri, None);
+
+        // New read_resource command roundtrip.
+        let read_res_cmd = MiniAppWebMcpCommand {
+            request_id: "req_2".to_string(),
+            bot_username: "fabushi_bot".to_string(),
+            short_name: "fabushi".to_string(),
+            operation: "read_resource".to_string(),
+            resource_uri: Some("miniapp://fabushi/sutras".to_string()),
+            ..Default::default()
+        };
+        let encoded_cmd = serde_json::to_string(&read_res_cmd).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MiniAppWebMcpCommand>(&encoded_cmd).unwrap(),
+            read_res_cmd
+        );
+
+        // Legacy MiniAppWebMcpResponse missing resources, observed_origin, iframe_origin, app_ready.
+        let legacy_resp_json = r#"{
+            "request_id": "req_1",
+            "ok": true,
+            "result": { "ready": true },
+            "tools": [
+                { "name": "get_state", "description": "Read state", "input_schema": {}, "read_only": true }
+            ],
+            "state_summary": { "active_tab": "home" },
+            "control_mode": "ai_controlling"
+        }"#;
+        let resp: MiniAppWebMcpResponse = serde_json::from_str(legacy_resp_json).unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.tools.len(), 1);
+        assert_eq!(resp.resources, None);
+        assert_eq!(resp.observed_origin, None);
+        assert_eq!(resp.iframe_origin, None);
+        assert!(!resp.app_ready);
+
+        // Full FAMAP v1 MiniAppWebMcpResponse roundtrip.
+        let famap_resp = MiniAppWebMcpResponse {
+            request_id: "req_3".to_string(),
+            ok: true,
+            result: serde_json::json!({ "ok": true }),
+            error: None,
+            tools: vec![WebMcpToolDescriptor::basic(
+                "fabushi_send_dharma",
+                "Send sutra",
+                serde_json::json!({ "type": "object" }),
+                false,
+            )],
+            state_summary: Some(serde_json::json!({ "is_transferring": true })),
+            control_mode: MiniAppControlMode::AiControlling,
+            resources: Some(vec![MiniAppResourceSpec {
+                uri: "miniapp://fabushi/sutras".to_string(),
+                name: "Sutras".to_string(),
+                description: "Sutra catalog".to_string(),
+                mime_type: "application/json".to_string(),
+                read_only: true,
+                inline_preview: None,
+            }]),
+            observed_origin: Some("https://fabushi.example.com".to_string()),
+            iframe_origin: Some("https://fabushi.example.com".to_string()),
+            app_ready: true,
+        };
+        let encoded_resp = serde_json::to_string(&famap_resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MiniAppWebMcpResponse>(&encoded_resp).unwrap(),
+            famap_resp
+        );
+    }
+
+    #[test]
+    fn test_legacy_miniapp_entry_and_create_request_backward_compat() {
+        let legacy_entry_json = r#"{
+            "app_id": "app_legacy",
+            "bot_user_id": 100,
+            "bot_username": "demo_bot",
+            "bot_display_name": "Demo Bot",
+            "short_name": "demo",
+            "title": "Demo App",
+            "description": "Legacy app",
+            "web_url": "https://demo.example.com"
+        }"#;
+        let entry: MiniAppEntry = serde_json::from_str(legacy_entry_json).unwrap();
+        assert_eq!(entry.app_id, "app_legacy");
+        assert!(entry.capability_manifest.is_none());
+        assert!(entry.manifest_url.is_none());
+        assert!(entry.discovered_tools.is_empty());
+        assert!(entry.discovered_resources.is_empty());
+        assert_eq!(entry.capabilities_updated_at, 0);
+
+        let full_entry = MiniAppEntry {
+            capability_manifest: Some(MiniAppCapabilityManifest::default()),
+            manifest_url: Some("https://demo.example.com/.well-known/fabushi-miniapp.json".into()),
+            discovered_tools: vec![WebMcpToolDescriptor::basic(
+                "demo_action",
+                "Run demo",
+                serde_json::json!({ "type": "object" }),
+                false,
+            )],
+            discovered_resources: vec![MiniAppResourceSpec {
+                uri: "miniapp://demo/items".to_string(),
+                name: "Items".to_string(),
+                ..Default::default()
+            }],
+            capabilities_updated_at: 1_765_000_000,
+            ..entry
+        };
+        let encoded_entry = serde_json::to_string(&full_entry).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MiniAppEntry>(&encoded_entry).unwrap(),
+            full_entry
+        );
+
+        let legacy_create_json = r#"{
+            "bot_username": "demo_bot",
+            "short_name": "demo",
+            "title": "Demo App"
+        }"#;
+        let create_req: CreateMiniAppRequest = serde_json::from_str(legacy_create_json).unwrap();
+        assert_eq!(create_req.short_name, "demo");
+        assert!(create_req.capability_manifest.is_none());
+        assert!(create_req.manifest_url.is_none());
+
+        let famap_create_req = CreateMiniAppRequest {
+            capability_manifest: Some(MiniAppCapabilityManifest::default()),
+            manifest_url: Some("https://demo.example.com/.well-known/fabushi-miniapp.json".into()),
+            ..create_req
+        };
+        let encoded_create = serde_json::to_string(&famap_create_req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CreateMiniAppRequest>(&encoded_create).unwrap(),
+            famap_create_req
+        );
+    }
+
+    #[test]
+    fn test_ws_client_frame_miniapp_capabilities_sync_and_legacy_compat() {
+        let sync_payload = MiniAppCapabilitiesSyncPayload {
+            bot_username: "fabushi_bot".to_string(),
+            short_name: "fabushi".to_string(),
+            observed_origin: Some("https://fabushi.example.com".to_string()),
+            iframe_origin: Some("https://fabushi.example.com".to_string()),
+            tools: vec![WebMcpToolDescriptor {
+                name: "fabushi_send_dharma".to_string(),
+                description: "Send dharma".to_string(),
+                input_schema: serde_json::json!({ "type": "object" }),
+                read_only: false,
+                title: Some("发送法布施".to_string()),
+                destructive: false,
+                idempotent: false,
+                requires_approval: MiniAppApprovalPolicy::Never,
+                intents: vec!["发送金刚经".to_string()],
+                examples: vec!["发送金刚经".to_string()],
+                execution_surface: MiniAppExecutionSurface::Hybrid,
+                ui_mode: MiniAppUiMode::Pip,
+            }],
+            resources: vec![MiniAppResourceSpec {
+                uri: "miniapp://fabushi/sutras".to_string(),
+                name: "Sutras".to_string(),
+                description: "8 sutras".to_string(),
+                mime_type: "application/json".to_string(),
+                read_only: true,
+                inline_preview: Some("金刚经".to_string()),
+            }],
+            state_summary: Some(serde_json::json!({ "active_tab": "home" })),
+            manifest_version: Some(1),
+        };
+
+        let frame = WsClientFrame::MiniAppCapabilitiesSync(sync_payload);
+        let encoded = serde_json::to_string(&frame).unwrap();
+        assert!(encoded.contains(r#""type":"MiniAppCapabilitiesSync""#));
+        assert!(encoded.contains(r#""payload":"#));
+        assert_eq!(
+            serde_json::from_str::<WsClientFrame>(&encoded).unwrap(),
+            frame
+        );
+
+        // Verify legacy WsClientFrame::MiniAppWebMcpResult JSON still deserializes cleanly.
+        let legacy_frame_json = r#"{
+            "type": "MiniAppWebMcpResult",
+            "payload": {
+                "request_id": "req_legacy",
+                "ok": true,
+                "result": {},
+                "tools": [
+                    { "name": "get_state", "description": "Read", "input_schema": {}, "read_only": true }
+                ],
+                "control_mode": "idle"
+            }
+        }"#;
+        let decoded: WsClientFrame = serde_json::from_str(legacy_frame_json).unwrap();
+        match decoded {
+            WsClientFrame::MiniAppWebMcpResult(resp) => {
+                assert_eq!(resp.request_id, "req_legacy");
+                assert!(resp.ok);
+                assert_eq!(resp.tools.len(), 1);
+                assert!(resp.resources.is_none());
+                assert!(!resp.app_ready);
+            }
+            other => panic!("expected MiniAppWebMcpResult, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_webmcp_descriptor_and_tool_spec_conversion() {
+        let spec = MiniAppToolSpec {
+            name: "order_coffee".to_string(),
+            title: "Order Coffee".to_string(),
+            description: "Place a coffee order".to_string(),
+            input_schema: serde_json::json!({ "type": "object" }),
+            output_schema: None,
+            annotations: MiniAppToolAnnotations {
+                read_only: false,
+                destructive: false,
+                idempotent: false,
+                open_world: true,
+                requires_approval: MiniAppApprovalPolicy::ConfirmOnce,
+            },
+            execution_surface: MiniAppExecutionSurface::ServerAction,
+            ui_mode: MiniAppUiMode::Expanded,
+            intents: vec!["buy coffee".to_string()],
+            examples: vec!["order an oat latte".to_string()],
+            server_action_path: Some("/orders".to_string()),
+        };
+
+        let desc = spec.to_webmcp_descriptor();
+        assert_eq!(desc.name, "order_coffee");
+        assert_eq!(desc.title.as_deref(), Some("Order Coffee"));
+        assert!(!desc.read_only);
+        assert_eq!(desc.requires_approval, MiniAppApprovalPolicy::ConfirmOnce);
+        assert_eq!(desc.execution_surface, MiniAppExecutionSurface::ServerAction);
+        assert_eq!(desc.ui_mode, MiniAppUiMode::Expanded);
+
+        let roundtrip_spec = desc.to_tool_spec();
+        assert_eq!(roundtrip_spec.name, spec.name);
+        assert_eq!(roundtrip_spec.title, spec.title);
+        assert_eq!(
+            roundtrip_spec.annotations.requires_approval,
+            MiniAppApprovalPolicy::ConfirmOnce
+        );
+        assert_eq!(roundtrip_spec.intents, spec.intents);
     }
 }

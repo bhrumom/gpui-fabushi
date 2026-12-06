@@ -5,7 +5,7 @@
 
 use gpui_telegram_proto::miniapp_contracts::{
     validate_cloud_storage_entry, BotRegistryEntry, CloudStorageItem, MiniAppActionRequest,
-    MiniAppActionResponse, MiniAppEntry, MiniAppLaunchContext,
+    MiniAppActionResponse, MiniAppCapabilitiesSyncPayload, MiniAppEntry, MiniAppLaunchContext,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -156,8 +156,35 @@ impl DataBotApp {
             .collect()
     }
 
-    pub fn register_app(&mut self, app: MiniAppEntry) {
+    fn merge_cached_capabilities(app: &mut MiniAppEntry, prev: &MiniAppEntry) {
+        if app.capability_manifest.is_none() && prev.capability_manifest.is_some() {
+            app.capability_manifest = prev.capability_manifest.clone();
+        }
+        if app.manifest_url.is_none() && prev.manifest_url.is_some() {
+            app.manifest_url = prev.manifest_url.clone();
+        }
+        if app.discovered_tools.is_empty()
+            && !prev.discovered_tools.is_empty()
+            && app.capabilities_updated_at <= prev.capabilities_updated_at
+        {
+            app.discovered_tools = prev.discovered_tools.clone();
+        }
+        if app.discovered_resources.is_empty()
+            && !prev.discovered_resources.is_empty()
+            && app.capabilities_updated_at <= prev.capabilities_updated_at
+        {
+            app.discovered_resources = prev.discovered_resources.clone();
+        }
+        if app.capabilities_updated_at == 0 && prev.capabilities_updated_at > 0 {
+            app.capabilities_updated_at = prev.capabilities_updated_at;
+        }
+    }
+
+    pub fn register_app(&mut self, mut app: MiniAppEntry) {
         let key = Self::app_key(&app.bot_username, &app.short_name);
+        if let Some(prev) = self.installed_apps.get(&key) {
+            Self::merge_cached_capabilities(&mut app, prev);
+        }
         if self.short_name.is_empty() || self.short_name == app.short_name {
             self.short_name = app.short_name.clone();
             self.title = app.title.clone();
@@ -171,9 +198,45 @@ impl DataBotApp {
     }
 
     pub fn set_installed_apps(&mut self, apps: Vec<MiniAppEntry>) {
-        self.installed_apps.clear();
-        for app in apps {
+        let prev_map = std::mem::take(&mut self.installed_apps);
+        for mut app in apps {
+            let key = Self::app_key(&app.bot_username, &app.short_name);
+            if let Some(prev) = prev_map.get(&key) {
+                Self::merge_cached_capabilities(&mut app, prev);
+            }
             self.register_app(app);
+        }
+    }
+
+    pub fn apply_capabilities_sync(
+        &mut self,
+        payload: &MiniAppCapabilitiesSyncPayload,
+        updated_at: i64,
+    ) {
+        let key = Self::app_key(&payload.bot_username, &payload.short_name);
+        if let Some(entry) = self.installed_apps.get_mut(&key) {
+            if !payload.tools.is_empty() {
+                entry.discovered_tools = payload.tools.clone();
+            }
+            if !payload.resources.is_empty() {
+                entry.discovered_resources = payload.resources.clone();
+            }
+            if updated_at > entry.capabilities_updated_at {
+                entry.capabilities_updated_at = updated_at;
+            }
+        }
+        if let Some(ref mut active) = self.active_context {
+            if Self::app_key(&active.app.bot_username, &active.app.short_name) == key {
+                if !payload.tools.is_empty() {
+                    active.app.discovered_tools = payload.tools.clone();
+                }
+                if !payload.resources.is_empty() {
+                    active.app.discovered_resources = payload.resources.clone();
+                }
+                if updated_at > active.app.capabilities_updated_at {
+                    active.app.capabilities_updated_at = updated_at;
+                }
+            }
         }
     }
 
@@ -190,7 +253,7 @@ impl DataBotApp {
         removed_app
     }
 
-    pub fn open_app(&mut self, ctx: MiniAppLaunchContext, now_ts: i64) {
+    pub fn open_app(&mut self, mut ctx: MiniAppLaunchContext, now_ts: i64) {
         let new_key = Self::app_key(&ctx.app.bot_username, &ctx.app.short_name);
         if let Some(prev) = self.active_context.take() {
             let prev_key = Self::app_key(&prev.app.bot_username, &prev.app.short_name);
@@ -201,6 +264,9 @@ impl DataBotApp {
         self.minimized_tabs.retain(|t| t.app_key != new_key);
         self.cache_bot(ctx.companion_bot.clone());
         self.register_app(ctx.app.clone());
+        if let Some(cached) = self.installed_apps.get(&new_key) {
+            Self::merge_cached_capabilities(&mut ctx.app, cached);
+        }
         self.cloud_storage_cache
             .insert(new_key, ctx.cloud_storage.clone());
         self.active_context = Some(ctx);
@@ -519,5 +585,118 @@ mod tests {
 
         assert!(store.remove_cloud_storage_item("CoffeeOrderBot", "order", "favorite"));
         assert!(store.close_app().is_some());
+    }
+
+    #[test]
+    fn test_data_bot_app_preserves_manifest_and_discovered_capabilities() {
+        use gpui_telegram_proto::miniapp_contracts::{
+            MiniAppCapabilityManifest, MiniAppResourceSpec, MiniAppRoutingPolicy, MiniAppToolSpec,
+            WebMcpToolDescriptor,
+        };
+
+        let mut store = DataBotApp::default();
+        let manifest = MiniAppCapabilityManifest {
+            short_name: Some("fabushi".to_string()),
+            title: Some("全球法布施".to_string()),
+            routing_policy: MiniAppRoutingPolicy::PrimaryDomainSurface,
+            tools: vec![MiniAppToolSpec {
+                name: "fabushi_send_dharma".to_string(),
+                description: "Send dharma sutra".to_string(),
+                ..Default::default()
+            }],
+            resources: vec![MiniAppResourceSpec {
+                uri: "miniapp://fabushi/sutras".to_string(),
+                name: "Sutras".to_string(),
+                ..Default::default()
+            }],
+            domain_keywords: vec!["法布施".to_string(), "金刚经".to_string()],
+            ..Default::default()
+        };
+        let discovered_tool = WebMcpToolDescriptor::basic(
+            "fabushi_send_dharma",
+            "Send dharma sutra",
+            serde_json::json!({"type": "object"}),
+            false,
+        );
+        let discovered_resource = MiniAppResourceSpec {
+            uri: "miniapp://fabushi/sutras".to_string(),
+            name: "Sutras".to_string(),
+            description: "All canonical sutras".to_string(),
+            mime_type: "application/json".to_string(),
+            read_only: true,
+            inline_preview: Some("金刚经, 心经".to_string()),
+        };
+
+        let mut rich_entry = sample_launch_context("fabushi_bot", "fabushi", "全球法布施").app;
+        rich_entry.capability_manifest = Some(manifest.clone());
+        rich_entry.manifest_url = Some("https://fabushi.app/.well-known/fabushi-miniapp.json".into());
+        rich_entry.discovered_tools = vec![discovered_tool.clone()];
+        rich_entry.discovered_resources = vec![discovered_resource.clone()];
+        rich_entry.capabilities_updated_at = 1_733_500_000;
+
+        store.register_app(rich_entry);
+
+        // Re-registering a sparse entry from a legacy endpoint must preserve FAMAP fields.
+        let sparse_entry = sample_launch_context("fabushi_bot", "fabushi", "全球法布施").app;
+        store.set_installed_apps(vec![sparse_entry]);
+
+        let cached = store
+            .installed_apps
+            .get("fabushi_bot/fabushi")
+            .expect("cached fabushi entry");
+        assert_eq!(cached.capability_manifest.as_ref(), Some(&manifest));
+        assert_eq!(
+            cached.manifest_url.as_deref(),
+            Some("https://fabushi.app/.well-known/fabushi-miniapp.json")
+        );
+        assert_eq!(cached.discovered_tools, vec![discovered_tool.clone()]);
+        assert_eq!(cached.discovered_resources, vec![discovered_resource.clone()]);
+        assert_eq!(cached.capabilities_updated_at, 1_733_500_000);
+
+        // open_app with a sparse launch context also inherits cached manifest/capabilities.
+        let sparse_ctx = sample_launch_context("fabushi_bot", "fabushi", "全球法布施");
+        store.open_app(sparse_ctx, 2000);
+        let active = store.active_context.as_ref().expect("active context");
+        assert_eq!(active.app.capability_manifest.as_ref(), Some(&manifest));
+        assert_eq!(active.app.discovered_tools.len(), 1);
+        assert_eq!(active.app.discovered_resources.len(), 1);
+        assert_eq!(active.app.capabilities_updated_at, 1_733_500_000);
+
+        // apply_capabilities_sync updates both installed cache and active context.
+        let new_tool = WebMcpToolDescriptor::basic(
+            "fabushi_stop_dharma",
+            "Stop transfer",
+            serde_json::json!({"type": "object"}),
+            false,
+        );
+        let sync_payload = MiniAppCapabilitiesSyncPayload {
+            bot_username: "fabushi_bot".to_string(),
+            short_name: "fabushi".to_string(),
+            observed_origin: Some("https://connect.ombhrum.com".to_string()),
+            iframe_origin: Some("https://fabushi.app".to_string()),
+            tools: vec![discovered_tool, new_tool],
+            resources: vec![discovered_resource],
+            state_summary: Some(serde_json::json!({"is_transferring": true})),
+            manifest_version: Some(1),
+        };
+        store.apply_capabilities_sync(&sync_payload, 1_733_500_100);
+        assert_eq!(
+            store
+                .installed_apps
+                .get("fabushi_bot/fabushi")
+                .expect("installed")
+                .discovered_tools
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .active_context
+                .as_ref()
+                .expect("active")
+                .app
+                .capabilities_updated_at,
+            1_733_500_100
+        );
     }
 }

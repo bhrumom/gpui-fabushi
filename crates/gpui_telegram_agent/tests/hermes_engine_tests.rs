@@ -530,6 +530,7 @@ fn test_context_refs_workspace_discovery_compressor_and_3tier_prompt() {
         memory_snapshot: Some(&snap),
         workspace_context: Some(&discovered),
         honcho_summary: Some("User prefers deterministic tests."),
+        structured_sections: &[],
         volatile: VolatileRuntimeContext {
             session_id: "s_prompt".into(),
             chat_id: Some(99),

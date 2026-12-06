@@ -10,8 +10,9 @@ use fabushi_harness::apps::{
 };
 use gpui::{Bounds, Context, Pixels, RenderImage, Window};
 use gpui_telegram_proto::miniapp_contracts::{
-    CloudStorageItem, MiniAppActionButton, MiniAppActionRequest, MiniAppActionResponse,
-    MiniAppControlMode, MiniAppLaunchContext, MiniAppUiSchema, MiniAppWebMcpCommand,
+    CloudStorageItem, FAMAP_MANIFEST_SCHEMA_VERSION, MiniAppActionButton, MiniAppActionRequest,
+    MiniAppActionResponse, MiniAppCapabilitiesSyncPayload, MiniAppControlMode,
+    MiniAppLaunchContext, MiniAppResourceSpec, MiniAppUiSchema, MiniAppWebMcpCommand,
     MiniAppWebMcpResponse, WebMcpToolDescriptor,
 };
 
@@ -39,6 +40,80 @@ pub fn is_same_document_fragment_change(current_url: &str, next_url: &str) -> bo
     let cur_base = cur.split('#').next().unwrap_or(cur);
     let next_base = next.split('#').next().unwrap_or(next);
     cur_base == next_base && (cur.contains('#') || next.contains('#'))
+}
+
+/// Extracts the Mini App `short_name` from a projected tool name (`miniapp__<short>__<tool>`).
+pub fn extract_projected_miniapp_short_name(raw_tool: &str) -> Option<&str> {
+    let rest = raw_tool
+        .trim()
+        .strip_prefix(fabushi_harness::miniapp::PROJECTED_TOOL_PREFIX)?;
+    let (short_name, inner) = rest.split_once("__")?;
+    let clean_short = short_name.trim();
+    if clean_short.is_empty() || inner.trim().is_empty() {
+        None
+    } else {
+        Some(clean_short)
+    }
+}
+
+/// Formats a raw or projected Mini-App tool identifier (`miniapp__<short>__<tool>`) into a clean
+/// human-readable label (e.g. `全球法布施 · fabushi_send_dharma`) for step badges & PiP telemetry.
+pub fn format_miniapp_tool_display_label(raw_tool: &str, app_title: Option<&str>) -> String {
+    let trimmed = raw_tool.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix(fabushi_harness::miniapp::PROJECTED_TOOL_PREFIX) {
+        let (short_name, inner_tool) = match rest.split_once("__") {
+            Some((s, t)) if !s.trim().is_empty() && !t.trim().is_empty() => (s.trim(), t.trim()),
+            _ => ("", rest.trim()),
+        };
+        let app_prefix = app_title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(short_name);
+        if !app_prefix.is_empty() && !inner_tool.is_empty() {
+            return format!("{app_prefix} · {inner_tool}");
+        }
+        if !inner_tool.is_empty() {
+            return inner_tool.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Builds the JS evaluation snippet invoking `window.__GPUI_WEBMCP__.invoke(...)` for any
+/// WebMCP command (`discover`, `call_tool`, `get_state`, `read_resource`, `request_takeover`).
+pub fn build_webmcp_invoke_js(cmd: &MiniAppWebMcpCommand) -> String {
+    let req_lit = serde_json::to_string(&cmd.request_id).unwrap_or_else(|_| "\"\"".to_string());
+    let op_lit = serde_json::to_string(&cmd.operation).unwrap_or_else(|_| "\"\"".to_string());
+    let effective_tool = cmd.tool_name.as_deref().or_else(|| {
+        (cmd.operation == "read_resource")
+            .then(|| cmd.resource_uri.as_deref())
+            .flatten()
+    });
+    let tool_lit = effective_tool
+        .and_then(|t| serde_json::to_string(t).ok())
+        .unwrap_or_else(|| "null".to_string());
+    let mut effective_args = match &cmd.arguments {
+        serde_json::Value::Object(map) => serde_json::Value::Object(map.clone()),
+        _ => serde_json::json!({}),
+    };
+    if let Some(uri) = cmd
+        .resource_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(obj) = effective_args.as_object_mut() {
+            obj.entry("resource_uri".to_string())
+                .or_insert_with(|| serde_json::Value::String(uri.to_string()));
+        }
+    }
+    let args_lit = serde_json::to_string(&effective_args).unwrap_or_else(|_| "{}".to_string());
+    format!(
+        "(function(){{try{{if(window.__GPUI_WEBMCP__&&typeof window.__GPUI_WEBMCP__.invoke==='function'){{window.__GPUI_WEBMCP__.invoke({req_lit},{op_lit},{tool_lit},{args_lit});}}else if(window.TelegramWebviewProxy&&typeof window.TelegramWebviewProxy.postEvent==='function'){{window.TelegramWebviewProxy.postEvent('webmcp_response',JSON.stringify({{request_id:{req_lit},ok:false,result:{{}},error:'WebMCP runtime not ready on page',tools:[],resources:[],control_mode:'ai_controlling'}}));}}}}catch(e){{try{{window.TelegramWebviewProxy&&window.TelegramWebviewProxy.postEvent('webmcp_response',JSON.stringify({{request_id:{req_lit},ok:false,result:{{}},error:String(e),tools:[],resources:[],control_mode:'ai_controlling'}}));}}catch(_){{}}}}}})();"
+    )
 }
 
 /// Timeout before prolonging active bot webview session (60 seconds).
@@ -206,6 +281,7 @@ pub enum BotWebViewPendingAction {
     },
     WebMcpResponseReady(MiniAppWebMcpResponse),
     FappShellAction(HostShellAction),
+    CapabilitiesSynced(MiniAppCapabilitiesSyncPayload),
 }
 
 /// Visual host mode for [`BotAttachWebView`].
@@ -219,6 +295,9 @@ pub enum MiniAppPresentationMode {
     /// Embedded inside a chat-bound draggable floating window.
     FloatingWindow,
 }
+
+/// Canonical alias for [`BotWebViewPendingAction`].
+pub type BotAttachWebViewAction = BotWebViewPendingAction;
 
 /// Authentic BotAttachWebView component state + full Telegram Desktop Mini App interactive shell.
 pub struct BotAttachWebView {
@@ -272,10 +351,15 @@ pub struct BotAttachWebView {
     pub pending_webmcp_queue: VecDeque<MiniAppWebMcpCommand>,
     pub webmcp_page_ready: bool,
     pub webmcp_discovered_tools: Vec<WebMcpToolDescriptor>,
+    pub webmcp_discovered_resources: Vec<MiniAppResourceSpec>,
+    pub observed_origin: Option<String>,
+    pub iframe_origin: Option<String>,
+    pub webmcp_app_ready: bool,
     pub webmcp_iframe_ready: bool,
     pub webmcp_needs_rediscover: bool,
     pub webmcp_ready_probe_sent: bool,
     pub(crate) webmcp_internal_seq: u64,
+    pub(crate) last_capabilities_sync_fingerprint: Option<String>,
     pub launching_short_name: String,
     pub account_scope_slug: Option<String>,
     pub last_load_error: Option<String>,
@@ -384,10 +468,15 @@ impl BotAttachWebView {
             pending_webmcp_queue: VecDeque::new(),
             webmcp_page_ready: false,
             webmcp_discovered_tools: Vec::new(),
+            webmcp_discovered_resources: Vec::new(),
+            observed_origin: None,
+            iframe_origin: None,
+            webmcp_app_ready: false,
             webmcp_iframe_ready: false,
             webmcp_needs_rediscover: false,
             webmcp_ready_probe_sent: false,
             webmcp_internal_seq: 0,
+            last_capabilities_sync_fingerprint: None,
             launching_short_name: String::new(),
             account_scope_slug: None,
             last_load_error: None,
@@ -510,6 +599,7 @@ impl BotAttachWebView {
                 description: t.description.clone(),
                 input_schema: t.input_schema.clone(),
                 read_only: t.risk_level.eq_ignore_ascii_case("low") && !t.requires_approval,
+                ..Default::default()
             })
             .collect();
         self.webmcp_page_ready = true;
@@ -625,6 +715,7 @@ impl BotAttachWebView {
                         description: desc,
                         input_schema,
                         read_only,
+                        ..Default::default()
                     };
                     if let Some(existing) = self
                         .webmcp_discovered_tools
@@ -928,6 +1019,11 @@ impl BotAttachWebView {
         self.webmcp_needs_rediscover = false;
         self.webmcp_ready_probe_sent = false;
         self.webmcp_discovered_tools.clear();
+        self.webmcp_discovered_resources.clear();
+        self.observed_origin = None;
+        self.iframe_origin = None;
+        self.webmcp_app_ready = false;
+        self.last_capabilities_sync_fingerprint = None;
         self.last_webmcp_state_summary = None;
         self.launch_context = Some(ctx);
     }
@@ -947,6 +1043,11 @@ impl BotAttachWebView {
         self.webmcp_needs_rediscover = false;
         self.webmcp_ready_probe_sent = false;
         self.webmcp_discovered_tools.clear();
+        self.webmcp_discovered_resources.clear();
+        self.observed_origin = None;
+        self.iframe_origin = None;
+        self.webmcp_app_ready = false;
+        self.last_capabilities_sync_fingerprint = None;
         self.active_bot = None;
         self.url.clear();
         self.app_id = None;
@@ -1020,9 +1121,14 @@ impl BotAttachWebView {
         self.pending_webmcp_queue.clear();
         self.webmcp_page_ready = false;
         self.webmcp_discovered_tools.clear();
+        self.webmcp_discovered_resources.clear();
+        self.observed_origin = None;
+        self.iframe_origin = None;
+        self.webmcp_app_ready = false;
         self.webmcp_iframe_ready = false;
         self.webmcp_needs_rediscover = false;
         self.webmcp_ready_probe_sent = false;
+        self.last_capabilities_sync_fingerprint = None;
         self.launching_short_name.clear();
         self.pending_actions.clear();
         self.cached_page_text_snapshot = None;
@@ -1575,6 +1681,7 @@ impl BotAttachWebView {
                             "status_text": self.control_status_text,
                         })),
                         control_mode: self.control_mode,
+                        ..Default::default()
                     },
                 ));
         }
@@ -1736,11 +1843,90 @@ impl BotAttachWebView {
         self.control_mode = mode;
         if !status_text.trim().is_empty() {
             self.control_status_text = status_text.to_string();
+        } else if mode == MiniAppControlMode::Idle {
+            self.control_status_text = "已完成 · 可展开查看".to_string();
         }
-        self.active_webmcp_tool = active_tool.map(|s| s.to_string());
+        self.active_webmcp_tool = if mode == MiniAppControlMode::Idle {
+            None
+        } else {
+            active_tool.map(|s| s.to_string())
+        };
     }
 
-    /// Enqueues or immediately executes a server WebMCP command against this Mini App WebView.
+    fn apply_bridge_origin_and_ready(&mut self, parsed: &serde_json::Value) {
+        if let Some(orig) = parsed
+            .get("observed_origin")
+            .or_else(|| parsed.get("observedOrigin"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.observed_origin = Some(orig.to_string());
+        }
+        if let Some(iorig) = parsed
+            .get("iframe_origin")
+            .or_else(|| parsed.get("iframeOrigin"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.iframe_origin = Some(iorig.to_string());
+        }
+        if parsed
+            .get("app_ready")
+            .or_else(|| parsed.get("appReady"))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            self.webmcp_app_ready = true;
+        }
+    }
+
+    /// Emits a deduplicated [`BotWebViewPendingAction::CapabilitiesSynced`] when tools, resources,
+    /// or live state summary change on the active Mini App page.
+    fn maybe_queue_capabilities_sync(&mut self) {
+        let clean_bot = self.bot_username.trim().trim_start_matches('@');
+        let short_name = self.current_short_name();
+        if clean_bot.is_empty() || short_name.trim().is_empty() {
+            return;
+        }
+        if self.webmcp_discovered_tools.is_empty()
+            && self.webmcp_discovered_resources.is_empty()
+            && self.last_webmcp_state_summary.is_none()
+        {
+            return;
+        }
+        let payload = MiniAppCapabilitiesSyncPayload {
+            bot_username: clean_bot.to_string(),
+            short_name: short_name.clone(),
+            observed_origin: self.observed_origin.clone(),
+            iframe_origin: self.iframe_origin.clone(),
+            tools: self.webmcp_discovered_tools.clone(),
+            resources: self.webmcp_discovered_resources.clone(),
+            state_summary: self.last_webmcp_state_summary.clone(),
+            manifest_version: Some(FAMAP_MANIFEST_SCHEMA_VERSION),
+        };
+        let Ok(fp) = serde_json::to_string(&payload) else {
+            return;
+        };
+        if self.last_capabilities_sync_fingerprint.as_deref() == Some(fp.as_str()) {
+            return;
+        }
+        self.last_capabilities_sync_fingerprint = Some(fp);
+        // Coalesce any still-queued CapabilitiesSynced for the same app so bursts never spam WS.
+        self.pending_actions.retain(|act| {
+            !matches!(
+                act,
+                BotWebViewPendingAction::CapabilitiesSynced(prev)
+                    if prev.bot_username.eq_ignore_ascii_case(clean_bot)
+                        && prev.short_name.eq_ignore_ascii_case(&short_name)
+            )
+        });
+        self.pending_actions
+            .push_back(BotWebViewPendingAction::CapabilitiesSynced(payload));
+    }
+
+    /// Enqueues or immediately executes a server or local WebMCP command against this Mini App WebView.
     pub fn dispatch_webmcp_command(&mut self, cmd: MiniAppWebMcpCommand) {
         if cmd.operation == "request_takeover" {
             self.control_mode = MiniAppControlMode::WaitingForTakeover;
@@ -1760,73 +1946,77 @@ impl BotAttachWebView {
             self.set_native_webview_allow_focus(false);
         }
         self.control_mode = MiniAppControlMode::AiControlling;
-        self.active_webmcp_tool = cmd.tool_name.clone();
+        self.active_webmcp_tool = cmd
+            .tool_name
+            .clone()
+            .or_else(|| (cmd.operation == "read_resource").then(|| cmd.resource_uri.clone()).flatten());
+        let app_title_opt = (!self.ui_schema.title.trim().is_empty())
+            .then_some(self.ui_schema.title.as_str());
         self.control_status_text = cmd
             .status_message
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| {
-                cmd.tool_name
-                    .as_deref()
-                    .map(|t| format!("正在调用 {t}"))
-                    .unwrap_or_else(|| "AI 正在读取小程序状态".to_string())
+                if cmd.operation == "read_resource" {
+                    cmd.resource_uri
+                        .as_deref()
+                        .map(|u| format!("正在读取资源 {u}"))
+                        .unwrap_or_else(|| "AI 正在读取小程序资源".to_string())
+                } else {
+                    cmd.tool_name
+                        .as_deref()
+                        .map(|t| {
+                            format!(
+                                "正在调用 {}",
+                                format_miniapp_tool_display_label(t, app_title_opt)
+                            )
+                        })
+                        .unwrap_or_else(|| "AI 正在读取小程序状态".to_string())
+                }
             });
         self.pending_webmcp_queue.push_back(cmd);
         self.flush_pending_webmcp_queue();
     }
 
-    /// Flushes queued WebMCP commands into the live `WKWebView` (or headless test fallback).
+    /// Flushes queued WebMCP commands into the live `WKWebView`, or returns an honest structured
+    /// `desktop_webview_unavailable` error when no embedded WebView exists on this platform.
     pub fn flush_pending_webmcp_queue(&mut self) {
         if self.pending_webmcp_queue.is_empty() {
             return;
         }
         #[cfg(target_os = "macos")]
-        let use_headless_fallback = MacOsWkWebView::is_headless_or_offline_test_env();
+        let webview_unavailable = MacOsWkWebView::is_headless_or_offline_test_env();
         #[cfg(not(target_os = "macos"))]
-        let use_headless_fallback = true;
+        let webview_unavailable = true;
 
-        if use_headless_fallback {
+        if webview_unavailable {
             while let Some(cmd) = self.pending_webmcp_queue.pop_front() {
-                let is_discover = cmd.operation == "discover";
-                let tools = if is_discover {
-                    vec![
-                        WebMcpToolDescriptor {
-                            name: "get_state".to_string(),
-                            description: "Read Mini App UI state".to_string(),
-                            input_schema: serde_json::json!({ "type": "object" }),
-                            read_only: true,
-                        },
-                        WebMcpToolDescriptor {
-                            name: "page_inspect".to_string(),
-                            description: "Inspect Mini App controls".to_string(),
-                            input_schema: serde_json::json!({ "type": "object" }),
-                            read_only: true,
-                        },
-                    ]
-                } else {
-                    Vec::new()
-                };
-                let summary = serde_json::json!({
-                    "title": self.ui_schema.title,
-                    "bot_username": self.bot_username,
-                    "short_name": self.current_short_name(),
-                    "control_mode": "ai_controlling",
-                });
-                self.last_webmcp_state_summary = Some(summary.clone());
+                self.active_webmcp_tool = None;
+                self.control_mode = MiniAppControlMode::Idle;
+                self.control_status_text = "当前平台无嵌入式 WebView".to_string();
                 self.pending_actions
                     .push_back(BotWebViewPendingAction::WebMcpResponseReady(
                         MiniAppWebMcpResponse {
                             request_id: cmd.request_id,
-                            ok: true,
+                            ok: false,
                             result: serde_json::json!({
-                                "headless_desktop": true,
+                                "unavailable": true,
+                                "reason": "desktop_webview_unavailable",
                                 "operation": cmd.operation,
                                 "tool_name": cmd.tool_name,
+                                "resource_uri": cmd.resource_uri,
                             }),
-                            error: None,
-                            tools,
-                            state_summary: Some(summary),
-                            control_mode: MiniAppControlMode::AiControlling,
+                            error: Some(
+                                "desktop_webview_unavailable: embedded WebView is not available on this platform; server_action fallback may be used"
+                                    .to_string(),
+                            ),
+                            tools: Vec::new(),
+                            resources: None,
+                            state_summary: self.last_webmcp_state_summary.clone(),
+                            control_mode: MiniAppControlMode::Idle,
+                            observed_origin: self.observed_origin.clone(),
+                            iframe_origin: self.iframe_origin.clone(),
+                            app_ready: self.webmcp_app_ready,
                         },
                     ));
             }
@@ -1842,17 +2032,7 @@ impl BotAttachWebView {
                 return;
             };
             while let Some(cmd) = self.pending_webmcp_queue.pop_front() {
-                let req_lit = serde_json::to_string(&cmd.request_id).unwrap_or_else(|_| "\"\"".to_string());
-                let op_lit = serde_json::to_string(&cmd.operation).unwrap_or_else(|_| "\"\"".to_string());
-                let tool_lit = cmd
-                    .tool_name
-                    .as_deref()
-                    .and_then(|t| serde_json::to_string(t).ok())
-                    .unwrap_or_else(|| "null".to_string());
-                let args_lit = serde_json::to_string(&cmd.arguments).unwrap_or_else(|_| "{}".to_string());
-                let js = format!(
-                    "(function(){{try{{if(window.__GPUI_WEBMCP__&&typeof window.__GPUI_WEBMCP__.invoke==='function'){{window.__GPUI_WEBMCP__.invoke({req_lit},{op_lit},{tool_lit},{args_lit});}}else if(window.TelegramWebviewProxy&&typeof window.TelegramWebviewProxy.postEvent==='function'){{window.TelegramWebviewProxy.postEvent('webmcp_response',JSON.stringify({{request_id:{req_lit},ok:false,result:{{}},error:'WebMCP runtime not ready on page',tools:[],control_mode:'ai_controlling'}}));}}}}catch(e){{try{{window.TelegramWebviewProxy&&window.TelegramWebviewProxy.postEvent('webmcp_response',JSON.stringify({{request_id:{req_lit},ok:false,result:{{}},error:String(e),tools:[],control_mode:'ai_controlling'}}));}}catch(_){{}}}}}})();"
-                );
+                let js = build_webmcp_invoke_js(&cmd);
                 wv.evaluate_js(&js);
             }
         }
@@ -1883,6 +2063,11 @@ impl BotAttachWebView {
         self.webmcp_ready_probe_sent = false;
         self.webmcp_discovered_tools.clear();
         self.snapshot_dirty = true;
+        self.webmcp_discovered_resources.clear();
+        self.observed_origin = None;
+        self.iframe_origin = None;
+        self.webmcp_app_ready = false;
+        self.last_capabilities_sync_fingerprint = None;
         #[cfg(target_os = "macos")]
         if self.macos_webview.is_some() {
             let resolved_url = self.resolved_webview_url();
@@ -2392,6 +2577,7 @@ impl BotAttachWebView {
                 self.webmcp_iframe_ready = true;
                 self.webmcp_ready_probe_sent = false;
                 self.snapshot_dirty = true;
+                self.apply_bridge_origin_and_ready(&parsed);
                 if let Some(tools_val) = parsed.get("tools") {
                     if let Ok(tools) =
                         serde_json::from_value::<Vec<WebMcpToolDescriptor>>(tools_val.clone())
@@ -2399,31 +2585,42 @@ impl BotAttachWebView {
                         self.webmcp_discovered_tools = tools;
                     }
                 }
+                if let Some(res_val) = parsed.get("resources") {
+                    if let Ok(resources) =
+                        serde_json::from_value::<Vec<MiniAppResourceSpec>>(res_val.clone())
+                    {
+                        self.webmcp_discovered_resources = resources;
+                    }
+                }
                 if let Some(summary) = parsed.get("state_summary").filter(|v| v.is_object()) {
                     self.last_webmcp_state_summary = Some(summary.clone());
                 }
                 self.request_page_text_snapshot();
-                let should_rediscover =
-                    self.webmcp_needs_rediscover || self.webmcp_discovered_tools.is_empty();
+                self.maybe_queue_capabilities_sync();
+
+                let tools_arrived = !self.webmcp_discovered_tools.is_empty();
+                let has_pending_discover = self
+                    .pending_webmcp_queue
+                    .iter()
+                    .any(|c| c.operation == "discover");
+                let should_rediscover = !tools_arrived
+                    && !has_pending_discover
+                    && (self.webmcp_needs_rediscover || !self.webmcp_app_ready);
                 self.webmcp_needs_rediscover = false;
-                if should_rediscover
-                    && self
-                        .pending_webmcp_queue
-                        .front()
-                        .is_none_or(|c| c.operation != "discover")
-                {
+                if should_rediscover {
                     #[cfg(target_os = "macos")]
                     if !MacOsWkWebView::is_headless_or_offline_test_env() {
                         if let Some(ref wv) = self.macos_webview {
                             self.webmcp_internal_seq = self.webmcp_internal_seq.wrapping_add(1);
                             let req_id =
                                 format!("__gpui_internal_discover_{}", self.webmcp_internal_seq);
-                            let req_lit = serde_json::to_string(&req_id)
-                                .unwrap_or_else(|_| "\"__gpui_internal_discover_0\"".to_string());
-                            let js = format!(
-                                "(function(){{try{{if(window.__GPUI_WEBMCP__&&typeof window.__GPUI_WEBMCP__.invoke==='function'){{window.__GPUI_WEBMCP__.invoke({req_lit},'discover',null,{{}});}}}}catch(_){{}}}})();"
-                            );
-                            wv.evaluate_js(&js);
+                            let discover_cmd = MiniAppWebMcpCommand {
+                                request_id: req_id,
+                                operation: "discover".to_string(),
+                                arguments: serde_json::json!({}),
+                                ..Default::default()
+                            };
+                            wv.evaluate_js(&build_webmcp_invoke_js(&discover_cmd));
                         }
                     }
                 }
@@ -2432,11 +2629,15 @@ impl BotAttachWebView {
             "__gpui_webmcp_page_unready" | "gpui_webmcp_unready" => {
                 self.webmcp_page_ready = false;
                 self.webmcp_iframe_ready = false;
+                self.webmcp_app_ready = false;
                 self.webmcp_discovered_tools.clear();
+                self.webmcp_discovered_resources.clear();
+                self.last_capabilities_sync_fingerprint = None;
                 self.webmcp_needs_rediscover = true;
                 self.webmcp_ready_probe_sent = false;
             }
             "gpui_webmcp_tools_changed" => {
+                self.apply_bridge_origin_and_ready(&parsed);
                 if let Some(tools_val) = parsed.get("tools") {
                     if let Ok(tools) =
                         serde_json::from_value::<Vec<WebMcpToolDescriptor>>(tools_val.clone())
@@ -2444,17 +2645,34 @@ impl BotAttachWebView {
                         self.webmcp_discovered_tools = tools;
                     }
                 }
+                if let Some(res_val) = parsed.get("resources") {
+                    if let Ok(resources) =
+                        serde_json::from_value::<Vec<MiniAppResourceSpec>>(res_val.clone())
+                    {
+                        self.webmcp_discovered_resources = resources;
+                    }
+                }
+                if let Some(summary) = parsed.get("state_summary").filter(|v| v.is_object()) {
+                    self.last_webmcp_state_summary = Some(summary.clone());
+                }
                 self.webmcp_page_ready = true;
                 self.webmcp_iframe_ready = true;
+                self.maybe_queue_capabilities_sync();
                 self.flush_pending_webmcp_queue();
             }
-            "webmcp_state_update" => {
-                let summary = parsed.get("state_summary").cloned().unwrap_or(parsed);
+            "webmcp_state_update" | "gpui_webmcp_state_update" => {
+                self.apply_bridge_origin_and_ready(&parsed);
+                let summary = parsed
+                    .get("state_summary")
+                    .or_else(|| parsed.get("payload"))
+                    .cloned()
+                    .unwrap_or(parsed);
                 if summary.is_object() {
                     self.last_webmcp_state_summary = Some(summary);
                 } else if let Some(s) = summary.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     self.last_webmcp_state_summary = Some(serde_json::json!({ "status_text": s }));
                 }
+                self.maybe_queue_capabilities_sync();
             }
             "web_app_cloud_storage_set" => {
                 if let Some(key) = parsed
@@ -2493,19 +2711,56 @@ impl BotAttachWebView {
                 }
             }
             "webmcp_response" => {
-                if let Ok(resp) = serde_json::from_str::<MiniAppWebMcpResponse>(event_data) {
+                if let Ok(mut resp) = serde_json::from_str::<MiniAppWebMcpResponse>(event_data) {
                     if !resp.tools.is_empty() {
                         self.webmcp_discovered_tools = resp.tools.clone();
+                    }
+                    if let Some(ref resources) = resp.resources {
+                        if !resources.is_empty() {
+                            self.webmcp_discovered_resources = resources.clone();
+                        }
+                    }
+                    if let Some(orig) = resp
+                        .observed_origin
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.observed_origin = Some(orig.to_string());
+                    }
+                    if let Some(iorig) = resp
+                        .iframe_origin
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.iframe_origin = Some(iorig.to_string());
+                    }
+                    if resp.app_ready {
+                        self.webmcp_app_ready = true;
+                    }
+                    if resp.observed_origin.is_none() {
+                        resp.observed_origin = self.observed_origin.clone();
+                    }
+                    if resp.iframe_origin.is_none() {
+                        resp.iframe_origin = self.iframe_origin.clone();
+                    }
+                    if resp.resources.is_none() && !self.webmcp_discovered_resources.is_empty() {
+                        resp.resources = Some(self.webmcp_discovered_resources.clone());
+                    }
+                    if !resp.app_ready {
+                        resp.app_ready = self.webmcp_app_ready;
                     }
                     if let Some(ref summary) = resp.state_summary {
                         self.last_webmcp_state_summary = Some(summary.clone());
                     }
+                    self.maybe_queue_capabilities_sync();
                     if resp.request_id.starts_with("__gpui_internal_discover_") {
                         return;
                     }
                     self.active_webmcp_tool = None;
                     if resp.ok {
-                        self.control_status_text = "AI 操作已完成，等待下一步指令".to_string();
+                        self.control_status_text = "已完成 · 可展开查看".to_string();
                     } else if let Some(ref err) = resp.error {
                         self.control_status_text = format!("操作提示: {err}");
                     }
@@ -2570,5 +2825,194 @@ fn percent_encode_component(input: &str) -> String {
 impl Default for BotAttachWebView {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_projected_miniapp_tool_label_formatting() {
+        assert_eq!(
+            format_miniapp_tool_display_label(
+                "miniapp__fabushi__fabushi_send_dharma",
+                Some("全球法布施")
+            ),
+            "全球法布施 · fabushi_send_dharma"
+        );
+        assert_eq!(
+            format_miniapp_tool_display_label("miniapp__fabushi__fabushi_send_dharma", None),
+            "fabushi · fabushi_send_dharma"
+        );
+        assert_eq!(
+            format_miniapp_tool_display_label("fabushi_get_status", Some("全球法布施")),
+            "fabushi_get_status"
+        );
+        assert_eq!(
+            extract_projected_miniapp_short_name("miniapp__coffee__order_drink"),
+            Some("coffee")
+        );
+        assert_eq!(extract_projected_miniapp_short_name("web_search"), None);
+    }
+
+    #[test]
+    fn test_build_webmcp_invoke_js_supports_read_resource() {
+        let cmd = MiniAppWebMcpCommand {
+            request_id: "req_res_1".to_string(),
+            bot_username: "fabushi_bot".to_string(),
+            short_name: "fabushi".to_string(),
+            operation: "read_resource".to_string(),
+            resource_uri: Some("miniapp://fabushi/sutras".to_string()),
+            arguments: serde_json::json!({}),
+            ..Default::default()
+        };
+        let js = build_webmcp_invoke_js(&cmd);
+        assert!(js.contains("window.__GPUI_WEBMCP__.invoke"));
+        assert!(js.contains("\"read_resource\""));
+        assert!(js.contains("miniapp://fabushi/sutras"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn test_non_macos_webmcp_returns_honest_desktop_webview_unavailable() {
+        let mut wv = BotAttachWebView::new();
+        wv.bot_username = "fabushi_bot".to_string();
+        wv.launching_short_name = "fabushi".to_string();
+
+        wv.dispatch_webmcp_command(MiniAppWebMcpCommand {
+            request_id: "req_unavail_1".to_string(),
+            bot_username: "fabushi_bot".to_string(),
+            short_name: "fabushi".to_string(),
+            operation: "discover".to_string(),
+            arguments: serde_json::json!({}),
+            ..Default::default()
+        });
+
+        let actions = wv.take_pending_actions();
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            BotWebViewPendingAction::WebMcpResponseReady(resp) => {
+                assert_eq!(resp.request_id, "req_unavail_1");
+                assert!(!resp.ok, "must NOT fake success when embedded WebView is absent");
+                assert!(
+                    resp.tools.is_empty(),
+                    "must NOT synthesize fake stub tools on unavailable WebView"
+                );
+                assert!(resp
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("desktop_webview_unavailable")));
+                assert_eq!(resp.result["unavailable"], serde_json::json!(true));
+                assert!(resp.result.get("headless_desktop").is_none());
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_bridge_events_parse_famap_fields_and_deduplicate_capabilities_sync() {
+        let mut wv = BotAttachWebView::new();
+        wv.bot_username = "fabushi_bot".to_string();
+        wv.launching_short_name = "fabushi".to_string();
+
+        let ready_payload = serde_json::json!({
+            "observed_origin": "https://connect.ombhrum.com",
+            "iframe_origin": "https://fabushi.app",
+            "app_ready": true,
+            "tools": [
+                {
+                    "name": "fabushi_send_dharma",
+                    "description": "Send dharma sutra",
+                    "input_schema": { "type": "object" },
+                    "read_only": false
+                }
+            ],
+            "resources": [
+                {
+                    "uri": "miniapp://fabushi/sutras",
+                    "name": "Sutras",
+                    "description": "8 canonical sutras",
+                    "mime_type": "application/json",
+                    "read_only": true
+                }
+            ],
+            "state_summary": { "active_tab": "home", "is_transferring": false }
+        })
+        .to_string();
+
+        wv.handle_bridge_event("gpui_webmcp_ready", &ready_payload);
+        assert!(wv.webmcp_app_ready);
+        assert_eq!(
+            wv.observed_origin.as_deref(),
+            Some("https://connect.ombhrum.com")
+        );
+        assert_eq!(wv.iframe_origin.as_deref(), Some("https://fabushi.app"));
+        assert_eq!(wv.webmcp_discovered_tools.len(), 1);
+        assert_eq!(wv.webmcp_discovered_resources.len(), 1);
+
+        let first_actions = wv.take_pending_actions();
+        assert_eq!(first_actions.len(), 1);
+        match &first_actions[0] {
+            BotWebViewPendingAction::CapabilitiesSynced(sync) => {
+                assert_eq!(sync.bot_username, "fabushi_bot");
+                assert_eq!(sync.short_name, "fabushi");
+                assert_eq!(
+                    sync.observed_origin.as_deref(),
+                    Some("https://connect.ombhrum.com")
+                );
+                assert_eq!(sync.iframe_origin.as_deref(), Some("https://fabushi.app"));
+                assert_eq!(sync.tools.len(), 1);
+                assert_eq!(sync.resources.len(), 1);
+            }
+            other => panic!("expected CapabilitiesSynced, got {other:?}"),
+        }
+
+        // Identical ready event must be deduplicated (zero duplicate WS frames).
+        wv.handle_bridge_event("gpui_webmcp_ready", &ready_payload);
+        assert!(wv.take_pending_actions().is_empty());
+
+        // Distinct state update emits a fresh CapabilitiesSynced.
+        wv.handle_bridge_event(
+            "gpui_webmcp_state_update",
+            &serde_json::json!({
+                "observed_origin": "https://connect.ombhrum.com",
+                "payload": { "active_tab": "home", "is_transferring": true }
+            })
+            .to_string(),
+        );
+        let state_actions = wv.take_pending_actions();
+        assert_eq!(state_actions.len(), 1);
+        assert!(matches!(
+            state_actions[0],
+            BotWebViewPendingAction::CapabilitiesSynced(_)
+        ));
+
+        // webmcp_response inherits cached origin/resources/app_ready when omitted on wire.
+        wv.handle_bridge_event(
+            "webmcp_response",
+            &serde_json::json!({
+                "request_id": "req_42",
+                "ok": true,
+                "result": { "dispatched": true },
+                "tools": []
+            })
+            .to_string(),
+        );
+        let resp_actions = wv.take_pending_actions();
+        let resp = resp_actions
+            .iter()
+            .find_map(|a| match a {
+                BotWebViewPendingAction::WebMcpResponseReady(r) => Some(r),
+                _ => None,
+            })
+            .expect("WebMcpResponseReady");
+        assert_eq!(
+            resp.observed_origin.as_deref(),
+            Some("https://connect.ombhrum.com")
+        );
+        assert_eq!(resp.iframe_origin.as_deref(), Some("https://fabushi.app"));
+        assert!(resp.app_ready);
+        assert_eq!(resp.resources.as_ref().map(Vec::len), Some(1));
     }
 }

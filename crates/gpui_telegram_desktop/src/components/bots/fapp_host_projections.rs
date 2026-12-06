@@ -399,6 +399,7 @@ impl DesktopFappHost {
                     header_color: None,
                     background_color: None,
                     direct_chat_id: None,
+                    ..Default::default()
                 }
             })
             .collect()

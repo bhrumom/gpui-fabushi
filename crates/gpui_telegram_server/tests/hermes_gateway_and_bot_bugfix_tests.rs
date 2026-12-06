@@ -1050,6 +1050,12 @@ async fn test_webmcp_call_tool_failure_surfaces_registered_tools_and_webview_ope
         .expect("companion chat");
 
     let uid_str = uid.to_string();
+    if let Ok(mut sec) = state.fabushi_core().security().write() {
+        sec.approvals.set_session_mode(
+            "sess_webmcp_err".to_string(),
+            gpui_telegram_agent::hermes::security::ApprovalMode::Yolo,
+        );
+    }
     let mut ctx = state.fabushi_core().build_tool_context_with_user(
         "sess_webmcp_err",
         Some(chat_rec.0),
@@ -1111,23 +1117,14 @@ async fn test_webmcp_call_tool_failure_surfaces_registered_tools_and_webview_ope
                         result: json!({}),
                         error: Some("未注册的 WebMCP 工具: fabushi_send_dharma".to_string()),
                         tools: vec![
-                            WebMcpToolDescriptor {
-                                name: "get_state".to_string(),
-                                description: "state".to_string(),
-                                input_schema: json!({}),
-                                read_only: true,
-                            },
-                            WebMcpToolDescriptor {
-                                name: "page_inspect".to_string(),
-                                description: "inspect".to_string(),
-                                input_schema: json!({}),
-                                read_only: true,
-                            },
+                            WebMcpToolDescriptor::basic("get_state", "state", json!({}), true),
+                            WebMcpToolDescriptor::basic("page_inspect", "inspect", json!({}), true),
                         ],
                         state_summary: Some(json!({
                             "boot_error": "HTTP 404 (/api/v1/fabushi-miniapp/app.wasm)"
                         })),
                         control_mode: MiniAppControlMode::AiControlling,
+                        ..Default::default()
                     }
                 } else {
                     MiniAppWebMcpResponse {
@@ -1138,6 +1135,7 @@ async fn test_webmcp_call_tool_failure_surfaces_registered_tools_and_webview_ope
                         tools: Vec::new(),
                         state_summary: None,
                         control_mode: MiniAppControlMode::AiControlling,
+                        ..Default::default()
                     }
                 };
                 state_bg

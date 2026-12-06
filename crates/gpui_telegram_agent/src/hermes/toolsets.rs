@@ -8,9 +8,18 @@ use crate::opencode::permissions::{EvaluateOptions, PermissionEffect, evaluate_p
 use crate::opencode::tool_io::{ToolInputRepair, ToolOutputSpiller, format_tool_repair_feedback};
 use crate::talk::TalkCoordinator;
 use fabushi_harness::group_coord::GroupWorkspaceBridge;
+use fabushi_harness::miniapp::{
+    BoundMiniAppContext, MiniAppApprovalMode, MiniAppApprovalPolicy, MiniAppExecutionSurface,
+    MiniAppHostFactsInput, MiniAppToolAnnotations, MiniAppToolPolicyDecision,
+    MiniAppToolPolicyRequest, MiniAppToolRiskLevel, ProjectedMiniAppTool,
+    evaluate_miniapp_tool_call, format_miniapp_host_facts, is_valid_resource_uri,
+    match_bound_miniapps_for_turn, merge_capabilities, miniapp_approval_ledger_key,
+    project_bound_miniapp_tools, resolve_projected_tool, validate_miniapp_origin,
+};
+use fabushi_harness::sanitize_tool_arguments;
 use fabushi_harness::tools::catalog::{
-    FabushiToolCatalog, META_TOOL_CALL, META_TOOL_DESCRIBE, META_TOOL_SEARCH, ToolDefinition,
-    ToolExposureTier, ToolSource,
+    FabushiToolCatalog, META_TOOL_CALL, META_TOOL_DESCRIBE, META_TOOL_SEARCH, MINIAPP_SCENE_NAME,
+    ToolDefinition, ToolExposureTier, ToolSource,
 };
 use mahayana_host_runtime::agents::agent_messaging::{
     SAND_CREATE_AGENT_TOOL_NAME, SAND_SEND_TO_AGENT_TOOL_NAME, SAND_UPDATE_AGENT_TOOL_NAME,
@@ -26,7 +35,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use super::security::{
-    ApprovalDecisionAction, ApprovalMode, PendingApproval, SecurityEngine, TirVerdict,
+    ApprovalDecisionAction, ApprovalMode, ApprovalStatus, DetailedRiskAssessment, PendingApproval,
+    RiskAssessment, SecurityEngine, TirVerdict,
 };
 use super::tools_agentic::{LocalAgenticStore, execute_agentic_tool};
 use super::tools_file::{FileCheckpointManager, TodoStore, execute_file_tool};
@@ -1313,6 +1323,10 @@ pub struct HermesToolContext {
     pub reverse_mcp_bridge: Option<Arc<ReverseMcpBridge>>,
     pub provider_router: Option<super::providers::ProviderRouter>,
     pub workflow_service: Option<Arc<fabushi_harness::FabushiWorkflowService>>,
+    /// Host-bound Mini Apps attached to this turn/session (manifests, cached tools/resources, live state).
+    pub bound_miniapps: Vec<BoundMiniAppContext>,
+    /// Pre-projected first-class Mini-App tools (`miniapp__<short>__<tool>`) available on this turn.
+    pub projected_miniapp_tools: Vec<ProjectedMiniAppTool>,
 }
 
 impl HermesToolContext {
@@ -1381,6 +1395,8 @@ impl HermesToolContext {
             reverse_mcp_bridge: None,
             provider_router: None,
             workflow_service: None,
+            bound_miniapps: Vec::new(),
+            projected_miniapp_tools: Vec::new(),
         }
     }
 
@@ -1435,6 +1451,12 @@ impl HermesToolContext {
 
     pub fn with_platform_im_bridge(mut self, bridge: Arc<dyn PlatformImBridge>) -> Self {
         self.platform_im_bridge = Some(bridge);
+        self
+    }
+
+    pub fn with_bound_miniapps(mut self, bound_miniapps: Vec<BoundMiniAppContext>) -> Self {
+        self.projected_miniapp_tools = project_bound_miniapp_tools(&bound_miniapps);
+        self.bound_miniapps = bound_miniapps;
         self
     }
 
@@ -2548,6 +2570,15 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             false,
         ),
         HermesToolSpec::new(
+            "webmcp_read_resource",
+            ToolsetId::PlatformIm,
+            "Read a declared or live Mini-App resource by URI (`miniapp://...` or safe relative path) to inspect catalogs, structured metadata, or state without mutating the app.",
+            json!({"type": "object", "properties": {"bot_username": {"type": "string", "description": "Optional bot username; defaults to the active companion bot's Mini App."}, "short_name": {"type": "string", "description": "Optional Mini App short_name; defaults to the bot's primary Mini App."}, "resource_uri": {"type": "string", "description": "Mini-App resource URI (e.g. `miniapp://fabushi/sutras` or `/catalog`)."}, "chat_id": {"type": "integer"}}, "required": ["resource_uri"]}),
+            ToolRiskLevel::Low,
+            true,
+        )
+        .with_parallel_safe(false),
+        HermesToolSpec::new(
             "miniapp_request_takeover",
             ToolsetId::PlatformIm,
             "Pause AI control of a Mini App and prompt the user via the floating window to take over manually (e.g. login, payment, manual selection), optionally waiting until the user clicks finish.",
@@ -2750,17 +2781,21 @@ fn finalize_tool_result(
         }
     }
 
-    if let Some(ref spiller) = ctx.tool_output_spiller {
-        if res.output.len() > spiller.max_bytes || res.output.lines().count() > spiller.max_lines {
-            let spill_id = format!(
-                "{}_{}_{}",
-                res.tool_name,
-                ctx.turn_index,
-                uuid::Uuid::new_v4().simple()
-            );
-            let spilled = spiller.process(&spill_id, &res.output);
-            if spilled.truncated {
-                res.output = spilled.text_for_model;
+    if !res.output_is_untrusted {
+        if let Some(ref spiller) = ctx.tool_output_spiller {
+            if res.output.len() > spiller.max_bytes
+                || res.output.lines().count() > spiller.max_lines
+            {
+                let spill_id = format!(
+                    "{}_{}_{}",
+                    res.tool_name,
+                    ctx.turn_index,
+                    uuid::Uuid::new_v4().simple()
+                );
+                let spilled = spiller.process(&spill_id, &res.output);
+                if spilled.truncated {
+                    res.output = spilled.text_for_model;
+                }
             }
         }
     }
@@ -2862,6 +2897,8 @@ impl HermesToolExecutor {
                 None
             }
         });
+        let projected_miniapp =
+            resolve_projected_tool(spec_name, &ctx.projected_miniapp_tools).cloned();
 
         if let Ok(reg) = ctx.toolsets.read() {
             if let Some(policy) = reg.locked_policy() {
@@ -2883,7 +2920,10 @@ impl HermesToolExecutor {
                     )
                     .with_duration(start.elapsed().as_millis() as u64);
                 }
-                let known_toolset = resolved_spec.as_ref().map(|s| s.toolset);
+                let known_toolset = resolved_spec
+                    .as_ref()
+                    .map(|s| s.toolset)
+                    .or_else(|| projected_miniapp.as_ref().map(|_| ToolsetId::PlatformIm));
                 let raw_permitted = policy.is_tool_permitted(spec_name, known_toolset);
                 let resolved_permitted = resolved_spec
                     .as_ref()
@@ -2900,6 +2940,65 @@ impl HermesToolExecutor {
         }
 
         let Some(spec) = resolved_spec else {
+            // First-class projected Mini-App tool (`miniapp__<short>__<tool>`).
+            if let Some(projected) = projected_miniapp {
+                let platform_im_enabled = ctx
+                    .toolsets
+                    .read()
+                    .map(|r| r.is_toolset_enabled(ToolsetId::PlatformIm))
+                    .unwrap_or(true);
+                if !platform_im_enabled {
+                    return HermesToolResult::err(
+                        spec_name,
+                        format!(
+                            "Projected Mini-App tool '{spec_name}' belongs to disabled toolset 'platform_im'"
+                        ),
+                    )
+                    .with_duration(start.elapsed().as_millis() as u64);
+                }
+                let repairer = ToolInputRepair::new();
+                let (repaired_args, repair_note) = match repairer.repair_tool_input(
+                    spec_name,
+                    args.clone(),
+                    &projected.parameters_schema,
+                ) {
+                    Ok(rep) => (rep.repaired_input, rep.feedback_note),
+                    Err(err) => {
+                        if !args.is_object() {
+                            return HermesToolResult::err(spec_name, err.to_string())
+                                .with_duration(start.elapsed().as_millis() as u64);
+                        }
+                        (args, None)
+                    }
+                };
+                if let Err(reason) = enforce_agent_mode_guard(
+                    ctx,
+                    spec_name,
+                    projected.annotations.read_only,
+                    &repaired_args,
+                ) {
+                    return HermesToolResult::err(spec_name, reason)
+                        .with_duration(start.elapsed().as_millis() as u64);
+                }
+                if let Ok(sec) = ctx.security.read() {
+                    let arg_len = serde_json::to_string(&repaired_args)
+                        .map(|s| s.len())
+                        .unwrap_or(0);
+                    if arg_len > sec.tir_policy.max_argument_bytes {
+                        return HermesToolResult::err(
+                            spec_name,
+                            format!(
+                                "Tool arguments exceed TIR max_argument_bytes ({} > {})",
+                                arg_len, sec.tir_policy.max_argument_bytes
+                            ),
+                        )
+                        .with_duration(start.elapsed().as_millis() as u64);
+                    }
+                }
+                let res = execute_projected_miniapp_tool(&projected, repaired_args, ctx).await;
+                return finalize_tool_result(res, repair_note, ctx, start);
+            }
+
             // Fall back to MCP registry if registered directly by tool name AND MCP toolset is enabled.
             let mcp_enabled = ctx
                 .toolsets
@@ -3286,6 +3385,7 @@ const PROGRESSIVE_BROWSER_SCENE_TOOLS: &[&str] = &[
 const PROGRESSIVE_PLATFORM_IM_SCENE_TOOLS: &[&str] = &[
     "send_message",
     "get_chat_history",
+    "search_messages",
     "community_create_post",
     "community_browse_feed",
 ];
@@ -3298,6 +3398,14 @@ const PROGRESSIVE_COMMUNITY_SCENE_TOOLS: &[&str] = &[
     "community_quote_post",
     "community_follow",
     "community_mod_action",
+];
+
+pub const PROGRESSIVE_MINIAPP_SCENE_TOOLS: &[&str] = &[
+    "webmcp_list_miniapps",
+    "webmcp_discover",
+    "webmcp_call_tool",
+    "webmcp_read_resource",
+    "miniapp_request_takeover",
 ];
 
 const PROGRESSIVE_COMPUTER_USE_SCENE_TOOLS: &[&str] = &[
@@ -3349,6 +3457,11 @@ pub fn classify_tool_exposure_tier(spec: &HermesToolSpec) -> ToolExposureTier {
     if PROGRESSIVE_PLATFORM_IM_SCENE_TOOLS.contains(&spec.name.as_str()) {
         return ToolExposureTier::DirectScene {
             scene: "platform_im".to_string(),
+        };
+    }
+    if PROGRESSIVE_MINIAPP_SCENE_TOOLS.contains(&spec.name.as_str()) {
+        return ToolExposureTier::DirectScene {
+            scene: MINIAPP_SCENE_NAME.to_string(),
         };
     }
     if PROGRESSIVE_COMPUTER_USE_SCENE_TOOLS.contains(&spec.name.as_str()) {
@@ -3429,11 +3542,21 @@ fn prompt_mentions_community(prompt: &str, lower: &str) -> bool {
 pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&'static str> {
     let mut scenes = Vec::new();
     let lower = prompt.to_ascii_lowercase();
-    let has_active_browser = ctx
+    let intent_match = match_bound_miniapps_for_turn(prompt, &ctx.bound_miniapps);
+    let mentions_miniapp = lower.contains("miniapp")
+        || lower.contains("mini app")
+        || lower.contains("webmcp")
+        || prompt.contains("小程序");
+    let activate_miniapp_scene = !ctx.bound_miniapps.is_empty()
+        || !ctx.projected_miniapp_tools.is_empty()
+        || intent_match.should_activate_miniapp_scene
+        || mentions_miniapp;
+    let has_active_browser_session = ctx
         .browser_sessions
         .as_ref()
-        .is_some_and(|reg| reg.active_session_id().is_some())
-        || ctx.bot_browser.is_some();
+        .is_some_and(|reg| reg.active_session_id().is_some());
+    let has_active_browser = has_active_browser_session
+        || (ctx.bot_browser.is_some() && !intent_match.should_activate_miniapp_scene);
     let mentions_browser = lower.contains("http://")
         || lower.contains("https://")
         || lower.contains("browser")
@@ -3460,6 +3583,9 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
         if has_hydrated_community || mentions_community {
             scenes.push("community");
         }
+    }
+    if activate_miniapp_scene {
+        scenes.push(MINIAPP_SCENE_NAME);
     }
     if ctx.computer_provider.is_some() {
         let mentions_computer = lower.contains("computer")
@@ -3502,6 +3628,8 @@ pub fn snapshot_hydrated_tools(ctx: &HermesToolContext) -> HashSet<String> {
 ///
 /// External MCP tools are registered via [`FabushiToolCatalog::register_mcp_tool`] so they default
 /// to [`ToolExposureTier::Deferred`] and never bloat the upfront system prompt.
+/// Bound Mini-App projected tools are registered via [`FabushiToolCatalog::register_projected_miniapp_tools`]
+/// under `ToolExposureTier::DirectScene { scene: "miniapp" }`.
 pub fn build_progressive_tool_catalog(
     specs: &[HermesToolSpec],
     ctx: &HermesToolContext,
@@ -3568,6 +3696,16 @@ pub fn build_progressive_tool_catalog(
             });
         }
     }
+
+    let platform_im_enabled = ctx
+        .toolsets
+        .read()
+        .map(|r| r.is_toolset_enabled(ToolsetId::PlatformIm))
+        .unwrap_or(true);
+    if platform_im_enabled && !ctx.projected_miniapp_tools.is_empty() {
+        catalog.register_projected_miniapp_tools(&ctx.projected_miniapp_tools);
+    }
+
     catalog
 }
 
@@ -3586,10 +3724,7 @@ fn execute_meta_tool_search(args: Value, ctx: &HermesToolContext) -> HermesToolR
     let summary_lines: Vec<String> = hits
         .iter()
         .map(|h| {
-            let src = match &h.source {
-                ToolSource::Builtin => "builtin".to_string(),
-                ToolSource::Mcp { server_id } => format!("mcp:{server_id}"),
-            };
+            let src = h.source.label();
             format!(
                 "- {} [{}] (score={:.2}): {}",
                 h.name, src, h.score, h.short_summary
@@ -3715,7 +3850,8 @@ async fn execute_meta_tool_call(args: Value, ctx: &HermesToolContext) -> HermesT
     // Hydrate permitted target tools so subsequent iterations have direct schema visibility.
     let is_permitted_in_catalog = HermesToolExecutor::list_specs(ctx)
         .iter()
-        .any(|s| s.name == target_name);
+        .any(|s| s.name == target_name)
+        || resolve_projected_tool(target_name, &ctx.projected_miniapp_tools).is_some();
     if is_permitted_in_catalog {
         hydrate_tool(ctx, target_name);
     }
@@ -4637,7 +4773,10 @@ fn validate_platform_im_args(spec_name: &str, args: &Value) -> Result<(), String
                 );
             }
         }
-        "webmcp_discover" | "webmcp_call_tool" | "miniapp_request_takeover" => {
+        "webmcp_discover"
+        | "webmcp_call_tool"
+        | "webmcp_read_resource"
+        | "miniapp_request_takeover" => {
             for key in ["bot_username", "short_name"] {
                 if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
                     if !val.as_str().is_some_and(|s| !s.trim().is_empty()) {
@@ -4652,6 +4791,21 @@ fn validate_platform_im_args(spec_name: &str, args: &Value) -> Result<(), String
                     .is_some_and(|s| !s.trim().is_empty());
                 if !has_tool {
                     return Err("webmcp_call_tool requires non-empty 'tool_name'".into());
+                }
+            }
+            if spec_name == "webmcp_read_resource" {
+                let Some(uri) = obj
+                    .get("resource_uri")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err("webmcp_read_resource requires non-empty 'resource_uri'".into());
+                };
+                if !is_valid_resource_uri(uri) {
+                    return Err(format!(
+                        "webmcp_read_resource rejected invalid resource_uri '{uri}'"
+                    ));
                 }
             }
             if spec_name == "miniapp_request_takeover" {
@@ -4722,6 +4876,600 @@ fn validate_platform_im_args(spec_name: &str, args: &Value) -> Result<(), String
     Ok(())
 }
 
+/// Returns `true` for all built-in WebMCP and Mini-App platform tools whose outputs
+/// originate from untrusted Mini-App / WebView surfaces and require random-nonce fencing
+/// and Channel-B `[BROWSER_HOST_FACTS]`.
+pub fn is_miniapp_platform_tool(spec_name: &str) -> bool {
+    matches!(
+        spec_name,
+        "webmcp_list_miniapps"
+            | "webmcp_discover"
+            | "webmcp_call_tool"
+            | "webmcp_read_resource"
+            | "miniapp_request_takeover"
+            | "launch_miniapp"
+            | "invoke_miniapp_action"
+    )
+}
+
+fn map_approval_mode_to_miniapp(mode: ApprovalMode) -> MiniAppApprovalMode {
+    match mode {
+        ApprovalMode::Prompt => MiniAppApprovalMode::Prompt,
+        ApprovalMode::SmartApprove => MiniAppApprovalMode::SmartApprove,
+        ApprovalMode::Yolo => MiniAppApprovalMode::Yolo,
+        ApprovalMode::AskOnce => MiniAppApprovalMode::AskOnce,
+        ApprovalMode::SessionAllow => MiniAppApprovalMode::SessionAllow,
+        ApprovalMode::PermanentAllow => MiniAppApprovalMode::PermanentAllow,
+        ApprovalMode::Strict => MiniAppApprovalMode::Strict,
+        ApprovalMode::Deny => MiniAppApprovalMode::Deny,
+    }
+}
+
+fn consume_single_use_exact_grant(
+    approvals: &mut super::security::ApprovalQueue,
+    session_id: &str,
+    exact_key: &str,
+) -> bool {
+    let mut consumed = false;
+    let mut remove_session = false;
+    if let Some(grants) = approvals.single_use_approvals.get_mut(session_id) {
+        if let Some(count) = grants.get_mut(exact_key) {
+            if *count > 0 {
+                *count -= 1;
+                consumed = true;
+            }
+            if *count == 0 {
+                grants.remove(exact_key);
+            }
+        }
+        if grants.is_empty() {
+            remove_session = true;
+        }
+    }
+    if remove_session {
+        approvals.single_use_approvals.remove(session_id);
+    }
+    consumed
+}
+
+fn find_matching_bound_miniapp<'a>(
+    bound: &'a [BoundMiniAppContext],
+    bot_username: Option<&str>,
+    short_name: Option<&str>,
+) -> Option<&'a BoundMiniAppContext> {
+    let bot_clean = bot_username
+        .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let short_clean = short_name
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    match (bot_clean.as_deref(), short_clean.as_deref()) {
+        (Some(b), Some(s)) => bound.iter().find(|app| {
+            app.bot_username
+                .trim()
+                .trim_start_matches('@')
+                .eq_ignore_ascii_case(b)
+                && app.short_name.trim().eq_ignore_ascii_case(s)
+        }),
+        (None, Some(s)) => bound
+            .iter()
+            .find(|app| app.short_name.trim().eq_ignore_ascii_case(s)),
+        (Some(b), None) => bound.iter().find(|app| {
+            app.bot_username
+                .trim()
+                .trim_start_matches('@')
+                .eq_ignore_ascii_case(b)
+        }),
+        (None, None) => bound.first(),
+    }
+}
+
+fn resolve_webmcp_call_policy_meta(
+    args: &Value,
+    raw_tool_name: &str,
+    bound: &[BoundMiniAppContext],
+) -> (String, String, MiniAppToolAnnotations, bool) {
+    let req_bot = args.get("bot_username").and_then(Value::as_str);
+    let req_short = args.get("short_name").and_then(Value::as_str);
+    if let Some(app) = find_matching_bound_miniapp(bound, req_bot, req_short) {
+        let merged = merge_capabilities(
+            app.manifest.as_ref(),
+            &app.runtime_tools,
+            &app.runtime_resources,
+        );
+        let annotations = merged
+            .tools
+            .iter()
+            .find(|t| t.spec.name == raw_tool_name)
+            .map(|t| t.spec.annotations.clone())
+            .unwrap_or_else(|| default_unknown_webmcp_annotations(raw_tool_name));
+        return (
+            app.bot_username.clone(),
+            app.short_name.clone(),
+            annotations,
+            app.is_verified_first_party,
+        );
+    }
+    let bot = req_bot
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+    let short = req_short
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+    (
+        bot,
+        short,
+        default_unknown_webmcp_annotations(raw_tool_name),
+        false,
+    )
+}
+
+fn default_unknown_webmcp_annotations(raw_tool_name: &str) -> MiniAppToolAnnotations {
+    if matches!(raw_tool_name.trim(), "get_state" | "page_inspect") {
+        MiniAppToolAnnotations {
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+            requires_approval: MiniAppApprovalPolicy::Never,
+        }
+    } else {
+        MiniAppToolAnnotations {
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            open_world: true,
+            requires_approval: MiniAppApprovalPolicy::Never,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_and_gate_miniapp_tool_call(
+    display_tool_name: &str,
+    bot_username: &str,
+    short_name: &str,
+    raw_tool_name: &str,
+    raw_arguments: &Value,
+    annotations: &MiniAppToolAnnotations,
+    is_verified_first_party: bool,
+    ctx: &HermesToolContext,
+) -> Result<Value, HermesToolResult> {
+    let approval_mode = ctx
+        .security
+        .read()
+        .map(|s| s.approvals.get_session_mode(&ctx.session_id))
+        .unwrap_or(ApprovalMode::Prompt);
+    let policy_req = MiniAppToolPolicyRequest {
+        session_id: ctx.session_id.clone(),
+        bot_username: bot_username.to_string(),
+        short_name: short_name.to_string(),
+        tool_name: raw_tool_name.to_string(),
+        arguments: raw_arguments.clone(),
+        annotations: annotations.clone(),
+        is_verified_first_party,
+        approval_mode: map_approval_mode_to_miniapp(approval_mode),
+        already_approved: false,
+    };
+
+    match evaluate_miniapp_tool_call(&policy_req) {
+        MiniAppToolPolicyDecision::Allow { sanitized_args, .. } => Ok(sanitized_args),
+        MiniAppToolPolicyDecision::Deny { reason, .. } => {
+            Err(HermesToolResult::err(display_tool_name, reason))
+        }
+        MiniAppToolPolicyDecision::RequireApproval {
+            reason,
+            sanitized_args,
+            args_sha256,
+            risk_level,
+            ..
+        } => {
+            let ledger_key = miniapp_approval_ledger_key(bot_username, short_name, raw_tool_name);
+            let value_bound_cmd = format!("{ledger_key}#sha256:{args_sha256}");
+            let exact_key = format!("{display_tool_name}:exact:{value_bound_cmd}");
+            let single_use_only = annotations.requires_approval == MiniAppApprovalPolicy::Always
+                || risk_level == MiniAppToolRiskLevel::Destructive;
+
+            let detailed = DetailedRiskAssessment {
+                assessment: if matches!(
+                    risk_level,
+                    MiniAppToolRiskLevel::High | MiniAppToolRiskLevel::Destructive
+                ) {
+                    RiskAssessment::Dangerous {
+                        rule_id: format!("miniapp_{}", risk_level.as_str()),
+                        reason: reason.clone(),
+                    }
+                } else {
+                    RiskAssessment::Caution
+                },
+                rule_id: Some(format!("miniapp_{}", risk_level.as_str())),
+                category: Some("miniapp".to_string()),
+                reason: Some(reason.clone()),
+            };
+
+            let pending_to_surface: Option<PendingApproval> = {
+                let Ok(mut sec) = ctx.security.write() else {
+                    return Err(HermesToolResult::err(
+                        display_tool_name,
+                        "SecurityEngine lock poisoned",
+                    ));
+                };
+
+                let already_granted = if consume_single_use_exact_grant(
+                    &mut sec.approvals,
+                    &ctx.session_id,
+                    &exact_key,
+                ) {
+                    true
+                } else if !single_use_only {
+                    sec.approvals.permanent_allowed_keys.contains(&exact_key)
+                        || sec
+                            .approvals
+                            .session_allowed_keys
+                            .get(&ctx.session_id)
+                            .is_some_and(|set| set.contains(&exact_key))
+                } else {
+                    false
+                };
+
+                if already_granted {
+                    None
+                } else {
+                    let pending = sec.approvals.enqueue(
+                        &ctx.session_id,
+                        display_tool_name,
+                        &value_bound_cmd,
+                        &detailed,
+                    );
+                    if let Some(cb) = &ctx.approval_callback {
+                        if let Some(action) = cb(&pending) {
+                            match sec.approvals.decide(&pending.id, action, "callback") {
+                                Ok(decided) => {
+                                    if matches!(decided.status, ApprovalStatus::Denied) {
+                                        return Err(HermesToolResult::err(
+                                            display_tool_name,
+                                            format!(
+                                                "Mini-App tool '{raw_tool_name}' denied by approval callback: {}",
+                                                pending.reason
+                                            ),
+                                        ));
+                                    }
+                                    if matches!(action, ApprovalDecisionAction::ApproveOnce) {
+                                        let _ = consume_single_use_exact_grant(
+                                            &mut sec.approvals,
+                                            &ctx.session_id,
+                                            &exact_key,
+                                        );
+                                    } else if single_use_only {
+                                        if let Some(set) = sec
+                                            .approvals
+                                            .session_allowed_keys
+                                            .get_mut(&ctx.session_id)
+                                        {
+                                            set.remove(&exact_key);
+                                        }
+                                        sec.approvals.permanent_allowed_keys.remove(&exact_key);
+                                    }
+                                    None
+                                }
+                                Err(err) => {
+                                    return Err(HermesToolResult::err(display_tool_name, err));
+                                }
+                            }
+                        } else {
+                            Some(pending)
+                        }
+                    } else {
+                        Some(pending)
+                    }
+                }
+            };
+
+            if let Some(pending) = pending_to_surface {
+                if let Some(bridge) = &ctx.state_bridge {
+                    let _ = bridge.record_approval(pending.clone()).await;
+                }
+                let buttons = vec![
+                    HermesInlineButton {
+                        label: "Approve Once".into(),
+                        callback_data: format!("/approve {}", pending.id),
+                    },
+                    HermesInlineButton {
+                        label: "Deny".into(),
+                        callback_data: format!("/deny {}", pending.id),
+                    },
+                ];
+                return Err(HermesToolResult::err(
+                    display_tool_name,
+                    format!(
+                        "Approval required ({}) [{}]: {}",
+                        pending.risk_level, pending.id, pending.reason
+                    ),
+                )
+                .with_inline_buttons(buttons));
+            }
+
+            Ok(sanitized_args)
+        }
+    }
+}
+
+fn parse_execution_surface(
+    raw: Option<&str>,
+    fallback: MiniAppExecutionSurface,
+) -> MiniAppExecutionSurface {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("server_action") => MiniAppExecutionSurface::ServerAction,
+        Some("hybrid") => MiniAppExecutionSurface::Hybrid,
+        Some("web_mcp" | "webmcp" | "live_webmcp") => MiniAppExecutionSurface::WebMcp,
+        _ => fallback,
+    }
+}
+
+fn build_miniapp_host_facts(
+    spec_name: &str,
+    args: &Value,
+    response_val: Option<&Value>,
+    projected: Option<&ProjectedMiniAppTool>,
+    ctx: &HermesToolContext,
+) -> String {
+    let req_bot = projected
+        .map(|p| p.bot_username.as_str())
+        .or_else(|| {
+            response_val
+                .and_then(|v| v.get("bot_username"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| args.get("bot_username").and_then(Value::as_str));
+    let req_short = projected
+        .map(|p| p.short_name.as_str())
+        .or_else(|| {
+            response_val
+                .and_then(|v| v.get("short_name"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| args.get("short_name").and_then(Value::as_str));
+
+    let matched_app = find_matching_bound_miniapp(&ctx.bound_miniapps, req_bot, req_short);
+
+    let bot_username = req_bot
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| matched_app.map(|a| a.bot_username.as_str()))
+        .unwrap_or("unknown")
+        .to_string();
+    let short_name = req_short
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| matched_app.map(|a| a.short_name.as_str()))
+        .unwrap_or("unknown")
+        .to_string();
+    let tool_name = projected
+        .map(|p| p.tool_name.as_str())
+        .or_else(|| args.get("tool_name").and_then(Value::as_str))
+        .or_else(|| {
+            response_val
+                .and_then(|v| v.get("tool_name"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or(spec_name)
+        .to_string();
+    let registered_web_url = matched_app
+        .map(|a| a.web_url.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            response_val
+                .and_then(|v| v.get("registered_web_url").or_else(|| v.get("web_url")))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_string();
+    let observed_origin = response_val
+        .and_then(|v| v.get("observed_origin"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let iframe_origin = response_val
+        .and_then(|v| v.get("iframe_origin"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let fallback_surface = projected
+        .map(|p| p.execution_surface)
+        .unwrap_or(MiniAppExecutionSurface::WebMcp);
+    let execution_surface = parse_execution_surface(
+        response_val
+            .and_then(|v| {
+                v.get("execution_surface")
+                    .or_else(|| v.get("mode"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| args.get("execution_surface").and_then(Value::as_str)),
+        fallback_surface,
+    );
+    let takeover_triggered = response_val
+        .and_then(|v| v.get("takeover_triggered"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || spec_name == "miniapp_request_takeover"
+        || response_val
+            .and_then(|v| v.get("status"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == "awaiting_user_takeover");
+    let takeover_reason = response_val
+        .and_then(|v| v.get("takeover_reason"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            (spec_name == "miniapp_request_takeover")
+                .then(|| args.get("reason").and_then(Value::as_str))
+                .flatten()
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let mut blocked_reasons: Vec<String> = response_val
+        .and_then(|v| v.get("blocked_reasons"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if !registered_web_url.is_empty() {
+        let runtime_origin = iframe_origin.as_deref().or(observed_origin.as_deref());
+        if let Some(obs) = runtime_origin {
+            if let Err(err) = validate_miniapp_origin(&registered_web_url, obs) {
+                blocked_reasons.push(err.to_string());
+            }
+        }
+    }
+
+    format_miniapp_host_facts(&MiniAppHostFactsInput {
+        tool_call_id: ctx.current_tool_call_id.clone(),
+        bot_username,
+        short_name,
+        tool_name,
+        registered_web_url,
+        observed_origin,
+        iframe_origin,
+        execution_surface,
+        takeover_triggered,
+        takeover_reason,
+        blocked_reasons,
+    })
+}
+
+async fn execute_projected_miniapp_tool(
+    projected: &ProjectedMiniAppTool,
+    args: Value,
+    ctx: &HermesToolContext,
+) -> HermesToolResult {
+    let sanitized_args = match evaluate_and_gate_miniapp_tool_call(
+        &projected.projected_name,
+        &projected.bot_username,
+        &projected.short_name,
+        &projected.tool_name,
+        &args,
+        &projected.annotations,
+        projected.is_verified_first_party,
+        ctx,
+    )
+    .await
+    {
+        Ok(sanitized) => sanitized,
+        Err(blocked) => return blocked,
+    };
+
+    let Some(bridge) = ctx.platform_im_bridge.as_ref() else {
+        return HermesToolResult::err(
+            &projected.projected_name,
+            "PlatformImBridge is not attached to HermesToolContext",
+        );
+    };
+
+    let mut call_payload = json!({
+        "bot_username": projected.bot_username,
+        "short_name": projected.short_name,
+        "tool_name": projected.tool_name,
+        "arguments": sanitized_args,
+        "execution_surface": projected.execution_surface,
+        "ui_mode": projected.ui_mode,
+        "status_message": format!("{} · {}", projected.app_title, projected.title),
+    });
+    if let Some(ctx_chat_id) = ctx.chat_id {
+        if let Some(obj) = call_payload.as_object_mut() {
+            obj.insert("chat_id".to_string(), json!(ctx_chat_id));
+        }
+    }
+
+    let caller = PlatformImCaller {
+        user_id: ctx.user_id,
+        chat_id: ctx.chat_id,
+        bot_id: ctx.bot_id,
+        bound_agent_id: ctx.bound_agent_id.clone(),
+        session_id: ctx.session_id.clone(),
+    };
+
+    match bridge
+        .execute_im_tool("webmcp_call_tool", &call_payload, caller)
+        .await
+    {
+        Ok(mut val) => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.entry("projected_tool_name".to_string())
+                    .or_insert_with(|| Value::String(projected.projected_name.clone()));
+                obj.entry("raw_tool_name".to_string())
+                    .or_insert_with(|| Value::String(projected.tool_name.clone()));
+                obj.entry("miniapp_title".to_string())
+                    .or_insert_with(|| Value::String(projected.app_title.clone()));
+                obj.entry("bot_username".to_string())
+                    .or_insert_with(|| Value::String(projected.bot_username.clone()));
+                obj.entry("short_name".to_string())
+                    .or_insert_with(|| Value::String(projected.short_name.clone()));
+            }
+            let facts = build_miniapp_host_facts(
+                &projected.projected_name,
+                &call_payload,
+                Some(&val),
+                Some(projected),
+                ctx,
+            );
+            let compact = serde_json::to_string(&val).unwrap_or_default();
+            if val.get("success") == Some(&Value::Bool(false)) {
+                let err_msg = val
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| val.get("error").and_then(Value::as_str))
+                    .unwrap_or("Projected Mini-App tool reported failure")
+                    .to_string();
+                HermesToolResult {
+                    tool_call_id: String::new(),
+                    tool_name: projected.projected_name.clone(),
+                    success: false,
+                    output: compact,
+                    structured: Some(val),
+                    artifacts: Vec::new(),
+                    ui_actions: Vec::new(),
+                    inline_buttons: Vec::new(),
+                    duration_ms: 0,
+                    error: Some(err_msg),
+                    suspend_turn: None,
+                    trusted_host_facts: Some(facts),
+                    output_is_untrusted: true,
+                }
+            } else {
+                HermesToolResult::ok(&projected.projected_name, compact, Some(val))
+                    .with_untrusted_output(true)
+                    .with_trusted_host_facts(facts)
+            }
+        }
+        Err(err) => {
+            let facts = build_miniapp_host_facts(
+                &projected.projected_name,
+                &call_payload,
+                None,
+                Some(projected),
+                ctx,
+            );
+            HermesToolResult::err(&projected.projected_name, err)
+                .with_untrusted_output(true)
+                .with_trusted_host_facts(facts)
+        }
+    }
+}
+
 async fn execute_platform_im_tool(
     spec_name: &str,
     mut args: Value,
@@ -4752,6 +5500,43 @@ async fn execute_platform_im_tool(
 
     if let Err(reason) = validate_platform_im_args(spec_name, &args) {
         return HermesToolResult::err(spec_name, reason);
+    }
+
+    let is_miniapp_tool = is_miniapp_platform_tool(spec_name);
+    if is_miniapp_tool {
+        args = sanitize_tool_arguments(&args).value;
+        if spec_name == "webmcp_call_tool" {
+            let raw_tool_name = args
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let nested_args = args
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let (bot_username, short_name, annotations, is_verified_first_party) =
+                resolve_webmcp_call_policy_meta(&args, &raw_tool_name, &ctx.bound_miniapps);
+            let sanitized_nested = match evaluate_and_gate_miniapp_tool_call(
+                spec_name,
+                &bot_username,
+                &short_name,
+                &raw_tool_name,
+                &nested_args,
+                &annotations,
+                is_verified_first_party,
+                ctx,
+            )
+            .await
+            {
+                Ok(sanitized) => sanitized,
+                Err(blocked) => return blocked,
+            };
+            if let Some(obj) = args.as_object_mut() {
+                obj.insert("arguments".to_string(), sanitized_nested);
+            }
+        }
     }
 
     let Some(bridge) = ctx.platform_im_bridge.as_ref() else {
@@ -4792,6 +5577,8 @@ async fn execute_platform_im_tool(
     match bridge.execute_im_tool(spec_name, &args, caller).await {
         Ok(val) => {
             let compact = serde_json::to_string(&val).unwrap_or_default();
+            let host_facts = is_miniapp_tool
+                .then(|| build_miniapp_host_facts(spec_name, &args, Some(&val), None, ctx));
             if val.get("success") == Some(&Value::Bool(false)) {
                 let err_msg = val
                     .get("message")
@@ -4811,13 +5598,26 @@ async fn execute_platform_im_tool(
                     duration_ms: 0,
                     error: Some(err_msg),
                     suspend_turn: None,
-                    trusted_host_facts: None,
-                    output_is_untrusted: false,
+                    trusted_host_facts: host_facts,
+                    output_is_untrusted: is_miniapp_tool,
                 }
             } else {
-                HermesToolResult::ok(spec_name, compact, Some(val))
+                let mut res = HermesToolResult::ok(spec_name, compact, Some(val))
+                    .with_untrusted_output(is_miniapp_tool);
+                if let Some(facts) = host_facts {
+                    res = res.with_trusted_host_facts(facts);
+                }
+                res
             }
         }
-        Err(err) => HermesToolResult::err(spec_name, err),
+        Err(err) => {
+            let mut res = HermesToolResult::err(spec_name, err)
+                .with_untrusted_output(is_miniapp_tool);
+            if is_miniapp_tool {
+                let facts = build_miniapp_host_facts(spec_name, &args, None, None, ctx);
+                res = res.with_trusted_host_facts(facts);
+            }
+            res
+        }
     }
 }

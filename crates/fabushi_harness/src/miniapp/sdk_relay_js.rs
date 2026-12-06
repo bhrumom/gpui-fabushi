@@ -1,0 +1,297 @@
+//! Origin-locked external-iframe host wrapper relay script (`render_iframe_host_relay_js`)
+//! used by server `serve_miniapp_html` to mediate `gpui_webmcp_*` postMessage RPCs securely.
+
+use super::policy::extract_canonical_origin;
+
+/// Renders the origin-locked external-iframe host wrapper relay script for `serve_miniapp_html`.
+///
+/// When `expected_origin` parses to a valid HTTP(S) origin, every incoming `postMessage` from
+/// `#tg-app-frame` is strictly verified against `ev.origin === expectedOrigin` and every
+/// outbound `gpui_webmcp_invoke` / `gpui_webmcp_ping_ready` targets `expectedOrigin` instead
+/// of wildcard `'*'`.
+pub fn render_iframe_host_relay_js(expected_origin: &str) -> String {
+    let locked_origin = extract_canonical_origin(expected_origin).unwrap_or_default();
+    let expected_json = serde_json::to_string(&locked_origin)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace("</", "<\\/");
+    let target_origin = if locked_origin.is_empty() {
+        "*"
+    } else {
+        locked_origin.as_str()
+    };
+    let target_json = serde_json::to_string(target_origin)
+        .unwrap_or_else(|_| "\"*\"".to_string())
+        .replace("</", "<\\/");
+
+    format!(
+        r#"(function () {{
+  var frame = document.getElementById('tg-app-frame');
+  if (!frame) return;
+  var EXPECTED_ORIGIN = {expected_json};
+  var TARGET_ORIGIN = {target_json};
+  var baseFrameSrc = String(frame.getAttribute('src') || frame.src || '').split('#')[0];
+  function syncHashToFrame() {{
+    try {{
+      var rawHash = String(window.location.hash || '');
+      if (!rawHash || (rawHash.indexOf('tgWebAppData=') === -1 && rawHash.indexOf('init_data=') === -1)) return;
+      var hashBody = rawHash.charAt(0) === '#' ? rawHash.slice(1) : rawHash;
+      var curSrc = String(frame.getAttribute('src') || frame.src || '');
+      var nextSrc = baseFrameSrc + '#' + hashBody;
+      if (curSrc !== nextSrc) {{
+        frame.src = nextSrc;
+      }}
+    }} catch (_) {{}}
+  }}
+  syncHashToFrame();
+  window.addEventListener('hashchange', syncHashToFrame);
+
+  window.Telegram = window.Telegram || {{}};
+  var prevRecv = window.Telegram.WebView && typeof window.Telegram.WebView.receiveEvent === 'function'
+    ? window.Telegram.WebView.receiveEvent
+    : null;
+  window.Telegram.WebView = window.Telegram.WebView || {{}};
+  window.Telegram.WebView.receiveEvent = function(eventType, eventData) {{
+    if (prevRecv) {{ try {{ prevRecv(eventType, eventData); }} catch (_) {{}} }}
+    if (frame.contentWindow) {{
+      try {{
+        frame.contentWindow.postMessage({{ eventType: eventType, eventData: eventData, direction: 'host_to_app' }}, TARGET_ORIGIN);
+      }} catch (_) {{}}
+    }}
+  }};
+
+  var iframeReady = false;
+  var iframeAppReady = false;
+  var iframeUrl = String(frame.src || '');
+  var iframeOrigin = EXPECTED_ORIGIN || '';
+  var iframeTools = [];
+  var iframeResources = [];
+  var iframeStateSummary = null;
+  var pendingInvokes = [];
+  var pendingPromises = {{}};
+  var fallbackTimer = null;
+  var readyPingTimer = null;
+
+  function hostOrigin() {{
+    try {{ return String((window.location && window.location.origin) || ''); }} catch (_) {{ return ''; }}
+  }}
+  function postBridge(eventType, data) {{
+    try {{
+      if (window.TelegramWebviewProxy && typeof window.TelegramWebviewProxy.postEvent === 'function') {{
+        window.TelegramWebviewProxy.postEvent(String(eventType || ''), JSON.stringify(data == null ? {{}} : data));
+      }}
+    }} catch (_) {{}}
+  }}
+  function postToFrame(msg) {{
+    if (!frame.contentWindow) return false;
+    try {{ frame.contentWindow.postMessage(msg, TARGET_ORIGIN); return true; }} catch (_) {{ return false; }}
+  }}
+  function postToParent(msg) {{
+    try {{
+      if (window.parent && window.parent !== window && typeof window.parent.postMessage === 'function') {{
+        window.parent.postMessage(msg, '*');
+      }}
+    }} catch (_) {{}}
+  }}
+  function settlePending(reqId, payload) {{
+    var entry = pendingPromises[reqId];
+    if (!entry) return;
+    delete pendingPromises[reqId];
+    if (entry.timer) clearTimeout(entry.timer);
+    try {{ entry.resolve(payload); }} catch (_) {{}}
+  }}
+  function flushPendingInvokes() {{
+    if (!frame.contentWindow || !pendingInvokes.length) return;
+    var batch = pendingInvokes.splice(0, pendingInvokes.length);
+    for (var i = 0; i < batch.length; i++) postToFrame(batch[i]);
+  }}
+  function dispatchInvokeToFrame(msg) {{
+    if (!msg || typeof msg !== 'object') return;
+    if (iframeReady && postToFrame(msg)) return;
+    pendingInvokes.push(msg);
+    if (frame.contentWindow && !readyPingTimer) {{
+      readyPingTimer = setTimeout(function () {{
+        readyPingTimer = null;
+        if (!iframeReady && pendingInvokes.length && frame.contentWindow) {{
+          postToFrame({{ type: 'gpui_webmcp_ping_ready' }});
+          if (!fallbackTimer) {{
+            fallbackTimer = setTimeout(function () {{
+              fallbackTimer = null;
+              if (!iframeReady && pendingInvokes.length) flushPendingInvokes();
+            }}, 800);
+          }}
+        }}
+      }}, 40);
+    }}
+  }}
+  frame.addEventListener('load', function () {{
+    iframeUrl = String(frame.src || iframeUrl || '');
+    if (fallbackTimer) clearTimeout(fallbackTimer);
+    fallbackTimer = setTimeout(function () {{
+      if (!iframeReady && pendingInvokes.length) flushPendingInvokes();
+    }}, 1500);
+  }});
+
+  window.__GPUI_WEBMCP_HOST_WRAPPER__ = true;
+  var prevWebMcp = window.__GPUI_WEBMCP__ || {{}};
+  window.__GPUI_WEBMCP__ = {{
+    _version: 2,
+    _isHostWrapper: true,
+    _tools: prevWebMcp._tools || {{}},
+    discover: function () {{ return iframeTools.slice(); }},
+    listResources: function () {{ return iframeResources.slice(); }},
+    readState: function () {{
+      return iframeStateSummary || {{ kind: 'iframe_host', iframe_ready: iframeReady, url: iframeUrl }};
+    }},
+    checkReady: function () {{
+      if (iframeReady) {{
+        postBridge('__gpui_webmcp_page_ready', {{
+          url: iframeUrl, in_iframe: true, observed_origin: hostOrigin(),
+          iframe_origin: iframeOrigin || null, app_ready: iframeAppReady,
+          tools: iframeTools, resources: iframeResources, state_summary: iframeStateSummary
+        }});
+      }} else {{
+        postToFrame({{ type: 'gpui_webmcp_ping_ready' }});
+      }}
+      return iframeReady;
+    }},
+    invoke: function (requestId, operation, toolName, args) {{
+      var reqId = String(requestId || ('wmcp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)));
+      var op = String(operation || 'call_tool');
+      var safeArgs = (args && typeof args === 'object') ? args : {{}};
+      var msg = {{
+        type: 'gpui_webmcp_invoke',
+        request_id: reqId,
+        operation: op,
+        tool_name: toolName == null ? null : String(toolName),
+        resource_uri: safeArgs.resource_uri ? String(safeArgs.resource_uri) : (safeArgs.uri ? String(safeArgs.uri) : null),
+        arguments: safeArgs
+      }};
+      return new Promise(function (resolve) {{
+        var timer = setTimeout(function () {{
+          var timeoutPayload = {{
+            request_id: reqId, ok: false, result: {{}},
+            error: iframeReady
+              ? ('小程序内部工具调用超时: ' + String(toolName || op))
+              : ('小程序内嵌页面尚未就绪，无法执行工具: ' + String(toolName || op)),
+            tools: iframeTools.slice(), resources: iframeResources.slice(),
+            state_summary: iframeStateSummary || {{ kind: 'iframe_host', iframe_ready: iframeReady, url: iframeUrl }},
+            observed_origin: hostOrigin(), iframe_origin: iframeOrigin || null,
+            app_ready: iframeAppReady, control_mode: 'ai_controlling'
+          }};
+          settlePending(reqId, timeoutPayload);
+          postBridge('webmcp_response', timeoutPayload);
+        }}, 14000);
+        pendingPromises[reqId] = {{ resolve: resolve, timer: timer }};
+        dispatchInvokeToFrame(msg);
+      }});
+    }}
+  }};
+
+  window.addEventListener('message', function (ev) {{
+    var d = ev && ev.data;
+    if (typeof d === 'string') {{ try {{ d = JSON.parse(d); }} catch (_) {{ return; }} }}
+    if (!d || typeof d !== 'object') return;
+    if (frame.contentWindow && ev.source === frame.contentWindow) {{
+      if (EXPECTED_ORIGIN && ev.origin !== EXPECTED_ORIGIN) return;
+      if (ev.origin && ev.origin !== 'null') iframeOrigin = ev.origin;
+      if (d.type === 'telegram_web_app_event') {{
+        if (d.eventType === 'webmcp_response') {{
+          var legacyPayload = d.eventData;
+          if (typeof legacyPayload === 'string') {{ try {{ legacyPayload = JSON.parse(legacyPayload); }} catch (_) {{ legacyPayload = {{}}; }} }}
+          if (legacyPayload && typeof legacyPayload === 'object') {{
+            var lrid = String(legacyPayload.request_id || '');
+            if (Array.isArray(legacyPayload.tools) && legacyPayload.tools.length) iframeTools = legacyPayload.tools;
+            if (Array.isArray(legacyPayload.resources) && legacyPayload.resources.length) iframeResources = legacyPayload.resources;
+            if (legacyPayload.state_summary && typeof legacyPayload.state_summary === 'object') iframeStateSummary = legacyPayload.state_summary;
+            legacyPayload.observed_origin = hostOrigin();
+            legacyPayload.iframe_origin = iframeOrigin || null;
+            if (lrid) settlePending(lrid, legacyPayload);
+            postBridge('webmcp_response', legacyPayload);
+            postToParent(d);
+            return;
+          }}
+        }}
+        postBridge(d.eventType, d.eventData || {{}});
+        postToParent(d);
+      }} else if (d.type === 'gpui_webmcp_ready' || d.type === 'webmcp_ready') {{
+        iframeReady = true;
+        if (d.app_ready === true) iframeAppReady = true;
+        if (fallbackTimer) {{ clearTimeout(fallbackTimer); fallbackTimer = null; }}
+        if (readyPingTimer) {{ clearTimeout(readyPingTimer); readyPingTimer = null; }}
+        if (d.url) iframeUrl = String(d.url);
+        if (Array.isArray(d.tools)) iframeTools = d.tools;
+        if (Array.isArray(d.resources)) iframeResources = d.resources;
+        if (d.state_summary && typeof d.state_summary === 'object') iframeStateSummary = d.state_summary;
+        flushPendingInvokes();
+        postBridge('__gpui_webmcp_page_ready', {{
+          url: iframeUrl, in_iframe: true, observed_origin: hostOrigin(),
+          iframe_origin: iframeOrigin || null, app_ready: iframeAppReady,
+          tools: iframeTools, resources: iframeResources, state_summary: iframeStateSummary
+        }});
+        postToParent(d);
+      }} else if (d.type === 'gpui_webmcp_unready') {{
+        iframeReady = false; iframeAppReady = false; iframeTools = []; iframeResources = []; iframeStateSummary = null;
+        postBridge('__gpui_webmcp_page_unready', {{ url: String(d.url || iframeUrl || ''), in_iframe: true, iframe_origin: iframeOrigin || null }});
+        postToParent(d);
+      }} else if (d.type === 'gpui_webmcp_tools_changed') {{
+        if (d.app_ready === true) iframeAppReady = true;
+        if (Array.isArray(d.tools)) iframeTools = d.tools;
+        if (Array.isArray(d.resources)) iframeResources = d.resources;
+        postBridge('gpui_webmcp_tools_changed', {{
+          url: String(d.url || iframeUrl || ''), in_iframe: true, observed_origin: hostOrigin(),
+          iframe_origin: iframeOrigin || null, app_ready: iframeAppReady,
+          tools: iframeTools, resources: iframeResources
+        }});
+        postToParent(d);
+      }} else if (d.type === 'gpui_webmcp_state_update') {{
+        var st = d.payload || d.state_summary || null;
+        if (st && typeof st === 'object') iframeStateSummary = st;
+        postBridge('webmcp_state_update', iframeStateSummary || {{}});
+        postToParent(d);
+      }} else if (d.type === 'gpui_webmcp_response') {{
+        var payload = (d.payload && typeof d.payload === 'object') ? d.payload : d;
+        var rid = String(payload.request_id || d.request_id || '');
+        if (!payload.request_id && rid) payload.request_id = rid;
+        if (payload.app_ready === true) iframeAppReady = true;
+        if (payload.state_summary && typeof payload.state_summary === 'object') iframeStateSummary = payload.state_summary;
+        if (Array.isArray(payload.tools) && payload.tools.length) iframeTools = payload.tools;
+        if (Array.isArray(payload.resources) && payload.resources.length) iframeResources = payload.resources;
+        payload.observed_origin = hostOrigin();
+        payload.iframe_origin = iframeOrigin || null;
+        settlePending(rid, payload);
+        postBridge('webmcp_response', payload);
+        postToParent(d);
+      }}
+      return;
+    }}
+    if (d.type === 'gpui_webmcp_invoke' && (ev.source === window.parent || ev.source === window)) {{
+      dispatchInvokeToFrame(d);
+      return;
+    }}
+    if (ev.source === window.parent) postToFrame(d);
+  }});
+}})();"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iframe_relay_locks_origin_and_avoids_wildcard_for_known_origin() {
+        let js = render_iframe_host_relay_js("https://miniapp.example.com:443/app/index.html");
+        assert!(js.contains("var EXPECTED_ORIGIN = \"https://miniapp.example.com\";"));
+        assert!(js.contains("var TARGET_ORIGIN = \"https://miniapp.example.com\";"));
+        assert!(js.contains("if (EXPECTED_ORIGIN && ev.origin !== EXPECTED_ORIGIN) return;"));
+        assert!(js.contains("frame.contentWindow.postMessage(msg, TARGET_ORIGIN)"));
+        assert!(js.contains("settlePending(rid, payload)"));
+        assert!(js.contains("iframeResources"));
+        assert!(!js.contains("frame.contentWindow.postMessage(msg, '*')"));
+
+        let fallback = render_iframe_host_relay_js("</script><script>alert(1)</script>");
+        assert!(fallback.contains("var EXPECTED_ORIGIN = \"\";"));
+        assert!(fallback.contains("var TARGET_ORIGIN = \"*\";"));
+        assert!(!fallback.contains("</script>"));
+    }
+}

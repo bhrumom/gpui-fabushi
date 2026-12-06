@@ -3103,3 +3103,30 @@ Verified on **2026-12-07** on top of `origin/main` (`1d99c5d4` / `v2.7.3`) cover
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 Gate 6.7 source violations; macOS/Windows/Linux release packaging verified in GitHub Actions release pipeline).
+
+
+---
+
+## Fabushi v2.8.0 FAMAP v1 AI-Native Mini-App Ecosystem Verification (2026-12-07, Append-Only)
+
+Verified on **2026-12-07** after cleanly rebasing **FAMAP v1 (Fabushi AI-Native Mini-App Protocol)** onto `origin/main` (`v2.7.5`, preserving 100% of `.fapp` installable mini-apps, `v2.6.1` WebView/SDK fixes, `v2.6.2` attachments/voice, `v2.7.0` workflows/scheduler, `v2.7.1` unified MCP connectors, `v2.7.2` AI composer/hover time, `v2.7.3` WKWebView spatial occlusion & BGRA8 freeze-frame snapshots, `v2.7.4` offline `.fapp` boot/tombstones/dual-mode launch & tab-drag fixes, and `v2.7.5` end-to-end bot voice recognition & multi-backend STT) across Layer 0–3 (`gpui_telegram_proto`, `fabushi_harness`, `fabushi_miniapp`, `gpui_telegram_agent`, `gpui_telegram_client`, `gpui_telegram_server`, and `gpui_telegram_desktop`):
+
+- **Layer 1 Core & Protocol (`--offline`, single root `target/`)**:
+  - `gpui_telegram_proto --lib`: **14 / 14 PASS** (FAMAP v1 manifest, `MiniAppResourceSpec`, `MiniAppCapabilitiesSyncPayload`, `read_resource`, backward-compatible wire JSON, plus `.fapp` & `floating_tabs_contract_tests`).
+  - `fabushi_harness --lib miniapp` + `tools::catalog`: **12 / 12 PASS** + **2 / 2 PASS** (manifest parser/validator, capability projection, intent scorer, security/SSRF/nonce fencing policy, unified Bridge v2 JS & origin-locked relay).
+  - `fabushi_miniapp --all-features`: **25 / 25 PASS** (canonical 8-sutra manifest, `/.well-known/fabushi-miniapp.json`, `POST /api/miniapp/action` server fallback, 10 WebMCP tools & 3 read-only resources, flagship `.fapp` Ed25519 external-script strict-CSP parity, byte-identical `hosted_bundle.html` and `host_shell.html`).
+- **Agent & Client (`--offline`)**:
+  - `gpui_telegram_agent --test miniapp_famap_tests` + `--test community_tools_tests` + `--lib workflow_tools` + `v2.7.5` voice adaptive routing: PASS.
+  - `gpui_telegram_client --lib`: **30 / 30 PASS**.
+- **Server (`--offline`)**:
+  - `gpui_telegram_server --test miniapp_famap_server_tests`: **4 / 4 PASS** (SQLite v57 migration, `publishMiniApp` + `POST /api/v1/miniapps` + `/api/v1/fabushi/miniapps/*` manifest/capability sync, SSRF-checked fetch, origin-locked `serve_miniapp_html`).
+  - `gpui_telegram_server --test hermes_gateway_and_bot_bugfix_tests`: **6 / 6 PASS** (including `v2.6.1` SDK `Telegram.WebView.receiveEvent` + Bridge v2 non-clobber parity).
+- **Desktop & Cross-Platform Audit (`--offline`)**:
+  - `gpui_telegram_desktop` (`bot_attach_web_view`, `local_miniapp_bridge`, `shell_floating_tabs`, `webview_occlusion`, `fapp_host`, `desktop_autoupdate_e2e_tests`, `hermes_desktop_bugfix_tests`, `floating_tabs_miniapp_tests`): all PASS (`v2.8.0` version parity, `v2.6.1` deferred WKWebView navigation & `NavigationFailed` recovery, `v2.7.3` spatial occlusion & BGRA8 freeze-frame parity, `v2.7.4` dual-mode `.fapp` launch & tab-drag parity, `v2.7.5` voice STT parity, `CompositeDesktopPlatformImBridge`, honest `desktop_webview_unavailable` on non-macOS).
+  - Combined `macos_wkwebview.rs` (`TELEGRAM_WEBVIEW_PROXY_BOOT_JS` + `FABUSHI_WEBMCP_BRIDGE_JS` + `v2.7.3` `__gpui_visual_dirty`) & `/js/telegram-web-app.js` validated via `node --check`.
+- **Release Parity & Guardrails**:
+  - Workspace version synchronized to `2.8.0` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json`.
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 Gate 6.7 source/CAP violations).

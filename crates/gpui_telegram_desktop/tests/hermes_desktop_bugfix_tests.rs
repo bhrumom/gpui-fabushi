@@ -800,6 +800,7 @@ fn test_miniapp_defers_native_load_handles_nav_failure_fragment_reload_and_web_a
         app_title: "全球法布施".to_string(),
         operation: "call_tool".to_string(),
         tool_name: Some("fabushi_send_dharma".to_string()),
+        resource_uri: None,
         arguments: serde_json::json!({ "sutra": "金刚经" }),
         status_message: None,
     });

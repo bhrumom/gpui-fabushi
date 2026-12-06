@@ -8,7 +8,9 @@ use gpui_telegram_proto::miniapp_contracts::{
     GROK_AVATAR_SHAPES, MiniAppControlMode, MiniAppLaunchMode, MiniAppTakeoverEvent,
 };
 
-use crate::components::bots::bot_attach_web_view::MiniAppPresentationMode;
+use crate::components::bots::bot_attach_web_view::{
+    MiniAppPresentationMode, format_miniapp_tool_display_label,
+};
 use crate::components::grok_bot_avatar::{
     GROK_COLOR_PALETTE, GrokBotAvatarProps, GrokPersonaState, render_grok_bot_avatar,
     trigger_grok_avatar_bounce, trigger_grok_avatar_spin,
@@ -82,18 +84,27 @@ fn talk_pill(bg: u32, border: Option<Rgba>, fg: u32, label: &'static str) -> Div
 
 fn format_live_miniapp_telemetry(
     lang: &str,
+    app_title: &str,
     state_snap: Option<&serde_json::Value>,
     is_ai: bool,
     active_tool: Option<&str>,
     status_text: &str,
 ) -> String {
+    let app_title_opt = (!app_title.trim().is_empty()).then_some(app_title);
     if is_ai {
         if let Some(t) = active_tool.map(str::trim).filter(|s| !s.is_empty()) {
+            let pretty = format_miniapp_tool_display_label(t, app_title_opt);
             return format!(
-                "{}: {t}",
+                "{}: {pretty}",
                 tr_str(lang, "AI 正在操控 WebMCP", "AI running WebMCP")
             );
         }
+    }
+    if !is_ai
+        && !status_text.trim().is_empty()
+        && (status_text.contains("已完成") || status_text.contains("Done"))
+    {
+        return status_text.trim().to_string();
     }
     if let Some(snap) = state_snap {
         if let Some(reported) = snap
@@ -107,7 +118,7 @@ fn format_live_miniapp_telemetry(
         }
     }
     if !status_text.trim().is_empty() {
-        return status_text.to_string();
+        return format_miniapp_tool_display_label(status_text, app_title_opt);
     }
     if let Some(title) = state_snap
         .and_then(|s| s.get("title"))
@@ -683,9 +694,13 @@ impl AppShell {
             let is_takeover = ctrl_mode == MiniAppControlMode::UserTakeover;
             let is_waiting = ctrl_mode == MiniAppControlMode::WaitingForTakeover;
             let is_ai = ctrl_mode == MiniAppControlMode::AiControlling;
+            let is_completed_idle = ctrl_mode == MiniAppControlMode::Idle
+                && (status_text.contains("已完成") || status_text.contains("Done"));
             let badge_label = match ctrl_mode {
                 MiniAppControlMode::Idle => {
-                    if is_live_pip {
+                    if is_completed_idle {
+                        tr_str(lang, "已完成", "Done")
+                    } else if is_live_pip {
                         tr_str(lang, "LIVE · 实时直播", "LIVE")
                     } else {
                         tr_str(lang, "运行中", "Active")
@@ -707,6 +722,8 @@ impl AppShell {
                 0xD97706
             } else if is_waiting {
                 0xDC2626
+            } else if is_completed_idle {
+                0x16A34A
             } else if is_live_pip {
                 0xEF4444
             } else {
@@ -714,6 +731,7 @@ impl AppShell {
             };
             let detail_line = format_live_miniapp_telemetry(
                 lang,
+                &title,
                 state_snap.as_ref(),
                 is_ai,
                 active_tool.as_deref(),

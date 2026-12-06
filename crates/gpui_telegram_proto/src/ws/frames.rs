@@ -187,6 +187,7 @@ pub enum WsClientFrame {
     MiniAppWebMcpResult(crate::miniapp_contracts::MiniAppWebMcpResponse),
     MiniAppTakeoverState(crate::miniapp_contracts::MiniAppTakeoverEvent),
     CodingHostEvent(crate::coding_agent_contracts::CodingHostEvent),
+    MiniAppCapabilitiesSync(crate::miniapp_contracts::MiniAppCapabilitiesSyncPayload),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

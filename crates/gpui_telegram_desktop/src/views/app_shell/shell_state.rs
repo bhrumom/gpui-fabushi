@@ -376,6 +376,41 @@ pub struct InFlightBotAvatarPatch {
     pub avatar_color: Option<String>,
 }
 
+/// Normalized cache key (`"<bot_username_lower>/<short_name_lower>"`) for Mini App state & capabilities.
+pub fn miniapp_cache_key(bot_username: &str, short_name: &str) -> String {
+    format!(
+        "{}/{}",
+        bot_username
+            .trim()
+            .trim_start_matches('@')
+            .to_ascii_lowercase(),
+        short_name.trim().to_ascii_lowercase()
+    )
+}
+
+/// Dispatch channel for in-process Local Fabushi Bot WebMCP commands (`discover` / `call_tool` / `read_resource`).
+pub type LocalWebMcpDispatchTx = tokio::sync::mpsc::UnboundedSender<(
+    gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpCommand,
+    tokio::sync::oneshot::Sender<gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpResponse>,
+)>;
+
+/// Dispatch channel for in-process Local Fabushi Bot human takeover requests (`miniapp_request_takeover`).
+pub type LocalTakeoverDispatchTx = tokio::sync::mpsc::UnboundedSender<(
+    gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpCommand,
+    tokio::sync::oneshot::Sender<gpui_telegram_proto::miniapp_contracts::MiniAppTakeoverEvent>,
+)>;
+
+/// Thread-safe snapshot + dispatch channels shared with [`LocalDesktopMiniAppBridge`].
+#[derive(Default)]
+pub struct LocalMiniAppBridgeState {
+    pub miniapps: Vec<MiniAppEntry>,
+    pub live_state_summaries: HashMap<String, serde_json::Value>,
+    pub observed_origins: HashMap<String, (Option<String>, Option<String>)>,
+    pub active_overlay_key: Option<String>,
+    pub webmcp_tx: Option<LocalWebMcpDispatchTx>,
+    pub takeover_tx: Option<LocalTakeoverDispatchTx>,
+}
+
 /// Active Mini App WebView sheets, NL bot creator modal, and catalog/bot registry caches.
 #[derive(Default)]
 pub struct ShellMiniAppState {
@@ -385,6 +420,18 @@ pub struct ShellMiniAppState {
     pub floating_pip_status: Option<FloatingPipStatus>,
     pub pending_webmcp_commands:
         std::collections::VecDeque<gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpCommand>,
+    pub live_state_summaries: HashMap<String, serde_json::Value>,
+    pub observed_origins: HashMap<String, (Option<String>, Option<String>)>,
+    pub local_webmcp_waiters: HashMap<
+        String,
+        tokio::sync::oneshot::Sender<gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpResponse>,
+    >,
+    pub local_takeover_waiters: HashMap<
+        String,
+        tokio::sync::oneshot::Sender<gpui_telegram_proto::miniapp_contracts::MiniAppTakeoverEvent>,
+    >,
+    pub local_bridge_state: Arc<parking_lot::RwLock<LocalMiniAppBridgeState>>,
+    pub local_webmcp_listener_generation: u64,
     pub create_bot_box: Option<Entity<CreateManagedBotBoxPeers>>,
     pub bot_profile_box: Option<Entity<BotProfileBox>>,
     pub catalog_miniapps: Vec<MiniAppEntry>,
@@ -430,8 +477,11 @@ impl ShellMiniAppState {
     /// Clears active Mini App overlays and account-scoped bot/app registries.
     pub fn reset(&mut self) {
         let next_gen = self.miniapp_launch_generation.wrapping_add(1);
+        let next_listener_gen = self.local_webmcp_listener_generation.wrapping_add(1);
+        *self.local_bridge_state.write() = LocalMiniAppBridgeState::default();
         *self = Self::default();
         self.miniapp_launch_generation = next_gen;
+        self.local_webmcp_listener_generation = next_listener_gen;
     }
 }
 

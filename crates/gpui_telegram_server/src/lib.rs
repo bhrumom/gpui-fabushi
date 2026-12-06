@@ -10,6 +10,7 @@ pub mod harness_service;
 pub mod hermes_im_bridge;
 pub mod media;
 pub mod messaging;
+pub mod miniapp_famap;
 pub mod miniapp_webmcp;
 pub mod push;
 pub mod routes;

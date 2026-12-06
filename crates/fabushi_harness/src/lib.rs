@@ -18,6 +18,7 @@ pub mod group_coord;
 pub mod marketplace;
 pub mod mcp;
 pub mod memory;
+pub mod miniapp;
 pub mod opencode_ops;
 pub mod runtime_downloads;
 pub mod scheduler;
@@ -190,8 +191,9 @@ pub use storage::{
     TaskRecord, TaskStatus,
 };
 pub use tools::catalog::{
-    CatalogError, DeferredToolSummary, DirectToolSchema, FabushiToolCatalog, ToolDefinition,
-    ToolExposureTier, ToolPromptPayload, ToolSchemaDetail, ToolSearchHit, ToolSource,
+    CatalogError, DeferredToolSummary, DirectToolSchema, FabushiToolCatalog, MINIAPP_SCENE_NAME,
+    ToolDefinition, ToolExposureTier, ToolPromptPayload, ToolSchemaDetail, ToolSearchHit,
+    ToolSource,
 };
 pub use vault::{
     KeyringBackend, OsKeyringProvider, SecretOrigin, SecretReadResult, SecretStore, VaultError,

@@ -514,6 +514,11 @@ pub fn miniapp_record_to_entry(
         } else {
             Some(app.background_color.clone())
         },
+        capability_manifest: crate::miniapp_famap::parse_record_manifest(app),
+        manifest_url: crate::miniapp_famap::record_manifest_url(app),
+        discovered_tools: crate::miniapp_famap::parse_record_discovered_tools(app),
+        discovered_resources: crate::miniapp_famap::parse_record_discovered_resources(app),
+        capabilities_updated_at: app.capabilities_updated_at,
     }
 }
 
@@ -3344,14 +3349,6 @@ pub(crate) async fn handle_ai_bot_reply_with_media(
         .db
         .list_mini_apps_for_bot(bot_user_id.0 as i64)
         .unwrap_or_default();
-    let latest_session = state
-        .db
-        .get_latest_mini_app_state_for_bot_user(sender_id.0 as i64, bot_user_id.0 as i64)
-        .ok()
-        .flatten();
-    let latest_state_val: Option<Value> = latest_session
-        .as_ref()
-        .and_then(|s| serde_json::from_str(&s.state_json).ok());
     let cloud_kv = state
         .db
         .list_cloud_storage(sender_id.0 as i64, bot_user_id.0 as i64)
@@ -3414,36 +3411,21 @@ pub(crate) async fn handle_ai_bot_reply_with_media(
     }
 
     let (bot_sp, bot_model, _) = crate::routes::hermes::load_bot_persona_config(state, bot_user_id);
-    let mut extra_context_sections = Vec::new();
-    if !apps.is_empty() {
-        let mut app_lines = vec![
-            "## Companion Mini Apps (WebMCP Live Control)".to_string(),
-            "此机器人绑定了真实可交互的小程序。当用户请求查询小程序实时状态或操作小程序功能时，必须主动调用 `webmcp_discover` 发现当前小程序暴露的工具，再调用 `webmcp_call_tool` 执行真实操作并基于工具返回结果作答，严禁凭空编造数据或假称“Hermes-local-v1”。如果 `webmcp_call_tool` 返回错误（如工具未注册、执行失败）或 `state_summary` / `page_error` / `boot_error` 报告页面加载或 WASM 异常，必须如实向用户说明操作失败并引用具体错误信息，**绝对禁止**声称操作已发送/已成功或编造实时状态；若需要用户手动登录、验证码或人工确认，请调用 `miniapp_request_takeover` 暂停等待用户结束接管后继续。当用户询问你是什么模型时，请如实回答你在 Fabushi Agent 运行时上所连接的真实 Active Model。".to_string(),
-        ];
-        for app in &apps {
-            app_lines.push(format!(
-                "- `@{} / {}` ({}) url=`{}`",
-                app.bot_username, app.short_name, app.title, app.web_url
+    let bound_miniapps = crate::miniapp_famap::build_bound_miniapp_contexts(
+        state,
+        sender_id.0 as i64,
+        reg_bot.as_ref(),
+        &apps,
+    );
+    let mut structured_context_sections = Vec::new();
+    if !cloud_kv.is_empty() {
+        if let Ok(kv_str) = serde_json::to_string(&cloud_kv) {
+            structured_context_sections.push(format!(
+                "## Companion Mini App CloudStorage\n- [Mini App CloudStorage]: {kv_str}"
             ));
         }
-        extra_context_sections.push(app_lines.join("\n"));
     }
-    let inject_schema_state =
-        latest_state_val.is_some() && apps.iter().any(|a| app_uses_schema_state_patch(state, a));
-    if inject_schema_state || !cloud_kv.is_empty() {
-        let mut ctx_note = vec!["## Live Companion Mini App State".to_string()];
-        if inject_schema_state {
-            if let Some(ref st) = latest_state_val {
-                ctx_note.push(format!("- [User Live Mini App State]: {st}"));
-            }
-        }
-        if !cloud_kv.is_empty() {
-            if let Ok(kv_str) = serde_json::to_string(&cloud_kv) {
-                ctx_note.push(format!("- [Mini App CloudStorage]: {kv_str}"));
-            }
-        }
-        extra_context_sections.push(ctx_note.join("\n"));
-    }
+    let mut extra_context_sections = Vec::new();
     if let Some(raw_ctx) = floating_tabs_context
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -3501,6 +3483,8 @@ pub(crate) async fn handle_ai_bot_reply_with_media(
                 bot_model,
             ),
             extra_context_sections,
+            bound_miniapps,
+            structured_context_sections,
             companion_apps: apps,
             help_bot_commands_suffix,
             floor_fence,
@@ -6651,6 +6635,17 @@ pub async fn miniapps_create(
             if is_external_miniapp_url(&app.web_url, &app.bot_username, &app.short_name) {
                 let _ = state.db.delete_mini_app_hosted_bundle(&app.app_id);
             }
+            let app = match crate::miniapp_famap::apply_publish_manifest_and_autodiscover(
+                &state,
+                app,
+                req.capability_manifest,
+                req.manifest_url.as_deref(),
+            )
+            .await
+            {
+                Ok(updated) => updated,
+                Err(e) => return err_resp(StatusCode::BAD_REQUEST, "invalid_manifest", &e),
+            };
             let entry = miniapp_record_to_entry(&state, &app, auth.user_id.0 as i64, None);
             (StatusCode::CREATED, Json(entry)).into_response()
         }
@@ -7021,6 +7016,11 @@ fn resolve_app_and_bot(
         updated_at: now_ms,
         header_color: String::new(),
         background_color: String::new(),
+        capability_manifest_json: String::new(),
+        manifest_url: String::new(),
+        discovered_tools_json: "[]".to_string(),
+        discovered_resources_json: "[]".to_string(),
+        capabilities_updated_at: 0,
     };
     Some((app, bot))
 }
@@ -7415,6 +7415,12 @@ pub async fn miniapps_action(
         h_req.preset = Some(gpui_telegram_agent::hermes::toolsets::ToolsetPreset::HermesTelegram);
         h_req.model = effective_model;
         h_req.system_prompt = enriched_sp;
+        h_req.bound_miniapps = crate::miniapp_famap::build_bound_miniapp_contexts(
+            &state,
+            uid,
+            Some(&bot),
+            std::slice::from_ref(&app),
+        );
         h_req.caller_allowed_chat_ids = Some(caller_scope.allowed_chat_ids);
         h_req.caller_is_admin = caller_scope.is_admin;
         h_req.caller_owns_bot = Some(owns_bot);
@@ -7855,6 +7861,9 @@ pub async fn serve_miniapp_html(
                 crate::db::miniapp_store::percent_encode_component(&init_data)
             )
         };
+        let expected_origin =
+            fabushi_harness::miniapp::extract_canonical_origin(trimmed_url).unwrap_or_default();
+        let relay_js = fabushi_harness::miniapp::render_iframe_host_relay_js(&expected_origin);
         let html = format!(
             r#"<!DOCTYPE html>
 <html lang="en">
@@ -7872,235 +7881,7 @@ pub async fn serve_miniapp_html(
 <body>
   <iframe id="tg-app-frame" src="{iframe_src}" allow="clipboard-read; clipboard-write; microphone; camera"></iframe>
   <script>
-    (function() {{
-      var frame = document.getElementById('tg-app-frame');
-      if (!frame) return;
-      var baseFrameSrc = String(frame.getAttribute('src') || frame.src || '').split('#')[0];
-      function syncHashToFrame() {{
-        try {{
-          var rawHash = String(window.location.hash || '');
-          if (!rawHash || (rawHash.indexOf('tgWebAppData=') === -1 && rawHash.indexOf('init_data=') === -1)) return;
-          var hashBody = rawHash.charAt(0) === '#' ? rawHash.slice(1) : rawHash;
-          var curSrc = String(frame.getAttribute('src') || frame.src || '');
-          var nextSrc = baseFrameSrc + '#' + hashBody;
-          if (curSrc !== nextSrc) {{
-            frame.src = nextSrc;
-          }}
-        }} catch (_) {{}}
-      }}
-      syncHashToFrame();
-      window.addEventListener('hashchange', syncHashToFrame);
-
-      window.Telegram = window.Telegram || {{}};
-      var prevRecv = window.Telegram.WebView && typeof window.Telegram.WebView.receiveEvent === 'function'
-        ? window.Telegram.WebView.receiveEvent
-        : null;
-      window.Telegram.WebView = window.Telegram.WebView || {{}};
-      window.Telegram.WebView.receiveEvent = function(eventType, eventData) {{
-        if (prevRecv) {{ try {{ prevRecv(eventType, eventData); }} catch (_) {{}} }}
-        if (frame.contentWindow) {{
-          try {{
-            frame.contentWindow.postMessage({{ eventType: eventType, eventData: eventData, direction: 'host_to_app' }}, '*');
-          }} catch (_) {{}}
-        }}
-      }};
-
-      var iframeReady = false;
-      var iframeUrl = String(frame.src || '');
-      var iframeTools = [];
-      var iframeStateSummary = null;
-      var pendingInvokes = [];
-      var pendingPromises = {{}};
-      var fallbackTimer = null;
-      var readyPingTimer = null;
-
-      function postBridge(eventType, data) {{
-        try {{
-          if (window.TelegramWebviewProxy && typeof window.TelegramWebviewProxy.postEvent === 'function') {{
-            window.TelegramWebviewProxy.postEvent(String(eventType || ''), JSON.stringify(data == null ? {{}} : data));
-          }}
-        }} catch (_) {{}}
-      }}
-
-      function postToParent(msg) {{
-        try {{
-          if (window.parent && window.parent !== window && typeof window.parent.postMessage === 'function') {{
-            window.parent.postMessage(msg, '*');
-          }}
-        }} catch (_) {{}}
-      }}
-
-      function settlePending(reqId, payload) {{
-        var entry = pendingPromises[reqId];
-        if (!entry) return;
-        delete pendingPromises[reqId];
-        if (entry.timer) clearTimeout(entry.timer);
-        try {{ entry.resolve(payload); }} catch (_) {{}}
-      }}
-
-      function dispatchInvokeToFrame(msg) {{
-        if (!msg || typeof msg !== 'object') return;
-        if (iframeReady && frame.contentWindow) {{
-          try {{ frame.contentWindow.postMessage(msg, '*'); return; }} catch (_) {{}}
-        }}
-        pendingInvokes.push(msg);
-        if (frame.contentWindow && !readyPingTimer) {{
-          readyPingTimer = setTimeout(function() {{
-            readyPingTimer = null;
-            if (!iframeReady && pendingInvokes.length && frame.contentWindow) {{
-              try {{ frame.contentWindow.postMessage({{ type: 'gpui_webmcp_ping_ready' }}, '*'); }} catch (_) {{}}
-              if (!fallbackTimer) {{
-                fallbackTimer = setTimeout(function() {{
-                  fallbackTimer = null;
-                  if (!iframeReady && pendingInvokes.length && frame.contentWindow) {{ flushPendingInvokes(); }}
-                }}, 800);
-              }}
-            }}
-          }}, 40);
-        }}
-      }}
-
-      function flushPendingInvokes() {{
-        if (!frame.contentWindow || !pendingInvokes.length) return;
-        var batch = pendingInvokes.splice(0, pendingInvokes.length);
-        for (var i = 0; i < batch.length; i++) {{
-          try {{ frame.contentWindow.postMessage(batch[i], '*'); }} catch (_) {{}}
-        }}
-      }}
-
-      frame.addEventListener('load', function() {{
-        iframeUrl = String(frame.src || iframeUrl || '');
-        if (fallbackTimer) clearTimeout(fallbackTimer);
-        fallbackTimer = setTimeout(function() {{
-          if (!iframeReady && pendingInvokes.length && frame.contentWindow) {{ flushPendingInvokes(); }}
-        }}, 1500);
-      }});
-
-      window.__GPUI_WEBMCP_HOST_WRAPPER__ = true;
-      var prevWebMcp = window.__GPUI_WEBMCP__ || {{}};
-      window.__GPUI_WEBMCP__ = {{
-        _isHostWrapper: true,
-        _tools: prevWebMcp._tools || {{}},
-        discover: function() {{ return iframeTools.slice(); }},
-        readState: function() {{
-          return iframeStateSummary || {{ kind: 'iframe_host', iframe_ready: iframeReady, url: iframeUrl }};
-        }},
-        checkReady: function() {{
-          if (iframeReady) {{
-            postBridge('__gpui_webmcp_page_ready', {{
-              url: iframeUrl,
-              in_iframe: true,
-              tools: iframeTools,
-              state_summary: iframeStateSummary
-            }});
-          }} else if (frame.contentWindow) {{
-            try {{ frame.contentWindow.postMessage({{ type: 'gpui_webmcp_ping_ready' }}, '*'); }} catch (_) {{}}
-          }}
-          return iframeReady;
-        }},
-        invoke: function(requestId, operation, toolName, args) {{
-          var reqId = String(requestId || ('wmcp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)));
-          var op = String(operation || 'call_tool');
-          var msg = {{
-            type: 'gpui_webmcp_invoke',
-            request_id: reqId,
-            operation: op,
-            tool_name: toolName == null ? null : String(toolName),
-            arguments: args && typeof args === 'object' ? args : {{}}
-          }};
-          return new Promise(function(resolve) {{
-            var timer = setTimeout(function() {{
-              var timeoutPayload = {{
-                request_id: reqId,
-                ok: false,
-                result: {{}},
-                error: iframeReady
-                  ? ('小程序内部工具调用超时: ' + String(toolName || op))
-                  : ('小程序内嵌页面尚未就绪，无法执行工具: ' + String(toolName || op)),
-                tools: iframeTools.slice(),
-                state_summary: iframeStateSummary || {{ kind: 'iframe_host', iframe_ready: iframeReady, url: iframeUrl }},
-                control_mode: 'ai_controlling'
-              }};
-              settlePending(reqId, timeoutPayload);
-              postBridge('webmcp_response', timeoutPayload);
-            }}, 14000);
-            pendingPromises[reqId] = {{ resolve: resolve, timer: timer }};
-            dispatchInvokeToFrame(msg);
-          }});
-        }}
-      }};
-
-      window.addEventListener('message', function(ev) {{
-        var d = ev && ev.data;
-        if (typeof d === 'string') {{ try {{ d = JSON.parse(d); }} catch (_) {{ return; }} }}
-        if (!d || typeof d !== 'object') return;
-        if (frame.contentWindow && ev.source === frame.contentWindow) {{
-          if (d.type === 'telegram_web_app_event') {{
-            if (d.eventType === 'webmcp_response' && d.eventData) {{
-              var evPayload = d.eventData;
-              if (typeof evPayload === 'string') {{ try {{ evPayload = JSON.parse(evPayload); }} catch (_) {{}} }}
-              if (evPayload && typeof evPayload === 'object' && evPayload.request_id) {{
-                settlePending(String(evPayload.request_id), evPayload);
-              }}
-            }}
-            postBridge(d.eventType, d.eventData || {{}});
-            postToParent(d);
-          }} else if (d.type === 'gpui_webmcp_ready' || d.type === 'webmcp_ready') {{
-            iframeReady = true;
-            if (fallbackTimer) {{ clearTimeout(fallbackTimer); fallbackTimer = null; }}
-            if (readyPingTimer) {{ clearTimeout(readyPingTimer); readyPingTimer = null; }}
-            if (d.url) iframeUrl = String(d.url);
-            if (Array.isArray(d.tools)) iframeTools = d.tools;
-            if (d.state_summary && typeof d.state_summary === 'object') iframeStateSummary = d.state_summary;
-            flushPendingInvokes();
-            postBridge('__gpui_webmcp_page_ready', {{
-              url: iframeUrl,
-              in_iframe: true,
-              tools: iframeTools,
-              state_summary: iframeStateSummary
-            }});
-            postToParent(d);
-          }} else if (d.type === 'gpui_webmcp_unready') {{
-            iframeReady = false;
-            iframeTools = [];
-            iframeStateSummary = null;
-            postBridge('__gpui_webmcp_page_unready', {{ url: String(d.url || iframeUrl || ''), in_iframe: true }});
-            postToParent(d);
-          }} else if (d.type === 'gpui_webmcp_tools_changed') {{
-            if (Array.isArray(d.tools)) iframeTools = d.tools;
-            postBridge('gpui_webmcp_tools_changed', {{
-              url: String(d.url || iframeUrl || ''),
-              in_iframe: true,
-              tools: iframeTools
-            }});
-            postToParent(d);
-          }} else if (d.type === 'gpui_webmcp_state_update') {{
-            var st = d.payload || d.state_summary || null;
-            if (st && typeof st === 'object') iframeStateSummary = st;
-            postBridge('webmcp_state_update', iframeStateSummary || {{}});
-            postToParent(d);
-          }} else if (d.type === 'gpui_webmcp_response') {{
-            var payload = (d.payload && typeof d.payload === 'object') ? d.payload : d;
-            var rid = String(payload.request_id || d.request_id || '');
-            if (!payload.request_id && rid) payload.request_id = rid;
-            if (payload.state_summary && typeof payload.state_summary === 'object') {{
-              iframeStateSummary = payload.state_summary;
-            }}
-            if (Array.isArray(payload.tools) && payload.tools.length) {{ iframeTools = payload.tools; }}
-            settlePending(rid, payload);
-            postBridge('webmcp_response', payload);
-            postToParent(d);
-          }}
-          return;
-        }}
-
-        if (d.type === 'gpui_webmcp_invoke' && (ev.source === window.parent || ev.source === window)) {{
-          dispatchInvokeToFrame(d);
-          return;
-        }}
-        if (ev.source === window.parent && frame.contentWindow) {{ frame.contentWindow.postMessage(d, '*'); }}
-      }});
-    }})();
+{relay_js}
   </script>
 </body>
 </html>"#,
@@ -8112,6 +7893,7 @@ pub async fn serve_miniapp_html(
             bot_uid = bot.bot_user_id,
             bg = sanitize_css_color(&app.background_color).unwrap_or_else(|| "#ffffff".to_string()),
             iframe_src = html_escape(&iframe_src),
+            relay_js = relay_js,
         );
         return (StatusCode::OK, Html(html)).into_response();
     }

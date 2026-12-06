@@ -7,6 +7,7 @@
 pub mod achievements;
 pub mod countries;
 pub mod flagship_fapp;
+pub mod manifest;
 pub mod scene_math;
 pub mod state;
 pub mod sutras;
@@ -16,6 +17,7 @@ pub use flagship_fapp::{
     build_flagship_fapp_bytes, build_flagship_fapp_bytes_signed,
     build_flagship_fapp_bytes_unsigned, flagship_builtin_public_key_hex,
 };
+pub use manifest::fabushi_miniapp_capability_manifest;
 
 #[cfg(feature = "server")]
 pub mod storage;

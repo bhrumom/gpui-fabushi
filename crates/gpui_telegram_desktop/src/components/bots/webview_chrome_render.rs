@@ -9,6 +9,7 @@ use gpui_telegram_proto::miniapp_contracts::{MiniAppActionRequest, MiniAppContro
 use super::macos_wkwebview::MacOsWkWebView;
 use super::bot_attach_web_view::{
     BotAttachWebView, BotWebViewPendingAction, MiniAppPresentationMode,
+    format_miniapp_tool_display_label,
 };
 use crate::i18n::tr_str;
 use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
@@ -192,7 +193,15 @@ impl Render for BotAttachWebView {
                     let tool_line = self
                         .active_webmcp_tool
                         .as_deref()
-                        .map(|t| format!("WebMCP: {t}"))
+                        .map(|t| {
+                            format!(
+                                "WebMCP: {}",
+                                format_miniapp_tool_display_label(
+                                    t,
+                                    (!title.trim().is_empty()).then_some(title.as_str())
+                                )
+                            )
+                        })
                         .unwrap_or_else(|| self.control_status_text.clone());
                     let summary_line = self
                         .last_webmcp_state_summary
@@ -851,7 +860,15 @@ impl Render for BotAttachWebView {
                 let detail = self
                     .active_webmcp_tool
                     .as_deref()
-                    .map(|t| format!("工具: {t}"))
+                    .map(|t| {
+                        format!(
+                            "工具: {}",
+                            format_miniapp_tool_display_label(
+                                t,
+                                (!app_title.trim().is_empty()).then_some(app_title.as_str())
+                            )
+                        )
+                    })
                     .unwrap_or_else(|| self.control_status_text.clone());
                 let accent_color = if is_user_takeover {
                     0xF59E0B

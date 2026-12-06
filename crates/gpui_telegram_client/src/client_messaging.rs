@@ -10,7 +10,9 @@ use gpui_telegram_core::types::{ChatId, MessageId, PeerId, TopicId, UserId};
 use gpui_telegram_proto::message::{
     MessageContent, MessageEntity, MessageItem, ReactionCount, ReplyHeader,
 };
-use gpui_telegram_proto::miniapp_contracts::{MiniAppTakeoverEvent, MiniAppWebMcpResponse};
+use gpui_telegram_proto::miniapp_contracts::{
+    MiniAppCapabilitiesSyncPayload, MiniAppTakeoverEvent, MiniAppWebMcpResponse,
+};
 use gpui_telegram_proto::sync::{
     SyncGetDifferenceRequest, SyncGetDifferenceResponse, TypingAction, TypingEvent,
 };
@@ -250,6 +252,13 @@ impl TelegramClient {
 
     pub fn send_webmcp_result(&self, resp: MiniAppWebMcpResponse) -> bool {
         self.send_ws_frame(WsClientFrame::MiniAppWebMcpResult(resp))
+    }
+
+    pub fn send_miniapp_capabilities_sync(
+        &self,
+        payload: MiniAppCapabilitiesSyncPayload,
+    ) -> bool {
+        self.send_ws_frame(WsClientFrame::MiniAppCapabilitiesSync(payload))
     }
 
     pub fn send_miniapp_takeover_state(&self, evt: MiniAppTakeoverEvent) -> bool {
@@ -636,5 +645,61 @@ impl TelegramClient {
             );
         }
         Ok(resp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_telegram_proto::miniapp_contracts::{MiniAppResourceSpec, WebMcpToolDescriptor};
+
+    #[test]
+    fn test_miniapp_capabilities_sync_client_frame_serialization() {
+        let payload = MiniAppCapabilitiesSyncPayload {
+            bot_username: "fabushi_bot".to_string(),
+            short_name: "fabushi".to_string(),
+            observed_origin: Some("https://connect.ombhrum.com".to_string()),
+            iframe_origin: Some("https://fabushi.app".to_string()),
+            tools: vec![WebMcpToolDescriptor::basic(
+                "fabushi_send_dharma",
+                "Send dharma sutra",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "sutra": { "type": "string" } }
+                }),
+                false,
+            )],
+            resources: vec![MiniAppResourceSpec {
+                uri: "miniapp://fabushi/sutras".to_string(),
+                name: "Sutras".to_string(),
+                description: "Canonical sutra catalog".to_string(),
+                mime_type: "application/json".to_string(),
+                read_only: true,
+                inline_preview: Some("金刚经".to_string()),
+            }],
+            state_summary: Some(serde_json::json!({ "active_tab": "home", "is_transferring": false })),
+            manifest_version: Some(1),
+        };
+
+        let frame = WsClientFrame::MiniAppCapabilitiesSync(payload.clone());
+        let json_str = serde_json::to_string(&frame).expect("serialize WsClientFrame");
+        let parsed_val: serde_json::Value =
+            serde_json::from_str(&json_str).expect("parse serialized json");
+        assert_eq!(parsed_val["type"], "MiniAppCapabilitiesSync");
+        assert_eq!(parsed_val["payload"]["bot_username"], "fabushi_bot");
+        assert_eq!(parsed_val["payload"]["short_name"], "fabushi");
+        assert_eq!(parsed_val["payload"]["iframe_origin"], "https://fabushi.app");
+        assert_eq!(parsed_val["payload"]["tools"][0]["name"], "fabushi_send_dharma");
+        assert_eq!(
+            parsed_val["payload"]["resources"][0]["uri"],
+            "miniapp://fabushi/sutras"
+        );
+
+        let decoded: WsClientFrame =
+            serde_json::from_str(&json_str).expect("deserialize WsClientFrame");
+        match decoded {
+            WsClientFrame::MiniAppCapabilitiesSync(rt) => assert_eq!(rt, payload),
+            other => panic!("unexpected frame variant: {other:?}"),
+        }
     }
 }

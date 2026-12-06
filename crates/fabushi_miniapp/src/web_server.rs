@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use axum::extract::{FromRequestParts, Path as AxumPath, Query, Request, State};
 use axum::http::request::Parts;
-use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -21,11 +21,16 @@ use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::countries::all_countries;
+use crate::manifest::{
+    fabushi_miniapp_capability_manifest, find_dharma_package_fuzzy, find_sutra_fuzzy,
+    normalize_scripture_query, resolve_country_targets,
+};
 use crate::state::{
     dharma_ai_fallback_reply, AiChatMessage, HttpResponsePayload, LockedPractice, UserProfileDto,
 };
 use crate::storage;
-use crate::sutras::{format_leaderboard_bytes, sutra_by_title};
+use crate::sutras::{all_dharma_packages, all_sutras, format_leaderboard_bytes, sutra_by_title};
 
 const DEFAULT_AI_SYSTEM_PROMPT: &str = "\
 你现在是「全球法布施 (@fabushi_bot)」小程序内的慈悲修行助手。\
@@ -310,9 +315,8 @@ fn ok_payload(payload: HttpResponsePayload) -> Response {
     (StatusCode::OK, Json(payload)).into_response()
 }
 
-fn extract_init_data_header(parts: &Parts) -> Option<String> {
-    if let Some(raw) = parts
-        .headers
+fn extract_init_data_from_headers(headers: &HeaderMap) -> Option<String> {
+    if let Some(raw) = headers
         .get("x-telegram-init-data")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
@@ -320,8 +324,7 @@ fn extract_init_data_header(parts: &Parts) -> Option<String> {
     {
         return Some(raw.to_string());
     }
-    parts
-        .headers
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
@@ -329,6 +332,10 @@ fn extract_init_data_header(parts: &Parts) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+}
+
+fn extract_init_data_header(parts: &Parts) -> Option<String> {
+    extract_init_data_from_headers(&parts.headers)
 }
 
 fn parse_init_data_user(params: &BTreeMap<String, String>) -> Option<(i64, String, String)> {
@@ -1003,6 +1010,937 @@ async fn ai_chat_handler(
     ok_payload(HttpResponsePayload::AiChatReply { reply })
 }
 
+fn infer_request_base_url(headers: &HeaderMap) -> Option<String> {
+    if let Ok(public) = std::env::var("FABUSHI_MINIAPP_PUBLIC_URL") {
+        let trimmed = public.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 255
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+        })?;
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| *s == "http" || *s == "https")
+        .unwrap_or("http");
+    Some(format!("{proto}://{host}"))
+}
+
+async fn serve_capability_manifest(headers: HeaderMap) -> Response {
+    let base_url = infer_request_base_url(&headers);
+    let manifest = fabushi_miniapp_capability_manifest(base_url.as_deref());
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "public, max-age=300")],
+        Json(manifest),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AgentActionUser {
+    #[serde(default)]
+    pub id: Option<i64>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub first_name: Option<String>,
+    #[serde(default)]
+    pub last_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AgentActionRequest {
+    #[serde(default, alias = "tool_name", alias = "action", alias = "name")]
+    pub tool: String,
+    #[serde(default, alias = "args", alias = "params", alias = "input")]
+    pub arguments: Value,
+    #[serde(default)]
+    pub user_id: Option<i64>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub user: Option<AgentActionUser>,
+    #[serde(default)]
+    pub resource_uri: Option<String>,
+}
+
+fn open_miniapp_button(state: &FabushiServerState, text: &str) -> Value {
+    json!({
+        "text": text,
+        "action_type": "open_miniapp",
+        "payload": format!("gpui-miniapp://{}/{}", state.config.bot_username, state.config.short_name)
+    })
+}
+
+fn rich_tool_response(
+    status: StatusCode,
+    ok: bool,
+    summary: impl Into<String>,
+    data: Value,
+    state_summary: Option<Value>,
+    buttons: Vec<Value>,
+) -> Response {
+    (
+        status,
+        Json(json!({
+            "ok": ok,
+            "summary": summary.into(),
+            "data": data,
+            "state_summary": state_summary,
+            "buttons": buttons,
+            "media_urls": []
+        })),
+    )
+        .into_response()
+}
+
+fn rich_tool_error(
+    status: StatusCode,
+    code: &str,
+    summary: impl Into<String>,
+    extra_data: Value,
+) -> Response {
+    let summary_str = summary.into();
+    let mut obj = serde_json::Map::new();
+    obj.insert("ok".to_string(), json!(false));
+    obj.insert("error".to_string(), json!(code));
+    obj.insert("summary".to_string(), json!(summary_str));
+    if let Some(avail) = extra_data.get("available_sutras").cloned() {
+        obj.insert("available_sutras".to_string(), avail);
+    }
+    if let Some(avail) = extra_data.get("available_packages").cloned() {
+        obj.insert("available_packages".to_string(), avail);
+    }
+    obj.insert("data".to_string(), extra_data);
+    obj.insert("state_summary".to_string(), Value::Null);
+    obj.insert("buttons".to_string(), json!([]));
+    obj.insert("media_urls".to_string(), json!([]));
+    (status, Json(Value::Object(obj))).into_response()
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_bot_secret_user(headers: &HeaderMap, req: &AgentActionRequest) -> Option<FabushiInitDataAuth> {
+    let user_id = req
+        .user_id
+        .or_else(|| req.user.as_ref().and_then(|u| u.id))
+        .or_else(|| {
+            header_str(headers, "x-fabushi-user-id").and_then(|s| s.parse::<i64>().ok())
+        })
+        .filter(|&id| id > 0)?;
+
+    let username = req
+        .username
+        .as_deref()
+        .or_else(|| req.user.as_ref().and_then(|u| u.username.as_deref()))
+        .or_else(|| header_str(headers, "x-fabushi-username"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("user_{user_id}"));
+
+    let display_name = req
+        .display_name
+        .as_deref()
+        .or_else(|| req.user.as_ref().and_then(|u| u.display_name.as_deref()))
+        .or_else(|| header_str(headers, "x-fabushi-display-name"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            let u = req.user.as_ref()?;
+            let first = u.first_name.as_deref().map(str::trim).unwrap_or("");
+            let last = u.last_name.as_deref().map(str::trim).unwrap_or("");
+            match (first.is_empty(), last.is_empty()) {
+                (false, false) => Some(format!("{first} {last}")),
+                (false, true) => Some(first.to_string()),
+                (true, false) => Some(last.to_string()),
+                (true, true) => None,
+            }
+        })
+        .unwrap_or_else(|| username.clone());
+
+    Some(FabushiInitDataAuth {
+        user_id,
+        username,
+        display_name,
+    })
+}
+
+fn authenticate_agent_action(
+    headers: &HeaderMap,
+    state: &FabushiServerState,
+    req: &AgentActionRequest,
+) -> Result<Option<FabushiInitDataAuth>, Response> {
+    if let Some(raw_init_data) = extract_init_data_from_headers(headers) {
+        let Ok(parsed) = verify_telegram_init_data(&state.config.bot_token, &raw_init_data) else {
+            return Err(rich_tool_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_init_data",
+                "Invalid X-Telegram-Init-Data HMAC signature",
+                json!({ "error": "invalid_init_data" }),
+            ));
+        };
+        let Some((user_id, username, display_name)) = parse_init_data_user(&parsed) else {
+            return Err(rich_tool_error(
+                StatusCode::UNAUTHORIZED,
+                "missing_init_data_user",
+                "Signed X-Telegram-Init-Data does not contain a valid user payload",
+                json!({ "error": "missing_init_data_user" }),
+            ));
+        };
+        return Ok(Some(FabushiInitDataAuth {
+            user_id,
+            username,
+            display_name,
+        }));
+    }
+
+    if let Some(provided_token) = header_str(headers, "x-fabushi-bot-token") {
+        let configured = state.config.bot_token.trim();
+        if configured.is_empty() || !ct_eq_bytes(provided_token.as_bytes(), configured.as_bytes()) {
+            return Err(rich_tool_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_bot_token",
+                "Invalid X-Fabushi-Bot-Token secret",
+                json!({ "error": "invalid_bot_token" }),
+            ));
+        }
+        return Ok(resolve_bot_secret_user(headers, req));
+    }
+
+    Err(rich_tool_error(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "Missing X-Telegram-Init-Data or X-Fabushi-Bot-Token header",
+        json!({ "error": "unauthorized" }),
+    ))
+}
+
+fn require_agent_user(auth: Option<FabushiInitDataAuth>) -> Result<FabushiInitDataAuth, Response> {
+    auth.ok_or_else(|| {
+        rich_tool_error(
+            StatusCode::BAD_REQUEST,
+            "missing_user_id",
+            "请求缺少有效的 user_id（请通过签名 initData 或 user_id / X-Fabushi-User-Id 传入）",
+            json!({ "error": "missing_user_id" }),
+        )
+    })
+}
+
+fn arg_str<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| args.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn arg_u32(args: &Value, keys: &[&str]) -> Option<u32> {
+    keys.iter().find_map(|k| {
+        args.get(*k).and_then(|v| {
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u32>().ok()))
+        })
+    })
+}
+
+fn query_user_status_snapshot(
+    state: &FabushiServerState,
+    auth: &FabushiInitDataAuth,
+) -> Result<(UserProfileDto, Option<LockedPractice>, crate::state::PracticeStatsDto, Value), String> {
+    let profile = ensure_fabushi_user(state, auth)?;
+    let (locked_practice, practice_stats, online_global, online_zen) = {
+        let conn = state.db_lock();
+        let lp = storage::get_locked_practice(&conn, auth.user_id).map_err(|e| e.to_string())?;
+        let stats = storage::compute_practice_stats(&conn, auth.user_id).map_err(|e| e.to_string())?;
+        let og = storage::get_online_count(&conn, "global_sending").unwrap_or(1);
+        let oz = storage::get_online_count(&conn, "zen_room").unwrap_or(1);
+        (lp, stats, og, oz)
+    };
+    let transfer_fmt = format_leaderboard_bytes(profile.total_transfer_bytes);
+    let status_text = format!(
+        "累计法布施 {}（{} 次）· 禅室共修 {} 次 / {} 遍 / 连续 {} 天",
+        transfer_fmt,
+        profile.total_transfer_count,
+        profile.total_practice_sessions,
+        profile.total_practice_chants,
+        profile.consecutive_days,
+    );
+    let state_summary = json!({
+        "active_tab": "headless",
+        "execution_surface": "server_action",
+        "is_transferring": false,
+        "is_in_session": false,
+        "locked_practice": locked_practice,
+        "total_transfer_bytes": profile.total_transfer_bytes,
+        "total_transfer_bytes_formatted": transfer_fmt,
+        "total_transfer_count": profile.total_transfer_count,
+        "total_practice_sessions": profile.total_practice_sessions,
+        "total_practice_minutes": profile.total_practice_minutes,
+        "total_practice_chants": profile.total_practice_chants,
+        "consecutive_days": profile.consecutive_days,
+        "online_global_sending_count": online_global,
+        "online_zen_room_count": online_zen,
+        "status_text": status_text,
+    });
+    Ok((profile, locked_practice, practice_stats, state_summary))
+}
+
+fn build_sutras_catalog_json() -> Value {
+    let sutras: Vec<Value> = all_sutras()
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "title": s.title,
+                "category": s.category,
+                "char_count": s.content.chars().count(),
+                "byte_len": s.content.len(),
+            })
+        })
+        .collect();
+    let packages: Vec<Value> = all_dharma_packages()
+        .iter()
+        .map(|p| {
+            json!({
+                "key": p.key,
+                "display_name": p.display_name,
+                "size_bytes": p.size_bytes,
+                "size_formatted": format_leaderboard_bytes(p.size_bytes),
+                "uploaded": p.uploaded,
+            })
+        })
+        .collect();
+    json!({
+        "sutras": sutras,
+        "dharma_packages": packages,
+        "total_sutras": all_sutras().len(),
+        "total_packages": all_dharma_packages().len(),
+    })
+}
+
+async fn agent_action_handler(
+    headers: HeaderMap,
+    State(state): State<Arc<FabushiServerState>>,
+    Json(req): Json<AgentActionRequest>,
+) -> Response {
+    let auth_opt = match authenticate_agent_action(&headers, &state, &req) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+
+    let tool = req.tool.trim();
+    if tool == "read_resource"
+        || tool == "webmcp_read_resource"
+        || (tool.is_empty() && req.resource_uri.is_some())
+    {
+        let uri = req
+            .resource_uri
+            .as_deref()
+            .or_else(|| arg_str(&req.arguments, &["uri", "resource_uri"]))
+            .unwrap_or("");
+        return match uri {
+            "miniapp://fabushi/sutras" => rich_tool_response(
+                StatusCode::OK,
+                true,
+                format!("已读取 {} 部规范佛经目录。", all_sutras().len()),
+                json!({ "uri": uri, "sutras": all_sutras(), "count": all_sutras().len() }),
+                None,
+                vec![open_miniapp_button(&state, "📖 打开藏经阁")],
+            ),
+            "miniapp://fabushi/packages" => rich_tool_response(
+                StatusCode::OK,
+                true,
+                format!("已读取 {} 个 R2 法宝包目录。", all_dharma_packages().len()),
+                json!({
+                    "uri": uri,
+                    "dharma_packages": all_dharma_packages(),
+                    "count": all_dharma_packages().len()
+                }),
+                None,
+                vec![open_miniapp_button(&state, "🌍 打开 全球法布施")],
+            ),
+            "miniapp://fabushi/state" => {
+                let auth = match require_agent_user(auth_opt) {
+                    Ok(a) => a,
+                    Err(resp) => return resp,
+                };
+                match query_user_status_snapshot(&state, &auth) {
+                    Ok((profile, locked_practice, practice_stats, state_summary)) => {
+                        let status_text = state_summary["status_text"]
+                            .as_str()
+                            .unwrap_or("已读取用户状态")
+                            .to_string();
+                        rich_tool_response(
+                            StatusCode::OK,
+                            true,
+                            status_text,
+                            json!({
+                                "uri": uri,
+                                "profile": profile,
+                                "locked_practice": locked_practice,
+                                "practice_stats": practice_stats,
+                            }),
+                            Some(state_summary),
+                            vec![open_miniapp_button(&state, "🪷 打开 全球法布施")],
+                        )
+                    }
+                    Err(e) => rich_tool_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        e,
+                        json!({ "error": "internal_error" }),
+                    ),
+                }
+            }
+            _ => rich_tool_error(
+                StatusCode::OK,
+                "unknown_resource",
+                format!("未知小程序资源 URI：{uri}"),
+                json!({
+                    "error": "unknown_resource",
+                    "uri": uri,
+                    "available_resources": [
+                        "miniapp://fabushi/sutras",
+                        "miniapp://fabushi/packages",
+                        "miniapp://fabushi/state"
+                    ]
+                }),
+            ),
+        };
+    }
+
+    match tool {
+        "fabushi_list_sutras" => {
+            let titles: Vec<&str> = all_sutras().iter().map(|s| s.title.as_str()).collect();
+            let summary = format!(
+                "全球法布施内置 {} 部规范佛经（{}）以及 {} 个 R2 法宝包。",
+                all_sutras().len(),
+                titles.join("、"),
+                all_dharma_packages().len()
+            );
+            rich_tool_response(
+                StatusCode::OK,
+                true,
+                summary,
+                build_sutras_catalog_json(),
+                None,
+                vec![open_miniapp_button(&state, "📖 打开藏经阁")],
+            )
+        }
+        "fabushi_read_sutra" => {
+            let raw = arg_str(&req.arguments, &["sutra", "title", "name", "id"]).unwrap_or("");
+            let available: Vec<&str> = all_sutras().iter().map(|s| s.title.as_str()).collect();
+            if let Some(sutra) = find_sutra_fuzzy(raw) {
+                let char_count = sutra.content.chars().count();
+                let summary = format!(
+                    "《{}》（{}）原文，共 {} 字。",
+                    sutra.title, sutra.category, char_count
+                );
+                rich_tool_response(
+                    StatusCode::OK,
+                    true,
+                    summary,
+                    json!({
+                        "id": sutra.id,
+                        "title": sutra.title,
+                        "category": sutra.category,
+                        "content": sutra.content,
+                        "char_count": char_count,
+                        "byte_len": sutra.content.len(),
+                    }),
+                    None,
+                    vec![open_miniapp_button(
+                        &state,
+                        &format!("📖 在小程序中诵读《{}》", sutra.title),
+                    )],
+                )
+            } else {
+                let summary = if raw.is_empty() {
+                    format!(
+                        "请指定要诵读的经名。全球法布施目前内置 8 部规范佛经：{}。",
+                        available.join("、")
+                    )
+                } else {
+                    format!(
+                        "未找到经典「{raw}」。全球法布施目前内置 8 部规范佛经：{}。",
+                        available.join("、")
+                    )
+                };
+                rich_tool_error(
+                    StatusCode::OK,
+                    "sutra_not_found",
+                    summary,
+                    json!({
+                        "error": "sutra_not_found",
+                        "requested": raw,
+                        "available_sutras": available,
+                    }),
+                )
+            }
+        }
+        "fabushi_get_status" => {
+            let auth = match require_agent_user(auth_opt) {
+                Ok(a) => a,
+                Err(resp) => return resp,
+            };
+            match query_user_status_snapshot(&state, &auth) {
+                Ok((profile, locked_practice, practice_stats, state_summary)) => {
+                    let summary = format!(
+                        "当前修行档案（@{}）：累计法布施 {}（共 {} 次），禅室共修 {} 次（累计 {} 遍、{} 分钟，连续 {} 天）{}。",
+                        profile.username,
+                        format_leaderboard_bytes(profile.total_transfer_bytes),
+                        profile.total_transfer_count,
+                        profile.total_practice_sessions,
+                        profile.total_practice_chants,
+                        profile.total_practice_minutes,
+                        profile.consecutive_days,
+                        locked_practice
+                            .as_ref()
+                            .map(|lp| format!("，一门深入主修《{}》", lp.title))
+                            .unwrap_or_default(),
+                    );
+                    rich_tool_response(
+                        StatusCode::OK,
+                        true,
+                        summary,
+                        json!({
+                            "profile": profile,
+                            "locked_practice": locked_practice,
+                            "practice_stats": practice_stats,
+                            "execution_surface": "server_action",
+                        }),
+                        Some(state_summary),
+                        vec![open_miniapp_button(&state, "🪷 打开 全球法布施")],
+                    )
+                }
+                Err(e) => rich_tool_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    e,
+                    json!({ "error": "internal_error" }),
+                ),
+            }
+        }
+        "fabushi_send_dharma" => {
+            let auth = match require_agent_user(auth_opt) {
+                Ok(a) => a,
+                Err(resp) => return resp,
+            };
+            if let Err(e) = ensure_fabushi_user(&state, &auth) {
+                return rich_tool_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    e,
+                    json!({ "error": "internal_error" }),
+                );
+            }
+
+            let pkg_arg = arg_str(&req.arguments, &["dharma_package", "package", "package_key"]);
+            let custom_text_arg = arg_str(&req.arguments, &["custom_text", "text", "url"]);
+            let sutra_arg = arg_str(&req.arguments, &["sutra", "title", "scripture"]);
+            let looping = req
+                .arguments
+                .get("looping")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let (content_title, content_kind, unit_bytes, resolved_id): (
+                String,
+                &'static str,
+                u64,
+                Option<String>,
+            ) = if let Some(pkg_q) = pkg_arg {
+                let Some(pkg) = find_dharma_package_fuzzy(pkg_q) else {
+                    let avail: Vec<&str> = all_dharma_packages()
+                        .iter()
+                        .map(|p| p.display_name.as_str())
+                        .collect();
+                    return rich_tool_error(
+                        StatusCode::OK,
+                        "package_not_found",
+                        format!("未找到 R2 法宝包「{pkg_q}」，请从内置 12 个法宝包中选择。"),
+                        json!({
+                            "error": "package_not_found",
+                            "requested": pkg_q,
+                            "available_packages": avail,
+                        }),
+                    );
+                };
+                (
+                    pkg.display_name.clone(),
+                    "素材文件",
+                    pkg.size_bytes.max(1024),
+                    Some(pkg.key.clone()),
+                )
+            } else if let Some(text) = custom_text_arg {
+                let is_url = text.starts_with("http://") || text.starts_with("https://");
+                let kind = if is_url { "链接" } else { "文本" };
+                let title = if is_url {
+                    text.to_string()
+                } else {
+                    let mut chars = text.chars();
+                    let short: String = chars.by_ref().take(36).collect();
+                    if chars.next().is_some() {
+                        format!("{short}…")
+                    } else {
+                        short
+                    }
+                };
+                (title, kind, (text.len() as u64).max(256), None)
+            } else if let Some(sutra_q) = sutra_arg {
+                let Some(sutra) = find_sutra_fuzzy(sutra_q) else {
+                    let avail: Vec<&str> = all_sutras().iter().map(|s| s.title.as_str()).collect();
+                    return rich_tool_error(
+                        StatusCode::OK,
+                        "sutra_not_found",
+                        format!(
+                            "未找到内置经典「{sutra_q}」。全球法布施目前支持 8 部规范佛经：{}；如需法布施其他经文或回向词，可使用 custom_text 参数。",
+                            avail.join("、")
+                        ),
+                        json!({
+                            "error": "sutra_not_found",
+                            "requested": sutra_q,
+                            "available_sutras": avail,
+                        }),
+                    );
+                };
+                (
+                    sutra.title.clone(),
+                    "佛典经文",
+                    (sutra.content.len() as u64).max(1024),
+                    Some(sutra.id.clone()),
+                )
+            } else {
+                let default_sutra = sutra_by_title("心经").unwrap_or(&all_sutras()[0]);
+                (
+                    default_sutra.title.clone(),
+                    "佛典经文",
+                    (default_sutra.content.len() as u64).max(1024),
+                    Some(default_sutra.id.clone()),
+                )
+            };
+
+            let raw_target_owned: String = if let Some(s) =
+                arg_str(&req.arguments, &["target_country", "country", "region"])
+            {
+                s.to_string()
+            } else if let Some(arr) = req.arguments.get("target_countries").and_then(Value::as_array) {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            } else {
+                "ALL".to_string()
+            };
+
+            let targets = match resolve_country_targets(&raw_target_owned) {
+                Ok(t) => t,
+                Err(msg) => {
+                    return rich_tool_error(
+                        StatusCode::OK,
+                        "invalid_target_country",
+                        msg.clone(),
+                        json!({
+                            "error": "invalid_target_country",
+                            "requested": raw_target_owned,
+                            "message": msg,
+                        }),
+                    );
+                }
+            };
+
+            let beams = if targets.iter().any(|c| c == "ALL") {
+                all_countries().len().max(1) as u32
+            } else {
+                targets.len().max(1) as u32
+            };
+            let bytes = unit_bytes.saturating_mul(beams as u64).max(1024);
+
+            let recorded = {
+                let conn = state.db_lock();
+                storage::record_transfer(
+                    &conn,
+                    auth.user_id,
+                    &content_title,
+                    content_kind,
+                    &targets,
+                    bytes,
+                    beams,
+                )
+            };
+
+            match recorded {
+                Ok(tr) => {
+                    let targets_label = format_targets_label(&targets);
+                    let bytes_fmt = format_leaderboard_bytes(bytes);
+                    let total_fmt = format_leaderboard_bytes(tr.total_transfer_bytes);
+                    let receipt = format!(
+                        "🌍 **全球法布施功德回执**\n• 布施内容：《{}》\n• 送达节点：{}（{} 束法光，本次 {}）\n• 累计法布施：{}（共 {} 次）\n愿法音遍传十方，一切有情同沾法喜 🙏",
+                        content_title, targets_label, beams, bytes_fmt, total_fmt, tr.total_transfer_count
+                    );
+                    send_bot_api_dm_receipt(&state, auth.user_id, &receipt).await;
+
+                    let summary = format!(
+                        "已完成全球法布施：《{}》已向 {} 送出（{} 束法光，本次 {}），累计法布施 {}（共 {} 次）。",
+                        content_title,
+                        targets_label,
+                        beams,
+                        bytes_fmt,
+                        total_fmt,
+                        tr.total_transfer_count
+                    );
+                    let state_summary = json!({
+                        "active_tab": "headless",
+                        "execution_surface": "server_action",
+                        "is_transferring": false,
+                        "current_sending_scripture": content_title,
+                        "current_sending_country": targets_label,
+                        "global_sent_count": beams,
+                        "global_data_sent_formatted": bytes_fmt,
+                        "total_transfer_bytes": tr.total_transfer_bytes,
+                        "total_transfer_bytes_formatted": total_fmt,
+                        "total_transfer_count": tr.total_transfer_count,
+                        "status_text": summary,
+                    });
+                    rich_tool_response(
+                        StatusCode::OK,
+                        true,
+                        summary,
+                        json!({
+                            "content_title": content_title,
+                            "content_kind": content_kind,
+                            "resolved_id": resolved_id,
+                            "target_countries": targets,
+                            "target_label": targets_label,
+                            "beam_count": beams,
+                            "bytes_sent": bytes,
+                            "bytes_sent_formatted": bytes_fmt,
+                            "looping": looping,
+                            "total_transfer_bytes": tr.total_transfer_bytes,
+                            "total_transfer_bytes_formatted": total_fmt,
+                            "total_transfer_count": tr.total_transfer_count,
+                            "execution_surface": "server_action",
+                        }),
+                        Some(state_summary),
+                        vec![open_miniapp_button(&state, "🌍 打开 全球法布施 查看地球法光")],
+                    )
+                }
+                Err(e) => rich_tool_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    e.to_string(),
+                    json!({ "error": "internal_error" }),
+                ),
+            }
+        }
+        "fabushi_record_practice" => {
+            let auth = match require_agent_user(auth_opt) {
+                Ok(a) => a,
+                Err(resp) => return resp,
+            };
+            if let Err(e) = ensure_fabushi_user(&state, &auth) {
+                return rich_tool_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    e,
+                    json!({ "error": "internal_error" }),
+                );
+            }
+
+            let raw_sutra = arg_str(&req.arguments, &["sutra", "sutra_name", "title"]);
+            let chant_count = arg_u32(&req.arguments, &["chant_count", "count"])
+                .unwrap_or(108)
+                .clamp(1, 100_000);
+            let duration_minutes = arg_u32(&req.arguments, &["duration_minutes", "minutes"])
+                .unwrap_or(15)
+                .clamp(0, 1_440);
+            let note = arg_str(&req.arguments, &["note", "notes"]).or(Some("AI 伴生助手共修记录"));
+
+            let saved = {
+                let conn = state.db_lock();
+                let resolved_sutra = if let Some(raw) = raw_sutra {
+                    if let Some(canonical) = find_sutra_fuzzy(raw) {
+                        canonical.title.clone()
+                    } else {
+                        let norm = normalize_scripture_query(raw);
+                        if norm.is_empty() {
+                            "心经".to_string()
+                        } else {
+                            norm
+                        }
+                    }
+                } else {
+                    storage::get_locked_practice(&conn, auth.user_id)
+                        .ok()
+                        .flatten()
+                        .map(|lp| lp.title)
+                        .unwrap_or_else(|| "心经".to_string())
+                };
+                storage::record_practice_session(
+                    &conn,
+                    auth.user_id,
+                    &resolved_sutra,
+                    duration_minutes,
+                    chant_count,
+                    None,
+                    None,
+                    note,
+                )
+            };
+
+            match saved {
+                Ok(ps) => {
+                    let notes_suffix = ps
+                        .record
+                        .notes
+                        .as_deref()
+                        .map(|n| format!("\n• 修行感悟：{n}"))
+                        .unwrap_or_default();
+                    let receipt = format!(
+                        "🪷 **禅室共修功德回执**\n• 修行功课：《{}》\n• 本次记录：诵持 {} 遍 · {} 分钟\n• 累计共修：{} 次 · 连续 {} 天{}\n随喜赞叹，愿以此功德庄严佛净土 🙏",
+                        ps.record.sutra_name,
+                        ps.record.chant_count,
+                        ps.record.duration_minutes,
+                        ps.profile.total_practice_sessions,
+                        ps.profile.consecutive_days,
+                        notes_suffix
+                    );
+                    send_bot_api_dm_receipt(&state, auth.user_id, &receipt).await;
+
+                    let summary = format!(
+                        "已记录《{}》共修功课：诵持 {} 遍、{} 分钟（累计共修 {} 次，连续 {} 天）。",
+                        ps.record.sutra_name,
+                        ps.record.chant_count,
+                        ps.record.duration_minutes,
+                        ps.profile.total_practice_sessions,
+                        ps.profile.consecutive_days,
+                    );
+                    let state_summary = json!({
+                        "active_tab": "headless",
+                        "execution_surface": "server_action",
+                        "is_in_session": false,
+                        "total_practice_sessions": ps.profile.total_practice_sessions,
+                        "total_practice_minutes": ps.profile.total_practice_minutes,
+                        "total_practice_chants": ps.profile.total_practice_chants,
+                        "consecutive_days": ps.profile.consecutive_days,
+                        "total_transfer_bytes": ps.profile.total_transfer_bytes,
+                        "total_transfer_count": ps.profile.total_transfer_count,
+                        "status_text": summary,
+                    });
+                    rich_tool_response(
+                        StatusCode::OK,
+                        true,
+                        summary,
+                        json!({
+                            "record": ps.record,
+                            "practice_stats": ps.practice_stats,
+                            "profile": ps.profile,
+                            "unlocked_achievement_ids": ps.unlocked_achievement_ids,
+                            "execution_surface": "server_action",
+                        }),
+                        Some(state_summary),
+                        vec![open_miniapp_button(&state, "🧘 打开净心禅室查看修行记录")],
+                    )
+                }
+                Err(e) => rich_tool_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    e.to_string(),
+                    json!({ "error": "internal_error" }),
+                ),
+            }
+        }
+        "fabushi_stop_dharma" => {
+            let auth = match require_agent_user(auth_opt) {
+                Ok(a) => a,
+                Err(resp) => return resp,
+            };
+            match query_user_status_snapshot(&state, &auth) {
+                Ok((profile, _, _, state_summary)) => {
+                    let summary = "当前运行在无头服务端模式（server_action），没有进行中的前台循环法布施任务；若前台小程序仍在循环发送，请在小程序界面点击停止。";
+                    rich_tool_response(
+                        StatusCode::OK,
+                        true,
+                        summary,
+                        json!({
+                            "stopped": false,
+                            "foreground_loop_active": false,
+                            "execution_surface": "server_action",
+                            "total_transfer_bytes": profile.total_transfer_bytes,
+                            "total_transfer_count": profile.total_transfer_count,
+                        }),
+                        Some(state_summary),
+                        vec![open_miniapp_button(&state, "🪷 打开 全球法布施")],
+                    )
+                }
+                Err(e) => rich_tool_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    e,
+                    json!({ "error": "internal_error" }),
+                ),
+            }
+        }
+        "fabushi_start_zen_practice" | "fabushi_switch_tab" | "fabushi_open_sheet" => {
+            rich_tool_error(
+                StatusCode::OK,
+                "requires_webview_surface",
+                format!(
+                    "工具 `{tool}` 需要前台小程序界面（web_mcp），无法在无头服务端模式下执行，请打开「全球法布施」小程序操作。"
+                ),
+                json!({
+                    "error": "requires_webview_surface",
+                    "tool": tool,
+                    "required_surface": "web_mcp",
+                }),
+            )
+        }
+        _ => rich_tool_error(
+            StatusCode::OK,
+            "unknown_tool",
+            format!("未知小程序工具：{tool}"),
+            json!({
+                "error": "unknown_tool",
+                "tool": tool,
+                "supported_headless_tools": [
+                    "fabushi_send_dharma",
+                    "fabushi_stop_dharma",
+                    "fabushi_get_status",
+                    "fabushi_list_sutras",
+                    "fabushi_read_sutra",
+                    "fabushi_record_practice"
+                ]
+            }),
+        ),
+    }
+}
+
 async fn permissive_cors(req: Request, next: Next) -> Response {
     let mut resp = if req.method() == Method::OPTIONS {
         StatusCode::OK.into_response()
@@ -1023,6 +1961,9 @@ pub fn build_router(state: Arc<FabushiServerState>) -> Router {
         .route("/health", get(health_handler))
         .route("/", get(serve_index))
         .route("/index.html", get(serve_index))
+        .route("/.well-known/fabushi-miniapp.json", get(serve_capability_manifest))
+        .route("/api/v1/fabushi-miniapp/manifest.json", get(serve_capability_manifest))
+        .route("/api/v1/fabushi-miniapp/agent-action", post(agent_action_handler))
         .route("/js/telegram-web-app.js", get(serve_telegram_sdk_proxy))
         .route("/api/v1/fabushi-miniapp/app.wasm", get(serve_app_wasm))
         .route("/api/v1/fabushi-miniapp/assets/{*name}", get(serve_asset))
@@ -1082,6 +2023,31 @@ mod tests {
         out
     }
 
+    fn open_test_state(bot_token: &str) -> Arc<FabushiServerState> {
+        Arc::new(
+            FabushiServerState::open(FabushiServerConfig {
+                im_server_url: String::new(),
+                bot_token: bot_token.to_string(),
+                bot_username: "fabushi_bot".to_string(),
+                short_name: "fabushi".to_string(),
+                db_path: PathBuf::from(":memory:"),
+                ai_base_url: None,
+                ai_api_key: None,
+                ai_model: None,
+            })
+            .expect("open in-memory server state"),
+        )
+    }
+
+    async fn response_json(resp: Response) -> (StatusCode, Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("read body");
+        let val: Value = serde_json::from_slice(&bytes).expect("valid JSON response");
+        (status, val)
+    }
+
     #[test]
     fn verifies_standard_telegram_webapp_init_data_hmac() {
         let token = "123456:AAFakeExternalBotTokenForUnitTests";
@@ -1104,5 +2070,251 @@ mod tests {
         assert!(ct_eq_bytes(b"abc", b"abc"));
         assert!(!ct_eq_bytes(b"abc", b"abd"));
         assert!(!ct_eq_bytes(b"abc", b"ab"));
+    }
+
+    #[tokio::test]
+    async fn serves_well_known_manifest_with_cache_header_and_inferred_action_url() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:18090"));
+        let resp = serve_capability_manifest(headers).await;
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=300")
+        );
+        let (status, body) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["schema_version"], 1);
+        assert_eq!(body["short_name"], "fabushi");
+        let action_url = body["server_action_url"]
+            .as_str()
+            .expect("server_action_url present");
+        assert!(action_url.ends_with("/api/v1/fabushi-miniapp/agent-action"));
+        if std::env::var("FABUSHI_MINIAPP_PUBLIC_URL")
+            .ok()
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true)
+        {
+            assert_eq!(
+                action_url,
+                "http://127.0.0.1:18090/api/v1/fabushi-miniapp/agent-action"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_action_enforces_auth_and_executes_hybrid_tools_against_sqlite() {
+        let token = "123456:AAFakeExternalBotTokenForUnitTests";
+        let state = open_test_state(token);
+
+        // 1. Unauthenticated request is rejected fail-closed with 401.
+        let (st, unauth) = response_json(
+            agent_action_handler(
+                HeaderMap::new(),
+                State(state.clone()),
+                Json(AgentActionRequest {
+                    tool: "fabushi_list_sutras".to_string(),
+                    arguments: json!({}),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(unauth["ok"], false);
+
+        // 2. X-Fabushi-Bot-Token auth works for catalog & user-scoped headless tools.
+        let mut bot_headers = HeaderMap::new();
+        bot_headers.insert("x-fabushi-bot-token", HeaderValue::from_static(token));
+
+        let (st, list_res) = response_json(
+            agent_action_handler(
+                bot_headers.clone(),
+                State(state.clone()),
+                Json(AgentActionRequest {
+                    tool: "fabushi_list_sutras".to_string(),
+                    arguments: json!({}),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(list_res["ok"], true);
+        assert_eq!(list_res["data"]["total_sutras"], 8);
+        assert_eq!(list_res["data"]["total_packages"], 12);
+
+        // 3. fabushi_read_sutra returns full canonical text and fails honestly on unknown sutra.
+        let (_, read_ok) = response_json(
+            agent_action_handler(
+                bot_headers.clone(),
+                State(state.clone()),
+                Json(AgentActionRequest {
+                    tool: "fabushi_read_sutra".to_string(),
+                    arguments: json!({ "sutra": "《金刚经》" }),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(read_ok["ok"], true);
+        assert_eq!(read_ok["data"]["title"], "金刚经");
+        assert!(read_ok["data"]["content"].as_str().unwrap().contains("须菩提"));
+
+        let (_, read_missing) = response_json(
+            agent_action_handler(
+                bot_headers.clone(),
+                State(state.clone()),
+                Json(AgentActionRequest {
+                    tool: "fabushi_read_sutra".to_string(),
+                    arguments: json!({ "sutra": "大悲咒" }),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(read_missing["ok"], false);
+        assert_eq!(read_missing["available_sutras"].as_array().unwrap().len(), 8);
+
+        // 4. fabushi_send_dharma via signed Telegram WebApp initData records real SQLite transfer.
+        let mut tma_headers = HeaderMap::new();
+        tma_headers.insert(
+            "x-telegram-init-data",
+            HeaderValue::from_str(&sign_test_init_data(token, 500_001, "lotus_agent")).unwrap(),
+        );
+        let (_, send_ok) = response_json(
+            agent_action_handler(
+                tma_headers.clone(),
+                State(state.clone()),
+                Json(AgentActionRequest {
+                    tool: "fabushi_send_dharma".to_string(),
+                    arguments: json!({ "sutra": "《金刚经》", "target_country": "CN" }),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(send_ok["ok"], true);
+        assert_eq!(send_ok["data"]["content_title"], "金刚经");
+        assert_eq!(send_ok["data"]["target_countries"], json!(["CN"]));
+        assert_eq!(send_ok["data"]["total_transfer_count"], 1);
+        assert!(!send_ok["buttons"].as_array().unwrap().is_empty());
+
+        // 5. fabushi_send_dharma rejects unknown sutra honestly (no silent fallback).
+        let (_, send_unknown) = response_json(
+            agent_action_handler(
+                tma_headers.clone(),
+                State(state.clone()),
+                Json(AgentActionRequest {
+                    tool: "fabushi_send_dharma".to_string(),
+                    arguments: json!({ "sutra": "阿弥陀经", "target_country": "ALL" }),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(send_unknown["ok"], false);
+        assert_eq!(send_unknown["error"], "sutra_not_found");
+
+        // 6. fabushi_record_practice persists to SQLite and fabushi_get_status reflects totals.
+        let (_, prac_ok) = response_json(
+            agent_action_handler(
+                tma_headers.clone(),
+                State(state.clone()),
+                Json(AgentActionRequest {
+                    tool: "fabushi_record_practice".to_string(),
+                    arguments: json!({
+                        "sutra": "心经",
+                        "chant_count": 108,
+                        "duration_minutes": 20,
+                        "note": "早课回向"
+                    }),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(prac_ok["ok"], true);
+        assert_eq!(prac_ok["data"]["record"]["sutra_name"], "心经");
+        assert_eq!(prac_ok["data"]["record"]["chant_count"], 108);
+
+        let (_, status_ok) = response_json(
+            agent_action_handler(
+                tma_headers.clone(),
+                State(state.clone()),
+                Json(AgentActionRequest {
+                    tool: "fabushi_get_status".to_string(),
+                    arguments: json!({}),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status_ok["ok"], true);
+        assert_eq!(status_ok["state_summary"]["total_transfer_count"], 1);
+        assert_eq!(status_ok["state_summary"]["total_practice_sessions"], 1);
+        assert_eq!(status_ok["state_summary"]["total_practice_chants"], 108);
+
+        // 7. fabushi_stop_dharma reports honest headless state.
+        let (_, stop_ok) = response_json(
+            agent_action_handler(
+                tma_headers,
+                State(state),
+                Json(AgentActionRequest {
+                    tool: "fabushi_stop_dharma".to_string(),
+                    arguments: json!({}),
+                    user_id: None,
+                    username: None,
+                    display_name: None,
+                    user: None,
+                    resource_uri: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(stop_ok["ok"], true);
+        assert_eq!(stop_ok["data"]["foreground_loop_active"], false);
     }
 }

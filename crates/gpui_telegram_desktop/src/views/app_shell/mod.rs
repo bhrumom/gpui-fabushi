@@ -7,6 +7,7 @@ pub mod desktop_platform_im_bridge;
 pub mod fabushi_local_harness;
 pub mod gift_resale_filter;
 pub mod local_coding_runtime;
+pub mod local_miniapp_bridge;
 pub mod local_subscription_bridge;
 pub mod main_window;
 pub mod menu_action_with_thumbnail;

@@ -247,6 +247,8 @@ impl MiniAppWebMcpBroker {
         }
         cmd.bot_username = cmd.bot_username.trim().trim_start_matches('@').to_string();
         cmd.short_name = cmd.short_name.trim().to_string();
+        let target_bot_username = cmd.bot_username.clone();
+        let target_short_name = cmd.short_name.clone();
 
         let status_text = cmd
             .status_message
@@ -255,6 +257,10 @@ impl MiniAppWebMcpBroker {
             .unwrap_or_else(|| match cmd.operation.as_str() {
                 "discover" => "正在读取小程序 WebMCP 工具清单...".to_string(),
                 "get_state" => "正在读取小程序当前界面状态...".to_string(),
+                "read_resource" => format!(
+                    "正在读取小程序资源: {}",
+                    cmd.resource_uri.as_deref().unwrap_or("resource")
+                ),
                 "call_tool" => format!(
                     "AI 正在操控小程序: {}",
                     cmd.tool_name.as_deref().unwrap_or("tool")
@@ -293,7 +299,21 @@ impl MiniAppWebMcpBroker {
         self.pending_rpcs.write().remove(&request_id);
 
         match wait_res {
-            Ok(Ok(resp)) => Ok(Some(resp)),
+            Ok(Ok(resp)) => {
+                if let Some(state) = self.state_weak.get().and_then(|w| w.upgrade()) {
+                    if let Ok(Some(app)) =
+                        state.db.get_mini_app(&target_bot_username, &target_short_name)
+                    {
+                        crate::miniapp_famap::cache_live_webmcp_response(
+                            &state.db,
+                            user_id.0 as i64,
+                            &app,
+                            &resp,
+                        );
+                    }
+                }
+                Ok(Some(resp))
+            }
             Ok(Err(_)) => Err("WebMCP client RPC channel dropped".to_string()),
             Err(_) => Err(format!(
                 "Timed out after {}s waiting for client WebMCP response ({request_id})",
@@ -357,6 +377,7 @@ impl MiniAppWebMcpBroker {
             tool_name: None,
             arguments: serde_json::json!({ "reason": reason }),
             status_message: Some(reason.to_string()),
+            resource_uri: None,
         };
 
         self.broadcast_control_status(

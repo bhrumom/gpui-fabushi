@@ -2071,6 +2071,216 @@ pub fn canonical_router() -> Router<Arc<AppState>> {
         .route("/api/v1/fabushi/relay/tools", post(relay_register_tool))
         .route("/api/v1/fabushi/relay/grants", post(relay_register_grant))
         .route("/api/v1/fabushi/relay/revoke", post(relay_revoke))
+        // Canonical FAMAP v1 Mini-App Registry & Capability Manifest APIs
+        .route("/api/v1/fabushi/miniapps", get(fabushi_miniapps_list))
+        .route(
+            "/api/v1/fabushi/miniapps/{bot}/{short}/manifest",
+            get(fabushi_miniapp_manifest_get).put(fabushi_miniapp_manifest_put),
+        )
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FabushiMiniAppsListQuery {
+    q: Option<String>,
+    category: Option<String>,
+}
+
+/// GET /api/v1/fabushi/miniapps
+async fn fabushi_miniapps_list(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<FabushiMiniAppsListQuery>,
+) -> Response {
+    let q = query.q.as_deref().unwrap_or("");
+    let cat = query.category.as_deref();
+    let uid = auth.user_id.0 as i64;
+    let installed_map: std::collections::HashMap<String, (i64, bool)> = state
+        .db
+        .list_user_installed_mini_apps(uid)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(app, install, _)| (app.app_id, (install.companion_chat_id, install.allow_write_access)))
+        .collect();
+    match state.db.search_published_mini_apps(q, cat) {
+        Ok(list) => {
+            let apps: Vec<gpui_telegram_proto::MiniAppEntry> = list
+                .iter()
+                .map(|a| {
+                    crate::routes::bots_miniapps::miniapp_record_to_entry(
+                        &state,
+                        a,
+                        uid,
+                        Some(&installed_map),
+                    )
+                })
+                .collect();
+            ok_json(json!({
+                "apps": apps,
+                "count": apps.len(),
+                "total": apps.len(),
+            }))
+        }
+        Err(e) => crate::routes::err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "miniapps_list_failed",
+            &e.to_string(),
+        ),
+    }
+}
+
+/// GET /api/v1/fabushi/miniapps/{bot}/{short}/manifest
+async fn fabushi_miniapp_manifest_get(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path((bot, short)): Path<(String, String)>,
+) -> Response {
+    let Some(app) = state.db.get_mini_app(&bot, &short).ok().flatten() else {
+        return crate::routes::err_resp(
+            StatusCode::NOT_FOUND,
+            "miniapp_not_found",
+            "Mini App not found",
+        );
+    };
+    if !app.is_published
+        && crate::routes::hermes::caller_owns_bot_or_admin(
+            &state,
+            auth.user_id,
+            app.bot_user_id.max(0) as u64,
+        )
+        .is_err()
+    {
+        return crate::routes::err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the bot owner or server admin can view an unpublished Mini App manifest",
+        );
+    }
+    ok_json(crate::miniapp_famap::build_merged_manifest_response(&app))
+}
+
+/// PUT /api/v1/fabushi/miniapps/{bot}/{short}/manifest
+async fn fabushi_miniapp_manifest_put(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path((bot, short)): Path<(String, String)>,
+    Json(req): Json<gpui_telegram_proto::UpdateMiniAppManifestRequest>,
+) -> Response {
+    let Some(app) = state.db.get_mini_app(&bot, &short).ok().flatten() else {
+        return crate::routes::err_resp(
+            StatusCode::NOT_FOUND,
+            "miniapp_not_found",
+            "Mini App not found",
+        );
+    };
+    if let Err(resp) = crate::routes::hermes::caller_owns_bot_or_admin(
+        &state,
+        auth.user_id,
+        app.bot_user_id.max(0) as u64,
+    ) {
+        return resp;
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    if req.refresh_from_origin {
+        let fetch_url = req
+            .manifest_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                let existing = app.manifest_url.trim();
+                (!existing.is_empty()).then(|| existing.to_string())
+            })
+            .or_else(|| crate::miniapp_famap::derive_well_known_manifest_url(&app.web_url));
+
+        let Some(target_url) = fetch_url else {
+            return crate::routes::err_resp(
+                StatusCode::BAD_REQUEST,
+                "missing_manifest_url",
+                "Cannot refresh manifest: Mini App has no manifest_url or public HTTP(S) web_url",
+            );
+        };
+        let (sanitized, resolved_url) =
+            match crate::miniapp_famap::fetch_remote_manifest_ssrf_safe(&target_url).await {
+                Ok(v) => v,
+                Err(err) => {
+                    return crate::routes::err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "manifest_fetch_failed",
+                        &err,
+                    );
+                }
+            };
+        let manifest_json = match serde_json::to_string(&sanitized) {
+            Ok(s) => s,
+            Err(e) => {
+                return crate::routes::err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "manifest_serialize_failed",
+                    &e.to_string(),
+                );
+            }
+        };
+        return match state
+            .db
+            .update_mini_app_manifest(&app.app_id, &manifest_json, &resolved_url, now_ms)
+        {
+            Ok(updated) => ok_json(crate::miniapp_famap::build_merged_manifest_response(&updated)),
+            Err(e) => crate::routes::err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "manifest_save_failed",
+                &e.to_string(),
+            ),
+        };
+    }
+
+    let next_manifest_url = if let Some(ref raw_url) = req.manifest_url {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            String::new()
+        } else {
+            if let Err(err) = fabushi_harness::miniapp::validate_manifest_fetch_url(trimmed) {
+                return crate::routes::err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_manifest_url",
+                    &err.to_string(),
+                );
+            }
+            trimmed.to_string()
+        }
+    } else {
+        app.manifest_url.clone()
+    };
+
+    let next_manifest_json = if let Some(ref raw_manifest) = req.capability_manifest {
+        let sanitized = crate::miniapp_famap::sanitize_proto_manifest(raw_manifest);
+        match serde_json::to_string(&sanitized) {
+            Ok(s) => s,
+            Err(e) => {
+                return crate::routes::err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "manifest_serialize_failed",
+                    &e.to_string(),
+                );
+            }
+        }
+    } else {
+        app.capability_manifest_json.clone()
+    };
+
+    match state
+        .db
+        .update_mini_app_manifest(&app.app_id, &next_manifest_json, &next_manifest_url, now_ms)
+    {
+        Ok(updated) => ok_json(crate::miniapp_famap::build_merged_manifest_response(&updated)),
+        Err(e) => crate::routes::err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "manifest_save_failed",
+            &e.to_string(),
+        ),
+    }
 }
 
 #[cfg(test)]

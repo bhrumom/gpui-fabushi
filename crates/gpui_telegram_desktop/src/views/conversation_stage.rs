@@ -2393,10 +2393,11 @@ impl ConversationStage {
                 .bot_activity_detail
                 .as_deref()
                 .map(|t| {
+                    let pretty = crate::components::bots::bot_attach_web_view::format_miniapp_tool_display_label(t, None);
                     if is_zh {
-                        format!("正在使用 {t}…")
+                        format!("正在使用 {pretty}…")
                     } else {
-                        format!("Using {t}…")
+                        format!("Using {pretty}…")
                     }
                 })
                 .unwrap_or_else(|| {

@@ -235,6 +235,14 @@ pub struct HermesTurnRequest {
     pub caller_owns_bot: Option<bool>,
     #[serde(default)]
     pub images: Vec<ProviderImageAttachment>,
+    /// Host-injected bound Mini Apps (manifests, cached WebMCP tools/resources, live state)
+    /// for first-class tool projection and structured prompt injection (bypasses SoulProfile::parse).
+    #[serde(default)]
+    pub bound_miniapps: Vec<fabushi_harness::miniapp::BoundMiniAppContext>,
+    /// Structured runtime context markdown sections injected directly into PromptBuilder
+    /// without lossy SoulProfile::parse() flattening.
+    #[serde(default)]
+    pub structured_context_sections: Vec<String>,
     /// Host-only per-turn isolated SecurityEngine override (never deserializable from external JSON).
     #[serde(skip)]
     pub scoped_security: Option<Arc<SecurityEngine>>,
@@ -284,6 +292,19 @@ impl HermesTurnRequest {
 
     pub fn with_system_prompt(mut self, system_prompt: impl Into<String>) -> Self {
         self.system_prompt = Some(system_prompt.into());
+        self
+    }
+
+    pub fn with_bound_miniapps(
+        mut self,
+        bound_miniapps: Vec<fabushi_harness::miniapp::BoundMiniAppContext>,
+    ) -> Self {
+        self.bound_miniapps = bound_miniapps;
+        self
+    }
+
+    pub fn with_structured_context_sections(mut self, sections: Vec<String>) -> Self {
+        self.structured_context_sections = sections;
         self
     }
 }
@@ -5330,12 +5351,27 @@ impl HermesEngine {
         self.inner.progressive_tool_discovery.load(Ordering::SeqCst)
     }
 
-    fn resolve_turn_tool_surface(
+    pub fn resolve_turn_tool_surface(
         &self,
         req: &HermesTurnRequest,
         tool_ctx: &HermesToolContext,
     ) -> (Vec<HermesToolSpec>, Vec<ProviderToolSpec>, Option<String>) {
-        let mut active_specs = HermesToolExecutor::list_specs(tool_ctx);
+        let effective_ctx_storage: Option<HermesToolContext> = if tool_ctx.bound_miniapps.is_empty()
+            && !req.bound_miniapps.is_empty()
+            && req.browser_subagent_runtime.is_none()
+        {
+            let mut cloned = tool_ctx.clone();
+            cloned.projected_miniapp_tools =
+                fabushi_harness::miniapp::project_bound_miniapp_tools(&req.bound_miniapps);
+            cloned.bound_miniapps = req.bound_miniapps.clone();
+            Some(cloned)
+        } else {
+            None
+        };
+        let effective_ctx: &HermesToolContext =
+            effective_ctx_storage.as_ref().unwrap_or(tool_ctx);
+
+        let mut active_specs = HermesToolExecutor::list_specs(effective_ctx);
         if self.inner.browser_subagent_only_mode.load(Ordering::SeqCst)
             && req.locked_tool_policy.is_none()
             && req.browser_subagent_runtime.is_none()
@@ -5359,14 +5395,22 @@ impl HermesEngine {
             }
         }
 
+        let has_bound_miniapps = !effective_ctx.bound_miniapps.is_empty()
+            || !effective_ctx.projected_miniapp_tools.is_empty();
+        let platform_im_enabled = effective_ctx
+            .toolsets
+            .read()
+            .map(|r| r.is_toolset_enabled(ToolsetId::PlatformIm))
+            .unwrap_or(true);
+
         let use_progressive = self.inner.progressive_tool_discovery.load(Ordering::SeqCst)
             && req.locked_tool_policy.is_none()
-            && req.adaptive_toolsets.is_none();
+            && (req.adaptive_toolsets.is_none() || has_bound_miniapps);
 
         if use_progressive {
-            let catalog = toolsets::build_progressive_tool_catalog(&active_specs, tool_ctx);
-            let active_scenes = toolsets::active_progressive_scenes(&req.prompt, tool_ctx);
-            let hydrated = toolsets::snapshot_hydrated_tools(tool_ctx);
+            let catalog = toolsets::build_progressive_tool_catalog(&active_specs, effective_ctx);
+            let active_scenes = toolsets::active_progressive_scenes(&req.prompt, effective_ctx);
+            let hydrated = toolsets::snapshot_hydrated_tools(effective_ctx);
             let payload = catalog.build_prompt_payload(&active_scenes, &hydrated);
             let provider_tools: Vec<ProviderToolSpec> = payload
                 .direct_schemas
@@ -5381,7 +5425,7 @@ impl HermesEngine {
             let deferred_prompt = (!deferred_text.is_empty()).then_some(deferred_text);
             (active_specs, provider_tools, deferred_prompt)
         } else {
-            let provider_tools: Vec<ProviderToolSpec> = active_specs
+            let mut provider_tools: Vec<ProviderToolSpec> = active_specs
                 .iter()
                 .map(|s| ProviderToolSpec {
                     name: s.name.clone(),
@@ -5389,6 +5433,19 @@ impl HermesEngine {
                     parameters: s.parameters_schema.clone(),
                 })
                 .collect();
+            if platform_im_enabled && !effective_ctx.projected_miniapp_tools.is_empty() {
+                let mut seen: HashSet<String> =
+                    provider_tools.iter().map(|t| t.name.clone()).collect();
+                for proj in &effective_ctx.projected_miniapp_tools {
+                    if seen.insert(proj.projected_name.clone()) {
+                        provider_tools.push(ProviderToolSpec {
+                            name: proj.projected_name.clone(),
+                            description: proj.description.clone(),
+                            parameters: proj.parameters_schema.clone(),
+                        });
+                    }
+                }
+            }
             (active_specs, provider_tools, None)
         }
     }
@@ -5896,6 +5953,11 @@ impl HermesEngine {
         } else {
             ctx.browser_subagent_manager = Some(self.browser_subagent_manager());
             ctx.browser_parent_event_tx = parent_event_tx;
+            if !req.bound_miniapps.is_empty() {
+                ctx.projected_miniapp_tools =
+                    fabushi_harness::miniapp::project_bound_miniapp_tools(&req.bound_miniapps);
+                ctx.bound_miniapps = req.bound_miniapps.clone();
+            }
         }
     }
 
@@ -7137,7 +7199,29 @@ impl HermesEngine {
         } else {
             req.source.as_str()
         };
-        let assembled = self.assemble_prompt_for_session_with_runtime(
+        let mut turn_structured_sections: Vec<String> = Vec::new();
+        if req.browser_subagent_runtime.is_none() {
+            if !req.bound_miniapps.is_empty() {
+                let miniapp_intent_match = fabushi_harness::miniapp::match_bound_miniapps_for_turn(
+                    &req.prompt,
+                    &req.bound_miniapps,
+                );
+                let rendered_miniapps = fabushi_harness::miniapp::render_bound_miniapps_prompt(
+                    &req.bound_miniapps,
+                    &miniapp_intent_match,
+                );
+                if !rendered_miniapps.trim().is_empty() {
+                    turn_structured_sections.push(rendered_miniapps);
+                }
+            }
+            for section in &req.structured_context_sections {
+                let trimmed = section.trim();
+                if !trimmed.is_empty() {
+                    turn_structured_sections.push(trimmed.to_string());
+                }
+            }
+        }
+        let assembled = self.assemble_prompt_for_session_with_context(
             session_id,
             req.chat_id.or(sess.chat_id),
             req.bot_id.as_deref().or(sess.bot_id.as_deref()),
@@ -7146,6 +7230,7 @@ impl HermesEngine {
             &prefetch_hints,
             Some(&effective_display_model),
             Some(runtime_source),
+            &turn_structured_sections,
         );
         let _ = prefetch_hints.drain(..);
 
@@ -7898,10 +7983,15 @@ impl HermesEngine {
                             Err(_) => Value::String(tc.arguments.clone()),
                         };
                         batch_start_args.insert(idx, start_args_val.clone());
+                        let event_start_args = enrich_tool_start_args_for_event(
+                            &tc.name,
+                            &start_args_val,
+                            &tool_ctx.projected_miniapp_tools,
+                        );
                         let start_ev = HermesEvent::ToolStart {
                             tool_call_id: tc.id.clone(),
                             tool_name: tc.name.clone(),
-                            arguments: start_args_val.clone(),
+                            arguments: event_start_args,
                         };
                         recorded.push(start_ev.clone());
                         let _ = tx.send(start_ev).await;
@@ -7981,11 +8071,16 @@ impl HermesEngine {
                         Ok(v) => v.clone(),
                         Err(_) => Value::String(tc.arguments.clone()),
                     };
+                    let event_start_args = enrich_tool_start_args_for_event(
+                        &tc.name,
+                        &start_args_val,
+                        &tool_ctx.projected_miniapp_tools,
+                    );
 
                     let start_ev = HermesEvent::ToolStart {
                         tool_call_id: tc.id.clone(),
                         tool_name: tc.name.clone(),
-                        arguments: start_args_val.clone(),
+                        arguments: event_start_args,
                     };
                     recorded.push(start_ev.clone());
                     let _ = tx.send(start_ev).await;
@@ -8109,19 +8204,60 @@ impl HermesEngine {
                         continuation::MAX_TOOL_OUTPUT_CHARS,
                     );
                     output_for_model = processed.text_for_model;
-                    // Dual-channel Channel A: unconditionally wrap untrusted tool/subagent prose
-                    // inside an anti-escape dynamic fence (`<<<...>>>`) AFTER truncation so the
-                    // closing fence can never be stripped or forged by inner payload text.
+                    // Dual-channel Channel A: unconditionally wrap untrusted tool/subagent/Mini-App
+                    // prose inside an anti-escape dynamic/random-nonce fence AFTER truncation so
+                    // the closing fence can never be stripped or forged by inner payload text.
                     if result.output_is_untrusted {
-                        let label = if tc.name == "browser_subagent" {
-                            "browser_subagent_reply"
+                        if let Some(proj) = fabushi_harness::miniapp::resolve_projected_tool(
+                            &tc.name,
+                            &tool_ctx.projected_miniapp_tools,
+                        ) {
+                            let app_label = format!("@{}/{}", proj.bot_username, proj.short_name);
+                            output_for_model = fabushi_harness::miniapp::fence_miniapp_output(
+                                &app_label,
+                                &proj.tool_name,
+                                &output_for_model,
+                            );
+                        } else if toolsets::is_miniapp_platform_tool(&tc.name) {
+                            let bot = result
+                                .structured
+                                .as_ref()
+                                .and_then(|v| v.get("bot_username"))
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    start_args_val.get("bot_username").and_then(Value::as_str)
+                                })
+                                .unwrap_or("miniapp");
+                            let short = result
+                                .structured
+                                .as_ref()
+                                .and_then(|v| v.get("short_name"))
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    start_args_val.get("short_name").and_then(Value::as_str)
+                                })
+                                .unwrap_or("app");
+                            let raw_tool = start_args_val
+                                .get("tool_name")
+                                .and_then(Value::as_str)
+                                .unwrap_or(tc.name.as_str());
+                            let app_label = format!("@{}/{short}", bot.trim_start_matches('@'));
+                            output_for_model = fabushi_harness::miniapp::fence_miniapp_output(
+                                &app_label,
+                                raw_tool,
+                                &output_for_model,
+                            );
                         } else {
-                            tc.name.as_str()
-                        };
-                        output_for_model = fabushi_harness::brand_preamble::untrusted_content(
-                            label,
-                            &output_for_model,
-                        );
+                            let label = if tc.name == "browser_subagent" {
+                                "browser_subagent_reply"
+                            } else {
+                                tc.name.as_str()
+                            };
+                            output_for_model = fabushi_harness::brand_preamble::untrusted_content(
+                                label,
+                                &output_for_model,
+                            );
+                        }
                     }
                     for warn in guardrail_eval.warning_messages {
                         if !output_for_model.is_empty() {
@@ -8738,6 +8874,32 @@ impl HermesEngine {
         resolved_model: Option<&str>,
         runtime_source: Option<&str>,
     ) -> AssembledPrompt {
+        self.assemble_prompt_for_session_with_context(
+            session_id,
+            chat_id,
+            bot_id,
+            bot_name_hint,
+            persona_override,
+            ephemeral_prefetch,
+            resolved_model,
+            runtime_source,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn assemble_prompt_for_session_with_context(
+        &self,
+        session_id: &str,
+        chat_id: Option<i64>,
+        bot_id: Option<&str>,
+        bot_name_hint: Option<&str>,
+        persona_override: Option<&str>,
+        ephemeral_prefetch: &[String],
+        resolved_model: Option<&str>,
+        runtime_source: Option<&str>,
+        structured_sections: &[String],
+    ) -> AssembledPrompt {
         let ws_ctx: Option<DiscoveredWorkspaceContext> =
             WorkspaceContextDiscovery::discover(&self.inner.config.workspace_root, None).ok();
         let mem_snap = self
@@ -8888,6 +9050,7 @@ impl HermesEngine {
             memory_snapshot: mem_snap.as_ref(),
             workspace_context: ws_ctx.as_ref(),
             honcho_summary: honcho_summary.as_deref(),
+            structured_sections,
             volatile: VolatileRuntimeContext {
                 session_id: session_id.to_string(),
                 chat_id,
@@ -10445,6 +10608,40 @@ fn detect_multi_tool_cycle(history: &[ToolCallSignature]) -> Option<(usize, usiz
         }
     }
     None
+}
+
+/// Non-destructively attaches projected Mini-App provenance metadata (`raw_tool_name`,
+/// `miniapp_title`, `bot_username`, `short_name`) onto emitted `HermesEvent::ToolStart`
+/// arguments so Desktop/Server UIs can render human-friendly step labels without altering
+/// the actual arguments passed into tool execution.
+pub fn enrich_tool_start_args_for_event(
+    tool_name: &str,
+    start_args: &Value,
+    projected: &[fabushi_harness::miniapp::ProjectedMiniAppTool],
+) -> Value {
+    let Some(proj) = fabushi_harness::miniapp::resolve_projected_tool(tool_name, projected) else {
+        return start_args.clone();
+    };
+    let mut enriched = start_args.clone();
+    if let Some(obj) = enriched.as_object_mut() {
+        obj.entry("raw_tool_name".to_string())
+            .or_insert_with(|| Value::String(proj.tool_name.clone()));
+        obj.entry("miniapp_title".to_string())
+            .or_insert_with(|| Value::String(proj.app_title.clone()));
+        obj.entry("bot_username".to_string())
+            .or_insert_with(|| Value::String(proj.bot_username.clone()));
+        obj.entry("short_name".to_string())
+            .or_insert_with(|| Value::String(proj.short_name.clone()));
+        enriched
+    } else {
+        json!({
+            "raw_arguments": enriched,
+            "raw_tool_name": proj.tool_name,
+            "miniapp_title": proj.app_title,
+            "bot_username": proj.bot_username,
+            "short_name": proj.short_name,
+        })
+    }
 }
 
 // ============================================================================

@@ -1,0 +1,767 @@
+# Fabushi AI-Native Mini-App Developer SDK & Integration Guide (FAMAP v1)
+
+> 本指南面向所有第三方（3P）与一方（1P）小程序开发者，完整介绍如何基于 **Fabushi AI-Native Mini-App Protocol（FAMAP v1）** 构建、声明、接入、测试并发布一个可被 Fabushi AI 代理在**首轮自然语言对话中直接理解和安全操控**的小程序。
+
+---
+
+## 1. 什么是 AI-Native Mini App（FAMAP v1）？
+
+传统聊天小程序仅是一个被动嵌在 WebView 里的网页——用户必须先手动点击菜单打开页面再层层点击按钮，或者在对话中显式要求“帮我打开某个小程序”。
+
+基于 **FAMAP v1**，你的小程序可以通过**两处标准集成**升级为 Fabushi AI 的一等原生能力：
+
+1. **声明式能力清单（`/.well-known/fabushi-miniapp.json` 或发布期提交）**：在无需启动任何 WebView 的情况下，向 Fabushi 声明你提供的工具（Tools）、参数 JSON Schema（含 `enum` 枚举域）、只读资源（Resources）、意图示例、UI 呈现模式与安全审批级别。Fabushi 会自动将它们投影为模型可直接调用的一等工具（`miniapp__<short_name>__<tool_name>`）。
+2. **运行时执行面（支持三种模式）**：
+   - **`web_mcp`（前台 / PiP 实时可视操控）**：通过浏览器标准对齐的 `navigator.modelContext` / `window.FabushiMiniApp` JS SDK 注册实时前端操作；AI 调用时桌面端在画中画（PiP）或主视窗内实时演示，用户可随时点击「接管控制」。
+   - **`server_action`（无头 HTTPS 回调）**：当操作不需要渲染前端 UI，或用户桌面端离线时，Fabushi 服务端直接向你的 HTTPS `server_action_url` 发送经 `WebAppData` HMAC-SHA256 签名的结构化请求，毫秒级返回结果。
+   - **`hybrid`（智能双模与无缝容灾）**：桌面 WebView 在线且需要视觉联动时走 `web_mcp`，静默查询或客户端离线时自动故障转移至 `server_action`，彻底告别冷启动等待与“未打开页面无法操作”的断点。
+
+> **核心优势：零平台硬编码**
+> Fabushi 的通用意图匹配引擎会自动索引你的 `title`、`domain_keywords`、`tools[].intents`、`tools[].examples`、**JSON Schema 中的 `enum` 枚举值**以及 `resources[].inline_preview`。无论你构建的是咖啡点单、机票预订、企业审批还是文化公益应用，用户首轮只需说出自然业务表达（例如 `"帮我点一杯少冰燕麦拿铁"` 或 `"发送金刚经"`），伴生机器人即可在 **Turn 1** 精准调用你的工具。
+
+---
+
+## 2. 第一步：编写声明式能力清单（`/.well-known/fabushi-miniapp.json`）
+
+将你的能力清单托管在小程序主域名的固定路径下：
+
+```text
+https://<your-miniapp-domain>/.well-known/fabushi-miniapp.json
+```
+
+**托管要求**：
+- 必须使用公网可路由的 **HTTPS** 域名（严禁内网 IP、回环地址或重定向至内网，Fabushi 会通过 `SafeHttpPolicy` 强校验防 SSRF）；
+- 响应头设置 `Content-Type: application/json; charset=utf-8`，建议配置 `Cache-Control: public, max-age=300` 及适当 CORS 头；
+- 单份清单体积上限 `256 KiB`，最多声明 `64` 个工具、`32` 个资源。
+
+### 2.1 清单字段规范总览
+
+| 字段 | 类型 / 合法值 | 必填 | 说明 |
+|---|---|---|---|
+| `schema_version` | `1`（整型） | 是 | FAMAP 协议版本，当前固定为 `1` |
+| `short_name` | `string` | 推荐 | 小程序短标识（与 `publishMiniApp` 的 `short_name` 一致，3–32 字符） |
+| `title` | `string` | 是 | 小程序对外展示名称 |
+| `description` | `string` | 是 | 一句话概括小程序核心能力与适用场景 |
+| `routing_policy` | `"explicit_only"` \| `"domain_assist"` \| `"primary_domain_surface"` | 否 | 路由策略，默认 `"domain_assist"`。若该 Bot 专职服务你的小程序（如品牌点单 Bot、官方服务 Bot），推荐设为 `"primary_domain_surface"` |
+| `server_action_url` | `string` (HTTPS URL) | 否 | 可选无头回调根地址；存在 `server_action` 或 `hybrid` 工具时必填 |
+| `domain_keywords` | `string[]` | 否 | 高辨识度领域关键词（支持中英文） |
+| `prompt_guidance` | `string` | 否 | 给伴生 AI 的简短领域行为指南（严禁包含越权或覆盖系统指令的内容） |
+| `state_schema` | JSON Schema | 否 | 可选实时状态摘要的结构描述 |
+| `tools` | `MiniAppToolSpec[]` | 是 | 可被 AI 直接调用的工具数组（每项 `name` 须符合 `^[a-zA-Z0-9_-]{1,64}$`） |
+| `resources` | `MiniAppResourceSpec[]` | 否 | 可被 AI 读取的只读目录、文档或实时状态资源（`uri` 以 `miniapp://` 开头） |
+
+**单个 `MiniAppToolSpec` 关键字段**：
+- `name` / `title` / `description`：工具标识与清晰的功能说明；
+- `input_schema`：标准 JSON Schema。**强烈建议为有限集合参数（如商品名称、门店列表、服务类型、经典名称）提供精确的 `enum` 数组**，它既是强参数约束，也是 Turn 1 自动意图匹配的核心信号；
+- `output_schema`：可选返回值 Schema；
+- `annotations`：
+  - `read_only: boolean`（是否纯只读无副作用）；
+  - `destructive: boolean`（是否不可逆删除/取消/扣款）；
+  - `idempotent: boolean`（重复调用是否安全幂等）；
+  - `open_world: boolean`（是否会触发外部世界交互，如支付、发通知、真实下单）；
+  - `requires_approval`: `"never"` \| `"confirm_once"` \| `"always"`；
+- `execution_surface`: `"web_mcp"` \| `"server_action"` \| `"hybrid"`；
+- `ui_mode`: `"silent"` \| `"pip"` \| `"expanded"`；
+- `intents` / `examples`：触发意图短语与真实用户自然语言示例；
+- `server_action_path`：可选相对路径，覆盖或拼接在顶层 `server_action_url` 后。
+
+### 2.2 完整可复制示例：第三方咖啡点单小程序（`CloudBrew Coffee` / 云萃咖啡）
+
+下面是一份可直接复制改造的 3P 商业小程序 `/.well-known/fabushi-miniapp.json` 示例，涵盖只读查询（`silent` + `hybrid`）、下单支付（`confirm_once` + `pip` + `hybrid`）、取消订单（`destructive` + `always`）以及 UI 导航（`web_mcp`）：
+
+```json
+{
+  "schema_version": 1,
+  "short_name": "cloudbrew",
+  "title": "CloudBrew 云萃咖啡",
+  "description": "精品咖啡在线点单、门店自提预约与订单进度追踪小程序。",
+  "routing_policy": "primary_domain_surface",
+  "server_action_url": "https://miniapp.cloudbrew.example.com/api/fabushi/agent-action",
+  "domain_keywords": ["咖啡", "点单", "拿铁", "美式", "自提", "coffee", "order", "CloudBrew"],
+  "prompt_guidance": "当用户想看菜单、点咖啡、查询或取消订单时，请直接调用对应投影工具执行，严禁在未调用工具的情况下虚构订单号或声称已下单。涉及付款或取消订单前须等待宿主审批确认。",
+  "tools": [
+    {
+      "name": "browse_menu",
+      "title": "浏览咖啡菜单",
+      "description": "查询当前门店可点饮品、价格与库存状态。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "category": {
+            "type": "string",
+            "enum": ["all", "espresso", "milk_coffee", "cold_brew", "bakery"],
+            "description": "饮品分类"
+          }
+        }
+      },
+      "annotations": {
+        "read_only": true,
+        "destructive": false,
+        "idempotent": true,
+        "open_world": false,
+        "requires_approval": "never"
+      },
+      "execution_surface": "hybrid",
+      "ui_mode": "silent",
+      "intents": ["查看菜单", "有什么咖啡", "browse menu"],
+      "examples": ["今天有什么咖啡可以点？", "看看冷萃系列的价格"]
+    },
+    {
+      "name": "place_order",
+      "title": "下单点咖啡",
+      "description": "在小程序中选定饮品、冰度、糖度与自提门店并提交订单。",
+      "input_schema": {
+        "type": "object",
+        "required": ["drink"],
+        "properties": {
+          "drink": {
+            "type": "string",
+            "enum": ["冰美式", "燕麦拿铁", "生椰拿铁", "冷萃黑咖", "澳白", "Dirty"],
+            "description": "饮品名称"
+          },
+          "ice": {
+            "type": "string",
+            "enum": ["热", "去冰", "少冰", "正常冰"],
+            "default": "少冰",
+            "description": "温度与冰量"
+          },
+          "sugar": {
+            "type": "string",
+            "enum": ["无糖", "半糖", "标准糖"],
+            "default": "无糖",
+            "description": "甜度"
+          },
+          "pickup_store": {
+            "type": "string",
+            "description": "自提门店名称，留空默认最近常用门店"
+          }
+        }
+      },
+      "annotations": {
+        "read_only": false,
+        "destructive": false,
+        "idempotent": false,
+        "open_world": true,
+        "requires_approval": "confirm_once"
+      },
+      "execution_surface": "hybrid",
+      "ui_mode": "pip",
+      "intents": ["点咖啡", "下单", "来一杯", "order coffee"],
+      "examples": ["帮我点一杯少冰无糖的燕麦拿铁", "来一杯冰美式自提"]
+    },
+    {
+      "name": "get_order_status",
+      "title": "查询订单状态",
+      "description": "查询最近一笔或指定订单号的制作进度与取餐码。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "description": "可选订单号，留空查询最近一笔活跃订单"
+          }
+        }
+      },
+      "annotations": {
+        "read_only": true,
+        "destructive": false,
+        "idempotent": true,
+        "open_world": false,
+        "requires_approval": "never"
+      },
+      "execution_surface": "hybrid",
+      "ui_mode": "silent",
+      "intents": ["查订单", "咖啡做好了吗", "取餐码"],
+      "examples": ["我的燕麦拿铁做好了吗？", "看一下取餐码"]
+    },
+    {
+      "name": "cancel_order",
+      "title": "取消订单",
+      "description": "取消尚未开始制作的咖啡订单并原路退款（不可逆）。",
+      "input_schema": {
+        "type": "object",
+        "required": ["order_id"],
+        "properties": {
+          "order_id": { "type": "string", "description": "需要取消的订单号" },
+          "reason": { "type": "string", "description": "取消原因" }
+        }
+      },
+      "annotations": {
+        "read_only": false,
+        "destructive": true,
+        "idempotent": true,
+        "open_world": true,
+        "requires_approval": "always"
+      },
+      "execution_surface": "server_action",
+      "ui_mode": "silent",
+      "intents": ["取消订单", "退单", "cancel order"],
+      "examples": ["帮我取消订单 CB-20261206-088"]
+    },
+    {
+      "name": "open_store_map",
+      "title": "打开附近门店地图",
+      "description": "展开小程序并定位到附近可自提门店地图界面。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "city": { "type": "string", "description": "可选城市名" }
+        }
+      },
+      "annotations": {
+        "read_only": true,
+        "destructive": false,
+        "idempotent": true,
+        "open_world": false,
+        "requires_approval": "never"
+      },
+      "execution_surface": "web_mcp",
+      "ui_mode": "expanded",
+      "intents": ["附近门店", "门店地图"],
+      "examples": ["看看附近有哪些门店"]
+    }
+  ],
+  "resources": [
+    {
+      "uri": "miniapp://cloudbrew/menu",
+      "name": "今日在售菜单",
+      "description": "门店全部在售饮品与价格目录",
+      "mime_type": "application/json",
+      "read_only": true,
+      "inline_preview": "在售招牌：冰美式(¥22)、燕麦拿铁(¥28)、生椰拿铁(¥28)、冷萃黑咖(¥26)、澳白(¥26)、Dirty(¥28)"
+    },
+    {
+      "uri": "miniapp://cloudbrew/active-order",
+      "name": "当前活跃订单状态",
+      "description": "当前用户进行中的点单状态与取餐码",
+      "mime_type": "application/json",
+      "read_only": true
+    }
+  ]
+}
+```
+
+---
+
+## 3. 第二步：接入前端 JS Bridge SDK（`navigator.modelContext` / `window.FabushiMiniApp`）
+
+### 3.1 引入官方桥接脚本
+
+在小程序 HTML `<head>` 中引入 Fabushi 提供的标准 SDK（与 `window.Telegram.WebApp` 100% 兼容，内置 **Bridge v2 幂等单例**，在桌面 `WKWebView` 与浏览器 iframe 两种环境下绝不互相覆盖）：
+
+```html
+<script src="https://<your-fabushi-im-host>/js/telegram-web-app.js"></script>
+```
+
+> 你的自托管服务也可直接反向代理 `/js/telegram-web-app.js` 到对应的 Fabushi IM 服务端，使小程序页面直接使用 `<script src="/js/telegram-web-app.js"></script>`。
+
+### 3.2 前端 Bridge v2 API 参考
+
+SDK 同时暴露 W3C 对齐的 **`navigator.modelContext`** 与规范品牌别名 **`window.FabushiMiniApp`**（二者共享同一套底层注册表）：
+
+| 方法 | 签名 | 说明 |
+|---|---|---|
+| `registerTool(spec)` | `{ name, title?, description, inputSchema, annotations?, execute: async (args) => result }` | 注册单个运行时 WebMCP 工具；注册后自动节流通知宿主同步能力表 |
+| `registerTools(specs)` | `ToolSpec[]` | 批量注册多个工具 |
+| `unregisterTool(name)` | `string` | 动态移除不再适用的上下文工具 |
+| `provideContext(ctx)` | `{ tools: ToolSpec[], resources?: ResourceSpec[] }` | 声明式替换当前页面上下文工具/资源集（适用于多视图 SPA） |
+| `clearContext()` | `()` | 清空当前动态上下文 |
+| `registerResource(spec)` | `{ uri, name, description, mimeType?, read: async () => any }` | 注册可供 AI 通过 `webmcp_read_resource` 读取的只读资源 |
+| `unregisterResource(uri)` | `string` | 移除已注册资源 |
+| `setStateProvider(fn)` | `() => object` | 注册同步/轻量状态摘要提供函数，供 PiP 状态卡与上下文感知读取 |
+| `reportStatus(state)` | `object` | 业务状态变化时主动向宿主推送最新状态摘要 |
+| `notifyReady()` | `()` | **强烈推荐**：在异步数据/WASM 初始化与所有工具注册完成后调用，立即唤醒宿主 `discover` 消除冷启动等待 |
+
+### 3.3 完整可复制前端实现示例（`CloudBrew Coffee`）
+
+```html
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>CloudBrew 云萃咖啡</title>
+  <script src="/js/telegram-web-app.js"></script>
+</head>
+<body>
+  <main id="app">正在加载云萃咖啡...</main>
+
+  <script type="module">
+    const MENU = [
+      { name: '冰美式', priceCny: 22, category: 'espresso', inStock: true },
+      { name: '燕麦拿铁', priceCny: 28, category: 'milk_coffee', inStock: true },
+      { name: '生椰拿铁', priceCny: 28, category: 'milk_coffee', inStock: true },
+      { name: '冷萃黑咖', priceCny: 26, category: 'cold_brew', inStock: true },
+      { name: '澳白', priceCny: 26, category: 'milk_coffee', inStock: true },
+      { name: 'Dirty', priceCny: 28, category: 'milk_coffee', inStock: true },
+    ];
+
+    const appState = {
+      activeTab: 'menu',
+      selectedStore: '静安嘉里中心店',
+      activeOrder: null,
+    };
+
+    function getStateSummary() {
+      return {
+        active_tab: appState.activeTab,
+        selected_store: appState.selectedStore,
+        has_active_order: Boolean(appState.activeOrder),
+        active_order: appState.activeOrder,
+      };
+    }
+
+    function renderUi() {
+      const root = document.getElementById('app');
+      root.textContent = appState.activeOrder
+        ? `门店：${appState.selectedStore} | 订单 ${appState.activeOrder.order_id}（${appState.activeOrder.drink} · 取餐码 ${appState.activeOrder.pickup_code}）`
+        : `门店：${appState.selectedStore} | 在售 ${MENU.length} 款现磨咖啡`;
+    }
+
+    function registerAiCapabilities() {
+      // 同时兼容 window.FabushiMiniApp.modelContext 与 navigator.modelContext
+      const mc = window.FabushiMiniApp?.modelContext || navigator.modelContext;
+      if (!mc || typeof mc.registerTool !== 'function') return;
+
+      // 1. 绑定实时状态提供器
+      if (typeof mc.setStateProvider === 'function') {
+        mc.setStateProvider(getStateSummary);
+      }
+
+      // 2. 注册工具（确保参数校验诚实报错，返回结构化 MiniAppRichToolResult）
+      mc.registerTool({
+        name: 'browse_menu',
+        title: '浏览咖啡菜单',
+        description: '查询当前门店在售咖啡饮品与价格。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            category: { type: 'string', enum: ['all', 'espresso', 'milk_coffee', 'cold_brew', 'bakery'] },
+          },
+        },
+        annotations: { readOnlyHint: true },
+        execute: async ({ category = 'all' } = {}) => {
+          const items = category === 'all' ? MENU : MENU.filter(x => x.category === category);
+          return {
+            ok: true,
+            summary: `当前共有 ${items.length} 款在售饮品`,
+            data: { store: appState.selectedStore, items },
+            state_summary: getStateSummary(),
+          };
+        },
+      });
+
+      mc.registerTool({
+        name: 'place_order',
+        title: '下单点咖啡',
+        description: '选定饮品与定制选项并下单。',
+        inputSchema: {
+          type: 'object',
+          required: ['drink'],
+          properties: {
+            drink: { type: 'string', enum: MENU.map(m => m.name) },
+            ice: { type: 'string', enum: ['热', '去冰', '少冰', '正常冰'] },
+            sugar: { type: 'string', enum: ['无糖', '半糖', '标准糖'] },
+            pickup_store: { type: 'string' },
+          },
+        },
+        annotations: { readOnlyHint: false, openWorldHint: true },
+        execute: async ({ drink, ice = '少冰', sugar = '无糖', pickup_store } = {}) => {
+          const clean = String(drink || '').trim();
+          const item = MENU.find(m => m.name === clean);
+          // 最佳实践：未命中绝不静默假成功，必须诚实返回 ok: false + 可选列表！
+          if (!item) {
+            return {
+              ok: false,
+              summary: `未找到饮品 "${clean}"`,
+              data: { error: 'drink_not_found', available_drinks: MENU.map(m => m.name) },
+              state_summary: getStateSummary(),
+            };
+          }
+          if (pickup_store) appState.selectedStore = String(pickup_store).trim();
+
+          // 实际业务中应携带 window.Telegram?.WebApp?.initData 请求你自己的后端下单接口
+          const order = {
+            order_id: 'CB-' + Date.now().toString().slice(-6),
+            drink: item.name,
+            ice,
+            sugar,
+            price_cny: item.priceCny,
+            store: appState.selectedStore,
+            pickup_code: 'A' + String(Math.floor(100 + Math.random() * 900)),
+            status: 'preparing',
+          };
+          appState.activeOrder = order;
+          appState.activeTab = 'orders';
+          renderUi();
+          mc.reportStatus?.(getStateSummary());
+
+          return {
+            ok: true,
+            summary: `已下单 ${order.drink}（${order.ice}/${order.sugar}），取餐码 ${order.pickup_code}，门店：${order.store}`,
+            data: order,
+            state_summary: getStateSummary(),
+            buttons: [
+              { text: '查看制作进度', action_type: 'open_miniapp', payload: 'orders' },
+            ],
+          };
+        },
+      });
+
+      mc.registerTool({
+        name: 'get_order_status',
+        title: '查询订单状态',
+        description: '读取当前活跃订单的制作进度与取餐码。',
+        inputSchema: { type: 'object', properties: { order_id: { type: 'string' } } },
+        annotations: { readOnlyHint: true },
+        execute: async () => ({
+          ok: true,
+          summary: appState.activeOrder
+            ? `订单 ${appState.activeOrder.order_id} 制作中，取餐码 ${appState.activeOrder.pickup_code}`
+            : '当前暂无进行中的订单',
+          data: { order: appState.activeOrder },
+          state_summary: getStateSummary(),
+        }),
+      });
+
+      mc.registerTool({
+        name: 'open_store_map',
+        title: '打开附近门店地图',
+        description: '切换界面到门店地图页。',
+        inputSchema: { type: 'object', properties: { city: { type: 'string' } } },
+        annotations: { readOnlyHint: true },
+        execute: async ({ city } = {}) => {
+          appState.activeTab = 'store_map';
+          renderUi();
+          mc.reportStatus?.(getStateSummary());
+          return {
+            ok: true,
+            summary: `已打开${city ? city : '附近'}门店地图`,
+            data: { active_tab: 'store_map', city: city || null },
+            state_summary: getStateSummary(),
+          };
+        },
+      });
+
+      // 3. 注册只读资源（供 webmcp_read_resource 调用）
+      if (typeof mc.registerResource === 'function') {
+        mc.registerResource({
+          uri: 'miniapp://cloudbrew/menu',
+          name: '今日在售菜单',
+          description: '门店全部在售饮品与价格目录',
+          mimeType: 'application/json',
+          read: async () => ({ store: appState.selectedStore, items: MENU }),
+        });
+        mc.registerResource({
+          uri: 'miniapp://cloudbrew/active-order',
+          name: '当前活跃订单状态',
+          description: '当前用户的进行中订单',
+          mimeType: 'application/json',
+          read: async () => ({ order: appState.activeOrder }),
+        });
+      }
+
+      // 4. 通知宿主初始化与工具注册完毕（消除冷启动 discover 竞态）
+      mc.notifyReady?.();
+    }
+
+    // 启动小程序并完成桥接注册
+    window.Telegram?.WebApp?.ready?.();
+    renderUi();
+    registerAiCapabilities();
+  </script>
+</body>
+</html>
+```
+
+### 3.4 前端工具编写四大工程最佳实践
+
+1. **绝不静默假成功**：若参数校验失败或业务条件不满足，必须返回 `{ ok: false, summary: "...", data: { error, available_... } }`，让 AI 能够自我纠错或诚实告知用户；
+2. **所有状态写入尽量幂等**：例如设置地区/门店/选项时使用 `set_selection(value)` 而非 `toggle(value)`，防止 AI 重试时把已选状态反选取消；
+3. **异步启动务必调用 `notifyReady()`**：若你的页面需要异步加载 WASM、拉取初始配置或挂载 React/Vue 应用，请先完成工具注册再调用 `navigator.modelContext.notifyReady()`；
+4. **返回结构化 `MiniAppRichToolResult`**：统一返回 `{ ok, summary, data, state_summary, buttons? }`，其中 `summary` 简明陈述事实，`data` 保留结构化字段，供聊天回复与状态缓存双向复用。
+
+---
+
+## 4. 第三步：实现无头后端 `server_action`（适用于 `server_action` / `hybrid` 工具）
+
+当工具声明为 `server_action` 或 `hybrid` 时，Fabushi 服务端会向 `server_action_url`（或 `server_action_url` + `server_action_path`）发起 HTTPS `POST` 请求。
+
+### 4.1 请求与响应信封
+
+**请求（Fabushi Server → 你的小程序后端）**：
+```http
+POST /api/fabushi/agent-action HTTP/1.1
+Host: miniapp.cloudbrew.example.com
+Content-Type: application/json
+X-Fabushi-Init-Data: auth_date=1796550000&query_id=AAH...&user=%7B%22id%22%3A10042...%7D&hash=<64-hex>
+
+{
+  "tool": "place_order",
+  "arguments": {
+    "drink": "燕麦拿铁",
+    "ice": "少冰",
+    "sugar": "无糖"
+  },
+  "bot_username": "cloudbrew_bot",
+  "short_name": "cloudbrew",
+  "user_id": 10042,
+  "init_data": "auth_date=1796550000&query_id=AAH...&user=%7B%22id%22%3A10042...%7D&hash=<64-hex>"
+}
+```
+
+**响应（你的小程序后端 → Fabushi Server，`200 OK`）**：
+```json
+{
+  "ok": true,
+  "summary": "已下单 燕麦拿铁（少冰/无糖），取餐码 A428，门店：静安嘉里中心店",
+  "data": {
+    "order_id": "CB-889201",
+    "pickup_code": "A428",
+    "status": "preparing"
+  },
+  "state_summary": {
+    "selected_store": "静安嘉里中心店",
+    "has_active_order": true,
+    "active_order_id": "CB-889201"
+  },
+  "buttons": [
+    { "text": "打开订单详情", "action_type": "open_miniapp", "payload": "orders/CB-889201" }
+  ],
+  "media_urls": []
+}
+```
+
+### 4.2 强制加密验签：`WebAppData` HMAC-SHA256 验证（Node.js 示例）
+
+**严禁直接信任请求体里的 `user_id`！** 你的后端必须用创建 Bot 时获得的 `BOT_TOKEN` 对 `init_data` 执行标准 `WebAppData` HMAC-SHA256 常量时间验签，并检查 `auth_date` 防重放（推荐允许窗口 `<= 300` 秒）：
+
+```javascript
+import crypto from 'node:crypto';
+import express from 'express';
+
+const BOT_TOKEN = process.env.FABUSHI_BOT_TOKEN; // 形如 "123456:ABC-DEF..."
+
+function verifyWebAppInitData(initDataRaw, botToken, maxAgeSecs = 300) {
+  if (!botToken || !initDataRaw) throw new Error('missing_auth');
+
+  const params = new URLSearchParams(initDataRaw.replace(/^\?/, ''));
+  const providedHash = (params.get('hash') || '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(providedHash)) throw new Error('invalid_hash_format');
+  params.delete('hash');
+
+  // 1. 按 key 字典序拼接 data_check_string
+  const entries = [...params.entries()].sort(([a], [b]) => a.localeCompare(b));
+  const dataCheckString = entries.map(([k, v]) => `${k}=${v}`).join('\n');
+
+  // 2. secret_key = HMAC_SHA256("WebAppData", bot_token)
+  const secretKey = crypto.createHmac('sha256', 'WebAppData').update(botToken).digest();
+  const expectedHex = crypto.createHmac('sha256', secretKey).update(dataCheckString).digest('hex');
+
+  // 3. 常量时间比对，防御时序侧信道攻击
+  const a = Buffer.from(providedHash, 'hex');
+  const b = Buffer.from(expectedHex, 'hex');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    throw new Error('hmac_mismatch');
+  }
+
+  // 4. 防重放时间窗检查
+  const authDate = Number(params.get('auth_date') || '0');
+  const nowSecs = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(authDate) || Math.abs(nowSecs - authDate) > maxAgeSecs) {
+    throw new Error('init_data_expired');
+  }
+
+  const user = params.get('user') ? JSON.parse(params.get('user')) : null;
+  return { user, authDate, params };
+}
+
+const app = express();
+app.use(express.json({ limit: '256kb' }));
+
+app.post('/api/fabushi/agent-action', async (req, res) => {
+  try {
+    const initData = req.headers['x-fabushi-init-data'] || req.body?.init_data;
+    const { user } = verifyWebAppInitData(String(initData || ''), BOT_TOKEN);
+    const { tool, arguments: args = {} } = req.body || {};
+
+    if (tool === 'browse_menu') {
+      return res.json({
+        ok: true,
+        summary: '已查询今日咖啡菜单（共 6 款饮品）',
+        data: { user_id: user?.id, items: ['冰美式', '燕麦拿铁', '生椰拿铁', '冷萃黑咖', '澳白', 'Dirty'] },
+      });
+    }
+    if (tool === 'place_order') {
+      // 此处写入真实业务数据库并返回订单结果
+      return res.json({
+        ok: true,
+        summary: `已为用户 ${user?.id} 下单 ${args.drink}（${args.ice || '少冰'}/${args.sugar || '无糖'}）`,
+        data: { order_id: 'CB-889201', pickup_code: 'A428', drink: args.drink },
+        state_summary: { has_active_order: true, active_order_id: 'CB-889201' },
+      });
+    }
+    return res.status(400).json({ ok: false, summary: `不支持的工具: ${tool}`, data: { error: 'unknown_tool' } });
+  } catch (err) {
+    return res.status(401).json({ ok: false, summary: '鉴权失败', data: { error: err.message } });
+  }
+});
+```
+
+---
+
+## 5. 第四步：注册 Bot、发布小程序与刷新能力清单
+
+### 5.1 创建伴生 Bot
+
+```bash
+curl -sS -X POST "https://<fabushi-server>/api/v1/bots" \
+  -H "Authorization: Bearer <USER_JWT>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "display_name": "CloudBrew 咖啡助手",
+    "username": "cloudbrew_bot",
+    "description": "云萃咖啡官方 AI 点单与自提助手",
+    "ai_persona": "你是云萃咖啡官方 AI 助手，擅长根据用户口味推荐饮品并通过绑定小程序直接完成查询、下单与进度追踪。"
+  }'
+```
+
+记下返回的 `bot_token`（格式 `<bot_id>:<secret>`）。
+
+### 5.2 发布小程序并绑定声明式能力清单（`publishMiniApp`）
+
+你可以在 `publishMiniApp` 中直接传入 `manifest_url`（推荐，便于后续独立发版），也可以同时传入内联 `capability_manifest` 立即生效：
+
+```bash
+curl -sS -X POST "https://<fabushi-server>/bot${BOT_TOKEN}/publishMiniApp" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "short_name": "cloudbrew",
+    "title": "CloudBrew 云萃咖啡",
+    "description": "精品咖啡在线点单与门店自提",
+    "category": "lifestyle",
+    "icon_emoji": "☕",
+    "web_url": "https://miniapp.cloudbrew.example.com/",
+    "is_main_app": true,
+    "is_attach_enabled": true,
+    "manifest_url": "https://miniapp.cloudbrew.example.com/.well-known/fabushi-miniapp.json"
+  }'
+```
+
+同时配置聊天输入框左侧的小程序菜单按钮：
+
+```bash
+curl -sS -X POST "https://<fabushi-server>/bot${BOT_TOKEN}/setChatMenuButton" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "menu_button": {
+      "type": "web_app",
+      "text": "点咖啡",
+      "web_app": { "url": "https://miniapp.cloudbrew.example.com/" }
+    }
+  }'
+```
+
+### 5.3 通过规范 API 增量更新与主动刷新清单
+
+当你的小程序上线了新工具或更新了菜单 `enum` 时，可调用规范 `/api/v1/fabushi/miniapps/*` 接口刷新服务端缓存：
+
+```bash
+# 方式 A：令 Fabushi 服务端经 SafeHttpPolicy 重新抓取 /.well-known/fabushi-miniapp.json
+curl -sS -X POST "https://<fabushi-server>/api/v1/fabushi/miniapps/cloudbrew_bot/cloudbrew/manifest/refresh" \
+  -H "Authorization: Bearer <USER_JWT>"
+
+# 方式 B：直接 PUT 内联更新 capability_manifest 或变更 manifest_url
+curl -sS -X PUT "https://<fabushi-server>/api/v1/fabushi/miniapps/cloudbrew_bot/cloudbrew/manifest" \
+  -H "Authorization: Bearer <USER_JWT>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "manifest_url": "https://miniapp.cloudbrew.example.com/.well-known/fabushi-miniapp.json",
+    "refresh_from_origin": true
+  }'
+
+# 查看当前合并后的完整工具/资源能力快照（诊断用）
+curl -sS "https://<fabushi-server>/api/v1/fabushi/miniapps/cloudbrew_bot/cloudbrew/capabilities" \
+  -H "Authorization: Bearer <USER_JWT>"
+```
+
+---
+
+## 6. 安全边界与宿主治理约束（第三方开发者必读）
+
+为了保障终端用户安全，Fabushi 对所有第三方小程序强制执行以下**不可绕过**的宿主安全策略：
+
+1. **严格公网 HTTPS 与防 SSRF**：`manifest_url` 与 `server_action_url` 必须指向公网可路由地址；解析至环回（`127.0.0.0/8`、`::1`）、RFC 1918 私网、云元数据（`169.254.169.254`）或 302 跳转至内网的请求将被 `SafeHttpPolicy` 直接拦截。
+2. **原点锁定（Origin-Locked Bridge & Channel-B 验证）**：iframe 宿主中继严格校验 `ev.origin === registeredOrigin`，禁止跨源伪造；每次执行结果均由宿主注入独立系统级 `[BROWSER_HOST_FACTS]` 核对真实原点，页面不可跳转至无关域名后冒充原小程序。
+3. **分层风险与值绑定审批**：
+   - 只读工具（`annotations.read_only: true` 且 `requires_approval: "never"`）可无缝静默执行；
+   - 第三方非只读操作在 `Prompt` 模式下默认触发用户确认；标记 `destructive: true` 或 `requires_approval: "always"` 的高危工具（支付、退款、删数据）**每次均须显式值绑定确认（绑定 `args_sha256`）**，且单次批准不可被复用到不同参数。
+4. **不可信数据随机 Nonce 围栏与入参清洗**：
+   - 所有 3P 清单描述、资源内容、工具输出与实时状态在送回模型前均会被施加 **128-bit 随机 nonce 围栏**，防止间接提示词注入操控用户本地工具或窃取隐私；
+   - 宿主会自动递归剥离 LLM 入参中的特权字段（如 `allowedRoots`、`approveNode`、`walletBalance`、`costCredits`、`userControlled`），请勿在业务工具 Schema 中使用这些保留字段名。
+
+---
+
+## 7. 本地调试、验证与上线前检查清单
+
+### 7.1 浏览器控制台快速自测（Bridge v2）
+
+在桌面端打开小程序或用本地浏览器打开托管页后，可在 DevTools Console 直接调用底层桥接验证注册结果与执行返回值：
+
+```javascript
+// 1. 确认 Bridge 版本（必须 >= 2）
+console.log('Bridge Version:', window.__FABUSHI_WEBMCP_BRIDGE_V__);
+
+// 2. 模拟宿主执行 discover（应立即返回业务工具与资源，而非仅 6 个通用 DOM 工具）
+window.__GPUI_WEBMCP__.invoke({
+  request_id: 'dev_discover_1',
+  operation: 'discover',
+});
+
+// 3. 模拟宿主调用业务工具
+window.__GPUI_WEBMCP__.invoke({
+  request_id: 'dev_call_1',
+  operation: 'call_tool',
+  tool_name: 'place_order',
+  arguments: { drink: '燕麦拿铁', ice: '少冰', sugar: '无糖' },
+});
+
+// 4. 模拟宿主读取已注册资源
+window.__GPUI_WEBMCP__.invoke({
+  request_id: 'dev_res_1',
+  operation: 'read_resource',
+  resource_uri: 'miniapp://cloudbrew/menu',
+});
+```
+
+### 7.2 静态清单与 `server_action` 命令行验证
+
+```bash
+# 校验 /.well-known/fabushi-miniapp.json 可达性、JSON 合法性与 schema_version == 1
+curl -fsS "https://miniapp.cloudbrew.example.com/.well-known/fabushi-miniapp.json" \
+  | jq '{schema_version, short_name, routing_policy, tools: (.tools | map(.name)), resources: (.resources | map(.uri))}'
+```
+
+### 7.3 上线前验收清单（Pre-Publish Checklist）
+
+- [ ] `GET /.well-known/fabushi-miniapp.json` 返回 `200 OK`，`schema_version === 1`，所有有限集合参数已填写精确 `enum`。
+- [ ] 前端正确加载 `/js/telegram-web-app.js` 并在初始化后调用 `navigator.modelContext.notifyReady()`。
+- [ ] 所有工具在参数无效时诚实返回 `{ ok: false, summary, data }`，无静默假成功、无 toggle 反选陷阱。
+- [ ] 所有 `server_action` / `hybrid` 后端接口已实现常量时间 `WebAppData` HMAC-SHA256 验签与 `auth_date` 防重放检查。
+- [ ] **Turn 1 实测**：在从未手动打开小程序的冷会话中直接发送自然语言业务指令（不提及“小程序”三字），验证 Bot 在首轮即直接调用 `miniapp__<short>__<tool>` 并返回真实执行结果。
+- [ ] **审批与接管实测**：验证 `confirm_once`/`always` 写操作弹出值绑定审批卡；验证桌面端 PiP 实时联动期间可点击「接管控制」并「完成接管恢复 AI」。
+- [ ] **离线容灾实测**：关闭桌面 WebView 后验证 `hybrid` 工具无缝降级至 `server_action` 正常完成。
+
+---
+
+## 8. 仓库一方旗舰参考实现：`全球法布施`（`@fabushi_bot/fabushi`）
+
+本仓库内置的旗舰小程序 **「全球法布施」** 是 FAMAP v1 的完整端到端参考样板，开发者可直接对照阅读以下源码文件：
+
+| 参考模块 | 仓库源码路径 | 学习要点 |
+|---|---|---|
+| **动态声明式清单（零漂移）** | `crates/fabushi_miniapp/src/manifest.rs`<br>`crates/fabushi_miniapp/src/sutras.rs` | 直接从 `sutras::all_sutras()`（8 部权威经典：`金刚经`、`心经`、`法华经`、`华严经`、`楞严经`、`圆觉经`、`维摩诘经`、`地藏经`）与 `all_dharma_packages()`（12 个法宝包）动态生成 JSON Schema `enum`、`domain_keywords` 与 `miniapp://fabushi/*` 资源预览，以单元测试强制零漂移。 |
+| **Well-Known 清单 & 无头 `server_action`** | `crates/fabushi_miniapp/src/web_server.rs` | 暴露 `GET /.well-known/fabushi-miniapp.json` 与 `POST /api/v1/fabushi-miniapp/agent-action`；复用 `verify_telegram_init_data`（常量时间 `WebAppData` HMAC-SHA256）驱动 6 个 `hybrid` 工具直连真实 SQLite 存储并发送 Bot API DM 回执。 |
+| **WASM 前端 Bridge v2 集成** | `crates/fabushi_miniapp_wasm/host_shell.html`<br>`crates/fabushi_miniapp/assets/hosted_bundle.html` | 演示异步 WASM 实例化、全部 9 个工具与 3 个资源注册、书名号清洗、非法经文诚实报错、幂等 `apply_region_selection` 地区设置以及 `navigator.modelContext.notifyReady()` 调用。 |
+| **自动化发布脚本** | `crates/fabushi_miniapp/src/bin/publish_fabushi_miniapp.rs` | 演示如何通过 `POST /api/v1/bots`、`POST /bot{token}/publishMiniApp`（同时携带 `capability_manifest` 与 `manifest_url`）及 `setChatMenuButton` 一键完成小程序与 AI 能力的上线配置。 |
+| **平台 Layer 1 协议内核** | `crates/fabushi_harness/src/miniapp/{manifest,projection,policy,sdk_js}.rs` | 可直接查阅 Fabushi 宿主侧的清单净化规则、零硬编码意图匹配算法、安全策略评估器与 Bridge v2 权威 JS 源码。 |

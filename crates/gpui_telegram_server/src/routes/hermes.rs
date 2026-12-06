@@ -2023,6 +2023,12 @@ impl StreamConsumerState {
                 let idx = self.tool_steps.len() + 1;
                 let webmcp_subtool = if tool_name == "webmcp_call_tool" {
                     extract_webmcp_subtool(&arguments)
+                } else if let Some(rest) =
+                    tool_name.strip_prefix(fabushi_harness::miniapp::PROJECTED_TOOL_PREFIX)
+                {
+                    rest.split_once("__")
+                        .map(|(_, raw)| raw.to_string())
+                        .or_else(|| Some(rest.to_string()))
                 } else {
                     None
                 };
@@ -2056,7 +2062,10 @@ impl StreamConsumerState {
                 } else {
                     Some(truncate_chars(&single_line, 96))
                 };
-                let page_err = if success && tool_name.starts_with("webmcp_") {
+                let page_err = if success
+                    && (tool_name.starts_with("webmcp_")
+                        || tool_name.starts_with(fabushi_harness::miniapp::PROJECTED_TOOL_PREFIX))
+                {
                     extract_webmcp_page_error_from_output(&output)
                 } else {
                     None
@@ -2233,63 +2242,98 @@ impl StreamConsumerState {
         line
     }
 
+    fn executed_miniapp_tool(&self) -> bool {
+        self.tool_steps.iter().any(|s| {
+            s.status == StepStatus::Ok
+                && (s.tool_name.starts_with("webmcp_")
+                    || s.tool_name
+                        .starts_with(fabushi_harness::miniapp::PROJECTED_TOOL_PREFIX)
+                    || matches!(
+                        s.tool_name.as_str(),
+                        "invoke_miniapp_action" | "launch_miniapp"
+                    ))
+        })
+    }
+
     fn unresolved_critical_webmcp_failures(&self) -> Vec<&StepTrace> {
-        let has_any_webmcp_ok = self
-            .tool_steps
-            .iter()
-            .any(|s| s.tool_name.starts_with("webmcp_") && s.status == StepStatus::Ok);
+        let has_any_webmcp_ok = self.tool_steps.iter().any(|s| {
+            (s.tool_name.starts_with("webmcp_")
+                || s.tool_name
+                    .starts_with(fabushi_harness::miniapp::PROJECTED_TOOL_PREFIX))
+                && s.status == StepStatus::Ok
+        });
         self.tool_steps
             .iter()
-            .filter(|step| match step.tool_name.as_str() {
-                "webmcp_call_tool" => {
-                    let is_readonly = matches!(
-                        step.webmcp_subtool.as_deref(),
-                        Some("get_state" | "page_inspect")
-                    );
-                    if is_readonly {
-                        return false;
-                    }
+            .filter(|step| {
+                if step
+                    .tool_name
+                    .starts_with(fabushi_harness::miniapp::PROJECTED_TOOL_PREFIX)
+                {
                     if step.status == StepStatus::Err || step.page_error.is_some() {
                         let later_ok = self.tool_steps.iter().any(|s| {
                             s.idx > step.idx
-                                && s.tool_name == "webmcp_call_tool"
+                                && s.tool_name == step.tool_name
                                 && s.status == StepStatus::Ok
                                 && s.page_error.is_none()
-                                && !matches!(
-                                    s.webmcp_subtool.as_deref(),
-                                    Some("get_state" | "page_inspect")
-                                )
-                                && (step.webmcp_subtool.is_none()
-                                    || s.webmcp_subtool == step.webmcp_subtool)
                         });
-                        !later_ok
-                    } else {
-                        false
+                        return !later_ok;
                     }
+                    return false;
                 }
-                "invoke_miniapp_action" => {
-                    step.status == StepStatus::Err
-                        && !self.tool_steps.iter().any(|s| {
-                            s.idx > step.idx
-                                && s.tool_name == "invoke_miniapp_action"
-                                && s.status == StepStatus::Ok
-                        })
-                }
-                "webmcp_discover" => {
-                    if step.status == StepStatus::Err {
-                        !has_any_webmcp_ok
-                    } else if step.page_error.is_some() {
-                        !self.tool_steps.iter().any(|s| {
-                            s.idx > step.idx
-                                && s.tool_name.starts_with("webmcp_")
-                                && s.status == StepStatus::Ok
-                                && s.page_error.is_none()
-                        })
-                    } else {
-                        false
+                match step.tool_name.as_str() {
+                    "webmcp_call_tool" => {
+                        let is_readonly = matches!(
+                            step.webmcp_subtool.as_deref(),
+                            Some("get_state" | "page_inspect")
+                        );
+                        if is_readonly {
+                            return false;
+                        }
+                        if step.status == StepStatus::Err || step.page_error.is_some() {
+                            let later_ok = self.tool_steps.iter().any(|s| {
+                                s.idx > step.idx
+                                    && s.tool_name == "webmcp_call_tool"
+                                    && s.status == StepStatus::Ok
+                                    && s.page_error.is_none()
+                                    && !matches!(
+                                        s.webmcp_subtool.as_deref(),
+                                        Some("get_state" | "page_inspect")
+                                    )
+                                    && (step.webmcp_subtool.is_none()
+                                        || s.webmcp_subtool == step.webmcp_subtool)
+                            });
+                            !later_ok
+                        } else {
+                            false
+                        }
                     }
+                    "invoke_miniapp_action" => {
+                        step.status == StepStatus::Err
+                            && !self.tool_steps.iter().any(|s| {
+                                s.idx > step.idx
+                                    && s.tool_name == "invoke_miniapp_action"
+                                    && s.status == StepStatus::Ok
+                            })
+                    }
+                    "webmcp_discover" => {
+                        if step.status == StepStatus::Err {
+                            !has_any_webmcp_ok
+                        } else if step.page_error.is_some() {
+                            !self.tool_steps.iter().any(|s| {
+                                s.idx > step.idx
+                                    && (s.tool_name.starts_with("webmcp_")
+                                        || s.tool_name.starts_with(
+                                            fabushi_harness::miniapp::PROJECTED_TOOL_PREFIX,
+                                        ))
+                                    && s.status == StepStatus::Ok
+                                    && s.page_error.is_none()
+                            })
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
                 }
-                _ => false,
             })
             .collect()
     }
@@ -2406,6 +2450,8 @@ pub(crate) struct BotStreamTurnParams {
     pub explicit_model: Option<String>,
     pub bot_model: Option<String>,
     pub extra_context_sections: Vec<String>,
+    pub bound_miniapps: Vec<fabushi_harness::miniapp::BoundMiniAppContext>,
+    pub structured_context_sections: Vec<String>,
     pub companion_apps: Vec<MiniAppRecord>,
     pub help_bot_commands_suffix: Option<String>,
     pub floor_fence: Option<BotTurnFloorFence>,
@@ -2417,16 +2463,22 @@ pub(crate) struct BotStreamTurnParams {
 fn attach_companion_webapp_button(
     kb_rows: &mut Vec<Vec<InlineKeyboardButton>>,
     apps: &[MiniAppRecord],
+    miniapp_tool_executed: bool,
 ) {
     let Some(first) = apps.first() else {
         return;
     };
     let has_webapp_btn = kb_rows.iter().flatten().any(|b| b.web_app_url.is_some());
     if !has_webapp_btn {
+        let verb = if miniapp_tool_executed {
+            "查看"
+        } else {
+            "打开"
+        };
         kb_rows.insert(
             0,
             vec![InlineKeyboardButton {
-                text: format!("{} 打开 {}", first.icon_emoji, first.title),
+                text: format!("{} {verb} {}", first.icon_emoji, first.title),
                 callback_data: None,
                 url: None,
                 web_app_url: Some(format!(
@@ -2681,7 +2733,11 @@ fn flush_streamed_bot_message(
         } else {
             Vec::new()
         };
-    attach_companion_webapp_button(&mut kb_rows, &params.companion_apps);
+    attach_companion_webapp_button(
+        &mut kb_rows,
+        &params.companion_apps,
+        consumer.executed_miniapp_tool(),
+    );
 
     let kb_json_opt = if kb_rows.is_empty() {
         None
@@ -3114,12 +3170,13 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
         .as_ref()
         .map(|inst| inst.settings().thinking_level)
         .unwrap_or_else(|| "auto".to_string());
-    let adaptive_profile = FabushiBotHost::classify_adaptive_turn(
+    let adaptive_profile = FabushiBotHost::classify_adaptive_turn_with_miniapps(
         &effective_user_prompt,
         effective_model.as_deref().unwrap_or(""),
         &configured_thinking,
         !params.companion_apps.is_empty(),
         has_online_computer,
+        &params.bound_miniapps,
     );
 
     let mut adaptive_toolsets = adaptive_profile.toolsets;
@@ -3166,6 +3223,8 @@ pub(crate) async fn execute_bot_turn_streamed(state: &Arc<AppState>, params: Bot
     req.thinking_budget_tokens = adaptive_profile.thinking_budget_tokens;
     req.model = effective_model;
     req.system_prompt = fabushi_sp;
+    req.bound_miniapps = params.bound_miniapps.clone();
+    req.structured_context_sections = params.structured_context_sections.clone();
     req.skip_slash_commands = skip_slash;
     req.caller_allowed_chat_ids = Some(caller_scope.allowed_chat_ids);
     req.caller_is_admin = caller_scope.is_admin;

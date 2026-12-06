@@ -1127,6 +1127,8 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
             caller_is_admin: false,
             caller_owns_bot: Some(false),
             images: Vec::new(),
+            bound_miniapps: Vec::new(),
+            structured_context_sections: Vec::new(),
             scoped_security: Some(scoped_security),
             locked_tool_policy: Some(locked_policy),
             browser_subagent_runtime: Some(runtime_binding),

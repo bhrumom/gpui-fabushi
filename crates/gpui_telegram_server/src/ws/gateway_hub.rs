@@ -2449,6 +2449,23 @@ impl GatewayHub {
                     broker.handle_takeover_event(user_id, evt);
                 }
             }
+            WsClientFrame::MiniAppCapabilitiesSync(payload) => {
+                if let Some(db) = self.db.read().clone() {
+                    if let Err(err) = crate::miniapp_famap::apply_capabilities_sync(
+                        &db,
+                        user_id.0 as i64,
+                        &payload,
+                    ) {
+                        warn!(
+                            user_id = user_id.0,
+                            bot = %payload.bot_username,
+                            short = %payload.short_name,
+                            error = %err,
+                            "Rejected MiniAppCapabilitiesSync frame"
+                        );
+                    }
+                }
+            }
             WsClientFrame::CodingHostEvent(ev) => {
                 if let Some(broker) = self.coding_agent_broker.read().clone() {
                     broker.handle_host_event(user_id, session_id, ev);

@@ -20,6 +20,7 @@ use super::bm25::Bm25InvertedIndex;
 pub const META_TOOL_SEARCH: &str = "tool_search";
 pub const META_TOOL_DESCRIBE: &str = "tool_describe";
 pub const META_TOOL_CALL: &str = "tool_call";
+pub const MINIAPP_SCENE_NAME: &str = "miniapp";
 
 /// Errors returned by [`FabushiToolCatalog`].
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -47,7 +48,27 @@ pub enum ToolExposureTier {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolSource {
     Builtin,
-    Mcp { server_id: String },
+    Mcp {
+        server_id: String,
+    },
+    MiniApp {
+        bot_username: String,
+        short_name: String,
+    },
+}
+
+impl ToolSource {
+    /// Returns a compact canonical provenance label (`builtin`, `mcp:<id>`, `miniapp:@<bot>/<short>`).
+    pub fn label(&self) -> String {
+        match self {
+            Self::Builtin => "builtin".to_string(),
+            Self::Mcp { server_id } => format!("mcp:{server_id}"),
+            Self::MiniApp {
+                bot_username,
+                short_name,
+            } => format!("miniapp:@{bot_username}/{short_name}"),
+        }
+    }
 }
 
 /// Full tool registration record stored inside [`FabushiToolCatalog`].
@@ -111,6 +132,12 @@ impl ToolPromptPayload {
                 ToolSource::Mcp { server_id } => {
                     let _ = write!(out, "mcp:{server_id}");
                 }
+                ToolSource::MiniApp {
+                    bot_username,
+                    short_name,
+                } => {
+                    let _ = write!(out, "miniapp:@{bot_username}/{short_name}");
+                }
             }
             out.push_str("]: ");
             out.push_str(&item.short_summary);
@@ -147,7 +174,7 @@ struct ToolSlot {
     scene_lower: Option<String>,
 }
 
-/// Progressive two-tier tool catalog supporting built-in & MCP tools with inverted-index BM25 discovery.
+/// Progressive two-tier tool catalog supporting built-in, MCP, & Mini-App tools with inverted-index BM25 discovery.
 #[derive(Debug, Clone)]
 pub struct FabushiToolCatalog {
     slots: Vec<Option<ToolSlot>>,
@@ -155,6 +182,7 @@ pub struct FabushiToolCatalog {
     name_to_id: HashMap<String, u32>,
     ordered_names: BTreeMap<String, u32>,
     mcp_by_server: HashMap<String, Vec<u32>>,
+    miniapp_by_app: HashMap<(String, String), Vec<u32>>,
     index: Bm25InvertedIndex,
 }
 
@@ -174,6 +202,7 @@ impl FabushiToolCatalog {
             name_to_id: HashMap::new(),
             ordered_names: BTreeMap::new(),
             mcp_by_server: HashMap::new(),
+            miniapp_by_app: HashMap::new(),
             index: Bm25InvertedIndex::new(),
         };
         for meta in builtin_meta_tools() {
@@ -233,6 +262,51 @@ impl FabushiToolCatalog {
         })
     }
 
+    /// Registers a projected Mini-App tool under `ToolExposureTier::DirectScene { scene: "miniapp" }`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_miniapp_tool(
+        &mut self,
+        bot_username: impl Into<String>,
+        short_name: impl Into<String>,
+        name: impl Into<String>,
+        short_summary: impl Into<String>,
+        description: impl Into<String>,
+        parameters_schema: Value,
+        tags: Vec<String>,
+        concurrency_safe: bool,
+    ) -> Result<(), CatalogError> {
+        self.register(ToolDefinition {
+            name: name.into(),
+            short_summary: short_summary.into(),
+            description: description.into(),
+            parameters_schema,
+            tags,
+            tier: ToolExposureTier::DirectScene {
+                scene: MINIAPP_SCENE_NAME.to_string(),
+            },
+            source: ToolSource::MiniApp {
+                bot_username: bot_username.into(),
+                short_name: short_name.into(),
+            },
+            concurrency_safe,
+        })
+    }
+
+    /// Batch-registers projected Mini-App tools into `ToolExposureTier::DirectScene { scene: "miniapp" }`.
+    /// Returns the number of tools newly registered (duplicates are skipped).
+    pub fn register_projected_miniapp_tools(
+        &mut self,
+        projected: &[crate::miniapp::ProjectedMiniAppTool],
+    ) -> usize {
+        let mut count = 0usize;
+        for tool in projected {
+            if self.register(tool.to_catalog_definition()).is_ok() {
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Removes a non-meta tool by name and updates the inverted BM25 index.
     pub fn unregister(&mut self, name: &str) -> bool {
         if is_meta_tool_name(name) {
@@ -243,15 +317,35 @@ impl FabushiToolCatalog {
         };
         self.ordered_names.remove(name);
         if let Some(slot) = self.slots[doc_id as usize].take() {
-            if let ToolSource::Mcp { ref server_id } = slot.def.source {
-                if let Some(ids) = self.mcp_by_server.get_mut(server_id) {
-                    if let Some(pos) = ids.iter().position(|&id| id == doc_id) {
-                        ids.swap_remove(pos);
-                    }
-                    if ids.is_empty() {
-                        self.mcp_by_server.remove(server_id);
+            match &slot.def.source {
+                ToolSource::Mcp { server_id } => {
+                    if let Some(ids) = self.mcp_by_server.get_mut(server_id) {
+                        if let Some(pos) = ids.iter().position(|&id| id == doc_id) {
+                            ids.swap_remove(pos);
+                        }
+                        if ids.is_empty() {
+                            self.mcp_by_server.remove(server_id);
+                        }
                     }
                 }
+                ToolSource::MiniApp {
+                    bot_username,
+                    short_name,
+                } => {
+                    let key = (
+                        bot_username.trim().trim_start_matches('@').to_string(),
+                        short_name.trim().to_string(),
+                    );
+                    if let Some(ids) = self.miniapp_by_app.get_mut(&key) {
+                        if let Some(pos) = ids.iter().position(|&id| id == doc_id) {
+                            ids.swap_remove(pos);
+                        }
+                        if ids.is_empty() {
+                            self.miniapp_by_app.remove(&key);
+                        }
+                    }
+                }
+                ToolSource::Builtin => {}
             }
         }
         self.index.remove_doc(doc_id);
@@ -264,8 +358,24 @@ impl FabushiToolCatalog {
         let Some(doc_ids) = self.mcp_by_server.remove(server_id) else {
             return 0;
         };
+        self.remove_doc_ids_batch(&doc_ids)
+    }
+
+    /// Unregisters all projected tools belonging to `(bot_username, short_name)` in `O(K)`.
+    pub fn unregister_miniapp(&mut self, bot_username: &str, short_name: &str) -> usize {
+        let key = (
+            bot_username.trim().trim_start_matches('@').to_string(),
+            short_name.trim().to_string(),
+        );
+        let Some(doc_ids) = self.miniapp_by_app.remove(&key) else {
+            return 0;
+        };
+        self.remove_doc_ids_batch(&doc_ids)
+    }
+
+    fn remove_doc_ids_batch(&mut self, doc_ids: &[u32]) -> usize {
         let mut removed_count = 0usize;
-        for &doc_id in &doc_ids {
+        for &doc_id in doc_ids {
             if let Some(slot) = self.slots[doc_id as usize].take() {
                 self.name_to_id.remove(&slot.def.name);
                 self.ordered_names.remove(&slot.def.name);
@@ -273,7 +383,7 @@ impl FabushiToolCatalog {
                 removed_count += 1;
             }
         }
-        self.index.remove_docs_batch(&doc_ids);
+        self.index.remove_docs_batch(doc_ids);
         removed_count
     }
 
@@ -403,16 +513,39 @@ impl FabushiToolCatalog {
         }
         fields.push((&def.short_summary, 2));
         fields.push((&def.description, 1));
-        if let ToolSource::Mcp { server_id } = &def.source {
-            fields.push((server_id.as_str(), 2));
+        match &def.source {
+            ToolSource::Mcp { server_id } => fields.push((server_id.as_str(), 2)),
+            ToolSource::MiniApp {
+                bot_username,
+                short_name,
+            } => {
+                fields.push((bot_username.as_str(), 2));
+                fields.push((short_name.as_str(), 2));
+            }
+            ToolSource::Builtin => {}
         }
         self.index.insert_doc(doc_id, is_meta, fields);
 
-        if let ToolSource::Mcp { server_id } = &def.source {
-            self.mcp_by_server
-                .entry(server_id.clone())
-                .or_default()
-                .push(doc_id);
+        match &def.source {
+            ToolSource::Mcp { server_id } => {
+                self.mcp_by_server
+                    .entry(server_id.clone())
+                    .or_default()
+                    .push(doc_id);
+            }
+            ToolSource::MiniApp {
+                bot_username,
+                short_name,
+            } => {
+                self.miniapp_by_app
+                    .entry((
+                        bot_username.trim().trim_start_matches('@').to_string(),
+                        short_name.trim().to_string(),
+                    ))
+                    .or_default()
+                    .push(doc_id);
+            }
+            ToolSource::Builtin => {}
         }
         self.name_to_id.insert(def.name.clone(), doc_id);
         self.ordered_names.insert(def.name.clone(), doc_id);

@@ -413,3 +413,12 @@ CREATE TABLE IF NOT EXISTS channel_message_views (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_channel_msg_views_lookup ON channel_message_views(chat_id, message_id);
 "#;
+
+pub const MIGRATION_V54_MINIAPP_FAMAP_CAPABILITIES: &str = r#"
+ALTER TABLE mini_apps ADD COLUMN capability_manifest_json TEXT NOT NULL DEFAULT '';
+ALTER TABLE mini_apps ADD COLUMN manifest_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE mini_apps ADD COLUMN discovered_tools_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE mini_apps ADD COLUMN discovered_resources_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE mini_apps ADD COLUMN capabilities_updated_at INTEGER NOT NULL DEFAULT 0;
+"#;
+

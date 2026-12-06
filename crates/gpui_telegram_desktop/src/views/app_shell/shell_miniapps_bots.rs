@@ -3,8 +3,9 @@
 use gpui::{AppContext, AsyncApp, ClipboardItem, Context, Entity, WeakEntity};
 use gpui_telegram_proto::miniapp_contracts::{
     AllowSendMessageRequest, BotRegistryEntry, CreateBotRequest, FabushiBotSummaryDto,
-    MiniAppControlMode, MiniAppLaunchMode, MiniAppTakeoverEvent, derive_safe_agent_id,
-    normalize_fabushi_avatar_color, normalize_fabushi_avatar_shape, parse_miniapp_uri,
+    MiniAppControlMode, MiniAppLaunchMode, MiniAppTakeoverEvent, MiniAppWebMcpResponse,
+    derive_safe_agent_id, normalize_fabushi_avatar_color, normalize_fabushi_avatar_shape,
+    parse_miniapp_uri,
 };
 
 use crate::components::bots::bot_attach_web_view::{
@@ -12,6 +13,7 @@ use crate::components::bots::bot_attach_web_view::{
 };
 use crate::i18n::tr_str;
 use crate::views::app_shell::shell_actions::resolve_active_target_chat_id;
+use crate::views::app_shell::shell_state::miniapp_cache_key;
 use crate::views::app_shell::shell_truth::{ClientCallFence, is_safe_inline_external_url};
 use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::boxes::peers::bot_profile_box::{BotProfileBox, BotProfileBoxAction};
@@ -845,7 +847,53 @@ impl AppShell {
         for act in actions {
             match act {
                 BotWebViewPendingAction::Close => {
+                    let (closed_bot, closed_short, closed_chat, closed_bot_uid, closed_snap) = {
+                        let w = overlay.read(cx);
+                        (
+                            w.bot_username.trim_start_matches('@').to_string(),
+                            w.current_short_name(),
+                            w.target_chat_i64().unwrap_or(0),
+                            w.bot_id as i64,
+                            w.last_webmcp_state_summary.clone(),
+                        )
+                    };
                     self.close_miniapp_entity(overlay, cx);
+                    let remaining_entities = self.all_miniapp_entities();
+                    let still_has_same_app = !closed_bot.is_empty()
+                        && !closed_short.is_empty()
+                        && remaining_entities.iter().any(|ov| {
+                            let w = ov.read(cx);
+                            w.bot_username
+                                .trim_start_matches('@')
+                                .eq_ignore_ascii_case(&closed_bot)
+                                && w.current_short_name().eq_ignore_ascii_case(&closed_short)
+                        });
+                    if !closed_bot.is_empty() && !closed_short.is_empty() && !still_has_same_app {
+                        let key = miniapp_cache_key(&closed_bot, &closed_short);
+                        if let Some(takeover_tx) = self.miniapps.local_takeover_waiters.remove(&key)
+                        {
+                            let _ = takeover_tx.send(MiniAppTakeoverEvent {
+                                bot_username: closed_bot,
+                                short_name: closed_short,
+                                chat_id: closed_chat,
+                                bot_user_id: closed_bot_uid,
+                                mode: MiniAppControlMode::Idle,
+                                user_note: Some("Mini App closed by user".to_string()),
+                                state_snapshot: closed_snap,
+                            });
+                        }
+                    }
+                    if remaining_entities.is_empty() {
+                        for (req_id, waiter) in self.miniapps.local_webmcp_waiters.drain() {
+                            let _ = waiter.send(MiniAppWebMcpResponse {
+                                request_id: req_id,
+                                ok: false,
+                                error: Some("Mini App overlay was closed by user".to_string()),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    self.sync_local_miniapp_bridge_snapshot(cx);
                 }
                 BotWebViewPendingAction::Minimize => {
                     let mode = overlay.read(cx).presentation_mode;
@@ -1556,16 +1604,22 @@ impl AppShell {
                             active_tool: None,
                         });
                     if !bot_username.is_empty() && !short_name.is_empty() {
-                        self.client
-                            .send_miniapp_takeover_state(MiniAppTakeoverEvent {
-                                bot_username,
-                                short_name,
-                                chat_id,
-                                bot_user_id,
-                                mode: MiniAppControlMode::Idle,
-                                user_note,
-                                state_snapshot: state_snapshot.or(cached_snap),
-                            });
+                        let evt = MiniAppTakeoverEvent {
+                            bot_username: bot_username.clone(),
+                            short_name: short_name.clone(),
+                            chat_id,
+                            bot_user_id,
+                            mode: MiniAppControlMode::Idle,
+                            user_note,
+                            state_snapshot: state_snapshot.or(cached_snap),
+                        };
+                        let key = miniapp_cache_key(&bot_username, &short_name);
+                        if let Some(waiter) = self.miniapps.local_takeover_waiters.remove(&key) {
+                            let _ = waiter.send(evt.clone());
+                        }
+                        if self.is_authenticated {
+                            self.client.send_miniapp_takeover_state(evt);
+                        }
                     }
                     cx.notify();
                 }
@@ -1615,29 +1669,94 @@ impl AppShell {
                         self.dock_floating_window_to_side_panel(&win_id, cx);
                     }
                 }
+                BotWebViewPendingAction::CapabilitiesSynced(payload) => {
+                    self.apply_miniapp_capabilities_sync(&payload, cx);
+                    if self.is_authenticated {
+                        self.client.send_miniapp_capabilities_sync(payload);
+                    }
+                }
                 BotWebViewPendingAction::WebMcpResponseReady(resp) => {
-                    if let Some(ref mut ps) = self.miniapps.floating_pip_status {
-                        ps.active_tool = None;
-                        if let Some(ref err) = resp.error {
-                            let clean = err.trim();
-                            if !clean.is_empty() {
-                                ps.status_text = format!("操作提示: {clean}");
-                            }
-                        } else if let Some(st) = resp
+                    if let Some(waiter) = self.miniapps.local_webmcp_waiters.remove(&resp.request_id)
+                    {
+                        let resp_ok = resp.ok;
+                        let resp_err = resp.error.clone();
+                        let resp_status_text = resp
                             .state_summary
                             .as_ref()
                             .and_then(|v| v.get("status_text"))
                             .and_then(|v| v.as_str())
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                        {
-                            ps.status_text = st.to_string();
-                        } else if resp.ok {
-                            ps.status_text = "AI 操作已完成，等待下一步指令".to_string();
+                            .map(str::to_string);
+                        let _ = waiter.send(resp);
+                        if self.miniapps.local_webmcp_waiters.is_empty() {
+                            let is_user_takeover = self
+                                .miniapps
+                                .floating_pip_status
+                                .as_ref()
+                                .is_some_and(|s| {
+                                    matches!(
+                                        s.mode,
+                                        MiniAppControlMode::UserTakeover
+                                            | MiniAppControlMode::WaitingForTakeover
+                                    )
+                                });
+                            if !is_user_takeover {
+                                let done_status = if let Some(err) =
+                                    resp_err.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                                {
+                                    format!("操作提示: {err}")
+                                } else if let Some(st) = resp_status_text {
+                                    st
+                                } else if resp_ok {
+                                    tr_str(&lang, "已完成 · 可展开查看", "Done · Expand to view")
+                                        .to_string()
+                                } else {
+                                    tr_str(&lang, "已完成 · 可展开查看", "Done · Expand to view")
+                                        .to_string()
+                                };
+                                if let Some(ref mut ps) = self.miniapps.floating_pip_status {
+                                    ps.mode = MiniAppControlMode::Idle;
+                                    ps.active_tool = None;
+                                    ps.status_text = done_status.clone();
+                                }
+                                overlay.update(cx, |w, wcx| {
+                                    w.apply_control_status(
+                                        MiniAppControlMode::Idle,
+                                        &done_status,
+                                        None,
+                                    );
+                                    wcx.notify();
+                                });
+                            }
+                            cx.notify();
                         }
+                    } else {
+                        if let Some(ref mut ps) = self.miniapps.floating_pip_status {
+                            ps.active_tool = None;
+                            if let Some(ref err) = resp.error {
+                                let clean = err.trim();
+                                if !clean.is_empty() {
+                                    ps.status_text = format!("操作提示: {clean}");
+                                }
+                            } else if let Some(st) = resp
+                                .state_summary
+                                .as_ref()
+                                .and_then(|v| v.get("status_text"))
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                ps.status_text = st.to_string();
+                            } else if resp.ok {
+                                ps.status_text = "AI 操作已完成，等待下一步指令".to_string();
+                            }
+                        }
+                        if self.is_authenticated {
+                            self.client.send_webmcp_result(resp);
+                        }
+                        cx.notify();
                     }
-                    self.client.send_webmcp_result(resp);
-                    cx.notify();
                 }
                 BotWebViewPendingAction::SwitchToOnlineMode {
                     bot_username,

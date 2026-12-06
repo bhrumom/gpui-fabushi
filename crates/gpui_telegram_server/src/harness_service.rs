@@ -742,10 +742,7 @@ impl FabushiHarnessService {
                 .map(|hit| FabushiHarnessToolHitDto {
                     name: hit.name,
                     short_summary: hit.short_summary,
-                    source: match hit.source {
-                        ToolSource::Builtin => "builtin".to_string(),
-                        ToolSource::Mcp { server_id } => format!("mcp:{server_id}"),
-                    },
+                    source: hit.source.label(),
                     tier: match hit.tier {
                         ToolExposureTier::DirectCore => "direct_core".to_string(),
                         ToolExposureTier::DirectScene { scene } => format!("direct_scene:{scene}"),

@@ -131,6 +131,11 @@ pub struct MiniAppRecord {
     pub updated_at: i64,
     pub header_color: String,
     pub background_color: String,
+    pub capability_manifest_json: String,
+    pub manifest_url: String,
+    pub discovered_tools_json: String,
+    pub discovered_resources_json: String,
+    pub capabilities_updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -634,6 +639,19 @@ fn row_to_mini_app(row: &rusqlite::Row<'_>) -> rusqlite::Result<MiniAppRecord> {
         updated_at: row.get(16)?,
         header_color: row.get::<_, String>(17).unwrap_or_default(),
         background_color: row.get::<_, String>(18).unwrap_or_default(),
+        capability_manifest_json: row.get::<_, String>(19).unwrap_or_default(),
+        manifest_url: row.get::<_, String>(20).unwrap_or_default(),
+        discovered_tools_json: row
+            .get::<_, String>(21)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "[]".to_string()),
+        discovered_resources_json: row
+            .get::<_, String>(22)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "[]".to_string()),
+        capabilities_updated_at: row.get::<_, i64>(23).unwrap_or(0),
     })
 }
 
@@ -667,7 +685,7 @@ fn row_to_mini_app_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<MiniAppS
 }
 
 const BOT_COLS: &str = "bot_user_id, owner_user_id, username, display_name, bot_token, description, about, ai_persona, menu_button_text, menu_button_url, is_official, is_inline, allow_attach_menu, attach_peer_types_json, commands_json, created_at, updated_at, agent_id, avatar_shape, avatar_color, preferred_model, thinking_level, approval_mode, toolset_preset, menu_button_type, has_main_app, main_app_short_name, privacy_policy_url, has_settings, can_join_groups, webhook_url, webhook_secret_token, is_standard_bot, coding_agent_json, can_read_all_group_messages, webhook_last_error_date, webhook_last_error_message, webhook_allowed_updates_json, webhook_max_connections";
-const MINIAPP_COLS: &str = "app_id, bot_user_id, bot_username, short_name, title, description, category, icon_emoji, web_url, ui_schema_json, peer_types_json, is_published, is_attach_enabled, install_count, created_by_nl, created_at, updated_at, header_color, background_color";
+const MINIAPP_COLS: &str = "app_id, bot_user_id, bot_username, short_name, title, description, category, icon_emoji, web_url, ui_schema_json, peer_types_json, is_published, is_attach_enabled, install_count, created_by_nl, created_at, updated_at, header_color, background_color, capability_manifest_json, manifest_url, discovered_tools_json, discovered_resources_json, capabilities_updated_at";
 
 impl ServerDatabase {
     /// Seeds ONLY official @BotFather (777_001) idempotently and unpublishes any legacy built-in demo Mini Apps.
@@ -2112,6 +2130,96 @@ impl ServerDatabase {
         })
     }
 
+    pub fn get_mini_app_by_id(&self, app_id: &str) -> Result<Option<MiniAppRecord>> {
+        let clean = app_id.trim();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        self.pool.with_reader(|conn| {
+            conn.query_row(
+                &format!("SELECT {MINIAPP_COLS} FROM mini_apps WHERE app_id = ?1"),
+                params![clean],
+                row_to_mini_app,
+            )
+            .optional()
+            .map_db()
+        })
+    }
+
+    pub fn update_mini_app_manifest(
+        &self,
+        app_id: &str,
+        capability_manifest_json: &str,
+        manifest_url: &str,
+        updated_at: i64,
+    ) -> Result<MiniAppRecord> {
+        let now_ms = if updated_at > 0 {
+            updated_at
+        } else {
+            chrono::Utc::now().timestamp_millis()
+        };
+        self.pool.with_conn(|conn| {
+            conn.execute(
+                r#"UPDATE mini_apps
+                   SET capability_manifest_json = ?1,
+                       manifest_url = ?2,
+                       capabilities_updated_at = ?3,
+                       updated_at = ?3
+                   WHERE app_id = ?4"#,
+                params![capability_manifest_json, manifest_url.trim(), now_ms, app_id],
+            )
+            .map_db()?;
+            conn.query_row(
+                &format!("SELECT {MINIAPP_COLS} FROM mini_apps WHERE app_id = ?1"),
+                params![app_id],
+                row_to_mini_app,
+            )
+            .map_db()
+        })
+    }
+
+    pub fn update_mini_app_discovered_capabilities(
+        &self,
+        app_id: &str,
+        discovered_tools_json: &str,
+        discovered_resources_json: &str,
+        updated_at: i64,
+    ) -> Result<MiniAppRecord> {
+        let now_ms = if updated_at > 0 {
+            updated_at
+        } else {
+            chrono::Utc::now().timestamp_millis()
+        };
+        let tools_json = if discovered_tools_json.trim().is_empty() {
+            "[]"
+        } else {
+            discovered_tools_json
+        };
+        let resources_json = if discovered_resources_json.trim().is_empty() {
+            "[]"
+        } else {
+            discovered_resources_json
+        };
+        self.pool.with_conn(|conn| {
+            conn.execute(
+                r#"UPDATE mini_apps
+                   SET discovered_tools_json = ?1,
+                       discovered_resources_json = ?2,
+                       capabilities_updated_at = ?3,
+                       updated_at = ?3
+                   WHERE app_id = ?4"#,
+                params![tools_json, resources_json, now_ms, app_id],
+            )
+            .map_db()?;
+            conn.query_row(
+                &format!("SELECT {MINIAPP_COLS} FROM mini_apps WHERE app_id = ?1"),
+                params![app_id],
+                row_to_mini_app,
+            )
+            .map_db()
+        })
+    }
+
     pub fn list_mini_apps_for_bot(&self, bot_user_id: i64) -> Result<Vec<MiniAppRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn.prepare(&format!(
@@ -2126,7 +2234,7 @@ impl ServerDatabase {
     pub fn list_mini_apps_by_owner(&self, owner_user_id: i64) -> Result<Vec<MiniAppRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn.prepare(
-                    "SELECT m.app_id, m.bot_user_id, m.bot_username, m.short_name, m.title, m.description, m.category, m.icon_emoji, m.web_url, m.ui_schema_json, m.peer_types_json, m.is_published, m.is_attach_enabled, m.install_count, m.created_by_nl, m.created_at, m.updated_at, m.header_color, m.background_color
+                    "SELECT m.app_id, m.bot_user_id, m.bot_username, m.short_name, m.title, m.description, m.category, m.icon_emoji, m.web_url, m.ui_schema_json, m.peer_types_json, m.is_published, m.is_attach_enabled, m.install_count, m.created_by_nl, m.created_at, m.updated_at, m.header_color, m.background_color, m.capability_manifest_json, m.manifest_url, m.discovered_tools_json, m.discovered_resources_json, m.capabilities_updated_at
                      FROM mini_apps m
                      JOIN bots_registry b ON b.bot_user_id = m.bot_user_id
                      WHERE b.owner_user_id = ?1 AND m.category != '__bot_inline_webapp__'
@@ -2434,7 +2542,7 @@ impl ServerDatabase {
     ) -> Result<Vec<(MiniAppRecord, UserMiniAppRecord, BotRegistryRecord)>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn.prepare(
-                    r#"SELECT m.app_id, m.bot_user_id, m.bot_username, m.short_name, m.title, m.description, m.category, m.icon_emoji, m.web_url, m.ui_schema_json, m.peer_types_json, m.is_published, m.is_attach_enabled, m.install_count, m.created_by_nl, m.created_at, m.updated_at, m.header_color, m.background_color,
+                    r#"SELECT m.app_id, m.bot_user_id, m.bot_username, m.short_name, m.title, m.description, m.category, m.icon_emoji, m.web_url, m.ui_schema_json, m.peer_types_json, m.is_published, m.is_attach_enabled, m.install_count, m.created_by_nl, m.created_at, m.updated_at, m.header_color, m.background_color, m.capability_manifest_json, m.manifest_url, m.discovered_tools_json, m.discovered_resources_json, m.capabilities_updated_at,
                               u.user_id, u.app_id, u.bot_user_id, u.companion_chat_id, u.allow_write_access, u.installed_at, u.last_launched_at,
                               b.bot_user_id, b.owner_user_id, b.username, b.display_name, b.bot_token, b.description, b.about, b.ai_persona, b.menu_button_text, b.menu_button_url, b.is_official, b.is_inline, b.allow_attach_menu, b.attach_peer_types_json, b.commands_json, b.created_at, b.updated_at, b.agent_id, b.avatar_shape, b.avatar_color, b.preferred_model, b.thinking_level, b.approval_mode, b.toolset_preset, b.menu_button_type, b.has_main_app, b.main_app_short_name, b.privacy_policy_url, b.has_settings, b.can_join_groups, b.webhook_url, b.webhook_secret_token, b.is_standard_bot, b.coding_agent_json, b.can_read_all_group_messages, b.webhook_last_error_date, b.webhook_last_error_message, b.webhook_allowed_updates_json, b.webhook_max_connections
                        FROM user_mini_apps u
@@ -2444,81 +2552,61 @@ impl ServerDatabase {
                        ORDER BY u.last_launched_at DESC"#,
                 ).map_db()?;
             let rows = stmt.query_map(params![user_id], |r| {
-                    let app = MiniAppRecord {
-                        app_id: r.get(0)?,
-                        bot_user_id: r.get(1)?,
-                        bot_username: r.get(2)?,
-                        short_name: r.get(3)?,
-                        title: r.get(4)?,
-                        description: r.get(5)?,
-                        category: r.get(6)?,
-                        icon_emoji: r.get(7)?,
-                        web_url: r.get(8)?,
-                        ui_schema_json: r.get(9)?,
-                        peer_types_json: r.get(10)?,
-                        is_published: r.get::<_, i64>(11)? != 0,
-                        is_attach_enabled: r.get::<_, i64>(12)? != 0,
-                        install_count: r.get(13)?,
-                        created_by_nl: r.get::<_, i64>(14)? != 0,
-                        created_at: r.get(15)?,
-                        updated_at: r.get(16)?,
-                        header_color: r.get::<_, String>(17).unwrap_or_default(),
-                        background_color: r.get::<_, String>(18).unwrap_or_default(),
-                    };
+                    let app = row_to_mini_app(r)?;
                     let install = UserMiniAppRecord {
-                        user_id: r.get(19)?,
-                        app_id: r.get(20)?,
-                        bot_user_id: r.get(21)?,
-                        companion_chat_id: r.get(22)?,
-                        allow_write_access: r.get::<_, i64>(23)? != 0,
-                        installed_at: r.get(24)?,
-                        last_launched_at: r.get(25)?,
+                        user_id: r.get(24)?,
+                        app_id: r.get(25)?,
+                        bot_user_id: r.get(26)?,
+                        companion_chat_id: r.get(27)?,
+                        allow_write_access: r.get::<_, i64>(28)? != 0,
+                        installed_at: r.get(29)?,
+                        last_launched_at: r.get(30)?,
                     };
                     let bot = BotRegistryRecord {
-                        bot_user_id: r.get(26)?,
-                        owner_user_id: r.get(27)?,
-                        username: r.get(28)?,
-                        display_name: r.get(29)?,
-                        bot_token: r.get(30)?,
-                        description: r.get(31)?,
-                        about: r.get(32)?,
-                        ai_persona: r.get(33)?,
-                        menu_button_text: r.get(34)?,
-                        menu_button_url: r.get(35)?,
-                        is_official: r.get::<_, i64>(36)? != 0,
-                        is_inline: r.get::<_, i64>(37)? != 0,
-                        allow_attach_menu: r.get::<_, i64>(38)? != 0,
-                        attach_peer_types_json: r.get(39)?,
-                        commands_json: r.get(40)?,
-                        created_at: r.get(41)?,
-                        updated_at: r.get(42)?,
-                        agent_id: r.get::<_, String>(43).unwrap_or_default(),
-                        avatar_shape: r.get::<_, String>(44).unwrap_or_default(),
-                        avatar_color: r.get::<_, String>(45).unwrap_or_default(),
-                        preferred_model: r.get::<_, String>(46).unwrap_or_default(),
-                        thinking_level: r.get::<_, String>(47).ok().filter(|s| !s.trim().is_empty())
+                        bot_user_id: r.get(31)?,
+                        owner_user_id: r.get(32)?,
+                        username: r.get(33)?,
+                        display_name: r.get(34)?,
+                        bot_token: r.get(35)?,
+                        description: r.get(36)?,
+                        about: r.get(37)?,
+                        ai_persona: r.get(38)?,
+                        menu_button_text: r.get(39)?,
+                        menu_button_url: r.get(40)?,
+                        is_official: r.get::<_, i64>(41)? != 0,
+                        is_inline: r.get::<_, i64>(42)? != 0,
+                        allow_attach_menu: r.get::<_, i64>(43)? != 0,
+                        attach_peer_types_json: r.get(44)?,
+                        commands_json: r.get(45)?,
+                        created_at: r.get(46)?,
+                        updated_at: r.get(47)?,
+                        agent_id: r.get::<_, String>(48).unwrap_or_default(),
+                        avatar_shape: r.get::<_, String>(49).unwrap_or_default(),
+                        avatar_color: r.get::<_, String>(50).unwrap_or_default(),
+                        preferred_model: r.get::<_, String>(51).unwrap_or_default(),
+                        thinking_level: r.get::<_, String>(52).ok().filter(|s| !s.trim().is_empty())
                             .unwrap_or_else(|| "medium".to_string()),
-                        approval_mode: r.get::<_, String>(48).ok().filter(|s| !s.trim().is_empty())
+                        approval_mode: r.get::<_, String>(53).ok().filter(|s| !s.trim().is_empty())
                             .unwrap_or_else(|| "prompt".to_string()),
-                        toolset_preset: r.get::<_, String>(49).ok().filter(|s| !s.trim().is_empty())
+                        toolset_preset: r.get::<_, String>(54).ok().filter(|s| !s.trim().is_empty())
                             .unwrap_or_else(|| "full".to_string()),
-                        menu_button_type: r.get::<_, String>(50).ok().filter(|s| !s.trim().is_empty())
+                        menu_button_type: r.get::<_, String>(55).ok().filter(|s| !s.trim().is_empty())
                             .unwrap_or_else(|| "default".to_string()),
-                        has_main_app: r.get::<_, i64>(51).unwrap_or(0) != 0,
-                        main_app_short_name: r.get::<_, String>(52).unwrap_or_default(),
-                        privacy_policy_url: r.get::<_, String>(53).unwrap_or_default(),
-                        has_settings: r.get::<_, i64>(54).unwrap_or(0) != 0,
-                        can_join_groups: r.get::<_, i64>(55).unwrap_or(1) != 0,
-                        webhook_url: r.get::<_, String>(56).unwrap_or_default(),
-                        webhook_secret_token: r.get::<_, String>(57).unwrap_or_default(),
-                        is_standard_bot: r.get::<_, i64>(58).unwrap_or(0) != 0,
-                        coding_agent_json: r.get::<_, String>(59).unwrap_or_default(),
-                        can_read_all_group_messages: r.get::<_, i64>(60).unwrap_or(0) != 0,
-                        webhook_last_error_date: r.get::<_, i64>(61).unwrap_or(0),
-                        webhook_last_error_message: r.get::<_, String>(62).unwrap_or_default(),
-                        webhook_allowed_updates_json: r.get::<_, String>(63).ok().filter(|s| !s.trim().is_empty())
+                        has_main_app: r.get::<_, i64>(56).unwrap_or(0) != 0,
+                        main_app_short_name: r.get::<_, String>(57).unwrap_or_default(),
+                        privacy_policy_url: r.get::<_, String>(58).unwrap_or_default(),
+                        has_settings: r.get::<_, i64>(59).unwrap_or(0) != 0,
+                        can_join_groups: r.get::<_, i64>(60).unwrap_or(1) != 0,
+                        webhook_url: r.get::<_, String>(61).unwrap_or_default(),
+                        webhook_secret_token: r.get::<_, String>(62).unwrap_or_default(),
+                        is_standard_bot: r.get::<_, i64>(63).unwrap_or(0) != 0,
+                        coding_agent_json: r.get::<_, String>(64).unwrap_or_default(),
+                        can_read_all_group_messages: r.get::<_, i64>(65).unwrap_or(0) != 0,
+                        webhook_last_error_date: r.get::<_, i64>(66).unwrap_or(0),
+                        webhook_last_error_message: r.get::<_, String>(67).unwrap_or_default(),
+                        webhook_allowed_updates_json: r.get::<_, String>(68).ok().filter(|s| !s.trim().is_empty())
                             .unwrap_or_else(|| "[]".to_string()),
-                        webhook_max_connections: r.get::<_, i64>(64).unwrap_or(40),
+                        webhook_max_connections: r.get::<_, i64>(69).unwrap_or(40),
                     };
                     Ok((app, install, bot))
                 }).map_db()?.collect::<std::result::Result<Vec<_>, _>>().map_db()?;
@@ -2620,6 +2708,87 @@ impl ServerDatabase {
             .map_db()?;
             Ok(())
         })
+    }
+
+    /// Upserts the latest per-user live state snapshot for any Mini App (schema, hosted, or
+    /// external/WASM) into `mini_app_sessions`, updating the most recent session row or creating
+    /// a dedicated `live_sync` session row if none exists yet.
+    pub fn upsert_mini_app_live_state(
+        &self,
+        user_id: i64,
+        app_id: &str,
+        state_json: &str,
+    ) -> Result<()> {
+        let clean_app_id = app_id.trim();
+        let trimmed_state = state_json.trim();
+        if clean_app_id.is_empty() || trimmed_state.is_empty() {
+            return Ok(());
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_secs = now_ms / 1000;
+        self.pool.with_transaction(|tx| {
+            let existing_qid: Option<String> = tx
+                .query_row(
+                    "SELECT query_id FROM mini_app_sessions WHERE user_id = ?1 AND app_id = ?2 ORDER BY updated_at DESC LIMIT 1",
+                    params![user_id, clean_app_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_db()?;
+            if let Some(qid) = existing_qid {
+                tx.execute(
+                    "UPDATE mini_app_sessions SET state_json = ?1, updated_at = ?2 WHERE query_id = ?3",
+                    params![trimmed_state, now_ms, qid],
+                )
+                .map_db()?;
+                return Ok(());
+            }
+
+            let bot_user_id: Option<i64> = tx
+                .query_row(
+                    "SELECT bot_user_id FROM mini_apps WHERE app_id = ?1",
+                    params![clean_app_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_db()?;
+            let Some(bot_uid) = bot_user_id else {
+                return Err(TelegramError::NotFound(format!(
+                    "Mini App '{clean_app_id}' not found"
+                )));
+            };
+            let live_qid = format!("live_{user_id}_{clean_app_id}");
+            tx.execute(
+                r#"INSERT INTO mini_app_sessions (
+                    query_id, user_id, app_id, bot_user_id, chat_id,
+                    launch_mode, start_param, init_data_raw, auth_date, state_json,
+                    created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, 0, 'live_sync', '', '', ?5, ?6, ?7, ?7)
+                ON CONFLICT(query_id) DO UPDATE SET
+                    state_json = excluded.state_json,
+                    updated_at = excluded.updated_at"#,
+                params![live_qid, user_id, clean_app_id, bot_uid, now_secs, trimmed_state, now_ms],
+            )
+            .map_db()?;
+            Ok(())
+        })
+    }
+
+    /// Reads the latest cached per-user live state JSON for any Mini App (schema, hosted, or
+    /// external/WASM) from `mini_app_sessions`.
+    pub fn get_latest_mini_app_live_state(
+        &self,
+        user_id: i64,
+        app_id: &str,
+    ) -> Result<Option<Value>> {
+        let Some(sess) = self.get_latest_mini_app_session_for_user(user_id, app_id)? else {
+            return Ok(None);
+        };
+        let trimmed = sess.state_json.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        Ok(serde_json::from_str::<Value>(trimmed).ok())
     }
 
     // --- Telegram CloudStorage (Per-User Per-Bot Quota Enforced) ---
@@ -2898,7 +3067,7 @@ impl ServerDatabase {
         let lim = limit.clamp(1, 100) as i64;
         self.pool.with_reader(|conn| {
             let mut stmt = conn.prepare(
-                    "SELECT m.app_id, m.bot_user_id, m.bot_username, m.short_name, m.title, m.description, m.category, m.icon_emoji, m.web_url, m.ui_schema_json, m.peer_types_json, m.is_published, m.is_attach_enabled, m.install_count, m.created_by_nl, m.created_at, m.updated_at, m.header_color, m.background_color, e.last_launched_at
+                    "SELECT m.app_id, m.bot_user_id, m.bot_username, m.short_name, m.title, m.description, m.category, m.icon_emoji, m.web_url, m.ui_schema_json, m.peer_types_json, m.is_published, m.is_attach_enabled, m.install_count, m.created_by_nl, m.created_at, m.updated_at, m.header_color, m.background_color, m.capability_manifest_json, m.manifest_url, m.discovered_tools_json, m.discovered_resources_json, m.capabilities_updated_at, e.last_launched_at
                      FROM mini_app_usage_events e
                      JOIN mini_apps m ON m.app_id = e.app_id
                      WHERE e.user_id = ?1 AND m.is_published = 1
@@ -2907,7 +3076,7 @@ impl ServerDatabase {
                 ).map_db()?;
             let rows = stmt.query_map(params![user_id, lim], |r| {
                     let app = row_to_mini_app(r)?;
-                    let launched_at: i64 = r.get(19)?;
+                    let launched_at: i64 = r.get(24)?;
                     Ok((app, launched_at))
                 }).map_db()?.collect::<std::result::Result<Vec<_>, _>>().map_db()?;
             Ok(rows)

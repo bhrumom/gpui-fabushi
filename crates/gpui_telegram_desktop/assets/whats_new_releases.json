@@ -1,5 +1,62 @@
 [
   {
+    "version": "2.8.0",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.8.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "推出 FAMAP v1（Fabushi AI-Native Mini-App Protocol）AI 原生小程序生态：支持声明式 `/.well-known/fabushi-miniapp.json` 能力清单（`schema_version: 1`）、工具/只读资源/意图触发词/信任边界注册，以及通过 `publishMiniApp`、`POST /api/v1/miniapps` 与 `/api/v1/fabushi/miniapps/*` 统一接入任意第三方小程序。",
+            "首轮一等工具投影（Turn-1 First-Class Tool Projection）：与机器人绑定的小程序工具（`miniapp__<short>__<tool>`）与资源在第一轮即直接进入 Agent 工具目录并附带语义意图加权，同时支持在 WebView 未打开时按需经由 `server_action` 回退或自动唤起 PiP WebMCP 执行，彻底解决首轮“只说不做”与盲目先 discover 的问题。",
+            "统一 WebMCP Bridge v2 SDK（`window.FabushiMiniApp` + W3C `navigator.modelContext`）：整合 `registerTool`、`registerResource`、`setStateProvider`、`notifyReady` 与 `read_resource`，消除 macOS `WKWebView` 与 `/js/telegram-web-app.js` 之间的双套脚本覆盖冲突，并新增 `WsClientFrame::MiniAppCapabilitiesSync` 主动能力同步与 SQLite v57 持久化缓存。",
+            "桌面端本地 Fabushi Bot 小程序全面对齐：新增进程内 `LocalDesktopMiniAppBridge` 与 `BotAttachWebView` 双向派发通道，本地机器人可直接发现并操控小程序工具、读取资源与发起人工接管（Takeover），并在进度气泡与悬浮 PiP 卡片中展示人类可读的小程序工具名称与完成状态。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "「全球法布施 (@fabushi_bot)」作为 FAMAP v1 参考实现全面升级：提供 `/.well-known/fabushi-miniapp.json` 声明式清单、10 个内置 WebMCP 工具、3 个只读资源（八部规范经典/R2 法宝包/实时状态）、`POST /api/miniapp/action` 服务端动作回退与同步更新的托管包及发布工具，同时完整发布 `docs/MINIAPP_AI_ECOSYSTEM_SDK.md` 第三方开发者指南。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "强化第三方小程序安全与信任边界：移除 `serve_miniapp_html` 泛通配 `postMessage(..., '*')` 并改为来源锁定中继，全路径强制输出不可信数据 nonce 围栏与 `[MINIAPP_HOST_FACTS]` 宿主权威事实，支持高风险动作审批门控与 SSRF 校验，非 macOS 平台无嵌入式 WebView 时诚实返回结构化 `desktop_webview_unavailable`（零假成功桩）。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced FAMAP v1 (Fabushi AI-Native Mini-App Protocol) for an open 3P AI-native Mini-App ecosystem: declarative `/.well-known/fabushi-miniapp.json` capability manifests (`schema_version: 1`), tool/resource/intent/trust declarations, and unified registration via `publishMiniApp`, `POST /api/v1/miniapps`, and `/api/v1/fabushi/miniapps/*`.",
+            "Turn-1 First-Class Tool Projection: bound Mini-App tools (`miniapp__<short>__<tool>`) and read-only resources are projected directly into the Agent tool catalog from turn 1 with intent-aware scoring, supporting both live PiP WebMCP dispatch and declarative `server_action` fallback when no WebView is mounted—eliminating turn-1 hallucinations and redundant discovery round-trips.",
+            "Unified WebMCP Bridge v2 SDK (`window.FabushiMiniApp` + W3C `navigator.modelContext`): consolidates `registerTool`, `registerResource`, `setStateProvider`, `notifyReady`, and `read_resource` into a single idempotent script shared by macOS `WKWebView` and `/js/telegram-web-app.js`, paired with proactive `WsClientFrame::MiniAppCapabilitiesSync` and SQLite v57 capability caching.",
+            "Local Desktop Fabushi Bot Mini-App Parity: added in-process `LocalDesktopMiniAppBridge` connecting local desktop bots directly to `BotAttachWebView` for live tool calls, resource reads, and human takeover, with clean human-readable Mini-App tool labels and completion badges across conversation steps and Floating PiP."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Upgraded the first-party Global Fabushi (`@fabushi_bot`) Mini App as the canonical FAMAP v1 reference implementation with `/.well-known/fabushi-miniapp.json`, 10 WebMCP tools, 3 read-only resources (8 canonical sutras, R2 packages, live state), `POST /api/miniapp/action` server fallback, synced hosted bundle, and a full 3P developer guide in `docs/MINIAPP_AI_ECOSYSTEM_SDK.md`."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Hardened 3P Mini-App security & trust boundaries: replaced wildcard `postMessage(..., '*')` in `serve_miniapp_html` with origin-locked host relay, enforced untrusted-output nonce fencing and authoritative `[MINIAPP_HOST_FACTS]` on every Mini-App tool execution path, added SSRF-checked manifest fetching & approval gating, and replaced legacy headless stub responses on non-macOS platforms with honest structured `desktop_webview_unavailable` errors."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.7.5",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.7.5",

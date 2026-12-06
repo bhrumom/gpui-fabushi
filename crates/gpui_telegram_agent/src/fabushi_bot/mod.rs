@@ -20,7 +20,7 @@ use crate::hermes::browser_session::{
 use crate::hermes::browser_subagent::{
     BrowserSubagentManager, DEFAULT_BROWSER_SUBAGENT_MAX_ITERATIONS,
 };
-use crate::hermes::memory::{MemoryTarget, SoulProfile};
+use crate::hermes::memory::SoulProfile;
 use crate::hermes::security::ApprovalMode;
 use crate::hermes::toolsets::{
     AgenticStateBackend, FabushiTeammateHandler, PlatformImBridge, ToolsetId, ToolsetPreset,
@@ -41,8 +41,8 @@ use fabushi_messaging_core::conversation::ConversationId;
 use fabushi_messaging_core::message::FormattedText;
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_proto::miniapp_contracts::{
-    BOTFATHER_USER_ID, BotCommandSpec, FabushiBotSummaryDto, derive_safe_agent_id,
-    normalize_fabushi_avatar_color, normalize_fabushi_avatar_shape,
+    BOTFATHER_USER_ID, BotCommandSpec, derive_safe_agent_id, normalize_fabushi_avatar_color,
+    normalize_fabushi_avatar_shape,
 };
 pub use mahayana_host_runtime::agents::agent_messaging::{AgentAddress, AgentGroupAddress};
 use mahayana_host_runtime::agents::agent_messaging::{
@@ -1040,6 +1040,27 @@ impl FabushiBotHost {
         has_companion_miniapp: bool,
         has_online_computer: bool,
     ) -> AdaptiveTurnProfile {
+        Self::classify_adaptive_turn_with_miniapps(
+            prompt,
+            model_id,
+            configured_thinking_level,
+            has_companion_miniapp,
+            has_online_computer,
+            &[],
+        )
+    }
+
+    /// AI-adaptive turn execution classifier aware of bound Mini Apps' declared manifests,
+    /// JSON Schema `enum` values, tool intents/examples, and resources via Layer-1
+    /// `fabushi_harness::miniapp::match_bound_miniapps_for_turn` (zero hardcoded 1P keywords).
+    pub fn classify_adaptive_turn_with_miniapps(
+        prompt: &str,
+        model_id: &str,
+        configured_thinking_level: &str,
+        has_companion_miniapp: bool,
+        has_online_computer: bool,
+        bound_miniapps: &[fabushi_harness::miniapp::BoundMiniAppContext],
+    ) -> AdaptiveTurnProfile {
         let norm_level = configured_thinking_level.trim().to_ascii_lowercase();
         if matches!(norm_level.as_str(), "off" | "none" | "0") {
             return AdaptiveTurnProfile {
@@ -1152,7 +1173,11 @@ impl FabushiBotHost {
             };
         }
 
-        let is_miniapp_or_action = [
+        let intent_match =
+            fabushi_harness::miniapp::match_bound_miniapps_for_turn(trimmed, bound_miniapps);
+        let is_miniapp_intent = intent_match.should_activate_miniapp_scene;
+
+        let is_generic_action = [
             "miniapp",
             "mini app",
             "webmcp",
@@ -1160,26 +1185,6 @@ impl FabushiBotHost {
             "打开",
             "操控",
             "操作",
-            "法布施",
-            "金刚经",
-            "心经",
-            "地藏经",
-            "阿弥陀经",
-            "法华经",
-            "楞严经",
-            "华严经",
-            "药师经",
-            "禅室",
-            "共修",
-            "功德",
-            "榜单",
-            "排行榜",
-            "发送",
-            "broadcast",
-            "dharma",
-            "sutra",
-            "chant",
-            "zen",
             "http://",
             "https://",
             "browser",
@@ -1221,7 +1226,7 @@ impl FabushiBotHost {
         .iter()
         .any(|kw| lower.contains(kw) || trimmed.contains(kw));
 
-        if is_miniapp_or_action || has_media_or_voice_attachment {
+        if is_miniapp_intent || is_generic_action || has_media_or_voice_attachment {
             let mut sets = vec![
                 ToolsetId::Core,
                 ToolsetId::File,
@@ -1254,7 +1259,7 @@ impl FabushiBotHost {
         }
 
         let mut fast_sets = vec![ToolsetId::Core, ToolsetId::PlatformIm, ToolsetId::Memory];
-        if has_companion_miniapp {
+        if has_companion_miniapp || !bound_miniapps.is_empty() {
             fast_sets.push(ToolsetId::Skills);
         }
         AdaptiveTurnProfile {

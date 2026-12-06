@@ -541,7 +541,88 @@ pub fn human_step_label(tool_name: &str, arguments: &Value, is_zh: bool) -> (Str
         );
     }
 
-    // 9. MiniApp / WebMCP
+    // 9. MiniApp / WebMCP (including first-class projected `miniapp__<short>__<tool>` tools)
+    if let Some(rest) = tool_name.strip_prefix(fabushi_harness::miniapp::PROJECTED_TOOL_PREFIX) {
+        let (fallback_short, fallback_raw) = rest
+            .split_once("__")
+            .unwrap_or(("miniapp", rest));
+        let app_label = arguments
+            .get("miniapp_title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_short);
+        let raw_tool = arguments
+            .get("raw_tool_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_raw);
+        let clean_app = quote_token(app_label);
+        let clean_tool = quote_token(raw_tool);
+        return (
+            if is_zh {
+                format!("正在操作 {clean_app} · {clean_tool}")
+            } else {
+                format!("Using {clean_app} · {clean_tool}")
+            },
+            "browsing",
+        );
+    }
+    if lower == "webmcp_read_resource" {
+        if let Some(uri) = arguments
+            .get("resource_uri")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let shown = quote_token(uri);
+            return (
+                if is_zh {
+                    format!("正在读取小程序资源 {shown}")
+                } else {
+                    format!("Reading Mini App resource {shown}")
+                },
+                "reading",
+            );
+        }
+        return (
+            if is_zh {
+                "正在读取小程序资源".to_string()
+            } else {
+                "Reading Mini App resource".to_string()
+            },
+            "reading",
+        );
+    }
+    if lower == "webmcp_call_tool" {
+        if let Some(sub) = arguments
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let shown = quote_token(sub);
+            return (
+                if is_zh {
+                    format!("正在调用小程序工具 {shown}")
+                } else {
+                    format!("Calling Mini App tool {shown}")
+                },
+                "browsing",
+            );
+        }
+    }
+    if lower == "miniapp_request_takeover" {
+        return (
+            if is_zh {
+                "等待你在小程序中操作".to_string()
+            } else {
+                "Waiting for Mini App takeover".to_string()
+            },
+            "browsing",
+        );
+    }
     if lower.starts_with("webmcp_") || lower.contains("miniapp") {
         return (
             if is_zh {
@@ -572,6 +653,16 @@ pub fn tool_review_label(tool_name: &str, is_zh: bool) -> String {
             "正在查看页面结果…".to_string()
         } else {
             "Reviewing page…".to_string()
+        };
+    }
+    if lower.starts_with("webmcp_")
+        || lower.starts_with(fabushi_harness::miniapp::PROJECTED_TOOL_PREFIX)
+        || lower.contains("miniapp")
+    {
+        return if is_zh {
+            "正在查看小程序返回结果…".to_string()
+        } else {
+            "Reviewing Mini App result…".to_string()
         };
     }
     if lower == "web_search" || lower == "web_extract" {

@@ -8,9 +8,10 @@ use gpui_telegram_proto::miniapp_contracts::{
     ChatCallbackRequest, CloudStorageDeleteRequest, CloudStorageItem, CloudStorageSetRequest,
     CreateBotRequest, CreateFabushiBotRequest, CreateMiniAppRequest, FabushiBotCreateResponse,
     FabushiBotSummaryDto, InstallMiniAppRequest, LaunchMiniAppRequest, MiniAppActionRequest,
-    MiniAppActionResponse, MiniAppEntry, MiniAppLaunchContext, MiniAppLaunchMode,
-    NaturalLanguageCreateRequest, NaturalLanguageCreateResponse, PatchFabushiBotRequest,
-    PeerBotActionResult, ValidateInitDataRequest, ValidateInitDataResponse,
+    MiniAppActionResponse, MiniAppCapabilityManifest, MiniAppEntry, MiniAppLaunchContext,
+    MiniAppLaunchMode, MiniAppResourceSpec, NaturalLanguageCreateRequest,
+    NaturalLanguageCreateResponse, PatchFabushiBotRequest, PeerBotActionResult,
+    ValidateInitDataRequest, ValidateInitDataResponse, WebMcpToolDescriptor,
     sanitize_webapp_custom_url,
 };
 use hmac::{Hmac, Mac};
@@ -19,6 +20,57 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Response returned by `GET /api/v1/fabushi/miniapps/{bot}/{short}/manifest`.
+///
+/// The top-level payload flattens the merged FAMAP v1 [`MiniAppCapabilityManifest`]
+/// alongside declared/runtime provenance fields.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MiniAppManifestResponse {
+    #[serde(flatten)]
+    pub manifest: MiniAppCapabilityManifest,
+    #[serde(default)]
+    pub bot_username: String,
+    #[serde(default)]
+    pub web_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_manifest: Option<MiniAppCapabilityManifest>,
+    #[serde(default)]
+    pub discovered_tools: Vec<WebMcpToolDescriptor>,
+    #[serde(default)]
+    pub discovered_resources: Vec<MiniAppResourceSpec>,
+    #[serde(default)]
+    pub capabilities_updated_at: i64,
+}
+
+impl MiniAppManifestResponse {
+    /// Applies fetched manifest and discovered capability metadata onto a cached [`MiniAppEntry`].
+    pub fn apply_to_entry(&self, entry: &mut MiniAppEntry) {
+        if let Some(ref declared) = self.capability_manifest {
+            entry.capability_manifest = Some(declared.clone());
+        } else if !self.manifest.tools.is_empty()
+            || !self.manifest.resources.is_empty()
+            || !self.manifest.domain_keywords.is_empty()
+            || self.manifest.prompt_guidance.is_some()
+        {
+            entry.capability_manifest = Some(self.manifest.clone());
+        }
+        if let Some(ref url) = self.manifest_url {
+            entry.manifest_url = Some(url.clone());
+        }
+        if !self.discovered_tools.is_empty() {
+            entry.discovered_tools = self.discovered_tools.clone();
+        }
+        if !self.discovered_resources.is_empty() {
+            entry.discovered_resources = self.discovered_resources.clone();
+        }
+        if self.capabilities_updated_at > entry.capabilities_updated_at {
+            entry.capabilities_updated_at = self.capabilities_updated_at;
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GlobalCatalogSearchResponse {
@@ -46,6 +98,15 @@ fn miniapp_base_path(bot_username: &str, short_name: &str) -> String {
     let clean_bot = clean_bot_username(bot_username);
     format!(
         "/api/v1/miniapps/{}/{}",
+        percent_encode_rfc3986(&clean_bot),
+        percent_encode_rfc3986(short_name.trim())
+    )
+}
+
+fn fabushi_miniapp_manifest_path(bot_username: &str, short_name: &str) -> String {
+    let clean_bot = clean_bot_username(bot_username);
+    format!(
+        "/api/v1/fabushi/miniapps/{}/{}/manifest",
         percent_encode_rfc3986(&clean_bot),
         percent_encode_rfc3986(short_name.trim())
     )
@@ -575,6 +636,17 @@ impl HttpClient {
             .or_else(|| val.get("ok").and_then(|v| v.as_bool()))
             .or_else(|| val.get("success").and_then(|v| v.as_bool()))
             .unwrap_or(true))
+    }
+
+    pub async fn get_miniapp_manifest(
+        &self,
+        token: &str,
+        bot_username: &str,
+        short_name: &str,
+    ) -> Result<MiniAppManifestResponse, HttpClientError> {
+        let path = fabushi_miniapp_manifest_path(bot_username, short_name);
+        self.request_json(Method::GET, &path, Some(token), None::<&()>)
+            .await
     }
 }
 
@@ -1363,5 +1435,121 @@ impl TelegramClient {
         self.http_client
             .set_bot_blocked(token, bot_id, blocked)
             .await
+    }
+
+    pub async fn get_miniapp_manifest_with_token(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        bot_username: &str,
+        short_name: &str,
+    ) -> std::result::Result<MiniAppManifestResponse, HttpClientError> {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client
+            .get_miniapp_manifest(token, bot_username, short_name)
+            .await
+    }
+
+    pub fn get_miniapp_manifest<'a>(
+        &'a self,
+        bot_username: &'a str,
+        short_name: &'a str,
+    ) -> impl std::future::Future<
+        Output = std::result::Result<MiniAppManifestResponse, HttpClientError>,
+    > + Send
+    + 'a {
+        let pinned = self.snapshot_pinned_session();
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.get_miniapp_manifest_with_token(&token, expected_epoch, bot_username, short_name)
+                .await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fabushi_miniapp_manifest_path_and_response_deserialization() {
+        assert_eq!(
+            fabushi_miniapp_manifest_path("@fabushi_bot", "fabushi"),
+            "/api/v1/fabushi/miniapps/fabushi_bot/fabushi/manifest"
+        );
+
+        let raw = serde_json::json!({
+            "schema_version": 1,
+            "app_id": "app_fabushi",
+            "bot_username": "fabushi_bot",
+            "short_name": "fabushi",
+            "title": "全球法布施",
+            "description": "Global Dharma Offering",
+            "web_url": "https://fabushi.app/",
+            "routing_policy": "primary_domain_surface",
+            "server_action_url": "https://fabushi.app/api/v1/fabushi-miniapp/agent-action",
+            "state_schema": { "type": "object" },
+            "tools": [
+                {
+                    "name": "fabushi_send_dharma",
+                    "title": "发送法布施",
+                    "description": "Send a sutra",
+                    "input_schema": { "type": "object", "properties": { "sutra": { "type": "string" } } },
+                    "execution_surface": "hybrid",
+                    "ui_mode": "pip",
+                    "intents": ["发送金刚经"]
+                }
+            ],
+            "resources": [
+                {
+                    "uri": "miniapp://fabushi/sutras",
+                    "name": "Canonical Sutras",
+                    "description": "8 sutras",
+                    "mime_type": "application/json",
+                    "read_only": true,
+                    "inline_preview": "金刚经"
+                }
+            ],
+            "domain_keywords": ["法布施", "金刚经"],
+            "prompt_guidance": "Call fabushi_send_dharma directly.",
+            "manifest_url": "https://fabushi.app/.well-known/fabushi-miniapp.json",
+            "capability_manifest": {
+                "schema_version": 1,
+                "short_name": "fabushi",
+                "title": "全球法布施",
+                "tools": [
+                    { "name": "fabushi_send_dharma", "description": "Send a sutra" }
+                ]
+            },
+            "discovered_tools": [
+                { "name": "fabushi_get_status", "description": "Status", "read_only": true }
+            ],
+            "discovered_resources": [
+                { "uri": "miniapp://fabushi/sutras", "name": "Sutras" }
+            ],
+            "capabilities_updated_at": 1_733_500_200,
+            "merged": { "tools": [], "resources": [] }
+        });
+
+        let parsed: MiniAppManifestResponse =
+            serde_json::from_value(raw).expect("parse MiniAppManifestResponse");
+        assert_eq!(parsed.bot_username, "fabushi_bot");
+        assert_eq!(parsed.manifest.short_name.as_deref(), Some("fabushi"));
+        assert_eq!(parsed.manifest.tools.len(), 1);
+        assert_eq!(parsed.manifest.resources.len(), 1);
+        assert_eq!(parsed.discovered_tools.len(), 1);
+        assert_eq!(parsed.discovered_resources.len(), 1);
+        assert_eq!(parsed.capabilities_updated_at, 1_733_500_200);
+
+        let mut entry = MiniAppEntry::default();
+        parsed.apply_to_entry(&mut entry);
+        assert!(entry.capability_manifest.is_some());
+        assert_eq!(
+            entry.manifest_url.as_deref(),
+            Some("https://fabushi.app/.well-known/fabushi-miniapp.json")
+        );
+        assert_eq!(entry.discovered_tools.len(), 1);
+        assert_eq!(entry.discovered_resources.len(), 1);
+        assert_eq!(entry.capabilities_updated_at, 1_733_500_200);
     }
 }

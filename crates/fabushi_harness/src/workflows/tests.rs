@@ -515,3 +515,60 @@ async fn zero_token_first_ai_on_failure_produces_gated_self_heal_proposal() {
     assert_eq!(healed.llm_tokens_used, 0);
     assert_eq!(healed.step_outputs["scrape"]["healed_output"]["healed"], json!(true));
 }
+
+#[tokio::test]
+async fn shell_script_and_scheduler_adapter_execute_at_zero_tokens() {
+    use crate::scheduler::{JobExecutor, ScheduleSpec, ScheduledJob};
+    use crate::workflows::scheduler_bridge::{ScheduledWorkflowPayload, WorkflowSchedulerAdapter};
+
+    let dir = tempdir().expect("tempdir");
+    let db = Arc::new(FabushiStateDb::open(dir.path().join("state.db")).expect("open db"));
+    let mut secret_map = BTreeMap::new();
+    secret_map.insert("api_key".to_string(), "sk_SECRET_SCRIPT_999".to_string());
+    let secrets = Arc::new(MapSecrets(secret_map));
+
+    let engine = Arc::new(DurableWorkflowEngine::new(db).with_secret_resolver(secrets));
+    let wf = DurableWorkflow::single_script(
+        "wf_py_script",
+        "Pure Script Test",
+        "schedule",
+        "sh",
+        vec![
+            "-c".to_string(),
+            r#"printf 'hello=%s key=%s' "$GREETING" "$API_KEY""#.to_string(),
+        ],
+        Some(dir.path().to_string_lossy().to_string()),
+        BTreeMap::from([
+            ("GREETING".to_string(), "{{ $trigger.who }}".to_string()),
+            ("API_KEY".to_string(), "{{ $secrets.api_key }}".to_string()),
+        ]),
+        Some(10),
+    );
+
+    let payload = ScheduledWorkflowPayload {
+        workflow: wf,
+        trigger_payload: json!({ "who": "world" }),
+        surface: ExecutionSurface::Desktop,
+    };
+    let job = ScheduledJob {
+        job_id: "job_script_1".to_string(),
+        name: "Pure Script Test".to_string(),
+        schedule: ScheduleSpec::OnceAt { run_at_ms: 0 },
+        payload_json: serde_json::to_string(&payload).expect("serialize payload"),
+        enabled: true,
+        next_run_at_ms: Some(0),
+        lease_owner: None,
+        lease_until_ms: None,
+    };
+
+    let adapter = WorkflowSchedulerAdapter::new(engine);
+    let out = adapter.execute(&job, "sched_run_1").await.expect("scheduled run");
+    assert_eq!(out["status"], json!("completed"));
+    assert_eq!(out["llm_tokens_used"], json!(0));
+    let stdout = out["step_outputs"]["run_script"]["script"]["stdout"]
+        .as_str()
+        .expect("stdout");
+    assert!(stdout.contains("hello=world"));
+    assert!(!stdout.contains("sk_SECRET_SCRIPT_999"));
+    assert!(stdout.contains("[REDACTED_SECRET]"));
+}

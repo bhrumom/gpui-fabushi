@@ -1,9 +1,12 @@
 //! Deterministic zero-token `RunOp` micro-operation execution helpers for [`DurableWorkflowEngine`].
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::security::sandbox::{SandboxProfile, SupervisedChild, SupervisedCommandSpec};
 use crate::workflows::browser_bridge::{
     BrowserRunOutcome, ExecutionSurface, select_browser_route,
 };
@@ -368,6 +371,92 @@ impl DurableWorkflowEngine {
             RunOp::Sleep { duration_ms } => Ok(OpOutcome::PauseSleep {
                 duration_ms: *duration_ms,
             }),
+            RunOp::ShellScript {
+                program,
+                args,
+                cwd,
+                env,
+                timeout_secs,
+                allow_workspace_write,
+                output_key,
+            } => {
+                let (resolved_program, resolved_args, workspace_root, extra_env) = {
+                    let ctx = EvalContext {
+                        trigger: &state.trigger_payload,
+                        steps: &state.step_outputs,
+                        locals,
+                        kv: kv_live,
+                        item,
+                        secret_resolver: secret_fn,
+                    };
+                    let (rp, sp) = resolve_template(program, &ctx);
+                    touched_secrets.extend(sp);
+                    let mut r_args = Vec::with_capacity(args.len());
+                    for a in args {
+                        let (ra, sa) = resolve_template(a, &ctx);
+                        touched_secrets.extend(sa);
+                        r_args.push(ra);
+                    }
+                    let root = match cwd {
+                        Some(dir) => {
+                            let (rd, sd) = resolve_template(dir, &ctx);
+                            touched_secrets.extend(sd);
+                            PathBuf::from(rd)
+                        }
+                        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                    };
+                    let mut env_pairs = Vec::with_capacity(env.len());
+                    for (k, v) in env {
+                        let (rv, se) = resolve_template(v, &ctx);
+                        touched_secrets.extend(se);
+                        env_pairs.push((k.clone(), rv));
+                    }
+                    (rp, r_args, root, env_pairs)
+                };
+                let profile = if *allow_workspace_write {
+                    SandboxProfile::WorkspaceWrite
+                } else {
+                    SandboxProfile::ReadOnly
+                };
+                let mut spec = SupervisedCommandSpec::new(
+                    resolved_program,
+                    resolved_args,
+                    workspace_root,
+                    profile,
+                );
+                spec.total_timeout = Duration::from_secs(timeout_secs.unwrap_or(30).clamp(1, 600));
+                spec.extra_env = extra_env;
+                let child = SupervisedChild::spawn(&spec)
+                    .map_err(|e| format!("ShellScript spawn failed: {e}"))?;
+                let out = child
+                    .wait_with_bounded_output()
+                    .await
+                    .map_err(|e| format!("ShellScript execution failed: {e}"))?;
+                let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+                let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+                if let Some(reason) = out.timed_out {
+                    return Err(format!("ShellScript timed out ({reason:?}): {stderr}"));
+                }
+                if out.exit_code != Some(0) {
+                    return Err(format!(
+                        "ShellScript exited with code {:?}: {}",
+                        out.exit_code,
+                        stderr.trim()
+                    ));
+                }
+                let val = json!({
+                    "exit_code": out.exit_code,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "stdout_truncated": out.stdout_truncated,
+                    "stderr_truncated": out.stderr_truncated,
+                    "elapsed_ms": out.elapsed.as_millis() as u64,
+                });
+                if let Some(key) = output_key {
+                    locals.insert(key.clone(), val.clone());
+                }
+                Ok(OpOutcome::Value(val))
+            }
             RunOp::WaitEvent { event_key } => {
                 let (resolved_key, s) = {
                     let ctx = EvalContext {

@@ -197,7 +197,7 @@ pub use workflows::{
     PredicateExpr, ResolvedBrowserRoute, RunOp, SelfHealPatchProposal, SelfHealPolicy,
     TakeoverRequest, WorkflowAiDriver, WorkflowBrowserBackend, WorkflowEngineError,
     WorkflowHttpClient, WorkflowRunReport, WorkflowRunState, WorkflowRunStatus,
-    WorkflowSecretResolver, WorkflowStateStore, select_browser_route,
+    ScheduledWorkflowPayload, WorkflowSchedulerAdapter, WorkflowSecretResolver, WorkflowStateStore, select_browser_route,
 };
 pub use workspace::{
     OrphanCleanupReport, WorkspaceError, WorkspaceLease, WorkspaceLeaseKind, WorkspaceManager,

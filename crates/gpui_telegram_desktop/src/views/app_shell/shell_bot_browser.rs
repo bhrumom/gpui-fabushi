@@ -119,6 +119,261 @@ pub struct PendingBrowserTakeoverResume {
     pub prompt: String,
 }
 
+/// Maximum size per single attachment copied into a local bot workspace (200 MiB).
+const MAX_STAGED_ATTACHMENT_BYTES: u64 = 200 * 1024 * 1024;
+
+/// Metadata for a user-uploaded file/voice/audio/media attachment sent in a chat turn,
+/// staged into the target local bot's workspace so tools (`read_file`, `search_files`,
+/// `terminal`, `execute_code`, `speech_to_text`) can access it within `SecurityEngine`
+/// workspace confinement.
+#[derive(Clone, Debug)]
+pub struct LocalTurnAttachment {
+    pub local_path: PathBuf,
+    pub file_name: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    /// One of `"photo"`, `"video"`, `"audio"`, `"voice"`, `"document"`.
+    pub kind: &'static str,
+    pub file_id: Option<String>,
+    pub duration_secs: Option<u32>,
+}
+
+/// Result of staging a [`LocalTurnAttachment`] into a bot's workspace directory.
+#[derive(Clone, Debug)]
+pub struct StagedWorkspaceAttachment {
+    pub file_name: String,
+    pub relative_path: String,
+    pub workspace_path: PathBuf,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub kind: &'static str,
+    pub file_id: Option<String>,
+    pub duration_secs: Option<u32>,
+}
+
+pub fn sanitize_attachment_filename(raw: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(raw)
+        .trim();
+    let mut cleaned = String::with_capacity(base.len().min(160));
+    for ch in base.chars() {
+        if ch == '/'
+            || ch == '\\'
+            || ch == ':'
+            || ch == '\0'
+            || ch.is_control()
+            || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*')
+        {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let cleaned = cleaned.replace("..", "_");
+    let cleaned = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if cleaned.is_empty() {
+        return "attachment.bin".to_string();
+    }
+    if cleaned.chars().count() <= 160 {
+        return cleaned.to_string();
+    }
+    // Preserve extension while capping long filenames.
+    if let Some(dot_idx) = cleaned.rfind('.') {
+        let ext = &cleaned[dot_idx..];
+        let ext_chars = ext.chars().count();
+        if ext_chars <= 20 && dot_idx > 0 {
+            let stem_keep = 160usize.saturating_sub(ext_chars);
+            let stem: String = cleaned[..dot_idx].chars().take(stem_keep).collect();
+            if !stem.is_empty() {
+                return format!("{stem}{ext}");
+            }
+        }
+    }
+    cleaned.chars().take(160).collect()
+}
+
+pub fn format_attachment_size_human(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+/// Copies user attachments into `<workspace_root>/attachments/chat_<chat_id>/turn_<turn_seq>_<idx>/<safe_name>`
+/// so every Hermes tool respects strict `SecurityEngine` workspace confinement without path bypasses.
+pub fn stage_local_attachments_for_workspace(
+    workspace_root: &Path,
+    chat_id: u64,
+    turn_seq: u64,
+    attachments: &[LocalTurnAttachment],
+) -> Vec<StagedWorkspaceAttachment> {
+    if attachments.is_empty() {
+        return Vec::new();
+    }
+    let mut staged = Vec::with_capacity(attachments.len());
+    for (idx, att) in attachments.iter().enumerate() {
+        if !att.local_path.is_file() {
+            continue;
+        }
+        let src_len = fs::metadata(&att.local_path)
+            .map(|m| m.len())
+            .unwrap_or(att.size_bytes);
+        if src_len == 0 || src_len > MAX_STAGED_ATTACHMENT_BYTES {
+            continue;
+        }
+        let safe_name = sanitize_attachment_filename(&att.file_name);
+        let rel_dir = format!("attachments/chat_{chat_id}/turn_{turn_seq}_{idx}");
+        let dest_dir = workspace_root.join(&rel_dir);
+        if fs::create_dir_all(&dest_dir).is_err() {
+            continue;
+        }
+        let dest_path = dest_dir.join(&safe_name);
+        if fs::copy(&att.local_path, &dest_path).is_err() {
+            continue;
+        }
+        let canonical_dest = fs::canonicalize(&dest_path).unwrap_or(dest_path);
+        let copied_bytes = fs::metadata(&canonical_dest)
+            .map(|m| m.len())
+            .unwrap_or(src_len);
+        staged.push(StagedWorkspaceAttachment {
+            file_name: safe_name.clone(),
+            relative_path: format!("{rel_dir}/{safe_name}"),
+            workspace_path: canonical_dest,
+            mime_type: att.mime_type.clone(),
+            size_bytes: copied_bytes,
+            kind: att.kind,
+            file_id: att.file_id.clone(),
+            duration_secs: att.duration_secs,
+        });
+    }
+    staged
+}
+
+/// Produces a kind-accurate default user prompt when files/media/voice are sent without text caption.
+pub fn default_attachment_prompt(attachments: &[LocalTurnAttachment], is_zh: bool) -> String {
+    if attachments.is_empty() {
+        return if is_zh {
+            "请查看并回复我刚刚发送的内容。".to_string()
+        } else {
+            "Please inspect and respond to what I just sent.".to_string()
+        };
+    }
+    let all_voice = attachments.iter().all(|a| a.kind == "voice");
+    let all_audio = attachments.iter().all(|a| a.kind == "audio");
+    let all_photo = attachments.iter().all(|a| a.kind == "photo");
+    let all_video = attachments.iter().all(|a| a.kind == "video");
+    if all_voice {
+        if is_zh {
+            "请先使用 speech_to_text 工具转写我刚刚发送的语音消息，然后直接根据语音内容回复我。"
+                .to_string()
+        } else {
+            "Please transcribe the voice message I just sent using the speech_to_text tool, then respond directly to what I said."
+                .to_string()
+        }
+    } else if all_audio {
+        if is_zh {
+            "请查看或转写我刚刚发送的音频文件并回复我。".to_string()
+        } else {
+            "Please inspect or transcribe the audio file(s) I just sent and respond.".to_string()
+        }
+    } else if all_photo {
+        if is_zh {
+            "请查看并分析我刚刚发送的图片。".to_string()
+        } else {
+            "Please inspect and respond to the image(s) I just sent.".to_string()
+        }
+    } else if all_video {
+        if is_zh {
+            "请查看并分析我刚刚发送的视频文件。".to_string()
+        } else {
+            "Please inspect and respond to the video file(s) I just sent.".to_string()
+        }
+    } else if is_zh {
+        "请查看并分析我刚刚发送的文件附件。".to_string()
+    } else {
+        "Please inspect and respond to the file attachment(s) I just sent.".to_string()
+    }
+}
+
+/// Appends a structured workspace attachment manifest to the user prompt so the LLM knows the exact
+/// workspace paths, file types, sizes, and appropriate tools (`read_file`, `terminal`, `speech_to_text`).
+pub fn format_prompt_with_staged_attachments(
+    user_prompt: &str,
+    staged: &[StagedWorkspaceAttachment],
+    is_zh: bool,
+) -> String {
+    if staged.is_empty() {
+        return user_prompt.to_string();
+    }
+    let mut block = String::new();
+    block.push_str("\n\n[User Attached Files — Saved in Your Workspace]\n");
+    let mut has_voice_or_audio = false;
+    let mut has_non_photo = false;
+    for (idx, att) in staged.iter().enumerate() {
+        if matches!(att.kind, "voice" | "audio") {
+            has_voice_or_audio = true;
+        }
+        if att.kind != "photo" {
+            has_non_photo = true;
+        }
+        let size_str = format_attachment_size_human(att.size_bytes);
+        let dur_str = att
+            .duration_secs
+            .filter(|&d| d > 0)
+            .map(|d| format!(", duration={d}s"))
+            .unwrap_or_default();
+        let fid_str = att
+            .file_id
+            .as_deref()
+            .filter(|f| !f.is_empty())
+            .map(|f| format!(", file_id={f}"))
+            .unwrap_or_default();
+        block.push_str(&format!(
+            "{}. name=\"{}\" | kind={} | mime={} | size={} ({} bytes){}{}\n   workspace_relative_path: {}\n   workspace_absolute_path: {}\n",
+            idx + 1,
+            att.file_name,
+            att.kind,
+            att.mime_type,
+            size_str,
+            att.size_bytes,
+            dur_str,
+            fid_str,
+            att.relative_path,
+            att.workspace_path.display()
+        ));
+    }
+    if has_voice_or_audio {
+        if is_zh {
+            block.push_str(
+                "提示：用户发送了语音/音频附件，文件已保存到上述工作区路径。请调用 `speech_to_text` 工具并传入 `audio_path`（使用上述路径）和 `language: \"auto\"` 进行转写，然后根据转写结果直接回复用户。\n",
+            );
+        } else {
+            block.push_str(
+                "Note: The user sent voice/audio attachment(s) already saved at the workspace path(s) above. Call `speech_to_text` with `audio_path` set to the staged path and `language: \"auto\"` to transcribe, then reply directly to the transcribed content.\n",
+            );
+        }
+    }
+    if has_non_photo {
+        if is_zh {
+            block.push_str(
+                "提示：上述附件已真实保存到你的工作区内，可直接通过 `read_file`、`search_files`、`terminal` 或 `execute_code` 读取或解压检查（例如对 .zip 压缩包可列出/读取内部文件）。\n",
+            );
+        } else {
+            block.push_str(
+                "Note: The attached file(s) above are already saved inside your workspace. You can directly inspect, read, or unpack them using `read_file`, `search_files`, `terminal`, or `execute_code`.\n",
+            );
+        }
+    }
+    format!("{}{}", user_prompt.trim_end(), block)
+}
+
 /// AppShell-owned state tracking the local `BotBrowserOrchestrator`, in-process `FabushiBotHost`,
 /// client-side E2EE `UnlockedUserVaultKey`, Device Trust Ring state, and `card_id -> (chat_id, local_msg_id)`.
 pub struct ShellBotBrowserState {
@@ -4870,9 +5125,7 @@ impl AppShell {
     }
 
     /// Multimodal variant of [`Self::spawn_local_fabushi_turn`] that attaches base64-encoded
-    /// images (from pasted screenshots or uploaded photos) directly to the Hermes LLM turn,
-    /// streaming OpenBot-aligned staged commentary bubbles, live collapsible task checklist cards,
-    /// human-readable tool activity + elapsed timer, and a full interactive TraceWaterfall.
+    /// images (from pasted screenshots or uploaded photos) directly to the Hermes LLM turn.
     pub fn spawn_local_fabushi_turn_with_images(
         &mut self,
         chat_id: u64,
@@ -4880,6 +5133,31 @@ impl AppShell {
         explicit_session_id: Option<String>,
         prompt: String,
         images: Vec<gpui_telegram_agent::hermes::HermesImageAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        self.spawn_local_fabushi_turn_with_attachments(
+            chat_id,
+            target,
+            explicit_session_id,
+            prompt,
+            images,
+            Vec::new(),
+            cx,
+        );
+    }
+
+    /// Full multimodal + file/voice attachment variant of [`Self::spawn_local_fabushi_turn`].
+    /// Copies every attached file/audio/voice into the target bot's workspace directory so tools
+    /// (`read_file`, `search_files`, `terminal`, `execute_code`, `speech_to_text`) can inspect
+    /// them directly within `SecurityEngine` workspace confinement.
+    pub fn spawn_local_fabushi_turn_with_attachments(
+        &mut self,
+        chat_id: u64,
+        target: LocalFabushiBotTarget,
+        explicit_session_id: Option<String>,
+        prompt: String,
+        images: Vec<gpui_telegram_agent::hermes::HermesImageAttachment>,
+        attachments: Vec<LocalTurnAttachment>,
         cx: &mut Context<Self>,
     ) {
         let Some(host) = self.bot_browser.local_fabushi.clone() else {
@@ -5079,9 +5357,17 @@ impl AppShell {
                     }
                     system_prompt.push_str(&fenced_tabs);
                 }
+                let staged_attachments = stage_local_attachments_for_workspace(
+                    &engine.config().workspace_root,
+                    chat_id,
+                    turn_seq,
+                    &attachments,
+                );
+                let prompt_with_files =
+                    format_prompt_with_staged_attachments(&prompt, &staged_attachments, is_zh);
                 let effective_prompt = match profile_delta {
-                    Some(prefix) => format!("{prefix}\n\n{prompt}"),
-                    None => prompt,
+                    Some(prefix) => format!("{prefix}\n\n{prompt_with_files}"),
+                    None => prompt_with_files,
                 };
 
                 let prev_handle = {

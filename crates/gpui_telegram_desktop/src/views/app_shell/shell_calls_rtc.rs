@@ -29,13 +29,71 @@ use crate::views::CallOverlay;
 use crate::views::app_shell::shell_actions::{
     calls_to_modal_logs, peer_avatar_color, resolve_active_target_chat_id,
 };
+use crate::views::app_shell::shell_state::reconcile_stage_message_list;
 use crate::views::app_shell::shell_truth::{ClientCallFence, derive_initials};
 use crate::views::call_overlay::{GroupCallParticipantTile, TalkModeState};
+use crate::views::composer::voice_gesture::VoiceGestureState;
 use crate::views::nav_rail::NavDestination;
 use crate::views::shell::AppShell;
 use crate::views::stage::cards::{
     DeliveryStatus, MessageContent, MessageDirection, MessageItemModel,
 };
+
+fn is_headless_audio_test_env() -> bool {
+    std::env::var("GPUI_OFFLINE_TEST").ok().as_deref() == Some("1")
+        || std::env::var("GPUI_MINIAPP_HEADLESS_CHILD").ok().as_deref() == Some("1")
+        || cfg!(test)
+}
+
+#[cfg(target_os = "macos")]
+mod macos_mic_tcc {
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        fn fabushi_macos_microphone_auth_status() -> i32;
+        fn fabushi_macos_request_microphone_access(
+            callback: extern "C" fn(granted: i32, ctx: *mut c_void),
+            ctx: *mut c_void,
+        );
+        fn fabushi_macos_open_microphone_settings();
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum MicAuthStatus {
+        NotDetermined,
+        Restricted,
+        Denied,
+        Authorized,
+    }
+
+    pub fn current_status() -> MicAuthStatus {
+        match unsafe { fabushi_macos_microphone_auth_status() } {
+            1 => MicAuthStatus::Restricted,
+            2 => MicAuthStatus::Denied,
+            3 => MicAuthStatus::Authorized,
+            _ => MicAuthStatus::NotDetermined,
+        }
+    }
+
+    pub fn open_settings() {
+        unsafe { fabushi_macos_open_microphone_settings() };
+    }
+
+    extern "C" fn request_access_trampoline(granted: i32, ctx: *mut c_void) {
+        if ctx.is_null() {
+            return;
+        }
+        let tx = unsafe { Box::from_raw(ctx as *mut tokio::sync::oneshot::Sender<bool>) };
+        let _ = tx.send(granted != 0);
+    }
+
+    pub fn request_access_async() -> tokio::sync::oneshot::Receiver<bool> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let raw_ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
+        unsafe { fabushi_macos_request_microphone_access(request_access_trampoline, raw_ctx) };
+        rx
+    }
+}
 
 enum LiveTransportEvent {
     IceCandidate {
@@ -2281,48 +2339,177 @@ impl AppShell {
         self.open_remote_computers_hub(cx);
     }
 
+    fn start_voice_recording_ticker(&mut self, cx: &mut Context<Self>) {
+        self.overlays.voice_recording_ticker_gen =
+            self.overlays.voice_recording_ticker_gen.wrapping_add(1);
+        let ticker_gen = self.overlays.voice_recording_ticker_gen;
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            loop {
+                app.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+                let keep_going = weak
+                    .update(app, |shell, cx| {
+                        if shell.overlays.voice_recording_ticker_gen != ticker_gen
+                            || !shell.rtc_talk.voice_recorder.is_recording()
+                        {
+                            return false;
+                        }
+                        let elapsed_secs =
+                            shell.rtc_talk.voice_recorder.elapsed_ms() as f32 / 1000.0;
+                        let level_u16 = shell.rtc_talk.voice_recorder.current_level();
+                        let level_norm = ((level_u16 as f32) / 14_000.0).clamp(0.0, 1.0);
+                        shell.composer.update(cx, |c, ccx| {
+                            if c.voice_gesture.is_recording() {
+                                c.voice_gesture.sync_live_sample(elapsed_secs, level_norm);
+                                ccx.notify();
+                            }
+                        });
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn toggle_voice_recording(&mut self, start: bool, cx: &mut Context<Self>) {
+        let allow_headless = is_headless_audio_test_env();
         if start {
+            if self.rtc_talk.voice_recorder.is_recording() {
+                return;
+            }
             let in_ai_talk = self.rtc_talk.talk_mode_overlay.is_some()
                 && self.rtc_talk.active_talk_session_is_ai;
+            if !in_ai_talk {
+                if let Some(chat_id) = resolve_active_target_chat_id(
+                    self.stage.read(cx).active_chat_id,
+                    self.sidebar.read(cx).active_chat_id,
+                ) {
+                    if self.block_if_e2ee_plaintext_unsupported(
+                        chat_id,
+                        "端到端加密聊天暂不支持发送未加密语音消息",
+                        "Unencrypted voice messages are disabled in E2EE chats",
+                        cx,
+                    ) {
+                        self.composer.update(cx, |c, ccx| {
+                            c.voice_gesture.cancel();
+                            c.voice_gesture.waveform_samples.clear();
+                            c.voice_gesture.state = VoiceGestureState::Idle;
+                            c.voice_press_started_at = None;
+                            ccx.notify();
+                        });
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if !allow_headless {
+                match macos_mic_tcc::current_status() {
+                    macos_mic_tcc::MicAuthStatus::Denied
+                    | macos_mic_tcc::MicAuthStatus::Restricted => {
+                        self.composer.update(cx, |c, ccx| {
+                            c.voice_gesture.state = VoiceGestureState::Idle;
+                            c.voice_press_started_at = None;
+                            ccx.notify();
+                        });
+                        let lang = self.active_lang_id();
+                        self.show_toast(
+                            tr_str(
+                                lang,
+                                "未获得麦克风权限，请在“系统设置 → 隐私与安全性 → 麦克风”中开启 Fabushi 后重试",
+                                "Microphone permission denied. Enable Fabushi in System Settings -> Privacy & Security -> Microphone and retry.",
+                            ),
+                            4500,
+                            cx,
+                        );
+                        macos_mic_tcc::open_settings();
+                        cx.notify();
+                        return;
+                    }
+                    macos_mic_tcc::MicAuthStatus::NotDetermined => {
+                        self.composer.update(cx, |c, ccx| {
+                            c.voice_gesture.state = VoiceGestureState::Idle;
+                            c.voice_press_started_at = None;
+                            ccx.notify();
+                        });
+                        let lang = self.active_lang_id();
+                        self.show_toast(
+                            tr_str(
+                                lang,
+                                "请在系统弹窗中允许 Fabushi 访问麦克风，授权后再次点击录音",
+                                "Please allow microphone access in the system prompt, then click the mic button again to record.",
+                            ),
+                            4000,
+                            cx,
+                        );
+                        let rx = macos_mic_tcc::request_access_async();
+                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                            let granted = rx.await.unwrap_or(false);
+                            let _ = weak.update(app, |shell, cx| {
+                                let lang = shell.active_lang_id();
+                                if granted {
+                                    shell.show_toast(
+                                        tr_str(
+                                            lang,
+                                            "麦克风权限已授权，请点击麦克风按钮开始录音",
+                                            "Microphone permission granted. Click the mic button to start recording.",
+                                        ),
+                                        3000,
+                                        cx,
+                                    );
+                                } else {
+                                    shell.show_toast(
+                                        tr_str(
+                                            lang,
+                                            "未授予麦克风权限，请在“系统设置 → 隐私与安全性 → 麦克风”中开启",
+                                            "Microphone access was not granted. Enable it in System Settings -> Privacy & Security -> Microphone.",
+                                        ),
+                                        4500,
+                                        cx,
+                                    );
+                                }
+                            });
+                        })
+                        .detach();
+                        cx.notify();
+                        return;
+                    }
+                    macos_mic_tcc::MicAuthStatus::Authorized => {}
+                }
+            }
             if in_ai_talk {
                 self.rtc_talk.talk_coordinator.handle_barge_in();
                 self.rtc_talk.audio_player.stop();
                 if let Some(ov) = self.rtc_talk.talk_mode_overlay.clone() {
                     ov.update(cx, |o, _| o.set_state(TalkModeState::Listening));
                 }
-            } else if let Some(chat_id) = resolve_active_target_chat_id(
-                self.stage.read(cx).active_chat_id,
-                self.sidebar.read(cx).active_chat_id,
-            ) {
-                if self.block_if_e2ee_plaintext_unsupported(
-                    chat_id,
-                    "端到端加密聊天暂不支持发送未加密语音消息",
-                    "Unencrypted voice messages are disabled in E2EE chats",
-                    cx,
-                ) {
-                    self.composer.update(cx, |c, ccx| {
-                        c.voice_gesture.cancel();
-                        c.voice_gesture.waveform_samples.clear();
-                        c.voice_gesture.state =
-                            crate::views::composer::VoiceGestureState::Idle;
-                        ccx.notify();
-                    });
-                    cx.notify();
-                    return;
-                }
             }
-            if let Err(err) = self.rtc_talk.voice_recorder.start() {
+            if let Err(err) = self.rtc_talk.voice_recorder.start_capturing(allow_headless) {
+                self.composer.update(cx, |c, ccx| {
+                    c.voice_gesture.state = VoiceGestureState::Idle;
+                    c.voice_press_started_at = None;
+                    ccx.notify();
+                });
                 let msg = format!(
                     "{}: {}",
                     tr_str(self.active_lang_id(), "麦克风不可用", "Microphone error"),
                     err
                 );
-                self.show_toast(msg, 3000, cx);
+                self.show_toast(msg, 3500, cx);
+                cx.notify();
+                return;
             }
+            self.start_voice_recording_ticker(cx);
             cx.notify();
             return;
         }
+        self.overlays.voice_recording_ticker_gen =
+            self.overlays.voice_recording_ticker_gen.wrapping_add(1);
         let Ok(note) = self.rtc_talk.voice_recorder.stop() else {
             return;
         };
@@ -2373,6 +2560,31 @@ impl AppShell {
             );
             return;
         }
+        let lang = self.active_lang_id();
+        if !allow_headless && (note.pcm_samples.is_empty() || note.duration_ms < 250) {
+            self.show_toast(
+                tr_str(
+                    lang,
+                    "录音时间太短，已取消发送",
+                    "Recording too short; cancelled.",
+                ),
+                2400,
+                cx,
+            );
+            return;
+        }
+        if !allow_headless && note.is_effectively_silent() {
+            self.show_toast(
+                tr_str(
+                    lang,
+                    "未检测到麦克风声音（静音），请检查系统麦克风权限与输入设备",
+                    "No microphone audio captured (silence). Check system microphone permission and input device.",
+                ),
+                3800,
+                cx,
+            );
+            return;
+        }
         let Some(chat_id) = resolve_active_target_chat_id(
             self.stage.read(cx).active_chat_id,
             self.sidebar.read(cx).active_chat_id,
@@ -2390,9 +2602,27 @@ impl AppShell {
         let Some((my_id, fence)) = self.build_session_fence() else {
             return;
         };
-        let dur_secs = ((note.duration_ms.max(1000)) / 1000) as u32;
-        let msg_id = self.session_sync.next_message_id;
-        self.session_sync.next_message_id += 1;
+        let dur_secs = ((note.duration_ms + 500) / 1000).max(1) as u32;
+        let client_nonce = self.client.next_client_nonce();
+        let msg_id = client_nonce;
+        self.session_sync
+            .pending_outgoing_nonces
+            .insert(client_nonce, chat_id);
+        let active_topic_id = self.active_topic_id_for_chat(chat_id);
+        let send_as_peer_id = self
+            .session_sync
+            .send_as_peers
+            .chosen(chat_id)
+            .or_else(|| self.composer.read(cx).selected_send_as_peer_id);
+        let local_bot_target = if self.can_run_local_fabushi_turn(cx) {
+            self.resolve_fabushi_bot_target(chat_id, cx)
+        } else {
+            None
+        };
+        let run_local_group = local_bot_target.is_none()
+            && self.is_group_chat_by_id(chat_id, cx)
+            && self.should_run_local_group_orchestration(chat_id, cx);
+        let skip_server_bot_reply = local_bot_target.is_some() || run_local_group;
         let sender = self
             .session_sync
             .username
@@ -2403,13 +2633,14 @@ impl AppShell {
         let local_key = format!("voice_local_{msg_id}");
         let local_wav_path = local_cache_dir.join(format!("{local_key}.wav"));
         let local_saved = std::fs::write(&local_wav_path, &note.wav_bytes).is_ok();
+        let wav_len = note.wav_bytes.len() as u64;
         if local_saved {
             crate::views::stage::rich_meta::register_local_media_path(
                 &local_key,
                 local_wav_path.clone(),
             );
         }
-        self.stage.update(cx, |st, _| {
+        self.stage.update(cx, |st, scx| {
             st.add_message(MessageItemModel {
                 id: msg_id,
                 sender_id: my_id,
@@ -2424,14 +2655,15 @@ impl AppShell {
                 content: MessageContent::Voice {
                     file_id: local_saved.then_some(local_key),
                     duration_secs: dur_secs,
-                    waveform_5bit: note.waveform_5bit.clone(),
+                    waveform_5bit: note.waveform_bars.clone(),
                     playback_position_secs: 0.0,
                     is_playing: false,
                     playback_speed: 1.0,
                 },
                 bot_keyboard: None,
                 is_pinned: false,
-            })
+            });
+            scx.notify();
         });
         let wav = note.wav_bytes;
         let wave = note.waveform_5bit;
@@ -2460,15 +2692,40 @@ impl AppShell {
                 .ok()
                 .flatten();
             let Some(up) = uploaded else {
+                let _ = weak.update(app, |shell, cx| {
+                    if !fence.is_valid(shell) {
+                        return;
+                    }
+                    shell.session_sync.pending_outgoing_nonces.remove(&client_nonce);
+                    shell.stage.update(cx, |st, scx| {
+                        if let Some(m) = st.messages.iter_mut().find(|m| m.id == msg_id) {
+                            m.delivery_status = DeliveryStatus::Failed;
+                        }
+                        if let Some(hist) = st.chat_histories.get_mut(&chat_id) {
+                            if let Some(m) = hist.iter_mut().find(|m| m.id == msg_id) {
+                                m.delivery_status = DeliveryStatus::Failed;
+                            }
+                        }
+                        scx.notify();
+                    });
+                    let lang = shell.active_lang_id();
+                    shell.show_chat_toast(
+                        chat_id,
+                        tr_str(lang, "语音消息上传失败", "Voice message upload failed").to_string(),
+                        3200,
+                        cx,
+                    );
+                });
                 return;
             };
             if local_saved {
                 crate::views::stage::rich_meta::register_local_media_path(
                     &up.file_id,
-                    local_wav_path,
+                    local_wav_path.clone(),
                 );
             }
             let uploaded_file_id = up.file_id.clone();
+            let uploaded_size = up.size_bytes.max(wav_len);
             let _ = weak.update(app, |shell, cx| {
                 if !fence.is_valid(shell) {
                     return;
@@ -2483,13 +2740,23 @@ impl AppShell {
                             scx.notify();
                         }
                     }
+                    if let Some(hist) = st.chat_histories.get_mut(&chat_id) {
+                        if let Some(m) = hist.iter_mut().find(|m| m.id == msg_id) {
+                            if let MessageContent::Voice {
+                                ref mut file_id, ..
+                            } = m.content
+                            {
+                                *file_id = Some(uploaded_file_id.clone());
+                            }
+                        }
+                    }
                 });
             });
             if !fence.preflight_ui(&weak, app).await {
                 return;
             }
             let send_fence = fence.clone();
-            let sent = fence
+            let send_res = fence
                 .client
                 .runtime()
                 .spawn(async move {
@@ -2498,7 +2765,7 @@ impl AppShell {
                         .ensure_pinned_session(send_fence.client_epoch, &send_fence.token)
                         .is_err()
                     {
-                        return false;
+                        return None;
                     }
                     let req = RichSendMessageRequest {
                         chat_id: chat_id as i64,
@@ -2508,42 +2775,137 @@ impl AppShell {
                             duration_seconds: dur_secs,
                             waveform: wave,
                             mime_type: "audio/wav".into(),
-                            size_bytes: up.size_bytes,
+                            size_bytes: uploaded_size,
                         })),
                         entities: Vec::new(),
                         reply_to: None,
                         quote_text: None,
-                        topic_id: None,
-                        client_nonce: Some(send_fence.client.next_client_nonce()),
+                        topic_id: active_topic_id,
+                        client_nonce: Some(client_nonce),
                         forward_from_chat_id: None,
                         forward_from_msg_id: None,
                         silent: false,
                         scheduled_at_ms: None,
                         inline_keyboard: None,
-                        send_as_peer_id: None,
-                        skip_server_bot_reply: false,
+                        send_as_peer_id,
+                        skip_server_bot_reply,
                         ..Default::default()
                     };
-                    let _ = send_fence
+                    send_fence
                         .client
                         .send_message_durable_with_token(
                             &send_fence.token,
                             send_fence.client_epoch,
                             req,
                         )
-                        .await;
-                    true
+                        .await
+                        .ok()
+                        .map(|resp| resp.message_id.max(0) as u64)
                 })
                 .await
-                .unwrap_or(false);
-            if sent {
-                let _ = weak.update(app, |shell, cx| {
-                    if fence.is_valid(shell) && shell.stage.read(cx).active_chat_id == Some(chat_id)
-                    {
-                        shell.load_historical_messages(chat_id, cx);
+                .ok()
+                .flatten();
+            let _ = weak.update(app, |shell, cx| {
+                if !fence.is_valid(shell) {
+                    return;
+                }
+                shell.session_sync.pending_outgoing_nonces.remove(&client_nonce);
+                let Some(server_id) = send_res else {
+                    shell.stage.update(cx, |st, scx| {
+                        if let Some(m) = st.messages.iter_mut().find(|m| m.id == msg_id) {
+                            m.delivery_status = DeliveryStatus::Failed;
+                        }
+                        if let Some(hist) = st.chat_histories.get_mut(&chat_id) {
+                            if let Some(m) = hist.iter_mut().find(|m| m.id == msg_id) {
+                                m.delivery_status = DeliveryStatus::Failed;
+                            }
+                        }
+                        scx.notify();
+                    });
+                    let lang = shell.active_lang_id();
+                    shell.show_chat_toast(
+                        chat_id,
+                        tr_str(lang, "语音消息发送失败", "Failed to send voice message").to_string(),
+                        3200,
+                        cx,
+                    );
+                    return;
+                };
+                if server_id > 0 {
+                    shell
+                        .session_sync
+                        .resolved_outgoing_nonces
+                        .insert(client_nonce, server_id);
+                    shell.stage.update(cx, |st, scx| {
+                        let mut remapped = false;
+                        if st.active_chat_id == Some(chat_id)
+                            && reconcile_stage_message_list(
+                                &mut st.messages,
+                                msg_id,
+                                server_id,
+                                DeliveryStatus::Sent,
+                            )
+                        {
+                            st.remap_message_id(msg_id, server_id);
+                            st.row_height_cache.rebuild_prefix_sums(&st.messages);
+                            remapped = true;
+                        }
+                        if let Some(hist) = st.chat_histories.get_mut(&chat_id) {
+                            if reconcile_stage_message_list(
+                                hist,
+                                msg_id,
+                                server_id,
+                                DeliveryStatus::Sent,
+                            ) && !remapped
+                            {
+                                st.remap_message_id(msg_id, server_id);
+                            }
+                        }
+                        scx.notify();
+                    });
+                }
+                if shell.stage.read(cx).active_chat_id == Some(chat_id) {
+                    shell.load_historical_messages(chat_id, cx);
+                }
+                if local_saved && (local_bot_target.is_some() || run_local_group) {
+                    let is_zh = shell.active_lang_id().starts_with("zh");
+                    let voice_att = super::shell_bot_browser::LocalTurnAttachment {
+                        local_path: local_wav_path,
+                        file_name: format!("voice_{}.wav", server_id.max(msg_id)),
+                        mime_type: "audio/wav".to_string(),
+                        size_bytes: uploaded_size,
+                        kind: "voice",
+                        file_id: Some(uploaded_file_id),
+                        duration_secs: Some(dur_secs),
+                    };
+                    let bot_attachments = vec![voice_att];
+                    let prompt = super::shell_bot_browser::default_attachment_prompt(
+                        &bot_attachments,
+                        is_zh,
+                    );
+                    if let Some(target) = local_bot_target {
+                        shell.spawn_local_fabushi_turn_with_attachments(
+                            chat_id,
+                            target,
+                            None,
+                            prompt,
+                            Vec::new(),
+                            bot_attachments,
+                            cx,
+                        );
+                    } else if run_local_group {
+                        shell.dispatch_local_group_turn_with_attachments(
+                            chat_id,
+                            None,
+                            None,
+                            prompt,
+                            Vec::new(),
+                            bot_attachments,
+                            cx,
+                        );
                     }
-                });
-            }
+                }
+            });
         })
         .detach();
     }

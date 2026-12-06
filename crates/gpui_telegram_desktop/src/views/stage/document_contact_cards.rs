@@ -154,6 +154,7 @@ pub fn render_webpage_preview_card<V: 'static>(
 pub fn render_document_card<V: 'static>(
     msg_id: u64,
     doc: &DocumentMeta,
+    is_outgoing: bool,
     palette: &TdesktopThemePalette,
     cx: &mut Context<V>,
     on_download: impl Fn(&mut V, u64, String, String, &mut Context<V>) + 'static,
@@ -170,6 +171,27 @@ pub fn render_document_card<V: 'static>(
         "DOC" | "DOCX" | "TXT" | "MD" | "RS" => 0x2AABEE,
         "MP3" | "FLAC" | "WAV" | "OGG" => 0x8B5CF6,
         _ => palette.accent,
+    };
+    let is_apple_out = palette.is_apple_style() && is_outgoing;
+    let title_fg = if is_apple_out {
+        palette.msg_out_fg
+    } else {
+        palette.text_primary
+    };
+    let sub_fg = if is_apple_out {
+        palette.msg_out_secondary_fg
+    } else {
+        palette.text_secondary
+    };
+    let hover_bg = if is_apple_out {
+        TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.14)
+    } else {
+        TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.08)
+    };
+    let badge_bg: Rgba = if is_apple_out && badge_color == palette.accent {
+        TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.22)
+    } else {
+        rgb(badge_color).into()
     };
     let dl_url = doc.download_url.clone();
     let dl_name = doc.file_name.clone();
@@ -189,7 +211,7 @@ pub fn render_document_card<V: 'static>(
         .p(px(6.0))
         .rounded(px(8.0))
         .cursor_pointer()
-        .hover(|s| s.bg(TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.08)))
+        .hover(move |s| s.bg(hover_bg))
         .on_click(cx.listener(move |this, _, _, cx| {
             on_download(this, msg_id, dl_url.clone(), dl_name.clone(), cx);
         }))
@@ -197,8 +219,9 @@ pub fn render_document_card<V: 'static>(
             div()
                 .w(px(42.0))
                 .h(px(42.0))
+                .flex_shrink_0()
                 .rounded(px(10.0))
-                .bg(rgb(badge_color))
+                .bg(badge_bg)
                 .flex()
                 .flex_col()
                 .items_center()
@@ -217,18 +240,19 @@ pub fn render_document_card<V: 'static>(
                 .flex()
                 .flex_col()
                 .flex_1()
+                .min_w(px(0.0))
                 .overflow_hidden()
                 .child(
                     div()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.text_primary))
+                        .text_color(rgb(title_fg))
                         .child(doc.file_name.clone()),
                 )
                 .child(
                     div()
                         .text_size(px(11.0))
-                        .text_color(rgb(palette.text_secondary))
+                        .text_color(rgb(sub_fg))
                         .child(sub_line),
                 ),
         )

@@ -354,10 +354,29 @@ impl RowHeightCache {
             }
             MessageContent::ContextCompactionMarker(_) => 44.0 + margin,
             MessageContent::Document { caption, .. } => {
-                let cap_h = caption.as_ref().map_or(0.0, |_| 22.0);
-                72.0 + cap_h + margin
+                let cap_h = caption
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|c| {
+                        let lines = c.split('\n').map(|l| (l.chars().count() / 36).max(1)).sum::<usize>().max(1);
+                        (lines as f32) * 20.0 + 8.0
+                    })
+                    .unwrap_or(0.0);
+                (72.0 + cap_h + margin).min(600.0)
             }
-            MessageContent::Audio { .. } => 72.0 + margin,
+            MessageContent::Audio { caption, .. } => {
+                let cap_h = caption
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|c| {
+                        let lines = c.split('\n').map(|l| (l.chars().count() / 36).max(1)).sum::<usize>().max(1);
+                        (lines as f32) * 20.0 + 8.0
+                    })
+                    .unwrap_or(0.0);
+                (72.0 + cap_h + margin).min(600.0)
+            }
             MessageContent::Sticker { height, .. } => (*height as f32).clamp(112.0, 200.0) + margin,
             MessageContent::Animation { caption, .. } => {
                 let cap_h = caption.as_ref().map_or(0.0, |_| 22.0);
@@ -3786,6 +3805,17 @@ impl ConversationStage {
                     MessageContent::Document {
                         file_name, caption, ..
                     } => caption.clone().unwrap_or_else(|| format!("📄 {file_name}")),
+                    MessageContent::Audio {
+                        title,
+                        performer,
+                        caption,
+                        ..
+                    } => caption.clone().unwrap_or_else(|| {
+                        format!(
+                            "🎵 {}",
+                            title.as_deref().or(performer.as_deref()).unwrap_or("Audio")
+                        )
+                    }),
                     MessageContent::Poll { question, .. } => question.clone(),
                     MessageContent::Todo(todo) => format!("☑️ {}", todo.title),
                     MessageContent::WebPage { title, url, .. } => {

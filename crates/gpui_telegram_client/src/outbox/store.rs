@@ -94,15 +94,24 @@ pub(crate) fn preview_from_request(req: &RichSendMessageRequest) -> String {
             .filter(|s| !s.is_empty())
             .map(|c| format!("[Video] {}", c.chars().take(100).collect::<String>()))
             .unwrap_or_else(|| "[Video]".to_string()),
-        Some(MessageContent::Audio { title, .. }) => {
-            match title.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(MessageContent::Audio { title, caption, .. }) => {
+            let base = match title.as_deref().filter(|s| !s.trim().is_empty()) {
                 Some(t) => format!("[Audio: {t}]"),
                 None => "[Audio]".to_string(),
+            };
+            match caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(c) => format!("{base} {}", c.chars().take(100).collect::<String>()),
+                None => base,
             }
         }
         Some(MessageContent::Voice(v)) => format!("[Voice {}s]", v.duration_seconds),
         Some(MessageContent::VideoNote(v)) => format!("[Video Note {}s]", v.duration_seconds),
-        Some(MessageContent::Document { file_name, .. }) => format!("[File: {file_name}]"),
+        Some(MessageContent::Document {
+            file_name, caption, ..
+        }) => match caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(c) => format!("[File: {file_name}] {}", c.chars().take(100).collect::<String>()),
+            None => format!("[File: {file_name}]"),
+        },
         Some(MessageContent::Media(m)) => m
             .caption
             .as_deref()

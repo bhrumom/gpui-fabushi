@@ -466,6 +466,7 @@ pub(crate) fn build_tg_message_json_from_content(
             file_name,
             mime_type,
             size_bytes,
+            caption,
         } => {
             let uid: String = file_id.chars().take(16).collect();
             obj.insert(
@@ -478,12 +479,16 @@ pub(crate) fn build_tg_message_json_from_content(
                     "file_size": size_bytes,
                 }),
             );
+            if let Some(cap) = caption.as_deref().filter(|s| !s.is_empty()) {
+                obj.insert("caption".into(), json!(cap));
+            }
         }
         MessageContent::Audio {
             file_id,
             duration,
             title,
             performer,
+            caption,
         } => {
             let uid: String = file_id.chars().take(16).collect();
             obj.insert(
@@ -496,6 +501,9 @@ pub(crate) fn build_tg_message_json_from_content(
                     "performer": performer,
                 }),
             );
+            if let Some(cap) = caption.as_deref().filter(|s| !s.is_empty()) {
+                obj.insert("caption".into(), json!(cap));
+            }
         }
         MessageContent::Voice(v) => {
             let uid: String = v.file_id.chars().take(16).collect();

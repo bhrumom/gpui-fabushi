@@ -1381,6 +1381,30 @@ impl AppShell {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("[Media attachment]")
                     .to_string(),
+                MessageContent::Document {
+                    file_name, caption, ..
+                } => match caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(cap) => format!("[File: {file_name}] {cap}"),
+                    None => format!("[File: {file_name}]"),
+                },
+                MessageContent::Audio {
+                    title,
+                    performer,
+                    caption,
+                    ..
+                } => {
+                    let label = title
+                        .as_deref()
+                        .or(performer.as_deref())
+                        .unwrap_or("Audio");
+                    match caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(cap) => format!("[Audio: {label}] {cap}"),
+                        None => format!("[Audio: {label}]"),
+                    }
+                }
+                MessageContent::Voice { duration_secs, .. } => {
+                    format!("[Voice message ({duration_secs}s)]")
+                }
                 _ => continue,
             };
             if text.is_empty() {
@@ -1797,14 +1821,35 @@ impl AppShell {
     pub fn dispatch_local_group_turn(
         &mut self,
         chat_id: u64,
-        _user_msg_id: Option<u64>,
+        user_msg_id: Option<u64>,
         reply_to_msg_id: Option<i64>,
         prompt: String,
         images: Vec<HermesImageAttachment>,
         cx: &mut Context<Self>,
     ) {
+        self.dispatch_local_group_turn_with_attachments(
+            chat_id,
+            user_msg_id,
+            reply_to_msg_id,
+            prompt,
+            images,
+            Vec::new(),
+            cx,
+        );
+    }
+
+    pub fn dispatch_local_group_turn_with_attachments(
+        &mut self,
+        chat_id: u64,
+        _user_msg_id: Option<u64>,
+        reply_to_msg_id: Option<i64>,
+        prompt: String,
+        images: Vec<HermesImageAttachment>,
+        attachments: Vec<super::shell_bot_browser::LocalTurnAttachment>,
+        cx: &mut Context<Self>,
+    ) {
         let trimmed = prompt.trim().to_string();
-        if trimmed.is_empty() && images.is_empty() {
+        if trimmed.is_empty() && images.is_empty() && attachments.is_empty() {
             return;
         }
         let Some(host) = self.bot_browser.local_fabushi.clone() else {
@@ -2337,6 +2382,7 @@ impl AppShell {
                     let gname_c = group_name.clone();
                     let transcript_c = wave_transcript.clone();
                     let floating_tabs_c = floating_tabs_fenced.clone();
+                    let attachments_c = attachments.clone();
 
                     let join_handle = runtime.spawn(async move {
                         let Ok(_permit) = sem.acquire_owned().await else {
@@ -2446,9 +2492,22 @@ impl AppShell {
                             }
                             system_prompt.push_str(fenced_tabs);
                         }
+                        let staged_attachments =
+                            super::shell_bot_browser::stage_local_attachments_for_workspace(
+                                &engine.config().workspace_root,
+                                chat_id,
+                                run_gen,
+                                &attachments_c,
+                            );
+                        let bot_prompt_with_files =
+                            super::shell_bot_browser::format_prompt_with_staged_attachments(
+                                &bot_prompt,
+                                &staged_attachments,
+                                wave_is_zh,
+                            );
                         let effective_prompt = match profile_delta {
-                            Some(prefix) => format!("{prefix}\n\n{bot_prompt}"),
-                            None => bot_prompt.clone(),
+                            Some(prefix) => format!("{prefix}\n\n{bot_prompt_with_files}"),
+                            None => bot_prompt_with_files,
                         };
 
                         let session_id = format!(

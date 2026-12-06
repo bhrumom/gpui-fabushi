@@ -220,13 +220,18 @@ pub fn inline_bot_result_to_proto_message(
         "audio" => {
             let title = item.title.clone();
             let performer = extra_str(item, "performer").map(ToString::to_string);
-            let txt = title.clone().unwrap_or_else(|| "[Audio]".into());
+            let caption = extra_str(item, "caption").map(ToString::to_string);
+            let txt = caption
+                .clone()
+                .or_else(|| title.clone())
+                .unwrap_or_else(|| "[Audio]".into());
             (
                 ProtoMessageContent::Audio {
                     file_id: media_id,
                     duration: extra_u32(item, "audio_duration").unwrap_or(0),
                     title,
                     performer,
+                    caption,
                 },
                 txt,
                 kb,
@@ -249,14 +254,17 @@ pub fn inline_bot_result_to_proto_message(
         "document" => {
             let fname = item.title.clone().unwrap_or_else(|| "document".into());
             let mime = extra_str(item, "mime_type").unwrap_or("application/octet-stream").to_string();
+            let caption = extra_str(item, "caption").map(ToString::to_string);
+            let txt = caption.clone().unwrap_or_else(|| fname.clone());
             (
                 ProtoMessageContent::Document {
                     file_id: media_id,
-                    file_name: fname.clone(),
+                    file_name: fname,
                     mime_type: mime,
                     size_bytes: 0,
+                    caption,
                 },
-                fname,
+                txt,
                 kb,
             )
         }

@@ -2956,3 +2956,29 @@ Verified on **2026-12-06** after decoupling `LineReveal` from canonical transcri
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 Gate 6.7 source violations; macOS/Windows/Linux release packaging verified in GitHub Actions release pipeline).
+
+
+---
+
+## 20. Fabushi v2.6.2 File Attachment Staging, Document/Audio Captions & Voice Recording Verification (Append-Only)
+
+Verified on **2026-12-06** after fixing full-stack file attachment staging into bot workspaces (`shell_bot_browser.rs`, `shell_group_orchestrator.rs`, `shell_composer_actions.rs`, `shell_modals.rs`), `MessageContent::Document` & `MessageContent::Audio` caption persistence/decoding/rendering (`gpui_telegram_proto`, `gpui_telegram_server`, `gpui_telegram_client`, `gpui_telegram_desktop`), single-source click-to-record + hold-to-record voice UX with `client_nonce` reconciliation, native macOS `AVFoundation` microphone TCC checks (`native/macos_microphone.m`, `build.rs`), CoreAudio 40ms low-latency flush + silence detection (`gpui_telegram_media`), local bot voice turn dispatch + `speech_to_text` auto-language & provider fallback (`gpui_telegram_agent`), and non-WAV audio playback/progress ticker fixes:
+
+- **`crates/gpui_telegram_proto` (`CARGO_BUILD_JOBS=2 cargo test -p gpui_telegram_proto --lib caption_tests -- --test-threads=2`, 1 / 1 PASS)**:
+  - `document_and_audio_caption_roundtrip_and_backward_compat`: verifies `Document.caption` & `Audio.caption` round-trip serde and backward-compatible deserialization when `caption` is omitted.
+- **`crates/gpui_telegram_media` (`CARGO_BUILD_JOBS=2 cargo test -p gpui_telegram_media --test m3_media_engine_tests -- --test-threads=2`, 6 / 6 PASS)**:
+  - Includes new `voice_recorder_silence_detection_and_elapsed_metrics` verifying `VoiceRecorder::peak_amplitude`, `is_effectively_silent()`, `elapsed_ms()`, `captured_samples_count()`, and `start_capturing()`.
+- **`crates/gpui_telegram_server` (`CARGO_BUILD_JOBS=2 cargo test -p gpui_telegram_server --test attachment_caption_roundtrip_tests -- --test-threads=2`, 1 / 1 PASS)**:
+  - `test_document_and_audio_caption_roundtrip_and_text_backfill`: verifies `POST /api/v1/chats/:id/messages` and `GET /api/v1/chats/:id/messages` persist `Document.caption`, `Audio.caption`, and backfill legacy top-level `text` into `Document.caption`.
+- **`crates/gpui_telegram_desktop` (`CARGO_BUILD_JOBS=2 cargo test --offline -p gpui_telegram_desktop ... -- --test-threads=2`, 34 / 34 PASS + `fabushi_app --bins` check PASS)**:
+  - `--test attachment_voice_regression_tests`: **6 / 6 PASS** (workspace attachment staging + `SecurityEngine::validate_path` confinement for `.zip` and `.wav`, kind-aware default prompts, `Document`/`Audio` caption decoding & captionless photo no-fake-caption guard, 63-byte packed 5-bit voice waveform round-trip without `.min(31)` truncation, click-to-lock + `SendVoice` without legacy `submitted_attachment = "voice"`, and zero-duplicate `client_nonce` -> `server_id` reconciliation across `stage.messages` and `stage.chat_histories`).
+  - `--test browser_sync_and_paste_tests`: **5 / 5 PASS**.
+  - `--test desktop_autoupdate_e2e_tests`: **5 / 5 PASS** (`v2.6.2` version parity).
+  - `--test desktop_views_tests`: **18 / 18 PASS** (including `test_voice_hold_to_record_gesture_state_machine`).
+  - `cargo check --offline -p fabushi_app --bins`: **PASS**.
+- **Release Parity & Guardrails**:
+  - Workspace version synchronized to `2.6.2` across `Cargo.toml`, `Cargo.lock` (28 workspace crates), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json`.
+  - `python3 scripts/clean_build_garbage.py`: PASS.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 Gate 6.7 source violations; macOS/Windows/Linux release packaging verified in GitHub Actions release pipeline).

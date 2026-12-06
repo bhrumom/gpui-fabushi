@@ -1,5 +1,38 @@
 [
   {
+    "version": "2.6.2",
+    "date": "2026-12-06",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.6.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复向 AI 机器人发送任意文件附件（如 `.zip`、`.pdf`、代码/脚本、音频、视频等）时机器人收不到文件的问题：桌面端在严格保持工作区沙盒隔离边界的前提下，将已上传附件安全落盘至目标机器人的工作区目录（`attachments/chat_<id>/turn_<seq>_<idx>/`）并在单聊与群聊多智能体回合中向机器人注入精确路径与类型元数据，支持机器人直接读取、解压或分析附件，同时修正文件 MIME 识别并在上传失败时弹出明确提示。",
+            "彻底修复发送文件或音频附带文字说明时气泡内文字消失的问题：全栈打通 `MessageContent::Document` 与 `MessageContent::Audio` 的 `caption` 字段（协议层、服务端持久化与兼容回填、WebSocket PTS 增量同步、历史解码、行高估算及气泡渲染），同步修复无说明图片/视频误把文件名当字幕显示以及苹果风格蓝色发送气泡中文件/音频卡片文字对比度偏低的问题。",
+            "彻底修复语音录音点击即自动发送两段空音频且 AI 无法听取语音的问题：重构麦克风交互为“单击进入免手录音（点击发送或取消结束）+ 长按录音松手发送/左滑取消/上滑锁定”单源状态机；通过 `client_nonce` 与 `pending_outgoing_nonces` 完整对账消除乐观气泡重复；新增 60ms 实时录音计时与真实音量波形显示、macOS `AVFoundation` 麦克风权限检测/请求与系统设置直达、CoreAudio 40ms 低延迟缓冲与尾部排空、过短/全静音拦截保护，以及 5-bit 压缩波形正确解码。",
+            "语音消息发送至本地 AI 机器人（单聊与群聊）后自动落盘至机器人工作区并触发 `speech_to_text` 自动语种转写（支持使用已配置的 OpenAI/兼容提供商凭据回退）；同步修复非 WAV 音频（MP3/M4A/OGG/FLAC）播放回退、音频气泡进度条实时同步与自动连播高亮，以及文档下载关联消息 ID 缺失的问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed AI bots not receiving non-image file attachments (`.zip`, `.pdf`, scripts, audio, video, etc.): uploaded attachments are now safely staged inside each target bot's confined workspace (`attachments/chat_<id>/turn_<seq>_<idx>/`) for both 1:1 and multi-bot group turns with exact workspace path manifests, accurate MIME detection, kind-aware prompts, and explicit upload error toasts.",
+            "Fixed missing text captions on sent file and audio bubbles: added end-to-end `caption` support on `MessageContent::Document` and `MessageContent::Audio` across protocol, server persistence/backfill, WebSocket PTS updates, history decoding, row-height estimation, and bubble rendering, while preventing captionless photos/videos from displaying filenames as fake captions and improving outgoing Apple-style card text contrast.",
+            "Fixed voice recording sending duplicate silent `0:01` clips on click: unified the voice capture lifecycle into a single-source state machine supporting both click-to-record (hands-free with explicit Send/Cancel) and hold-to-record (slide to cancel/lock), reconciled optimistic voice bubbles by `client_nonce` to eliminate duplicates, added live 60ms timer & real VU waveform bars, native macOS `AVFoundation` microphone TCC checks/prompts, CoreAudio low-latency flush, short/silent audio guards, and lossless 5-bit waveform decoding.",
+            "Wired voice messages in local 1:1 and group bot chats to stage the recorded WAV in the bot workspace for automatic `speech_to_text` transcription (with auto language detection and configured OpenAI-compatible provider fallback); also fixed non-WAV (`mp3`/`m4a`/`ogg`/`flac`) audio playback fallback, `Audio` bubble playback progress sync, and `Document` download origin message tracking."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.6.1",
     "date": "2026-12-06",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.6.1",

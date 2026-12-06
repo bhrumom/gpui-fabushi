@@ -1311,6 +1311,7 @@ pub struct HermesToolContext {
     pub plan_dir: PathBuf,
     pub tool_output_spiller: Option<Arc<ToolOutputSpiller>>,
     pub reverse_mcp_bridge: Option<Arc<ReverseMcpBridge>>,
+    pub provider_router: Option<super::providers::ProviderRouter>,
 }
 
 impl HermesToolContext {
@@ -1377,6 +1378,7 @@ impl HermesToolContext {
             plan_dir,
             tool_output_spiller: Some(default_spiller),
             reverse_mcp_bridge: None,
+            provider_router: None,
         }
     }
 

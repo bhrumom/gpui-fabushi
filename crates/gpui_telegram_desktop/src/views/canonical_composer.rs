@@ -183,6 +183,7 @@ pub struct CanonicalComposer {
     pub pending_edit_commit: Option<(u64, String)>,
     pub pending_attached_files: Option<Vec<PathBuf>>,
     pub pending_attached_caption: Option<String>,
+    pub voice_press_started_at: Option<std::time::Instant>,
     pub pending_send_sticker_emoji: Option<String>,
     pub pending_send_dice: Option<String>,
     pub pending_send_gif: Option<(u64, String)>,
@@ -319,6 +320,7 @@ impl CanonicalComposer {
             pending_edit_commit: None,
             pending_attached_files: None,
             pending_attached_caption: None,
+            voice_press_started_at: None,
             pending_send_sticker_emoji: None,
             pending_send_dice: None,
             pending_send_gif: None,
@@ -806,6 +808,7 @@ impl CanonicalComposer {
         self.submitted_attachment = None;
         self.pending_attached_files = None;
         self.pending_attached_caption = None;
+        self.voice_press_started_at = None;
         self.editor.send_options_open = false;
         self.editor.send_silent = false;
         self.editor.scheduled_at_secs = None;
@@ -1929,7 +1932,13 @@ impl CanonicalComposer {
     }
 
     pub fn end_voice_recording(&mut self) {
+        self.voice_press_started_at = None;
         self.voice_gesture.on_press_end();
+    }
+
+    pub fn send_voice_recording(&mut self) {
+        self.voice_press_started_at = None;
+        self.voice_gesture.stop_and_send();
     }
 
     pub fn lock_voice_recording(&mut self) {
@@ -1937,6 +1946,7 @@ impl CanonicalComposer {
     }
 
     pub fn cancel_voice_recording(&mut self) {
+        self.voice_press_started_at = None;
         self.voice_gesture.cancel();
     }
 
@@ -2080,7 +2090,7 @@ impl Render for CanonicalComposer {
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 if this.voice_gesture.is_recording() && !this.voice_gesture.is_locked() {
-                    this.handle_bar_action(ComposerBarAction::EndVoice, cx);
+                    this.handle_bar_action(ComposerBarAction::ReleaseVoice, cx);
                 }
             }))
             .on_drop::<gpui::ExternalPaths>(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {

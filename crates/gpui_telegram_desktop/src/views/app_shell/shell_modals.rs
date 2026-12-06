@@ -1819,6 +1819,16 @@ impl AppShell {
                     let t = caption.trim();
                     (!t.is_empty()).then(|| t.to_string())
                 };
+                let local_bot_target = if self.can_run_local_fabushi_turn(cx) {
+                    self.resolve_fabushi_bot_target(chat_id, cx)
+                } else {
+                    None
+                };
+                let run_local_group = local_bot_target.is_none()
+                    && self.is_group_chat_by_id(chat_id, cx)
+                    && self.should_run_local_group_orchestration(chat_id, cx);
+                let skip_server_bot_reply = local_bot_target.is_some() || run_local_group;
+                let caption_for_bot = clean_caption.clone();
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     if !fence.preflight_ui(&weak, app).await {
                         return;
@@ -1915,6 +1925,22 @@ impl AppShell {
                                 filename
                             ));
                             let _ = tokio::fs::write(&temp_path, &out_bytes).await;
+                            let out_len = out_bytes.len() as u64;
+                            let vision_image = if !final_is_video
+                                && !out_bytes.is_empty()
+                                && out_bytes.len() <= 6 * 1024 * 1024
+                                && skip_server_bot_reply
+                            {
+                                use base64::Engine as _;
+                                Some(gpui_telegram_agent::hermes::HermesImageAttachment {
+                                    mime_type: mime.to_string(),
+                                    data_base64: base64::engine::general_purpose::STANDARD
+                                        .encode(&out_bytes),
+                                    filename: Some(filename.clone()),
+                                })
+                            } else {
+                                None
+                            };
 
                             let up = if out_bytes.len() > 512 * 1024 {
                                 let tid = format!("up_{}", uuid::Uuid::new_v4().simple());
@@ -1943,9 +1969,16 @@ impl AppShell {
                             };
                             crate::views::stage::rich_meta::register_local_media_path(
                                 &up.file_id,
-                                temp_path,
+                                temp_path.clone(),
                             );
 
+                            let kind: &'static str = if final_is_video {
+                                "video"
+                            } else if uncompressed_file {
+                                "document"
+                            } else {
+                                "photo"
+                            };
                             let content = if final_is_video {
                                 gpui_telegram_proto::message::MessageContent::Video {
                                     file_id: up.file_id.clone(),
@@ -1959,7 +1992,8 @@ impl AppShell {
                                     file_id: up.file_id.clone(),
                                     file_name: filename.clone(),
                                     mime_type: mime.to_string(),
-                                    size_bytes: up.size_bytes,
+                                    size_bytes: up.size_bytes.max(out_len),
+                                    caption: clean_caption.clone(),
                                 }
                             } else {
                                 gpui_telegram_proto::message::MessageContent::Photo {
@@ -1971,31 +2005,83 @@ impl AppShell {
                             };
                             let mut req = RichSendMessageRequest {
                                 chat_id: chat_id as i64,
-                                text: Some(clean_caption.unwrap_or(filename)),
+                                text: clean_caption,
                                 content: Some(content),
                                 client_nonce: Some(upload_fence.client.next_client_nonce()),
+                                skip_server_bot_reply,
                                 ..Default::default()
                             };
                             req.media_spoiler = has_spoiler;
-                            let _ = upload_fence
+                            let send_ok = upload_fence
                                 .client
                                 .send_message_durable_with_token(
                                     &upload_fence.token,
                                     upload_fence.client_epoch,
                                     req,
                                 )
-                                .await;
-                            Some(())
+                                .await
+                                .is_ok();
+                            if !send_ok {
+                                return None;
+                            }
+                            let att = super::shell_bot_browser::LocalTurnAttachment {
+                                local_path: temp_path,
+                                file_name: filename,
+                                mime_type: mime.to_string(),
+                                size_bytes: up.size_bytes.max(out_len),
+                                kind,
+                                file_id: Some(up.file_id),
+                                duration_secs: up.duration_seconds,
+                            };
+                            Some((att, vision_image))
                         })
                         .await
                         .ok()
                         .flatten();
 
-                    if prepared.is_some() {
+                    if let Some((att, vision_image)) = prepared {
                         let _ = weak.update(app, |s, cx| {
-                            if fence.is_valid(s) && s.stage.read(cx).active_chat_id == Some(chat_id)
-                            {
+                            if !fence.is_valid(s) {
+                                return;
+                            }
+                            if s.stage.read(cx).active_chat_id == Some(chat_id) {
                                 s.load_historical_messages(chat_id, cx);
+                            }
+                            let is_zh = s.active_lang_id().starts_with("zh");
+                            let bot_attachments = vec![att];
+                            let vision_images = vision_image.into_iter().collect::<Vec<_>>();
+                            if let Some(target) = local_bot_target {
+                                let prompt = caption_for_bot.unwrap_or_else(|| {
+                                    super::shell_bot_browser::default_attachment_prompt(
+                                        &bot_attachments,
+                                        is_zh,
+                                    )
+                                });
+                                s.spawn_local_fabushi_turn_with_attachments(
+                                    chat_id,
+                                    target,
+                                    None,
+                                    prompt,
+                                    vision_images,
+                                    bot_attachments,
+                                    cx,
+                                );
+                            } else if run_local_group {
+                                let prompt = caption_for_bot.unwrap_or_else(|| {
+                                    super::shell_bot_browser::default_attachment_prompt(
+                                        &bot_attachments,
+                                        is_zh,
+                                    )
+                                });
+                                s.dispatch_local_group_turn_with_attachments(
+                                    chat_id,
+                                    None,
+                                    None,
+                                    prompt,
+                                    vision_images,
+                                    bot_attachments,
+                                    cx,
+                                );
                             }
                         });
                     }

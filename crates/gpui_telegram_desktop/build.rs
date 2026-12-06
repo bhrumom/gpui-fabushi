@@ -2,6 +2,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/macos_permission_hud.m");
     println!("cargo:rerun-if-changed=native/macos_clipboard.m");
     println!("cargo:rerun-if-changed=native/macos_passkey_bridge.m");
+    println!("cargo:rerun-if-changed=native/macos_microphone.m");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         #[cfg(target_os = "macos")]
@@ -10,11 +11,13 @@ fn main() {
                 .file("native/macos_permission_hud.m")
                 .file("native/macos_clipboard.m")
                 .file("native/macos_passkey_bridge.m")
+                .file("native/macos_microphone.m")
                 .flag("-fobjc-arc")
                 .flag("-Wno-deprecated-declarations")
                 .compile("fabushi_macos_permission_hud");
 
             println!("cargo:rustc-link-lib=framework=AppKit");
+            println!("cargo:rustc-link-lib=framework=AVFoundation");
             println!("cargo:rustc-link-lib=framework=Foundation");
             println!("cargo:rustc-link-lib=framework=CoreGraphics");
             println!("cargo:rustc-link-lib=framework=QuartzCore");

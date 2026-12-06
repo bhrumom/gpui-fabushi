@@ -7701,15 +7701,20 @@ async fn execute_openai_stt_request(
     api_key: &str,
     language: &str,
     audio_bytes: Vec<u8>,
+    file_name: &str,
+    mime_type: &str,
 ) -> Result<String, String> {
     let file_part = reqwest::multipart::Part::bytes(audio_bytes)
-        .file_name("audio.wav")
-        .mime_str("audio/wav")
+        .file_name(file_name.to_string())
+        .mime_str(mime_type)
         .map_err(|e| format!("Invalid audio MIME: {e}"))?;
-    let form = reqwest::multipart::Form::new()
+    let mut form = reqwest::multipart::Form::new()
         .text("model", "whisper-1")
-        .text("language", language.to_string())
         .part("file", file_part);
+    let clean_lang = language.trim();
+    if !clean_lang.is_empty() && !clean_lang.eq_ignore_ascii_case("auto") {
+        form = form.text("language", clean_lang.to_string());
+    }
     let resp = http_client
         .post(endpoint_url)
         .bearer_auth(api_key)
@@ -8080,8 +8085,12 @@ async fn tool_speech_to_text(args: Value, ctx: &HermesToolContext) -> HermesTool
     let language = args
         .get("language")
         .and_then(|v| v.as_str())
-        .unwrap_or("en");
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
 
+    let mut file_name = "audio.wav".to_string();
+    let mut mime_type = "audio/wav".to_string();
     let audio_bytes = if let Some(b64) = args.get("audio_base64").and_then(|v| v.as_str()) {
         match base64_decode(b64) {
             Ok(b) => b,
@@ -8102,6 +8111,22 @@ async fn tool_speech_to_text(args: Value, ctx: &HermesToolContext) -> HermesTool
                 return HermesToolResult::err("speech_to_text", "SecurityEngine lock poisoned");
             }
         };
+        if let Some(name) = resolved.file_name().and_then(|n| n.to_str()) {
+            if !name.trim().is_empty() {
+                file_name = name.to_string();
+            }
+        }
+        if let Some(ext) = resolved.extension().and_then(|e| e.to_str()) {
+            mime_type = match ext.to_ascii_lowercase().as_str() {
+                "mp3" => "audio/mpeg",
+                "m4a" | "mp4" => "audio/mp4",
+                "ogg" | "opus" => "audio/ogg",
+                "flac" => "audio/flac",
+                "webm" => "audio/webm",
+                _ => "audio/wav",
+            }
+            .to_string();
+        }
         match fs::read(&resolved) {
             Ok(b) => b,
             Err(e) => {
@@ -8128,11 +8153,73 @@ async fn tool_speech_to_text(args: Value, ctx: &HermesToolContext) -> HermesTool
     let custom_endpoint = fabushi_harness::brand::BrandEnvResolver::resolve("STT_ENDPOINT_URL")
         .map(|v| v.value.trim().to_string())
         .filter(|s| !s.is_empty());
-    let api_key = fabushi_harness::brand::BrandEnvResolver::resolve("STT_API_KEY")
+    let mut api_key = fabushi_harness::brand::BrandEnvResolver::resolve("STT_API_KEY")
         .map(|v| v.value)
         .or_else(|| std::env::var("OPENAI_API_KEY").ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let mut derived_provider_endpoint: Option<String> = None;
+
+    if api_key.is_none() && custom_endpoint.is_none() {
+        if let Some(ref router) = ctx.provider_router {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let (active_id, _, _) = router.active_info();
+            let providers = router.list_providers();
+            let pick_key = |p: &super::providers::ProviderConfig| -> Option<String> {
+                p.credentials
+                    .entries
+                    .iter()
+                    .find(|e| e.is_available(now_ms))
+                    .or_else(|| {
+                        p.credentials
+                            .entries
+                            .iter()
+                            .find(|e| e.enabled && !e.api_key.trim().is_empty())
+                    })
+                    .map(|e| e.api_key.trim().to_string())
+                    .filter(|k| !k.is_empty())
+            };
+            let candidate = providers
+                .iter()
+                .find(|p| {
+                    p.enabled
+                        && !p.is_subscription
+                        && (p.id.eq_ignore_ascii_case("openai")
+                            || p.base_url.to_ascii_lowercase().contains("api.openai.com"))
+                        && pick_key(p).is_some()
+                })
+                .or_else(|| {
+                    providers.iter().find(|p| {
+                        p.enabled
+                            && !p.is_subscription
+                            && p.id == active_id
+                            && matches!(
+                                p.api_mode,
+                                super::providers::ApiMode::ChatCompletions
+                                    | super::providers::ApiMode::CodexResponses
+                            )
+                            && !p.base_url.trim().is_empty()
+                            && pick_key(p).is_some()
+                    })
+                });
+            if let Some(cfg) = candidate {
+                if let Some(key) = pick_key(cfg) {
+                    let base = cfg.base_url.trim().trim_end_matches('/');
+                    let ep = if base.is_empty()
+                        || base.to_ascii_lowercase().contains("api.openai.com")
+                    {
+                        "https://api.openai.com/v1/audio/transcriptions".to_string()
+                    } else if base.ends_with("/audio/transcriptions") {
+                        base.to_string()
+                    } else {
+                        format!("{base}/audio/transcriptions")
+                    };
+                    api_key = Some(key);
+                    derived_provider_endpoint = Some(ep);
+                }
+            }
+        }
+    }
 
     let (endpoint, provider_label) = if let Some(ref ep) = custom_endpoint {
         if let Err(err) = resolve_and_validate_public_http_url(ep).await {
@@ -8144,10 +8231,21 @@ async fn tool_speech_to_text(args: Value, ctx: &HermesToolContext) -> HermesTool
                 None,
             );
         }
-        (ep.as_str(), "custom_stt")
+        (ep.clone(), "custom_stt")
+    } else if let Some(ref ep) = derived_provider_endpoint {
+        if let Err(err) = resolve_and_validate_public_http_url(ep).await {
+            return media_provider_unavailable(
+                "speech_to_text",
+                "configured_provider_stt",
+                "BLOCKED_ENDPOINT",
+                format!("Blocked unsafe STT endpoint URL: {err}"),
+                None,
+            );
+        }
+        (ep.clone(), "openai_whisper")
     } else if matches!(provider.as_str(), "openai" | "whisper" | "auto") {
         (
-            "https://api.openai.com/v1/audio/transcriptions",
+            "https://api.openai.com/v1/audio/transcriptions".to_string(),
             "openai_whisper",
         )
     } else {
@@ -8170,7 +8268,17 @@ async fn tool_speech_to_text(args: Value, ctx: &HermesToolContext) -> HermesTool
         );
     };
 
-    match execute_openai_stt_request(&ctx.http_client, endpoint, key, language, audio_bytes).await {
+    match execute_openai_stt_request(
+        &ctx.http_client,
+        &endpoint,
+        key,
+        language,
+        audio_bytes,
+        &file_name,
+        &mime_type,
+    )
+    .await
+    {
         Ok(text) => HermesToolResult::ok(
             "speech_to_text",
             text.clone(),

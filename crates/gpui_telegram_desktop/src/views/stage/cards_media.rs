@@ -584,10 +584,10 @@ pub fn render_voice_waveform_card<V: 'static>(
         TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.16)
     };
     let spd_fg = if is_apple_out { palette.msg_out_fg } else { palette.accent };
-    let shown_secs = if playback_position_secs > 0.01 {
-        playback_position_secs.round() as u32
+    let shown_secs = if is_playing || playback_position_secs > 0.01 {
+        (playback_position_secs.round() as u32).min(duration_secs)
     } else {
-        duration_secs
+        0
     };
     let time_str = format!("{}:{:02} / {}:{:02}", shown_secs / 60, shown_secs % 60, duration_secs / 60, duration_secs % 60);
     let speed_str = if (playback_speed - 1.5).abs() < 0.05 {
@@ -867,15 +867,29 @@ pub fn render_audio_card<V: 'static>(
     } else {
         "1x"
     };
-    let fg = if palette.is_apple_style() && is_outgoing {
+    let is_apple_out = palette.is_apple_style() && is_outgoing;
+    let fg = if is_apple_out {
         palette.msg_out_fg
     } else {
         palette.text_primary
     };
-    let sub_fg = if palette.is_apple_style() && is_outgoing {
+    let sub_fg = if is_apple_out {
         palette.msg_out_secondary_fg
     } else {
         palette.text_secondary
+    };
+    let play_btn_bg = if is_apple_out { 0xFFFFFF } else { palette.accent };
+    let play_icon_fg = if is_apple_out { palette.accent } else { 0xFFFFFF };
+    let spd_bg = if is_apple_out {
+        TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.22)
+    } else {
+        TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.16)
+    };
+    let spd_fg = if is_apple_out { palette.msg_out_fg } else { palette.accent };
+    let bar_bg = if is_apple_out {
+        TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.28)
+    } else {
+        TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.45)
     };
     let act_play = on_action.clone();
     let act_spd = on_action.clone();
@@ -894,8 +908,9 @@ pub fn render_audio_card<V: 'static>(
                 .id(SharedString::from(format!("audio-play-{msg_id}")))
                 .w(px(40.0))
                 .h(px(40.0))
+                .flex_shrink_0()
                 .rounded_full()
-                .bg(rgb(palette.accent))
+                .bg(rgb(play_btn_bg))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -907,7 +922,7 @@ pub fn render_audio_card<V: 'static>(
                 .child(tg_icon(
                     if is_playing { IconName::Pause } else { IconName::Play },
                     18.0,
-                    0xFFFFFF,
+                    play_icon_fg,
                 )),
         )
         .child(
@@ -937,10 +952,10 @@ pub fn render_audio_card<V: 'static>(
                                 .px(px(6.0))
                                 .py(px(1.5))
                                 .rounded(px(5.0))
-                                .bg(TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.16))
+                                .bg(spd_bg)
                                 .text_size(px(10.0))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(palette.accent))
+                                .text_color(rgb(spd_fg))
                                 .cursor_pointer()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -955,7 +970,7 @@ pub fn render_audio_card<V: 'static>(
                         .w_full()
                         .h(px(6.0))
                         .rounded_full()
-                        .bg(TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.45))
+                        .bg(bar_bg)
                         .overflow_hidden()
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

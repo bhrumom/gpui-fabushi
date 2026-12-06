@@ -1151,6 +1151,9 @@ impl AppShell {
         };
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             let mut remaining_caption = clean_caption;
+            let mut bot_attachments: Vec<super::shell_bot_browser::LocalTurnAttachment> = Vec::new();
+            let mut failed_names: Vec<String> = Vec::new();
+            let mut sent_count: usize = 0;
             for path in paths {
                 if !fence.preflight_ui(&weak, app).await {
                     return;
@@ -1159,10 +1162,10 @@ impl AppShell {
                 let exp_epoch = fence.client_epoch;
                 let exp_tok = fence.token.clone();
                 let raw_caption_for_item = remaining_caption.take();
-                let (caption_for_item, caption_entities) = match raw_caption_for_item {
+                let (caption_for_item, caption_entities) = match raw_caption_for_item.as_deref() {
                     Some(raw) => {
                         let (w, ents) =
-                            crate::views::stage::entities::parse_composer_markup_to_entities(&raw);
+                            crate::views::stage::entities::parse_composer_markup_to_entities(raw);
                         (Some(w), ents)
                     }
                     None => (None, Vec::new()),
@@ -1178,22 +1181,63 @@ impl AppShell {
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let (mime, kind) = match ext.as_str() {
+                let (mime, kind): (&'static str, &'static str) = match ext.as_str() {
                     "png" => ("image/png", "photo"),
                     "jpg" | "jpeg" => ("image/jpeg", "photo"),
                     "webp" => ("image/webp", "photo"),
                     "gif" => ("image/gif", "photo"),
                     "bmp" => ("image/bmp", "photo"),
-                    "mp4" | "mov" | "webm" => ("video/mp4", "video"),
+                    "mp4" => ("video/mp4", "video"),
+                    "mov" => ("video/quicktime", "video"),
+                    "webm" => ("video/webm", "video"),
                     "mp3" => ("audio/mpeg", "audio"),
                     "ogg" | "opus" => ("audio/ogg", "audio"),
                     "wav" => ("audio/wav", "audio"),
                     "flac" => ("audio/flac", "audio"),
                     "m4a" => ("audio/mp4", "audio"),
-                    _ => ("application/octet-stream", "doc"),
+                    "aac" => ("audio/aac", "audio"),
+                    "zip" => ("application/zip", "document"),
+                    "tar" => ("application/x-tar", "document"),
+                    "gz" | "tgz" => ("application/gzip", "document"),
+                    "7z" => ("application/x-7z-compressed", "document"),
+                    "rar" => ("application/vnd.rar", "document"),
+                    "pdf" => ("application/pdf", "document"),
+                    "txt" | "log" => ("text/plain", "document"),
+                    "md" | "markdown" => ("text/markdown", "document"),
+                    "json" => ("application/json", "document"),
+                    "csv" => ("text/csv", "document"),
+                    "xml" => ("application/xml", "document"),
+                    "html" | "htm" => ("text/html", "document"),
+                    "css" => ("text/css", "document"),
+                    "js" | "mjs" | "cjs" => ("text/javascript", "document"),
+                    "ts" | "tsx" => ("text/typescript", "document"),
+                    "py" => ("text/x-python", "document"),
+                    "sh" | "bash" | "zsh" => ("text/x-shellscript", "document"),
+                    "rs" => ("text/x-rust", "document"),
+                    "yaml" | "yml" => ("application/yaml", "document"),
+                    "toml" => ("application/toml", "document"),
+                    "sql" => ("application/sql", "document"),
+                    "doc" => ("application/msword", "document"),
+                    "docx" => (
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        "document",
+                    ),
+                    "xls" => ("application/vnd.ms-excel", "document"),
+                    "xlsx" => (
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        "document",
+                    ),
+                    "ppt" => ("application/vnd.ms-powerpoint", "document"),
+                    "pptx" => (
+                        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                        "document",
+                    ),
+                    _ => ("application/octet-stream", "document"),
                 };
                 const RESUMABLE_UPLOAD_THRESHOLD_BYTES: u64 = 512 * 1024;
-                let file_len = std::fs::metadata(&path_for_upload).map(|m| m.len()).unwrap_or(0);
+                let file_len = std::fs::metadata(&path_for_upload)
+                    .map(|m| m.len())
+                    .unwrap_or(0);
                 let use_resumable = file_len > RESUMABLE_UPLOAD_THRESHOLD_BYTES;
                 let resumable_tid = use_resumable
                     .then(|| format!("up_{}", uuid::Uuid::new_v4().simple()));
@@ -1333,9 +1377,10 @@ impl AppShell {
                                 .or_else(|| probed_dims.map(|d| d.1))
                                 .unwrap_or(0),
                         );
-                        let text_field = caption_for_item
-                            .clone()
-                            .unwrap_or_else(|| filename_for_spawn.clone());
+                        let text_field = caption_for_item.clone();
+                        let file_id_out = up.file_id.clone();
+                        let size_bytes_out = up.size_bytes.max(file_len);
+                        let duration_out = up.duration_seconds;
                         let content = match kind {
                             "photo" => ProtoMessageContent::Photo {
                                 file_id: up.file_id.clone(),
@@ -1355,15 +1400,24 @@ impl AppShell {
                                 duration: up.duration_seconds.unwrap_or(0),
                                 title: Some(filename_for_spawn.clone()),
                                 performer: None,
+                                caption: caption_for_item,
                             },
                             _ => ProtoMessageContent::Document {
                                 file_id: up.file_id.clone(),
                                 file_name: filename_for_spawn.clone(),
                                 mime_type: mime.to_string(),
-                                size_bytes: up.size_bytes,
+                                size_bytes: size_bytes_out,
+                                caption: caption_for_item,
                             },
                         };
-                        Some((text_field, content, kind == "photo" || kind == "video"))
+                        Some((
+                            text_field,
+                            content,
+                            kind == "photo" || kind == "video",
+                            file_id_out,
+                            size_bytes_out,
+                            duration_out,
+                        ))
                     })
                     .await
                     .ok()
@@ -1392,7 +1446,19 @@ impl AppShell {
                     });
                 }
 
-                let Some((text_field, content, is_visual_media)) = uploaded else {
+                let Some((
+                    text_field,
+                    content,
+                    is_visual_media,
+                    uploaded_file_id,
+                    uploaded_size,
+                    uploaded_duration,
+                )) = uploaded
+                else {
+                    if remaining_caption.is_none() {
+                        remaining_caption = raw_caption_for_item;
+                    }
+                    failed_names.push(filename);
                     continue;
                 };
                 if !fence.preflight_ui(&weak, app).await {
@@ -1403,7 +1469,7 @@ impl AppShell {
                 let exp_tok = fence.token.clone();
                 let item_grouped_id = if is_visual_media { album_grouped_id } else { None };
                 let floating_ctx_for_item = floating_tabs_ctx_for_server.clone();
-                let _ = fence
+                let send_ok = fence
                     .client
                     .runtime()
                     .spawn(async move {
@@ -1411,11 +1477,11 @@ impl AppShell {
                             .ensure_pinned_session(exp_epoch, &exp_tok)
                             .is_err()
                         {
-                            return;
+                            return false;
                         }
                         let mut req = RichSendMessageRequest {
                             chat_id: chat_id as i64,
-                            text: Some(text_field),
+                            text: text_field,
                             content: Some(content),
                             entities: caption_entities,
                             reply_to: None,
@@ -1435,52 +1501,77 @@ impl AppShell {
                         req.grouped_id = item_grouped_id;
                         req.media_spoiler = media_spoiler && is_visual_media;
                         req.invert_caption = invert_caption && is_visual_media;
-                        let _ = send_client
+                        send_client
                             .send_message_durable_with_token(&exp_tok, exp_epoch, req)
-                            .await;
+                            .await
+                            .is_ok()
                     })
-                    .await;
+                    .await
+                    .unwrap_or(false);
+                if send_ok {
+                    sent_count += 1;
+                    bot_attachments.push(super::shell_bot_browser::LocalTurnAttachment {
+                        local_path: path,
+                        file_name: filename,
+                        mime_type: mime.to_string(),
+                        size_bytes: uploaded_size,
+                        kind,
+                        file_id: Some(uploaded_file_id),
+                        duration_secs: uploaded_duration,
+                    });
+                } else {
+                    if remaining_caption.is_none() {
+                        remaining_caption = raw_caption_for_item;
+                    }
+                    failed_names.push(filename);
+                }
             }
             let _ = weak.update(app, |s, cx| {
-                if fence.is_valid(s) {
-                    if s.stage.read(cx).active_chat_id == Some(chat_id) {
-                        s.load_historical_messages(chat_id, cx);
-                    }
-                    if let Some(target) = local_bot_target {
-                        let prompt = caption_for_bot.unwrap_or_else(|| {
-                            if s.active_lang_id().starts_with("zh") {
-                                "请查看并分析我刚刚发送的图片。".to_string()
-                            } else {
-                                "Please inspect and respond to the image(s) I just sent."
-                                    .to_string()
-                            }
-                        });
-                        s.spawn_local_fabushi_turn_with_images(
-                            chat_id,
-                            target,
-                            None,
-                            prompt,
-                            vision_images,
-                            cx,
-                        );
-                    } else if run_local_group {
-                        let prompt = caption_for_bot.unwrap_or_else(|| {
-                            if s.active_lang_id().starts_with("zh") {
-                                "请查看并分析我刚刚发送的附件/图片。".to_string()
-                            } else {
-                                "Please inspect and respond to the attachment(s) I just sent."
-                                    .to_string()
-                            }
-                        });
-                        s.dispatch_local_group_turn(
-                            chat_id,
-                            None,
-                            None,
-                            prompt,
-                            vision_images,
-                            cx,
-                        );
-                    }
+                if !fence.is_valid(s) {
+                    return;
+                }
+                let is_zh = s.active_lang_id().starts_with("zh");
+                if !failed_names.is_empty() {
+                    let joined = failed_names.join(", ");
+                    let msg = if is_zh {
+                        format!("文件上传或发送失败：{joined}")
+                    } else {
+                        format!("Failed to upload/send file(s): {joined}")
+                    };
+                    s.show_chat_toast(chat_id, msg, 3600, cx);
+                }
+                if sent_count == 0 {
+                    return;
+                }
+                if s.stage.read(cx).active_chat_id == Some(chat_id) {
+                    s.load_historical_messages(chat_id, cx);
+                }
+                if let Some(target) = local_bot_target {
+                    let prompt = caption_for_bot.unwrap_or_else(|| {
+                        super::shell_bot_browser::default_attachment_prompt(&bot_attachments, is_zh)
+                    });
+                    s.spawn_local_fabushi_turn_with_attachments(
+                        chat_id,
+                        target,
+                        None,
+                        prompt,
+                        vision_images,
+                        bot_attachments,
+                        cx,
+                    );
+                } else if run_local_group {
+                    let prompt = caption_for_bot.unwrap_or_else(|| {
+                        super::shell_bot_browser::default_attachment_prompt(&bot_attachments, is_zh)
+                    });
+                    s.dispatch_local_group_turn_with_attachments(
+                        chat_id,
+                        None,
+                        None,
+                        prompt,
+                        vision_images,
+                        bot_attachments,
+                        cx,
+                    );
                 }
             });
         })
@@ -1564,6 +1655,7 @@ impl AppShell {
             let rec_done = matches!(c.voice_gesture.state, VoiceGestureState::Completed { .. });
             if rec_done || matches!(c.voice_gesture.state, VoiceGestureState::Discarded) {
                 c.voice_gesture.state = VoiceGestureState::Idle;
+                c.voice_press_started_at = None;
             }
             (
                 c.pending_send_silent.take(),
@@ -1627,6 +1719,8 @@ impl AppShell {
             if is_rec_done {
                 self.toggle_voice_recording(false, cx);
             } else {
+                self.overlays.voice_recording_ticker_gen =
+                    self.overlays.voice_recording_ticker_gen.wrapping_add(1);
                 let _ = self.rtc_talk.voice_recorder.stop();
             }
         }

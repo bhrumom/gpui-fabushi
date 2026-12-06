@@ -7052,10 +7052,19 @@ pub(crate) fn extract_message_content_text(content: &MessageContent) -> String {
         MessageContent::Video { caption, .. } => {
             caption.clone().unwrap_or_else(|| "[Video]".to_string())
         }
-        MessageContent::Audio { title, .. } => {
-            title.clone().unwrap_or_else(|| "[Audio]".to_string())
+        MessageContent::Audio { title, caption, .. } => {
+            let label = title.clone().unwrap_or_else(|| "[Audio]".to_string());
+            match caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(cap) => format!("[Audio: {label}]\n{cap}"),
+                None => label,
+            }
         }
-        MessageContent::Document { file_name, .. } => format!("[File: {}]", file_name),
+        MessageContent::Document {
+            file_name, caption, ..
+        } => match caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cap) => format!("[File: {file_name}]\n{cap}"),
+            None => format!("[File: {file_name}]"),
+        },
         MessageContent::Voice(_) => "[Voice message]".to_string(),
         MessageContent::VideoNote(_) => "[Video message]".to_string(),
         MessageContent::Media(m) => m.caption.clone().unwrap_or_else(|| "[Media]".to_string()),

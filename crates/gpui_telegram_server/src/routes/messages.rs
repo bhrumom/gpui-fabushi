@@ -915,7 +915,58 @@ pub async fn send_for_chat(
     let mut content = if let Some(cval) = payload.get("content").filter(|v| !v.is_null()) {
         let normalized = crate::messaging::permissions::normalize_content_value(cval);
         match serde_json::from_value::<MessageContent>(normalized) {
-            Ok(c) => {
+            Ok(mut c) => {
+                let top_caption = payload
+                    .get("caption")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let top_text = payload
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                match &mut c {
+                    MessageContent::Document {
+                        file_name,
+                        caption,
+                        ..
+                    } => {
+                        if caption
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(str::is_empty)
+                        {
+                            *caption = top_caption.or_else(|| {
+                                top_text.filter(|t| {
+                                    t != file_name && *t != format!("[File: {file_name}]")
+                                })
+                            });
+                        }
+                    }
+                    MessageContent::Audio {
+                        title, caption, ..
+                    } => {
+                        if caption
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(str::is_empty)
+                        {
+                            let title_ref = title.as_deref().unwrap_or("");
+                            *caption = top_caption.or_else(|| {
+                                top_text.filter(|t| {
+                                    t != "[Audio]"
+                                        && (title_ref.is_empty()
+                                            || (t != title_ref
+                                                && *t != format!("[Audio: {title_ref}]")))
+                                })
+                            });
+                        }
+                    }
+                    _ => {}
+                }
                 let maybe_fid = match &c {
                     MessageContent::Media(m) => Some(m.file_id.as_str()),
                     MessageContent::Voice(v) => Some(v.file_id.as_str()),

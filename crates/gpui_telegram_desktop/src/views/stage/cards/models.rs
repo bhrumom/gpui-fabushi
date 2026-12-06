@@ -305,6 +305,8 @@ pub enum MessageContent {
         playback_position_secs: f32,
         is_playing: bool,
         playback_speed: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
     },
     /// 18. Typed Sticker Card (borderless transparent framing)
     Sticker {

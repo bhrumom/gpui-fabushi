@@ -522,6 +522,8 @@ pub enum MessageContent {
         title: Option<String>,
         #[serde(default)]
         performer: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
     },
     Document {
         file_id: String,
@@ -531,6 +533,8 @@ pub enum MessageContent {
         mime_type: String,
         #[serde(default)]
         size_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
     },
     Encrypted(EncryptedEnvelope),
     Sticker(StickerItem),
@@ -561,3 +565,52 @@ impl MessageContent {
         }
     }
 }
+
+#[cfg(test)]
+mod caption_tests {
+    use super::*;
+
+    #[test]
+    fn document_and_audio_caption_roundtrip_and_backward_compat() {
+        let doc = MessageContent::Document {
+            file_id: "fid_1".to_string(),
+            file_name: "Ultra 0刀开通脚本.zip".to_string(),
+            mime_type: "application/zip".to_string(),
+            size_bytes: 230_400,
+            caption: Some("测试这个脚本".to_string()),
+        };
+        let encoded = serde_json::to_value(&doc).expect("serialize doc");
+        assert_eq!(encoded["data"]["caption"], "测试这个脚本");
+        let decoded: MessageContent = serde_json::from_value(encoded).expect("deserialize doc");
+        assert_eq!(decoded, doc);
+
+        // Legacy payload without caption field deserializes cleanly as caption: None
+        let legacy_doc: MessageContent = serde_json::from_value(serde_json::json!({
+            "type": "Document",
+            "data": {
+                "file_id": "fid_old",
+                "file_name": "old.pdf",
+                "mime_type": "application/pdf",
+                "size_bytes": 1024
+            }
+        }))
+        .expect("deserialize legacy doc");
+        match legacy_doc {
+            MessageContent::Document { caption, .. } => assert_eq!(caption, None),
+            other => panic!("expected Document, got {other:?}"),
+        }
+
+        let audio = MessageContent::Audio {
+            file_id: "fid_aud_1".to_string(),
+            duration: 18,
+            title: Some("demo.mp3".to_string()),
+            performer: None,
+            caption: Some("帮我听一下这段音频".to_string()),
+        };
+        let enc_aud = serde_json::to_value(&audio).expect("serialize audio");
+        assert_eq!(enc_aud["data"]["caption"], "帮我听一下这段音频");
+        let dec_aud: MessageContent = serde_json::from_value(enc_aud).expect("deserialize audio");
+        assert_eq!(dec_aud, audio);
+    }
+}
+

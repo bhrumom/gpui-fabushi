@@ -230,3 +230,29 @@ fn round_video_note_recorder_produces_240px_png_wav_and_playable_mp4() {
     assert_eq!(playback.metadata().width, 240);
     assert_eq!(playback.metadata().height, 240);
 }
+
+#[test]
+fn voice_recorder_silence_detection_and_elapsed_metrics() {
+    let mut rec = VoiceRecorder::new(16_000);
+    rec.start_capturing(true).expect("start with headless fallback");
+    assert!(rec.is_recording());
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(rec.elapsed_ms() >= 20);
+    // Feed pure silence -> must be flagged effectively silent
+    rec.feed_external_pcm_i16(&vec![0i16; 1600]);
+    assert!(rec.captured_samples_count() >= 1600);
+    let silent_note = rec.stop().expect("stop silent note");
+    assert!(silent_note.is_effectively_silent());
+    assert_eq!(silent_note.peak_amplitude, 0);
+
+    // Now feed an actual audible tone -> peak_amplitude > 1000 and NOT silent
+    rec.start_capturing(true).expect("restart recorder");
+    let tone = sine_pcm_i16(16_000, 120, 440.0, 12_000.0);
+    rec.feed_external_pcm_i16(&tone);
+    let loud_note = rec.stop().expect("stop loud note");
+    assert!(!loud_note.is_effectively_silent());
+    assert!(loud_note.peak_amplitude > 10_000);
+    assert_eq!(loud_note.waveform_5bit.len(), TELEGRAM_WAVEFORM_BYTES);
+    assert!(loud_note.waveform_bars.iter().any(|&b| b > 0));
+}
+

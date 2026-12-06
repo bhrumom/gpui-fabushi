@@ -31,12 +31,23 @@ pub struct RecordedVoiceNote {
     pub duration_ms: i64,
     pub waveform_bars: Vec<u8>,
     pub waveform_5bit: Vec<u8>,
+    pub backend_kind: CaptureBackendKind,
+    pub peak_amplitude: u16,
+}
+
+impl RecordedVoiceNote {
+    /// Returns `true` when the recording has no audio samples or is 100% digital silence
+    /// (peak amplitude <= 16 out of 32767, e.g. macOS TCC-silenced or disconnected microphone).
+    pub fn is_effectively_silent(&self) -> bool {
+        self.pcm_samples.is_empty() || self.peak_amplitude <= 16
+    }
 }
 
 struct RecorderShared {
     samples: Mutex<Vec<i16>>,
     live_drain_cursor: AtomicUsize,
     level: AtomicU16,
+    flushing: AtomicBool,
     stopped: AtomicBool,
     sample_rate: u32,
     live_callback: Mutex<Option<LivePcmCallback>>,
@@ -157,7 +168,9 @@ mod macos_aq {
             }
             shared.push_pcm_chunk(&chunk);
         }
-        let _ = unsafe { AudioQueueEnqueueBuffer(aq, buf, 0, ptr::null()) };
+        if !shared.flushing.load(Ordering::Acquire) && !shared.stopped.load(Ordering::Acquire) {
+            let _ = unsafe { AudioQueueEnqueueBuffer(aq, buf, 0, ptr::null()) };
+        }
     }
 
     pub fn start_queue(sample_rate: u32, shared: &Arc<RecorderShared>) -> Result<ActiveQueue> {
@@ -183,9 +196,11 @@ mod macos_aq {
                 "CoreAudio AudioQueueNewInput failed (OSStatus={status})"
             )));
         }
-        for _ in 0..3 {
+        // ~40ms buffers (1280 bytes at 16kHz mono i16, always 2-byte frame-aligned) for responsive VU metering and low stop latency.
+        let buf_bytes = ((((sample_rate as usize) * 2) / 25).clamp(640, 4096) & !1) as u32;
+        for _ in 0..4 {
             let mut buf: AudioQueueBufferRef = ptr::null_mut();
-            let s1 = unsafe { AudioQueueAllocateBuffer(queue, 4096, &mut buf) };
+            let s1 = unsafe { AudioQueueAllocateBuffer(queue, buf_bytes, &mut buf) };
             let s2 = if s1 == 0 { unsafe { AudioQueueEnqueueBuffer(queue, buf, 0, ptr::null()) } } else { s1 };
             if s2 != 0 {
                 shared.stopped.store(true, Ordering::Release);
@@ -205,9 +220,15 @@ mod macos_aq {
     }
 
     pub fn stop_queue(aq: ActiveQueue, shared: &RecorderShared) {
+        // Set flushing first so in-progress AudioQueue buffers are delivered to input_callback
+        // without re-enqueueing, preserving the tail of the user's speech on stop.
+        shared.flushing.store(true, Ordering::Release);
+        unsafe {
+            AudioQueueStop(aq.queue, 0);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(60));
         shared.stopped.store(true, Ordering::Release);
         unsafe {
-            AudioQueueStop(aq.queue, 1);
             AudioQueueDispose(aq.queue, 1);
             drop(Arc::from_raw(aq.raw_shared));
         }
@@ -480,6 +501,7 @@ impl VoiceRecorder {
                 samples: Mutex::new(Vec::new()),
                 live_drain_cursor: AtomicUsize::new(0),
                 level: AtomicU16::new(0),
+                flushing: AtomicBool::new(false),
                 stopped: AtomicBool::new(false),
                 sample_rate: clamped_sr,
                 live_callback: Mutex::new(None),
@@ -500,6 +522,16 @@ impl VoiceRecorder {
 
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    pub fn elapsed_ms(&self) -> u64 {
+        self.started_at
+            .map(|s| s.elapsed().as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    pub fn captured_samples_count(&self) -> usize {
+        self.shared.samples.lock().map(|g| g.len()).unwrap_or(0)
     }
 
     pub fn set_live_callback(&mut self, cb: Option<LivePcmCallback>) {
@@ -537,12 +569,20 @@ impl VoiceRecorder {
     }
 
     pub fn start(&mut self) -> Result<()> {
+        self.start_capturing(true)
+    }
+
+    /// Starts audio capture. When `allow_headless_fallback` is `false`, returns an explicit error
+    /// instead of silently falling back to silent `SoftwareHeadless` capture if the OS microphone
+    /// backend fails to open.
+    pub fn start_capturing(&mut self, allow_headless_fallback: bool) -> Result<()> {
         self.stop_os_capture();
         if let Ok(mut guard) = self.shared.samples.lock() {
             guard.clear();
         }
         self.shared.live_drain_cursor.store(0, Ordering::Release);
         self.shared.level.store(0, Ordering::Release);
+        self.shared.flushing.store(false, Ordering::Release);
         self.shared.stopped.store(false, Ordering::Release);
 
         #[cfg(target_os = "macos")]
@@ -552,7 +592,10 @@ impl VoiceRecorder {
                     self.active = Some(aq);
                     self.backend_kind = CaptureBackendKind::MacOsCoreAudio;
                 }
-                Err(_) => {
+                Err(err) => {
+                    if !allow_headless_fallback {
+                        return Err(err);
+                    }
                     self.backend_kind = CaptureBackendKind::SoftwareHeadless;
                 }
             }
@@ -567,6 +610,11 @@ impl VoiceRecorder {
             {
                 self.linux_active = Some(handle);
                 self.backend_kind = kind;
+            } else if !allow_headless_fallback {
+                return Err(gpui_telegram_core::error::TelegramError::PermissionDenied(
+                    "No active PipeWire, PulseAudio, or ALSA microphone capture backend found"
+                        .to_string(),
+                ));
             } else {
                 self.backend_kind = CaptureBackendKind::SoftwareHeadless;
             }
@@ -577,6 +625,11 @@ impl VoiceRecorder {
 
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
+            if !allow_headless_fallback {
+                return Err(gpui_telegram_core::error::TelegramError::PermissionDenied(
+                    "Native microphone capture backend is unavailable on this platform".to_string(),
+                ));
+            }
             self.backend_kind = CaptureBackendKind::SoftwareHeadless;
             self.recording = true;
             self.started_at = Some(Instant::now());
@@ -635,6 +688,11 @@ impl VoiceRecorder {
                 .clamp(min_samples, max_samples) as usize;
             pcm_samples.resize(target_samples, 0);
         }
+        let peak_amplitude = pcm_samples
+            .iter()
+            .map(|&s| s.unsigned_abs())
+            .max()
+            .unwrap_or(0);
         let duration_ms = ((pcm_samples.len() as i128 * 1000) / self.sample_rate as i128) as i64;
         let wav_bytes = encode_wav_i16(&pcm_samples, self.sample_rate, 1)?;
         let (waveform_bars, waveform_5bit) = waveform_from_pcm_i16(&pcm_samples);
@@ -645,6 +703,8 @@ impl VoiceRecorder {
             duration_ms,
             waveform_bars,
             waveform_5bit,
+            backend_kind: self.backend_kind,
+            peak_amplitude,
         })
     }
 }

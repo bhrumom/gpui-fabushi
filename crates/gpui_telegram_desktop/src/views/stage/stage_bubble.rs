@@ -2883,6 +2883,7 @@ fn render_bubble_inner_content_ext<V: 'static>(
             .child(render_document_card(
                 msg_id,
                 doc,
+                is_outgoing,
                 palette,
                 cx,
                 move |this, mid, u, n, cx| {
@@ -3340,6 +3341,7 @@ fn render_bubble_inner_content_ext<V: 'static>(
                 .child(render_document_card(
                     msg_id,
                     &doc_meta,
+                    is_outgoing,
                     palette,
                     cx,
                     move |this, mid, u, n, cx| {
@@ -3373,10 +3375,11 @@ fn render_bubble_inner_content_ext<V: 'static>(
             playback_position_secs,
             is_playing,
             playback_speed,
+            caption,
             ..
         } => {
             let a_m = on_action.clone();
-            render_audio_card(
+            let card = render_audio_card(
                 msg_id,
                 *duration_secs,
                 title.as_deref(),
@@ -3389,7 +3392,34 @@ fn render_bubble_inner_content_ext<V: 'static>(
                 is_outgoing,
                 cx,
                 move |this, ma, cx| a_m(this, BubbleUiAction::Media(ma), cx),
-            )
+            );
+            if let Some(cap) = caption.as_deref().filter(|c| !c.trim().is_empty()) {
+                let a_rt = on_action.clone();
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(card)
+                    .child(render_rich_message_body_with_selection(
+                        msg_id,
+                        cap,
+                        explicit_entities,
+                        revealed_spoilers,
+                        expanded_quotes,
+                        copied_code_msg,
+                        palette,
+                        lang_id,
+                        is_outgoing,
+                        text_selection,
+                        cx,
+                        move |this, r, cx| a_rt(this, BubbleUiAction::RichText(r), cx),
+                    ))
+                    .into_any_element()
+            } else {
+                card
+            }
         }
         MessageContent::Sticker {
             file_id,

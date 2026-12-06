@@ -563,6 +563,7 @@ pub struct ShellOverlayState {
     pub download_controls:
         std::collections::HashMap<String, gpui_telegram_client::media_transfer::TransferControl>,
     pub audio_progress_ticker_gen: u64,
+    pub voice_recording_ticker_gen: u64,
     pub active_voice_msg_id: Option<(u64, u64)>,
     pub is_passcode_locked: bool,
     pub passcode_unlock_input: String,
@@ -599,6 +600,7 @@ impl ShellOverlayState {
             stashed_pending_media: None,
             download_controls: std::collections::HashMap::new(),
             audio_progress_ticker_gen: 0,
+            voice_recording_ticker_gen: 0,
             active_voice_msg_id: None,
             is_passcode_locked: false,
             passcode_unlock_input: String::new(),
@@ -633,6 +635,7 @@ impl ShellOverlayState {
         }
         self.download_controls.clear();
         self.audio_progress_ticker_gen = self.audio_progress_ticker_gen.wrapping_add(1);
+        self.voice_recording_ticker_gen = self.voice_recording_ticker_gen.wrapping_add(1);
         self.active_voice_msg_id = None;
         self.is_passcode_locked = false;
         self.passcode_unlock_input.clear();

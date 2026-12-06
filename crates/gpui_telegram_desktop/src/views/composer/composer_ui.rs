@@ -36,6 +36,8 @@ pub enum ComposerBarAction {
     OpenSendOptions,
     StartVoice(Point<Pixels>),
     MoveVoice(Point<Pixels>),
+    ReleaseVoice,
+    SendVoice,
     EndVoice,
     LockVoice,
     CancelVoice,
@@ -2014,6 +2016,7 @@ pub fn render_text_input_strip_openbot_full<V: 'static>(
                 .items_center()
                 .justify_center()
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
                     a_mic(this, ComposerBarAction::StartVoice(ev.position), cx);
                 }))
                 .child(tg_icon(IconName::Mic, 20.0, palette.icon_fg))
@@ -2045,6 +2048,24 @@ pub fn render_voice_recording_strip<V: 'static>(
     } else {
         rgb(palette.menu_hover_bg).into()
     };
+    let bar_count = OPENBOT_DICTATION_WAVEFORM_BARS;
+    let live_bars: Vec<f32> = (0..bar_count)
+        .map(|i| {
+            let len = vg.waveform_samples.len();
+            let sample = if len >= bar_count {
+                vg.waveform_samples[len - bar_count + i]
+            } else {
+                let pad = bar_count - len;
+                if i >= pad {
+                    vg.waveform_samples[i - pad]
+                } else {
+                    0
+                }
+            };
+            let norm = (sample.min(31) as f32) / 31.0;
+            4.0 + norm * 18.0
+        })
+        .collect();
     let voice_row = div()
         .id("cmp-voice-bar")
         .w_full()
@@ -2083,8 +2104,7 @@ pub fn render_voice_recording_strip<V: 'static>(
                         .flex()
                         .items_center()
                         .gap(px(2.5))
-                        .children((0..OPENBOT_DICTATION_WAVEFORM_BARS).map(|i| {
-                            let h = 6.0 + (((i * 7 + (dur * 10.0) as usize) % 5) as f32) * 3.0;
+                        .children(live_bars.into_iter().map(|h| {
                             div()
                                 .w(px(2.5))
                                 .h(px(h))
@@ -2106,6 +2126,7 @@ pub fn render_voice_recording_strip<V: 'static>(
                         .rounded(px(8.0))
                         .cursor_pointer()
                         .hover(move |s| s.bg(voice_cancel_hover))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| a_cancel(this, ComposerBarAction::CancelVoice, cx)))
                         .text_size(px(12.5))
                         .text_color(if is_apple { ob.danger() } else { rgb(palette.danger).into() })
@@ -2123,6 +2144,7 @@ pub fn render_voice_recording_strip<V: 'static>(
                             .flex()
                             .items_center()
                             .justify_center()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| a_lock(this, ComposerBarAction::LockVoice, cx)))
                             .child(openbot_stage_icon(
                                 OpenBotStageIcon::Lock,
@@ -2142,7 +2164,8 @@ pub fn render_voice_recording_strip<V: 'static>(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .on_click(cx.listener(move |this, _, _, cx| a_send(this, ComposerBarAction::EndVoice, cx)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| a_send(this, ComposerBarAction::SendVoice, cx)))
                         .child(if is_apple {
                             openbot_stage_icon(OpenBotStageIcon::ArrowUp, 14.5, ob.text_on_light())
                         } else {

@@ -1415,6 +1415,8 @@ pub fn strip_content_caption(content: &mut MessageContent) {
     match content {
         MessageContent::Photo { caption, .. } => *caption = None,
         MessageContent::Video { caption, .. } => *caption = None,
+        MessageContent::Audio { caption, .. } => *caption = None,
+        MessageContent::Document { caption, .. } => *caption = None,
         MessageContent::Media(m) => m.caption = None,
         MessageContent::Animation(a) => a.caption = None,
         _ => {}

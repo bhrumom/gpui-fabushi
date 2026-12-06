@@ -5736,6 +5736,8 @@ impl HermesEngine {
         } else {
             "host".to_string()
         };
+        let user_id_for_providers = (user_id != "default_user" && !user_id.trim().is_empty())
+            .then(|| user_id.clone());
         let bridge = Arc::new(ToolContextBridge {
             engine: Arc::downgrade(&self.inner),
             store: self.inner.store.clone(),
@@ -5802,6 +5804,7 @@ impl HermesEngine {
         ctx.plan_dir = self.inner.config.workspace_root.join(DEFAULT_PLAN_REL_DIR);
         ctx.tool_output_spiller = Some(Arc::clone(&self.inner.tool_output_spiller));
         ctx.reverse_mcp_bridge = Some(Arc::clone(&self.inner.reverse_mcp_bridge));
+        ctx.provider_router = Some(self.resolve_providers(user_id_for_providers.as_deref()));
         ctx
     }
 

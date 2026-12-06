@@ -76,8 +76,13 @@ impl ConversationStage {
                 MessageContent::Document { file_name, caption, .. } => {
                     format!("{} {}", file_name, caption.as_deref().unwrap_or(""))
                 }
-                MessageContent::Audio { title, performer, .. } => {
-                    format!("{} {}", title.as_deref().unwrap_or(""), performer.as_deref().unwrap_or(""))
+                MessageContent::Audio { title, performer, caption, .. } => {
+                    format!(
+                        "{} {} {}",
+                        title.as_deref().unwrap_or(""),
+                        performer.as_deref().unwrap_or(""),
+                        caption.as_deref().unwrap_or("")
+                    )
                 }
                 MessageContent::Contact { first_name, last_name, phone_number, .. } => {
                     format!("{} {} {}", first_name, last_name.as_deref().unwrap_or(""), phone_number)
@@ -1930,10 +1935,17 @@ impl ConversationStage {
                         MessageContent::Document { file_name, caption, .. } => {
                             caption.clone().unwrap_or_else(|| format!("📄 {file_name}"))
                         }
-                        MessageContent::Audio { title, performer, .. } => format!(
-                            "🎵 {}",
-                            title.as_deref().or(performer.as_deref()).unwrap_or("Audio")
-                        ),
+                        MessageContent::Audio {
+                            title,
+                            performer,
+                            caption,
+                            ..
+                        } => caption.clone().unwrap_or_else(|| {
+                            format!(
+                                "🎵 {}",
+                                title.as_deref().or(performer.as_deref()).unwrap_or("Audio")
+                            )
+                        }),
                         MessageContent::Sticker { emoji, .. } => format!("{emoji} Sticker"),
                         MessageContent::Animation { caption, .. } => {
                             caption.clone().unwrap_or_else(|| "GIF".to_string())

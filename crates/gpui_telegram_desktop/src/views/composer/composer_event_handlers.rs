@@ -793,6 +793,19 @@ impl CanonicalComposer {
         let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
 
+        if self.voice_gesture.is_recording() {
+            if ks.key == "escape" {
+                self.handle_bar_action(ComposerBarAction::CancelVoice, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if ks.key == "enter" && !shift && self.voice_gesture.is_locked() {
+                self.handle_bar_action(ComposerBarAction::SendVoice, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         if self.editor.selector_search_focused && self.is_emoji_picker_open {
             if ks.key == "escape" {
                 self.editor.selector_search_focused = false;
@@ -1156,24 +1169,55 @@ impl CanonicalComposer {
                 self.editor.send_options_open = !self.editor.send_options_open;
             }
             ComposerBarAction::StartVoice(pos) => {
-                self.start_voice_recording(f32::from(pos.x), f32::from(pos.y));
-                self.voice_gesture.tick(0.2, 0.45);
+                if !self.voice_gesture.is_recording() {
+                    self.start_voice_recording(f32::from(pos.x), f32::from(pos.y));
+                    self.voice_press_started_at = Some(std::time::Instant::now());
+                }
             }
             ComposerBarAction::MoveVoice(pos) => {
-                if self.voice_gesture.is_recording() {
+                if self.voice_gesture.is_recording() && !self.voice_gesture.is_locked() {
                     self.move_voice_recording(f32::from(pos.x), f32::from(pos.y));
-                    self.voice_gesture.tick(0.05, 0.5);
+                }
+            }
+            ComposerBarAction::ReleaseVoice => {
+                if matches!(
+                    self.voice_gesture.state,
+                    crate::views::composer::voice_gesture::VoiceGestureState::SlideCanceling { .. }
+                ) {
+                    self.voice_press_started_at = None;
+                    self.cancel_voice_recording();
+                } else if self.voice_gesture.is_recording() && !self.voice_gesture.is_locked() {
+                    let is_quick_click = self
+                        .voice_press_started_at
+                        .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(350));
+                    if is_quick_click {
+                        // Click-to-record: lock into hands-free mode until user clicks Send or Cancel.
+                        self.lock_voice_recording();
+                    } else {
+                        self.voice_press_started_at = None;
+                        self.end_voice_recording();
+                    }
+                }
+            }
+            ComposerBarAction::SendVoice => {
+                let accidental_bounce = !self.voice_gesture.is_locked()
+                    && self
+                        .voice_press_started_at
+                        .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250));
+                if !accidental_bounce && self.voice_gesture.is_recording() {
+                    self.voice_press_started_at = None;
+                    self.send_voice_recording();
                 }
             }
             ComposerBarAction::EndVoice => {
-                let cancelled = !self.voice_gesture.is_recording();
+                self.voice_press_started_at = None;
                 self.end_voice_recording();
-                if !cancelled {
-                    self.submitted_attachment = Some("voice".to_string());
-                }
             }
             ComposerBarAction::LockVoice => self.lock_voice_recording(),
-            ComposerBarAction::CancelVoice => self.cancel_voice_recording(),
+            ComposerBarAction::CancelVoice => {
+                self.voice_press_started_at = None;
+                self.cancel_voice_recording();
+            }
             ComposerBarAction::CycleSendAs => {
                 self.cycle_send_as_peer();
             }

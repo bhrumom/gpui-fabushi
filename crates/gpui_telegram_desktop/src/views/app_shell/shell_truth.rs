@@ -786,6 +786,25 @@ fn decode_poll_content(payload: &serde_json::Value, fallback_text: &str) -> Mess
     }
 }
 
+/// Decodes wire `VoiceItem.waveform` bytes into unpacked `0..=31` display bars.
+///
+/// Accepts either Telegram's canonical 5-bit bit-packed stream (63 bytes for 100 bars, or any
+/// byte > 31) OR legacy already-unpacked `0..=31` bar arrays without corrupting either format.
+pub fn decode_wire_voice_waveform_bars(raw: &[u8]) -> Vec<u8> {
+    if raw.is_empty() {
+        return vec![6, 12, 18, 24, 16, 10];
+    }
+    if raw.len() == gpui_telegram_media::TELEGRAM_WAVEFORM_BYTES
+        || raw.iter().any(|&b| b > 31)
+    {
+        let decoded = gpui_telegram_media::decode_waveform_5bit(raw);
+        if !decoded.is_empty() {
+            return decoded;
+        }
+    }
+    raw.iter().map(|&b| b.min(31)).collect()
+}
+
 pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
     let Some(val) = hm.content.as_ref() else {
         return MessageContent::Text {
@@ -801,33 +820,35 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
     let payload = val.get("data").unwrap_or(val);
     match kind_lower.as_deref() {
         Some("poll") => decode_poll_content(payload, &hm.text),
-        Some("voice") => MessageContent::Voice {
-            file_id: payload
-                .get("file_id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            duration_secs: payload
-                .get("duration_secs")
-                .or_else(|| payload.get("duration_seconds"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(1) as u32,
-            waveform_5bit: payload
+        Some("voice") => {
+            let raw_wave: Vec<u8> = payload
                 .get("waveform_5bit")
                 .or_else(|| payload.get("waveform"))
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .filter_map(|n| n.as_u64().map(|x| x.min(31) as u8))
+                        .filter_map(|n| n.as_u64().and_then(|x| u8::try_from(x).ok()))
                         .collect()
                 })
-                .filter(|w: &Vec<u8>| !w.is_empty())
-                .unwrap_or_else(|| vec![6, 12, 18, 24, 16, 10]),
-            playback_position_secs: 0.0,
-            is_playing: false,
-            playback_speed: 1.0,
-        },
+                .unwrap_or_default();
+            MessageContent::Voice {
+                file_id: payload
+                    .get("file_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                duration_secs: payload
+                    .get("duration_secs")
+                    .or_else(|| payload.get("duration_seconds"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1) as u32,
+                waveform_5bit: decode_wire_voice_waveform_bars(&raw_wave),
+                playback_position_secs: 0.0,
+                is_playing: false,
+                playback_speed: 1.0,
+            }
+        }
         Some("videonote") | Some("video_note") => {
             let file_id = payload
                 .get("file_id")
@@ -889,6 +910,14 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
                     })
                 })
                 .unwrap_or_default();
+            let payload_file_name = payload
+                .get("file_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let has_explicit_null_caption = payload
+                .get("caption")
+                .is_some_and(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()));
             let raw_caption = payload
                 .get("caption")
                 .and_then(|v| v.as_str())
@@ -896,9 +925,16 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .or_else(|| {
+                    if has_explicit_null_caption {
+                        return None;
+                    }
                     let t = hm.text.trim();
-                    (!t.is_empty() && t != "[Photo]" && t != "[Video]" && t != "[Media]")
-                        .then(|| t.to_string())
+                    (!t.is_empty()
+                        && t != "[Photo]"
+                        && t != "[Video]"
+                        && t != "[Media]"
+                        && payload_file_name.is_none_or(|fnm| t != fnm))
+                    .then(|| t.to_string())
                 });
             let w = payload.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let h = payload.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
@@ -925,72 +961,115 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
                 is_streaming: false,
             }
         }
-        Some("document") => MessageContent::Document {
-            file_id: payload
-                .get("file_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            file_name: payload
+        Some("document") => {
+            let file_name = payload
                 .get("file_name")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("Document")
-                .to_string(),
-            mime_type: payload
-                .get("mime_type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("application/octet-stream")
-                .to_string(),
-            size_bytes: payload
-                .get("size_bytes")
-                .or_else(|| payload.get("file_size_bytes"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
-            caption: payload
+                .to_string();
+            let prefix_tag = format!("[File: {file_name}]");
+            let caption = payload
                 .get("caption")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
-        },
-        Some("audio") => MessageContent::Audio {
-            file_id: payload
-                .get("file_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            duration_secs: payload
-                .get("duration")
-                .or_else(|| payload.get("duration_seconds"))
-                .or_else(|| payload.get("duration_secs"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32,
-            title: payload
+                .map(ToString::to_string)
+                .or_else(|| {
+                    let t = hm.text.trim();
+                    if let Some(rest) = t.strip_prefix(&format!("{prefix_tag}\n")) {
+                        let r = rest.trim();
+                        (!r.is_empty()).then(|| r.to_string())
+                    } else if !t.is_empty() && t != file_name && t != prefix_tag {
+                        Some(t.to_string())
+                    } else {
+                        None
+                    }
+                });
+            MessageContent::Document {
+                file_id: payload
+                    .get("file_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                file_name,
+                mime_type: payload
+                    .get("mime_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("application/octet-stream")
+                    .to_string(),
+                size_bytes: payload
+                    .get("size_bytes")
+                    .or_else(|| payload.get("file_size_bytes"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                caption,
+            }
+        }
+        Some("audio") => {
+            let title = payload
                 .get("title")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
-            performer: payload
-                .get("performer")
+                .map(ToString::to_string);
+            let title_label = title.as_deref().unwrap_or("[Audio]");
+            let prefix_tag = format!("[Audio: {title_label}]");
+            let caption = payload
+                .get("caption")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
-            mime_type: payload
-                .get("mime_type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("audio/mpeg")
-                .to_string(),
-            size_bytes: payload
-                .get("size_bytes")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
-            playback_position_secs: 0.0,
-            is_playing: false,
-            playback_speed: 1.0,
-        },
+                .map(ToString::to_string)
+                .or_else(|| {
+                    let t = hm.text.trim();
+                    if let Some(rest) = t.strip_prefix(&format!("{prefix_tag}\n")) {
+                        let r = rest.trim();
+                        (!r.is_empty()).then(|| r.to_string())
+                    } else if !t.is_empty()
+                        && t != "[Audio]"
+                        && t != title_label
+                        && t != prefix_tag
+                    {
+                        Some(t.to_string())
+                    } else {
+                        None
+                    }
+                });
+            MessageContent::Audio {
+                file_id: payload
+                    .get("file_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                duration_secs: payload
+                    .get("duration")
+                    .or_else(|| payload.get("duration_seconds"))
+                    .or_else(|| payload.get("duration_secs"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32,
+                title,
+                performer: payload
+                    .get("performer")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                mime_type: payload
+                    .get("mime_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("audio/mpeg")
+                    .to_string(),
+                size_bytes: payload
+                    .get("size_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                playback_position_secs: 0.0,
+                is_playing: false,
+                playback_speed: 1.0,
+                caption,
+            }
+        }
         Some("sticker") => {
             let file_id = payload
                 .get("file_id")
@@ -1770,11 +1849,12 @@ fn message_content_preview(content: &MessageContent) -> String {
             title,
             performer,
             duration_secs,
+            caption,
             ..
-        } => {
+        } => caption.clone().unwrap_or_else(|| {
             let label = title.as_deref().or(performer.as_deref()).unwrap_or("Audio");
             format!("🎵 {label} ({duration_secs}s)")
-        }
+        }),
         MessageContent::Sticker { emoji, .. } => format!("{emoji} Sticker"),
         MessageContent::Animation { caption, .. } => {
             caption.clone().unwrap_or_else(|| "GIF".to_string())

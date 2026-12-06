@@ -884,6 +884,9 @@ impl ConversationStage {
             MessageContent::Document { file_name, caption, .. } => {
                 caption.clone().or_else(|| Some(file_name.clone()))
             }
+            MessageContent::Audio { title, caption, .. } => {
+                caption.clone().or_else(|| title.clone())
+            }
             MessageContent::Todo(todo) => Some(todo.title.clone()),
             MessageContent::WebPage { url, .. } => Some(url.clone()),
             MessageContent::Venue { title, address, .. } => {
@@ -1304,10 +1307,17 @@ impl ConversationStage {
                     MessageContent::Document { file_name, caption, .. } => {
                         caption.clone().or_else(|| Some(format!("📄 {}", file_name)))
                     }
-                    MessageContent::Audio { title, performer, .. } => Some(format!(
-                        "🎵 {}",
-                        title.as_deref().or(performer.as_deref()).unwrap_or("Audio")
-                    )),
+                    MessageContent::Audio {
+                        title,
+                        performer,
+                        caption,
+                        ..
+                    } => caption.clone().or_else(|| {
+                        Some(format!(
+                            "🎵 {}",
+                            title.as_deref().or(performer.as_deref()).unwrap_or("Audio")
+                        ))
+                    }),
                     MessageContent::Sticker { emoji, .. } => Some(format!("{} Sticker", emoji)),
                     MessageContent::Contact { first_name, .. } => Some(format!("👤 {}", first_name)),
                     MessageContent::LiveLocation { .. } => Some("📍 Live Location".to_string()),

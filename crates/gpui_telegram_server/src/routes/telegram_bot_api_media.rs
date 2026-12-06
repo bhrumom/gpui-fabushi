@@ -803,11 +803,15 @@ pub(crate) async fn handle_send_document(
         Ok(d) => d,
         Err(r) => return r,
     };
+    let caption = param_str(params, "caption")
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let content = MessageContent::Document {
         file_id: dto.media_id,
         file_name: dto.filename,
         mime_type: dto.mime_type,
         size_bytes: dto.size_bytes,
+        caption,
     };
     match persist_and_broadcast_bot_message(
         state, bot, cid, chat_val, content, params, None, None, None,
@@ -858,11 +862,15 @@ pub(crate) async fn handle_send_audio(
         .unwrap_or(0);
     let title = param_str(params, "title").map(String::from);
     let performer = param_str(params, "performer").map(String::from);
+    let caption = param_str(params, "caption")
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let content = MessageContent::Audio {
         file_id: dto.media_id,
         duration,
         title,
         performer,
+        caption,
     };
     match persist_and_broadcast_bot_message(
         state, bot, cid, chat_val, content, params, None, None, None,
@@ -1209,12 +1217,14 @@ pub(crate) async fn handle_send_media_group(
                     .get("performer")
                     .and_then(|v| v.as_str())
                     .map(String::from),
+                caption,
             },
             _ => MessageContent::Document {
                 file_id: dto.media_id,
                 file_name: dto.filename,
                 mime_type: dto.mime_type,
                 size_bytes: dto.size_bytes,
+                caption,
             },
         };
         match persist_and_broadcast_bot_message(
@@ -1992,6 +2002,8 @@ pub(crate) fn handle_copy_message(
         match &mut orig_item.content {
             MessageContent::Photo { caption, .. } => *caption = cap_opt,
             MessageContent::Video { caption, .. } => *caption = cap_opt,
+            MessageContent::Document { caption, .. } => *caption = cap_opt,
+            MessageContent::Audio { caption, .. } => *caption = cap_opt,
             MessageContent::Media(m) => m.caption = cap_opt,
             MessageContent::Animation(a) => a.caption = cap_opt,
             _ => {}
@@ -2093,11 +2105,11 @@ pub(crate) fn handle_edit_message_caption(
     match &mut item.content {
         MessageContent::Photo { caption, .. } => *caption = cap_opt,
         MessageContent::Video { caption, .. } => *caption = cap_opt,
+        MessageContent::Document { caption, .. } => *caption = cap_opt,
+        MessageContent::Audio { caption, .. } => *caption = cap_opt,
         MessageContent::Media(m) => m.caption = cap_opt,
         MessageContent::Animation(a) => a.caption = cap_opt,
-        MessageContent::Document { .. }
-        | MessageContent::Audio { .. }
-        | MessageContent::Voice(_) => {}
+        MessageContent::Voice(_) => {}
         _ => {
             return bot_err(
                 StatusCode::BAD_REQUEST,
@@ -2237,6 +2249,7 @@ pub(crate) async fn handle_edit_message_media(
                 .get("performer")
                 .and_then(|v| v.as_str())
                 .map(String::from),
+            caption,
         },
         "animation" => MessageContent::Animation(AnimationItem {
             file_id: dto.media_id,
@@ -2254,6 +2267,7 @@ pub(crate) async fn handle_edit_message_media(
             file_name: dto.filename,
             mime_type: dto.mime_type,
             size_bytes: dto.size_bytes,
+            caption,
         },
     };
 

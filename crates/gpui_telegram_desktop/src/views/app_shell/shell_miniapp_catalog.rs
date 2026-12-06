@@ -2768,6 +2768,7 @@ impl AppShell {
             comp.editor.attachments.clear();
             comp.submitted_attachment = None;
             comp.pending_attached_files = None;
+            comp.pending_attached_caption = None;
             comp.clear_bot_reply_keyboard();
             comp.set_send_as_options(Vec::new(), None);
             comp.is_compose_isolated = false;

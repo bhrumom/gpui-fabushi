@@ -4228,18 +4228,26 @@ impl AppShell {
         }
         if let Some((url, name)) = dl_req {
             if !self.try_handle_or_swallow_apple_deep_link(&url, false, cx) {
-                let origin_msg_id = self
-                    .stage
-                    .read(cx)
-                    .message_meta
-                    .iter()
-                    .find_map(|(mid, meta)| {
-                        meta.document
-                            .as_ref()
-                            .filter(|d| d.download_url == url)
-                            .map(|_| *mid)
-                    })
-                    .unwrap_or(0);
+                let origin_msg_id = {
+                    let st = self.stage.read(cx);
+                    st.message_meta
+                        .iter()
+                        .find_map(|(mid, meta)| {
+                            meta.document
+                                .as_ref()
+                                .filter(|d| d.download_url == url)
+                                .map(|_| *mid)
+                        })
+                        .or_else(|| {
+                            st.messages.iter().rev().find_map(|m| match &m.content {
+                                MessageContent::Document { file_id, .. } if *file_id == url => {
+                                    Some(m.id)
+                                }
+                                _ => None,
+                            })
+                        })
+                        .unwrap_or(0)
+                };
                 let origin = active_chat.map(|cid| (cid, origin_msg_id));
                 self.enqueue_file_download(url, name, origin, cx);
             }
@@ -5167,28 +5175,40 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.rtc_talk.audio_player.set_speed(speed);
+        let duration_hint_ms = self
+            .audio_player_bar
+            .read(cx)
+            .current_track()
+            .filter(|t| t.file_id == file_id && t.duration_ms > 0)
+            .map(|t| t.duration_ms);
         let local_path = crate::views::stage::rich_meta::lookup_local_media_path(&file_id)
             .or_else(|| self.client.local_media_path(&file_id));
         if let Some(path) = local_path {
-            if let Ok(bytes) = std::fs::read(&path) {
-                if self
+            let started = std::fs::read(&path)
+                .ok()
+                .is_some_and(|bytes| {
+                    self.rtc_talk
+                        .audio_player
+                        .play_wav_bytes(&file_id, &bytes)
+                        .is_ok()
+                })
+                || self
                     .rtc_talk
                     .audio_player
-                    .play_wav_bytes(&file_id, &bytes)
-                    .is_ok()
-                {
-                    if seek_ms > 0 {
-                        let _ = self.rtc_talk.audio_player.seek_ms(seek_ms);
-                    }
-                    let _ = self.rtc_talk.audio_player.set_speed_live(speed);
-                    let dur = self.rtc_talk.audio_player.duration_ms();
-                    self.audio_player_bar.update(cx, |bar, bcx| {
-                        bar.sync_progress(seek_ms, dur, true);
-                        bcx.notify();
-                    });
-                    self.start_audio_progress_ticker(cx);
-                    return;
+                    .play_file(&file_id, &path, duration_hint_ms)
+                    .is_ok();
+            if started {
+                if seek_ms > 0 {
+                    let _ = self.rtc_talk.audio_player.seek_ms(seek_ms);
                 }
+                let _ = self.rtc_talk.audio_player.set_speed_live(speed);
+                let dur = self.rtc_talk.audio_player.duration_ms();
+                self.audio_player_bar.update(cx, |bar, bcx| {
+                    bar.sync_progress(seek_ms, dur, true);
+                    bcx.notify();
+                });
+                self.start_audio_progress_ticker(cx);
+                return;
             }
         }
         let Some(fence) = self.capture_client_fence() else {
@@ -5209,19 +5229,51 @@ impl AppShell {
                 )
                 .await
             {
+                let ext = if bytes.starts_with(b"RIFF") && bytes.len() >= 12 && &bytes[8..12] == b"WAVE" {
+                    "wav"
+                } else if bytes.starts_with(b"OggS") {
+                    "ogg"
+                } else if bytes.starts_with(b"fLaC") {
+                    "flac"
+                } else if bytes.starts_with(b"ID3") || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0) {
+                    "mp3"
+                } else if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+                    "m4a"
+                } else {
+                    "wav"
+                };
                 let cache_dir = std::env::temp_dir().join("fabushi_media_cache");
                 let _ = std::fs::create_dir_all(&cache_dir);
                 let safe = sanitize_download_filename(&file_id);
-                let wav_path = cache_dir.join(format!("voice_{safe}.wav"));
-                if std::fs::write(&wav_path, &bytes).is_ok() {
-                    crate::views::stage::rich_meta::register_local_media_path(&file_id, wav_path);
+                let cached_path = cache_dir.join(format!("voice_{safe}.{ext}"));
+                let cached_ok = std::fs::write(&cached_path, &bytes).is_ok();
+                if cached_ok {
+                    crate::views::stage::rich_meta::register_local_media_path(
+                        &file_id,
+                        cached_path.clone(),
+                    );
                 }
                 let _ = weak.update(app, |s, cx| {
                     if !fence.is_valid(s) {
                         return;
                     }
                     s.rtc_talk.audio_player.set_speed(speed);
-                    match s.rtc_talk.audio_player.play_wav_bytes(&file_id, &bytes) {
+                    let play_res = s
+                        .rtc_talk
+                        .audio_player
+                        .play_wav_bytes(&file_id, &bytes)
+                        .or_else(|wav_err| {
+                            if cached_ok {
+                                s.rtc_talk.audio_player.play_file(
+                                    &file_id,
+                                    &cached_path,
+                                    duration_hint_ms,
+                                )
+                            } else {
+                                Err(wav_err)
+                            }
+                        });
+                    match play_res {
                         Ok(()) => {
                             if seek_ms > 0 {
                                 let _ = s.rtc_talk.audio_player.seek_ms(seek_ms);
@@ -5279,17 +5331,26 @@ impl AppShell {
                                     if let Some(m) =
                                         stage.messages.iter_mut().find(|m| m.id == msg_id)
                                     {
-                                        if let MessageContent::Voice {
-                                            ref mut playback_position_secs,
-                                            ref mut is_playing,
-                                            ref mut playback_speed,
-                                            ..
-                                        } = m.content
-                                        {
-                                            *playback_position_secs = (pos_ms as f32) / 1000.0;
-                                            *is_playing = playing;
-                                            *playback_speed = speed;
-                                            scx.notify();
+                                        match &mut m.content {
+                                            MessageContent::Voice {
+                                                playback_position_secs,
+                                                is_playing,
+                                                playback_speed,
+                                                ..
+                                            }
+                                            | MessageContent::Audio {
+                                                playback_position_secs,
+                                                is_playing,
+                                                playback_speed,
+                                                ..
+                                            } => {
+                                                *playback_position_secs =
+                                                    if ended { 0.0 } else { (pos_ms as f32) / 1000.0 };
+                                                *is_playing = playing;
+                                                *playback_speed = speed;
+                                                scx.notify();
+                                            }
+                                            _ => {}
                                         }
                                     }
                                 }
@@ -5308,6 +5369,35 @@ impl AppShell {
                                 let spd = shell.audio_player_bar.read(cx).speed;
                                 shell.overlays.active_voice_msg_id =
                                     Some((track.chat_id, track.msg_id));
+                                shell.stage.update(cx, |stage, scx| {
+                                    if stage.active_chat_id == Some(track.chat_id) {
+                                        for m in &mut stage.messages {
+                                            let is_next = m.id == track.msg_id;
+                                            match &mut m.content {
+                                                MessageContent::Voice {
+                                                    is_playing,
+                                                    playback_position_secs,
+                                                    playback_speed,
+                                                    ..
+                                                }
+                                                | MessageContent::Audio {
+                                                    is_playing,
+                                                    playback_position_secs,
+                                                    playback_speed,
+                                                    ..
+                                                } => {
+                                                    *is_playing = is_next;
+                                                    if is_next {
+                                                        *playback_position_secs = 0.0;
+                                                        *playback_speed = spd as f32;
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        scx.notify();
+                                    }
+                                });
                                 shell.play_voice_by_file_id(track.file_id, 0, spd, cx);
                                 return false;
                             }

@@ -184,6 +184,37 @@ impl VoiceGestureMachine {
         }
     }
 
+    /// Synchronizes live recording duration from wall-clock elapsed seconds and appends
+    /// a real-time microphone VU sample (0.0..=1.0) without accumulating timer drift.
+    pub fn sync_live_sample(&mut self, elapsed: f32, sample_amplitude: f32) {
+        let clamped_amp = sample_amplitude.clamp(0.0, 1.0);
+        let sample_5bit = (clamped_amp * 31.0).round().clamp(0.0, 31.0) as u8;
+        if self.waveform_samples.len() >= 240 {
+            let excess = self.waveform_samples.len() - 239;
+            self.waveform_samples.drain(..excess);
+        }
+        self.waveform_samples.push(sample_5bit);
+
+        match &mut self.state {
+            VoiceGestureState::Holding {
+                elapsed_secs,
+                amplitude,
+                ..
+            } => {
+                *elapsed_secs = elapsed.max(0.0);
+                *amplitude = clamped_amp;
+            }
+            VoiceGestureState::Locked {
+                elapsed_secs,
+                amplitude,
+            } => {
+                *elapsed_secs = elapsed.max(0.0);
+                *amplitude = clamped_amp;
+            }
+            _ => {}
+        }
+    }
+
     pub fn is_recording(&self) -> bool {
         matches!(
             self.state,

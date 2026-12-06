@@ -447,11 +447,16 @@ fn extract_stage_message_snippet(msg: &MessageItemModel) -> Option<String> {
             file_name, caption, ..
         } => Some(caption.clone().unwrap_or_else(|| format!("📄 {file_name}"))),
         MessageContent::Audio {
-            title, performer, ..
-        } => Some(format!(
-            "🎵 {}",
-            title.as_deref().or(performer.as_deref()).unwrap_or("Audio")
-        )),
+            title,
+            performer,
+            caption,
+            ..
+        } => Some(caption.clone().unwrap_or_else(|| {
+            format!(
+                "🎵 {}",
+                title.as_deref().or(performer.as_deref()).unwrap_or("Audio")
+            )
+        })),
         MessageContent::Sticker { emoji, .. } => Some(format!("{emoji} Sticker")),
         MessageContent::Animation { caption, .. } => {
             Some(caption.clone().unwrap_or_else(|| "GIF".to_string()))
@@ -2562,11 +2567,9 @@ impl AppShell {
                 MessageContent::Voice {
                     file_id: Some(v.file_id.clone()),
                     duration_secs: v.duration_seconds,
-                    waveform_5bit: if v.waveform.is_empty() {
-                        vec![6, 12, 18, 24, 16, 10]
-                    } else {
-                        v.waveform.clone()
-                    },
+                    waveform_5bit: crate::views::app_shell::shell_truth::decode_wire_voice_waveform_bars(
+                        &v.waveform,
+                    ),
                     playback_position_secs: 0.0,
                     is_playing: false,
                     playback_speed: 1.0,
@@ -2615,24 +2618,46 @@ impl AppShell {
                 file_name,
                 mime_type,
                 size_bytes,
-            } => (
-                MessageContent::Document {
-                    file_id: file_id.clone(),
-                    file_name: file_name.clone(),
-                    mime_type: mime_type.clone(),
-                    size_bytes: *size_bytes,
-                    caption: None,
-                },
-                format!("📄 {file_name}"),
-                format!("📄 {file_name}"),
-            ),
+                caption,
+            } => {
+                let clean_caption = caption
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let preview = match clean_caption.as_deref() {
+                    Some(cap) => format!("📄 {file_name} · {cap}"),
+                    None => format!("📄 {file_name}"),
+                };
+                (
+                    MessageContent::Document {
+                        file_id: file_id.clone(),
+                        file_name: file_name.clone(),
+                        mime_type: mime_type.clone(),
+                        size_bytes: *size_bytes,
+                        caption: clean_caption,
+                    },
+                    preview.clone(),
+                    preview,
+                )
+            }
             gpui_telegram_proto::message::MessageContent::Audio {
                 file_id,
                 duration,
                 title,
                 performer,
+                caption,
             } => {
+                let clean_caption = caption
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
                 let label = title.as_deref().or(performer.as_deref()).unwrap_or("Audio");
+                let preview = match clean_caption.as_deref() {
+                    Some(cap) => format!("🎵 {label} · {cap}"),
+                    None => format!("🎵 {label}"),
+                };
                 (
                     MessageContent::Audio {
                         file_id: file_id.clone(),
@@ -2644,9 +2669,10 @@ impl AppShell {
                         playback_position_secs: 0.0,
                         is_playing: false,
                         playback_speed: 1.0,
+                        caption: clean_caption,
                     },
-                    format!("🎵 {label}"),
-                    format!("🎵 {label}"),
+                    preview.clone(),
+                    preview,
                 )
             }
             gpui_telegram_proto::message::MessageContent::Sticker(s) => {

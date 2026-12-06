@@ -1,0 +1,40 @@
+{
+  "name": "@fabushi/app-sdk",
+  "version": "1.0.0",
+  "description": "Zero-dependency TypeScript SDK and CLI packager for Fabushi Installable Mini-Apps (.fapp, fabushi.app/v1, fabushi.host.v1).",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./manifest": "./src/manifest.ts",
+    "./bridge": "./src/bridge.ts",
+    "./ui-schema": "./src/ui_schema.ts",
+    "./packager": "./src/packager.ts"
+  },
+  "bin": {
+    "fabushi-app": "./bin/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.ts",
+    "cli": "node ./bin/cli.mjs"
+  },
+  "files": [
+    "src/",
+    "bin/",
+    "tsconfig.json",
+    "README.md"
+  ],
+  "keywords": [
+    "fabushi",
+    "miniapp",
+    "fapp",
+    "webmcp",
+    "local-first",
+    "sdk"
+  ]
+}

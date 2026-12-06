@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.5.0",
+    "date": "2026-12-06",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.5.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "正式推出 Fabushi 可安装离线小程序（`.fapp`）全栈生态：支持 Ed25519 签名验证、A/B 槽位原子升级与熔断回滚、最小权限差分审批（Permission Diff Gate）、本地离线 `fabushi-app://` 资源加载与 `fabushi.host.v1` JSON-RPC 宿主桥接，以及加密增量跨端状态同步。",
+            "桌面端应用商店、导航栏固定入口、会话上下文检查器面板、聊天消息卡片与 `/` 快捷命令全面接入已安装 `.fapp` 小程序，同时内置官方旗舰小程序「全球法布施 / 禅房」（`com.fabushi.global-dharma` v1.4.0，含离线 2D/3D 地球弘法、八大经典藏经阁、禅室共修与每日功德回向工作流）。",
+            "新增 `fabushi app` 统一 CLI 工具链（`init`/`pack`/`sign`/`verify`/`install`/`list`/`run`/`upgrade`/`rollback`/`uninstall`/`sync`/`publish`）、服务端 `/api/v1/fabushi/apps/*` 仓库与同步接口，以及官方 Rust SDK（`fabushi_app_sdk` v1.0.0）、零依赖 TypeScript SDK（`@fabushi/app-sdk` v1.0.0）与 iOS/Android 移动端 UniFFI 宿主包。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced the Fabushi Installable Offline Mini-App (`.fapp`) ecosystem: Ed25519 package signature verification, atomic A/B slot upgrades with crash circuit-breaker rollback, Permission Diff Gate capability approval, local-first `fabushi-app://` pinned-origin asset serving, `fabushi.host.v1` JSON-RPC host bridge, and encrypted delta cross-device sync.",
+            "Integrated installed `.fapp` mini-apps across Desktop App Store, NavRail pinned tabs, Context Inspector side panels, chat message cards, and `/` slash commands, shipping the flagship official `com.fabushi.global-dharma` v1.4.0 bundle (offline 2D/3D Dharma globe, 8-sutra library, Zen Room, and daily merit dedication workflow).",
+            "Added the unified `fabushi app` CLI lifecycle suite (`init`, `pack`, `sign`, `verify`, `install`, `list`, `run`, `upgrade`, `rollback`, `uninstall`, `sync`, `publish`), server `/api/v1/fabushi/apps/*` marketplace & sync routes, plus official Rust (`fabushi_app_sdk` v1.0.0), zero-dependency TypeScript (`@fabushi/app-sdk` v1.0.0), and iOS/Android UniFFI mobile host SDKs."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.4.10",
     "date": "2026-12-06",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.4.10",

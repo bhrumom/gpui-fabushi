@@ -384,6 +384,18 @@ pub struct ShellMiniAppState {
     pub pending_prestart_bot: Option<PrestartBotTarget>,
     pub bot_avatar_patch_gen: u64,
     pub in_flight_bot_avatar_patches: HashMap<u64, InFlightBotAvatarPatch>,
+    /// Single Desktop `.fapp` host wrapping `fabushi_harness::apps`.
+    pub fapp_host: Option<Arc<crate::components::bots::fapp_host::DesktopFappHost>>,
+    /// Latest projected contributions (NavRail, SlashCommands, ContextInspector, AI Tools).
+    pub fapp_contributions:
+        crate::components::bots::fapp_host::DesktopFappContributionsSnapshot,
+    /// Pending upgrade awaiting explicit Permission Diff Gate user confirmation.
+    pub pending_fapp_permission_diff:
+        Option<crate::components::bots::fapp_host::PendingPermissionDiffGate>,
+    /// Cached installed `.fapp` records for Catalog / Management UI rendering.
+    pub fapp_installed_records: Vec<fabushi_harness::apps::InstalledAppRecord>,
+    /// Optional status banner/toast emitted by `.fapp` install/rollback/quarantine operations.
+    pub fapp_status_notice: Option<String>,
 }
 
 impl ShellMiniAppState {

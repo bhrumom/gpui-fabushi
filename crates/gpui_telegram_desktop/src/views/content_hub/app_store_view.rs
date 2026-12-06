@@ -1038,6 +1038,159 @@ fn render_app_store_inner(
                         }),
                     ))
                 })
+                // Installed local `.fapp` management shelf (Launch Offline, A/B Rollback, Circuit Breaker Re-enable, Uninstall/Purge)
+                .when(
+                    !ws.installed_fapp_records.is_empty()
+                        && (active_tab == "installed" || active_tab == "today"),
+                    |inner| {
+                        let fapp_recs: Vec<_> = ws
+                            .installed_fapp_records
+                            .iter()
+                            .filter(|r| {
+                                q_lower.is_empty()
+                                    || r.name.to_lowercase().contains(&q_lower)
+                                    || r.app_id.to_lowercase().contains(&q_lower)
+                                    || r.slug.to_lowercase().contains(&q_lower)
+                            })
+                            .cloned()
+                            .collect();
+                        inner.when(!fapp_recs.is_empty(), |col| {
+                            col.child(apple_shelf_header(
+                                tr_str(
+                                    &lang,
+                                    "已安装离线应用 (.fapp)",
+                                    "Installed Offline Apps (.fapp)",
+                                ),
+                                Some(format!(
+                                    "{} {}",
+                                    fapp_recs.len(),
+                                    tr_str(&lang, "个应用", "apps")
+                                )),
+                                pal,
+                            ))
+                            .child(div().flex().flex_col().gap(px(8.0)).children(
+                                fapp_recs.iter().map(|rec| {
+                                    crate::components::bots::fapp_host_ui::render_installed_fapp_row(
+                                        rec,
+                                        pal,
+                                        &lang,
+                                        |_this, action, cx| {
+                                            cx.emit(ContentHubEvent::FappManage(action));
+                                        },
+                                        cx,
+                                    )
+                                }),
+                            ))
+                        })
+                    },
+                )
+                // Remote `/api/v1/fabushi/apps/catalog` installable `.fapp` shelf
+                .when(
+                    !ws.remote_fapp_catalog.is_empty() && active_tab != "installed",
+                    |inner| {
+                        let remote_items: Vec<_> = ws
+                            .remote_fapp_catalog
+                            .iter()
+                            .filter(|item| {
+                                q_lower.is_empty()
+                                    || item.name.to_lowercase().contains(&q_lower)
+                                    || item.id.to_lowercase().contains(&q_lower)
+                                    || item.description.to_lowercase().contains(&q_lower)
+                            })
+                            .cloned()
+                            .collect();
+                        inner.when(!remote_items.is_empty(), |col| {
+                            col.child(apple_shelf_header(
+                                tr_str(
+                                    &lang,
+                                    "可安装 Fabushi 应用包 (.fapp)",
+                                    "Installable Fabushi Apps (.fapp)",
+                                ),
+                                Some(format!(
+                                    "{} {}",
+                                    remote_items.len(),
+                                    tr_str(&lang, "个应用包", "packages")
+                                )),
+                                pal,
+                            ))
+                            .child(div().flex().flex_wrap().gap(px(12.0)).children(
+                                remote_items.iter().map(|item| {
+                                    let aid = item.id.clone();
+                                    let ver = item.version.clone();
+                                    let installed_ver = ws
+                                        .installed_fapp_records
+                                        .iter()
+                                        .find(|r| r.app_id == item.id)
+                                        .map(|r| r.version.clone());
+                                    let btn_label = match installed_ver.as_deref() {
+                                        Some(v) if v == ver => {
+                                            tr_str(&lang, "重装 / 校验", "Reinstall")
+                                        }
+                                        Some(_) => tr_str(&lang, "升级", "Upgrade"),
+                                        None => tr_str(&lang, "安装", "Install"),
+                                    };
+                                    apple_grouped_card(pal)
+                                        .w(px(292.0))
+                                        .max_w_full()
+                                        .p(px(12.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(ob.text_primary())
+                                                        .truncate()
+                                                        .child(format!(
+                                                            "{} v{}",
+                                                            item.name, item.version
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(ob.text_muted())
+                                                        .truncate()
+                                                        .child(item.description.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            openbot_primary_cta_btn(
+                                                SharedString::from(format!(
+                                                    "appstore-install-fapp-{}-{}",
+                                                    item.id, item.version
+                                                )),
+                                                btn_label,
+                                                pal,
+                                            )
+                                            .flex_shrink_0()
+                                            .px(px(11.0))
+                                            .py(px(5.0))
+                                            .text_size(px(11.5))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |_this, _, _, cx| {
+                                                    cx.emit(ContentHubEvent::InstallRemoteFapp {
+                                                        app_id: aid.clone(),
+                                                        version: ver.clone(),
+                                                    });
+                                                }),
+                                            ),
+                                        )
+                                }),
+                            ))
+                        })
+                    },
+                )
                 // Published Mini Apps shelf
                 .when(
                     !filtered_miniapps.is_empty() && active_tab != "installed",
@@ -1180,36 +1333,42 @@ fn render_app_store_inner(
                     },
                 )
                 // Empty state when truly empty
-                .when(tab_items.is_empty() && filtered_miniapps.is_empty(), |inner| {
-                    let cta = openbot_secondary_btn(
-                        "appstore-empty-refresh-btn",
-                        tr_str(&lang, "刷新小程序商店", "Refresh Mini Apps"),
-                        pal,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_this, _, _, cx| {
-                            cx.emit(ContentHubEvent::RefreshCatalog(
-                                ContentHubSection::AppStore,
-                            ));
-                        }),
-                    );
-                    inner.child(empty_state_card_shell(
-                        IconName::HubAppStore,
-                        if active_tab == "installed" {
-                            tr_str(&lang, "暂未获取任何小程序或作品", "No Installed Items Yet")
-                        } else {
-                            tr_str(&lang, "暂无上架小程序应用", "No Mini App Listings Yet")
-                        },
-                        tr_str(
-                            &lang,
-                            "在「消息」中直接与 @CreatorStudioBot 或 @BotFather 对话即可创作并上架小程序与应用。",
-                            "Chat with @CreatorStudioBot or @BotFather directly in Messages to create and publish Mini Apps.",
-                        ),
-                        cta,
-                        pal,
-                    ))
-                })
+                .when(
+                    tab_items.is_empty()
+                        && filtered_miniapps.is_empty()
+                        && ws.installed_fapp_records.is_empty()
+                        && ws.remote_fapp_catalog.is_empty(),
+                    |inner| {
+                        let cta = openbot_secondary_btn(
+                            "appstore-empty-refresh-btn",
+                            tr_str(&lang, "刷新小程序商店", "Refresh Mini Apps"),
+                            pal,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_this, _, _, cx| {
+                                cx.emit(ContentHubEvent::RefreshCatalog(
+                                    ContentHubSection::AppStore,
+                                ));
+                            }),
+                        );
+                        inner.child(empty_state_card_shell(
+                            IconName::HubAppStore,
+                            if active_tab == "installed" {
+                                tr_str(&lang, "暂未获取任何小程序或作品", "No Installed Items Yet")
+                            } else {
+                                tr_str(&lang, "暂无上架小程序应用", "No Mini App Listings Yet")
+                            },
+                            tr_str(
+                                &lang,
+                                "在「消息」中直接与 @CreatorStudioBot 或 @BotFather 对话即可创作并上架小程序与应用。",
+                                "Chat with @CreatorStudioBot or @BotFather directly in Messages to create and publish Mini Apps.",
+                            ),
+                            cta,
+                            pal,
+                        ))
+                    },
+                )
         });
 
     if embedded {
@@ -1297,8 +1456,8 @@ fn render_app_store_inner(
                 )
                 .children(APPSTORE_SUB_TABS.iter().map(|&(slug, zh, en)| {
                     let count = match slug {
-                        "installed" => Some(installed_items.len()),
-                        "today" => Some(all_items.len()),
+                        "installed" => Some(installed_items.len() + ws.installed_fapp_records.len()),
+                        "today" => Some(all_items.len() + ws.installed_fapp_records.len()),
                         _ => None,
                     };
                     openbot_marketplace_nav_item(

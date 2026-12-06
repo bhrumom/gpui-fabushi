@@ -1,0 +1,74 @@
+// UniFFI Interface Definition Language (UDL) contract for Fabushi Native Mobile Hosts
+//
+// Aligned 1:1 with `crates/fabushi_harness/src/apps/mobile_ffi.rs`:
+//   - `FabushiMobileAppCore`
+//   - `MobileAssetPayload`
+//   - `MobileCoreError`
+//
+// Compliance: Zero JIT execution; portable logic runs inside bounded Rust Core
+// interpreter/sandbox (App Store Guideline 3.3.2 compliant).
+
+namespace fabushi_app_core {};
+
+[Error]
+interface MobileCoreError {
+  InvalidArgument(string message);
+  PermissionDiffRequired(string diff_json);
+  AppNotFound(string message);
+  AppQuarantined(string message);
+  IntegrityFailed(string message);
+  StorageError(string message);
+  RuntimeError(string message);
+};
+
+dictionary MobileAssetPayload {
+  bytes bytes;
+  string mime_type;
+  string csp_header;
+  string sha256;
+};
+
+interface FabushiMobileAppCore {
+  [Throws=MobileCoreError]
+  constructor(string data_dir, string platform);
+
+  [Throws=MobileCoreError]
+  void add_trusted_public_key(string key_id, string public_key_hex);
+
+  void set_allow_local_dev(boolean allow);
+
+  void set_offline_mode(boolean offline);
+
+  [Throws=MobileCoreError]
+  string inspect_package(bytes fapp_bytes);
+
+  [Throws=MobileCoreError]
+  string install_package(bytes fapp_bytes, boolean approved_diff);
+
+  [Throws=MobileCoreError]
+  string rollback_app(string app_id);
+
+  [Throws=MobileCoreError]
+  boolean uninstall_app(string app_id, boolean purge_data);
+
+  [Throws=MobileCoreError]
+  string list_installed_apps();
+
+  [Throws=MobileCoreError]
+  MobileAssetPayload resolve_asset(string app_id, string rel_path);
+
+  [Throws=MobileCoreError]
+  string dispatch_bridge_rpc(string app_id, string request_json);
+
+  [Throws=MobileCoreError]
+  string get_declarative_ui(string app_id);
+
+  [Throws=MobileCoreError]
+  string export_sync_deltas(string app_id, u64 since_rev);
+
+  [Throws=MobileCoreError]
+  string merge_sync_deltas(string app_id, string batch_json);
+
+  [Throws=MobileCoreError]
+  string record_app_crash(string app_id, string reason);
+};

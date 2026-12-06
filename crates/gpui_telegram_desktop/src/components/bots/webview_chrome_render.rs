@@ -431,6 +431,21 @@ impl Render for BotAttachWebView {
                                 )
                                 .child(tg_icon(IconName::Verified, 12.5, pal.accent))
                             })
+                            .when(self.fapp_offline_mode, |row| {
+                                row.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(999.0))
+                                        .bg(rgb(pal.composer_bg))
+                                        .border_1()
+                                        .border_color(rgb(0x22C55E))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0x22C55E))
+                                        .child(tr_str(lang, "离线 .fapp", "Offline .fapp")),
+                                )
+                            })
                             .when(is_embedded, |row| {
                                 row.child(
                                     div()

@@ -151,11 +151,21 @@ impl CanonicalComposer {
                     .unwrap_or((q.as_str(), None));
                 self.bot_ac_pinned_by_button = false;
                 self.hermes_ac_pinned_by_button = false;
-                if !self.bot_slash_commands.is_empty() {
+                if !self.bot_slash_commands.is_empty()
+                    || (!self.hermes_slash_enabled && !self.fapp_slash_commands.is_empty())
+                {
                     let mut prefix = Vec::new();
                     let mut substr = Vec::new();
-                    for cmd in &self.bot_slash_commands {
+                    let mut seen_cmds = std::collections::HashSet::new();
+                    for cmd in self
+                        .bot_slash_commands
+                        .iter()
+                        .chain(self.fapp_slash_commands.iter())
+                    {
                         let clean = cmd.command.trim().trim_start_matches('/').to_ascii_lowercase();
+                        if !seen_cmds.insert(clean.clone()) {
+                            continue;
+                        }
                         let bot_uname = cmd
                             .bot_username
                             .trim()
@@ -198,6 +208,29 @@ impl CanonicalComposer {
                             || cmd.category.to_ascii_lowercase().contains(&q)
                         {
                             substr.push(cmd.clone());
+                        }
+                    }
+                    for fapp_cmd in &self.fapp_slash_commands {
+                        let clean = fapp_cmd
+                            .command
+                            .trim()
+                            .trim_start_matches('/')
+                            .to_ascii_lowercase();
+                        let opt = crate::views::canonical_composer::HermesSlashOption {
+                            name: clean.clone(),
+                            slash_name: format!("/{clean}"),
+                            aliases: Vec::new(),
+                            syntax: format!("/{clean}"),
+                            category: "app".to_string(),
+                            description: fapp_cmd.description.clone(),
+                            accepts_args: true,
+                        };
+                        if q.is_empty() || clean.starts_with(&q) {
+                            exact.push(opt);
+                        } else if clean.contains(&q)
+                            || fapp_cmd.description.to_ascii_lowercase().contains(&q)
+                        {
+                            substr.push(opt);
                         }
                     }
                     exact.extend(alias);

@@ -775,24 +775,38 @@ impl AppShell {
 
     fn observe_nav_rail_entity(&self, cx: &mut Context<Self>) {
         cx.observe(&self.nav_rail, |shell, rail, cx| {
-            let (mut dest, logout_req, trigger, menu_req, archive_req, theme_req, folder_req) =
-                rail.update(cx, |r, _| {
-                    let f = r.selected_folder_requested.take().and_then(|fid| {
-                        r.custom_folders
-                            .iter()
-                            .find(|i| i.folder_id == fid)
-                            .map(|i| i.title.clone())
-                    });
-                    (
-                        r.active_destination,
-                        r.logout_requested,
-                        r.trigger_counter,
-                        std::mem::take(&mut r.menu_open_requested),
-                        std::mem::take(&mut r.archive_open_requested),
-                        std::mem::take(&mut r.theme_toggle_requested),
-                        f,
-                    )
+            let (
+                mut dest,
+                logout_req,
+                trigger,
+                menu_req,
+                archive_req,
+                theme_req,
+                folder_req,
+                fapp_launch_req,
+            ) = rail.update(cx, |r, _| {
+                let f = r.selected_folder_requested.take().and_then(|fid| {
+                    r.custom_folders
+                        .iter()
+                        .find(|i| i.folder_id == fid)
+                        .map(|i| i.title.clone())
                 });
+                (
+                    r.active_destination,
+                    r.logout_requested,
+                    r.trigger_counter,
+                    std::mem::take(&mut r.menu_open_requested),
+                    std::mem::take(&mut r.archive_open_requested),
+                    std::mem::take(&mut r.theme_toggle_requested),
+                    f,
+                    r.take_pending_fapp_launch_id(),
+                )
+            });
+            if let Some(app_id) = fapp_launch_req {
+                shell.last_handled_nav_trigger = trigger;
+                let _ = shell.launch_installed_fapp_offline(&app_id, cx);
+                return;
+            }
             if menu_req {
                 shell.toggle_account_popover(cx);
                 if shell.sidebar.read(cx).is_account_popover_open
@@ -2042,23 +2056,44 @@ impl AppShell {
             u64,
         )> = None;
         cx.observe(&self.inspector, move |shell, insp, cx| {
-            let (is_open, cur_bot_focus, media_open, action, leave_chat) =
-                insp.update(cx, |i, _| {
-                    let focus = i.is_bot_input_active().then_some((
-                        i.active_tab,
-                        i.subpage,
-                        i.bot_config_focus,
-                        i.is_add_member_search_active(),
-                        i.profile.bot_id,
-                    ));
-                    (
-                        i.is_open && !i.floating_card_mode,
-                        focus,
-                        i.pending_media_open.take(),
-                        i.take_action(),
-                        i.take_pending_leave_chat(),
-                    )
-                });
+            let (
+                is_open,
+                cur_bot_focus,
+                media_open,
+                action,
+                leave_chat,
+                fapp_open_id,
+                fapp_widget_action,
+            ) = insp.update(cx, |i, _| {
+                let focus = i.is_bot_input_active().then_some((
+                    i.active_tab,
+                    i.subpage,
+                    i.bot_config_focus,
+                    i.is_add_member_search_active(),
+                    i.profile.bot_id,
+                ));
+                (
+                    i.is_open && !i.floating_card_mode,
+                    focus,
+                    i.pending_media_open.take(),
+                    i.take_action(),
+                    i.take_pending_leave_chat(),
+                    i.take_pending_fapp_open_app_id(),
+                    i.take_pending_fapp_widget_action(),
+                )
+            });
+            if let Some(app_id) = fapp_open_id {
+                let _ = shell.launch_installed_fapp_offline(&app_id, cx);
+            }
+            if let Some((app_id, action_id)) = fapp_widget_action {
+                shell.handle_fapp_manage_action(
+                    crate::components::bots::fapp_host_ui::FappManageAction::TriggerInspectorAction {
+                        app_id,
+                        action_id,
+                    },
+                    cx,
+                );
+            }
             let chats_unoccluded = shell.is_chats_inline_unoccluded(cx);
             let prev_bot_active = prev_bot_focus.is_some();
             let cur_bot_active = cur_bot_focus.is_some();

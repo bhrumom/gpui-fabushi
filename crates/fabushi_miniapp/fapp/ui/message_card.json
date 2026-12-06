@@ -1,0 +1,64 @@
+{
+  "title": "🪷 全球法布施功德回向卡",
+  "subtitle": "愿以此功德，普及于一切，我等与众生，皆共成佛道",
+  "theme": {
+    "bg_color": "#0B0E14",
+    "secondary_bg_color": "#1B263B",
+    "text_color": "#E8EAF6",
+    "hint_color": "#9FA8DA",
+    "button_color": "#D4AF37",
+    "button_text_color": "#0B0E14"
+  },
+  "widgets": [
+    {
+      "id": "card_badge",
+      "kind": "Badge",
+      "label": "实时回向",
+      "value": "com.fabushi.global-dharma",
+      "variant": "gold"
+    },
+    {
+      "id": "metric_sutra",
+      "kind": "MetricCard",
+      "label": "本次法布施经典",
+      "value": "《心经》",
+      "subtitle": "目标节点：全球 249+ 国家与地区 (ALL)"
+    },
+    {
+      "id": "metric_coverage",
+      "kind": "MetricCard",
+      "label": "已触达节点",
+      "value": "0 国 · 0 B",
+      "subtitle": "离线本地计数，联网自动同步"
+    },
+    {
+      "id": "dedication_verse",
+      "kind": "Text",
+      "label": "回向偈",
+      "value": "愿以此功德，庄严佛净土，上报四重恩，下济三途苦。",
+      "variant": "callout"
+    },
+    {
+      "id": "rejoice_btn",
+      "kind": "Button",
+      "label": "随喜赞叹 +1",
+      "action_id": "rejoice_merit",
+      "variant": "primary"
+    }
+  ],
+  "main_button": {
+    "text": "打开全球法布施 / 禅房",
+    "color": "#D4AF37",
+    "text_color": "#0B0E14",
+    "is_visible": true,
+    "is_active": true,
+    "is_progress_visible": false,
+    "action_id": "open_app",
+    "sends_data": false
+  },
+  "back_button_visible": false,
+  "settings_button_visible": false,
+  "copilot_suggestions": [
+    "随喜本次法布施并再回向一遍《金刚经》"
+  ]
+}

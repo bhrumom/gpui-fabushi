@@ -6,9 +6,16 @@
 
 pub mod achievements;
 pub mod countries;
+pub mod flagship_fapp;
 pub mod scene_math;
 pub mod state;
 pub mod sutras;
+
+#[cfg(feature = "fapp")]
+pub use flagship_fapp::{
+    build_flagship_fapp_bytes, build_flagship_fapp_bytes_signed,
+    build_flagship_fapp_bytes_unsigned, flagship_builtin_public_key_hex,
+};
 
 #[cfg(feature = "server")]
 pub mod storage;

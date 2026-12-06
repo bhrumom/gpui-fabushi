@@ -23,6 +23,7 @@ bot-browser = { workspace = true }
 browser-policy = { workspace = true }
 zeroize = { workspace = true }
 opencode_core = { path = "../opencode_core" }
+fabushi_miniapp = { workspace = true }
 fabushi_subscription = { workspace = true }
 gpui_telegram_webrtc = { workspace = true }
 gpui = { workspace = true }

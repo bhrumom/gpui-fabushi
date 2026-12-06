@@ -1,3 +1,5 @@
+pub mod app_commands;
+pub mod app_parser;
 pub mod approval;
 pub mod cli_parser;
 pub mod envelope;

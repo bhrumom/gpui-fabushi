@@ -70,3 +70,7 @@ pub use marketplace::*;
 
 pub mod billing;
 pub use billing::*;
+
+pub mod miniapp_package_contracts;
+pub use miniapp_package_contracts::*;
+

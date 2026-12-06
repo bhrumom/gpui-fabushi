@@ -1413,7 +1413,7 @@ mod tests {
         t
     }
 
-    #[test]
+    #[std::prelude::v1::test]
     fn floating_windows_are_strictly_isolated_per_chat_until_moved() {
         let mut state = ShellFloatingTabsState::new();
         let w1 = state.add_window(
@@ -1445,7 +1445,7 @@ mod tests {
         assert_eq!(state.floating_count_by_chat().get(&202), Some(&2));
     }
 
-    #[test]
+    #[std::prelude::v1::test]
     fn detached_and_visible_browser_tabs_respect_chat_and_collapsed_state() {
         let mut state = ShellFloatingTabsState::new();
         let w = state.add_window(
@@ -1466,7 +1466,7 @@ mod tests {
         assert!(state.detached_browser_tab_ids().contains("tab-42"));
     }
 
-    #[test]
+    #[std::prelude::v1::test]
     fn fence_chat_floating_tabs_context_wraps_with_nonce_and_strips_empty() {
         assert!(fence_chat_floating_tabs_context(10, "   ").is_none());
         let fenced = fence_chat_floating_tabs_context(42, "Title: Demo\nURL: https://example.com")
@@ -1481,7 +1481,7 @@ mod tests {
         assert_ne!(fenced, fenced2, "each fence must use a fresh random nonce");
     }
 
-    #[test]
+    #[std::prelude::v1::test]
     fn miniapps_side_panel_pane_is_registered_and_localized() {
         assert!(SidePanelPaneKind::ALL.contains(&SidePanelPaneKind::MiniApps));
         assert_eq!(SidePanelPaneKind::MiniApps.as_str(), "miniapps");
@@ -1498,7 +1498,7 @@ mod tests {
         assert_eq!(en, "Mini Apps");
     }
 
-    #[test]
+    #[std::prelude::v1::test]
     fn floating_window_z_order_reposition_resize_and_dock_round_trip() {
         let mut state = ShellFloatingTabsState::new();
         let w1 = state.add_window(
@@ -1539,7 +1539,7 @@ mod tests {
         assert_eq!(state.windows_for_chat(77).len(), 1);
     }
 
-    #[test]
+    #[std::prelude::v1::test]
     fn miniapp_webview_extracts_bot_context_and_page_text_snapshot() {
         let mut wv = BotAttachWebView::new();
         wv.presentation_mode = MiniAppPresentationMode::FloatingWindow;

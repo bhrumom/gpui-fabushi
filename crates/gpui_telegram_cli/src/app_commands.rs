@@ -1,0 +1,713 @@
+#![forbid(unsafe_code)]
+
+//! Installable Mini-App (`.fapp`) CLI command execution (`fabushi app <subcommand>`),
+//! powered by `fabushi_harness::apps` and `fabushi_miniapp`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+
+use fabushi_harness::apps::manifest::FabushiAppManifestV1;
+use fabushi_harness::apps::{
+    AppAuthorSpec, AppCapabilitiesSpec, AppContributions, AppEntrypointsSpec, AppNetworkPolicy,
+    AppPlatform, AppTrustTier, FABUSHI_APP_SCHEMA_V1, FABUSHI_HOST_API_VERSION,
+    FabushiAppInstaller, FappPackageBuilder, FappVerificationPolicy, INTEGRITY_PATH,
+    InstallOptions, InstallerError, MANIFEST_PATH, MAX_FAPP_COMPRESSED_BYTES, MAX_FAPP_FILES,
+    MAX_FAPP_SINGLE_FILE_BYTES, MAX_FAPP_UNCOMPRESSED_BYTES, PackageError, SIGNATURE_PATH,
+    SlashCommandContribution, generate_ed25519_keypair, inspect_and_verify_fapp, sha256_hex,
+    signing_key_from_hex, validate_manifest, validate_safe_archive_rel_path,
+    verify_bytes_sha256_ct, verifying_key_from_hex,
+};
+use fabushi_miniapp::flagship_fapp::{
+    FLAGSHIP_APP_ID, FLAGSHIP_APP_VERSION, FLAGSHIP_BUILTIN_KEY_ID, FLAGSHIP_DEFAULT_SIGNED_AT,
+    build_flagship_fapp_bytes, build_flagship_fapp_bytes_signed, build_flagship_fapp_bytes_unsigned,
+    flagship_builtin_public_key_hex,
+};
+use serde_json::{Value, json};
+use zip::ZipArchive;
+
+pub use crate::app_parser::{FappCliOp, parse_app_command};
+use crate::cli_parser::{GlobalOptions, OutputFormat};
+use crate::envelope::{CliOutcome, format_json, ok_envelope};
+use crate::error::CliError;
+
+fn map_pkg_err(e: PackageError) -> CliError {
+    CliError::Validation(e.to_string())
+}
+
+fn map_inst_err(e: InstallerError) -> CliError {
+    match e {
+        InstallerError::PermissionDiffApprovalRequired { .. } => CliError::Forbidden(e.to_string()),
+        InstallerError::Package(p) => CliError::Validation(p.to_string()),
+        InstallerError::Manifest(m) => CliError::Validation(m.to_string()),
+        other => CliError::Execution(other.to_string()),
+    }
+}
+
+fn open_installer(apps_dir: Option<&str>) -> Result<FabushiAppInstaller, CliError> {
+    match apps_dir {
+        Some(dir) => FabushiAppInstaller::open(PathBuf::from(dir)).map_err(map_inst_err),
+        None => FabushiAppInstaller::open_default().map_err(map_inst_err),
+    }
+}
+
+fn load_signing_key_hex(raw_or_path: &str) -> Result<String, CliError> {
+    let p = Path::new(raw_or_path);
+    if p.is_file() {
+        fs::read_to_string(p)
+            .map(|s| s.trim().to_string())
+            .map_err(|e| CliError::Execution(format!("read signing key {}: {e}", p.display())))
+    } else {
+        Ok(raw_or_path.trim().to_string())
+    }
+}
+
+fn build_verification_policy(
+    public_key: Option<&str>,
+    key_id: Option<&str>,
+    allow_local_dev: bool,
+    allow_community: bool,
+) -> Result<FappVerificationPolicy, CliError> {
+    let mut policy = FappVerificationPolicy::default()
+        .allow_local_dev(allow_local_dev)
+        .allow_self_signed_community(allow_community);
+
+    // Trust built-in official flagship key so `pack-flagship` artifacts verify out of the box.
+    let flagship_vk =
+        verifying_key_from_hex(&flagship_builtin_public_key_hex()).map_err(map_pkg_err)?;
+    policy = policy.with_trusted_key(FLAGSHIP_BUILTIN_KEY_ID, flagship_vk);
+
+    if let Some(pk_hex) = public_key {
+        let vk = verifying_key_from_hex(pk_hex).map_err(map_pkg_err)?;
+        let kid = key_id.unwrap_or("custom-publisher-v1");
+        policy = policy.with_trusted_key(kid, vk);
+    }
+    Ok(policy)
+}
+
+fn parse_trust_tier(raw: &str) -> Result<AppTrustTier, CliError> {
+    match raw.trim() {
+        "official" => Ok(AppTrustTier::Official),
+        "verified" => Ok(AppTrustTier::Verified),
+        "community" => Ok(AppTrustTier::Community),
+        "localDev" | "local_dev" | "local-dev" => Ok(AppTrustTier::LocalDev),
+        other => Err(CliError::Validation(format!(
+            "Invalid trust tier '{other}' (expected: localDev|community|verified|official)"
+        ))),
+    }
+}
+
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Reads an unsigned or previously signed `.fapp` archive for signing, verifying ZIP bounds,
+/// symlink/zip-slip rules, `manifest.json`, and constant-time `integrity.sha256` against
+/// every archive file (signature checks are deferred to strict post-sign verification).
+fn read_and_check_archive_for_signing(
+    raw_bytes: &[u8],
+) -> Result<(FabushiAppManifestV1, BTreeMap<String, Vec<u8>>), CliError> {
+    if raw_bytes.len() > MAX_FAPP_COMPRESSED_BYTES {
+        return Err(CliError::Validation(format!(
+            "archive exceeds maximum compressed size ({} > {MAX_FAPP_COMPRESSED_BYTES})",
+            raw_bytes.len()
+        )));
+    }
+    let mut archive = ZipArchive::new(Cursor::new(raw_bytes))
+        .map_err(|e| CliError::Validation(format!("invalid .fapp ZIP archive: {e}")))?;
+    if archive.len() > MAX_FAPP_FILES {
+        return Err(CliError::Validation(format!(
+            "archive exceeds maximum file count ({} > {MAX_FAPP_FILES})",
+            archive.len()
+        )));
+    }
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut total_uncompressed = 0usize;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| CliError::Validation(format!("zip entry #{i}: {e}")))?;
+        let raw_name = entry
+            .name()
+            .map_err(|e| CliError::Validation(format!("zip entry #{i} invalid name: {e}")))?
+            .into_owned();
+        if let Some(mode) = entry.unix_mode() {
+            if (mode & 0o170000) == 0o120000 {
+                return Err(CliError::Validation(format!(
+                    "symlink entry rejected in archive: {raw_name}"
+                )));
+            }
+        }
+        if entry.enclosed_name().is_none() {
+            return Err(CliError::Validation(format!(
+                "zip-slip path rejected in archive: {raw_name}"
+            )));
+        }
+        if entry.is_dir() {
+            continue;
+        }
+        let clean = validate_safe_archive_rel_path(&raw_name)
+            .map_err(|r| CliError::Validation(format!("unsafe archive path '{raw_name}': {r}")))?;
+        if files.contains_key(&clean) {
+            return Err(CliError::Validation(format!(
+                "duplicate archive entry '{clean}'"
+            )));
+        }
+        let mut buf = Vec::new();
+        entry
+            .by_ref()
+            .take((MAX_FAPP_SINGLE_FILE_BYTES as u64) + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| CliError::Validation(format!("read archive entry '{clean}': {e}")))?;
+        if buf.len() > MAX_FAPP_SINGLE_FILE_BYTES {
+            return Err(CliError::Validation(format!(
+                "entry '{clean}' exceeds single-file uncompressed limit"
+            )));
+        }
+        total_uncompressed = total_uncompressed.saturating_add(buf.len());
+        if total_uncompressed > MAX_FAPP_UNCOMPRESSED_BYTES {
+            return Err(CliError::Validation(
+                "archive exceeds total uncompressed size limit".to_string(),
+            ));
+        }
+        files.insert(clean, buf);
+    }
+
+    let manifest_bytes = files
+        .get(MANIFEST_PATH)
+        .ok_or_else(|| CliError::Validation("missing manifest.json in package".into()))?;
+    let manifest: FabushiAppManifestV1 = serde_json::from_slice(manifest_bytes)
+        .map_err(|e| CliError::Validation(format!("invalid manifest.json: {e}")))?;
+    validate_manifest(&manifest).map_err(|e| CliError::Validation(e.to_string()))?;
+
+    let integrity_bytes = files
+        .get(INTEGRITY_PATH)
+        .ok_or_else(|| CliError::Validation("missing integrity.sha256 in package".into()))?;
+    let integrity_raw = std::str::from_utf8(integrity_bytes)
+        .map_err(|_| CliError::Validation("integrity.sha256 must be valid UTF-8".into()))?;
+    let mut declared: BTreeMap<String, String> = BTreeMap::new();
+    for line in integrity_raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (digest, path) = line
+            .split_once("  ")
+            .ok_or_else(|| CliError::Validation("malformed line in integrity.sha256".into()))?;
+        let clean = validate_safe_archive_rel_path(path)
+            .map_err(|r| CliError::Validation(format!("invalid integrity path '{path}': {r}")))?;
+        if clean == INTEGRITY_PATH || clean == SIGNATURE_PATH || declared.insert(clean, digest.to_string()).is_some() {
+            return Err(CliError::Validation(
+                "invalid or duplicate entry in integrity.sha256".into(),
+            ));
+        }
+    }
+    for (path, data) in &files {
+        if path == INTEGRITY_PATH || path == SIGNATURE_PATH {
+            continue;
+        }
+        let Some(expected) = declared.get(path) else {
+            return Err(CliError::Validation(format!(
+                "archive file '{path}' missing from integrity.sha256"
+            )));
+        };
+        if !verify_bytes_sha256_ct(data, expected) {
+            return Err(CliError::Validation(format!(
+                "integrity.sha256 mismatch for '{path}' (tampered input package)"
+            )));
+        }
+    }
+    for path in declared.keys() {
+        if !files.contains_key(path) {
+            return Err(CliError::Validation(format!(
+                "integrity.sha256 references missing file '{path}'"
+            )));
+        }
+    }
+    Ok((manifest, files))
+}
+
+fn render(opts: &GlobalOptions, data: Value) -> Result<CliOutcome, CliError> {
+    if opts.output_format == Some(OutputFormat::Text) {
+        Ok(CliOutcome::ok(
+            serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string()),
+        ))
+    } else {
+        Ok(CliOutcome::ok(format_json(
+            &ok_envelope(data),
+            opts.pretty,
+        )?))
+    }
+}
+
+pub fn execute_fapp_op(opts: &GlobalOptions, op: FappCliOp) -> Result<CliOutcome, CliError> {
+    match op {
+        FappCliOp::Init {
+            dir,
+            app_id,
+            slug,
+            name,
+            version,
+            trust_tier,
+        } => {
+            let root = PathBuf::from(&dir);
+            let folder_slug = root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("my-app")
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>()
+                .trim_matches('-')
+                .to_string();
+            let slug = slug.unwrap_or_else(|| {
+                if folder_slug.is_empty() {
+                    "my-app".to_string()
+                } else {
+                    folder_slug
+                }
+            });
+            let id = app_id.unwrap_or_else(|| format!("com.example.{slug}"));
+            let display_name = name.unwrap_or_else(|| slug.clone());
+            let tier = parse_trust_tier(&trust_tier)?;
+
+            let manifest = FabushiAppManifestV1 {
+                schema: FABUSHI_APP_SCHEMA_V1.to_string(),
+                id: id.clone(),
+                slug: slug.clone(),
+                name: display_name.clone(),
+                version: version.clone(),
+                description: format!("{display_name} — Fabushi installable Mini-App"),
+                author: AppAuthorSpec {
+                    name: "Fabushi Developer".to_string(),
+                    url: None,
+                    public_key_id: None,
+                },
+                license: Some("Apache-2.0".to_string()),
+                icon: None,
+                icon_emoji: Some("✨".to_string()),
+                category: "utilities".to_string(),
+                trust_tier: tier,
+                min_host_api: FABUSHI_HOST_API_VERSION.to_string(),
+                target_host_api: FABUSHI_HOST_API_VERSION.to_string(),
+                platforms: vec![
+                    AppPlatform::Desktop,
+                    AppPlatform::Ios,
+                    AppPlatform::Android,
+                    AppPlatform::Web,
+                    AppPlatform::Extension,
+                ],
+                i18n: Default::default(),
+                entry: AppEntrypointsSpec {
+                    logic_wasm: None,
+                    ui_schema: Some("ui/schema.json".to_string()),
+                    web_dir: Some("ui/web".to_string()),
+                    web_index: Some("ui/web/index.html".to_string()),
+                    fallback_web_url: None,
+                },
+                capabilities: AppCapabilitiesSpec {
+                    required: vec![
+                        "identity.read".into(),
+                        "storage.local".into(),
+                        "ui.toast".into(),
+                    ],
+                    optional: vec!["storage.sync".into()],
+                },
+                network: AppNetworkPolicy::default(),
+                contributions: AppContributions {
+                    slash_commands: vec![SlashCommandContribution {
+                        command: format!("/{slug}"),
+                        description: format!("Open {display_name}"),
+                        args_hint: None,
+                        handler: format!("slash:{slug}"),
+                    }],
+                    ..AppContributions::default()
+                },
+                compat: None,
+            };
+            validate_manifest(&manifest).map_err(|e| CliError::Validation(e.to_string()))?;
+
+            fs::create_dir_all(root.join("ui/web"))
+                .and_then(|_| fs::create_dir_all(root.join("skills")))
+                .map_err(|e| CliError::Execution(format!("create scaffold dirs: {e}")))?;
+            let manifest_json = serde_json::to_string_pretty(&manifest)
+                .map_err(|e| CliError::Execution(e.to_string()))?;
+            fs::write(root.join("manifest.json"), format!("{manifest_json}\n"))
+                .map_err(|e| CliError::Execution(e.to_string()))?;
+            let ui_schema = json!({
+                "title": display_name,
+                "subtitle": format!("{id} · v{version}"),
+                "widgets": [{ "id": "welcome", "kind": "Text", "label": "Status", "value": "Offline-ready Fabushi Mini-App" }]
+            });
+            fs::write(
+                root.join("ui/schema.json"),
+                format!("{}\n", serde_json::to_string_pretty(&ui_schema).unwrap()),
+            )
+            .map_err(|e| CliError::Execution(e.to_string()))?;
+            let escaped_title = escape_html(&display_name);
+            let index_html = format!(
+                "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{escaped_title}</title></head><body><h1>{escaped_title}</h1></body></html>\n"
+            );
+            fs::write(root.join("ui/web/index.html"), index_html)
+                .map_err(|e| CliError::Execution(e.to_string()))?;
+            let skill_md =
+                format!("# {display_name}\n\nStarter Fabushi Mini-App skill for `{id}`.\n");
+            fs::write(root.join("skills/SKILL.md"), skill_md)
+                .map_err(|e| CliError::Execution(e.to_string()))?;
+
+            render(
+                opts,
+                json!({
+                    "initialized": true,
+                    "dir": root.display().to_string(),
+                    "appId": id,
+                    "slug": slug,
+                    "version": version,
+                    "trustTier": trust_tier
+                }),
+            )
+        }
+        FappCliOp::Pack {
+            dir,
+            out,
+            key,
+            key_id,
+        } => {
+            let root = PathBuf::from(&dir);
+            let manifest_raw = fs::read_to_string(root.join("manifest.json")).map_err(|e| {
+                CliError::Validation(format!("read {}/manifest.json: {e}", root.display()))
+            })?;
+            let manifest: FabushiAppManifestV1 = serde_json::from_str(&manifest_raw)
+                .map_err(|e| CliError::Validation(format!("invalid manifest.json: {e}")))?;
+            let mut builder = FappPackageBuilder::new(manifest.clone()).map_err(map_pkg_err)?;
+            builder.add_directory(&root).map_err(map_pkg_err)?;
+
+            let (bytes, signed_key_id, pub_hex) = if let Some(raw_key) = key {
+                let hex_key = load_signing_key_hex(&raw_key)?;
+                let sk = signing_key_from_hex(&hex_key).map_err(map_pkg_err)?;
+                let kid = key_id.unwrap_or_else(|| "publisher-v1".to_string());
+                let pub_key = hex::encode(sk.verifying_key().to_bytes());
+                let b = builder.build_signed(&sk, &kid).map_err(map_pkg_err)?;
+                (b, Some(kid), Some(pub_key))
+            } else {
+                (builder.build_unsigned().map_err(map_pkg_err)?, None, None)
+            };
+
+            let out_path = out.map(PathBuf::from).unwrap_or_else(|| {
+                root.join(format!("{}-{}.fapp", manifest.slug, manifest.version))
+            });
+            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent).map_err(|e| CliError::Execution(e.to_string()))?;
+            }
+            fs::write(&out_path, &bytes).map_err(|e| CliError::Execution(e.to_string()))?;
+
+            render(
+                opts,
+                json!({
+                    "packed": true,
+                    "path": out_path.display().to_string(),
+                    "appId": manifest.id,
+                    "version": manifest.version,
+                    "sizeBytes": bytes.len(),
+                    "sha256": sha256_hex(&bytes),
+                    "signed": signed_key_id.is_some(),
+                    "keyId": signed_key_id,
+                    "publicKey": pub_hex
+                }),
+            )
+        }
+        FappCliOp::Sign {
+            package,
+            out,
+            key,
+            key_id,
+            generate_key,
+            save_key,
+        } => {
+            let pkg_path = PathBuf::from(&package);
+            let raw_bytes = fs::read(&pkg_path).map_err(|e| {
+                CliError::Validation(format!("read package {}: {e}", pkg_path.display()))
+            })?;
+            let (manifest, files) = read_and_check_archive_for_signing(&raw_bytes)?;
+
+            let sk = if let Some(raw_key) = key {
+                let hex_key = load_signing_key_hex(&raw_key)?;
+                signing_key_from_hex(&hex_key).map_err(map_pkg_err)?
+            } else if generate_key {
+                let (sk, _) = generate_ed25519_keypair().map_err(map_pkg_err)?;
+                if let Some(ref save_path) = save_key {
+                    let sp = PathBuf::from(save_path);
+                    if let Some(parent) = sp.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| CliError::Execution(e.to_string()))?;
+                    }
+                    fs::write(&sp, format!("{}\n", hex::encode(sk.to_bytes())))
+                        .map_err(|e| CliError::Execution(e.to_string()))?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&sp, fs::Permissions::from_mode(0o600));
+                    }
+                }
+                sk
+            } else {
+                return Err(CliError::Usage(
+                    "'app sign' requires --key <hex-or-file> or --generate-key".into(),
+                ));
+            };
+
+            let kid = key_id.unwrap_or_else(|| "publisher-v1".to_string());
+            let mut builder = FappPackageBuilder::new(manifest.clone()).map_err(map_pkg_err)?;
+            for (path, data) in &files {
+                if matches!(
+                    path.as_str(),
+                    MANIFEST_PATH | INTEGRITY_PATH | SIGNATURE_PATH
+                ) {
+                    continue;
+                }
+                builder.add_file(path, data.clone()).map_err(map_pkg_err)?;
+            }
+            let signed_bytes = builder.build_signed(&sk, &kid).map_err(map_pkg_err)?;
+
+            // Fail-closed: run full fabushi_harness verification (WASM, workflows, SKILL.md,
+            // HTML static scan, constant-time integrity, AND Ed25519 signature) before writing!
+            let post_sign_policy =
+                FappVerificationPolicy::default().with_trusted_key(&kid, sk.verifying_key());
+            inspect_and_verify_fapp(&signed_bytes, &post_sign_policy).map_err(map_pkg_err)?;
+
+            let out_path = out.map(PathBuf::from).unwrap_or(pkg_path);
+            fs::write(&out_path, &signed_bytes).map_err(|e| CliError::Execution(e.to_string()))?;
+
+            render(
+                opts,
+                json!({
+                    "signed": true,
+                    "path": out_path.display().to_string(),
+                    "appId": manifest.id,
+                    "version": manifest.version,
+                    "keyId": kid,
+                    "publicKey": hex::encode(sk.verifying_key().to_bytes()),
+                    "savedKeyPath": save_key,
+                    "sha256": sha256_hex(&signed_bytes)
+                }),
+            )
+        }
+        FappCliOp::Verify {
+            package,
+            public_key,
+            key_id,
+            allow_local_dev,
+            allow_community,
+        } => {
+            let bytes = fs::read(&package)
+                .map_err(|e| CliError::Validation(format!("read package {package}: {e}")))?;
+            let policy = build_verification_policy(
+                public_key.as_deref(),
+                key_id.as_deref(),
+                allow_local_dev,
+                allow_community,
+            )?;
+            let verified = inspect_and_verify_fapp(&bytes, &policy).map_err(map_pkg_err)?;
+            render(
+                opts,
+                json!({
+                    "verified": true,
+                    "appId": verified.manifest.id,
+                    "slug": verified.manifest.slug,
+                    "name": verified.manifest.name,
+                    "version": verified.manifest.version,
+                    "trustTier": verified.manifest.trust_tier,
+                    "verifiedKeyId": verified.verified_key_id,
+                    "fileCount": verified.files.len(),
+                    "sha256": verified.package_sha256,
+                    "securityPassed": verified.security_scan.passed,
+                    "findingsCount": verified.security_scan.findings.len()
+                }),
+            )
+        }
+        FappCliOp::Install {
+            package,
+            apps_dir,
+            public_key,
+            key_id,
+            allow_local_dev,
+            allow_community,
+            approve_diff,
+            pin,
+        } => {
+            let bytes = fs::read(&package)
+                .map_err(|e| CliError::Validation(format!("read package {package}: {e}")))?;
+            let policy = build_verification_policy(
+                public_key.as_deref(),
+                key_id.as_deref(),
+                allow_local_dev,
+                allow_community,
+            )?;
+            let installer = open_installer(apps_dir.as_deref())?;
+            let install_opts = InstallOptions {
+                approved_permission_diff: approve_diff,
+                pin_nav_rail: pin,
+                ..InstallOptions::default()
+            };
+            let outcome = installer
+                .install_from_bytes(&bytes, &policy, &install_opts)
+                .map_err(map_inst_err)?;
+            render(
+                opts,
+                serde_json::to_value(&outcome).map_err(|e| CliError::Execution(e.to_string()))?,
+            )
+        }
+        FappCliOp::List { apps_dir } => {
+            let installer = open_installer(apps_dir.as_deref())?;
+            let records = installer.list_installed();
+            let items: Vec<Value> = records
+                .iter()
+                .map(|r| {
+                    json!({
+                        "appId": r.app_id,
+                        "slug": r.slug,
+                        "name": r.name,
+                        "version": r.version,
+                        "previousVersion": r.previous_version,
+                        "activeSlot": r.active_slot,
+                        "status": r.status,
+                        "trustTier": r.trust_tier,
+                        "verifiedKeyId": r.verified_key_id,
+                        "grantedCapabilities": r.granted_capabilities
+                    })
+                })
+                .collect();
+            render(opts, json!({ "count": items.len(), "apps": items }))
+        }
+        FappCliOp::Info { app_id, apps_dir } => {
+            let installer = open_installer(apps_dir.as_deref())?;
+            let rec = installer.get_installed(&app_id).ok_or_else(|| {
+                CliError::UnknownCommand(format!("Installed app '{app_id}' not found"))
+            })?;
+            render(
+                opts,
+                serde_json::to_value(&rec).map_err(|e| CliError::Execution(e.to_string()))?,
+            )
+        }
+        FappCliOp::Rollback { app_id, apps_dir } => {
+            let installer = open_installer(apps_dir.as_deref())?;
+            let rolled = installer.rollback(&app_id).map_err(map_inst_err)?;
+            render(
+                opts,
+                json!({
+                    "rolledBack": true,
+                    "appId": rolled.app_id,
+                    "version": rolled.version,
+                    "activeSlot": rolled.active_slot,
+                    "previousVersion": rolled.previous_version,
+                    "status": rolled.status
+                }),
+            )
+        }
+        FappCliOp::Uninstall {
+            app_id,
+            apps_dir,
+            purge_data,
+        } => {
+            let installer = open_installer(apps_dir.as_deref())?;
+            let removed = installer
+                .uninstall(&app_id, purge_data)
+                .map_err(map_inst_err)?;
+            if !removed {
+                return Err(CliError::UnknownCommand(format!(
+                    "Installed app '{app_id}' not found"
+                )));
+            }
+            render(
+                opts,
+                json!({
+                    "uninstalled": true,
+                    "appId": app_id,
+                    "purgedData": purge_data
+                }),
+            )
+        }
+        FappCliOp::PackFlagship {
+            out,
+            key,
+            key_id,
+            unsigned,
+        } => {
+            let (bytes, resolved_kid, resolved_pub) = if unsigned {
+                (
+                    build_flagship_fapp_bytes_unsigned().map_err(CliError::Execution)?,
+                    None,
+                    None,
+                )
+            } else if let Some(raw_key) = key {
+                let hex_key = load_signing_key_hex(&raw_key)?;
+                let sk = signing_key_from_hex(&hex_key).map_err(map_pkg_err)?;
+                let seed = sk.to_bytes();
+                let kid = key_id.unwrap_or_else(|| FLAGSHIP_BUILTIN_KEY_ID.to_string());
+                let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+                let b =
+                    build_flagship_fapp_bytes_signed(&seed, &kid, FLAGSHIP_DEFAULT_SIGNED_AT)
+                        .map_err(CliError::Execution)?;
+                (b, Some(kid), Some(pub_hex))
+            } else {
+                (
+                    build_flagship_fapp_bytes().map_err(CliError::Execution)?,
+                    Some(FLAGSHIP_BUILTIN_KEY_ID.to_string()),
+                    Some(flagship_builtin_public_key_hex()),
+                )
+            };
+
+            // Fail-closed self-verification through fabushi_harness::apps before writing artifact.
+            let verify_policy = build_verification_policy(
+                resolved_pub.as_deref(),
+                resolved_kid.as_deref(),
+                unsigned,
+                false,
+            )?;
+            let verified = if unsigned {
+                let mut p = verify_policy;
+                p.allow_unsigned_local_dev = true;
+                inspect_and_verify_fapp(&bytes, &p).ok()
+            } else {
+                Some(inspect_and_verify_fapp(&bytes, &verify_policy).map_err(map_pkg_err)?)
+            };
+
+            let out_path = out.map(PathBuf::from).unwrap_or_else(|| {
+                PathBuf::from(format!("{FLAGSHIP_APP_ID}-{FLAGSHIP_APP_VERSION}.fapp"))
+            });
+            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent).map_err(|e| CliError::Execution(e.to_string()))?;
+            }
+            fs::write(&out_path, &bytes).map_err(|e| CliError::Execution(e.to_string()))?;
+
+            render(
+                opts,
+                json!({
+                    "packed": true,
+                    "flagship": true,
+                    "path": out_path.display().to_string(),
+                    "appId": FLAGSHIP_APP_ID,
+                    "version": FLAGSHIP_APP_VERSION,
+                    "sizeBytes": bytes.len(),
+                    "sha256": sha256_hex(&bytes),
+                    "signed": !unsigned,
+                    "keyId": resolved_kid,
+                    "publicKey": resolved_pub,
+                    "verified": verified.is_some()
+                }),
+            )
+        }
+    }
+}

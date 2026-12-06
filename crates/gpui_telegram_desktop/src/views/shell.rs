@@ -549,6 +549,7 @@ impl AppShell {
         shell_instance.ensure_openbot_chrome_palette(cx);
         shell_instance.refresh_settings_truth(cx);
         shell_instance.ensure_remote_host_runtime_bootstrapped(cx);
+        let _ = shell_instance.ensure_flagship_fapp_ready(cx);
 
         if let Some(stored) = shell_instance.load_stored_session_for_shell() {
             let provisional_auth = AuthResponse {

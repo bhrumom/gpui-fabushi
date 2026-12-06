@@ -1,38 +1,27 @@
 //! Thin WebAssembly C-ABI adapter over `fabushi_miniapp`.
 //!
 //! All business logic, state transitions, sutras, country coordinates, achievements,
-//! 2D/3D globe spherical projection, and Zen Buddha/incense/smoke geometry live in Rust.
+//! 2D/3D globe spherical projection, Zen Buddha/incense/smoke geometry, `fabushi.host.v1`
+//! AI tool handlers, slash commands, and L1 declarative UI projections live in Rust.
 
-use fabushi_miniapp::scene_math::{
-    normalize_longitude, shortest_longitude_delta, CanvasDrawCmd,
+mod bridge_v1;
+mod effects;
+mod globe;
+
+use crate::bridge_v1::{
+    export_storage_state, export_ui_schema, handle_slash_command, hydrate_storage_state,
+    invoke_tool, list_flagship_tools_json, OfflineStorageSnapshot, SlashCommandRequest,
+    ToolInvocationRequest, UiSchemaRequest,
 };
+use crate::effects::{decode_http_payload, translate_effect, WasmEffect};
+use crate::globe::{compute_globe_slices, GLOBE_COLS, GLOBE_ROWS};
+use fabushi_miniapp::scene_math::CanvasDrawCmd;
 use fabushi_miniapp::state::{
-    FabushiClientState, HttpActionEffect, HttpResponsePayload, UiCommand, ViewModelSnapshot,
+    DispatchResult, FabushiClientState, HttpResponsePayload, UiCommand, ViewModelSnapshot,
 };
 use serde::Serialize;
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
-
-const GLOBE_COLS: usize = 48;
-const GLOBE_ROWS: usize = 36;
-
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum WasmEffect {
-    Http {
-        method: &'static str,
-        url: String,
-        body: Option<serde_json::Value>,
-        response_type: &'static str,
-    },
-    CloudStorageSet {
-        key: String,
-        value: String,
-    },
-    SendData {
-        data: String,
-    },
-}
 
 #[derive(Serialize)]
 struct WasmDispatchEnvelope {
@@ -130,6 +119,12 @@ fn alloc_result_string(rt: &mut WasmRuntime, json_str: &str) -> *mut u8 {
     ptr
 }
 
+fn alloc_json_value(rt: &mut WasmRuntime, val: &serde_json::Value) -> *mut u8 {
+    let json = serde_json::to_string(val)
+        .unwrap_or_else(|e| format!(r#"{{"ok":false,"error":"serialize error: {e}"}}"#));
+    alloc_result_string(rt, &json)
+}
+
 fn sanitize_pos(v: f64, fallback: f64) -> f64 {
     if v.is_finite() && v > 0.0 {
         v
@@ -146,280 +141,9 @@ fn sanitize_nonneg(v: f64, fallback: f64) -> f64 {
     }
 }
 
-fn inv_project_disc(
-    nx: f64,
-    ny: f64,
-    rot_lon_deg: f64,
-    cos_t: f64,
-    sin_t: f64,
-) -> (f64, f64) {
-    let r2 = (nx * nx + ny * ny).min(0.9999);
-    let z1 = (1.0 - r2).max(0.0).sqrt();
-    let y0 = ny * cos_t + z1 * sin_t;
-    let z0 = -ny * sin_t + z1 * cos_t;
-    let lat = y0.clamp(-1.0, 1.0).asin().to_degrees();
-    let rel_lng = nx.atan2(z0).to_degrees();
-    let lon = normalize_longitude(rot_lon_deg + rel_lng);
-    (lat, lon)
-}
-
-/// Computes equirectangular texture slice rects (`[sx, sy, sw, sh, dx, dy, dw, dh]`,
-/// with `sx/sy/sw/sh` normalized in `[0, 1]`) in pure Rust so JS performs zero trig.
-fn compute_globe_slices(
-    cx: f64,
-    cy: f64,
-    radius: f64,
-    rot_lon_deg: f64,
-    tilt_lat_deg: f64,
-    out: &mut Vec<f32>,
-) -> usize {
-    out.clear();
-    if radius <= 1.0 || !radius.is_finite() {
-        return 0;
-    }
-
-    let tilt = tilt_lat_deg.to_radians();
-    let cos_t = tilt.cos();
-    let sin_t = tilt.sin();
-    let cell_w = (2.0 * radius) / GLOBE_COLS as f64;
-    let cell_h = (2.0 * radius) / GLOBE_ROWS as f64;
-    let mut count = 0usize;
-
-    for col in 0..GLOBE_COLS {
-        let x0 = -radius + col as f64 * cell_w;
-        let x1 = x0 + cell_w + 0.85;
-        let nx0 = (x0 / radius).clamp(-0.995, 0.995);
-        let nx1 = ((x0 + cell_w) / radius).clamp(-0.995, 0.995);
-        let mid_x = ((nx0 + nx1) * 0.5).clamp(-0.995, 0.995);
-
-        for row in 0..GLOBE_ROWS {
-            let y0 = -radius + row as f64 * cell_h;
-            let y1 = y0 + cell_h + 0.85;
-            let ny0 = -(y0 / radius).clamp(-0.995, 0.995);
-            let ny1 = -((y0 + cell_h) / radius).clamp(-0.995, 0.995);
-            let mid_y = ((ny0 + ny1) * 0.5).clamp(-0.995, 0.995);
-
-            if mid_x * mid_x + mid_y * mid_y > 1.02 {
-                continue;
-            }
-
-            let (lat_c, lon_c) = inv_project_disc(mid_x, mid_y, rot_lon_deg, cos_t, sin_t);
-            let (_, lon_l) = inv_project_disc(nx0, mid_y, rot_lon_deg, cos_t, sin_t);
-            let (_, lon_r) = inv_project_disc(nx1, mid_y, rot_lon_deg, cos_t, sin_t);
-            let (lat_t, _) = inv_project_disc(mid_x, ny0, rot_lon_deg, cos_t, sin_t);
-            let (lat_b, _) = inv_project_disc(mid_x, ny1, rot_lon_deg, cos_t, sin_t);
-
-            let sw = ((shortest_longitude_delta(lon_l, lon_r).abs() / 360.0) * 1.25)
-                .clamp(1.0 / 512.0, 0.25);
-            let sh = (((lat_t - lat_b).abs() / 180.0) * 1.18).clamp(1.0 / 256.0, 0.25);
-
-            let u_center = (lon_c + 180.0) / 360.0;
-            let v_center = (90.0 - lat_c) / 180.0;
-            let sx = (u_center - sw * 0.5).rem_euclid(1.0);
-            let sy = (v_center - sh * 0.5).clamp(0.0, (1.0 - sh).max(0.0));
-            let dx = cx + x0;
-            let dy = cy + y0;
-            let dw = x1 - x0;
-            let dh = y1 - y0;
-
-            if sx + sw <= 1.0 {
-                out.extend_from_slice(&[
-                    sx as f32, sy as f32, sw as f32, sh as f32, dx as f32, dy as f32, dw as f32,
-                    dh as f32,
-                ]);
-                count += 1;
-            } else {
-                let first_w = (1.0 - sx).max(1.0 / 1024.0);
-                let first_ratio = (first_w / sw).clamp(0.0, 1.0);
-                let second_w = (sw - first_w).max(1.0 / 1024.0);
-                out.extend_from_slice(&[
-                    sx as f32,
-                    sy as f32,
-                    first_w as f32,
-                    sh as f32,
-                    dx as f32,
-                    dy as f32,
-                    (dw * first_ratio) as f32,
-                    dh as f32,
-                ]);
-                out.extend_from_slice(&[
-                    0.0_f32,
-                    sy as f32,
-                    second_w as f32,
-                    sh as f32,
-                    (dx + dw * first_ratio) as f32,
-                    dy as f32,
-                    (dw * (1.0 - first_ratio)) as f32,
-                    dh as f32,
-                ]);
-                count += 2;
-            }
-        }
-    }
-
-    count
-}
-
-fn translate_effect(eff: HttpActionEffect) -> WasmEffect {
-    match eff {
-        HttpActionEffect::Bootstrap => WasmEffect::Http {
-            method: "GET",
-            url: "/api/v1/fabushi-miniapp/bootstrap".to_string(),
-            body: None,
-            response_type: "bootstrap",
-        },
-        HttpActionEffect::RecordTransfer {
-            content_title,
-            content_kind,
-            target_countries,
-            bytes_sent,
-            beam_count,
-            notify_receipt,
-            receipt_only,
-            session_bytes,
-            session_beams,
-        } => WasmEffect::Http {
-            method: "POST",
-            url: "/api/v1/fabushi-miniapp/transfer".to_string(),
-            body: Some(serde_json::json!({
-                "content_title": content_title,
-                "content_kind": content_kind,
-                "target_countries": target_countries,
-                "bytes_sent": bytes_sent,
-                "beam_count": beam_count,
-                "notify_receipt": notify_receipt,
-                "receipt_only": receipt_only,
-                "session_bytes": session_bytes,
-                "session_beams": session_beams,
-            })),
-            response_type: "transfer_recorded",
-        },
-        HttpActionEffect::SavePracticeSession {
-            sutra,
-            duration_minutes,
-            chant_count,
-            start_time_ms,
-            end_time_ms,
-            notes,
-        } => WasmEffect::Http {
-            method: "POST",
-            url: "/api/v1/fabushi-miniapp/practice/session".to_string(),
-            body: Some(serde_json::json!({
-                "sutra": sutra,
-                "duration_minutes": duration_minutes,
-                "chant_count": chant_count,
-                "start_time_ms": start_time_ms,
-                "end_time_ms": end_time_ms,
-                "notes": notes,
-            })),
-            response_type: "practice_session_saved",
-        },
-        HttpActionEffect::CreatePracticeRecord {
-            sutra_name,
-            chant_count,
-            duration_minutes,
-            record_date,
-            local_time,
-            notes,
-        } => WasmEffect::Http {
-            method: "POST",
-            url: "/api/v1/fabushi-miniapp/practice/record".to_string(),
-            body: Some(serde_json::json!({
-                "sutra_name": sutra_name,
-                "chant_count": chant_count,
-                "duration_minutes": duration_minutes,
-                "record_date": record_date,
-                "local_time": local_time,
-                "notes": notes,
-            })),
-            response_type: "practice_records_refreshed",
-        },
-        HttpActionEffect::UpdatePracticeRecord {
-            id,
-            sutra_name,
-            chant_count,
-            duration_minutes,
-            record_date,
-            local_time,
-            notes,
-        } => WasmEffect::Http {
-            method: "PUT",
-            url: format!("/api/v1/fabushi-miniapp/practice/record/{id}"),
-            body: Some(serde_json::json!({
-                "sutra_name": sutra_name,
-                "chant_count": chant_count,
-                "duration_minutes": duration_minutes,
-                "record_date": record_date,
-                "local_time": local_time,
-                "notes": notes,
-            })),
-            response_type: "practice_records_refreshed",
-        },
-        HttpActionEffect::DeletePracticeRecord { id } => WasmEffect::Http {
-            method: "DELETE",
-            url: format!("/api/v1/fabushi-miniapp/practice/record/{id}"),
-            body: None,
-            response_type: "practice_records_refreshed",
-        },
-        HttpActionEffect::UpdateProfile {
-            display_name,
-            bio,
-            locked_practice,
-            locale,
-        } => WasmEffect::Http {
-            method: "POST",
-            url: "/api/v1/fabushi-miniapp/profile".to_string(),
-            body: Some(serde_json::json!({
-                "display_name": display_name,
-                "bio": bio,
-                "locked_practice": locked_practice,
-                "locale": locale,
-            })),
-            response_type: "profile_updated",
-        },
-        HttpActionEffect::ActivateMembership { plan } => WasmEffect::Http {
-            method: "POST",
-            url: "/api/v1/fabushi-miniapp/membership".to_string(),
-            body: Some(serde_json::json!({ "plan": plan })),
-            response_type: "membership_activated",
-        },
-        HttpActionEffect::ToggleFollow { target_username } => WasmEffect::Http {
-            method: "POST",
-            url: "/api/v1/fabushi-miniapp/follow".to_string(),
-            body: Some(serde_json::json!({ "target_username": target_username })),
-            response_type: "follow_toggled",
-        },
-        HttpActionEffect::FetchLeaderboard { kind } => {
-            let clean_kind = if kind == "practice" { "practice" } else { "global" };
-            WasmEffect::Http {
-                method: "GET",
-                url: format!("/api/v1/fabushi-miniapp/leaderboard?kind={clean_kind}"),
-                body: None,
-                response_type: "leaderboard_fetched",
-            }
-        }
-        HttpActionEffect::Heartbeat { activity_type } => WasmEffect::Http {
-            method: "POST",
-            url: "/api/v1/fabushi-miniapp/heartbeat".to_string(),
-            body: Some(serde_json::json!({ "activity_type": activity_type })),
-            response_type: "heartbeat_ack",
-        },
-        HttpActionEffect::SendAiChat { message, history } => WasmEffect::Http {
-            method: "POST",
-            url: "/api/v1/fabushi-miniapp/ai-chat".to_string(),
-            body: Some(serde_json::json!({ "message": message, "history": history })),
-            response_type: "ai_chat_reply",
-        },
-        HttpActionEffect::SyncCloudStorage { key, value } => {
-            WasmEffect::CloudStorageSet { key, value }
-        }
-        HttpActionEffect::EmitWebAppData { data } => WasmEffect::SendData { data },
-    }
-}
-
 fn serialize_result(
     rt: &mut WasmRuntime,
-    res: fabushi_miniapp::state::DispatchResult,
+    res: DispatchResult,
     bump_revision: bool,
     error: Option<String>,
 ) -> *mut u8 {
@@ -474,10 +198,18 @@ fn serialize_result(
         error,
     };
 
-    let json = serde_json::to_string(&envelope).unwrap_or_else(|e| {
-        format!(r#"{{"ui_revision":0,"error":"serialize error: {e}"}}"#)
-    });
+    let json = serde_json::to_string(&envelope)
+        .unwrap_or_else(|e| format!(r#"{{"ui_revision":0,"error":"serialize error: {e}"}}"#));
     alloc_result_string(rt, &json)
+}
+
+fn current_tick(rt: &mut WasmRuntime) -> DispatchResult {
+    let (now, w, h) = (
+        rt.last_now_ms,
+        rt.state.last_viewport_w,
+        rt.state.last_viewport_h,
+    );
+    rt.state.tick(0.0, now, w, h)
 }
 
 #[unsafe(no_mangle)]
@@ -500,15 +232,6 @@ pub extern "C" fn fabushi_wasm_init(
         let res = rt.state.dispatch(UiCommand::InitBootstrap);
         serialize_result(&mut rt, res, true, None)
     })
-}
-
-fn current_tick(rt: &mut WasmRuntime) -> fabushi_miniapp::state::DispatchResult {
-    let (now, w, h) = (
-        rt.last_now_ms,
-        rt.state.last_viewport_w,
-        rt.state.last_viewport_h,
-    );
-    rt.state.tick(0.0, now, w, h)
 }
 
 #[unsafe(no_mangle)]
@@ -575,54 +298,6 @@ pub extern "C" fn fabushi_wasm_dispatch(ptr: *const u8, len: usize) -> *mut u8 {
     })
 }
 
-fn decode_http_payload(raw: &str) -> Result<HttpResponsePayload, String> {
-    if let Ok(direct) = serde_json::from_str::<HttpResponsePayload>(raw) {
-        return Ok(direct);
-    }
-
-    let env: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| format!("invalid HTTP payload JSON: {e}"))?;
-
-    if env.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-        let msg = env
-            .get("error")
-            .and_then(|v| v.as_str())
-            .or_else(|| {
-                env.get("payload")
-                    .and_then(|p| p.get("message").or_else(|| p.get("error")))
-                    .and_then(|v| v.as_str())
-            })
-            .unwrap_or("request failed")
-            .to_string();
-        return Ok(HttpResponsePayload::Error { message: msg });
-    }
-
-    let rtype = env
-        .get("response_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let mut payload_val = env.get("payload").cloned().unwrap_or(env);
-    if let Some(obj) = payload_val.as_object_mut() {
-        if !obj.contains_key("type") && !rtype.is_empty() {
-            obj.insert("type".to_string(), serde_json::json!(rtype));
-        }
-        // Support servers returning raw UserProfileDto directly on membership activation
-        if obj.get("type").and_then(|v| v.as_str()) == Some("membership_activated")
-            && !obj.contains_key("profile")
-            && obj.contains_key("user_id")
-        {
-            let prof = serde_json::Value::Object(obj.clone());
-            obj.clear();
-            obj.insert("type".to_string(), serde_json::json!("membership_activated"));
-            obj.insert("profile".to_string(), prof);
-        }
-    }
-
-    serde_json::from_value::<HttpResponsePayload>(payload_val)
-        .map_err(|e| format!("incompatible HTTP payload shape: {e}"))
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn fabushi_wasm_apply_http(ptr: *const u8, len: usize) -> *mut u8 {
     RUNTIME.with(|cell| {
@@ -648,6 +323,108 @@ pub extern "C" fn fabushi_wasm_apply_http(ptr: *const u8, len: usize) -> *mut u8
     })
 }
 
+/// Lists declared flagship AI/WebMCP tools (`fabushi.host.v1`).
+#[unsafe(no_mangle)]
+pub extern "C" fn fabushi_wasm_list_tools() -> *mut u8 {
+    RUNTIME.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        let val = list_flagship_tools_json();
+        alloc_json_value(&mut rt, &val)
+    })
+}
+
+/// Executes a `fabushi.host.v1` / WebMCP tool directly inside WASM (`dedicate_merit`,
+/// `select_country`, `open_zen_room`, `get_offering_summary`, plus legacy `fabushi_*` tools).
+#[unsafe(no_mangle)]
+pub extern "C" fn fabushi_wasm_invoke_tool(ptr: *const u8, len: usize) -> *mut u8 {
+    RUNTIME.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        let out = match read_utf8(ptr, len)
+            .and_then(|s| serde_json::from_str::<ToolInvocationRequest>(s).map_err(|e| e.to_string()))
+            .and_then(|req| invoke_tool(&mut rt.state, req))
+        {
+            Ok(result) => {
+                rt.ui_revision = rt.ui_revision.wrapping_add(1);
+                serde_json::json!({ "ok": true, "result": result })
+            }
+            Err(err) => serde_json::json!({ "ok": false, "error": err }),
+        };
+        alloc_json_value(&mut rt, &out)
+    })
+}
+
+/// Executes flagship slash commands (`/dharma`, `/zen`) offline in WASM and returns L1 UI cards.
+#[unsafe(no_mangle)]
+pub extern "C" fn fabushi_wasm_handle_slash(ptr: *const u8, len: usize) -> *mut u8 {
+    RUNTIME.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        let out = match read_utf8(ptr, len)
+            .and_then(|s| serde_json::from_str::<SlashCommandRequest>(s).map_err(|e| e.to_string()))
+            .and_then(|req| handle_slash_command(&mut rt.state, req))
+        {
+            Ok(result) => {
+                rt.ui_revision = rt.ui_revision.wrapping_add(1);
+                serde_json::json!({ "ok": true, "result": result })
+            }
+            Err(err) => serde_json::json!({ "ok": false, "error": err }),
+        };
+        alloc_json_value(&mut rt, &out)
+    })
+}
+
+/// Projects current live state to an L1 Declarative `MiniAppUiSchema` (`message_card`,
+/// `context_inspector`, or `full`).
+#[unsafe(no_mangle)]
+pub extern "C" fn fabushi_wasm_export_ui_schema(ptr: *const u8, len: usize) -> *mut u8 {
+    RUNTIME.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        let surface = if ptr.is_null() || len == 0 {
+            String::new()
+        } else {
+            read_utf8(ptr, len)
+                .ok()
+                .and_then(|s| serde_json::from_str::<UiSchemaRequest>(s).ok())
+                .map(|r| r.surface)
+                .unwrap_or_default()
+        };
+        let vm = rt.state.snapshot();
+        let schema = export_ui_schema(&vm, &surface);
+        alloc_json_value(&mut rt, &schema)
+    })
+}
+
+/// Exports durable offline user state for `fabushi.host.v1` `storage.local`/`storage.sync`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fabushi_wasm_export_storage_state() -> *mut u8 {
+    RUNTIME.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        let snap = export_storage_state(&rt.state);
+        let val = serde_json::to_value(&snap).unwrap_or(serde_json::Value::Null);
+        alloc_json_value(&mut rt, &val)
+    })
+}
+
+/// Hydrates runtime state from Local-First `storage.local` / `storage.sync` JSON snapshot.
+#[unsafe(no_mangle)]
+pub extern "C" fn fabushi_wasm_hydrate_storage_state(ptr: *const u8, len: usize) -> *mut u8 {
+    RUNTIME.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        match read_utf8(ptr, len).and_then(|s| {
+            serde_json::from_str::<OfflineStorageSnapshot>(s)
+                .map_err(|e| format!("invalid offline storage snapshot: {e}"))
+        }) {
+            Ok(snap) => {
+                let res = hydrate_storage_state(&mut rt.state, snap);
+                serialize_result(&mut rt, res, true, None)
+            }
+            Err(err) => {
+                let res = current_tick(&mut rt);
+                serialize_result(&mut rt, res, false, Some(err))
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,6 +439,14 @@ mod tests {
         s
     }
 
+    fn call_str(func: extern "C" fn(*const u8, usize) -> *mut u8, payload: &str) -> serde_json::Value {
+        let p = wasm_alloc(payload.len());
+        unsafe { std::ptr::copy_nonoverlapping(payload.as_ptr(), p, payload.len()) };
+        let out = func(p, payload.len());
+        wasm_dealloc(p, payload.len());
+        serde_json::from_str(&unsafe { take_result(out) }).expect("valid json")
+    }
+
     #[test]
     fn c_abi_init_tick_dispatch_and_apply_http_work_end_to_end() {
         let init_ptr = fabushi_wasm_init(1_000_000.0, 480, 420.0, 780.0);
@@ -674,31 +459,19 @@ mod tests {
             "/api/v1/fabushi-miniapp/bootstrap"
         );
 
-        let cmd = r#"{"type":"activate_dharma_mode"}"#;
-        let in_ptr = wasm_alloc(cmd.len());
-        unsafe { std::ptr::copy_nonoverlapping(cmd.as_ptr(), in_ptr, cmd.len()) };
-        let disp_ptr = fabushi_wasm_dispatch(in_ptr, cmd.len());
-        wasm_dealloc(in_ptr, cmd.len());
-        let disp_json = unsafe { take_result(disp_ptr) };
-        let disp_val: serde_json::Value = serde_json::from_str(&disp_json).unwrap();
+        let disp_val = call_str(fabushi_wasm_dispatch, r#"{"type":"activate_dharma_mode"}"#);
         assert_eq!(disp_val["snapshot"]["is_dharma_composer_mode"], true);
 
         let tick_ptr = fabushi_wasm_tick(33.0, 1_000_033.0, 420.0, 780.0);
-        let tick_json = unsafe { take_result(tick_ptr) };
-        let tick_val: serde_json::Value = serde_json::from_str(&tick_json).unwrap();
+        let tick_val: serde_json::Value =
+            serde_json::from_str(&unsafe { take_result(tick_ptr) }).unwrap();
         assert!(tick_val["draw_commands"].as_array().unwrap().len() > 10);
 
-        let http_env = r#"{"response_type":"ai_chat_reply","payload":{"reply":"南无阿弥陀佛"}}"#;
-        let h_ptr = wasm_alloc(http_env.len());
-        unsafe { std::ptr::copy_nonoverlapping(http_env.as_ptr(), h_ptr, http_env.len()) };
-        let apply_ptr = fabushi_wasm_apply_http(h_ptr, http_env.len());
-        wasm_dealloc(h_ptr, http_env.len());
-        let apply_json = unsafe { take_result(apply_ptr) };
-        let apply_val: serde_json::Value = serde_json::from_str(&apply_json).unwrap();
-        assert_eq!(
-            apply_val["snapshot"]["ai_messages"][0]["text"],
-            "南无阿弥陀佛"
+        let apply_val = call_str(
+            fabushi_wasm_apply_http,
+            r#"{"response_type":"ai_chat_reply","payload":{"reply":"南无阿弥陀佛"}}"#,
         );
+        assert_eq!(apply_val["snapshot"]["ai_messages"][0]["text"], "南无阿弥陀佛");
     }
 
     #[test]
@@ -715,18 +488,12 @@ mod tests {
         let init_ptr = fabushi_wasm_init(1_000.0, 480, 420.0, 780.0);
         let _ = unsafe { take_result(init_ptr) };
 
-        let dispatch_cmd = |cmd: &str| -> serde_json::Value {
-            let p = wasm_alloc(cmd.len());
-            unsafe { std::ptr::copy_nonoverlapping(cmd.as_ptr(), p, cmd.len()) };
-            let out = fabushi_wasm_dispatch(p, cmd.len());
-            wasm_dealloc(p, cmd.len());
-            serde_json::from_str(&unsafe { take_result(out) }).unwrap()
-        };
-
-        // Start a transfer so progress pct ticks continuously; ui_revision must remain flat until hop/country changes
-        dispatch_cmd(r#"{"type":"activate_dharma_mode"}"#);
-        dispatch_cmd(r#"{"type":"select_dharma_sutra","title":"心经"}"#);
-        let started = dispatch_cmd(r#"{"type":"submit_composer"}"#);
+        call_str(fabushi_wasm_dispatch, r#"{"type":"activate_dharma_mode"}"#);
+        call_str(
+            fabushi_wasm_dispatch,
+            r#"{"type":"select_dharma_sutra","title":"心经"}"#,
+        );
+        let started = call_str(fabushi_wasm_dispatch, r#"{"type":"submit_composer"}"#);
         let rev0 = started["ui_revision"].as_u64().unwrap();
         let t1: serde_json::Value = serde_json::from_str(&unsafe {
             take_result(fabushi_wasm_tick(250.0, 1_250.0, 420.0, 780.0))
@@ -734,11 +501,16 @@ mod tests {
         .unwrap();
         assert_eq!(t1["ui_revision"].as_u64().unwrap(), rev0);
 
-        // Trigger a steady toast (already-locked or missing practice) and confirm tick keeps ui_revision steady
-        let _ = dispatch_cmd(r#"{"type":"select_tab","tab":"zen_room"}"#);
-        let locked = dispatch_cmd(r#"{"type":"select_and_lock_practice","title":"金刚经"}"#);
+        let _ = call_str(
+            fabushi_wasm_dispatch,
+            r#"{"type":"select_tab","tab":"zen_room"}"#,
+        );
+        let locked = call_str(
+            fabushi_wasm_dispatch,
+            r#"{"type":"select_and_lock_practice","title":"金刚经"}"#,
+        );
         let rev_toast = locked["ui_revision"].as_u64().unwrap();
-        let _ = dispatch_cmd(r#"{"type":"start_practice_session"}"#);
+        let _ = call_str(fabushi_wasm_dispatch, r#"{"type":"start_practice_session"}"#);
         let rev_sess = serde_json::from_str::<serde_json::Value>(&unsafe {
             take_result(fabushi_wasm_tick(33.0, 1_283.0, 420.0, 780.0))
         })
@@ -746,27 +518,69 @@ mod tests {
             .as_u64()
             .unwrap();
         assert!(rev_sess >= rev_toast);
-        // Advancing > 1 second during Zen session must NOT bump ui_revision
-        let t_sec: serde_json::Value = serde_json::from_str(&unsafe {
-            take_result(fabushi_wasm_tick(250.0, 2_500.0, 420.0, 780.0))
-        })
-        .unwrap();
-        let t_sec2: serde_json::Value = serde_json::from_str(&unsafe {
-            take_result(fabushi_wasm_tick(250.0, 2_750.0, 420.0, 780.0))
-        })
-        .unwrap();
-        let t_sec3: serde_json::Value = serde_json::from_str(&unsafe {
-            take_result(fabushi_wasm_tick(250.0, 3_000.0, 420.0, 780.0))
-        })
-        .unwrap();
-        let t_sec4: serde_json::Value = serde_json::from_str(&unsafe {
-            take_result(fabushi_wasm_tick(250.0, 3_250.0, 420.0, 780.0))
-        })
-        .unwrap();
-        assert_eq!(t_sec["ui_revision"], rev_sess);
-        assert_eq!(t_sec2["ui_revision"], rev_sess);
-        assert_eq!(t_sec3["ui_revision"], rev_sess);
-        assert_eq!(t_sec4["ui_revision"], rev_sess);
-        assert_eq!(t_sec4["snapshot"]["session_elapsed_secs"], 1);
+
+        for now in [2_500.0, 2_750.0, 3_000.0, 3_250.0] {
+            let t: serde_json::Value = serde_json::from_str(&unsafe {
+                take_result(fabushi_wasm_tick(250.0, now, 420.0, 780.0))
+            })
+            .unwrap();
+            assert_eq!(t["ui_revision"], rev_sess);
+            if now == 3_250.0 {
+                assert_eq!(t["snapshot"]["session_elapsed_secs"], 1);
+            }
+        }
+    }
+
+    #[test]
+    fn host_v1_tools_slash_commands_ui_schema_and_offline_storage_roundtrip() {
+        let init_ptr = fabushi_wasm_init(5_000.0, 480, 420.0, 780.0);
+        let _ = unsafe { take_result(init_ptr) };
+
+        let tools_val: serde_json::Value =
+            serde_json::from_str(&unsafe { take_result(fabushi_wasm_list_tools()) }).unwrap();
+        let tool_names: Vec<&str> = tools_val["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(tool_names.contains(&"dedicate_merit"));
+        assert!(tool_names.contains(&"select_country"));
+        assert!(tool_names.contains(&"open_zen_room"));
+        assert!(tool_names.contains(&"get_offering_summary"));
+
+        let sel = call_str(
+            fabushi_wasm_invoke_tool,
+            r#"{"tool":"select_country","args":{"countryCode":"JP"}}"#,
+        );
+        assert_eq!(sel["ok"], true);
+        assert_eq!(sel["result"]["selectedCode"], "JP");
+
+        let ded = call_str(
+            fabushi_wasm_invoke_tool,
+            r#"{"tool":"dedicate_merit","args":{"sutra":"金刚经","targetCountry":"JP"}}"#,
+        );
+        assert_eq!(ded["ok"], true);
+        assert_eq!(ded["result"]["dispatched"], true);
+        assert_eq!(ded["result"]["sutra"], "金刚经");
+
+        let zen = call_str(
+            fabushi_wasm_handle_slash,
+            r#"{"command":"/zen","args":"count 7"}"#,
+        );
+        assert_eq!(zen["ok"], true);
+        assert_eq!(zen["result"]["result"]["chantCount"], 7);
+        assert_eq!(zen["result"]["contextInspector"]["title"], "今日法布施与共修统计");
+
+        let card = call_str(
+            fabushi_wasm_export_ui_schema,
+            r#"{"surface":"message_card"}"#,
+        );
+        assert_eq!(card["title"], "🪷 全球法布施功德回向卡");
+
+        let exported = unsafe { take_result(fabushi_wasm_export_storage_state()) };
+        let hydrated = call_str(fabushi_wasm_hydrate_storage_state, &exported);
+        assert_eq!(hydrated["error"], serde_json::Value::Null);
+        assert_eq!(hydrated["snapshot"]["country_list"][0], "JP");
     }
 }

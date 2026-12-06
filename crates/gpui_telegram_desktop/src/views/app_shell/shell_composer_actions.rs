@@ -1632,7 +1632,9 @@ impl AppShell {
             }
         }
         if let Some(text) = submitted {
-            if !self.try_handle_bot_fusion_dollar_command(&text, cx) {
+            if !self.try_handle_fapp_slash_command(&text, cx)
+                && !self.try_handle_bot_fusion_dollar_command(&text, cx)
+            {
                 let should_queue_while_busy = active_chat.is_some_and(|cid| {
                     self.has_running_local_turn(cid)
                         && self.inspector.read(cx).bot_busy_mode == "queue"

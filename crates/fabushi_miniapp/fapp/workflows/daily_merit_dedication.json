@@ -1,0 +1,84 @@
+{
+  "workflow_id": "daily_merit_dedication",
+  "name": "每日晚课功德回向 (Daily Merit Dedication)",
+  "version": 1,
+  "description": "零 Token 持久化每日回向工作流：汇总当日全球法布施与禅室念诵功德，自动发起一次《心经》全球回向并记录到本地状态库。",
+  "nodes": [
+    {
+      "id": "evening_schedule",
+      "title": "每日 21:00 晚课定时触发",
+      "kind": {
+        "type": "trigger",
+        "source": "schedule:0 21 * * *"
+      }
+    },
+    {
+      "id": "collect_daily_merit",
+      "title": "汇总今日法布施与共修功德",
+      "kind": {
+        "type": "run",
+        "ops": [
+          {
+            "op": "tool_call",
+            "tool_name": "get_offering_summary",
+            "args": {},
+            "output_key": "offering_summary"
+          },
+          {
+            "op": "kv_get",
+            "key": "daily_dedication_count",
+            "default": 0,
+            "output_key": "previous_dedications"
+          },
+          {
+            "op": "transform",
+            "value": {
+              "app_id": "com.fabushi.global-dharma",
+              "sutra": "心经",
+              "targetCountry": "ALL",
+              "previous_dedications": "{{previous_dedications}}",
+              "summary": "{{offering_summary}}"
+            },
+            "output_key": "dedication_context"
+          }
+        ],
+        "max_loop_items": 32
+      }
+    },
+    {
+      "id": "execute_dedication",
+      "title": "执行全球《心经》功德回向并持久化记录",
+      "when": {
+        "cmp": "exists",
+        "path": "offering_summary"
+      },
+      "kind": {
+        "type": "run",
+        "ops": [
+          {
+            "op": "tool_call",
+            "tool_name": "dedicate_merit",
+            "args": {
+              "sutra": "心经",
+              "targetCountry": "ALL",
+              "looping": false,
+              "note": "愿以此功德，庄严佛净土，上报四重恩，下济三途苦。"
+            },
+            "output_key": "dedication_result"
+          },
+          {
+            "op": "kv_set",
+            "key": "last_daily_dedication",
+            "value": "{{dedication_result}}"
+          }
+        ],
+        "max_loop_items": 32
+      }
+    }
+  ],
+  "self_heal": {
+    "enabled": false,
+    "require_approval": true,
+    "max_attempts": 1
+  }
+}

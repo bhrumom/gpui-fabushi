@@ -108,7 +108,7 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
     let _ = writeln!(out, "  daemon status|start|stop|install-service");
     let _ = writeln!(
         out,
-        "  app open|permissions              Open Fabushi Desktop or inspect macOS/OS permissions"
+        "  app open|permissions|init|pack|sign|verify|install|list|info|rollback|uninstall|pack-flagship"
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "AUTH & ACCOUNT:");
@@ -374,7 +374,18 @@ pub fn format_topic_help(schema: &CliSchemaExport, topic: Option<&str>) -> Optio
             "Usage: {p} daemon <status|start [--foreground]|stop|install-service>\nManage the Fabushi remote background daemon/LaunchAgent.\n"
         )),
         "app" => Some(format!(
-            "Usage: {p} app <open|permissions>\nLaunch Fabushi Desktop or inspect macOS/OS remote-control permissions.\n"
+            "Usage: {p} app <open|permissions|init|pack|sign|verify|install|list|info|rollback|uninstall|pack-flagship> [OPTIONS]\n\
+Launch Fabushi Desktop, inspect OS permissions, or build, sign, verify, install, roll back, and manage `.fapp` Mini-Apps.\n\
+  init <DIR> [--id ID] [--slug SLUG] [--name NAME] [--version VER] [--trust-tier TIER]\n\
+  pack <DIR> [--out PATH] [--key HEX|FILE] [--key-id ID]\n\
+  sign <PKG.fapp> [--out PATH] [--key HEX|FILE | --generate-key [--save-key PATH]] [--key-id ID]\n\
+  verify <PKG.fapp> [--public-key HEX] [--key-id ID] [--allow-local-dev] [--allow-community]\n\
+  install <PKG.fapp> [--apps-dir DIR] [--public-key HEX] [--key-id ID] [--allow-local-dev] [--approve-diff|-y] [--pin]\n\
+  list [--apps-dir DIR]\n\
+  info <APP_ID> [--apps-dir DIR]\n\
+  rollback <APP_ID> [--apps-dir DIR]\n\
+  uninstall <APP_ID> [--apps-dir DIR] [--purge-data]\n\
+  pack-flagship [--out PATH] [--key HEX|FILE] [--key-id ID] [--unsigned]\n"
         )),
         "auth" => Some(format!(
             "Usage: {p} auth <login [--username U] [--password P]|logout|whoami|sessions|revoke <id|others>>\nAuthenticate and manage ~/.fabushi/cli_session.json.\n"

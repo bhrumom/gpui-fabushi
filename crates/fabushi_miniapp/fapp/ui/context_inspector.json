@@ -1,0 +1,71 @@
+{
+  "title": "今日法布施与共修统计",
+  "subtitle": "Context Inspector · 实时同步本地与云端修行进度",
+  "theme": {
+    "bg_color": "#0B0E14",
+    "secondary_bg_color": "#1B263B",
+    "text_color": "#E8EAF6",
+    "hint_color": "#9FA8DA",
+    "button_color": "#D4AF37",
+    "button_text_color": "#0B0E14"
+  },
+  "widgets": [
+    {
+      "id": "inspector_header",
+      "kind": "Header",
+      "label": "📊 今日功德概览",
+      "subtitle": "全球法布施 / 净心禅室"
+    },
+    {
+      "id": "today_chants",
+      "kind": "MetricCard",
+      "label": "今日诵持",
+      "value": "0 遍",
+      "subtitle": "禅室累计共修"
+    },
+    {
+      "id": "global_sent",
+      "kind": "MetricCard",
+      "label": "全球布施",
+      "value": "0 国 · 0 B",
+      "subtitle": "累计触达节点与传经量"
+    },
+    {
+      "id": "streak_days",
+      "kind": "MetricCard",
+      "label": "连续精进",
+      "value": "0 天",
+      "subtitle": "一门深入连续修行天数"
+    },
+    {
+      "id": "quick_dharma",
+      "kind": "Button",
+      "label": "🙏 发起《心经》全球法布施",
+      "action_id": "quick_dedicate_heart_sutra",
+      "variant": "primary"
+    },
+    {
+      "id": "quick_zen",
+      "kind": "Button",
+      "label": "🧘 进入净心禅室共修",
+      "action_id": "open_zen_room",
+      "variant": "secondary"
+    }
+  ],
+  "main_button": {
+    "text": "刷新功德统计",
+    "color": "#D4AF37",
+    "text_color": "#0B0E14",
+    "is_visible": true,
+    "is_active": true,
+    "is_progress_visible": false,
+    "action_id": "get_offering_summary",
+    "sends_data": false
+  },
+  "back_button_visible": false,
+  "settings_button_visible": false,
+  "copilot_suggestions": [
+    "查看我的今日功德统计",
+    "开启禅室共修并计数 108 遍"
+  ]
+}

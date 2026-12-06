@@ -1,0 +1,135 @@
+//! Wire DTOs and canonical JSON-RPC error codes for `fabushi.host.v1`.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::manifest::{AppPlatform, FABUSHI_HOST_PROTOCOL_V1};
+use crate::skills::SkillScanReport;
+
+
+/// Canonical `fabushi.host.v1` JSON-RPC error codes.
+pub const RPC_ERR_INVALID_REQUEST: i32 = -32600;
+pub const RPC_ERR_METHOD_NOT_FOUND: i32 = -32601;
+pub const RPC_ERR_INVALID_PARAMS: i32 = -32602;
+pub const RPC_ERR_INTERNAL_ERROR: i32 = -32603;
+pub const RPC_ERR_PERMISSION_DENIED: i32 = -32001;
+pub const RPC_ERR_APPROVAL_REQUIRED: i32 = -32002;
+pub const RPC_ERR_CAPABILITY_UNSUPPORTED: i32 = -32003;
+pub const RPC_ERR_NETWORK_BLOCKED: i32 = -32004;
+pub const RPC_ERR_QUOTA_EXCEEDED: i32 = -32005;
+pub const RPC_ERR_APP_QUARANTINED: i32 = -32006;
+pub const RPC_ERR_INTEGRITY_FAILED: i32 = -32007;
+pub const RPC_ERR_TIMEOUT: i32 = -32008;
+pub const RPC_ERR_OFFLINE_UNAVAILABLE: i32 = -32009;
+
+fn default_host_protocol_v1() -> String {
+    FABUSHI_HOST_PROTOCOL_V1.to_string()
+}
+
+/// App -> Host JSON-RPC request envelope (`fabushi.host.v1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostBridgeRequest {
+    #[serde(default = "default_host_protocol_v1")]
+    pub protocol: String,
+    pub id: String,
+    pub app_id: String,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+/// Structured error payload inside [`HostBridgeResponse`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostBridgeError {
+    pub code: i32,
+    pub kind: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+/// Host -> App JSON-RPC response envelope (`fabushi.host.v1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostBridgeResponse {
+    #[serde(default = "default_host_protocol_v1")]
+    pub protocol: String,
+    pub id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<HostBridgeError>,
+}
+
+impl HostBridgeResponse {
+    pub fn ok(id: impl Into<String>, result: Value) -> Self {
+        Self {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: id.into(),
+            ok: true,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn err(
+        id: impl Into<String>,
+        code: i32,
+        kind: impl Into<String>,
+        message: impl Into<String>,
+        details: Option<Value>,
+    ) -> Self {
+        Self {
+            protocol: FABUSHI_HOST_PROTOCOL_V1.to_string(),
+            id: id.into(),
+            ok: false,
+            result: None,
+            error: Some(HostBridgeError {
+                code,
+                kind: kind.into(),
+                message: message.into(),
+                details,
+            }),
+        }
+    }
+}
+
+/// Snapshot returned by `host.getCapabilities`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostCapabilitiesSnapshot {
+    pub protocol: String,
+    pub host_api_version: String,
+    pub platform: AppPlatform,
+    pub offline_mode: bool,
+    pub granted_capabilities: Vec<String>,
+    pub unsupported_capabilities: Vec<String>,
+    pub allowed_hosts: Vec<String>,
+    pub ai_tools_enabled: bool,
+    pub takeover_active: bool,
+}
+
+/// Outbound UI/chat/workflow action recorded by the bridge for host-shell consumption.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostShellAction {
+    pub app_id: String,
+    pub method: String,
+    pub payload: Value,
+}
+
+/// Summary returned after activating an installed app's AI tools, bundled skills, and workflows.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppActivationSummary {
+    pub app_id: String,
+    pub registered_tools: Vec<String>,
+    pub loaded_workflows: Vec<String>,
+    pub scanned_skills: BTreeMap<String, SkillScanReport>,
+}
+

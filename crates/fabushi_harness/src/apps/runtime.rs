@@ -1,0 +1,412 @@
+//! Portable `fabushi.host.v1` JSON-RPC bridge dispatcher, capability attenuation,
+//! contribution activation, and `fabushi-app://` URI serving.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+
+use super::installer::{
+    FabushiAppInstaller, InstalledAppRecord, InstalledAppStatus, InstallerError, VerifiedAsset,
+};
+use super::manifest::{
+    AppPlatform, FABUSHI_APP_URI_SCHEME, FABUSHI_HOST_API_VERSION, FABUSHI_HOST_PROTOCOL_V1,
+    default_host_capabilities,
+};
+use super::runtime_handlers::require_cap;
+pub use super::runtime_types::*;
+use super::sync_store::{AppStorageStore, StorageNamespace};
+use super::wasm_runtime::WasmLogicRuntime;
+use crate::security::approval::{ApprovalLedger, sanitize_tool_arguments};
+use crate::security::capability::{CapabilityError, CapabilityToken, SubagentCapabilityRequest};
+use crate::security::http_client::SafeHttpClient;
+use crate::skills::{FabushiSkillsManager, scan_skill_content};
+use crate::tools::catalog::{FabushiToolCatalog, ToolDefinition, ToolExposureTier, ToolSource};
+use crate::vault::KeyringBackend;
+use crate::workflows::DurableWorkflow;
+
+/// Parses a `fabushi-app://<app_id>/<rel_path>` URI into `(app_id, rel_path)`.
+pub fn parse_fabushi_app_uri(uri: &str) -> Result<(String, String), String> {
+    let trimmed = uri.trim();
+    let prefix = format!("{FABUSHI_APP_URI_SCHEME}://");
+    let Some(rest) = trimmed.strip_prefix(&prefix) else {
+        return Err(format!("URI must start with `{prefix}`"));
+    };
+    let clean_rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (app_id, rel_path) = match clean_rest.split_once('/') {
+        Some((id, path)) => (id, path),
+        None => (clean_rest, ""),
+    };
+    if !super::manifest::is_valid_app_id(app_id) {
+        return Err(format!("invalid app id `{app_id}` in fabushi-app URI"));
+    }
+    Ok((app_id.to_string(), rel_path.to_string()))
+}
+
+/// Unified `fabushi.host.v1` security-enforcing bridge runtime.
+pub struct HostBridgeDispatcher {
+    pub(super) installer: Arc<FabushiAppInstaller>,
+    pub(super) storage: Arc<AppStorageStore>,
+    pub(super) approvals: Arc<ApprovalLedger>,
+    pub(super) platform: AppPlatform,
+    pub(super) host_api_version: String,
+    pub(super) offline_mode: Arc<AtomicBool>,
+    pub(super) takeover_active: Arc<AtomicBool>,
+    pub(super) root_capability: CapabilityToken,
+    pub(super) tool_catalog: Option<Arc<Mutex<FabushiToolCatalog>>>,
+    pub(super) skills_manager: Option<Arc<FabushiSkillsManager>>,
+    pub(super) vault_backend: Option<Arc<dyn KeyringBackend>>,
+    pub(super) http_client: Option<SafeHttpClient>,
+    pub(super) wasm_runtime: WasmLogicRuntime,
+    pub(super) app_states: Mutex<BTreeMap<String, Value>>,
+    pub(super) shell_actions: Mutex<Vec<HostShellAction>>,
+}
+
+impl HostBridgeDispatcher {
+    pub fn new(
+        installer: Arc<FabushiAppInstaller>,
+        storage: Arc<AppStorageStore>,
+        platform: AppPlatform,
+    ) -> Self {
+        let host_caps = default_host_capabilities(platform);
+        let root_capability =
+            CapabilityToken::new_root(host_caps, 4, false, None, installer.apps_root());
+        Self {
+            installer,
+            storage,
+            approvals: Arc::new(ApprovalLedger::new()),
+            platform,
+            host_api_version: FABUSHI_HOST_API_VERSION.to_string(),
+            offline_mode: Arc::new(AtomicBool::new(false)),
+            takeover_active: Arc::new(AtomicBool::new(false)),
+            root_capability,
+            tool_catalog: None,
+            skills_manager: None,
+            vault_backend: None,
+            http_client: SafeHttpClient::default_pooled().ok().cloned(),
+            wasm_runtime: WasmLogicRuntime::default(),
+            app_states: Mutex::new(BTreeMap::new()),
+            shell_actions: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn with_tool_catalog(mut self, catalog: Arc<Mutex<FabushiToolCatalog>>) -> Self {
+        self.tool_catalog = Some(catalog);
+        self
+    }
+
+    pub fn with_skills_manager(mut self, skills: Arc<FabushiSkillsManager>) -> Self {
+        self.skills_manager = Some(skills);
+        self
+    }
+
+    /// Attaches a real keyring backend (e.g. `OsKeyringProvider::new()` in production).
+    pub fn with_vault_backend(mut self, backend: Arc<dyn KeyringBackend>) -> Self {
+        self.vault_backend = Some(backend);
+        self
+    }
+
+    pub fn with_approvals(mut self, approvals: Arc<ApprovalLedger>) -> Self {
+        self.approvals = approvals;
+        self
+    }
+
+    pub fn with_root_capability(mut self, token: CapabilityToken) -> Self {
+        self.root_capability = token;
+        self
+    }
+
+    pub fn set_offline_mode(&self, offline: bool) {
+        self.offline_mode.store(offline, Ordering::Relaxed);
+    }
+
+    pub fn is_offline_mode(&self) -> bool {
+        self.offline_mode.load(Ordering::Relaxed)
+    }
+
+    pub fn set_takeover_active(&self, active: bool) {
+        self.takeover_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn wasm_runtime(&self) -> &WasmLogicRuntime {
+        &self.wasm_runtime
+    }
+
+    pub fn approvals(&self) -> &Arc<ApprovalLedger> {
+        &self.approvals
+    }
+
+    /// Grants a single-use value-bound approval for a high-risk `fabushi.host.v1` RPC call.
+    pub fn approve_once_rpc(&self, app_id: &str, method: &str, params: &Value) -> String {
+        let sanitized = sanitize_tool_arguments(params).value;
+        self.approvals
+            .grant_once(&format!("fapp:{app_id}"), method, &sanitized)
+    }
+
+    /// Derives a strictly attenuated [`CapabilityToken`] scoped to a single installed app's
+    /// granted capabilities and `data/` directory (`child = host_root ∩ app_granted`).
+    pub fn derive_app_capability_token(
+        &self,
+        record: &InstalledAppRecord,
+    ) -> Result<CapabilityToken, CapabilityError> {
+        let requested_toolsets: BTreeSet<String> = record
+            .granted_capabilities
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let req = SubagentCapabilityRequest {
+            requested_toolsets: Some(requested_toolsets),
+            requested_max_depth: Some(1),
+            requested_caller_is_admin: Some(false),
+            requested_chat_ids: None,
+            requested_workspace_root: Some(self.installer.app_data_dir(&record.app_id)),
+        };
+        self.root_capability.derive_child(&req)
+    }
+
+    /// Resolves a `fabushi-app://<app_id>/<rel_path>` URI into constant-time verified offline bytes.
+    pub fn resolve_app_uri(&self, uri: &str) -> Result<VerifiedAsset, InstallerError> {
+        let (app_id, rel_path) =
+            parse_fabushi_app_uri(uri).map_err(|reason| InstallerError::InvalidAssetPath {
+                rel_path: uri.to_string(),
+                reason,
+            })?;
+        self.installer.resolve_verified_asset(&app_id, &rel_path)
+    }
+
+    /// Drains host-shell UI/chat/workflow actions emitted by `.fapp` RPC calls.
+    pub fn drain_shell_actions(&self) -> Vec<HostShellAction> {
+        std::mem::take(&mut *self.shell_actions.lock())
+    }
+
+    /// Reads the latest `ai.emitState` snapshot published by `app_id`.
+    pub fn latest_app_state(&self, app_id: &str) -> Option<Value> {
+        self.app_states.lock().get(app_id).cloned()
+    }
+
+    /// Activates an installed app's declared AI tools, bundled skills, and `DurableWorkflow` definitions.
+    pub fn activate_app_contributions(
+        &self,
+        app_id: &str,
+    ) -> Result<(AppActivationSummary, Vec<DurableWorkflow>), InstallerError> {
+        let rec = self
+            .installer
+            .get_installed(app_id)
+            .ok_or_else(|| InstallerError::AppNotFound {
+                app_id: app_id.to_string(),
+            })?;
+        if rec.status != InstalledAppStatus::Active {
+            return Err(InstallerError::AppQuarantined {
+                app_id: app_id.to_string(),
+                status: rec.status,
+                reason: rec
+                    .quarantine_reason
+                    .unwrap_or_else(|| "app is not active".to_string()),
+            });
+        }
+
+        let mut summary = AppActivationSummary {
+            app_id: app_id.to_string(),
+            ..AppActivationSummary::default()
+        };
+
+        if let Some(catalog_arc) = &self.tool_catalog {
+            let mut catalog = catalog_arc.lock();
+            for tool in &rec.manifest.contributions.ai_tools {
+                let namespaced = format!("app.{}.{}", rec.slug, tool.name);
+                let def = ToolDefinition {
+                    name: namespaced.clone(),
+                    short_summary: tool.description.clone(),
+                    description: tool.description.clone(),
+                    parameters_schema: if tool.input_schema.is_object() {
+                        tool.input_schema.clone()
+                    } else {
+                        json!({ "type": "object" })
+                    },
+                    tags: vec!["fapp".to_string(), rec.slug.clone(), rec.app_id.clone()],
+                    tier: ToolExposureTier::Deferred,
+                    source: ToolSource::Mcp {
+                        server_id: format!("fapp:{app_id}"),
+                    },
+                    concurrency_safe: !tool.requires_approval,
+                };
+                if catalog.register(def).is_ok() {
+                    summary.registered_tools.push(namespaced);
+                }
+            }
+        }
+
+        for skill in &rec.manifest.contributions.skills {
+            let asset = self.installer.resolve_verified_asset(app_id, &skill.path)?;
+            let text = String::from_utf8_lossy(&asset.bytes);
+            let report = scan_skill_content(&text);
+            if let Some(skills_mgr) = &self.skills_manager {
+                let scoped_slug = format!("app-{}-{}", rec.slug, skill.slug);
+                let _ = skills_mgr.propose_skill_write(
+                    &scoped_slug,
+                    &text,
+                    format!("fapp:{app_id}"),
+                    "bundled .fapp skill activation",
+                );
+            }
+            summary.scanned_skills.insert(skill.slug.clone(), report);
+        }
+
+        let mut workflows = Vec::new();
+        for wf in &rec.manifest.contributions.workflows {
+            let asset = self.installer.resolve_verified_asset(app_id, &wf.path)?;
+            let parsed: DurableWorkflow = serde_json::from_slice(&asset.bytes)?;
+            summary.loaded_workflows.push(parsed.workflow_id.clone());
+            workflows.push(parsed);
+        }
+
+        Ok((summary, workflows))
+    }
+
+    /// Dispatches a single `fabushi.host.v1` JSON-RPC request with deny-by-default security enforcement.
+    pub async fn dispatch(&self, req: &HostBridgeRequest) -> HostBridgeResponse {
+        if req.protocol != FABUSHI_HOST_PROTOCOL_V1 || req.id.trim().is_empty() {
+            return HostBridgeResponse::err(
+                &req.id,
+                RPC_ERR_INVALID_REQUEST,
+                "INVALID_REQUEST",
+                "protocol must be `fabushi.host.v1` with a non-empty request id",
+                None,
+            );
+        }
+
+        let Some(rec) = self.installer.get_installed(&req.app_id) else {
+            return HostBridgeResponse::err(
+                &req.id,
+                RPC_ERR_INVALID_REQUEST,
+                "INVALID_REQUEST",
+                format!("app `{}` is not installed", req.app_id),
+                None,
+            );
+        };
+
+        if rec.status != InstalledAppStatus::Active {
+            return HostBridgeResponse::err(
+                &req.id,
+                RPC_ERR_APP_QUARANTINED,
+                "APP_QUARANTINED",
+                rec.quarantine_reason
+                    .unwrap_or_else(|| format!("app `{}` is not active ({:?})", rec.app_id, rec.status)),
+                Some(json!({ "status": rec.status, "canRollback": rec.previous_slot.is_some() })),
+            );
+        }
+
+        let cap_token = match self.derive_app_capability_token(&rec) {
+            Ok(tok) => tok,
+            Err(err) => {
+                return HostBridgeResponse::err(
+                    &req.id,
+                    RPC_ERR_PERMISSION_DENIED,
+                    "PERMISSION_DENIED",
+                    format!("failed deriving attenuated app capability token: {err}"),
+                    None,
+                );
+            }
+        };
+
+        // Strip untrusted trust-claim fields (`approveNode`, `allowedRoots`, `walletBalance`, etc.)
+        let sanitized_params = sanitize_tool_arguments(&req.params).value;
+
+        match req.method.as_str() {
+            "host.getCapabilities" => self.handle_get_capabilities(req, &rec, &cap_token),
+            "host.getContext" => self.handle_get_context(req, &rec, &cap_token),
+            "storage.local.get" | "storage.local.set" | "storage.local.remove" | "storage.local.keys" => {
+                if let Some(err) = require_cap(req, &cap_token, "storage.local") {
+                    return err;
+                }
+                self.handle_storage(req, StorageNamespace::Local, &sanitized_params)
+            }
+            "storage.sync.get" | "storage.sync.set" | "storage.sync.remove" | "storage.sync.keys" => {
+                if let Some(err) = require_cap(req, &cap_token, "storage.sync") {
+                    return err;
+                }
+                self.handle_storage(req, StorageNamespace::Sync, &sanitized_params)
+            }
+            "vault.get" | "vault.set" | "vault.delete" => {
+                if let Some(err) = require_cap(req, &cap_token, "vault.secrets") {
+                    return err;
+                }
+                self.handle_vault(req, &sanitized_params)
+            }
+            "net.fetch" => {
+                if let Some(err) = require_cap(req, &cap_token, "net.fetch") {
+                    return err;
+                }
+                self.handle_net_fetch(req, &rec, &sanitized_params).await
+            }
+            "ui.toast" => self.handle_ui_action(req, &cap_token, "ui.toast", &sanitized_params),
+            "ui.modal" => self.handle_ui_action(req, &cap_token, "ui.modal", &sanitized_params),
+            "ui.setChrome" => {
+                self.handle_ui_action(req, &cap_token, "ui.chrome", &sanitized_params)
+            }
+            "ui.haptics" => self.handle_ui_action(req, &cap_token, "ui.haptics", &sanitized_params),
+            "ui.close" => {
+                self.record_shell_action(&req.app_id, "ui.close", sanitized_params);
+                HostBridgeResponse::ok(&req.id, json!({ "closed": true }))
+            }
+            "ui.openExternal" => {
+                if let Some(err) = require_cap(req, &cap_token, "ui.openExternal") {
+                    return err;
+                }
+                self.handle_open_external(req, &sanitized_params)
+            }
+            "chat.sendCard" => {
+                if let Some(err) = require_cap(req, &cap_token, "chat.sendCard") {
+                    return err;
+                }
+                self.record_shell_action(&req.app_id, "chat.sendCard", sanitized_params);
+                HostBridgeResponse::ok(&req.id, json!({ "dispatched": true }))
+            }
+            "chat.sendData" => {
+                if let Some(err) = require_cap(req, &cap_token, "chat.sendMessage") {
+                    return err;
+                }
+                if let Some(err) = self.require_high_risk_approval(req, "chat.sendMessage", &sanitized_params) {
+                    return err;
+                }
+                self.record_shell_action(&req.app_id, "chat.sendData", sanitized_params);
+                HostBridgeResponse::ok(&req.id, json!({ "sent": true }))
+            }
+            "ai.registerTools" => {
+                if let Some(err) = require_cap(req, &cap_token, "ai.tools") {
+                    return err;
+                }
+                self.handle_ai_register_tools(req, &rec, &sanitized_params)
+            }
+            "ai.unregisterTools" => {
+                if let Some(err) = require_cap(req, &cap_token, "ai.tools") {
+                    return err;
+                }
+                self.handle_ai_unregister_tools(req, &rec, &sanitized_params)
+            }
+            "ai.emitState" => {
+                if let Some(err) = require_cap(req, &cap_token, "ai.tools") {
+                    return err;
+                }
+                let state = sanitized_params.get("state").cloned().unwrap_or(Value::Null);
+                self.app_states.lock().insert(req.app_id.clone(), state);
+                HostBridgeResponse::ok(&req.id, json!({ "accepted": true }))
+            }
+            "workflow.trigger" => {
+                if let Some(err) = require_cap(req, &cap_token, "workflow.trigger") {
+                    return err;
+                }
+                self.handle_workflow_trigger(req, &rec, &sanitized_params)
+            }
+            _ => HostBridgeResponse::err(
+                &req.id,
+                RPC_ERR_METHOD_NOT_FOUND,
+                "METHOD_NOT_FOUND",
+                format!("unknown bridge method `{}`", req.method),
+                None,
+            ),
+        }
+    }
+}

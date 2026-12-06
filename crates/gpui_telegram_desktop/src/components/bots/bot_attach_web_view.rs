@@ -1,8 +1,13 @@
 //! BotAttachWebView: Telegram Mini Apps interactive native GPUI runtime, sheet & AI Co-Pilot.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use fabushi_harness::apps::{
+    HostBridgeResponse, HostShellAction, InstallerError, RPC_ERR_INVALID_REQUEST,
+    RPC_ERR_OFFLINE_UNAVAILABLE,
+};
 use gpui::{Bounds, Context, Pixels, Window};
 use gpui_telegram_proto::miniapp_contracts::{
     CloudStorageItem, MiniAppActionButton, MiniAppActionRequest, MiniAppActionResponse,
@@ -10,6 +15,10 @@ use gpui_telegram_proto::miniapp_contracts::{
     MiniAppWebMcpResponse, WebMcpToolDescriptor,
 };
 
+use super::fapp_host::{
+    DesktopFappHost, DesktopFappLaunchSpec, is_fabushi_app_uri, parse_desktop_fapp_uri,
+    set_active_desktop_fapp_host,
+};
 #[cfg(target_os = "macos")]
 use gpui::{AsyncApp, WeakEntity};
 #[cfg(target_os = "macos")]
@@ -168,6 +177,7 @@ pub enum BotWebViewPendingAction {
     FloatInActiveChat,
     DockToSidePanel,
     WebMcpResponseReady(MiniAppWebMcpResponse),
+    FappShellAction(HostShellAction),
 }
 
 /// Visual host mode for [`BotAttachWebView`].
@@ -245,6 +255,14 @@ pub struct BotAttachWebView {
     pub cached_page_text_snapshot: Option<String>,
     pub cached_page_title: Option<String>,
     pub cached_page_url: Option<String>,
+    /// Authoritative installed `.fapp` reverse-DNS identifier bound to this container.
+    pub active_fapp_id: Option<String>,
+    /// `true` when running an installed `.fapp` offline via `fabushi-app://` + `fabushi.host.v1`.
+    pub fapp_offline_mode: bool,
+    /// Shared Layer-1 `.fapp` host backing verified assets and `fabushi.host.v1` JSON-RPC dispatch.
+    pub fapp_host: Option<Arc<DesktopFappHost>>,
+    /// Latest `fabushi.host.v1` JSON-RPC response dispatched by this view (inspectable in headless tests).
+    pub last_fapp_rpc_response: Option<HostBridgeResponse>,
     #[cfg(target_os = "macos")]
     pub(crate) macos_webview: Option<MacOsWkWebView>,
     #[cfg(target_os = "macos")]
@@ -315,6 +333,10 @@ impl BotAttachWebView {
             cached_page_text_snapshot: None,
             cached_page_title: None,
             cached_page_url: None,
+            active_fapp_id: None,
+            fapp_offline_mode: false,
+            fapp_host: None,
+            last_fapp_rpc_response: None,
             #[cfg(target_os = "macos")]
             macos_webview: None,
             #[cfg(target_os = "macos")]
@@ -346,6 +368,14 @@ impl BotAttachWebView {
         self.theme_params_json = Self::build_theme_params_json(&palette);
         let theme_ev = format!("{{\"theme_params\":{}}}", self.theme_params_json);
         self.dispatch_js_event("theme_changed", &theme_ev);
+        #[cfg(target_os = "macos")]
+        if self.fapp_offline_mode {
+            if let Some(ref wv) = self.macos_webview {
+                let theme_val: serde_json::Value =
+                    serde_json::from_str(&self.theme_params_json).unwrap_or_default();
+                wv.dispatch_fabushi_host_event("host.themeChanged", &theme_val);
+            }
+        }
     }
 
     pub fn set_language(&mut self, lang_id: impl Into<String>) {
@@ -354,6 +384,397 @@ impl BotAttachWebView {
 
     pub fn set_server_base_url(&mut self, base_url: impl Into<String>) {
         self.server_base_url = base_url.into().trim_end_matches('/').to_string();
+    }
+
+    /// Returns `true` when the active Mini App URL targets the offline `fabushi-app://` scheme.
+    pub fn is_fapp_offline_uri(&self) -> bool {
+        is_fabushi_app_uri(&self.url)
+    }
+
+    /// Launches a verified installed `.fapp` offline via `fabushi-app://<app_id>/<web_index>`
+    /// (on macOS `WKWebView` via `WKURLSchemeHandler`) and/or L1 `MiniAppUiSchema` (on Linux/Windows/headless).
+    pub fn load_fapp_offline(
+        &mut self,
+        host: Arc<DesktopFappHost>,
+        app_id: &str,
+    ) -> Result<DesktopFappLaunchSpec, InstallerError> {
+        let spec = host.prepare_offline_launch(app_id)?;
+        set_active_desktop_fapp_host(Some(Arc::clone(&host)));
+        let entry = AttachBotEntry {
+            bot_id: 0,
+            name: spec.name.clone(),
+            short_name: spec.compat_short_name.clone(),
+            allowed_peer_types: peer_types::SAME_BOT
+                | peer_types::BOT
+                | peer_types::USER
+                | peer_types::GROUP
+                | peer_types::BROADCAST,
+            in_main_menu: true,
+            in_attach_menu: true,
+            disclaimer_required: false,
+            request_write_access: false,
+        };
+        self.reset_for_new_launch();
+        self.app_id = Some(spec.app_id.clone());
+        self.active_fapp_id = Some(spec.app_id.clone());
+        self.fapp_offline_mode = true;
+        self.fapp_host = Some(host);
+        self.bot_username = spec.compat_bot_username.clone();
+        self.launching_short_name = spec.compat_short_name.clone();
+        self.ui_schema = spec.ui_schema.clone();
+        self.webmcp_discovered_tools = spec
+            .ai_tools
+            .iter()
+            .map(|t| WebMcpToolDescriptor {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                input_schema: t.input_schema.clone(),
+                read_only: t.risk_level.eq_ignore_ascii_case("low") && !t.requires_approval,
+            })
+            .collect();
+        self.webmcp_page_ready = true;
+        self.launch(entry, spec.entry_uri.clone());
+        self.disclaimer_accepted = true;
+        self.is_loading = false;
+        self.status_toast = None;
+        Ok(spec)
+    }
+
+    /// Dispatches an incoming `fabushi.host.v1` JSON-RPC request against the attached
+    /// [`DesktopFappHost`], binding the authoritative `active_fapp_id`, applying shell UI effects,
+    /// and returning the JSON-RPC response (also delivered back to macOS `WKWebView` when attached).
+    pub fn handle_fabushi_host_rpc_json(&mut self, request_json: &str) -> HostBridgeResponse {
+        let bound_app_id = self
+            .active_fapp_id
+            .clone()
+            .or_else(|| parse_desktop_fapp_uri(&self.url).ok().map(|(id, _)| id));
+        let Some(app_id) = bound_app_id else {
+            let err = HostBridgeResponse::err(
+                "unbound",
+                RPC_ERR_INVALID_REQUEST,
+                "INVALID_REQUEST",
+                "no active installed .fapp bound to this WebView container",
+                None,
+            );
+            self.last_fapp_rpc_response = Some(err.clone());
+            return err;
+        };
+        let Some(host) = self.fapp_host.clone() else {
+            let err = HostBridgeResponse::err(
+                "no_host",
+                RPC_ERR_OFFLINE_UNAVAILABLE,
+                "OFFLINE_UNAVAILABLE",
+                "DesktopFappHost is not attached to this WebView",
+                None,
+            );
+            self.last_fapp_rpc_response = Some(err.clone());
+            return err;
+        };
+
+        let resp = host.dispatch_bridge_rpc_bound(&app_id, request_json);
+        // Always drain shell actions so a failed RPC never leaves stale side effects queued,
+        // but strictly gate native shell side effects on `resp.ok == true && action.app_id == app_id`.
+        let actions = host.drain_shell_actions();
+        if resp.ok {
+            for action in actions {
+                if action.app_id == app_id {
+                    self.apply_fapp_shell_action(action);
+                }
+            }
+            self.sync_webmcp_tools_after_fapp_rpc(&app_id, request_json, &resp);
+        }
+        self.last_fapp_rpc_response = Some(resp.clone());
+
+        #[cfg(target_os = "macos")]
+        if let Some(ref wv) = self.macos_webview {
+            if let Ok(resp_json) = serde_json::to_string(&resp) {
+                wv.dispatch_fabushi_host_response(&resp_json);
+            }
+        }
+        resp
+    }
+
+    fn sync_webmcp_tools_after_fapp_rpc(
+        &mut self,
+        app_id: &str,
+        request_json: &str,
+        resp: &HostBridgeResponse,
+    ) {
+        let Ok(req_val) = serde_json::from_str::<serde_json::Value>(request_json) else {
+            return;
+        };
+        let method = req_val.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        match method {
+            "ai.registerTools" => {
+                let Some(tools) = req_val
+                    .get("params")
+                    .and_then(|p| p.get("tools"))
+                    .and_then(|v| v.as_array())
+                else {
+                    return;
+                };
+                for tool in tools {
+                    let Some(name) = tool
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let desc = tool
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let input_schema = tool
+                        .get("inputSchema")
+                        .cloned()
+                        .filter(|v| v.is_object())
+                        .unwrap_or_else(|| serde_json::json!({ "type": "object" }));
+                    let read_only = tool
+                        .get("riskLevel")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|r| r.eq_ignore_ascii_case("low"))
+                        && !tool
+                            .get("requiresApproval")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                    let entry = WebMcpToolDescriptor {
+                        name: name.to_string(),
+                        description: desc,
+                        input_schema,
+                        read_only,
+                    };
+                    if let Some(existing) = self
+                        .webmcp_discovered_tools
+                        .iter_mut()
+                        .find(|t| t.name == name)
+                    {
+                        *existing = entry;
+                    } else {
+                        self.webmcp_discovered_tools.push(entry);
+                    }
+                }
+            }
+            "ai.unregisterTools" => {
+                let Some(removed) = resp
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.get("removed"))
+                    .and_then(|v| v.as_array())
+                else {
+                    return;
+                };
+                let slug = self
+                    .fapp_host
+                    .as_ref()
+                    .and_then(|h| h.get_installed(app_id))
+                    .map(|r| r.slug)
+                    .unwrap_or_default();
+                let prefix = format!("app.{slug}.");
+                let names_to_remove: std::collections::HashSet<String> = removed
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .flat_map(|full| {
+                        let bare = full.strip_prefix(&prefix).unwrap_or(full).to_string();
+                        [full.to_string(), bare]
+                    })
+                    .collect();
+                self.webmcp_discovered_tools
+                    .retain(|t| !names_to_remove.contains(&t.name));
+            }
+            _ => {}
+        }
+    }
+
+    /// Feeds a runtime WebContent crash into the attached [`DesktopFappHost`] Circuit Breaker
+    /// and closes the WebView when the app enters `Quarantined` status.
+    pub fn handle_fabushi_app_crash(&mut self, reason: &str) {
+        let Some(app_id) = self.active_fapp_id.clone() else {
+            return;
+        };
+        let Some(host) = self.fapp_host.clone() else {
+            return;
+        };
+        if let Ok(decision) = host.record_app_crash(&app_id, reason) {
+            if decision.quarantined {
+                let msg = format!(
+                    "应用 {app_id} 连续崩溃已触发熔断隔离 ({})",
+                    reason.trim()
+                );
+                self.close();
+                self.status_toast = Some(msg.clone());
+                self.pending_actions
+                    .push_back(BotWebViewPendingAction::FappShellAction(HostShellAction {
+                        app_id,
+                        method: "host.appQuarantined".to_string(),
+                        payload: serde_json::json!({
+                            "reason": reason,
+                            "message": msg,
+                        }),
+                    }));
+            }
+        }
+    }
+
+    fn apply_fapp_shell_action(&mut self, action: HostShellAction) {
+        match action.method.as_str() {
+            "ui.toast" => {
+                if let Some(msg) = action
+                    .payload
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.status_toast = Some(msg.to_string());
+                }
+            }
+            "ui.close" => {
+                self.close();
+                self.pending_actions.push_back(BotWebViewPendingAction::Close);
+            }
+            "ui.setChrome" => {
+                if let Some(title) = action
+                    .payload
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.ui_schema.title = title.to_string();
+                }
+                if let Some(color) = action
+                    .payload
+                    .get("headerColor")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.header_color_override = Some(color.to_string());
+                }
+                if let Some(bg) = action
+                    .payload
+                    .get("backgroundColor")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.background_color_override = Some(bg.to_string());
+                }
+                if let Some(vis) = action
+                    .payload
+                    .get("backButtonVisible")
+                    .and_then(|v| v.as_bool())
+                {
+                    self.ui_schema.back_button_visible = vis;
+                }
+                if let Some(mb) = action.payload.get("mainButton").filter(|v| v.is_object()) {
+                    apply_setup_button_json(&mut self.ui_schema.main_button, mb);
+                }
+                if let Some(sb) = action
+                    .payload
+                    .get("secondaryButton")
+                    .filter(|v| v.is_object())
+                {
+                    apply_setup_button_json(&mut self.ui_schema.secondary_button, sb);
+                }
+            }
+            "ui.modal" => {
+                let title = action
+                    .payload
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let message = action
+                    .payload
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let mut buttons: Vec<MiniAppPopupButton> = action
+                    .payload
+                    .get("buttons")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .enumerate()
+                            .filter_map(|(idx, item)| {
+                                let obj = item.as_object()?;
+                                let id = obj
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| format!("btn_{idx}"));
+                                let btn_type = obj
+                                    .get("type")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("default")
+                                    .to_string();
+                                let text = obj
+                                    .get("text")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(&id)
+                                    .to_string();
+                                Some(MiniAppPopupButton { id, btn_type, text })
+                            })
+                            .take(4)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if buttons.is_empty() {
+                    buttons.push(MiniAppPopupButton {
+                        id: "ok".to_string(),
+                        btn_type: "ok".to_string(),
+                        text: "OK".to_string(),
+                    });
+                }
+                self.custom_popup = Some(MiniAppPopupState {
+                    title,
+                    message,
+                    buttons,
+                });
+            }
+            "ui.openExternal" => {
+                if let Some(url) = action
+                    .payload
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| {
+                        let b = s.as_bytes();
+                        let is_http = b
+                            .get(..7)
+                            .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+                            || b.get(..8)
+                                .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"));
+                        is_http && browser_policy::is_public_http_url(s)
+                    })
+                {
+                    self.pending_actions
+                        .push_back(BotWebViewPendingAction::OpenInBrowser {
+                            path: url.to_string(),
+                        });
+                }
+            }
+            _ => {
+                self.pending_actions
+                    .push_back(BotWebViewPendingAction::FappShellAction(action));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_fapp_shell_action_for_test(&mut self, action: HostShellAction) {
+        self.apply_fapp_shell_action(action);
     }
 
     pub fn launch(&mut self, bot: AttachBotEntry, url: impl Into<String>) {
@@ -378,6 +799,9 @@ impl BotAttachWebView {
     }
 
     pub fn load_context(&mut self, ctx: MiniAppLaunchContext) {
+        self.active_fapp_id = None;
+        self.fapp_offline_mode = false;
+        self.last_fapp_rpc_response = None;
         let tos_accepted = ctx.app.app_tos_accepted || ctx.app.is_installed;
         let entry = AttachBotEntry {
             bot_id: ctx.app.bot_user_id.max(0) as u64,
@@ -444,6 +868,9 @@ impl BotAttachWebView {
         self.active_bot = None;
         self.url.clear();
         self.app_id = None;
+        self.active_fapp_id = None;
+        self.fapp_offline_mode = false;
+        self.last_fapp_rpc_response = None;
         self.launching_short_name.clear();
         self.menu_open = false;
         self.confirm_close_open = false;
@@ -462,6 +889,9 @@ impl BotAttachWebView {
         self.active_bot = None;
         self.launch_context = None;
         self.app_id = None;
+        self.active_fapp_id = None;
+        self.fapp_offline_mode = false;
+        self.last_fapp_rpc_response = None;
         self.bot_id = 0;
         self.bot_username.clear();
         self.companion_chat_id = None;
@@ -762,9 +1192,13 @@ impl BotAttachWebView {
         let _ = (event_type, event_data_json);
     }
 
-    /// Builds the resolved `http(s)://...#tgWebAppData=...` URL for loading in native `WKWebView`.
+    /// Builds the resolved `http(s)://...#tgWebAppData=...` or offline `fabushi-app://...` URL
+    /// for loading in native `WKWebView`.
     pub fn resolved_webview_url(&self) -> String {
         let raw = self.url.trim();
+        if is_fabushi_app_uri(raw) {
+            return raw.to_string();
+        }
         let server_base = self.server_base_url.trim().trim_end_matches('/');
         let base_url = if raw.is_empty() || raw.starts_with("gpui-miniapp://") {
             if server_base.is_empty() {
@@ -1255,7 +1689,15 @@ impl BotAttachWebView {
             if let Some(ref mut wv) = self.macos_webview {
                 wv.set_drag_passthrough(self.drag_passthrough);
                 wv.set_allow_first_responder(allow_focus);
-                if resolved_url.starts_with("http://") || resolved_url.starts_with("https://") {
+                if resolved_url.starts_with("http://")
+                    || resolved_url.starts_with("https://")
+                    || is_fabushi_app_uri(&resolved_url)
+                {
+                    if is_fabushi_app_uri(&resolved_url) {
+                        if let Some(ref host) = self.fapp_host {
+                            set_active_desktop_fapp_host(Some(Arc::clone(host)));
+                        }
+                    }
                     let same_url = wv.loaded_url() == resolved_url;
                     if !same_url {
                         self.webmcp_ready_probe_sent = false;
@@ -1303,8 +1745,18 @@ impl BotAttachWebView {
         }
     }
 
-    /// Processes an incoming Telegram WebApp JS bridge event (`TelegramWebviewProxy.postEvent`).
+    /// Processes an incoming Telegram WebApp JS bridge event (`TelegramWebviewProxy.postEvent`),
+    /// a `fabushi.host.v1` JSON-RPC bridge message (`__fabushi_host_rpc`), or a native WebContent
+    /// crash notification (`__fabushi_app_crashed`).
     pub fn handle_bridge_event(&mut self, event_type: &str, event_data: &str) {
+        if event_type.trim() == "__fabushi_host_rpc" {
+            let _ = self.handle_fabushi_host_rpc_json(event_data);
+            return;
+        }
+        if event_type.trim() == "__fabushi_app_crashed" {
+            self.handle_fabushi_app_crash(event_data);
+            return;
+        }
         let parsed: serde_json::Value = serde_json::from_str(event_data).unwrap_or_default();
         match event_type.trim() {
             "web_app_request_write_access" => {

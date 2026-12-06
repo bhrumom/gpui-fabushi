@@ -1,0 +1,849 @@
+//! Typed HTTP client methods for the canonical Fabushi Installable Mini-App (`.fapp`)
+//! server API (`/api/v1/fabushi/apps/*`).
+
+use crate::client::TelegramClient;
+use crate::net::http_client::{HttpClient, HttpClientError};
+use crate::net::http_helpers::{decode_json_response, extract_api_error, percent_encode_rfc3986};
+use gpui_telegram_proto::miniapp_package_contracts::{
+    AppCatalogItemDto, AppCatalogResponse, AppPlatform, AppSyncDeltaBatch, AppTrustTier,
+    FABUSHI_FAPP_MIME_TYPE, InstalledAppsStateResponse, PublishAppPackageResponse,
+    UpsertInstalledAppsRequest,
+};
+use reqwest::{Method, header};
+use sha2::{Digest, Sha256};
+
+/// HTTP response header carrying the canonical lowercase hex SHA-256 of a `.fapp` archive.
+pub const HEADER_FABUSHI_PACKAGE_SHA256: &str = "x-fabushi-package-sha256";
+
+/// Maximum compressed `.fapp` archive size (64 MiB, aligned with Contract #6).
+pub const MAX_FAPP_PACKAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Optional query parameters for `GET /api/v1/fabushi/apps/catalog`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FappCatalogQuery {
+    pub q: Option<String>,
+    pub category: Option<String>,
+    pub platform: Option<AppPlatform>,
+    pub trust_tier: Option<AppTrustTier>,
+}
+
+/// Verified binary payload returned by `GET /api/v1/fabushi/apps/packages/{app_id}/{version}.fapp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadedFappPackage {
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+    pub etag: Option<String>,
+    pub content_type: Option<String>,
+}
+
+fn validate_fapp_app_id(raw: &str) -> Result<&str, HttpClientError> {
+    let app_id = raw.trim();
+    let valid_len = (3..=96).contains(&app_id.len()) && !app_id.contains("..");
+    let mut parts = app_id.split('.');
+    let first_ok = parts.next().is_some_and(|seg| {
+        let mut chars = seg.chars();
+        !seg.ends_with('-')
+            && chars.next().is_some_and(|c| c.is_ascii_lowercase())
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    });
+    let rest: Vec<&str> = parts.collect();
+    let rest_ok = !rest.is_empty()
+        && rest.iter().all(|seg| {
+            let mut chars = seg.chars();
+            !seg.ends_with('-')
+                && chars
+                    .next()
+                    .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        });
+    if !valid_len || !first_ok || !rest_ok {
+        return Err(HttpClientError::Api {
+            status: 400,
+            message: format!(
+                "Invalid .fapp app_id '{app_id}': expected reverse-DNS identifier (e.g. com.fabushi.global-dharma)"
+            ),
+        });
+    }
+    Ok(app_id)
+}
+
+fn normalize_fapp_version(raw: &str) -> Result<&str, HttpClientError> {
+    let trimmed = raw.trim();
+    let version = trimmed.strip_suffix(".fapp").unwrap_or(trimmed);
+    let chars_ok = version
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'));
+    if version.is_empty()
+        || version.len() > 128
+        || version.starts_with('.')
+        || version.ends_with('.')
+        || version.contains("..")
+        || !chars_ok
+    {
+        return Err(HttpClientError::Api {
+            status: 400,
+            message: format!("Invalid .fapp package version '{raw}'"),
+        });
+    }
+    Ok(version)
+}
+
+fn digest_to_hex_lower(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(digest.len() * 2);
+    for &b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn eq_hex_constant_time(a: &str, b: &str) -> bool {
+    let a_lower = a.trim().to_ascii_lowercase();
+    let b_lower = b.trim().to_ascii_lowercase();
+    if a_lower.len() != b_lower.len() {
+        return false;
+    }
+    let diff = a_lower
+        .bytes()
+        .zip(b_lower.bytes())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    diff == 0
+}
+
+fn parse_expected_package_sha256(
+    headers: &header::HeaderMap,
+) -> Result<Option<String>, HttpClientError> {
+    let mut all = headers.get_all(HEADER_FABUSHI_PACKAGE_SHA256).iter();
+    let Some(first) = all.next() else {
+        return Ok(None);
+    };
+    if all.next().is_some() {
+        return Err(HttpClientError::Api {
+            status: 502,
+            message: "Duplicate X-Fabushi-Package-Sha256 response headers".to_string(),
+        });
+    }
+    let raw = first.to_str().map_err(|_| HttpClientError::Api {
+        status: 502,
+        message: "Malformed non-UTF8 X-Fabushi-Package-Sha256 response header".to_string(),
+    })?;
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(HttpClientError::Api {
+            status: 502,
+            message: "Malformed X-Fabushi-Package-Sha256 response header (expected 64 hex chars)"
+                .to_string(),
+        });
+    }
+    Ok(Some(normalized))
+}
+
+impl HttpClient {
+    /// Lists installable `.fapp` catalog entries via `GET /api/v1/fabushi/apps/catalog`.
+    pub async fn list_fapp_catalog(
+        &self,
+        token: Option<&str>,
+        query: &FappCatalogQuery,
+    ) -> Result<AppCatalogResponse, HttpClientError> {
+        let mut params = Vec::new();
+        if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(format!("q={}", percent_encode_rfc3986(q)));
+        }
+        if let Some(cat) = query
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            params.push(format!("category={}", percent_encode_rfc3986(cat)));
+        }
+        if let Some(platform) = query.platform {
+            params.push(format!("platform={}", platform.as_str()));
+        }
+        if let Some(tier) = query.trust_tier {
+            params.push(format!("trustTier={}", tier.as_str()));
+        }
+        let path = if params.is_empty() {
+            "/api/v1/fabushi/apps/catalog".to_string()
+        } else {
+            format!("/api/v1/fabushi/apps/catalog?{}", params.join("&"))
+        };
+        self.request_json(Method::GET, &path, token, None::<&()>)
+            .await
+    }
+
+    /// Fetches a single `.fapp` catalog detail (manifest + version list + sha256) via
+    /// `GET /api/v1/fabushi/apps/catalog/{app_id}`.
+    pub async fn get_fapp_catalog_item(
+        &self,
+        token: Option<&str>,
+        app_id: &str,
+    ) -> Result<AppCatalogItemDto, HttpClientError> {
+        let app_id = validate_fapp_app_id(app_id)?;
+        let path = format!(
+            "/api/v1/fabushi/apps/catalog/{}",
+            percent_encode_rfc3986(app_id)
+        );
+        self.request_json(Method::GET, &path, token, None::<&()>)
+            .await
+    }
+
+    /// Downloads a `.fapp` archive via `GET /api/v1/fabushi/apps/packages/{app_id}/{version}.fapp`,
+    /// enforcing the 64 MiB hard cap via bounded chunked streaming and failing closed on
+    /// malformed or mismatched `X-Fabushi-Package-Sha256` headers (constant-time comparison).
+    pub async fn download_fapp_package(
+        &self,
+        token: Option<&str>,
+        app_id: &str,
+        version: &str,
+    ) -> Result<DownloadedFappPackage, HttpClientError> {
+        self.download_fapp_package_with_limit(token, app_id, version, MAX_FAPP_PACKAGE_BYTES)
+            .await
+    }
+
+    async fn download_fapp_package_with_limit(
+        &self,
+        token: Option<&str>,
+        app_id: &str,
+        version: &str,
+        max_bytes: usize,
+    ) -> Result<DownloadedFappPackage, HttpClientError> {
+        let app_id = validate_fapp_app_id(app_id)?;
+        let version = normalize_fapp_version(version)?;
+        let path = format!(
+            "/api/v1/fabushi/apps/packages/{}/{}.fapp",
+            percent_encode_rfc3986(app_id),
+            percent_encode_rfc3986(version)
+        );
+        let client = self.client.clone();
+        let url = self.endpoint_url(&path);
+        let bearer = token.map(str::to_string);
+        self.run_on_tokio(async move {
+            let mut req = client
+                .get(&url)
+                .header(header::ACCEPT, FABUSHI_FAPP_MIME_TYPE);
+            if let Some(ref tok) = bearer {
+                req = req.bearer_auth(tok);
+            }
+            let mut resp = req.send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+                let mut err_buf = Vec::new();
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    let take = MAX_ERROR_BODY_BYTES.saturating_sub(err_buf.len());
+                    if take == 0 {
+                        break;
+                    }
+                    err_buf.extend_from_slice(&chunk[..chunk.len().min(take)]);
+                    if err_buf.len() >= MAX_ERROR_BODY_BYTES {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&err_buf);
+                return Err(extract_api_error(status, &text));
+            }
+            if let Some(content_len) = resp.content_length() {
+                if content_len > max_bytes as u64 {
+                    return Err(HttpClientError::Api {
+                        status: 413,
+                        message: format!(
+                            "Downloaded .fapp Content-Length ({content_len} bytes) exceeds limit of {max_bytes} bytes"
+                        ),
+                    });
+                }
+            }
+            let expected_sha = parse_expected_package_sha256(resp.headers())?;
+            let etag = resp
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let content_type = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+
+            let initial_cap = resp
+                .content_length()
+                .and_then(|n| usize::try_from(n).ok())
+                .map(|n| n.min(max_bytes).min(1024 * 1024))
+                .unwrap_or(0);
+            let mut bytes = Vec::with_capacity(initial_cap);
+            let mut hasher = Sha256::new();
+            while let Some(chunk) = resp.chunk().await? {
+                if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(HttpClientError::Api {
+                        status: 413,
+                        message: format!(
+                            "Downloaded .fapp stream exceeds limit of {max_bytes} bytes"
+                        ),
+                    });
+                }
+                hasher.update(&chunk);
+                bytes.extend_from_slice(&chunk);
+            }
+            let actual_sha = digest_to_hex_lower(&hasher.finalize());
+            if let Some(expected) = expected_sha {
+                if !eq_hex_constant_time(&actual_sha, &expected) {
+                    return Err(HttpClientError::Api {
+                        status: 502,
+                        message: format!(
+                            "Downloaded .fapp SHA-256 mismatch (header={expected}, actual={actual_sha})"
+                        ),
+                    });
+                }
+            }
+            Ok(DownloadedFappPackage {
+                bytes,
+                sha256: actual_sha,
+                etag,
+                content_type,
+            })
+        })
+        .await
+    }
+
+    /// Publishes a verified `.fapp` archive via `POST /api/v1/fabushi/apps/packages`.
+    pub async fn publish_fapp_package(
+        &self,
+        token: &str,
+        fapp_bytes: &[u8],
+    ) -> Result<PublishAppPackageResponse, HttpClientError> {
+        if fapp_bytes.is_empty() {
+            return Err(HttpClientError::Api {
+                status: 400,
+                message: "Cannot publish an empty .fapp archive".to_string(),
+            });
+        }
+        if fapp_bytes.len() > MAX_FAPP_PACKAGE_BYTES {
+            return Err(HttpClientError::Api {
+                status: 413,
+                message: format!(
+                    "Cannot publish .fapp archive ({} bytes exceeds limit of {MAX_FAPP_PACKAGE_BYTES} bytes)",
+                    fapp_bytes.len()
+                ),
+            });
+        }
+        let client = self.client.clone();
+        let url = self.endpoint_url("/api/v1/fabushi/apps/packages");
+        let bearer = token.to_string();
+        let payload = fapp_bytes.to_vec();
+        self.run_on_tokio(async move {
+            let resp = client
+                .post(&url)
+                .bearer_auth(&bearer)
+                .header(header::CONTENT_TYPE, FABUSHI_FAPP_MIME_TYPE)
+                .body(payload)
+                .send()
+                .await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            decode_json_response(status, text)
+        })
+        .await
+    }
+
+    /// Fetches the user's cross-device desired installed-apps state via
+    /// `GET /api/v1/fabushi/apps/installed`.
+    pub async fn get_installed_fapp_apps(
+        &self,
+        token: &str,
+    ) -> Result<InstalledAppsStateResponse, HttpClientError> {
+        self.request_json(
+            Method::GET,
+            "/api/v1/fabushi/apps/installed",
+            Some(token),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// Upserts desired installed-apps state via `PUT /api/v1/fabushi/apps/installed`.
+    pub async fn upsert_installed_fapp_apps(
+        &self,
+        token: &str,
+        req: &UpsertInstalledAppsRequest,
+    ) -> Result<InstalledAppsStateResponse, HttpClientError> {
+        self.request_json(
+            Method::PUT,
+            "/api/v1/fabushi/apps/installed",
+            Some(token),
+            Some(req),
+        )
+        .await
+    }
+
+    /// Tombstones an app in the user's desired installed-apps state via
+    /// `DELETE /api/v1/fabushi/apps/installed/{app_id}`.
+    pub async fn delete_installed_fapp_app(
+        &self,
+        token: &str,
+        app_id: &str,
+    ) -> Result<InstalledAppsStateResponse, HttpClientError> {
+        let app_id = validate_fapp_app_id(app_id)?;
+        let path = format!(
+            "/api/v1/fabushi/apps/installed/{}",
+            percent_encode_rfc3986(app_id)
+        );
+        self.request_json(Method::DELETE, &path, Some(token), None::<&()>)
+            .await
+    }
+
+    /// Pulls incremental `storage.sync` LWW deltas via
+    /// `GET /api/v1/fabushi/apps/{app_id}/sync?sinceRev=<u64>`.
+    pub async fn pull_fapp_sync_deltas(
+        &self,
+        token: &str,
+        app_id: &str,
+        since_rev: u64,
+    ) -> Result<AppSyncDeltaBatch, HttpClientError> {
+        let app_id = validate_fapp_app_id(app_id)?;
+        let path = format!(
+            "/api/v1/fabushi/apps/{}/sync?sinceRev={since_rev}",
+            percent_encode_rfc3986(app_id)
+        );
+        self.request_json(Method::GET, &path, Some(token), None::<&()>)
+            .await
+    }
+
+    /// Pushes and LWW-merges `storage.sync` deltas via `POST /api/v1/fabushi/apps/{app_id}/sync`.
+    pub async fn push_fapp_sync_deltas(
+        &self,
+        token: &str,
+        app_id: &str,
+        batch: &AppSyncDeltaBatch,
+    ) -> Result<AppSyncDeltaBatch, HttpClientError> {
+        let app_id = validate_fapp_app_id(app_id)?;
+        let path = format!(
+            "/api/v1/fabushi/apps/{}/sync",
+            percent_encode_rfc3986(app_id)
+        );
+        self.request_json(Method::POST, &path, Some(token), Some(batch))
+            .await
+    }
+}
+
+impl TelegramClient {
+    pub async fn list_fapp_catalog(
+        &self,
+        query: &FappCatalogQuery,
+    ) -> Result<AppCatalogResponse, HttpClientError> {
+        let tok = self.token();
+        self.http_client
+            .list_fapp_catalog(tok.as_deref(), query)
+            .await
+    }
+
+    pub async fn get_fapp_catalog_item(
+        &self,
+        app_id: &str,
+    ) -> Result<AppCatalogItemDto, HttpClientError> {
+        let tok = self.token();
+        self.http_client
+            .get_fapp_catalog_item(tok.as_deref(), app_id)
+            .await
+    }
+
+    pub async fn download_fapp_package(
+        &self,
+        app_id: &str,
+        version: &str,
+    ) -> Result<DownloadedFappPackage, HttpClientError> {
+        let tok = self.token();
+        self.http_client
+            .download_fapp_package(tok.as_deref(), app_id, version)
+            .await
+    }
+
+    pub async fn publish_fapp_package(
+        &self,
+        fapp_bytes: &[u8],
+    ) -> Result<PublishAppPackageResponse, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client
+            .publish_fapp_package(&token, fapp_bytes)
+            .await
+    }
+
+    pub async fn get_installed_fapp_apps(
+        &self,
+    ) -> Result<InstalledAppsStateResponse, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client.get_installed_fapp_apps(&token).await
+    }
+
+    pub async fn upsert_installed_fapp_apps(
+        &self,
+        req: &UpsertInstalledAppsRequest,
+    ) -> Result<InstalledAppsStateResponse, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client
+            .upsert_installed_fapp_apps(&token, req)
+            .await
+    }
+
+    pub async fn delete_installed_fapp_app(
+        &self,
+        app_id: &str,
+    ) -> Result<InstalledAppsStateResponse, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client
+            .delete_installed_fapp_app(&token, app_id)
+            .await
+    }
+
+    pub async fn pull_fapp_sync_deltas(
+        &self,
+        app_id: &str,
+        since_rev: u64,
+    ) -> Result<AppSyncDeltaBatch, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client
+            .pull_fapp_sync_deltas(&token, app_id, since_rev)
+            .await
+    }
+
+    pub async fn push_fapp_sync_deltas(
+        &self,
+        app_id: &str,
+        batch: &AppSyncDeltaBatch,
+    ) -> Result<AppSyncDeltaBatch, HttpClientError> {
+        let token = self.require_token()?;
+        self.http_client
+            .push_fapp_sync_deltas(&token, app_id, batch)
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Router;
+    use axum::http::{HeaderValue, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn validate_fapp_app_id_and_version_reject_malformed_inputs() {
+        assert_eq!(
+            validate_fapp_app_id("com.fabushi.global-dharma").unwrap(),
+            "com.fabushi.global-dharma"
+        );
+        assert_eq!(
+            validate_fapp_app_id("app.v2.zen-1").unwrap(),
+            "app.v2.zen-1"
+        );
+        for bad in [
+            "",
+            "a",
+            "single",
+            "Com.Fabushi.App",
+            "com.fabushi.trailing-",
+            "com.-leading.app",
+            "com..double",
+            "com.fabushi/evil",
+            "1bad.start",
+            &format!("com.{}", "a".repeat(95)),
+        ] {
+            assert!(
+                validate_fapp_app_id(bad).is_err(),
+                "expected app_id `{bad}` to be rejected"
+            );
+        }
+
+        assert_eq!(normalize_fapp_version("1.4.0").unwrap(), "1.4.0");
+        assert_eq!(normalize_fapp_version("1.4.0.fapp").unwrap(), "1.4.0");
+        assert_eq!(
+            normalize_fapp_version("2.0.0-rc.1+build.7.fapp").unwrap(),
+            "2.0.0-rc.1+build.7"
+        );
+        for bad_ver in [
+            "",
+            ".fapp",
+            "../1.0.0",
+            "1.0.0/evil",
+            "1.0.0\\evil",
+            ".1.0.0",
+            "1.0.0.",
+            "1.0.0?foo=1",
+            &"1".repeat(129),
+        ] {
+            assert!(
+                normalize_fapp_version(bad_ver).is_err(),
+                "expected version `{bad_ver}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn eq_hex_constant_time_and_sha_header_parser_fail_closed() {
+        let valid_sha = digest_to_hex_lower(&Sha256::digest(b"hello-fapp"));
+        assert!(eq_hex_constant_time(&valid_sha, &valid_sha));
+        assert!(eq_hex_constant_time(&valid_sha, &valid_sha.to_uppercase()));
+        let mut flipped = valid_sha.clone();
+        flipped.pop();
+        flipped.push(if valid_sha.ends_with('0') { '1' } else { '0' });
+        assert!(!eq_hex_constant_time(&valid_sha, &flipped));
+        let first_flipped = format!(
+            "{}{}",
+            if valid_sha.starts_with('0') { '1' } else { '0' },
+            &valid_sha[1..]
+        );
+        assert!(!eq_hex_constant_time(&valid_sha, &first_flipped));
+        assert!(!eq_hex_constant_time(&valid_sha, &valid_sha[..63]));
+
+        // Absent header -> Ok(None)
+        let empty_headers = header::HeaderMap::new();
+        assert_eq!(parse_expected_package_sha256(&empty_headers).unwrap(), None);
+
+        // Valid 64-hex header -> Ok(Some(lowercase))
+        let mut ok_headers = header::HeaderMap::new();
+        ok_headers.insert(
+            HEADER_FABUSHI_PACKAGE_SHA256,
+            header::HeaderValue::from_str(&valid_sha.to_uppercase()).unwrap(),
+        );
+        assert_eq!(
+            parse_expected_package_sha256(&ok_headers).unwrap(),
+            Some(valid_sha.clone())
+        );
+
+        // Non-UTF8 header -> fail closed (502)
+        let mut non_utf8 = header::HeaderMap::new();
+        non_utf8.insert(
+            HEADER_FABUSHI_PACKAGE_SHA256,
+            header::HeaderValue::from_bytes(&[0xFF, 0xFE, b'a', b'b']).unwrap(),
+        );
+        match parse_expected_package_sha256(&non_utf8) {
+            Err(HttpClientError::Api { status: 502, .. }) => {}
+            other => panic!("expected 502 for non-UTF8 SHA header, got {other:?}"),
+        }
+
+        // Malformed / non-64-hex header -> fail closed (502)
+        for bad in ["", "abc123", &"z".repeat(64)] {
+            let mut h = header::HeaderMap::new();
+            h.insert(
+                HEADER_FABUSHI_PACKAGE_SHA256,
+                header::HeaderValue::from_str(bad).unwrap(),
+            );
+            match parse_expected_package_sha256(&h) {
+                Err(HttpClientError::Api { status: 502, .. }) => {}
+                other => panic!("expected 502 for malformed SHA `{bad}`, got {other:?}"),
+            }
+        }
+
+        // Duplicate headers -> fail closed (502)
+        let mut dup = header::HeaderMap::new();
+        dup.append(
+            HEADER_FABUSHI_PACKAGE_SHA256,
+            header::HeaderValue::from_str(&valid_sha).unwrap(),
+        );
+        dup.append(
+            HEADER_FABUSHI_PACKAGE_SHA256,
+            header::HeaderValue::from_str(&valid_sha).unwrap(),
+        );
+        match parse_expected_package_sha256(&dup) {
+            Err(HttpClientError::Api { status: 502, .. }) => {}
+            other => panic!("expected 502 for duplicate SHA headers, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_fapp_package_rejects_empty_and_oversized_upfront() {
+        let client = HttpClient::new("http://127.0.0.1:1".to_string());
+        match client.publish_fapp_package("tok", &[]).await {
+            Err(HttpClientError::Api { status: 400, .. }) => {}
+            other => panic!("expected 400 on empty publish payload, got {other:?}"),
+        }
+        let oversized = vec![0u8; MAX_FAPP_PACKAGE_BYTES + 1];
+        match client.publish_fapp_package("tok", &oversized).await {
+            Err(HttpClientError::Api { status: 413, .. }) => {}
+            other => panic!("expected 413 on oversized publish payload, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn download_fapp_package_enforces_sha256_and_64mib_caps() {
+        let payload = b"PK\x03\x04mock-fapp-archive-bytes".to_vec();
+        let valid_sha = digest_to_hex_lower(&Sha256::digest(&payload));
+
+        let p_ok = payload.clone();
+        let sha_ok = valid_sha.clone();
+        let p_bad = payload.clone();
+        let p_non_utf8 = payload.clone();
+        let p_short = payload.clone();
+
+        let router = Router::new()
+            .route(
+                "/api/v1/fabushi/apps/packages/com.example.ok/1.0.0.fapp",
+                get(move || {
+                    let body = p_ok.clone();
+                    let sha = sha_ok.clone();
+                    async move {
+                        let mut resp = (StatusCode::OK, body).into_response();
+                        resp.headers_mut().insert(
+                            HEADER_FABUSHI_PACKAGE_SHA256,
+                            HeaderValue::from_str(&sha).unwrap(),
+                        );
+                        resp.headers_mut().insert(
+                            axum::http::header::ETAG,
+                            HeaderValue::from_str(&format!("\"{sha}\"")).unwrap(),
+                        );
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/packages/com.example.mismatch/1.0.0.fapp",
+                get(move || {
+                    let body = p_bad.clone();
+                    async move {
+                        let mut resp = (StatusCode::OK, body).into_response();
+                        resp.headers_mut().insert(
+                            HEADER_FABUSHI_PACKAGE_SHA256,
+                            HeaderValue::from_static(
+                                "0000000000000000000000000000000000000000000000000000000000000000",
+                            ),
+                        );
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/packages/com.example.nonutf8/1.0.0.fapp",
+                get(move || {
+                    let body = p_non_utf8.clone();
+                    async move {
+                        let mut resp = (StatusCode::OK, body).into_response();
+                        resp.headers_mut().insert(
+                            HEADER_FABUSHI_PACKAGE_SHA256,
+                            HeaderValue::from_bytes(&[0xFF, 0xFE, 0xFD]).unwrap(),
+                        );
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/packages/com.example.malformed/1.0.0.fapp",
+                get(move || {
+                    let body = p_short.clone();
+                    async move {
+                        let mut resp = (StatusCode::OK, body).into_response();
+                        resp.headers_mut().insert(
+                            HEADER_FABUSHI_PACKAGE_SHA256,
+                            HeaderValue::from_static("not-a-sha256"),
+                        );
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/fabushi/apps/packages/com.example.stream/1.0.0.fapp",
+                get(|| async { (StatusCode::OK, vec![b'x'; 2048]).into_response() }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = HttpClient::new(format!("http://{addr}"));
+
+        // 1. Valid archive + matching SHA-256 succeeds.
+        let ok = client
+            .download_fapp_package(None, "com.example.ok", "1.0.0")
+            .await
+            .expect("valid download");
+        assert_eq!(ok.bytes, payload);
+        assert_eq!(ok.sha256, valid_sha);
+
+        // 2. Mismatched, non-UTF8, and malformed SHA-256 headers all fail closed with 502.
+        for bad_app in [
+            "com.example.mismatch",
+            "com.example.nonutf8",
+            "com.example.malformed",
+        ] {
+            match client.download_fapp_package(None, bad_app, "1.0.0").await {
+                Err(HttpClientError::Api { status: 502, .. }) => {}
+                other => panic!("expected 502 for `{bad_app}`, got {other:?}"),
+            }
+        }
+
+        // 3. Streaming body exceeding byte cap fails closed with 413.
+        match client
+            .download_fapp_package_with_limit(None, "com.example.stream", "1.0.0", 1024)
+            .await
+        {
+            Err(HttpClientError::Api { status: 413, .. }) => {}
+            other => panic!("expected 413 on stream overflow, got {other:?}"),
+        }
+
+        // 4. Content-Length > 64 MiB fails closed immediately with 413 (no OOM allocation).
+        let raw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raw_addr = raw_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = raw_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {FABUSHI_FAPP_MIME_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_FAPP_PACKAGE_BYTES + 1
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+        let raw_client = HttpClient::new(format!("http://{raw_addr}"));
+        match raw_client
+            .download_fapp_package(None, "com.example.huge", "1.0.0")
+            .await
+        {
+            Err(HttpClientError::Api { status: 413, .. }) => {}
+            other => panic!("expected 413 on >64 MiB Content-Length, got {other:?}"),
+        }
+
+        // 5. Chunked response without Content-Length exceeding max_bytes fails closed inside chunk loop with 413.
+        let chunk_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chunk_addr = chunk_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = chunk_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let header_block = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {FABUSHI_FAPP_MIME_TYPE}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header_block.as_bytes()).await;
+                // Send two 600-byte chunks (1200 bytes > 1024-byte cap).
+                let chunk_data = vec![b'z'; 600];
+                for _ in 0..2 {
+                    let _ = stream.write_all(b"258\r\n").await;
+                    let _ = stream.write_all(&chunk_data).await;
+                    let _ = stream.write_all(b"\r\n").await;
+                }
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+                let _ = stream.flush().await;
+            }
+        });
+        let chunk_client = HttpClient::new(format!("http://{chunk_addr}"));
+        match chunk_client
+            .download_fapp_package_with_limit(None, "com.example.chunked", "1.0.0", 1024)
+            .await
+        {
+            Err(HttpClientError::Api {
+                status: 413,
+                message,
+            }) => {
+                assert!(
+                    message.contains("stream exceeds limit"),
+                    "expected chunk-loop cap message, got: {message}"
+                );
+            }
+            other => panic!("expected 413 on chunked stream overflow, got {other:?}"),
+        }
+    }
+}
+

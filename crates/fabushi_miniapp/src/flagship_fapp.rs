@@ -1,0 +1,445 @@
+#![forbid(unsafe_code)]
+
+//! Flagship "全球法布施 / 禅房" (`com.fabushi.global-dharma`) `.fapp` bundle assets
+//! and deterministic signed package builder.
+//!
+//! Produces a canonical `application/vnd.fabushi.app+zip` package conforming to
+//! `fabushi.app/v1`, `fabushi.host.v1`, `integrity.sha256`, and `signature.ed25519`.
+
+#[cfg(feature = "fapp")]
+use std::collections::BTreeMap;
+
+#[cfg(feature = "fapp")]
+use ed25519_dalek::{Signer, SigningKey};
+#[cfg(feature = "fapp")]
+use sha2::{Digest, Sha256};
+
+pub const FLAGSHIP_APP_ID: &str = "com.fabushi.global-dharma";
+pub const FLAGSHIP_APP_SLUG: &str = "global-dharma";
+pub const FLAGSHIP_APP_VERSION: &str = "1.4.0";
+pub const FLAGSHIP_BUILTIN_KEY_ID: &str = "fabushi-official-v1";
+pub const FLAGSHIP_DEFAULT_SIGNED_AT: &str = "2026-12-06T00:00:00Z";
+
+/// Embedded canonical `fabushi.app/v1` manifest for 全球法布施 / 禅房.
+pub fn flagship_manifest_json() -> &'static str {
+    include_str!("../fapp/manifest.json")
+}
+
+/// Embedded static-scanner-clean `skills/SKILL.md` for 全球法布施 / 禅房.
+pub fn flagship_skill_md() -> &'static str {
+    include_str!("../fapp/skills/SKILL.md")
+}
+
+/// Embedded zero-token `DurableWorkflow` definition (`workflows/daily_merit_dedication.json`).
+pub fn flagship_workflow_json() -> &'static str {
+    include_str!("../fapp/workflows/daily_merit_dedication.json")
+}
+
+/// Embedded main L1 Declarative UI schema (`ui/schema.json`).
+pub fn flagship_ui_schema_json() -> &'static str {
+    include_str!("../fapp/ui/schema.json")
+}
+
+/// Embedded L1 live merit offering Message Card schema (`ui/message_card.json`).
+pub fn flagship_message_card_schema_json() -> &'static str {
+    include_str!("../fapp/ui/message_card.json")
+}
+
+/// Embedded L1 Context Inspector stats schema (`ui/context_inspector.json`).
+pub fn flagship_context_inspector_schema_json() -> &'static str {
+    include_str!("../fapp/ui/context_inspector.json")
+}
+
+/// Embedded SVG icon (`assets/icon.svg`).
+pub fn flagship_icon_svg() -> &'static str {
+    include_str!("../fapp/assets/icon.svg")
+}
+
+#[cfg(feature = "fapp")]
+fn builtin_flagship_signing_seed() -> [u8; 32] {
+    let digest = Sha256::digest(b"fabushi.flagship.official.embedded.ed25519.seed.v1:com.fabushi.global-dharma");
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&digest);
+    seed
+}
+
+/// Returns the 64-char hex Ed25519 public key corresponding to the deterministic
+/// built-in flagship signing key used by [`build_flagship_fapp_bytes`].
+#[cfg(feature = "fapp")]
+pub fn flagship_builtin_public_key_hex() -> String {
+    let key = SigningKey::from_bytes(&builtin_flagship_signing_seed());
+    hex::encode(key.verifying_key().to_bytes())
+}
+
+/// Collects all deterministic payload files (excluding `integrity.sha256` and `signature.ed25519`)
+/// for the flagship "全球法布施 / 禅房" `.fapp` archive.
+#[cfg(feature = "fapp")]
+pub fn flagship_payload_files() -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "manifest.json".to_string(),
+        flagship_manifest_json().as_bytes().to_vec(),
+    );
+    files.insert(
+        "logic/plugin.wasm".to_string(),
+        include_bytes!("../assets/fabushi_miniapp.wasm").to_vec(),
+    );
+    files.insert(
+        "ui/schema.json".to_string(),
+        flagship_ui_schema_json().as_bytes().to_vec(),
+    );
+    files.insert(
+        "ui/message_card.json".to_string(),
+        flagship_message_card_schema_json().as_bytes().to_vec(),
+    );
+    files.insert(
+        "ui/context_inspector.json".to_string(),
+        flagship_context_inspector_schema_json().as_bytes().to_vec(),
+    );
+    files.insert(
+        "ui/web/index.html".to_string(),
+        include_str!("../assets/hosted_bundle.html").as_bytes().to_vec(),
+    );
+    files.insert(
+        "skills/SKILL.md".to_string(),
+        flagship_skill_md().as_bytes().to_vec(),
+    );
+    files.insert(
+        "workflows/daily_merit_dedication.json".to_string(),
+        flagship_workflow_json().as_bytes().to_vec(),
+    );
+    files.insert(
+        "assets/icon.svg".to_string(),
+        flagship_icon_svg().as_bytes().to_vec(),
+    );
+    files.insert(
+        "assets/earth_texture.jpg".to_string(),
+        include_bytes!("../assets/earth_texture.jpg").to_vec(),
+    );
+    files.insert(
+        "assets/home_world_lightfield.webp".to_string(),
+        include_bytes!("../assets/home_world_lightfield.webp").to_vec(),
+    );
+    files.insert(
+        "assets/zen_room_backdrop_2d.webp".to_string(),
+        include_bytes!("../assets/zen_room_backdrop_2d.webp").to_vec(),
+    );
+    files.insert(
+        "assets/concap.csv".to_string(),
+        include_bytes!("../assets/concap.csv").to_vec(),
+    );
+    files.insert(
+        "assets/r2-files-list.json".to_string(),
+        include_bytes!("../assets/r2-files-list.json").to_vec(),
+    );
+    files
+}
+
+/// Computes the canonical `integrity.sha256` body (`<64-hex-sha256>  <rel_path>\n` sorted)
+/// covering every archive file except `integrity.sha256` and `signature.ed25519`.
+#[cfg(feature = "fapp")]
+pub fn compute_integrity_manifest(files: &BTreeMap<String, Vec<u8>>) -> String {
+    let mut out = String::new();
+    for (path, bytes) in files {
+        if path == "integrity.sha256" || path == "signature.ed25519" {
+            continue;
+        }
+        let digest = hex::encode(Sha256::digest(bytes));
+        out.push_str(&digest);
+        out.push_str("  ");
+        out.push_str(path);
+        out.push('\n');
+    }
+    out
+}
+
+/// Produces the canonical `signature.ed25519` UTF-8 JSON envelope signing the exact
+/// raw bytes of `integrity.sha256`.
+#[cfg(feature = "fapp")]
+pub fn sign_integrity_bytes(
+    integrity_bytes: &[u8],
+    signing_key_seed: &[u8; 32],
+    key_id: &str,
+    signed_at: &str,
+) -> Result<String, String> {
+    if key_id.trim().is_empty() {
+        return Err("key_id cannot be empty".to_string());
+    }
+    let signing_key = SigningKey::from_bytes(signing_key_seed);
+    let sig = signing_key.sign(integrity_bytes);
+    let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    let sig_hex = hex::encode(sig.to_bytes());
+    let payload = serde_json::json!({
+        "algorithm": "ed25519",
+        "keyId": key_id,
+        "publicKey": pub_hex,
+        "signature": sig_hex,
+        "signedTarget": "integrity.sha256",
+        "signedAt": signed_at
+    });
+    serde_json::to_string_pretty(&payload)
+        .map(|mut s| {
+            s.push('\n');
+            s
+        })
+        .map_err(|e| format!("serialize signature.ed25519: {e}"))
+}
+
+#[cfg(feature = "fapp")]
+fn validate_archive_rel_path(path: &str) -> Result<(), String> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+    {
+        return Err(format!("invalid archive path '{path}'"));
+    }
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(format!("unsafe archive path segment in '{path}'"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "fapp")]
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+/// Packs a sorted map of validated POSIX relative paths into a deterministic standard ZIP
+/// archive (STORED method 0, UTF-8 flag `0x0800`, fixed DOS timestamp `1980-01-01 00:00:00`,
+/// POSIX regular file mode `0644`).
+#[cfg(feature = "fapp")]
+pub fn pack_deterministic_zip(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, String> {
+    if files.len() > 1024 {
+        return Err(format!("too many archive files: {} > 1024", files.len()));
+    }
+    let mut out = Vec::new();
+    let mut central_dir = Vec::new();
+    let mut total_uncompressed: u64 = 0;
+
+    for (path, data) in files {
+        validate_archive_rel_path(path)?;
+        let name_bytes = path.as_bytes();
+        let name_len = u16::try_from(name_bytes.len())
+            .map_err(|_| format!("archive path too long: '{path}'"))?;
+        if data.len() > 32 * 1024 * 1024 {
+            return Err(format!("archive entry '{path}' exceeds 32 MiB limit"));
+        }
+        total_uncompressed = total_uncompressed.saturating_add(data.len() as u64);
+        if total_uncompressed > 128 * 1024 * 1024 {
+            return Err("total uncompressed size exceeds 128 MiB limit".to_string());
+        }
+
+        let data_len = u32::try_from(data.len())
+            .map_err(|_| format!("archive entry '{path}' exceeds u32 size"))?;
+        let local_offset = u32::try_from(out.len())
+            .map_err(|_| "archive offset exceeds 4 GiB ZIP32 limit".to_string())?;
+        let crc = crc32_ieee(data);
+
+        // Local File Header
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed 2.0
+        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
+        out.extend_from_slice(&0u16.to_le_bytes()); // method 0 = STORED
+        out.extend_from_slice(&0u16.to_le_bytes()); // DOS time 00:00:00
+        out.extend_from_slice(&0x0021u16.to_le_bytes()); // DOS date 1980-01-01
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central Directory File Header
+        central_dir.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central_dir.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes()); // UNIX + 2.0
+        central_dir.extend_from_slice(&20u16.to_le_bytes());
+        central_dir.extend_from_slice(&0x0800u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes());
+        central_dir.extend_from_slice(&0x0021u16.to_le_bytes());
+        central_dir.extend_from_slice(&crc.to_le_bytes());
+        central_dir.extend_from_slice(&data_len.to_le_bytes());
+        central_dir.extend_from_slice(&data_len.to_le_bytes());
+        central_dir.extend_from_slice(&name_len.to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central_dir.extend_from_slice(&(0o100644u32 << 16).to_le_bytes()); // POSIX regular file
+        central_dir.extend_from_slice(&local_offset.to_le_bytes());
+        central_dir.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = u32::try_from(out.len())
+        .map_err(|_| "central directory offset exceeds ZIP32 limit".to_string())?;
+    let cd_size = u32::try_from(central_dir.len())
+        .map_err(|_| "central directory size exceeds ZIP32 limit".to_string())?;
+    let entry_count = u16::try_from(files.len())
+        .map_err(|_| "entry count exceeds ZIP32 limit".to_string())?;
+
+    out.extend_from_slice(&central_dir);
+
+    // End of Central Directory Record
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&entry_count.to_le_bytes());
+    out.extend_from_slice(&entry_count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+
+    Ok(out)
+}
+
+/// Builds a deterministic, Ed25519-signed `.fapp` artifact for "全球法布施 / 禅房"
+/// (`com.fabushi.global-dharma` v1.4.0) using the caller-provided 32-byte Ed25519 seed.
+#[cfg(feature = "fapp")]
+pub fn build_flagship_fapp_bytes_signed(
+    signing_key_seed: &[u8; 32],
+    key_id: &str,
+    signed_at: &str,
+) -> Result<Vec<u8>, String> {
+    let mut files = flagship_payload_files();
+    let integrity = compute_integrity_manifest(&files);
+    let signature = sign_integrity_bytes(integrity.as_bytes(), signing_key_seed, key_id, signed_at)?;
+    files.insert("integrity.sha256".to_string(), integrity.into_bytes());
+    files.insert("signature.ed25519".to_string(), signature.into_bytes());
+    pack_deterministic_zip(&files)
+}
+
+/// Builds a deterministic, unsigned `.fapp` artifact (with `integrity.sha256`, no `signature.ed25519`)
+/// suitable for `localDev` workflows or external offline signing pipelines.
+#[cfg(feature = "fapp")]
+pub fn build_flagship_fapp_bytes_unsigned() -> Result<Vec<u8>, String> {
+    let mut files = flagship_payload_files();
+    let integrity = compute_integrity_manifest(&files);
+    files.insert("integrity.sha256".to_string(), integrity.into_bytes());
+    pack_deterministic_zip(&files)
+}
+
+/// Builds the deterministic signed flagship `.fapp` package bytes for "全球法布施 / 禅房"
+/// (`com.fabushi.global-dharma` v1.4.0) ready for Desktop, Server, Mobile, Extension, and tests.
+#[cfg(feature = "fapp")]
+pub fn build_flagship_fapp_bytes() -> Result<Vec<u8>, String> {
+    let seed = builtin_flagship_signing_seed();
+    build_flagship_fapp_bytes_signed(&seed, FLAGSHIP_BUILTIN_KEY_ID, FLAGSHIP_DEFAULT_SIGNED_AT)
+}
+
+#[cfg(all(test, feature = "fapp"))]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    #[test]
+    fn flagship_manifest_and_bundled_json_parse_cleanly() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(flagship_manifest_json()).expect("valid manifest.json");
+        assert_eq!(manifest["schema"], "fabushi.app/v1");
+        assert_eq!(manifest["id"], FLAGSHIP_APP_ID);
+        assert_eq!(manifest["slug"], FLAGSHIP_APP_SLUG);
+        assert_eq!(manifest["version"], FLAGSHIP_APP_VERSION);
+        assert_eq!(manifest["trustTier"], "official");
+        assert!(manifest["contributions"]["navRail"].is_array());
+        assert_eq!(
+            manifest["contributions"]["slashCommands"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(
+            manifest["contributions"]["aiTools"].as_array().unwrap().len(),
+            4
+        );
+
+        let wf: serde_json::Value =
+            serde_json::from_str(flagship_workflow_json()).expect("valid workflow json");
+        assert_eq!(wf["workflow_id"], "daily_merit_dedication");
+        assert_eq!(wf["nodes"].as_array().unwrap().len(), 3);
+
+        let ui: serde_json::Value =
+            serde_json::from_str(flagship_ui_schema_json()).expect("valid ui/schema.json");
+        assert!(!ui["widgets"].as_array().unwrap().is_empty());
+
+        let card: serde_json::Value =
+            serde_json::from_str(flagship_message_card_schema_json()).expect("valid card json");
+        assert!(card["title"].as_str().unwrap().contains("功德回向卡"));
+
+        let insp: serde_json::Value =
+            serde_json::from_str(flagship_context_inspector_schema_json())
+                .expect("valid inspector json");
+        assert!(insp["title"].as_str().unwrap().contains("统计"));
+
+        assert!(flagship_skill_md().contains("com.fabushi.global-dharma"));
+        assert!(flagship_icon_svg().contains("<svg"));
+    }
+
+    #[test]
+    fn build_flagship_fapp_bytes_is_deterministic_and_verifies_ed25519() {
+        let b1 = build_flagship_fapp_bytes().expect("build 1");
+        let b2 = build_flagship_fapp_bytes().expect("build 2");
+        assert_eq!(b1, b2, "flagship .fapp build must be bit-for-bit deterministic");
+        assert!(b1.starts_with(b"PK\x03\x04"), "must be valid ZIP archive");
+
+        let files = flagship_payload_files();
+        assert!(files.contains_key("manifest.json"));
+        assert!(files.contains_key("logic/plugin.wasm"));
+        assert!(files.contains_key("ui/schema.json"));
+        assert!(files.contains_key("ui/web/index.html"));
+        assert!(files.contains_key("skills/SKILL.md"));
+        assert!(files.contains_key("workflows/daily_merit_dedication.json"));
+
+        let integrity = compute_integrity_manifest(&files);
+        assert_eq!(integrity.lines().count(), files.len());
+        let seed = builtin_flagship_signing_seed();
+        let sig_json = sign_integrity_bytes(
+            integrity.as_bytes(),
+            &seed,
+            FLAGSHIP_BUILTIN_KEY_ID,
+            FLAGSHIP_DEFAULT_SIGNED_AT,
+        )
+        .expect("sign integrity");
+        let sig_val: serde_json::Value = serde_json::from_str(&sig_json).unwrap();
+        assert_eq!(sig_val["algorithm"], "ed25519");
+        assert_eq!(sig_val["signedTarget"], "integrity.sha256");
+        assert_eq!(sig_val["publicKey"], flagship_builtin_public_key_hex());
+
+        let pub_bytes: [u8; 32] = hex::decode(sig_val["publicKey"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let sig_bytes: [u8; 64] = hex::decode(sig_val["signature"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let vk = VerifyingKey::from_bytes(&pub_bytes).unwrap();
+        let sig = Signature::from_bytes(&sig_bytes);
+        vk.verify(integrity.as_bytes(), &sig)
+            .expect("Ed25519 signature must verify against raw integrity.sha256 bytes");
+    }
+
+    #[test]
+    fn deterministic_zip_rejects_zip_slip_paths() {
+        let mut bad = BTreeMap::new();
+        bad.insert("../evil.txt".to_string(), b"nope".to_vec());
+        assert!(pack_deterministic_zip(&bad).is_err());
+
+        let mut bad_abs = BTreeMap::new();
+        bad_abs.insert("/etc/passwd".to_string(), b"nope".to_vec());
+        assert!(pack_deterministic_zip(&bad_abs).is_err());
+    }
+}

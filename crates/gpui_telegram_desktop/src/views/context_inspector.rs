@@ -321,6 +321,13 @@ pub struct ContextInspector {
     pub floating_hero_avatar_hidden: bool,
     /// Live synchronized snapshot of the built-in `BrowserWorkspace` shown in Bot Profile (`bot资料页`).
     pub synced_browser: crate::views::drawer::inspector_tabs::SyncedBrowserProfileSnapshot,
+    /// Projected L1 `MiniAppUiSchema` sections from installed `.fapp` `contextInspector` contributions.
+    pub fapp_inspector_sections:
+        Vec<crate::components::bots::fapp_host::ProjectedContextInspectorSection>,
+    /// Pending `.fapp` `app_id` requested to open from the Context Inspector `Apps` section.
+    pub pending_fapp_open_app_id: Option<String>,
+    /// Pending `(app_id, action_id)` triggered by a widget button inside the Context Inspector `Apps` section.
+    pub pending_fapp_widget_action: Option<(String, String)>,
 }
 
 impl ContextInspector {
@@ -456,7 +463,26 @@ impl ContextInspector {
             floating_hero_avatar_hidden: false,
             synced_browser:
                 crate::views::drawer::inspector_tabs::SyncedBrowserProfileSnapshot::default(),
+            fapp_inspector_sections: Vec::new(),
+            pending_fapp_open_app_id: None,
+            pending_fapp_widget_action: None,
         }
+    }
+
+    /// Updates the Context Inspector `Apps` sections contributed by installed `.fapp` packages.
+    pub fn set_fapp_inspector_sections(
+        &mut self,
+        sections: Vec<crate::components::bots::fapp_host::ProjectedContextInspectorSection>,
+    ) {
+        self.fapp_inspector_sections = sections;
+    }
+
+    pub fn take_pending_fapp_open_app_id(&mut self) -> Option<String> {
+        self.pending_fapp_open_app_id.take()
+    }
+
+    pub fn take_pending_fapp_widget_action(&mut self) -> Option<(String, String)> {
+        self.pending_fapp_widget_action.take()
     }
 
     /// Updates the live built-in browser snapshot displayed inside Bot Profile (`bot资料页`).
@@ -3357,6 +3383,29 @@ impl Render for ContextInspector {
             );
         }
 
+        let fapp_apps_el = if active_tab == InspectorTab::Profile
+            && !self.fapp_inspector_sections.is_empty()
+        {
+            Some(
+                crate::components::bots::fapp_host_ui::render_context_inspector_fapp_sections(
+                    &self.fapp_inspector_sections,
+                    pal,
+                    lang,
+                    |this, app_id, cx| {
+                        this.pending_fapp_open_app_id = Some(app_id);
+                        cx.notify();
+                    },
+                    |this, app_id, action_id, cx| {
+                        this.pending_fapp_widget_action = Some((app_id, action_id));
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            )
+        } else {
+            None
+        };
+
         root.child(
             div()
                 .id("inspector-tab-scroll")
@@ -3366,7 +3415,8 @@ impl Render for ContextInspector {
                 .pb(px(18.0))
                 .pt(px(4.0))
                 .overflow_y_scroll()
-                .child(body),
+                .child(body)
+                .when_some(fapp_apps_el, |scroll, el| scroll.child(el)),
         )
         .into_any_element()
     }

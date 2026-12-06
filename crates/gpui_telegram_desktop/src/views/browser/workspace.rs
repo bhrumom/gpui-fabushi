@@ -6952,7 +6952,9 @@ impl BrowserWorkspace {
                     }
                     notify_shell_tabs = true;
                 }
-                WkWebViewEvent::BridgeMessage { .. } => {}
+                WkWebViewEvent::BridgeMessage { .. }
+                | WkWebViewEvent::FabushiHostRpc { .. }
+                | WkWebViewEvent::FabushiAppCrashed { .. } => {}
             }
         }
         if is_active {

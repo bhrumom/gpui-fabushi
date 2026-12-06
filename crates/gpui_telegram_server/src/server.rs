@@ -596,6 +596,9 @@ impl AppState {
         }
         let _ = db.purge_legacy_builtin_sticker_gif_catalog();
         let _ = db.seed_botfather_and_flagship_apps();
+        if let Err(err) = db.seed_flagship_fapp_if_absent() {
+            tracing::warn!("seed_flagship_fapp_if_absent failed: {}", err);
+        }
         match db.publish_openbot_marketplace_catalog() {
             Ok((apps, agents, skills)) => {
                 tracing::info!(
@@ -1487,6 +1490,7 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
     let main_router: Router = Router::new()
         .merge(routes::community::router())
         .merge(routes::fabushi_harness_router())
+        .merge(routes::fapp_apps::router())
         .merge(routes::extension_sign_in::router())
         .merge(routes::extension_bridge::router())
         .merge(routes::im_parity::router())
@@ -2893,8 +2897,13 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
                     tower_http::compression::predicate::NotForContentType::new(
                         "application/octet-stream",
                     ),
-                    tower_http::compression::predicate::NotForContentType::new(
-                        "application/vnd.ipld.car",
+                    tower_http::compression::predicate::Predicate::and(
+                        tower_http::compression::predicate::NotForContentType::new(
+                            "application/vnd.ipld.car",
+                        ),
+                        tower_http::compression::predicate::NotForContentType::new(
+                            gpui_telegram_proto::miniapp_package_contracts::FABUSHI_FAPP_MIME_TYPE,
+                        ),
                     ),
                 ),
             ),
@@ -2912,7 +2921,9 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         axum::http::HeaderName::from_static("ratelimit-reset"),
         axum::http::HeaderName::from_static("deprecation"),
         axum::http::HeaderName::from_static("x-fabushi-canonical-prefix"),
+        axum::http::HeaderName::from_static("x-fabushi-package-sha256"),
         axum::http::HeaderName::from_static("x-request-id"),
+        axum::http::header::ETAG,
         axum::http::header::RETRY_AFTER,
         axum::http::header::CONTENT_DISPOSITION,
     ]))

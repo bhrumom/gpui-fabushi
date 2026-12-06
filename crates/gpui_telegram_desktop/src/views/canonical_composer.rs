@@ -196,6 +196,8 @@ pub struct CanonicalComposer {
     pub hermes_slash_enabled: bool,
     pub(crate) hermes_ac_pinned_by_button: bool,
     pub bot_slash_commands: Vec<BotSlashCommandItem>,
+    /// Global `/slash` commands contributed by active installed `.fapp` packages (e.g. `/dharma`, `/zen`).
+    pub fapp_slash_commands: Vec<BotSlashCommandItem>,
     pub append_bot_username_on_slash: bool,
     pub bot_ac_visible: bool,
     pub bot_ac_matches: Vec<BotSlashCommandItem>,
@@ -330,6 +332,7 @@ impl CanonicalComposer {
             hermes_slash_enabled: false,
             hermes_ac_pinned_by_button: false,
             bot_slash_commands: Vec::new(),
+            fapp_slash_commands: Vec::new(),
             append_bot_username_on_slash: false,
             bot_ac_visible: false,
             bot_ac_matches: Vec::new(),
@@ -948,6 +951,20 @@ impl CanonicalComposer {
         self.bot_ac_matches.clear();
         self.bot_ac_selected = 0;
         self.bot_ac_pinned_by_button = false;
+        self.sync_autocomplete();
+    }
+
+    /// Registers global `/slash` commands contributed by installed `.fapp` packages.
+    pub fn set_fapp_slash_commands(&mut self, commands: Vec<BotSlashCommandItem>) {
+        if self.is_compose_isolated {
+            return;
+        }
+        self.fapp_slash_commands = commands;
+        self.sync_autocomplete();
+    }
+
+    pub fn clear_fapp_slash_commands(&mut self) {
+        self.fapp_slash_commands.clear();
         self.sync_autocomplete();
     }
 

@@ -97,6 +97,7 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         ),
         (52, MIGRATION_V52_HOT_TABLE_INDEXES),
         (53, crate::db::schema::MIGRATION_V53_EXTENSION_SIGN_IN),
+        (54, crate::db::fapp_store::MIGRATION_V54_FAPP_APPS),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

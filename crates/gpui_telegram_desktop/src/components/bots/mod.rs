@@ -1,6 +1,15 @@
 //! Submodule: crates/gpui_telegram_desktop/src/components/bots
 pub mod bot_attach_web_view;
 pub use bot_attach_web_view::BotAttachWebView;
+pub mod fapp_host;
+pub mod fapp_host_sync;
+pub mod fapp_host_ui;
+pub use fapp_host::{
+    DesktopFappContributionsSnapshot, DesktopFappHost, DesktopFappInstallResult,
+    DesktopFappLaunchSpec, PendingPermissionDiffGate, ProjectedAiTool,
+    ProjectedContextInspectorSection, ProjectedNavRailApp, ProjectedSlashCommand,
+    SlashCommandDispatchResult,
+};
 #[cfg(target_os = "macos")]
 pub mod macos_wkwebview;
 #[cfg(target_os = "macos")]

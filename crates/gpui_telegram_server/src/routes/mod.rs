@@ -20,6 +20,7 @@ pub mod e2ee;
 pub mod extension_bridge;
 pub mod extension_sign_in;
 pub mod fabushi_harness;
+pub mod fapp_apps;
 pub mod hermes;
 pub mod hermes_opencode;
 pub mod im_parity;

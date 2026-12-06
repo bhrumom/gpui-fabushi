@@ -119,6 +119,7 @@ pub enum DaemonOp {
 pub enum AppOp {
     Open,
     Permissions,
+    Fapp(crate::app_commands::FappCliOp),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -583,23 +584,7 @@ pub fn parse_unified_command(
             })
         }
         "daemon" => parse_daemon(args, idx, opts, help_requested)?,
-        "app" => parse_simple_sub(
-            "app",
-            "open|permissions",
-            args,
-            idx,
-            opts,
-            help_requested,
-            |sub, pos| match sub {
-                "open" if pos.is_empty() => Ok(UnifiedCommand::App { op: AppOp::Open }),
-                "permissions" if pos.is_empty() => Ok(UnifiedCommand::App { op: AppOp::Permissions }),
-                "open" | "permissions" => Err(CliError::Usage(format!(
-                    "Unexpected argument '{}' for 'app'",
-                    pos[0]
-                ))),
-                other => Err(unknown_sub("app", other, "open|permissions")),
-            },
-        )?,
+        "app" => crate::app_commands::parse_app_command(args, idx, opts, help_requested)?,
         "auth" => parse_auth(args, idx, opts, help_requested)?,
         "user" => {
             if !matches_sub_or_flag(args, idx, help_requested, &["info", "wallet", "search"]) {

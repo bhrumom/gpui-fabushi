@@ -1572,6 +1572,9 @@ impl AppShell {
                 BotWebViewPendingAction::WebMcpResponseReady(resp) => {
                     self.client.send_webmcp_result(resp);
                 }
+                BotWebViewPendingAction::FappShellAction(action) => {
+                    self.handle_fapp_shell_action(action, cx);
+                }
             }
         }
     }

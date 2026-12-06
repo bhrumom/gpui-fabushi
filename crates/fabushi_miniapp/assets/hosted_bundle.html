@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
-  <title>全球法布施</title>
+  <title>全球法布施 / 禅房</title>
   <style>
     :root{--bg:#0B0E14;--bg2:#1B263B;--text:#E8EAF6;--purple:#7B1FA2;--pink:#E91E63;--gold:#FFD700;--zen:#D4AF37;--glass:rgba(255,255,255,.10);--border:rgba(255,255,255,.15)}
     *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -42,8 +42,8 @@
     .scroll{overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:8px;min-height:0}
     #toast{position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:20;background:rgba(20,24,36,.95);border:1px solid var(--gold);color:#fff;padding:9px 16px;border-radius:999px;font-size:12.5px;font-weight:600;display:none;max-width:90%;text-align:center}
     .ach-pop{position:fixed;top:54px;left:50%;transform:translateX(-50%);z-index:19;padding:12px 18px;border-radius:16px;background:linear-gradient(135deg,#2A1E08,#141722);border:1px solid var(--gold);color:#fff;display:flex;align-items:center;gap:10px}
+    .mode-badge{font-size:10px;padding:3px 8px;border-radius:999px;border:1px solid rgba(255,215,0,.35);color:var(--gold);background:rgba(11,14,20,.65)}
   </style>
-  <script src="/js/telegram-web-app.js"></script>
 </head>
 <body>
 <div id="app">
@@ -52,14 +52,435 @@
 </div>
 <script>
 (() => {
-  const tg = window.Telegram && window.Telegram.WebApp;
-  if (tg) { tg.ready(); tg.expand(); tg.setHeaderColor('#0B0E14'); tg.setBackgroundColor('#0B0E14'); }
+  const APP_ID = 'com.fabushi.global-dharma';
+  const HOST_PROTOCOL = 'fabushi.host.v1';
+  const LOCAL_STATE_KEY = 'fabushi:global-dharma:state:v1';
+
+  const isOfflineFappMode = () =>
+    window.location.protocol === 'fabushi-app:' ||
+    window.location.protocol === 'blob:' ||
+    window.location.protocol === 'data:' ||
+    window.location.protocol === 'file:' ||
+    !!window.__FABUSHI_OFFLINE_MODE__ ||
+    !!window.__FABUSHI_APP_ASSETS__ ||
+    typeof window.__FABUSHI_ASSET_URL__ === 'function';
+
+  // Dynamically load Telegram WebApp shim ONLY in online hosted mode when not already injected
+  if (!isOfflineFappMode() && !(window.Telegram && window.Telegram.WebApp)) {
+    const s = document.createElement('script');
+    s.src = '/js/telegram-web-app.js';
+    s.async = false;
+    s.onerror = () => {};
+    document.head.appendChild(s);
+  }
+
+  const getTg = () => (window.Telegram && window.Telegram.WebApp) || null;
+  const tgInit = () => {
+    const tg = getTg();
+    if (tg) {
+      try { tg.ready(); tg.expand(); tg.setHeaderColor('#0B0E14'); tg.setBackgroundColor('#0B0E14'); } catch (_) {}
+    }
+  };
+  tgInit();
+
   const _q = new URLSearchParams(window.location.search), _h = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
-  const initData = (tg && tg.initData) || window.__TG_INIT_DATA__ || _h.get('tgWebAppData') || _q.get('tgWebAppData') || _h.get('init_data') || _q.get('init_data') || '';
+  const getInitData = () => (getTg() && getTg().initData) || window.__TG_INIT_DATA__ || _h.get('tgWebAppData') || _q.get('tgWebAppData') || _h.get('init_data') || _q.get('init_data') || '';
+
+  // --- Canonical `fabushi.host.v1` JSON-RPC Bridge Client ---
+  function createFabushiHostBridge() {
+    let seq = 1;
+    const pending = new Map();
+    const listeners = new Map();
+    let capabilities = null;
+    let bridgeAvailable = false;
+
+    const hasNativeTransport = () =>
+      typeof window.__FABUSHI_HOST_BRIDGE__ === 'function' ||
+      !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.fabushiHost) ||
+      !!(window.FabushiNativeBridge && typeof window.FabushiNativeBridge.postMessage === 'function') ||
+      (window.parent && window.parent !== window);
+
+    const emitEvent = (event, payload) => {
+      const fns = listeners.get(event);
+      if (fns) fns.forEach(fn => { try { fn(payload); } catch (_) {} });
+    };
+
+    const handleInboundMessage = raw => {
+      let msg = raw;
+      if (typeof raw === 'string') {
+        try { msg = JSON.parse(raw); } catch (_) { return; }
+      }
+      if (!msg || msg.protocol !== HOST_PROTOCOL) return;
+      if (msg.id && pending.has(msg.id)) {
+        const entry = pending.get(msg.id);
+        pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        bridgeAvailable = true;
+        if (msg.ok) entry.resolve(msg.result);
+        else entry.reject(Object.assign(new Error(msg.error?.message || 'Host RPC error'), { code: msg.error?.code, kind: msg.error?.kind }));
+      } else if (msg.event) {
+        bridgeAvailable = true;
+        emitEvent(msg.event, msg.payload || {});
+      }
+    };
+
+    window.addEventListener('message', ev => handleInboundMessage(ev.data));
+    window.addEventListener('fabushi:hostMessage', ev => handleInboundMessage(ev && ev.detail));
+    window.__FABUSHI_HOST_ON_MESSAGE__ = handleInboundMessage;
+    const prevHostReceive = window.__fabushiHostReceive;
+    window.__fabushiHostReceive = payload => {
+      if (typeof prevHostReceive === 'function') {
+        try { prevHostReceive(payload); } catch (_) {}
+      }
+      handleInboundMessage(payload);
+    };
+
+    const call = (method, params = {}, timeoutMs = 1500) => {
+      const id = `req_${Date.now()}_${seq++}`;
+      const req = { protocol: HOST_PROTOCOL, id, appId: APP_ID, method, params };
+      if (typeof window.__FABUSHI_HOST_BRIDGE__ === 'function') {
+        return Promise.resolve(window.__FABUSHI_HOST_BRIDGE__(req)).then(resp => {
+          bridgeAvailable = true;
+          if (resp && resp.ok) return resp.result;
+          throw Object.assign(new Error(resp?.error?.message || 'Host RPC error'), { code: resp?.error?.code, kind: resp?.error?.kind });
+        });
+      }
+      if (!hasNativeTransport()) {
+        return Promise.reject(Object.assign(new Error('Host bridge unavailable'), { code: -32009, kind: 'OFFLINE_UNAVAILABLE' }));
+      }
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(Object.assign(new Error(`Host RPC timeout: ${method}`), { code: -32008, kind: 'TIMEOUT' }));
+        }, timeoutMs);
+        pending.set(id, { resolve, reject, timer });
+        try {
+          if (window.webkit?.messageHandlers?.fabushiHost) {
+            window.webkit.messageHandlers.fabushiHost.postMessage(JSON.stringify(req));
+          } else if (window.FabushiNativeBridge && typeof window.FabushiNativeBridge.postMessage === 'function') {
+            window.FabushiNativeBridge.postMessage(JSON.stringify(req));
+          } else if (window.parent && window.parent !== window) {
+            window.parent.postMessage(req, '*');
+          }
+        } catch (err) {
+          clearTimeout(timer);
+          pending.delete(id);
+          reject(err);
+        }
+      });
+    };
+
+    const negotiate = async () => {
+      try {
+        capabilities = await call('host.getCapabilities', {}, 600);
+        bridgeAvailable = true;
+      } catch (_) {
+        capabilities = {
+          protocol: HOST_PROTOCOL,
+          platform: isOfflineFappMode() ? 'offline' : 'web',
+          grantedCapabilities: [],
+          granted: [],
+          offlineMode: isOfflineFappMode() || !navigator.onLine,
+          offline: isOfflineFappMode() || !navigator.onLine,
+        };
+      }
+      return capabilities;
+    };
+
+    const hasCap = cap => {
+      if (!capabilities) return false;
+      const list = Array.isArray(capabilities.grantedCapabilities)
+        ? capabilities.grantedCapabilities
+        : Array.isArray(capabilities.granted)
+          ? capabilities.granted
+          : [];
+      return list.includes(cap);
+    };
+    const on = (event, fn) => {
+      if (!listeners.has(event)) listeners.set(event, new Set());
+      listeners.get(event).add(fn);
+    };
+
+    return { call, negotiate, hasCap, on, isAvailable: () => bridgeAvailable, getCapabilities: () => capabilities, handleInboundMessage };
+  }
+
+  const hostBridge = createFabushiHostBridge();
+
+  // --- Asset URL Resolver (offline .fapp + Extension Blob + online server) ---
+  function resolveAssetUrl(relPath, onlineUrl) {
+    if (typeof window.__FABUSHI_ASSET_URL__ === 'function') {
+      const resolved = window.__FABUSHI_ASSET_URL__(relPath);
+      if (resolved) return resolved;
+    }
+    if (window.__FABUSHI_APP_ASSETS__ && window.__FABUSHI_APP_ASSETS__[relPath]) {
+      return window.__FABUSHI_APP_ASSETS__[relPath];
+    }
+    if (window.location.protocol === 'fabushi-app:') {
+      return '/' + relPath.replace(/^\/+/, '');
+    }
+    return onlineUrl;
+  }
+
+  // --- Local-First Storage (`storage.sync` -> `storage.local` -> `Telegram.CloudStorage` -> `localStorage`) ---
+  function defaultLocalStore() {
+    return {
+      profile: {
+        user_id: 1,
+        username: 'dharma_practitioner',
+        display_name: '修行行者',
+        avatar_url: '',
+        bio: '愿以此功德，普及于一切',
+        user_no: 10001,
+        is_vip: false,
+        vip_plan: 'free',
+        vip_expires_at: null,
+        is_admin: false,
+        locale: 'zh-CN',
+        total_transfer_bytes: 0,
+        total_transfer_count: 0,
+        total_practice_sessions: 0,
+        total_practice_minutes: 0,
+        total_practice_chants: 0,
+        consecutive_days: 1,
+        locked_practice_title: null,
+      },
+      locked_practice: null,
+      practice_records: [],
+      unlocked_achievement_ids: [],
+      next_record_id: 1,
+    };
+  }
+
+  let localStore = defaultLocalStore();
+
+  function computePracticeStats(records) {
+    const today = new Date().toISOString().slice(0, 10);
+    let today_count = 0, today_duration_minutes = 0, total_count = 0, total_duration_minutes = 0;
+    let today_sutra = null;
+    const days = new Set(), bySub = new Map();
+    for (const r of records) {
+      total_count += Number(r.chant_count) || 0;
+      total_duration_minutes += Number(r.duration_minutes) || 0;
+      if (r.record_date) days.add(r.record_date);
+      if (r.record_date === today) {
+        today_count += Number(r.chant_count) || 0;
+        today_duration_minutes += Number(r.duration_minutes) || 0;
+        today_sutra = r.sutra_name;
+      }
+      const cur = bySub.get(r.sutra_name) || { sutra_name: r.sutra_name, count: 0, duration_minutes: 0, daysSet: new Set() };
+      cur.count += Number(r.chant_count) || 0;
+      cur.duration_minutes += Number(r.duration_minutes) || 0;
+      if (r.record_date) cur.daysSet.add(r.record_date);
+      bySub.set(r.sutra_name, cur);
+    }
+    return {
+      today_sutra,
+      today_count,
+      today_duration_minutes,
+      total_records: records.length,
+      total_count,
+      total_duration_minutes,
+      total_days: days.size,
+      consecutive_days: Math.max(days.size, 0),
+      by_subject: Array.from(bySub.values()).map(s => ({ sutra_name: s.sutra_name, count: s.count, duration_minutes: s.duration_minutes, days: s.daysSet.size })),
+    };
+  }
+
+  async function storageReadKey(key) {
+    if (hostBridge.isAvailable()) {
+      for (const method of ['storage.sync.get', 'storage.local.get']) {
+        try {
+          const res = await hostBridge.call(method, { keys: [key] }, 800);
+          const val = res?.items?.[key] ?? res?.[key];
+          if (typeof val === 'string' && val.length > 0) return val;
+        } catch (_) {}
+      }
+    }
+    try { return window.localStorage.getItem(key); } catch (_) { return null; }
+  }
+
+  async function storageWriteKey(key, value) {
+    try { window.localStorage.setItem(key, value); } catch (_) {}
+    if (hostBridge.isAvailable()) {
+      const items = { [key]: value };
+      hostBridge.call('storage.sync.set', { items }, 1000).catch(() =>
+        hostBridge.call('storage.local.set', { items }, 1000).catch(() => {})
+      );
+    }
+    const tg = getTg();
+    if (tg && tg.CloudStorage && typeof tg.CloudStorage.setItem === 'function') {
+      try { tg.CloudStorage.setItem(key, value); } catch (_) {}
+    }
+  }
+
+  async function loadLocalStore() {
+    const raw = await storageReadKey(LOCAL_STATE_KEY);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.profile) localStore = Object.assign(defaultLocalStore(), parsed);
+      } catch (_) {}
+    }
+    return localStore;
+  }
+
+  function persistLocalStore() {
+    storageWriteKey(LOCAL_STATE_KEY, JSON.stringify(localStore));
+  }
+
+  function handleOfflineEffect(ef) {
+    const body = ef.body || {};
+    if (ef.response_type === 'bootstrap') {
+      const stats = computePracticeStats(localStore.practice_records);
+      return {
+        response_type: 'bootstrap',
+        ok: true,
+        payload: {
+          profile: localStore.profile,
+          locked_practice: localStore.locked_practice,
+          leaderboard: [{
+            user_id: localStore.profile.user_id,
+            username: localStore.profile.username,
+            display_name: localStore.profile.display_name,
+            avatar: null,
+            total_bytes: localStore.profile.total_transfer_bytes,
+            total_bytes_formatted: `${localStore.profile.total_transfer_bytes} B`,
+            total_records: localStore.practice_records.length,
+            total_count: stats.total_count,
+            total_duration: stats.total_duration_minutes,
+            total_days: stats.total_days,
+            latest_sutra: stats.today_sutra,
+            latest_record_date: localStore.practice_records[0]?.record_date || null,
+            rank: 1,
+            follower_count: 0,
+            following_count: 0,
+            is_following: false,
+            is_self: true,
+          }],
+          practice_leaderboard: [],
+          practice_records: localStore.practice_records,
+          practice_stats: stats,
+          unlocked_achievement_ids: localStore.unlocked_achievement_ids,
+          online_global_sending_count: 1,
+          online_zen_room_count: 1,
+        },
+      };
+    }
+    if (ef.response_type === 'transfer_recorded') {
+      localStore.profile.total_transfer_bytes += Number(body.bytes_sent) || 0;
+      localStore.profile.total_transfer_count += Number(body.beam_count) || 1;
+      persistLocalStore();
+      return {
+        response_type: 'transfer_recorded',
+        ok: true,
+        payload: {
+          total_transfer_bytes: localStore.profile.total_transfer_bytes,
+          total_transfer_count: localStore.profile.total_transfer_count,
+        },
+      };
+    }
+    if (ef.response_type === 'practice_session_saved') {
+      const today = new Date().toISOString().slice(0, 10);
+      const rec = {
+        id: localStore.next_record_id++,
+        sutra_name: body.sutra || localStore.locked_practice?.title || '心经',
+        sutra_source: 'zen_room',
+        duration_minutes: Number(body.duration_minutes) || 1,
+        chant_count: Number(body.chant_count) || 1,
+        record_date: today,
+        local_time: new Date().toTimeString().slice(0, 5),
+        is_manual: false,
+        notes: body.notes || null,
+        start_time: null,
+        end_time: null,
+        created_at: new Date().toISOString(),
+      };
+      localStore.practice_records.unshift(rec);
+      localStore.profile.total_practice_sessions += 1;
+      localStore.profile.total_practice_minutes += rec.duration_minutes;
+      localStore.profile.total_practice_chants += rec.chant_count;
+      persistLocalStore();
+      return {
+        response_type: 'practice_session_saved',
+        ok: true,
+        payload: { record: rec, practice_stats: computePracticeStats(localStore.practice_records), profile: localStore.profile },
+      };
+    }
+    if (ef.response_type === 'practice_records_refreshed') {
+      if (ef.method === 'POST') {
+        localStore.practice_records.unshift({
+          id: localStore.next_record_id++,
+          sutra_name: body.sutra_name || '心经',
+          sutra_source: 'manual',
+          duration_minutes: Number(body.duration_minutes) || 0,
+          chant_count: Number(body.chant_count) || 1,
+          record_date: body.record_date || new Date().toISOString().slice(0, 10),
+          local_time: body.local_time || '08:00',
+          is_manual: true,
+          notes: body.notes || null,
+          start_time: null,
+          end_time: null,
+          created_at: new Date().toISOString(),
+        });
+      } else if (ef.method === 'PUT') {
+        const id = Number((ef.url || '').split('/').pop());
+        const idx = localStore.practice_records.findIndex(r => r.id === id);
+        if (idx >= 0) {
+          localStore.practice_records[idx] = Object.assign({}, localStore.practice_records[idx], body);
+        }
+      } else if (ef.method === 'DELETE') {
+        const id = Number((ef.url || '').split('/').pop());
+        localStore.practice_records = localStore.practice_records.filter(r => r.id !== id);
+      }
+      persistLocalStore();
+      return {
+        response_type: 'practice_records_refreshed',
+        ok: true,
+        payload: { practice_records: localStore.practice_records, practice_stats: computePracticeStats(localStore.practice_records) },
+      };
+    }
+    if (ef.response_type === 'profile_updated') {
+      if (body.display_name) localStore.profile.display_name = body.display_name;
+      if (body.bio != null) localStore.profile.bio = body.bio;
+      if (body.locale) localStore.profile.locale = body.locale;
+      if (body.locked_practice) {
+        localStore.locked_practice = body.locked_practice;
+        localStore.profile.locked_practice_title = body.locked_practice.title;
+      }
+      persistLocalStore();
+      return { response_type: 'profile_updated', ok: true, payload: { profile: localStore.profile, locked_practice: localStore.locked_practice } };
+    }
+    if (ef.response_type === 'membership_activated') {
+      localStore.profile.is_vip = true;
+      localStore.profile.vip_plan = body.plan || 'yearly';
+      persistLocalStore();
+      return { response_type: 'membership_activated', ok: true, payload: { profile: localStore.profile } };
+    }
+    if (ef.response_type === 'leaderboard_fetched') {
+      return { response_type: 'leaderboard_fetched', ok: true, payload: { kind: ef.url.includes('practice') ? 'practice' : 'global', entries: [] } };
+    }
+    if (ef.response_type === 'heartbeat_ack') {
+      return { response_type: 'heartbeat_ack', ok: true, payload: { activity_type: body.activity_type || 'global', online_count: 1 } };
+    }
+    if (ef.response_type === 'ai_chat_reply') {
+      const q = String(body.message || '').trim();
+      return {
+        response_type: 'ai_chat_reply',
+        ok: true,
+        payload: { reply: `南无阿弥陀佛。当前处于离线优先 (.fapp) 本地禅室模式，已收到您的提问「${q || '修行指引'}」。您可以随时在本地诵读八大经典、开启全球法布施或记录共修，联网后将自动同步功德数据。` },
+      };
+    }
+    return { response_type: ef.response_type, ok: true, payload: {} };
+  }
+
   const canvas = document.getElementById('scene'), ctx = canvas.getContext('2d');
   const hud = document.getElementById('hud'), tabsEl = document.getElementById('tabs'), sheetEl = document.getElementById('sheet'), toastEl = document.getElementById('toast'), filePicker = document.getElementById('file-picker');
   const enc = new TextEncoder(), dec = new TextDecoder(), imgs = {};
-  ['earth_texture.jpg', 'home_world_lightfield.webp', 'zen_room_backdrop_2d.webp'].forEach(n => { const im = new Image(); im.src = '/api/v1/fabushi-miniapp/assets/' + n; imgs[n] = im; });
+  ['earth_texture.jpg', 'home_world_lightfield.webp', 'zen_room_backdrop_2d.webp'].forEach(n => {
+    const im = new Image();
+    im.src = resolveAssetUrl('assets/' + n, '/api/v1/fabushi-miniapp/assets/' + n);
+    imgs[n] = im;
+  });
   let wasm = null, lastVm = null, bootError = null, lastUiRev = -1, lastSheetKey = '', lastTab = '', editRec = null, composing = false;
 
   const h = (tag, props, ...kids) => {
@@ -121,27 +542,64 @@
     }
   }
 
+  function triggerHaptic(style = 'light') {
+    if (hostBridge.isAvailable() && hostBridge.hasCap('ui.haptics')) {
+      hostBridge.call('ui.haptics', { style }, 400).catch(() => {});
+    }
+    const tg = getTg();
+    if (tg?.HapticFeedback?.impactOccurred) {
+      try { tg.HapticFeedback.impactOccurred(style); } catch (_) {}
+    }
+  }
+
+  function emitHostSendData(dataStr) {
+    if (hostBridge.isAvailable()) {
+      hostBridge.call('chat.sendData', { data: dataStr }, 1000).catch(() => {});
+    }
+    const tg = getTg();
+    if (tg && typeof tg.sendData === 'function') {
+      try { tg.sendData(dataStr); } catch (_) {}
+    }
+  }
+
   function runEffects(effects) {
     for (const ef of (effects || [])) {
       if (ef.kind === 'http') {
-        const headers = { 'X-Telegram-Init-Data': initData };
+        if (isOfflineFappMode() || !navigator.onLine) {
+          const offlineRes = handleOfflineEffect(ef);
+          setTimeout(() => applyResult(callStr('fabushi_wasm_apply_http', JSON.stringify(offlineRes))), 0);
+          continue;
+        }
+        const headers = { 'X-Telegram-Init-Data': getInitData() };
         if (window.__TG_AUTH_TOKEN__) headers['Authorization'] = 'Bearer ' + window.__TG_AUTH_TOKEN__;
         if (ef.body) headers['Content-Type'] = 'application/json';
         fetch(ef.url, { method: ef.method, headers, body: ef.body ? JSON.stringify(ef.body) : undefined })
           .then(async r => ({ response_type: ef.response_type, ok: r.ok, payload: await r.json().catch(() => ({})) }))
-          .then(res => applyResult(callStr('fabushi_wasm_apply_http', JSON.stringify(res))))
-          .catch(err => applyResult(callStr('fabushi_wasm_apply_http', JSON.stringify({ response_type: 'error', ok: false, error: String(err) }))));
-      } else if (ef.kind === 'cloud_storage_set' && tg && tg.CloudStorage) tg.CloudStorage.setItem(ef.key, ef.value);
-      else if (ef.kind === 'send_data' && tg && tg.sendData) tg.sendData(ef.data);
+          .then(res => {
+            if (!res.ok) return handleOfflineEffect(ef);
+            if (res.response_type === 'bootstrap' && res.payload?.profile) {
+              localStore.profile = res.payload.profile;
+              localStore.locked_practice = res.payload.locked_practice || null;
+              localStore.practice_records = res.payload.practice_records || [];
+              persistLocalStore();
+            }
+            return res;
+          })
+          .catch(() => handleOfflineEffect(ef))
+          .then(res => applyResult(callStr('fabushi_wasm_apply_http', JSON.stringify(res))));
+      } else if (ef.kind === 'cloud_storage_set') {
+        storageWriteKey(ef.key, ef.value);
+      } else if (ef.kind === 'send_data') {
+        emitHostSendData(ef.data);
+      }
     }
   }
+
   const segPill = (mode, can3d, cmdType, isZen) => h('div', { class: 'seg' + (isZen ? ' zen-seg' : '') }, ['two_d', 'three_d'].map(m => h('button', { class: mode === m ? 'on' : '', 'data-mode': m, text: (m === 'three_d' && !can3d ? '🔒 ' : '') + (m === 'two_d' ? '2D' : '3D'), onClick: () => dispatch({ type: cmdType, mode: m }) })));
 
   const snapshotSummary = () => {
     if (!lastVm) {
-      if (bootError) {
-        return { ok: false, boot_error: bootError, status_text: 'WASM 加载失败: ' + bootError };
-      }
+      if (bootError) return { ok: false, boot_error: bootError, status_text: 'WASM 加载失败: ' + bootError };
       return null;
     }
     let status_text = '';
@@ -153,40 +611,56 @@
       status_text = `已累计传经: ${lastVm.global_data_sent_formatted} · 页面: ${lastVm.active_tab || 'home'}`;
     }
     return {
+      appId: APP_ID,
+      offlineMode: isOfflineFappMode(),
       active_tab: lastVm.active_tab,
+      activeTab: lastVm.active_tab,
       is_transferring: lastVm.is_transferring,
+      isTransferring: lastVm.is_transferring,
       current_sending_scripture: lastVm.current_sending_scripture,
+      currentSendingScripture: lastVm.current_sending_scripture,
       current_sending_country: lastVm.current_sending_country,
+      currentSendingCountry: lastVm.current_sending_country,
       global_sent_count: lastVm.global_sent_count,
+      globalSentCount: lastVm.global_sent_count,
       global_data_sent_formatted: lastVm.global_data_sent_formatted,
+      globalDataSentFormatted: lastVm.global_data_sent_formatted,
       is_dharma_composer_mode: lastVm.is_dharma_composer_mode,
       is_in_session: lastVm.is_in_session,
+      isInSession: lastVm.is_in_session,
       chant_count: lastVm.chant_count,
+      chantCount: lastVm.chant_count,
+      todayChants: lastVm.practice_stats?.today_count || 0,
+      consecutiveDays: lastVm.practice_stats?.consecutive_days || 0,
       locked_practice: lastVm.locked_practice,
       total_transfer_bytes: lastVm.profile?.total_transfer_bytes,
       total_transfer_count: lastVm.profile?.total_transfer_count,
       total_practice_sessions: lastVm.profile?.total_practice_sessions,
       total_practice_chants: lastVm.profile?.total_practice_chants,
       status_text,
+      statusText: status_text,
     };
   };
 
   let lastReportedStatus = '', lastStatusPushAt = 0;
   function syncLiveMetrics(vm) {
     const byId = id => document.getElementById(id), s = vm.strings;
-    const oh = byId('online-home-pill'); if (oh) oh.textContent = `${s.online_global_prefix} ${vm.online_global_sending_count}`;
+    const oh = byId('online-home-pill'); if (oh) oh.textContent = isOfflineFappMode() ? `🪷 离线禅境 · ${vm.global_sent_count} 国` : `${s.online_global_prefix} ${vm.online_global_sending_count}`;
     const xt = byId('xfer-title'); if (xt) xt.textContent = `${vm.is_current_material_completed ? '已完成' : '正在发送'}《${vm.current_sending_scripture}》`;
     const xs = byId('xfer-stat'); if (xs) xs.textContent = `${vm.global_sent_count} 国 · ${vm.global_data_sent_formatted}`;
     const xb = byId('xfer-sub'); if (xb) xb.textContent = `发送到 ${vm.current_sending_country}${vm.is_looping ? ` · 第 ${vm.loop_count} 轮` : ''}${vm.is_field_energy_mode ? ` · 场能 ${vm.field_broadcast_count}` : ''}${vm.is_local_loopback_enabled ? ` · 转经轮 ${vm.loopback_count}` : ''}`;
     const xp = byId('xfer-prog-bar'); if (xp) xp.style.width = `${Math.round(vm.current_country_progress * 100)}%`;
     const oz = byId('online-zen-pill'); if (oz) oz.textContent = `🧘 ${vm.online_zen_room_count}`;
     const zt = byId('zen-timer'); if (zt) zt.textContent = `⏱ ${vm.session_duration_formatted}`;
-    if (navigator.modelContext && typeof navigator.modelContext.reportStatus === 'function') {
-      const snap = snapshotSummary(), nowMs = Date.now();
-      if (snap && snap.status_text !== lastReportedStatus && (nowMs - lastStatusPushAt >= 800 || !snap.status_text)) {
-        lastReportedStatus = snap.status_text;
-        lastStatusPushAt = nowMs;
+    const snap = snapshotSummary(), nowMs = Date.now();
+    if (snap && snap.status_text !== lastReportedStatus && (nowMs - lastStatusPushAt >= 800 || !snap.status_text)) {
+      lastReportedStatus = snap.status_text;
+      lastStatusPushAt = nowMs;
+      if (navigator.modelContext && typeof navigator.modelContext.reportStatus === 'function') {
         navigator.modelContext.reportStatus(snap);
+      }
+      if (hostBridge.isAvailable()) {
+        hostBridge.call('ai.emitState', { state: snap }, 500).catch(() => {});
       }
     }
   }
@@ -201,7 +675,13 @@
       hud.append(h('div', { class: 'ach-pop pe', onClick: () => dispatch({ type: 'dismiss_achievement_popup' }) }, h('span', { style: 'font-size:24px', text: a.icon }), h('div', null, h('div', { style: 'font-weight:700;color:#FFD700', text: a.title }), h('div', { style: 'font-size:12px;opacity:.8', text: a.description }))));
     }
     if (vm.active_tab === 'home') {
-      const top = h('div', { class: 'row sp pe' }, h('div', { id: 'online-home-pill', class: 'pill' }), h('button', { class: 'pill', text: '🏆 排行榜', onClick: () => dispatch({ type: 'open_leaderboard', open: true }) }));
+      const top = h('div', { class: 'row sp pe' },
+        h('div', { class: 'row' },
+          h('div', { id: 'online-home-pill', class: 'pill' }),
+          isOfflineFappMode() && h('span', { class: 'mode-badge', text: '.fapp' })
+        ),
+        h('button', { class: 'pill', text: '🏆 排行榜', onClick: () => dispatch({ type: 'open_leaderboard', open: true }) })
+      );
       const mid = vm.is_transferring ? h('div', { class: 'glass col pe', style: 'padding:10px 14px;align-self:center;width:min(96%,400px)' },
         h('div', { class: 'row sp' }, h('strong', { id: 'xfer-title', style: 'font-size:13px' }), h('span', { id: 'xfer-stat', style: 'font-size:12px;color:#FFD700' })),
         h('div', { id: 'xfer-sub', style: 'font-size:12px;opacity:.82' }),
@@ -231,9 +711,9 @@
       if (compFocused) inp.focus();
     } else if (vm.active_tab === 'zen_room') {
       const top = h('div', { class: 'row sp pe' }, h('div', { class: 'row' }, h('div', { id: 'online-zen-pill', class: 'pill' }), h('button', { class: 'pill', text: '🏆', onClick: () => dispatch({ type: 'open_practice_leaderboard', open: true }) }), segPill(vm.zen_render_mode, vm.can_use_3d, 'select_zen_render_mode', true)), h('div', { id: 'zen-timer', class: 'pill', style: 'font-family:monospace;border-color:rgba(212,175,55,.45)' }));
-      const center = vm.is_in_session ? h('div', { class: 'zen-counter pe col', onClick: () => { tg?.HapticFeedback?.impactOccurred('light'); dispatch({ type: 'increment_chant' }); } },
+      const center = vm.is_in_session ? h('div', { class: 'zen-counter pe col', onClick: () => { triggerHaptic('light'); dispatch({ type: 'increment_chant' }); } },
         h('span', { style: 'font-size:11px;opacity:.7', text: s.tap_to_count }), h('div', { class: 'zen-num', text: String(vm.chant_count) }), h('span', { style: 'font-size:13px;opacity:.8', text: s.chant_unit }),
-        h('div', { class: 'row', style: 'justify-content:center' }, h('button', { class: 'btn', text: '+1', onClick: e => { e.stopPropagation(); dispatch({ type: 'increment_chant' }); } }), h('button', { class: 'btn', disabled: !vm.can_undo_chant, text: '撤销', onClick: e => { e.stopPropagation(); dispatch({ type: 'undo_chant' }); } }))
+        h('div', { class: 'row', style: 'justify-content:center' }, h('button', { class: 'btn', text: '+1', onClick: e => { e.stopPropagation(); triggerHaptic('light'); dispatch({ type: 'increment_chant' }); } }), h('button', { class: 'btn', disabled: !vm.can_undo_chant, text: '撤销', onClick: e => { e.stopPropagation(); dispatch({ type: 'undo_chant' }); } }))
       ) : h('div');
       const bottom = h('div', { class: 'row pe', style: 'padding:4px 6px 10px' },
         h('button', { class: 'btn', style: 'border-radius:24px', text: `📖 ${vm.locked_practice ? vm.locked_practice.title : '选功课'}`, onClick: () => dispatch(vm.locked_practice ? { type: 'open_sutra_reader', open: true, title: vm.locked_practice.title } : { type: 'open_practice_selector', open: true }) }),
@@ -242,7 +722,7 @@
       );
       hud.append(top, center, bottom);
     } else {
-      const p = vm.profile, nextLoc = vm.locale === 'en' ? 'zh-CN' : 'en';
+      const p = vm.profile, nextLoc = vm.locale === 'en' ? 'zh-CN' : 'en', canSend = hostBridge.isAvailable() || !!getTg()?.sendData;
       hud.append(h('div', { class: 'col pe', style: 'padding-bottom:16px' },
         h('div', { class: 'card row sp' },
           h('div', { class: 'row grow' }, h('div', { class: 'icon-btn btn-purple', style: 'width:54px;height:54px;font-size:22px', text: (p.display_name || '?')[0].toUpperCase() }), h('div', { class: 'col grow', style: 'gap:2px' }, h('strong', { style: 'font-size:17px', text: p.display_name }), h('span', { style: 'font-size:12px;opacity:.7', text: `@${p.username} · 学号 ${p.user_no}` }), h('span', { style: 'font-size:12px;color:#FFD700', text: `一门深入: ${vm.locked_practice ? vm.locked_practice.title : '未选择'}` }))),
@@ -252,7 +732,7 @@
         h('div', { class: 'card row sp', style: 'background:linear-gradient(135deg,#8B6A12,#4A3505)' }, h('div', null, h('strong', { text: p.is_vip ? `💎 ${s.membership_title} (${p.vip_plan})` : '普通用户' }), h('div', { style: 'font-size:12px;opacity:.85', text: p.is_vip ? '已解锁 3D 场景与本地转经轮' : '升级解锁 3D 地球、3D 佛像与转经轮' })), h('button', { class: 'btn btn-gold', text: p.is_vip ? '查看' : '升级', onClick: () => dispatch({ type: 'open_membership', open: true }) })),
         h('div', { class: 'grid3' }, h('button', { class: 'card', text: '💎 会员', onClick: () => dispatch({ type: 'open_membership', open: true }) }), h('button', { class: 'card', text: '📊 修行记录', onClick: () => dispatch({ type: 'open_practice_records', open: true }) }), h('button', { class: 'card', text: '📖 藏经阁', onClick: () => dispatch({ type: 'open_sutra_reader', open: true, title: null }) })),
         h('div', { class: 'card col' },
-          h('div', { class: 'row sp' }, h('strong', { style: 'font-size:13px', text: `🏆 修行成就 (${vm.achievements.filter(a => a.unlocked).length}/${vm.achievements.length})` }), tg?.sendData && h('button', { class: 'btn', style: 'padding:4px 10px;font-size:11px', text: '📤 回向对话', onClick: () => tg.sendData(JSON.stringify({ type: 'dharma_summary', sutra: vm.locked_practice?.title, transferBytes: p.total_transfer_bytes, chants: p.total_practice_chants })) })),
+          h('div', { class: 'row sp' }, h('strong', { style: 'font-size:13px', text: `🏆 修行成就 (${vm.achievements.filter(a => a.unlocked).length}/${vm.achievements.length})` }), canSend && h('button', { class: 'btn', style: 'padding:4px 10px;font-size:11px', text: '📤 回向对话', onClick: () => emitHostSendData(JSON.stringify({ type: 'dharma_summary', appId: APP_ID, sutra: vm.locked_practice?.title, transferBytes: p.total_transfer_bytes, chants: p.total_practice_chants })) })),
           h('div', { class: 'wrap' }, vm.achievements.map(a => h('span', { class: 'chip', style: a.unlocked ? '' : 'opacity:.38;border-color:rgba(255,255,255,.15);color:#fff', text: `${a.icon} ${a.title}` })))
         )
       ));
@@ -313,158 +793,249 @@
   let drag = null, moved = false;
   canvas.addEventListener('pointerdown', e => { drag = { x: e.clientX, y: e.clientY }; moved = false; });
   canvas.addEventListener('pointermove', e => { if (!drag) return; const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag = { x: e.clientX, y: e.clientY }; if (Math.abs(dx) + Math.abs(dy) > 2) { moved = true; dispatch({ type: 'drag_scene', dx, dy }); } });
-  canvas.addEventListener('pointerup', () => { if (drag && !moved && lastVm?.active_tab === 'zen_room' && lastVm.is_in_session) dispatch({ type: 'increment_chant' }); drag = null; });
+  canvas.addEventListener('pointerup', () => { if (drag && !moved && lastVm?.active_tab === 'zen_room' && lastVm.is_in_session) { triggerHaptic('light'); dispatch({ type: 'increment_chant' }); } drag = null; });
   filePicker.addEventListener('change', async () => { const f = filePicker.files && filePicker.files[0]; if (!f) return; let preview = null; if (f.size < 65536 && /text|json|md/.test(f.type || f.name)) preview = await f.text().catch(() => null); dispatch({ type: 'attach_custom_file', name: f.name, size_bytes: f.size, preview_text: preview }); filePicker.value = ''; });
-  window.__FABUSHI_TEST_HOOK__ = { getState: () => lastVm, dispatch: cmd => dispatch(cmd), applyHttp: p => applyResult(callStr('fabushi_wasm_apply_http', typeof p === 'string' ? p : JSON.stringify(p))) };
 
   let resolveBootReady = () => {};
   const bootReadyPromise = new Promise(resolve => { resolveBootReady = resolve; });
 
+  const ensureReady = async () => {
+    if (bootError) throw new Error('全球法布施 WASM 加载失败: ' + bootError);
+    if (!wasm || !lastVm) {
+      await Promise.race([bootReadyPromise, new Promise(r => setTimeout(r, 8000))]);
+    }
+    if (bootError) throw new Error('全球法布施 WASM 加载失败: ' + bootError);
+    if (!wasm || !lastVm) throw new Error('全球法布施 WASM 运行时尚未初始化完成');
+    return lastVm;
+  };
+
+  function runDharmaOffering({ sutra, targetCountry, target_country, looping, note } = {}) {
+    dispatch({ type: 'select_tab', tab: 'home' });
+    dispatch({ type: 'activate_dharma_mode' });
+    const cleanSutra = String(sutra || '心经').replace(/[《》\s]/g, '').trim();
+    const found = (lastVm.sutras || []).find(su => su.title === cleanSutra || su.title.includes(cleanSutra) || cleanSutra.includes(su.title));
+    const finalSutra = found ? found.title : cleanSutra;
+    dispatch({ type: 'select_dharma_sutra', title: finalSutra });
+    const rawTarget = targetCountry || target_country;
+    if (rawTarget) {
+      const code = String(rawTarget).trim().toUpperCase();
+      if (code === 'ALL') dispatch({ type: 'toggle_region_all', selected: true });
+      else dispatch({ type: 'apply_region_selection', country_codes: [code], field_energy: !!lastVm.is_field_energy_mode, local_loopback: !!lastVm.is_local_loopback_enabled });
+    } else if (!lastVm.country_list || !lastVm.country_list.length) {
+      dispatch({ type: 'toggle_region_all', selected: true });
+    }
+    if (typeof looping === 'boolean' && lastVm.is_looping !== looping) dispatch({ type: 'toggle_looping' });
+    if (note && String(note).trim()) dispatch({ type: 'set_composer_text', text: String(note).trim() });
+    dispatch({ type: 'submit_composer' });
+    return { dispatched: true, sutra: finalSutra, targetCountry: (rawTarget || 'ALL').toUpperCase(), status: snapshotSummary() };
+  }
+
+  const toolMap = new Map();
+  const flagshipTools = [
+    {
+      name: 'dedicate_merit',
+      description: '向全球或指定国家/地区节点发起一次经典法布施与功德回向（离线优先）',
+      inputSchema: { type: 'object', properties: { sutra: { type: 'string' }, targetCountry: { type: 'string' }, looping: { type: 'boolean' }, note: { type: 'string' } } },
+      execute: async (args = {}) => { await ensureReady(); return runDharmaOffering(args); },
+    },
+    {
+      name: 'select_country',
+      description: '在 249+ 全球国家与地区节点中选择法布施目标国家或 ALL',
+      inputSchema: { type: 'object', required: ['countryCode'], properties: { countryCode: { type: 'string' }, fieldEnergy: { type: 'boolean' }, localLoopback: { type: 'boolean' } } },
+      execute: async ({ countryCode = 'ALL', fieldEnergy, localLoopback } = {}) => {
+        await ensureReady();
+        const code = String(countryCode).trim().toUpperCase();
+        if (code === 'ALL') dispatch({ type: 'toggle_region_all', selected: true });
+        else dispatch({ type: 'apply_region_selection', country_codes: [code], field_energy: typeof fieldEnergy === 'boolean' ? fieldEnergy : !!lastVm.is_field_energy_mode, local_loopback: typeof localLoopback === 'boolean' ? localLoopback : !!lastVm.is_local_loopback_enabled });
+        return { regionSummary: lastVm.region_summary, countryList: lastVm.country_list, status: snapshotSummary() };
+      },
+    },
+    {
+      name: 'open_zen_room',
+      description: '切换至净心禅室，可选开启共修计时、绕佛或记录念诵遍数',
+      inputSchema: { type: 'object', properties: { startSession: { type: 'boolean' }, sutra: { type: 'string' }, circumambulate: { type: 'boolean' }, chantIncrement: { type: 'integer' } } },
+      execute: async ({ startSession, sutra, circumambulate, chantIncrement } = {}) => {
+        await ensureReady();
+        dispatch({ type: 'select_tab', tab: 'zen_room' });
+        if (sutra) {
+          const clean = String(sutra).replace(/[《》\s]/g, '').trim();
+          if (!lastVm.locked_practice) dispatch({ type: 'select_and_lock_practice', title: clean });
+          else dispatch({ type: 'open_sutra_reader', open: true, title: clean });
+        }
+        if (startSession && !lastVm.is_in_session) {
+          if (!lastVm.locked_practice) dispatch({ type: 'select_and_lock_practice', title: '心经' });
+          dispatch({ type: 'start_practice_session' });
+        }
+        if (typeof circumambulate === 'boolean' && lastVm.is_circumambulating !== circumambulate) dispatch({ type: 'toggle_circumambulation' });
+        const steps = Math.min(Math.max(Number(chantIncrement) || 0, 0), 1080);
+        if (steps > 0 && !lastVm.is_in_session) {
+          if (!lastVm.locked_practice) dispatch({ type: 'select_and_lock_practice', title: '心经' });
+          dispatch({ type: 'start_practice_session' });
+        }
+        for (let i = 0; i < steps; i++) dispatch({ type: 'increment_chant' });
+        return { activeTab: lastVm.active_tab, isInSession: lastVm.is_in_session, chantCount: lastVm.chant_count, lockedPractice: lastVm.locked_practice?.title || null };
+      },
+    },
+    {
+      name: 'get_offering_summary',
+      description: '读取今日法布施累计字节、覆盖国家数、禅室念诵遍数与成就',
+      inputSchema: { type: 'object', properties: {} },
+      annotations: { readOnlyHint: true },
+      execute: async () => { await ensureReady(); return snapshotSummary(); },
+    },
+    // Backward-compatible legacy WebMCP tool aliases
+    {
+      name: 'fabushi_get_status',
+      description: '读取全球法布施小程序当前实时状态（标签页、正在发送的经文与地区、累计字节、禅修会话与功德档案）',
+      inputSchema: { type: 'object', properties: {} },
+      annotations: { readOnlyHint: true },
+      execute: async () => { await ensureReady(); return snapshotSummary(); },
+    },
+    {
+      name: 'fabushi_switch_tab',
+      description: '切换全球法布施底部主标签页：home(全球法布施)、zen_room(禅室共修)、profile(我的功德)',
+      inputSchema: { type: 'object', required: ['tab'], properties: { tab: { type: 'string' } } },
+      execute: async ({ tab } = {}) => {
+        await ensureReady();
+        const mapTab = { home: 'home', dharma: 'home', zen_room: 'zen_room', zen: 'zen_room', practice: 'zen_room', profile: 'profile', discover: 'profile', me: 'profile' };
+        dispatch({ type: 'select_tab', tab: mapTab[String(tab || 'home').toLowerCase()] || 'home' });
+        return snapshotSummary();
+      },
+    },
+    {
+      name: 'fabushi_send_dharma',
+      description: '直接在小程序界面选择指定经典（如金刚经、心经、大悲咒）与国家/全球节点（ALL）并发起全球法布施传输',
+      inputSchema: { type: 'object', properties: { sutra: { type: 'string' }, target_country: { type: 'string' }, looping: { type: 'boolean' } } },
+      execute: async (args = {}) => { await ensureReady(); return runDharmaOffering(args); },
+    },
+    {
+      name: 'fabushi_stop_dharma',
+      description: '停止当前正在进行的全球法布施传输',
+      inputSchema: { type: 'object', properties: {} },
+      execute: async () => { await ensureReady(); dispatch({ type: 'stop_transfer' }); return snapshotSummary(); },
+    },
+    {
+      name: 'fabushi_record_practice',
+      description: '在禅室共修补录一次念诵/共修功课记录',
+      inputSchema: { type: 'object', properties: { sutra: { type: 'string' }, chant_count: { type: 'integer' }, duration_minutes: { type: 'integer' }, note: { type: 'string' } } },
+      execute: async ({ sutra, chant_count, duration_minutes, note } = {}) => {
+        await ensureReady();
+        const today = new Date().toISOString().slice(0, 10);
+        dispatch({
+          type: 'add_practice_record',
+          sutra_name: String(sutra || lastVm.locked_practice?.title || '心经').replace(/[《》\s]/g, ''),
+          chant_count: Number(chant_count) || 108,
+          duration_minutes: Number(duration_minutes) || 15,
+          record_date: today,
+          local_time: '08:00',
+          notes: note || 'AI WebMCP 共修记录',
+        });
+        return snapshotSummary();
+      },
+    },
+    {
+      name: 'fabushi_open_sheet',
+      description: '打开或关闭全球法布施小程序的弹窗（leaderboard / practice_leaderboard / sutra_reader / practice_records / region_selector）',
+      inputSchema: { type: 'object', required: ['sheet'], properties: { sheet: { type: 'string' }, open: { type: 'boolean' }, title: { type: 'string' } } },
+      execute: async ({ sheet, open = true, title = null } = {}) => {
+        await ensureReady();
+        const mapSheet = {
+          leaderboard: { type: 'open_leaderboard', open },
+          practice_leaderboard: { type: 'open_practice_leaderboard', open },
+          sutra_reader: { type: 'open_sutra_reader', open, title },
+          practice_records: { type: 'open_practice_records', open },
+          region_selector: { type: 'open_region_selector', open },
+        };
+        const cmd = mapSheet[String(sheet || '').toLowerCase()];
+        if (!cmd) throw new Error('未知弹窗名称: ' + sheet);
+        dispatch(cmd);
+        return snapshotSummary();
+      },
+    },
+  ];
+  for (const t of flagshipTools) toolMap.set(t.name, t);
+
   function registerFabushiWebMcpTools() {
-    if (!navigator.modelContext || typeof navigator.modelContext.registerTool !== 'function') return;
-    const ensureReady = async () => {
-      if (bootError) throw new Error('全球法布施 WASM 加载失败: ' + bootError);
-      if (!wasm || !lastVm) {
-        await Promise.race([
-          bootReadyPromise,
-          new Promise(r => setTimeout(r, 8000)),
-        ]);
-      }
-      if (bootError) throw new Error('全球法布施 WASM 加载失败: ' + bootError);
-      if (!wasm || !lastVm) throw new Error('全球法布施 WASM 运行时尚未初始化完成');
-      return lastVm;
-    };
-    if (typeof navigator.modelContext.setStateProvider === 'function') {
+    if (navigator.modelContext && typeof navigator.modelContext.setStateProvider === 'function') {
       navigator.modelContext.setStateProvider(snapshotSummary);
     }
-    const tools = [
-      {
-        name: 'fabushi_get_status',
-        description: '读取全球法布施小程序当前实时状态（标签页、正在发送的经文与地区、累计字节、禅修会话与功德档案）',
-        inputSchema: { type: 'object', properties: {} },
-        annotations: { readOnlyHint: true },
-        execute: async () => { await ensureReady(); return snapshotSummary(); },
-      },
-      {
-        name: 'fabushi_switch_tab',
-        description: '切换全球法布施底部主标签页：home(全球法布施)、zen_room(禅室共修)、profile(我的功德)',
-        inputSchema: { type: 'object', required: ['tab'], properties: { tab: { type: 'string' } } },
-        execute: async ({ tab } = {}) => {
-          await ensureReady();
-          const mapTab = { home: 'home', dharma: 'home', zen_room: 'zen_room', zen: 'zen_room', practice: 'zen_room', profile: 'profile', discover: 'profile', me: 'profile' };
-          const target = mapTab[String(tab || 'home').toLowerCase()] || 'home';
-          dispatch({ type: 'select_tab', tab: target });
-          return snapshotSummary();
-        },
-      },
-      {
-        name: 'fabushi_send_dharma',
-        description: '直接在小程序界面选择指定经典（如金刚经、心经、大悲咒）与国家/全球节点（ALL）并发起全球法布施传输',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            sutra: { type: 'string', description: '经文名称，例如 金刚经 / 心经 / 大悲咒' },
-            target_country: { type: 'string', description: '目标地区代码，ALL 代表全球' },
-            looping: { type: 'boolean', description: '是否开启循环布施' }
-          }
-        },
-        execute: async ({ sutra, target_country, looping } = {}) => {
-          await ensureReady();
-          dispatch({ type: 'select_tab', tab: 'home' });
-          dispatch({ type: 'activate_dharma_mode' });
-          const cleanSutra = String(sutra || '心经').replace(/[《》\s]/g, '').trim();
-          const found = (lastVm.sutras || []).find(su => su.title === cleanSutra || su.title.includes(cleanSutra) || cleanSutra.includes(su.title));
-          dispatch({ type: 'select_dharma_sutra', title: found ? found.title : cleanSutra });
-          if (target_country) {
-            const code = String(target_country).trim().toUpperCase();
-            if (code === 'ALL') dispatch({ type: 'toggle_region_all', selected: true });
-            else dispatch({ type: 'toggle_region_country', code });
-          } else if (!lastVm.country_list || !lastVm.country_list.length) {
-            dispatch({ type: 'toggle_region_all', selected: true });
-          }
-          if (typeof looping === 'boolean' && lastVm.is_looping !== looping) {
-            dispatch({ type: 'toggle_looping' });
-          }
-          dispatch({ type: 'submit_composer' });
-          return { dispatched: true, status: snapshotSummary() };
-        },
-      },
-      {
-        name: 'fabushi_stop_dharma',
-        description: '停止当前正在进行的全球法布施传输',
-        inputSchema: { type: 'object', properties: {} },
-        execute: async () => {
-          await ensureReady();
-          dispatch({ type: 'stop_transfer' });
-          return snapshotSummary();
-        },
-      },
-      {
-        name: 'fabushi_record_practice',
-        description: '在禅室共修补录一次念诵/共修功课记录',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            sutra: { type: 'string' },
-            chant_count: { type: 'integer' },
-            duration_minutes: { type: 'integer' },
-            note: { type: 'string' }
-          }
-        },
-        execute: async ({ sutra, chant_count, duration_minutes, note } = {}) => {
-          await ensureReady();
-          const today = new Date().toISOString().slice(0, 10);
-          dispatch({
-            type: 'add_practice_record',
-            sutra_name: String(sutra || lastVm.locked_practice?.title || '心经').replace(/[《》\s]/g, ''),
-            chant_count: Number(chant_count) || 108,
-            duration_minutes: Number(duration_minutes) || 15,
-            record_date: today,
-            local_time: '08:00',
-            notes: note || 'AI WebMCP 共修记录'
-          });
-          return snapshotSummary();
-        },
-      },
-      {
-        name: 'fabushi_open_sheet',
-        description: '打开或关闭全球法布施小程序的弹窗（leaderboard / practice_leaderboard / sutra_reader / practice_records / region_selector）',
-        inputSchema: {
-          type: 'object',
-          required: ['sheet'],
-          properties: {
-            sheet: { type: 'string' },
-            open: { type: 'boolean' },
-            title: { type: 'string' }
-          }
-        },
-        execute: async ({ sheet, open = true, title = null } = {}) => {
-          await ensureReady();
-          const mapSheet = {
-            leaderboard: { type: 'open_leaderboard', open },
-            practice_leaderboard: { type: 'open_practice_leaderboard', open },
-            sutra_reader: { type: 'open_sutra_reader', open, title },
-            practice_records: { type: 'open_practice_records', open },
-            region_selector: { type: 'open_region_selector', open },
-          };
-          const cmd = mapSheet[String(sheet || '').toLowerCase()];
-          if (!cmd) throw new Error('未知弹窗名称: ' + sheet);
-          dispatch(cmd);
-          return snapshotSummary();
-        },
-      },
-    ];
-    for (const tool of tools) {
-      navigator.modelContext.registerTool(tool);
+    if (navigator.modelContext && typeof navigator.modelContext.registerTool === 'function') {
+      for (const tool of flagshipTools) navigator.modelContext.registerTool(tool);
+    }
+    if (hostBridge.isAvailable()) {
+      hostBridge.call('ai.registerTools', {
+        tools: flagshipTools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+      }, 1000).catch(() => {});
     }
   }
+
+  hostBridge.on('host.aiToolInvoke', async payload => {
+    const tool = toolMap.get(payload?.name || payload?.tool);
+    if (!tool) return;
+    try {
+      const result = await tool.execute(payload?.args || payload?.params || {});
+      hostBridge.call('ai.emitState', { state: snapshotSummary(), lastToolResult: { id: payload?.callId, tool: tool.name, ok: true, result } }, 800).catch(() => {});
+    } catch (err) {
+      hostBridge.call('ai.emitState', { state: snapshotSummary(), lastToolResult: { id: payload?.callId, tool: tool.name, ok: false, error: String(err) } }, 800).catch(() => {});
+    }
+  });
+  hostBridge.on('host.themeChanged', payload => {
+    if (payload?.bgColor) document.documentElement.style.setProperty('--bg', payload.bgColor);
+    if (payload?.textColor) document.documentElement.style.setProperty('--text', payload.textColor);
+  });
+  hostBridge.on('host.syncUpdated', async () => {
+    await loadLocalStore();
+    if (wasm && lastVm && isOfflineFappMode()) {
+      applyResult(callStr('fabushi_wasm_apply_http', JSON.stringify(handleOfflineEffect({ response_type: 'bootstrap' }))));
+    }
+  });
+
+  window.__FABUSHI_TEST_HOOK__ = {
+    getState: () => lastVm,
+    dispatch: cmd => dispatch(cmd),
+    applyHttp: p => applyResult(callStr('fabushi_wasm_apply_http', typeof p === 'string' ? p : JSON.stringify(p))),
+    invokeTool: async (name, args = {}) => {
+      const t = toolMap.get(name);
+      if (!t) throw new Error('Unknown tool: ' + name);
+      return t.execute(args);
+    },
+    bridge: hostBridge,
+    isOfflineMode: isOfflineFappMode,
+  };
+
   registerFabushiWebMcpTools();
 
+  async function fetchWasmBytes() {
+    const candidates = isOfflineFappMode()
+      ? [
+          resolveAssetUrl('logic/plugin.wasm', '/api/v1/fabushi-miniapp/app.wasm'),
+          resolveAssetUrl('ui/web/fabushi_miniapp.wasm', '/api/v1/fabushi-miniapp/app.wasm'),
+          '/api/v1/fabushi-miniapp/app.wasm',
+        ]
+      : ['/api/v1/fabushi-miniapp/app.wasm', resolveAssetUrl('logic/plugin.wasm', '/api/v1/fabushi-miniapp/app.wasm')];
+    let lastErr = null;
+    for (const url of Array.from(new Set(candidates))) {
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) { lastErr = new Error(`HTTP ${resp.status} (${url})`); continue; }
+        const buf = await resp.arrayBuffer();
+        if (buf && buf.byteLength >= 8) return buf;
+        lastErr = new Error(`WASM 响应无效 (${buf ? buf.byteLength : 0} bytes)`);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error('无法加载 fabushi_miniapp.wasm');
+  }
+
   async function boot() {
-    const resp = await fetch('/api/v1/fabushi-miniapp/app.wasm');
-    if (!resp.ok) throw new Error(`HTTP ${resp.status} (${resp.url || '/api/v1/fabushi-miniapp/app.wasm'})`);
-    const buf = await resp.arrayBuffer();
-    if (!buf || buf.byteLength < 8) throw new Error(`WASM 响应无效 (${buf ? buf.byteLength : 0} bytes)`);
+    await hostBridge.negotiate();
+    if (hostBridge.isAvailable()) {
+      hostBridge.call('ui.setChrome', { title: '全球法布施 / 禅房', headerColor: '#0B0E14', backgroundColor: '#0B0E14' }, 500).catch(() => {});
+      registerFabushiWebMcpTools();
+    }
+    await loadLocalStore();
+    const buf = await fetchWasmBytes();
     const mod = await WebAssembly.instantiate(buf, {});
     wasm = mod.instance.exports;
     const tab = new URLSearchParams(window.location.search).get('tab');
@@ -473,9 +1044,17 @@
     applyResult(res);
     resolveBootReady();
     let lastTick = performance.now();
-    const frame = now => { if (now - lastTick >= 33) { const dt = now - lastTick; lastTick = now; applyResult(readResult(wasm.fabushi_wasm_tick(dt, Date.now(), canvas.clientWidth || 420, canvas.clientHeight || 780))); } requestAnimationFrame(frame); };
+    const frame = now => {
+      if (now - lastTick >= 33) {
+        const dt = now - lastTick;
+        lastTick = now;
+        applyResult(readResult(wasm.fabushi_wasm_tick(dt, Date.now(), canvas.clientWidth || 420, canvas.clientHeight || 780)));
+      }
+      requestAnimationFrame(frame);
+    };
     requestAnimationFrame(frame);
   }
+
   boot().catch(err => {
     bootError = err && err.message ? err.message : String(err);
     resolveBootReady();

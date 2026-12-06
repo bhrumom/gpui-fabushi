@@ -337,6 +337,7 @@ impl AppShell {
                     shell.apply_bot_avatar_overrides_to_fabushi_bots(&mut fb);
                     shell.miniapps.fabushi_bots = fb;
                 }
+                shell.sync_fapp_contributions(cx);
                 let mapped = build_sidebar_catalog_items(&shell.miniapps);
                 let mapped_recent = build_sidebar_recent_items(&shell.miniapps);
                 let main_app_uris = build_bot_main_app_uris(shell);
@@ -1180,9 +1181,12 @@ impl AppShell {
     /// Switches sidebar to the Mini-Apps catalog view and refreshes available apps.
     pub fn open_miniapps_center(&mut self, cx: &mut Context<Self>) {
         activate_chats_workspace(self, cx);
+        self.sync_fapp_contributions(cx);
+        let local_mapped = build_sidebar_catalog_items(&self.miniapps);
         self.sidebar.update(cx, |sb, sb_cx| {
             sb.is_account_popover_open = false;
             sb.cancel_compose_mode();
+            sb.set_catalog_mini_apps(local_mapped);
             sb.open_apps_center();
             sb_cx.notify();
         });
@@ -1962,6 +1966,12 @@ impl AppShell {
     ) {
         if custom_url
             .as_deref()
+            .is_some_and(|u| self.try_launch_fapp_uri(u, cx))
+        {
+            return;
+        }
+        if custom_url
+            .as_deref()
             .is_some_and(|u| self.try_handle_or_swallow_apple_deep_link(u, false, cx))
         {
             return;
@@ -2421,6 +2431,9 @@ impl AppShell {
         launch_mode: MiniAppLaunchMode,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.try_launch_fapp_uri(raw_uri, cx) {
+            return true;
+        }
         if self.try_handle_or_swallow_apple_deep_link(raw_uri, false, cx) {
             return true;
         }

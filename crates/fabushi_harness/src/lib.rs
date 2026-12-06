@@ -7,6 +7,7 @@
 //! isolated git worktree leases, and foundational `opencode_core` / `browser_policy` /
 //! `bot_browser::host_facts` primitives into one cohesive crate.
 
+pub mod apps;
 pub mod atomic_io;
 pub mod brand;
 pub mod brand_preamble;

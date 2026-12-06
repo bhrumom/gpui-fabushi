@@ -1091,6 +1091,10 @@ impl AppShell {
             AppleSidebarEvent::RefreshUsageRings => {
                 self.refresh_live_provider_usage_rings(cx);
             }
+            AppleSidebarEvent::LaunchFapp(app_id) => {
+                self.clear_ime_and_blur_content_hub_for_transition(true, cx);
+                let _ = self.launch_installed_fapp_offline(app_id, cx);
+            }
         }
     }
 
@@ -1131,7 +1135,9 @@ impl AppShell {
 
     /// Handles events emitted by `ContentHubWorkspace`.
     pub fn handle_content_hub_event(&mut self, ev: &ContentHubEvent, cx: &mut Context<Self>) {
-        if !self.is_authenticated || self.overlays.is_passcode_locked {
+        if self.overlays.is_passcode_locked
+            || (!self.is_authenticated && !matches!(ev, ContentHubEvent::FappManage(_)))
+        {
             return;
         }
         match ev {
@@ -1272,6 +1278,12 @@ impl AppShell {
             } => {
                 if web_url
                     .as_deref()
+                    .is_some_and(|u| self.try_launch_fapp_uri(u, cx))
+                {
+                    return;
+                }
+                if web_url
+                    .as_deref()
                     .is_some_and(|u| self.try_handle_or_swallow_apple_deep_link(u, false, cx))
                 {
                     return;
@@ -1297,6 +1309,13 @@ impl AppShell {
                         cx,
                     );
                 }
+            }
+            ContentHubEvent::FappManage(action) => {
+                self.clear_ime_and_blur_content_hub_for_transition(true, cx);
+                self.handle_fapp_manage_action(action.clone(), cx);
+            }
+            ContentHubEvent::InstallRemoteFapp { app_id, version } => {
+                self.download_and_install_remote_fapp(app_id.clone(), version.clone(), true, cx);
             }
             ContentHubEvent::MarketplaceConnectPlugin {
                 slug,
@@ -1778,9 +1797,19 @@ impl AppShell {
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             let q_ref = query_opt.as_deref();
             if section == ContentHubSection::AppStore {
-                let res = client
-                    .list_catalog_appstore(q_ref, None, Some(sort_mode), Some(50), Some(0))
-                    .await;
+                let fapp_query = gpui_telegram_client::net::FappCatalogQuery {
+                    q: query_opt.clone(),
+                    category: None,
+                    platform: Some(
+                        gpui_telegram_proto::miniapp_package_contracts::AppPlatform::Desktop,
+                    ),
+                    trust_tier: None,
+                };
+                let (res, fapp_res) = futures::future::join(
+                    client.list_catalog_appstore(q_ref, None, Some(sort_mode), Some(50), Some(0)),
+                    client.list_fapp_catalog(&fapp_query),
+                )
+                .await;
                 let _ = weak.update(app, |shell, cx| {
                     if !hub_fence_matches(
                         &fence,
@@ -1795,6 +1824,7 @@ impl AppShell {
                             == ActiveWorkspacePanel::ContentHub(ContentHubSection::Marketplace)
                             && shell.content_hub.read(cx).marketplace.active_tab
                                 == MarketplaceNavTab::MiniApps);
+                    shell.sync_fapp_contributions(cx);
                     shell.content_hub.update(cx, |h, hcx| {
                         if still_active {
                             h.is_loading_catalog = false;
@@ -1809,6 +1839,9 @@ impl AppShell {
                             if still_active {
                                 h.error_message = None;
                             }
+                        }
+                        if let Ok(fapp_catalog) = fapp_res {
+                            h.remote_fapp_catalog = fapp_catalog.items;
                         }
                         hcx.notify();
                     });

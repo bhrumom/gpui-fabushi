@@ -252,6 +252,7 @@ impl AppShell {
                 || sb.is_account_popover_open
         };
         self.miniapps.pending_miniapp_confirm.is_some()
+            || self.miniapps.pending_fapp_permission_diff.is_some()
             || self.miniapps.miniapp_tos_modal_open
             || self
                 .miniapps
@@ -1175,6 +1176,18 @@ impl AppShell {
                         ),
                 )
                 .into_any_element(),
+            );
+        }
+        if let Some(ref gate) = self.miniapps.pending_fapp_permission_diff {
+            layers.push(
+                crate::components::bots::fapp_host_ui::render_permission_diff_gate_modal(
+                    gate,
+                    pal,
+                    lang,
+                    |this, cx| this.approve_fapp_permission_diff(cx),
+                    |this, cx| this.reject_fapp_permission_diff(cx),
+                    cx,
+                ),
             );
         }
         if let Some(box_ent) = self

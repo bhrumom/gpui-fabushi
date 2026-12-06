@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <radialGradient id="cosmos" cx="50%" cy="35%" r="70%">
+      <stop offset="0%" stop-color="#1A237E" />
+      <stop offset="65%" stop-color="#111729" />
+      <stop offset="100%" stop-color="#0B0E14" />
+    </radialGradient>
+    <linearGradient id="gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFD700" />
+      <stop offset="100%" stop-color="#D4AF37" />
+    </linearGradient>
+    <linearGradient id="nebula" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7B1FA2" />
+      <stop offset="100%" stop-color="#E91E63" />
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#cosmos)" />
+  <circle cx="64" cy="64" r="46" fill="none" stroke="url(#gold)" stroke-width="1.8" stroke-opacity="0.45" />
+  <ellipse cx="64" cy="64" rx="46" ry="20" fill="none" stroke="url(#gold)" stroke-width="1.2" stroke-opacity="0.35" />
+  <ellipse cx="64" cy="64" rx="20" ry="46" fill="none" stroke="url(#gold)" stroke-width="1.2" stroke-opacity="0.35" />
+  <path d="M64 26 C55 44, 52 58, 64 78 C76 58, 73 44, 64 26 Z" fill="url(#gold)" />
+  <path d="M64 78 C46 70, 34 58, 34 44 C48 48, 58 60, 64 78 Z" fill="url(#nebula)" fill-opacity="0.92" />
+  <path d="M64 78 C82 70, 94 58, 94 44 C80 48, 70 60, 64 78 Z" fill="url(#nebula)" fill-opacity="0.92" />
+  <path d="M64 84 C42 84, 28 76, 24 66 C39 66, 52 72, 64 84 Z" fill="url(#gold)" fill-opacity="0.82" />
+  <path d="M64 84 C86 84, 100 76, 104 66 C89 66, 76 72, 64 84 Z" fill="url(#gold)" fill-opacity="0.82" />
+  <circle cx="64" cy="92" r="4" fill="#FFD700" />
+</svg>

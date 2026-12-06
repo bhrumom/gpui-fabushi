@@ -9,6 +9,7 @@ pub mod chat_extras;
 pub mod computer_store;
 pub mod creations_store;
 pub mod e2ee_store;
+pub mod fapp_store;
 pub mod im_parity_store;
 pub mod marketplace_store;
 pub mod mcp_oauth_store;

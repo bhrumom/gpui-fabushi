@@ -7,6 +7,7 @@ pub mod api_community;
 pub mod api_computers;
 pub mod api_creations;
 pub mod api_e2ee;
+pub mod api_fapp_apps;
 pub mod api_features;
 pub mod api_marketplace;
 pub mod api_miniapps;
@@ -96,6 +97,15 @@ pub use gpui_telegram_proto::computer_contracts::{
     ComputerNodeKind, ComputerRunPolicy, PendingComputerCommandDto, RegisterLocalComputerRequest,
     RemoteComputerCommandRequest, RemoteComputerCommandResult, RemoteComputerOp,
     UpdateBotComputerRequest, UpdateComputerPolicyRequest, UpsertCloudComputerRequest,
+};
+pub use api_fapp_apps::{
+    DownloadedFappPackage, FappCatalogQuery, HEADER_FABUSHI_PACKAGE_SHA256, MAX_FAPP_PACKAGE_BYTES,
+};
+pub use gpui_telegram_proto::miniapp_package_contracts::{
+    AppCatalogItemDto, AppCatalogResponse, AppCatalogVersionSummary, AppPlatform,
+    AppSyncDeltaBatch, AppSyncEntry, AppTrustTier, FABUSHI_FAPP_MIME_TYPE, FabushiAppManifestV1,
+    InstalledAppDesiredState, InstalledAppsStateResponse, PublishAppPackageResponse,
+    UpsertInstalledAppsRequest,
 };
 pub use gpui_telegram_proto::miniapp_contracts::{
     BotCommandSpec, BotRegistryEntry, BotTokenResponse, ChatCallbackRequest, CloudStorageItem,

@@ -1,0 +1,89 @@
+{
+  "title": "全球法布施 / 禅房",
+  "subtitle": "com.fabushi.global-dharma · 离线优先 · 249+ 全球节点",
+  "theme": {
+    "bg_color": "#0B0E14",
+    "secondary_bg_color": "#1B263B",
+    "text_color": "#E8EAF6",
+    "hint_color": "#9FA8DA",
+    "button_color": "#D4AF37",
+    "button_text_color": "#0B0E14"
+  },
+  "widgets": [
+    {
+      "id": "header_banner",
+      "kind": "Header",
+      "label": "🪷 全球法布施与净心禅室",
+      "subtitle": "随时随地离线传经、禅坐计数与功德回向"
+    },
+    {
+      "id": "offline_badge",
+      "kind": "Badge",
+      "label": "运行模式",
+      "value": "Local-First 离线就绪",
+      "variant": "gold"
+    },
+    {
+      "id": "mode",
+      "kind": "Select",
+      "label": "修行模式",
+      "value": "全球法布施",
+      "options": ["全球法布施", "禅室共修"]
+    },
+    {
+      "id": "sutra",
+      "kind": "Select",
+      "label": "法宝经典",
+      "value": "心经",
+      "options": ["心经", "金刚经", "法华经", "华严经", "楞严经", "圆觉经", "地藏经", "药师经"]
+    },
+    {
+      "id": "target_country",
+      "kind": "TextInput",
+      "label": "目标国家 / 地区代码",
+      "value": "ALL",
+      "placeholder": "输入 ALL 或国家代码如 CN / JP / IN / US"
+    },
+    {
+      "id": "looping",
+      "kind": "Toggle",
+      "label": "循环普渡模式",
+      "checked": false
+    },
+    {
+      "id": "chant_count",
+      "kind": "Counter",
+      "label": "禅室诵持遍数",
+      "count": 108,
+      "min": 1,
+      "max": 10000
+    }
+  ],
+  "main_button": {
+    "text": "发起全球法布施",
+    "color": "#D4AF37",
+    "text_color": "#0B0E14",
+    "is_visible": true,
+    "is_active": true,
+    "is_progress_visible": false,
+    "action_id": "dedicate_merit",
+    "sends_data": false
+  },
+  "secondary_button": {
+    "text": "发送功德回向卡到对话",
+    "color": "#7B1FA2",
+    "text_color": "#E8EAF6",
+    "is_visible": true,
+    "is_active": true,
+    "is_progress_visible": false,
+    "action_id": "send_merit_card",
+    "sends_data": true
+  },
+  "back_button_visible": false,
+  "settings_button_visible": true,
+  "copilot_suggestions": [
+    "/dharma 心经 ALL",
+    "/zen start",
+    "向日本节点发送金刚经并查看今日功德统计"
+  ]
+}

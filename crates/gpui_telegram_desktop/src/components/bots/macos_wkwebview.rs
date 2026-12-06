@@ -101,6 +101,8 @@ unsafe impl Encode for CgRect {
 
 const SCRIPT_HANDLER_NAME: &str = "telegramWebviewProxy";
 const RECORDER_HANDLER_NAME: &str = "gpuiBrowserRecorder";
+const FABUSHI_HOST_HANDLER_NAME: &str = "fabushiHost";
+const FABUSHI_APP_SCHEME: &str = "fabushi-app";
 const BRIDGE_IVAR_NAME: &str = "bridgeState";
 const SHARED_IVAR_NAME: &str = "sharedState";
 const DOWNLOAD_IVAR_NAME: &str = "downloadState";
@@ -960,6 +962,13 @@ pub enum WkWebViewEvent {
         event_type: String,
         event_data: String,
     },
+    FabushiHostRpc {
+        request_json: String,
+    },
+    FabushiAppCrashed {
+        app_id: String,
+        reason: String,
+    },
     NavigationChanged {
         url: String,
         can_go_back: bool,
@@ -1247,6 +1256,14 @@ pub fn validate_wk_navigation_url(
     if lower.starts_with("about:") || lower.starts_with("blob:") || lower.starts_with("data:") {
         return Ok(None);
     }
+    if super::fapp_host::is_fabushi_app_uri(trimmed) {
+        if super::fapp_host::parse_desktop_fapp_uri(trimmed).is_ok() {
+            return Ok(None);
+        }
+        return Err(BotBrowserError::InvalidOrigin(
+            "invalid fabushi-app:// URI".to_string(),
+        ));
+    }
     if lower.starts_with("file://") {
         if allow_file_urls {
             return Ok(None);
@@ -1296,6 +1313,7 @@ pub struct SharedWebViewState {
     pub drag_passthrough: AtomicBool,
     pub became_first_responder: AtomicBool,
     pub downloads_dir: RwLock<Option<PathBuf>>,
+    pub pinned_fapp_id: RwLock<Option<String>>,
     pub event_queue: Arc<Mutex<VecDeque<WkWebViewEvent>>>,
     pub wakeup_tx: UnboundedSender<()>,
 }
@@ -1321,6 +1339,7 @@ impl SharedWebViewState {
             drag_passthrough: AtomicBool::new(false),
             became_first_responder: AtomicBool::new(false),
             downloads_dir: RwLock::new(config.downloads_dir.clone()),
+            pinned_fapp_id: RwLock::new(None),
             event_queue: Arc::new(Mutex::new(VecDeque::new())),
             wakeup_tx,
         }
@@ -1351,6 +1370,8 @@ struct MainThreadWebViewHandles {
     user_content_controller: *mut Object,
     script_handler: *mut Object,
     recorder_handler: *mut Object,
+    fabushi_host_handler: *mut Object,
+    scheme_handler: *mut Object,
     nav_delegate: *mut Object,
     ui_delegate: *mut Object,
     kvo_observer: *mut Object,
@@ -1743,6 +1764,7 @@ unsafe fn extract_bridge_event(body: *mut Object) -> Option<(String, String)> {
 enum ScriptHandlerMode {
     TelegramBridge,
     DomRecorder,
+    FabushiHost,
 }
 
 struct BridgeState {
@@ -1773,6 +1795,16 @@ extern "C" fn did_receive_script_message(
         match state.mode {
             ScriptHandlerMode::TelegramBridge => {
                 if let Some((event_type, event_data)) = extract_bridge_event(body) {
+                    // Reject reserved internal host prefixes so untrusted iframes or remote pages
+                    // cannot spoof `FabushiHostRpc` / `FabushiAppCrashed` via the legacy bridge.
+                    let trimmed = event_type.trim();
+                    if trimmed
+                        .as_bytes()
+                        .get(..10)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"__fabushi_"))
+                    {
+                        return;
+                    }
                     state.shared.push_event(WkWebViewEvent::BridgeMessage {
                         event_type,
                         event_data,
@@ -1788,6 +1820,55 @@ extern "C" fn did_receive_script_message(
                     state
                         .shared
                         .push_event(WkWebViewEvent::RecordedDomAction(ev));
+                }
+            }
+            ScriptHandlerMode::FabushiHost => {
+                if message.is_null() || body.is_null() {
+                    return;
+                }
+                // Security: require main frame (`isMainFrame == YES`) AND pinned
+                // `fabushi-app://<app_id>/...` origin. Blocks untrusted iframes and remote pages.
+                let frame_info: *mut Object = msg_send![message, frameInfo];
+                if frame_info.is_null() {
+                    return;
+                }
+                let is_main_frame: BOOL = msg_send![frame_info, isMainFrame];
+                if is_main_frame != YES {
+                    return;
+                }
+                let frame_req: *mut Object = msg_send![frame_info, request];
+                if frame_req.is_null() {
+                    return;
+                }
+                let frame_ns_url: *mut Object = msg_send![frame_req, URL];
+                if frame_ns_url.is_null() {
+                    return;
+                }
+                let frame_url = nsurl_to_rust(frame_ns_url);
+                let pinned = state.shared.pinned_fapp_id.read().clone();
+                if super::fapp_host::validate_fapp_bridge_frame_origin(
+                    is_main_frame == YES,
+                    &frame_url,
+                    pinned.as_deref(),
+                )
+                .is_err()
+                {
+                    return;
+                }
+
+                let is_str: BOOL = msg_send![body, isKindOfClass: class!(NSString)];
+                let request_json = if is_str == YES {
+                    nsstring_to_rust(body)
+                } else {
+                    objc_value_to_json(body).to_string()
+                };
+                const MAX_FABUSHI_HOST_IPC_BYTES: usize = 2 * 1024 * 1024;
+                if !request_json.trim().is_empty()
+                    && request_json.len() <= MAX_FABUSHI_HOST_IPC_BYTES
+                {
+                    state
+                        .shared
+                        .push_event(WkWebViewEvent::FabushiHostRpc { request_json });
                 }
             }
         }
@@ -1834,6 +1915,154 @@ fn get_or_register_script_handler_class() -> Option<&'static Class> {
         decl.register();
     });
     Class::get("GPUIWKScriptMessageHandler")
+}
+
+unsafe fn fail_fabushi_scheme_task(task: *mut Object, code: isize, message: &str) {
+    unsafe {
+        let domain = alloc_nsstring("com.fabushi.app.scheme");
+        let desc_key = alloc_nsstring("NSLocalizedDescription");
+        let desc_val = alloc_nsstring(message);
+        let user_info: *mut Object = msg_send![
+            class!(NSDictionary),
+            dictionaryWithObject: desc_val
+            forKey: desc_key
+        ];
+        let ns_err: *mut Object = msg_send![
+            class!(NSError),
+            errorWithDomain: domain
+            code: code
+            userInfo: user_info
+        ];
+        let _: () = msg_send![domain, release];
+        let _: () = msg_send![desc_key, release];
+        let _: () = msg_send![desc_val, release];
+        let _: () = msg_send![task, didFailWithError: ns_err];
+    }
+}
+
+extern "C" fn fabushi_scheme_start_task(
+    this: &Object,
+    _cmd: Sel,
+    _webview: *mut Object,
+    task: *mut Object,
+) {
+    if task.is_null() {
+        return;
+    }
+    unsafe {
+        let Some(shared) = get_shared_from_ivar(this) else {
+            fail_fabushi_scheme_task(task, 403, "missing fabushi-app host pinning state");
+            return;
+        };
+        if !shared.alive.load(Ordering::Acquire) {
+            fail_fabushi_scheme_task(task, 403, "WebView is closed");
+            return;
+        }
+        let req: *mut Object = msg_send![task, request];
+        if req.is_null() {
+            fail_fabushi_scheme_task(task, 400, "missing fabushi-app URL request");
+            return;
+        }
+        let ns_url: *mut Object = msg_send![req, URL];
+        let url_str = nsurl_to_rust(ns_url);
+        let pinned = shared.pinned_fapp_id.read().clone();
+        if let Err(reason) =
+            super::fapp_host::validate_fapp_scheme_pinning(&url_str, pinned.as_deref())
+        {
+            fail_fabushi_scheme_task(task, 403, &reason);
+            return;
+        }
+        match super::fapp_host::resolve_active_host_uri(&url_str) {
+            Ok(asset) => {
+                let headers_dict: *mut Object =
+                    msg_send![class!(NSMutableDictionary), dictionary];
+                let set_header = |k: &str, v: &str| {
+                    let nk = alloc_nsstring(k);
+                    let nv = alloc_nsstring(v);
+                    let _: () = msg_send![headers_dict, setObject: nv forKey: nk];
+                    let _: () = msg_send![nk, release];
+                    let _: () = msg_send![nv, release];
+                };
+                set_header("Content-Type", &asset.mime_type);
+                set_header("Content-Security-Policy", &asset.csp_header);
+                set_header("X-Content-Type-Options", "nosniff");
+                set_header("Cache-Control", "no-store");
+                set_header("Content-Length", &asset.bytes.len().to_string());
+
+                let http_ver = alloc_nsstring("HTTP/1.1");
+                let resp_alloc: *mut Object = msg_send![class!(NSHTTPURLResponse), alloc];
+                let resp: *mut Object = msg_send![
+                    resp_alloc,
+                    initWithURL: ns_url
+                    statusCode: 200isize
+                    HTTPVersion: http_ver
+                    headerFields: headers_dict
+                ];
+                let _: () = msg_send![http_ver, release];
+                if resp.is_null() {
+                    fail_fabushi_scheme_task(task, 500, "failed creating NSHTTPURLResponse");
+                    return;
+                }
+                let data: *mut Object = msg_send![
+                    class!(NSData),
+                    dataWithBytes: asset.bytes.as_ptr() as *const c_void
+                    length: asset.bytes.len()
+                ];
+                let _: () = msg_send![task, didReceiveResponse: resp];
+                if !data.is_null() {
+                    let _: () = msg_send![task, didReceiveData: data];
+                }
+                let _: () = msg_send![task, didFinish];
+                let _: () = msg_send![resp, release];
+            }
+            Err(err) => {
+                fail_fabushi_scheme_task(task, 403, &err.to_string());
+            }
+        }
+    }
+}
+
+extern "C" fn fabushi_scheme_stop_task(
+    _this: &Object,
+    _cmd: Sel,
+    _webview: *mut Object,
+    _task: *mut Object,
+) {
+}
+
+fn get_or_register_fabushi_scheme_handler_class() -> Option<&'static Class> {
+    static REGISTER_ONCE: Once = Once::new();
+    REGISTER_ONCE.call_once(|| {
+        if Class::get("GPUIWKFabushiSchemeHandler").is_some() {
+            return;
+        }
+        let Some(superclass) = Class::get("NSObject") else {
+            return;
+        };
+        let Some(mut decl) = ClassDecl::new("GPUIWKFabushiSchemeHandler", superclass) else {
+            return;
+        };
+        decl.add_ivar::<*mut c_void>(SHARED_IVAR_NAME);
+        if let Some(proto) = Protocol::get("WKURLSchemeHandler") {
+            decl.add_protocol(proto);
+        }
+        unsafe {
+            decl.add_method(
+                sel!(webView:startURLSchemeTask:),
+                fabushi_scheme_start_task as extern "C" fn(&Object, Sel, *mut Object, *mut Object),
+            );
+            decl.add_method(
+                sel!(webView:stopURLSchemeTask:),
+                fabushi_scheme_stop_task as extern "C" fn(&Object, Sel, *mut Object, *mut Object),
+            );
+            decl.add_method(
+                sel!(dealloc),
+                shared_ivar_dealloc as extern "C" fn(&mut Object, Sel),
+            );
+        }
+        decl.register();
+    });
+    Class::get("GPUIWKFabushiSchemeHandler")
 }
 
 unsafe fn get_shared_from_ivar<'a>(this: &Object) -> Option<&'a SharedWebViewState> {
@@ -2536,6 +2765,16 @@ extern "C" fn nav_decide_policy(
                         let allow_file = shared.allow_file_urls.load(Ordering::Acquire);
                         if validate_wk_navigation_url(&url_str, allow_file).is_err() {
                             policy = 0; // WKNavigationActionPolicyCancel
+                        } else if super::fapp_host::is_fabushi_app_uri(&url_str) {
+                            let pinned = shared.pinned_fapp_id.read().clone();
+                            if super::fapp_host::validate_fapp_scheme_pinning(
+                                &url_str,
+                                pinned.as_deref(),
+                            )
+                            .is_err()
+                            {
+                                policy = 0; // WKNavigationActionPolicyCancel
+                            }
                         }
                     }
                 }
@@ -2685,6 +2924,13 @@ extern "C" fn nav_did_commit(
             }
             *shared.last_nav_error.write() = None;
             sync_shared_nav_snapshot(shared, webview);
+            let committed_url = shared.current_url.read().clone();
+            if !committed_url.trim().is_empty()
+                && !committed_url.eq_ignore_ascii_case("about:blank")
+                && !super::fapp_host::is_fabushi_app_uri(&committed_url)
+            {
+                *shared.pinned_fapp_id.write() = None;
+            }
         }
     }
 }
@@ -2765,6 +3011,12 @@ extern "C" fn nav_process_terminated(this: &Object, _cmd: Sel, webview: *mut Obj
             let url = shared.current_url.read().clone();
             shared.nav_seq.fetch_add(1, Ordering::AcqRel);
             shared.nav_notify.notify_waiters();
+            if let Some(app_id) = shared.pinned_fapp_id.read().clone() {
+                shared.push_event(WkWebViewEvent::FabushiAppCrashed {
+                    app_id,
+                    reason: err_msg.clone(),
+                });
+            }
             shared.push_event(WkWebViewEvent::NavigationFailed {
                 url,
                 error: err_msg,
@@ -3050,9 +3302,17 @@ extern "C" fn ui_create_webview_for_popup(
                     String::new()
                 };
                 let allow_file = shared.allow_file_urls.load(Ordering::Acquire);
+                let is_fapp_uri = super::fapp_host::is_fabushi_app_uri(&url_str);
+                let pinned = shared.pinned_fapp_id.read().clone();
                 let url_valid = url_str.trim().is_empty()
                     || url_str.eq_ignore_ascii_case("about:blank")
-                    || validate_wk_navigation_url(&url_str, allow_file).is_ok();
+                    || (validate_wk_navigation_url(&url_str, allow_file).is_ok()
+                        && (!is_fapp_uri
+                            || super::fapp_host::validate_fapp_scheme_pinning(
+                                &url_str,
+                                pinned.as_deref(),
+                            )
+                            .is_ok()));
                 if !url_valid {
                     return ptr::null_mut();
                 }
@@ -3066,6 +3326,9 @@ extern "C" fn ui_create_webview_for_popup(
                             let _: *mut Object = msg_send![webview, loadRequest: req];
                         }
                     }
+                    return ptr::null_mut();
+                }
+                if is_fapp_uri {
                     return ptr::null_mut();
                 }
 
@@ -4157,12 +4420,19 @@ impl EmbeddedWkWebView {
 
             let script_handler: *mut Object = msg_send![handler_cls, new];
             let recorder_handler: *mut Object = msg_send![handler_cls, new];
-            if script_handler.is_null() || recorder_handler.is_null() {
+            let fabushi_host_handler: *mut Object = msg_send![handler_cls, new];
+            if script_handler.is_null()
+                || recorder_handler.is_null()
+                || fabushi_host_handler.is_null()
+            {
                 if !script_handler.is_null() {
                     let _: () = msg_send![script_handler, release];
                 }
                 if !recorder_handler.is_null() {
                     let _: () = msg_send![recorder_handler, release];
+                }
+                if !fabushi_host_handler.is_null() {
+                    let _: () = msg_send![fabushi_host_handler, release];
                 }
                 let _: () = msg_send![ucc, release];
                 let _: () = msg_send![wk_config, release];
@@ -4181,6 +4451,12 @@ impl EmbeddedWkWebView {
             }));
             (*recorder_handler).set_ivar(BRIDGE_IVAR_NAME, recorder_box as *mut c_void);
 
+            let fabushi_box = Box::into_raw(Box::new(BridgeState {
+                shared: Arc::clone(&shared),
+                mode: ScriptHandlerMode::FabushiHost,
+            }));
+            (*fabushi_host_handler).set_ivar(BRIDGE_IVAR_NAME, fabushi_box as *mut c_void);
+
             let handler_name = alloc_nsstring(SCRIPT_HANDLER_NAME);
             let _: () = msg_send![ucc, addScriptMessageHandler: script_handler name: handler_name];
             let _: () = msg_send![handler_name, release];
@@ -4188,6 +4464,36 @@ impl EmbeddedWkWebView {
             let rec_name = alloc_nsstring(RECORDER_HANDLER_NAME);
             let _: () = msg_send![ucc, addScriptMessageHandler: recorder_handler name: rec_name];
             let _: () = msg_send![rec_name, release];
+
+            let fabushi_name = alloc_nsstring(FABUSHI_HOST_HANDLER_NAME);
+            let _: () =
+                msg_send![ucc, addScriptMessageHandler: fabushi_host_handler name: fabushi_name];
+            let _: () = msg_send![fabushi_name, release];
+
+            let mut scheme_handler: *mut Object = ptr::null_mut();
+            let responds_scheme: BOOL = msg_send![
+                wk_config,
+                respondsToSelector: sel!(setURLSchemeHandler:forURLScheme:)
+            ];
+            if responds_scheme != NO {
+                if let Some(scheme_cls) = get_or_register_fabushi_scheme_handler_class() {
+                    let sh: *mut Object = msg_send![scheme_cls, new];
+                    if !sh.is_null() {
+                        (*sh).set_ivar(
+                            SHARED_IVAR_NAME,
+                            Arc::into_raw(Arc::clone(&shared)) as *mut c_void,
+                        );
+                        let ns_scheme = alloc_nsstring(FABUSHI_APP_SCHEME);
+                        let _: () = msg_send![
+                            wk_config,
+                            setURLSchemeHandler: sh
+                            forURLScheme: ns_scheme
+                        ];
+                        let _: () = msg_send![ns_scheme, release];
+                        scheme_handler = sh;
+                    }
+                }
+            }
 
             let (init_w, init_h) = if config.inject_telegram_proxy {
                 (480.0, 540.0)
@@ -4212,8 +4518,15 @@ impl EmbeddedWkWebView {
                 let n2 = alloc_nsstring(RECORDER_HANDLER_NAME);
                 let _: () = msg_send![ucc, removeScriptMessageHandlerForName: n2];
                 let _: () = msg_send![n2, release];
+                let n3 = alloc_nsstring(FABUSHI_HOST_HANDLER_NAME);
+                let _: () = msg_send![ucc, removeScriptMessageHandlerForName: n3];
+                let _: () = msg_send![n3, release];
                 let _: () = msg_send![script_handler, release];
                 let _: () = msg_send![recorder_handler, release];
+                let _: () = msg_send![fabushi_host_handler, release];
+                if !scheme_handler.is_null() {
+                    let _: () = msg_send![scheme_handler, release];
+                }
                 let _: () = msg_send![ucc, release];
                 return None;
             }
@@ -4325,6 +4638,8 @@ impl EmbeddedWkWebView {
                         user_content_controller: ucc,
                         script_handler,
                         recorder_handler,
+                        fabushi_host_handler,
+                        scheme_handler,
                         nav_delegate,
                         ui_delegate,
                         kvo_observer,
@@ -4396,6 +4711,15 @@ impl EmbeddedWkWebView {
         if validate_wk_navigation_url(trimmed, allow_file).is_err() {
             return;
         }
+        let next_pinned = if super::fapp_host::is_fabushi_app_uri(trimmed) {
+            match super::fapp_host::parse_desktop_fapp_uri(trimmed) {
+                Ok((app_id, _)) => Some(app_id),
+                Err(_) => return,
+            }
+        } else {
+            None
+        };
+        *self.shared.pinned_fapp_id.write() = next_pinned;
         unsafe {
             let ns_url_str = alloc_nsstring(trimmed);
             let ns_url: *mut Object = msg_send![class!(NSURL), URLWithString: ns_url_str];
@@ -4759,6 +5083,25 @@ impl EmbeddedWkWebView {
         self.evaluate_js(&js);
     }
 
+    /// Safely delivers a `fabushi.host.v1` JSON-RPC response string to the loaded WebView
+    /// using strict JS string literal escaping (zero raw interpolation XSS).
+    pub fn dispatch_fabushi_host_response(&self, response_json: &str) {
+        if self.webview.is_null() {
+            return;
+        }
+        let js = super::fapp_host::build_fabushi_host_receive_js(response_json);
+        self.evaluate_js(&js);
+    }
+
+    /// Safely emits a `fabushi.host.v1` host event into the loaded WebView.
+    pub fn dispatch_fabushi_host_event(&self, event: &str, payload: &Value) {
+        if self.webview.is_null() {
+            return;
+        }
+        let js = super::fapp_host::build_fabushi_host_event_js(event, payload);
+        self.evaluate_js(&js);
+    }
+
     pub fn evaluate_js(&self, js: &str) {
         if self.webview.is_null() {
             return;
@@ -4849,6 +5192,10 @@ impl EmbeddedWkWebView {
                     let _: () =
                         msg_send![handles.user_content_controller, removeScriptMessageHandlerForName: n2];
                     let _: () = msg_send![n2, release];
+                    let n3 = alloc_nsstring(FABUSHI_HOST_HANDLER_NAME);
+                    let _: () =
+                        msg_send![handles.user_content_controller, removeScriptMessageHandlerForName: n3];
+                    let _: () = msg_send![n3, release];
                     let _: () = msg_send![handles.user_content_controller, release];
                 }
                 let _: () = msg_send![handles.webview, stopLoading];
@@ -4862,6 +5209,12 @@ impl EmbeddedWkWebView {
                 }
                 if !handles.recorder_handler.is_null() {
                     let _: () = msg_send![handles.recorder_handler, release];
+                }
+                if !handles.fabushi_host_handler.is_null() {
+                    let _: () = msg_send![handles.fabushi_host_handler, release];
+                }
+                if !handles.scheme_handler.is_null() {
+                    let _: () = msg_send![handles.scheme_handler, release];
                 }
                 if !handles.nav_delegate.is_null() {
                     let _: () = msg_send![handles.nav_delegate, release];
@@ -5001,6 +5354,16 @@ impl MacOsWkWebView {
             .dispatch_telegram_event(event_type, event_data_json);
     }
 
+    /// Safely delivers a `fabushi.host.v1` JSON-RPC response string back into the `WKWebView`.
+    pub fn dispatch_fabushi_host_response(&self, response_json: &str) {
+        self.inner.dispatch_fabushi_host_response(response_json);
+    }
+
+    /// Safely emits a `fabushi.host.v1` host event into the `WKWebView`.
+    pub fn dispatch_fabushi_host_event(&self, event: &str, payload: &Value) {
+        self.inner.dispatch_fabushi_host_event(event, payload);
+    }
+
     pub fn evaluate_js(&self, js: &str) {
         self.inner.evaluate_js(js);
     }
@@ -5014,6 +5377,12 @@ impl MacOsWkWebView {
                     event_type,
                     event_data,
                 } => Some((event_type, event_data)),
+                WkWebViewEvent::FabushiHostRpc { request_json } => {
+                    Some(("__fabushi_host_rpc".to_string(), request_json))
+                }
+                WkWebViewEvent::FabushiAppCrashed { reason, .. } => {
+                    Some(("__fabushi_app_crashed".to_string(), reason))
+                }
                 _ => None,
             })
             .collect()
@@ -6617,6 +6986,11 @@ impl BrowserSessionBackend for WkWebViewBackend {
         self.ensure_alive()?;
         let allow_file = self.shared.allow_file_urls.load(Ordering::Acquire);
         let validated_origin = validate_wk_navigation_url(url, allow_file)?;
+        if super::fapp_host::is_fabushi_app_uri(url) {
+            let pinned = self.shared.pinned_fapp_id.read().clone();
+            super::fapp_host::validate_fapp_scheme_pinning(url, pinned.as_deref())
+                .map_err(BotBrowserError::InvalidOrigin)?;
+        }
 
         let prev_seq = self.shared.nav_seq.load(Ordering::Acquire);
         *self.shared.last_nav_error.write() = None;

@@ -434,6 +434,7 @@ pub enum AppleSidebarEvent {
     OpenHelpAction(RailHelpAction),
     PreloadWorkflows,
     RefreshUsageRings,
+    LaunchFapp(String),
 }
 
 pub(crate) fn default_usage_ring_metric() -> UsageRingMetric {
@@ -486,6 +487,7 @@ pub struct AppleAppSidebar {
     pub hovered_usage_ring_idx: Option<usize>,
     pub hovered_usage_overflow: bool,
     pub credits_balance_label: Option<String>,
+    pub fapp_nav_items: Vec<crate::components::bots::fapp_host::ProjectedNavRailApp>,
 }
 
 impl EventEmitter<AppleSidebarEvent> for AppleAppSidebar {}
@@ -535,7 +537,15 @@ impl AppleAppSidebar {
             hovered_usage_ring_idx: None,
             hovered_usage_overflow: false,
             credits_balance_label: None,
+            fapp_nav_items: Vec::new(),
         }
+    }
+
+    pub fn set_fapp_nav_items(
+        &mut self,
+        items: Vec<crate::components::bots::fapp_host::ProjectedNavRailApp>,
+    ) {
+        self.fapp_nav_items = items;
     }
 
     pub fn effective_width(&self) -> f32 {
@@ -1123,6 +1133,79 @@ impl Render for AppleAppSidebar {
                 badge,
                 cx,
             ));
+        }
+
+        for item in &self.fapp_nav_items {
+            if !item.pinned {
+                continue;
+            }
+            let app_id = item.app_id.clone();
+            let tip_label = SharedString::from(item.title.clone());
+            let tip_hover = tip_label.clone();
+            let show_tip = !self.more_menu_open
+                && !self.help_menu_open
+                && self.hovered_tooltip.as_ref() == Some(&tip_label);
+            let is_quarantined = matches!(
+                item.status,
+                fabushi_harness::apps::InstalledAppStatus::Quarantined
+                    | fabushi_harness::apps::InstalledAppStatus::SafeDisabled
+            );
+            let dot_color = if is_quarantined {
+                0xEF4444
+            } else if item.offline_ready {
+                0x22C55E
+            } else {
+                self.palette.accent
+            };
+            top_group = top_group.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "apple-sidebar-fapp-{}-{}",
+                        item.slug, item.item_id
+                    )))
+                    .relative()
+                    .cursor_pointer()
+                    .w(px(RAIL_BUTTON_SIZE_PX))
+                    .h(px(RAIL_BUTTON_SIZE_PX))
+                    .rounded(px(RAIL_BUTTON_RADIUS_PX))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(16.0))
+                    .text_color(icon_primary)
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            if this.hovered_tooltip.as_ref() != Some(&tip_hover) {
+                                this.hovered_tooltip = Some(tip_hover.clone());
+                                cx.notify();
+                            }
+                        } else if this.hovered_tooltip.as_ref() == Some(&tip_hover) {
+                            this.hovered_tooltip = None;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_this, _, _, cx| {
+                            cx.emit(AppleSidebarEvent::LaunchFapp(app_id.clone()));
+                        }),
+                    )
+                    .child(item.icon.clone())
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(4.0))
+                            .right(px(4.0))
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(rgb(dot_color))
+                            .border_1()
+                            .border_color(frame_bg),
+                    )
+                    .when(show_tip, |el| el.child(self.render_tooltip_pill(tip_label))),
+            );
         }
 
         top_group = top_group.child(

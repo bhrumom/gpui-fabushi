@@ -1,0 +1,287 @@
+{
+  "schema": "fabushi.app/v1",
+  "id": "com.fabushi.global-dharma",
+  "slug": "global-dharma",
+  "name": "全球法布施 / 禅房",
+  "version": "1.4.0",
+  "description": "全球法布施与净心禅室 — 离线可用的 2D/3D 地球弘法传递、八大经典藏经阁、禅室共修与每日功德回向工作流",
+  "author": {
+    "name": "Fabushi Official",
+    "url": "https://fabushi.app",
+    "publicKeyId": "fabushi-official-v1"
+  },
+  "license": "Apache-2.0",
+  "icon": "assets/icon.svg",
+  "iconEmoji": "🪷",
+  "category": "lifestyle",
+  "trustTier": "official",
+  "minHostApi": "1.0.0",
+  "targetHostApi": "1.0.0",
+  "platforms": [
+    "desktop",
+    "ios",
+    "android",
+    "web",
+    "extension"
+  ],
+  "i18n": {
+    "zh-CN": {
+      "name": "全球法布施 / 禅房",
+      "description": "全球法布施与净心禅室 — 3D/2D 地球弘法传递、八部经典诵读、禅坐敲木鱼与每日功德回向"
+    },
+    "en": {
+      "name": "Global Dharma & Zen Room",
+      "description": "Offline-first Global Dharma offering globe, 8 classical sutras, Zen Room chant studio, and daily merit dedication"
+    }
+  },
+  "entry": {
+    "logicWasm": "logic/plugin.wasm",
+    "uiSchema": "ui/schema.json",
+    "webDir": "ui/web",
+    "webIndex": "ui/web/index.html",
+    "fallbackWebUrl": "https://dharma.fabushi.app"
+  },
+  "capabilities": {
+    "required": [
+      "identity.read",
+      "theme.read",
+      "ui.toast",
+      "ui.chrome",
+      "storage.local",
+      "ai.tools"
+    ],
+    "optional": [
+      "storage.sync",
+      "ui.haptics",
+      "ui.modal",
+      "chat.sendCard",
+      "chat.sendMessage",
+      "net.fetch",
+      "workflow.trigger"
+    ]
+  },
+  "network": {
+    "allowHosts": [
+      "dharma.fabushi.app",
+      "api.fabushi.app"
+    ],
+    "allowSubdomains": false,
+    "allowLocalhost": false
+  },
+  "contributions": {
+    "navRail": [
+      {
+        "id": "global-dharma-nav",
+        "title": "法布施",
+        "icon": "🪷",
+        "order": 40
+      }
+    ],
+    "slashCommands": [
+      {
+        "command": "/dharma",
+        "description": "向全球或指定国家节点发起法布施经典传递",
+        "argsHint": "[经典名] [国家代码|ALL]",
+        "handler": "slash:dharma"
+      },
+      {
+        "command": "/zen",
+        "description": "打开净心禅室或开始/记录一次禅坐诵经共修",
+        "argsHint": "[start|count|summary]",
+        "handler": "slash:zen"
+      }
+    ],
+    "messageCards": [
+      {
+        "cardType": "merit_offering_live",
+        "title": "全球法布施功德回向卡",
+        "schemaPath": "ui/message_card.json"
+      }
+    ],
+    "contextInspector": [
+      {
+        "id": "daily_dedication_stats",
+        "title": "今日法布施与共修统计",
+        "schemaPath": "ui/context_inspector.json"
+      }
+    ],
+    "floatingPip": {
+      "enabled": true,
+      "defaultWidth": 420,
+      "defaultHeight": 720
+    },
+    "aiTools": [
+      {
+        "name": "dedicate_merit",
+        "description": "向全球或指定国家/地区节点发起一次经典法布施与功德回向（离线本地可立即执行并排队同步）",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "sutra": {
+              "type": "string",
+              "description": "经典名称，例如 心经、金刚经、阿弥陀经、大悲咒、地藏经、药师经、法华经、华严经"
+            },
+            "targetCountry": {
+              "type": "string",
+              "description": "目标国家/地区 ISO 代码（如 CN、US、JP）或 ALL 表示全球 249+ 节点"
+            },
+            "looping": {
+              "type": "boolean",
+              "description": "是否开启持续循环普渡模式"
+            },
+            "note": {
+              "type": "string",
+              "description": "可选回向发愿文"
+            }
+          },
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "required": ["dispatched", "sutra", "targetCountry"],
+          "properties": {
+            "dispatched": { "type": "boolean" },
+            "sutra": { "type": "string" },
+            "targetCountry": { "type": "string" },
+            "globalSentCount": { "type": "integer" },
+            "statusText": { "type": "string" }
+          }
+        },
+        "riskLevel": "low",
+        "requiresApproval": false
+      },
+      {
+        "name": "select_country",
+        "description": "在 249+ 全球国家与地区节点中选择法布施目标国家、全球 ALL 模式或本地场能/转经轮",
+        "inputSchema": {
+          "type": "object",
+          "required": ["countryCode"],
+          "properties": {
+            "countryCode": {
+              "type": "string",
+              "description": "目标国家 ISO-2 代码（如 CN、JP、IN、US）或 ALL"
+            },
+            "fieldEnergy": {
+              "type": "boolean",
+              "description": "是否开启本地场能广播"
+            },
+            "localLoopback": {
+              "type": "boolean",
+              "description": "是否开启本地转经轮回环"
+            }
+          },
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "required": ["regionSummary", "countryList"],
+          "properties": {
+            "regionSummary": { "type": "string" },
+            "countryList": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        },
+        "riskLevel": "low",
+        "requiresApproval": false
+      },
+      {
+        "name": "open_zen_room",
+        "description": "进入净心禅室标签页，可选开启共修计时、绕佛模式或诵持计数",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "startSession": {
+              "type": "boolean",
+              "description": "是否立即开始禅室共修计时"
+            },
+            "sutra": {
+              "type": "string",
+              "description": "可选打开或锁定的主修经典"
+            },
+            "circumambulate": {
+              "type": "boolean",
+              "description": "是否切换绕佛模式"
+            },
+            "chantIncrement": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1080,
+              "description": "可选记录的念诵遍数增量"
+            }
+          },
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "required": ["activeTab", "isInSession", "chantCount"],
+          "properties": {
+            "activeTab": { "type": "string" },
+            "isInSession": { "type": "boolean" },
+            "chantCount": { "type": "integer" },
+            "lockedPractice": { "type": ["string", "null"] }
+          }
+        },
+        "riskLevel": "low",
+        "requiresApproval": false
+      },
+      {
+        "name": "get_offering_summary",
+        "description": "读取今日法布施累计字节、覆盖国家数、禅室念诵遍数、连续修行天数与已解锁成就",
+        "inputSchema": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "required": ["activeTab", "globalSentCount", "globalDataSentFormatted", "chantCount"],
+          "properties": {
+            "activeTab": { "type": "string" },
+            "isTransferring": { "type": "boolean" },
+            "currentSendingScripture": { "type": "string" },
+            "currentSendingCountry": { "type": "string" },
+            "globalSentCount": { "type": "integer" },
+            "globalDataSentFormatted": { "type": "string" },
+            "isInSession": { "type": "boolean" },
+            "chantCount": { "type": "integer" },
+            "todayChants": { "type": "integer" },
+            "consecutiveDays": { "type": "integer" },
+            "statusText": { "type": "string" }
+          }
+        },
+        "riskLevel": "low",
+        "requiresApproval": false
+      }
+    ],
+    "skills": [
+      {
+        "slug": "global-dharma-guide",
+        "path": "skills/SKILL.md"
+      }
+    ],
+    "workflows": [
+      {
+        "id": "daily_merit_dedication",
+        "path": "workflows/daily_merit_dedication.json"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "host.syncUpdated",
+        "handler": "hook:sync_updated"
+      }
+    ]
+  },
+  "compat": {
+    "botUsername": "fabushi_bot",
+    "shortName": "fabushi",
+    "peerTypes": [
+      "users",
+      "bots",
+      "groups",
+      "channels"
+    ]
+  }
+}

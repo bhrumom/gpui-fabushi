@@ -124,6 +124,10 @@ pub struct NavRail {
     pub trigger_counter: u64,
     pub palette: TdesktopThemePalette,
     pub language_id: String,
+    /// Installed `.fapp` NavRail contribution projections (`contributions.navRail`).
+    pub fapp_nav_items: Vec<crate::components::bots::fapp_host::ProjectedNavRailApp>,
+    /// Pending installed `.fapp` `app_id` requested for direct offline launch from the NavRail.
+    pub pending_fapp_launch_id: Option<String>,
 }
 
 impl NavRail {
@@ -228,6 +232,8 @@ impl NavRail {
             trigger_counter: 0,
             palette: TdesktopThemePalette::default(),
             language_id: "en".to_string(),
+            fapp_nav_items: Vec::new(),
+            pending_fapp_launch_id: None,
         }
     }
 
@@ -303,6 +309,24 @@ impl NavRail {
         }
         self.account_name = name.into();
     }
+
+    /// Updates projected `.fapp` NavRail items from installed packages.
+    pub fn set_fapp_nav_items(
+        &mut self,
+        items: Vec<crate::components::bots::fapp_host::ProjectedNavRailApp>,
+    ) {
+        self.fapp_nav_items = items;
+    }
+
+    /// Requests direct offline launch of an installed `.fapp` pinned in the NavRail.
+    pub fn request_launch_fapp(&mut self, app_id: impl Into<String>) {
+        self.pending_fapp_launch_id = Some(app_id.into());
+        self.trigger_counter = self.trigger_counter.wrapping_add(1);
+    }
+
+    pub fn take_pending_fapp_launch_id(&mut self) -> Option<String> {
+        self.pending_fapp_launch_id.take()
+    }
 }
 
 pub const NAV_RAIL_WIDTH: f32 = 52.0;
@@ -322,12 +346,69 @@ impl Default for NavRail {
 }
 
 impl Render for NavRail {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.palette;
         div()
             .id("nav-rail-compat")
             .w(px(NAV_RAIL_WIDTH))
             .h_full()
             .flex_shrink_0()
-            .bg(rgb(self.palette.nav_rail_bg))
+            .bg(rgb(pal.nav_rail_bg))
+            .flex()
+            .flex_col()
+            .items_center()
+            .py(px(8.0))
+            .gap(px(6.0))
+            .children(self.fapp_nav_items.iter().map(|item| {
+                let app_id = item.app_id.clone();
+                let is_quarantined = matches!(
+                    item.status,
+                    fabushi_harness::apps::InstalledAppStatus::Quarantined
+                        | fabushi_harness::apps::InstalledAppStatus::SafeDisabled
+                );
+                let dot_color = if is_quarantined {
+                    0xEF4444
+                } else if item.offline_ready {
+                    0x22C55E
+                } else {
+                    pal.accent
+                };
+                div()
+                    .id(SharedString::from(format!(
+                        "nav-rail-fapp-{}-{}",
+                        item.slug, item.item_id
+                    )))
+                    .relative()
+                    .cursor_pointer()
+                    .w(px(BUTTON_SIZE))
+                    .h(px(BUTTON_SIZE))
+                    .rounded(px(10.0))
+                    .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border_fg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(15.0))
+                    .text_color(rgb(pal.text_primary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.request_launch_fapp(app_id.clone());
+                            cx.notify();
+                        }),
+                    )
+                    .child(item.icon.clone())
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(3.0))
+                            .right(px(3.0))
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(rgb(dot_color)),
+                    )
+            }))
     }
 }

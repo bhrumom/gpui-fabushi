@@ -6583,6 +6583,27 @@ pub(crate) async fn maybe_trigger_bot_reply_with_context(
     reply_to_msg_id: Option<MsgId>,
     topic_id: Option<TopicId>,
 ) {
+    maybe_trigger_bot_reply_with_floating_context(
+        state,
+        chat_id,
+        sender_id,
+        text,
+        reply_to_msg_id,
+        topic_id,
+        None,
+    )
+    .await;
+}
+
+pub(crate) async fn maybe_trigger_bot_reply_with_floating_context(
+    state: &Arc<AppState>,
+    chat_id: ChatId,
+    sender_id: UserId,
+    text: &str,
+    reply_to_msg_id: Option<MsgId>,
+    topic_id: Option<TopicId>,
+    floating_tabs_context: Option<&str>,
+) {
     let sender_is_bot = state
         .db
         .get_user(sender_id)
@@ -6637,6 +6658,7 @@ pub(crate) async fn maybe_trigger_bot_reply_with_context(
             topic_id,
             prio,
             is_explicitly_addressed,
+            floating_tabs_context,
         )
         .await;
     }
@@ -6688,6 +6710,7 @@ pub(crate) async fn dispatch_bot_handoff_to_target(
         topic_id,
         gpui_telegram_agent::FloorPriority::TaskAssignee,
         true,
+        None,
     )
     .await;
 }
@@ -6702,6 +6725,7 @@ async fn dispatch_bot_turn_with_floor_and_budget(
     topic_id: Option<TopicId>,
     prio: gpui_telegram_agent::FloorPriority,
     is_explicitly_addressed: bool,
+    floating_tabs_context: Option<&str>,
 ) {
     if state
         .db
@@ -6737,7 +6761,7 @@ async fn dispatch_bot_turn_with_floor_and_budget(
         .is_some_and(|c| c.chat_type != 0 && c.chat_type != 4);
     if !is_group_room {
         Box::pin(
-            crate::routes::bots_miniapps::handle_ai_bot_reply_with_options(
+            crate::routes::bots_miniapps::handle_ai_bot_reply_with_floating_context(
                 state,
                 chat_id,
                 sender_id,
@@ -6746,6 +6770,7 @@ async fn dispatch_bot_turn_with_floor_and_budget(
                 topic_id,
                 None,
                 is_explicitly_addressed,
+                floating_tabs_context,
             ),
         )
         .await;
@@ -6793,7 +6818,7 @@ async fn dispatch_bot_turn_with_floor_and_budget(
         remaining_hops,
     };
     Box::pin(
-        crate::routes::bots_miniapps::handle_ai_bot_reply_with_options(
+        crate::routes::bots_miniapps::handle_ai_bot_reply_with_floating_context(
             state,
             chat_id,
             sender_id,
@@ -6802,6 +6827,7 @@ async fn dispatch_bot_turn_with_floor_and_budget(
             topic_id,
             Some(floor_fence),
             is_explicitly_addressed,
+            floating_tabs_context,
         ),
     )
     .await;

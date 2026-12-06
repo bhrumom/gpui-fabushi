@@ -897,6 +897,7 @@ impl AppShell {
                 launch_dialog_miniapp,
                 open_search_hit,
                 pending_forum_action,
+                pending_drop_tab_to_chat,
             ) = sb.update(cx, |s, _| {
                 (
                     s.selected_dialog().cloned(),
@@ -923,9 +924,14 @@ impl AppShell {
                     s.pending_launch_dialog_miniapp.take(),
                     s.pending_open_search_hit.take(),
                     s.take_pending_forum_action(),
+                    s.pending_drop_tab_to_chat.take(),
                 )
             });
             let mut shell_dirty = false;
+            if let Some((payload, target_chat_id)) = pending_drop_tab_to_chat {
+                shell.handle_drop_tab_to_chat(payload, target_chat_id, None, cx);
+                shell_dirty = true;
+            }
             if let Some(forum_act) = pending_forum_action {
                 shell.handle_sidebar_forum_action(forum_act, cx);
                 shell_dirty = true;

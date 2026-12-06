@@ -8,6 +8,7 @@ use gpui_telegram_proto::miniapp_contracts::{
     GROK_AVATAR_SHAPES, MiniAppControlMode, MiniAppTakeoverEvent,
 };
 
+use crate::components::bots::bot_attach_web_view::MiniAppPresentationMode;
 use crate::components::grok_bot_avatar::{
     GROK_COLOR_PALETTE, GrokBotAvatarProps, GrokPersonaState, render_grok_bot_avatar,
     trigger_grok_avatar_bounce, trigger_grok_avatar_spin,
@@ -19,6 +20,7 @@ use crate::views::app_shell::modal_container::{
 };
 use crate::views::app_shell::peer_avatar_color;
 use crate::views::app_shell::shell_actions::localize_call_state;
+use crate::views::app_shell::shell_floating_tabs::FloatingTabContent;
 use crate::views::app_shell::shell_panels::{render_empty_panel_notice, render_panel_header};
 use crate::views::app_shell::shell_truth::{
     derive_initials, format_authoritative_timestamp, peer_subtitle_for_dialog,
@@ -286,10 +288,89 @@ impl AppShell {
         let lang = self.active_lang_id();
 
         let has_top_modal = self.has_miniapp_top_modal(cx);
+        let active_chat_id = self.stage.read(cx).active_chat_id;
+        let side_panel_visible = self.active_panel == ActiveWorkspacePanel::Chats
+            && self.bot_fusion.side_panel.state.open
+            && !(self.bot_fusion.side_panel.state.maximized
+                && self.bot_fusion.side_panel.full_view_showing_bot);
+
+        // 1. Sync docked right-sidebar MiniApp tabs: hide native WKWebViews for inactive/occluded tabs.
+        for tab in &self.bot_fusion.side_panel.miniapp_tabs {
+            let is_active_tab = side_panel_visible
+                && !has_top_modal
+                && self
+                    .bot_fusion
+                    .side_panel
+                    .active_miniapp_tab_id
+                    .as_deref()
+                    == Some(tab.instance_id.as_str());
+            let (cur_occ, cur_vis, ai_ctrl, disc_ok) = {
+                let r = tab.webview.read(cx);
+                (
+                    r.external_modal_occluding,
+                    r.is_native_webview_visible(),
+                    r.control_mode == MiniAppControlMode::AiControlling,
+                    r.disclaimer_accepted,
+                )
+            };
+            let should_hide = !is_active_tab;
+            if cur_occ != has_top_modal || (should_hide && cur_vis) || (should_hide && ai_ctrl) {
+                tab.webview.update(cx, |w, _| {
+                    w.external_modal_occluding = has_top_modal;
+                    if should_hide {
+                        if ai_ctrl && disc_ok {
+                            w.park_native_webview_for_pip();
+                        } else {
+                            w.hide_native_webview();
+                        }
+                    }
+                });
+            }
+        }
+
+        // 2. Sync chat-bound floating MiniApp windows: strictly visible ONLY in `bound_chat_id`.
+        for fw in &self.floating_tabs.windows {
+            if let FloatingTabContent::MiniApp(ref tab) = fw.content {
+                let is_visible_here = self.active_panel == ActiveWorkspacePanel::Chats
+                    && active_chat_id == Some(fw.bound_chat_id)
+                    && !fw.collapsed
+                    && !has_top_modal;
+                let (cur_occ, cur_vis, ai_ctrl, disc_ok) = {
+                    let r = tab.webview.read(cx);
+                    (
+                        r.external_modal_occluding,
+                        r.is_native_webview_visible(),
+                        r.control_mode == MiniAppControlMode::AiControlling,
+                        r.disclaimer_accepted,
+                    )
+                };
+                let should_hide = !is_visible_here;
+                if cur_occ != has_top_modal || (should_hide && cur_vis) || (should_hide && ai_ctrl)
+                {
+                    tab.webview.update(cx, |w, _| {
+                        w.external_modal_occluding = has_top_modal;
+                        if should_hide {
+                            if ai_ctrl && disc_ok {
+                                w.park_native_webview_for_pip();
+                            } else {
+                                w.hide_native_webview();
+                            }
+                        }
+                    });
+                }
+            }
+        }
+
+        // 3. Legacy ModalSheet overlay handling (only when `miniapp_overlay` is explicitly ModalSheet).
+        let legacy_modal_overlay = self
+            .miniapps
+            .miniapp_overlay
+            .as_ref()
+            .filter(|ov| ov.read(cx).presentation_mode == MiniAppPresentationMode::ModalSheet);
 
         let mut is_live_pip = false;
         let mut pip_live_enabled = true;
-        if let Some(ref ov) = self.miniapps.miniapp_overlay {
+        if let Some(ov) = legacy_modal_overlay {
             let ov_read = ov.read(cx);
             let effective_open = ov_read.is_open && !self.miniapps.is_miniapp_minimized;
             let is_bg_pip = ov_read.is_floating_pip && !effective_open;
@@ -333,25 +414,25 @@ impl AppShell {
             }
         }
 
-        let overlay_open = self
-            .miniapps
-            .miniapp_overlay
-            .as_ref()
+        let overlay_open = legacy_modal_overlay
             .is_some_and(|ov| ov.read(cx).is_open && !self.miniapps.is_miniapp_minimized);
-        let overlay_floating_pip = self
-            .miniapps
-            .miniapp_overlay
-            .as_ref()
-            .is_some_and(|ov| ov.read(cx).is_floating_pip)
-            && !overlay_open;
+        let overlay_floating_pip =
+            legacy_modal_overlay.is_some_and(|ov| ov.read(cx).is_floating_pip) && !overlay_open;
+        let has_embedded_miniapp_open = !self.bot_fusion.side_panel.miniapp_tabs.is_empty()
+            || self
+                .floating_tabs
+                .windows
+                .iter()
+                .any(|fw| matches!(fw.content, FloatingTabContent::MiniApp(_)));
         let pip_active = !overlay_open
             && (self.miniapps.is_miniapp_minimized
                 || overlay_floating_pip
-                || self
-                    .miniapps
-                    .floating_pip_status
-                    .as_ref()
-                    .is_some_and(|s| s.mode != MiniAppControlMode::Idle));
+                || (!has_embedded_miniapp_open
+                    && self
+                        .miniapps
+                        .floating_pip_status
+                        .as_ref()
+                        .is_some_and(|s| s.mode != MiniAppControlMode::Idle)));
 
         if pip_active {
             let pip_from_overlay = self.miniapps.miniapp_overlay.as_ref().map(|ov| {
@@ -852,12 +933,12 @@ impl AppShell {
                     .into_any_element(),
             );
         }
-        if let Some(overlay) = self
-            .miniapps
-            .miniapp_overlay
-            .clone()
-            .filter(|ov| ov.read(cx).is_open && !self.miniapps.is_miniapp_minimized)
-        {
+        if let Some(overlay) = self.miniapps.miniapp_overlay.clone().filter(|ov| {
+            let r = ov.read(cx);
+            r.presentation_mode == MiniAppPresentationMode::ModalSheet
+                && r.is_open
+                && !self.miniapps.is_miniapp_minimized
+        }) {
             layers.push(
                 div()
                     .id("miniapp-overlay-host")

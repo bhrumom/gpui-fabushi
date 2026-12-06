@@ -165,7 +165,21 @@ pub enum BotWebViewPendingAction {
     },
     SwitchToFloatingPip,
     ExpandFromFloatingPip,
+    FloatInActiveChat,
+    DockToSidePanel,
     WebMcpResponseReady(MiniAppWebMcpResponse),
+}
+
+/// Visual host mode for [`BotAttachWebView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MiniAppPresentationMode {
+    /// Legacy centered modal sheet with dimmed backdrop.
+    #[default]
+    ModalSheet,
+    /// Embedded full-bleed inside a right-sidebar tab (default when opening a Mini App).
+    SidePanel,
+    /// Embedded inside a chat-bound draggable floating window.
+    FloatingWindow,
 }
 
 /// Authentic BotAttachWebView component state + full Telegram Desktop Mini App interactive shell.
@@ -226,6 +240,11 @@ pub struct BotAttachWebView {
     pub(crate) webmcp_internal_seq: u64,
     pub launching_short_name: String,
     pub account_scope_slug: Option<String>,
+    pub presentation_mode: MiniAppPresentationMode,
+    pub drag_passthrough: bool,
+    pub cached_page_text_snapshot: Option<String>,
+    pub cached_page_title: Option<String>,
+    pub cached_page_url: Option<String>,
     #[cfg(target_os = "macos")]
     pub(crate) macos_webview: Option<MacOsWkWebView>,
     #[cfg(target_os = "macos")]
@@ -291,6 +310,11 @@ impl BotAttachWebView {
             webmcp_internal_seq: 0,
             launching_short_name: String::new(),
             account_scope_slug: None,
+            presentation_mode: MiniAppPresentationMode::ModalSheet,
+            drag_passthrough: false,
+            cached_page_text_snapshot: None,
+            cached_page_title: None,
+            cached_page_url: None,
             #[cfg(target_os = "macos")]
             macos_webview: None,
             #[cfg(target_os = "macos")]
@@ -426,6 +450,9 @@ impl BotAttachWebView {
         self.write_access_prompt_open = false;
         self.custom_popup = None;
         self.focused_input = None;
+        self.cached_page_text_snapshot = None;
+        self.cached_page_title = None;
+        self.cached_page_url = None;
     }
 
     /// Clears previous Mini App runtime/WebMCP/native WebView state before starting a new `/launch`
@@ -476,6 +503,9 @@ impl BotAttachWebView {
         self.webmcp_ready_probe_sent = false;
         self.launching_short_name.clear();
         self.pending_actions.clear();
+        self.cached_page_text_snapshot = None;
+        self.cached_page_title = None;
+        self.cached_page_url = None;
     }
 
     pub fn minimize(&mut self) {
@@ -817,15 +847,17 @@ impl BotAttachWebView {
         }
     }
 
-    /// Returns `true` only when the full Mini App host sheet is open and unoccluded so its native
-    /// `WKWebView` is legitimately allowed to own macOS `NSWindow.firstResponder` keyboard focus.
-    /// Floating PiP live previews and parked background WebViews ALWAYS return `false`.
+    /// Returns `true` only when the Mini App host sheet/pane/floating window is open and unoccluded
+    /// so its native `WKWebView` is legitimately allowed to own macOS `NSWindow.firstResponder`
+    /// keyboard focus. Floating PiP live previews, parked background WebViews, and active drag
+    /// passthrough states ALWAYS return `false`.
     pub fn allows_native_webview_keyboard_focus(&self) -> bool {
         self.is_open
             && !self.is_floating_pip
             && self.disclaimer_accepted
             && !self.is_loading
             && !self.external_modal_occluding
+            && !self.drag_passthrough
             && !self.write_access_prompt_open
             && !self.menu_open
             && !self.confirm_close_open
@@ -841,6 +873,142 @@ impl BotAttachWebView {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = allow;
+    }
+
+    /// Makes the attached native `WKWebView` hit-test transparent while GPUI drag/resize is active.
+    pub fn set_drag_passthrough(&mut self, passthrough: bool) {
+        self.drag_passthrough = passthrough;
+        #[cfg(target_os = "macos")]
+        if let Some(ref wv) = self.macos_webview {
+            wv.set_drag_passthrough(passthrough);
+        }
+    }
+
+    /// Raises the attached native `WKWebView` to the top of its parent `NSView` z-order.
+    pub fn bring_native_webview_to_front(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(ref wv) = self.macos_webview {
+            wv.bring_to_front();
+        }
+    }
+
+    /// Returns the underlying live `BrowserSessionBackend` on macOS when a native `WKWebView` is attached.
+    pub fn native_browser_backend(
+        &self,
+    ) -> Option<std::sync::Arc<dyn bot_browser::BrowserSessionBackend>> {
+        #[cfg(target_os = "macos")]
+        {
+            self.macos_webview.as_ref().map(|wv| wv.backend())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
+    /// Builds a structured, bounded observational summary of this Mini App's current state,
+    /// UI widgets, WebMCP tools, and live DOM text for chat-bound bot awareness.
+    pub fn extract_bot_context_summary(&self) -> String {
+        let mut lines = Vec::new();
+        let title = self
+            .cached_page_title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| (!self.ui_schema.title.trim().is_empty()).then_some(self.ui_schema.title.as_str()))
+            .unwrap_or("Mini App");
+        let bot_un = self.bot_username.trim().trim_start_matches('@');
+        let short_name = self.current_short_name();
+        let live_url = self
+            .cached_page_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.resolved_webview_url());
+
+        lines.push(format!("Title: {title}"));
+        if !bot_un.is_empty() {
+            lines.push(format!("Bot: @{bot_un} | ShortName: {short_name}"));
+        }
+        if !live_url.trim().is_empty() {
+            lines.push(format!("URL: {live_url}"));
+        }
+        if !self.ui_schema.subtitle.trim().is_empty() {
+            lines.push(format!("Subtitle: {}", self.ui_schema.subtitle.trim()));
+        }
+        lines.push(format!(
+            "ControlMode: {:?} | WebMCPReady: {}",
+            self.control_mode, self.webmcp_page_ready
+        ));
+        if !self.control_status_text.trim().is_empty() {
+            lines.push(format!("Status: {}", self.control_status_text.trim()));
+        }
+        if let Some(ref toast) = self.status_toast {
+            if !toast.trim().is_empty() {
+                lines.push(format!("Toast: {}", toast.trim()));
+            }
+        }
+        if !self.webmcp_discovered_tools.is_empty() {
+            let tool_list: Vec<String> = self
+                .webmcp_discovered_tools
+                .iter()
+                .take(24)
+                .map(|t| {
+                    if t.description.trim().is_empty() {
+                        t.name.clone()
+                    } else {
+                        format!("{} ({})", t.name, t.description.trim())
+                    }
+                })
+                .collect();
+            lines.push(format!("WebMCP Tools: {}", tool_list.join("; ")));
+        }
+        if let Some(ref summary) = self.last_webmcp_state_summary {
+            if let Ok(json_str) = serde_json::to_string(summary) {
+                let clipped: String = json_str.chars().take(2000).collect();
+                lines.push(format!("WebMCP State Summary: {clipped}"));
+            }
+        }
+        if !self.ui_schema.widgets.is_empty() {
+            let mut widget_lines = Vec::new();
+            for w in self.ui_schema.widgets.iter().take(20) {
+                let mut parts = Vec::new();
+                if !w.label.trim().is_empty() {
+                    parts.push(w.label.trim().to_string());
+                }
+                if !w.value.trim().is_empty() {
+                    parts.push(format!("value={}", w.value.trim()));
+                }
+                if let Some(ref sub) = w.subtitle {
+                    if !sub.trim().is_empty() {
+                        parts.push(sub.trim().to_string());
+                    }
+                }
+                if !parts.is_empty() {
+                    widget_lines.push(format!("- [{}] {}", w.id, parts.join(" | ")));
+                }
+            }
+            if !widget_lines.is_empty() {
+                lines.push(format!("UI Widgets:\n{}", widget_lines.join("\n")));
+            }
+        }
+        if let Some(ref main_btn) = self.ui_schema.main_button {
+            if main_btn.is_visible && !main_btn.text.trim().is_empty() {
+                lines.push(format!("MainButton: {}", main_btn.text.trim()));
+            }
+        }
+        if let Some(ref sec_btn) = self.ui_schema.secondary_button {
+            if sec_btn.is_visible && !sec_btn.text.trim().is_empty() {
+                lines.push(format!("SecondaryButton: {}", sec_btn.text.trim()));
+            }
+        }
+        if let Some(ref text_snap) = self.cached_page_text_snapshot {
+            let trimmed = text_snap.trim();
+            if !trimmed.is_empty() {
+                let clipped: String = trimmed.chars().take(3000).collect();
+                lines.push(format!("Visible Page Content:\n{clipped}"));
+            }
+        }
+        lines.join("\n")
     }
 
     /// Updates live AI/takeover control status metadata shown in chrome banner and Floating PiP card.
@@ -1085,6 +1253,7 @@ impl BotAttachWebView {
             let resolved_url = self.resolved_webview_url();
             let allow_focus = self.allows_native_webview_keyboard_focus() && visible;
             if let Some(ref mut wv) = self.macos_webview {
+                wv.set_drag_passthrough(self.drag_passthrough);
                 wv.set_allow_first_responder(allow_focus);
                 if resolved_url.starts_with("http://") || resolved_url.starts_with("https://") {
                     let same_url = wv.loaded_url() == resolved_url;
@@ -1120,6 +1289,17 @@ impl BotAttachWebView {
         {
             let _ = (window, bounds, visible, cx);
             false
+        }
+    }
+
+    /// Triggers a lightweight non-blocking JS probe on macOS to refresh cached visible DOM text
+    /// (`cached_page_title`, `cached_page_url`, `cached_page_text_snapshot`) for bot awareness.
+    pub fn request_page_text_snapshot(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(ref wv) = self.macos_webview {
+            wv.evaluate_js(
+                "(function(){try{if(window.TelegramWebviewProxy&&typeof window.TelegramWebviewProxy.postEvent==='function'){var t=String(document.title||'');var u=String(window.location.href||'');var body=document.body?(document.body.innerText||document.body.textContent||''):'';body=body.replace(/\\n{3,}/g,'\\n\\n').trim().slice(0,3500);window.TelegramWebviewProxy.postEvent('gpui_page_text_snapshot',JSON.stringify({title:t,url:u,text:body}));}}catch(_){}})();",
+            );
         }
     }
 
@@ -1284,7 +1464,35 @@ impl BotAttachWebView {
                     self.background_color_override = (!clean.is_empty()).then(|| clean.to_string());
                 }
             }
-            "web_app_ready" => {}
+            "web_app_ready" => {
+                self.request_page_text_snapshot();
+            }
+            "gpui_page_text_snapshot" => {
+                if let Some(title) = parsed
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.cached_page_title = Some(title.chars().take(240).collect());
+                }
+                if let Some(url) = parsed
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.cached_page_url = Some(url.chars().take(1024).collect());
+                }
+                if let Some(text) = parsed
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.cached_page_text_snapshot = Some(text.chars().take(3500).collect());
+                }
+            }
             "__gpui_webmcp_page_ready" | "gpui_webmcp_ready" | "iframe_ready" => {
                 if parsed
                     .get("host_wrapper_only")
@@ -1306,6 +1514,7 @@ impl BotAttachWebView {
                 if let Some(summary) = parsed.get("state_summary").filter(|v| v.is_object()) {
                     self.last_webmcp_state_summary = Some(summary.clone());
                 }
+                self.request_page_text_snapshot();
                 let should_rediscover =
                     self.webmcp_needs_rediscover || self.webmcp_discovered_tools.is_empty();
                 self.webmcp_needs_rediscover = false;

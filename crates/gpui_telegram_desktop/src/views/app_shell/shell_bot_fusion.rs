@@ -51,6 +51,9 @@ use crate::views::openbot::side_panel::{
     SIDE_MAIN_GROUP_MIN, SIDE_SPLIT_MIN, SidePanelPaneKind, SidePanelSettingsTarget,
     SidePanelState,
 };
+use crate::views::app_shell::shell_floating_tabs::{
+    SidePanelMiniAppTab, TabDragGhostView, TabDragPayload, TabDragSource,
+};
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 use crate::views::stage::openbot_stage_chrome::{
     OpenBotStageIcon, normalize_fabushi_plush_spec, openbot_stage_icon, render_tab_concave_fillet,
@@ -321,6 +324,9 @@ pub fn classify_side_panel_new_tab_query(
         "浏览器" | "browser" | "打开浏览器" => {
             return Some(SidePanelNewTabRoute::OpenPane(SidePanelPaneKind::Browser));
         }
+        "小程序" | "miniapp" | "miniapps" | "mini app" | "mini apps" | "打开小程序" => {
+            return Some(SidePanelNewTabRoute::OpenPane(SidePanelPaneKind::MiniApps));
+        }
         _ => {}
     }
 
@@ -450,9 +456,13 @@ pub struct OpenBotRightSidePanelState {
     pub unavailable_tabs: BTreeSet<String>,
     pub last_synced_inspector_open: bool,
     pub last_synced_companion_open: bool,
-    // Muse New Tab workspace, custom tabs & Fullscreen 3-state floating Bot dock
+    // Muse New Tab workspace, custom tabs, MiniApp tabs & Fullscreen 3-state floating Bot dock
     pub custom_tabs: Vec<WorkspaceCustomTab>,
     pub active_custom_tab_id: Option<String>,
+    pub miniapp_tabs: Vec<SidePanelMiniAppTab>,
+    pub active_miniapp_tab_id: Option<String>,
+    pub miniapp_tab_seq: u64,
+    pub miniapps_filter_draft: String,
     pub new_tab_search_query: String,
     pub new_tab_search_focused: bool,
     pub new_tab_selected_suggestion_idx: usize,
@@ -499,6 +509,10 @@ impl Default for OpenBotRightSidePanelState {
             last_synced_companion_open: false,
             custom_tabs: Vec::new(),
             active_custom_tab_id: None,
+            miniapp_tabs: Vec::new(),
+            active_miniapp_tab_id: None,
+            miniapp_tab_seq: 0,
+            miniapps_filter_draft: String::new(),
             new_tab_search_query: String::new(),
             new_tab_search_focused: false,
             new_tab_selected_suggestion_idx: 0,
@@ -542,6 +556,9 @@ impl OpenBotRightSidePanelState {
         self.last_synced_companion_open = false;
         self.custom_tabs.clear();
         self.active_custom_tab_id = None;
+        self.miniapp_tabs.clear();
+        self.active_miniapp_tab_id = None;
+        self.miniapps_filter_draft.clear();
         self.new_tab_search_query.clear();
         self.new_tab_search_focused = false;
         self.new_tab_selected_suggestion_idx = 0;
@@ -555,7 +572,115 @@ impl OpenBotRightSidePanelState {
     pub fn is_on_new_tab(&self) -> bool {
         self.active_top_tab.is_none()
             && self.active_custom_tab_id.is_none()
+            && self.active_miniapp_tab_id.is_none()
             && self.split_bottom_pane.is_none()
+    }
+
+    pub fn alloc_miniapp_instance_id(&mut self) -> String {
+        self.miniapp_tab_seq = self.miniapp_tab_seq.saturating_add(1).max(1);
+        format!("miniapp-tab-{}", self.miniapp_tab_seq)
+    }
+
+    pub fn open_miniapp_tab(&mut self, tab: SidePanelMiniAppTab) {
+        let id = tab.instance_id.clone();
+        if let Some(slot) = self.miniapp_tabs.iter_mut().find(|t| t.instance_id == id) {
+            *slot = tab;
+        } else {
+            self.miniapp_tabs.push(tab);
+        }
+        self.state.open = true;
+        self.full_view_showing_bot = false;
+        self.active_top_tab = None;
+        self.active_custom_tab_id = None;
+        self.split_bottom_pane = None;
+        self.active_miniapp_tab_id = Some(id);
+        self.add_menu_open = false;
+        self.more_menu_open = false;
+        self.browser_address_focused = false;
+        self.browser_page_menu_open = false;
+        self.new_tab_search_focused = false;
+        self.custom_tab_editor_focused = false;
+        self.sync_active_splits();
+    }
+
+    pub fn select_miniapp_tab(&mut self, instance_id: &str) -> bool {
+        if self
+            .miniapp_tabs
+            .iter()
+            .any(|t| t.instance_id == instance_id)
+        {
+            self.state.open = true;
+            self.full_view_showing_bot = false;
+            self.active_top_tab = None;
+            self.active_custom_tab_id = None;
+            self.split_bottom_pane = None;
+            self.active_miniapp_tab_id = Some(instance_id.to_string());
+            self.add_menu_open = false;
+            self.more_menu_open = false;
+            self.browser_address_focused = false;
+            self.browser_page_menu_open = false;
+            self.new_tab_search_focused = false;
+            self.custom_tab_editor_focused = false;
+            self.sync_active_splits();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn detach_miniapp_tab(&mut self, instance_id: &str) -> Option<SidePanelMiniAppTab> {
+        let pos = self
+            .miniapp_tabs
+            .iter()
+            .position(|t| t.instance_id == instance_id)?;
+        let removed = self.miniapp_tabs.remove(pos);
+        if self.active_miniapp_tab_id.as_deref() == Some(instance_id) {
+            if let Some(last_m) = self.miniapp_tabs.last() {
+                self.active_miniapp_tab_id = Some(last_m.instance_id.clone());
+            } else if let Some(last_c) = self.custom_tabs.last() {
+                self.active_miniapp_tab_id = None;
+                self.active_custom_tab_id = Some(last_c.id.clone());
+            } else {
+                self.active_miniapp_tab_id = None;
+                self.active_top_tab = self.open_tabs.last().copied();
+            }
+        }
+        self.sync_active_splits();
+        Some(removed)
+    }
+
+    pub fn active_miniapp_tab(&self) -> Option<&SidePanelMiniAppTab> {
+        let id = self.active_miniapp_tab_id.as_deref()?;
+        self.miniapp_tabs.iter().find(|t| t.instance_id == id)
+    }
+
+    pub fn detach_custom_tab(&mut self, id: &str) -> Option<WorkspaceCustomTab> {
+        let pos = self.custom_tabs.iter().position(|t| t.id == id)?;
+        let removed = self.custom_tabs.remove(pos);
+        if self.active_custom_tab_id.as_deref() == Some(id) {
+            self.custom_tab_editor_focused = false;
+            if let Some(last_custom) = self.custom_tabs.last() {
+                self.active_custom_tab_id = Some(last_custom.id.clone());
+            } else if let Some(last_m) = self.miniapp_tabs.last() {
+                self.active_custom_tab_id = None;
+                self.active_miniapp_tab_id = Some(last_m.instance_id.clone());
+            } else {
+                self.active_custom_tab_id = None;
+                self.active_top_tab = self.open_tabs.last().copied();
+            }
+        }
+        self.sync_active_splits();
+        Some(removed)
+    }
+
+    pub fn dock_custom_tab(&mut self, tab: WorkspaceCustomTab) {
+        let id = tab.id.clone();
+        if let Some(slot) = self.custom_tabs.iter_mut().find(|t| t.id == id) {
+            *slot = tab;
+        } else {
+            self.custom_tabs.push(tab);
+        }
+        self.select_custom_tab(&id);
     }
 
     pub fn open_new_tab_page(&mut self) {
@@ -563,6 +688,7 @@ impl OpenBotRightSidePanelState {
         self.full_view_showing_bot = false;
         self.active_top_tab = None;
         self.active_custom_tab_id = None;
+        self.active_miniapp_tab_id = None;
         self.split_bottom_pane = None;
         self.add_menu_open = false;
         self.more_menu_open = false;
@@ -587,6 +713,7 @@ impl OpenBotRightSidePanelState {
         self.state.open = true;
         self.full_view_showing_bot = false;
         self.active_top_tab = None;
+        self.active_miniapp_tab_id = None;
         self.split_bottom_pane = None;
         self.active_custom_tab_id = Some(id.clone());
         self.add_menu_open = false;
@@ -604,6 +731,7 @@ impl OpenBotRightSidePanelState {
             self.state.open = true;
             self.full_view_showing_bot = false;
             self.active_top_tab = None;
+            self.active_miniapp_tab_id = None;
             self.split_bottom_pane = None;
             self.active_custom_tab_id = Some(id.to_string());
             self.add_menu_open = false;
@@ -628,6 +756,9 @@ impl OpenBotRightSidePanelState {
             self.custom_tab_editor_focused = false;
             if let Some(last_custom) = self.custom_tabs.last() {
                 self.active_custom_tab_id = Some(last_custom.id.clone());
+            } else if let Some(last_m) = self.miniapp_tabs.last() {
+                self.active_custom_tab_id = None;
+                self.active_miniapp_tab_id = Some(last_m.instance_id.clone());
             } else {
                 self.active_custom_tab_id = None;
                 self.active_top_tab = self.open_tabs.last().copied();
@@ -654,6 +785,7 @@ impl OpenBotRightSidePanelState {
         // In native Full-View Browser mode (Figure 3), keep the floating chat dock collapsed to
         // its compact bottom-right icon so the webpage fills 100% of the canvas unobstructed.
         self.full_view_bot_dock_mode = if self.active_custom_tab_id.is_none()
+            && self.active_miniapp_tab_id.is_none()
             && self.active_top_tab == Some(SidePanelPaneKind::Browser)
         {
             FullViewBotDockMode::MinimizedIcon
@@ -725,6 +857,7 @@ impl OpenBotRightSidePanelState {
     pub fn is_settings_visible(&self) -> bool {
         self.state.open
             && self.active_custom_tab_id.is_none()
+            && self.active_miniapp_tab_id.is_none()
             && (self.active_top_tab == Some(SidePanelPaneKind::Settings)
                 || self.split_bottom_pane == Some(SidePanelPaneKind::Settings))
     }
@@ -733,6 +866,7 @@ impl OpenBotRightSidePanelState {
         self.state.open = true;
         self.full_view_showing_bot = false;
         self.active_custom_tab_id = None;
+        self.active_miniapp_tab_id = None;
         self.new_tab_search_focused = false;
         self.custom_tab_editor_focused = false;
         self.browser_address_focused = false;
@@ -767,6 +901,8 @@ impl OpenBotRightSidePanelState {
                 if let Some(bot) = self.split_bottom_pane.take() {
                     self.open_tabs.push(bot);
                     self.active_top_tab = Some(bot);
+                } else if let Some(last_m) = self.miniapp_tabs.last() {
+                    self.active_miniapp_tab_id = Some(last_m.instance_id.clone());
                 } else if let Some(last_custom) = self.custom_tabs.last() {
                     self.active_custom_tab_id = Some(last_custom.id.clone());
                 } else {
@@ -783,6 +919,7 @@ impl OpenBotRightSidePanelState {
         self.state.open = true;
         self.full_view_showing_bot = false;
         self.active_custom_tab_id = None;
+        self.active_miniapp_tab_id = None;
         self.add_menu_open = false;
         self.more_menu_open = false;
         if self.active_top_tab.is_none() {
@@ -830,6 +967,8 @@ impl OpenBotRightSidePanelState {
         self.open_tabs.clear();
         self.custom_tabs.clear();
         self.active_custom_tab_id = None;
+        self.miniapp_tabs.clear();
+        self.active_miniapp_tab_id = None;
         self.unavailable_tabs.clear();
         self.active_top_tab = None;
         self.split_bottom_pane = None;
@@ -6568,6 +6707,56 @@ impl AppShell {
         cx.notify();
     }
 
+    pub fn select_side_panel_miniapp_tab(&mut self, instance_id: String, cx: &mut Context<Self>) {
+        self.blur_side_terminals(cx);
+        if let Some(ref bw) = self.browser_workspace {
+            bw.update(cx, |w, wcx| {
+                w.set_side_panel_preview_active(false, wcx);
+            });
+        }
+        if self.bot_fusion.side_panel.select_miniapp_tab(&instance_id) {
+            if !self.bot_fusion.side_panel.user_resized_width
+                && self.bot_fusion.side_panel.state.width_px < BROWSER_SIDE_PANEL_DEFAULT
+            {
+                self.bot_fusion.side_panel.state.width_px = BROWSER_SIDE_PANEL_DEFAULT;
+            }
+            if let Some(tab) = self.bot_fusion.side_panel.active_miniapp_tab() {
+                self.miniapps.miniapp_overlay = Some(tab.webview.clone());
+                tab.webview.update(cx, |w, w_cx| {
+                    w.presentation_mode =
+                        crate::components::bots::bot_attach_web_view::MiniAppPresentationMode::SidePanel;
+                    w.is_open = true;
+                    w.is_floating_pip = false;
+                    w_cx.notify();
+                });
+            }
+        }
+        self.cancel_floating_profile_card_immediately(cx);
+        self.sync_unified_side_panel_flags(cx);
+        cx.notify();
+    }
+
+    pub fn close_side_panel_miniapp_tab(&mut self, instance_id: String, cx: &mut Context<Self>) {
+        if let Some(tab) = self.bot_fusion.side_panel.detach_miniapp_tab(&instance_id) {
+            let closing_eid = tab.webview.entity_id();
+            tab.webview.update(cx, |w, w_cx| {
+                w.close();
+                w_cx.notify();
+            });
+            if self
+                .miniapps
+                .miniapp_overlay
+                .as_ref()
+                .is_some_and(|ov| ov.entity_id() == closing_eid)
+            {
+                self.miniapps.miniapp_overlay = self.all_miniapp_entities().into_iter().next();
+            }
+            self.clear_ime_if_miniapp_unoccluded(cx);
+        }
+        self.sync_unified_side_panel_flags(cx);
+        cx.notify();
+    }
+
     /// Blurs all embedded local PTY terminal views so keyboard/IME input routes cleanly to chat/editors.
     pub fn blur_side_terminals(&mut self, cx: &mut Context<Self>) {
         for handle in self.bot_fusion.side_terminal_sessions.values() {
@@ -6581,10 +6770,29 @@ impl AppShell {
         }
     }
 
-    /// Returns the active side-panel Terminal tab ID if it is currently visible and focused for live PTY input.
+    /// Returns the active side-panel or chat-floating Terminal tab ID if currently visible and focused.
     pub fn active_focused_side_terminal_id(&self, cx: &App) -> Option<String> {
         if self.active_panel != ActiveWorkspacePanel::Chats {
             return None;
+        }
+        if let Some(active_cid) = self.stage.read(cx).active_chat_id {
+            for fw in self.floating_tabs.windows_for_chat(active_cid).into_iter().rev() {
+                if !fw.collapsed {
+                    if let crate::views::app_shell::shell_floating_tabs::FloatingTabContent::CustomTab(
+                        ref tab,
+                    ) = fw.content
+                    {
+                        if tab.kind == WorkspaceCustomTabKind::Terminal {
+                            if let Some(handle) = self.bot_fusion.side_terminal_sessions.get(&tab.id)
+                            {
+                                if handle.view.read(cx).is_focused {
+                                    return Some(tab.id.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         let sp = &self.bot_fusion.side_panel;
         if !sp.state.open {
@@ -7462,6 +7670,7 @@ impl AppShell {
         sp.state.open
             && !(sp.state.maximized && sp.full_view_showing_bot)
             && sp.active_custom_tab_id.is_none()
+            && sp.active_miniapp_tab_id.is_none()
             && (sp.active_top_tab == Some(SidePanelPaneKind::Browser)
                 || sp.split_bottom_pane == Some(SidePanelPaneKind::Browser))
     }
@@ -7566,6 +7775,14 @@ impl AppShell {
                     bw.update(cx, |w, wcx| {
                         w.set_side_panel_preview_active(false, wcx);
                     });
+                }
+            }
+            if pane == SidePanelPaneKind::MiniApps {
+                if self.is_authenticated
+                    && self.miniapps.catalog_miniapps.is_empty()
+                    && self.miniapps.installed_miniapps.is_empty()
+                {
+                    self.refresh_miniapps_catalog(None, cx);
                 }
             }
             if pane == SidePanelPaneKind::Settings {
@@ -8400,6 +8617,14 @@ impl AppShell {
             .side_panel
             .compute_header_layout(target, width_px, is_zh);
         let open_tabs = self.bot_fusion.side_panel.open_tabs.clone();
+        let miniapp_tabs: Vec<(String, String, String)> = self
+            .bot_fusion
+            .side_panel
+            .miniapp_tabs
+            .iter()
+            .map(|t| (t.instance_id.clone(), t.app_title.clone(), t.bot_username.clone()))
+            .collect();
+        let active_miniapp_id = self.bot_fusion.side_panel.active_miniapp_tab_id.clone();
         let custom_tabs: Vec<(String, WorkspaceCustomTabKind, String)> = self
             .bot_fusion
             .side_panel
@@ -8413,13 +8638,14 @@ impl AppShell {
         let has_split = self.bot_fusion.side_panel.split_bottom_pane.is_some();
         let add_open = self.bot_fusion.side_panel.add_menu_open;
         let more_open = self.bot_fusion.side_panel.more_menu_open;
-        let has_tabs = hdr_layout.more_btn_visible;
+        let has_tabs = hdr_layout.more_btn_visible || !miniapp_tabs.is_empty();
         let full_view_hovered = self.bot_fusion.side_panel.full_view_btn_hovered;
+        let detached_browser_ids = self.floating_tabs.detached_browser_tab_ids();
         let browser_pane_open = open_tabs.contains(&SidePanelPaneKind::Browser)
             || active_top == Some(SidePanelPaneKind::Browser)
             || self.bot_fusion.side_panel.split_bottom_pane == Some(SidePanelPaneKind::Browser);
         let page_tabs_shown = self.bot_fusion.side_panel.browser_page_tabs_shown;
-        let browser_header_tabs: Vec<(String, String, bool, bool)> = if browser_pane_open {
+        let browser_header_tabs: Vec<(String, String, bool, bool, String)> = if browser_pane_open {
             self.browser_workspace
                 .as_ref()
                 .map(|bw| {
@@ -8427,12 +8653,14 @@ impl AppShell {
                     r.session
                         .tabs
                         .iter()
+                        .filter(|t| !detached_browser_ids.contains(&t.id))
                         .map(|t| {
                             (
                                 t.id.clone(),
                                 t.display_title(is_zh),
                                 r.session.active_tab_id.as_deref() == Some(t.id.as_str()),
                                 t.loading,
+                                t.url.clone(),
                             )
                         })
                         .collect()
@@ -8452,13 +8680,167 @@ impl AppShell {
             .flex()
             .items_end()
             .gap(px(2.0))
-            .overflow_hidden();
+            .overflow_hidden()
+            .drag_over::<TabDragPayload>(move |style, payload: &TabDragPayload, _, _| {
+                if matches!(payload.source, TabDragSource::FloatingWindow { .. }) {
+                    style
+                        .bg(rgba(0x4C8DFF24))
+                        .rounded(px(6.0))
+                } else {
+                    style
+                }
+            })
+            .on_drop::<TabDragPayload>(cx.listener(|this, payload: &TabDragPayload, _, cx| {
+                this.handle_drop_tab_to_side_panel(payload.clone(), cx);
+            }));
+
+        // Render docked Mini App tabs (default host for Mini Apps; draggable into chat or left contacts)
+        for (midx, (mid, mtitle, mbot)) in miniapp_tabs.iter().enumerate() {
+            let is_active = !showing_bot && active_miniapp_id.as_deref() == Some(mid.as_str());
+            let mid_sel = mid.clone();
+            let mid_close = mid.clone();
+            let drag_payload = TabDragPayload {
+                source: TabDragSource::SidePanelMiniApp {
+                    instance_id: mid.clone(),
+                },
+                title: mtitle.clone(),
+                subtitle: if mbot.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("@{}", mbot.trim().trim_start_matches('@'))
+                },
+                badge: tr_str(&lang, "小程序", "Mini App").to_string(),
+            };
+            let mtab_el = div()
+                .id(("openbot-sp-miniapp-tab", midx))
+                .cursor_pointer()
+                .h(px(if is_active { 32.0 } else { 28.0 }))
+                .max_w(px(176.0))
+                .min_w(px(88.0))
+                .px(px(8.0))
+                .mb(px(if is_active { 0.0 } else { 5.0 }))
+                .when(is_active, |el| {
+                    el.rounded_t(px(8.0))
+                        .bg(ob.bg_canvas())
+                        .border_t_1()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(ob.border_hairline())
+                })
+                .when(!is_active, |el| {
+                    el.rounded(px(8.0)).hover(|s| s.bg(ob.bg_control_hover()))
+                })
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(5.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_side_panel_miniapp_tab(mid_sel.clone(), cx);
+                }))
+                .on_drag(drag_payload, |payload: &TabDragPayload, _offset, _, cx| {
+                    cx.new(|_| TabDragGhostView::from_payload(payload))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(tg_icon_rgba(
+                            IconName::HubAppStore,
+                            13.0,
+                            if is_active {
+                                ob.accent()
+                            } else {
+                                ob.text_muted()
+                            },
+                        ))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_weight(if is_active {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_active {
+                                    ob.text_primary()
+                                } else {
+                                    ob.text_secondary()
+                                })
+                                .child(mtitle.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(("openbot-sp-miniapp-tab-close", midx))
+                        .cursor_pointer()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .rounded_full()
+                        .hover(|s| s.bg(ob.hover()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_side_panel_miniapp_tab(mid_close.clone(), cx);
+                            }),
+                        )
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::Close,
+                            10.0,
+                            ob.text_muted(),
+                        )),
+                );
+
+            if is_active {
+                tabs_row = tabs_row.child(
+                    div()
+                        .h_full()
+                        .flex()
+                        .items_end()
+                        .child(render_tab_concave_fillet(
+                            true,
+                            8.0,
+                            ob.bg_canvas(),
+                            ob.border_hairline(),
+                        ))
+                        .child(mtab_el)
+                        .child(render_tab_concave_fillet(
+                            false,
+                            8.0,
+                            ob.bg_canvas(),
+                            ob.border_hairline(),
+                        )),
+                );
+            } else {
+                tabs_row = tabs_row.child(mtab_el);
+            }
+        }
 
         // Render custom workspace tabs (Page / Terminal / Presentation)
         for (cidx, (cid, ckind, ctitle)) in custom_tabs.iter().enumerate() {
             let is_active = !showing_bot && active_custom_id.as_deref() == Some(cid.as_str());
             let cid_sel = cid.clone();
             let cid_close = cid.clone();
+            let ctab_badge = match ckind {
+                WorkspaceCustomTabKind::Page => tr_str(&lang, "页面", "Page"),
+                WorkspaceCustomTabKind::Terminal => tr_str(&lang, "终端", "Terminal"),
+                WorkspaceCustomTabKind::Presentation => tr_str(&lang, "演示", "Deck"),
+            };
+            let drag_payload = TabDragPayload {
+                source: TabDragSource::SidePanelCustomTab {
+                    tab_id: cid.clone(),
+                },
+                title: ctitle.clone(),
+                subtitle: String::new(),
+                badge: ctab_badge.to_string(),
+            };
             let ctab_el = div()
                 .id(("openbot-sp-custom-tab", cidx))
                 .cursor_pointer()
@@ -8482,12 +8864,12 @@ impl AppShell {
                 .items_center()
                 .justify_between()
                 .gap(px(5.0))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.select_side_panel_custom_tab(cid_sel.clone(), cx);
-                    }),
-                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_side_panel_custom_tab(cid_sel.clone(), cx);
+                }))
+                .on_drag(drag_payload, |payload: &TabDragPayload, _offset, _, cx| {
+                    cx.new(|_| TabDragGhostView::from_payload(payload))
+                })
                 .child(
                     div()
                         .flex_1()
@@ -8579,31 +8961,33 @@ impl AppShell {
         {
             if pane == SidePanelPaneKind::Browser && !browser_header_tabs.is_empty() {
                 let browser_tab_max_w = if maximized { 210.0 } else { 196.0 };
-                let rendered_tabs: Vec<(String, String, bool, bool, usize)> = if page_tabs_shown {
-                    browser_header_tabs
-                        .iter()
-                        .map(|(id, title, sel, loading)| {
-                            (id.clone(), title.clone(), *sel, *loading, 1)
-                        })
-                        .collect()
-                } else {
-                    let active_entry = browser_header_tabs
-                        .iter()
-                        .find(|(_, _, sel, _)| *sel)
-                        .or_else(|| browser_header_tabs.first());
-                    active_entry
-                        .map(|(id, title, _, loading)| {
-                            vec![(
-                                id.clone(),
-                                title.clone(),
-                                true,
-                                *loading,
-                                browser_header_tabs.len(),
-                            )]
-                        })
-                        .unwrap_or_default()
-                };
-                for (bidx, (btab_id, btitle, bis_selected, bloading, grouped_count)) in
+                let rendered_tabs: Vec<(String, String, bool, bool, usize, String)> =
+                    if page_tabs_shown {
+                        browser_header_tabs
+                            .iter()
+                            .map(|(id, title, sel, loading, url)| {
+                                (id.clone(), title.clone(), *sel, *loading, 1, url.clone())
+                            })
+                            .collect()
+                    } else {
+                        let active_entry = browser_header_tabs
+                            .iter()
+                            .find(|(_, _, sel, _, _)| *sel)
+                            .or_else(|| browser_header_tabs.first());
+                        active_entry
+                            .map(|(id, title, _, loading, url)| {
+                                vec![(
+                                    id.clone(),
+                                    title.clone(),
+                                    true,
+                                    *loading,
+                                    browser_header_tabs.len(),
+                                    url.clone(),
+                                )]
+                            })
+                            .unwrap_or_default()
+                    };
+                for (bidx, (btab_id, btitle, bis_selected, bloading, grouped_count, burl)) in
                     rendered_tabs.into_iter().enumerate()
                 {
                     let is_active = !showing_bot
@@ -8612,6 +8996,14 @@ impl AppShell {
                     let tid_open = btab_id.clone();
                     let tid_close = btab_id.clone();
                     let close_whole_pane = !page_tabs_shown;
+                    let drag_payload = TabDragPayload {
+                        source: TabDragSource::SidePanelBrowserTab {
+                            tab_id: btab_id.clone(),
+                        },
+                        title: btitle.clone(),
+                        subtitle: browser_compact_host_label(&burl),
+                        badge: tr_str(&lang, "网页", "Web").to_string(),
+                    };
                     let btab_el = div()
                         .id(("openbot-sp-browser-page-tab", bidx))
                         .cursor_pointer()
@@ -8635,16 +9027,16 @@ impl AppShell {
                         .items_center()
                         .justify_between()
                         .gap(px(6.0))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
-                                let bw = this.ensure_browser_workspace_background(cx);
-                                bw.update(cx, |w, wcx| {
-                                    w.activate_tab(&tid_open, wcx);
-                                });
-                            }),
-                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
+                            let bw = this.ensure_browser_workspace_background(cx);
+                            bw.update(cx, |w, wcx| {
+                                w.activate_tab(&tid_open, wcx);
+                            });
+                        }))
+                        .on_drag(drag_payload, |payload: &TabDragPayload, _offset, _, cx| {
+                            cx.new(|_| TabDragGhostView::from_payload(payload))
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -8779,6 +9171,12 @@ impl AppShell {
             } else {
                 140.0
             };
+            let pane_drag_payload = TabDragPayload {
+                source: TabDragSource::SidePanelPane { pane },
+                title: label.clone(),
+                subtitle: String::new(),
+                badge: pane.localized_tab_label(target, is_zh).to_string(),
+            };
             let tab_el = div()
                 .id(("openbot-sp-tab", idx))
                 .cursor_pointer()
@@ -8803,12 +9201,12 @@ impl AppShell {
                 .items_center()
                 .justify_between()
                 .gap(px(5.0))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.open_unified_side_panel_pane(pane, cx);
-                    }),
-                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_unified_side_panel_pane(pane, cx);
+                }))
+                .on_drag(pane_drag_payload, |payload: &TabDragPayload, _offset, _, cx| {
+                    cx.new(|_| TabDragGhostView::from_payload(payload))
+                })
                 .child(
                     div()
                         .flex_1()
@@ -8987,7 +9385,15 @@ impl AppShell {
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                if let Some(last_c) = this
+                                if let Some(last_m) = this
+                                    .bot_fusion
+                                    .side_panel
+                                    .miniapp_tabs
+                                    .last()
+                                    .map(|t| t.instance_id.clone())
+                                {
+                                    this.select_side_panel_miniapp_tab(last_m, cx);
+                                } else if let Some(last_c) = this
                                     .bot_fusion
                                     .side_panel
                                     .custom_tabs
@@ -9895,8 +10301,11 @@ impl AppShell {
                 .with_priority(90)
             });
 
+        let active_miniapp_tab = self.bot_fusion.side_panel.active_miniapp_tab().cloned();
         let active_custom_tab = self.bot_fusion.side_panel.active_custom_tab().cloned();
-        let content_area: AnyElement = if let Some(ctab) = active_custom_tab {
+        let content_area: AnyElement = if let Some(mtab) = active_miniapp_tab {
+            mtab.webview.clone().into_any_element()
+        } else if let Some(ctab) = active_custom_tab {
             self.render_side_panel_custom_tab_body(
                 &ctab,
                 clamped_w,
@@ -10079,7 +10488,17 @@ impl AppShell {
             })
             .flex()
             .flex_row()
-            .overflow_hidden();
+            .overflow_hidden()
+            .drag_over::<TabDragPayload>(move |style, payload: &TabDragPayload, _, _| {
+                if matches!(payload.source, TabDragSource::FloatingWindow { .. }) {
+                    style.border_l_2().border_color(rgb(0x4C8DFF))
+                } else {
+                    style
+                }
+            })
+            .on_drop::<TabDragPayload>(cx.listener(|this, payload: &TabDragPayload, _, cx| {
+                this.handle_drop_tab_to_side_panel(payload.clone(), cx);
+            }));
 
         if maximized {
             panel = panel.flex_1().min_w(px(0.0));
@@ -10335,6 +10754,7 @@ impl AppShell {
             Presentation,
             Browser,
             Files,
+            MiniApps,
         }
 
         let all_cards: &[(
@@ -10378,6 +10798,13 @@ impl AppShell {
                 "文件",
                 "Files",
                 NewTabAction::Files,
+            ),
+            (
+                "newtab-open-miniapps",
+                OpenBotStageIcon::Puzzle,
+                "小程序",
+                "Mini Apps",
+                NewTabAction::MiniApps,
             ),
         ];
         let filtered: Vec<_> = all_cards
@@ -10452,6 +10879,12 @@ impl AppShell {
                                     NewTabAction::Files => {
                                         this.open_unified_side_panel_pane(
                                             SidePanelPaneKind::Files,
+                                            cx,
+                                        );
+                                    }
+                                    NewTabAction::MiniApps => {
+                                        this.open_unified_side_panel_pane(
+                                            SidePanelPaneKind::MiniApps,
                                             cx,
                                         );
                                     }
@@ -10662,7 +11095,7 @@ impl AppShell {
     }
 
     /// Renders interactive Page, real OS PTY Terminal, and Presentation custom workspace tabs.
-    fn render_side_panel_custom_tab_body(
+    pub(crate) fn render_side_panel_custom_tab_body(
         &mut self,
         tab: &WorkspaceCustomTab,
         panel_w_px: f32,
@@ -11805,7 +12238,7 @@ impl AppShell {
         }
     }
 
-    fn render_unified_side_pane_body(
+    pub(crate) fn render_unified_side_pane_body(
         &mut self,
         pane: SidePanelPaneKind,
         maximized: bool,
@@ -13120,6 +13553,407 @@ impl AppShell {
                             .child(viewport_body),
                     )
                     .when_some(page_menu_popover, |el, pop| el.child(pop))
+                    .into_any_element()
+            }
+            SidePanelPaneKind::MiniApps => {
+                let active_chat_id = self.stage.read(cx).active_chat_id;
+                let active_chat_miniapp: Option<(String, String)> = active_chat_id.and_then(|cid| {
+                    let sb = self.sidebar.read(cx);
+                    let uri = sb.bot_main_app_uris.get(&cid)?.clone();
+                    let name = sb
+                        .dialogs
+                        .iter()
+                        .find(|d| d.id == cid)
+                        .map(|d| d.peer_name.clone())
+                        .unwrap_or_else(|| tr_str(lang, "当前对话小程序", "Chat Mini App").to_string());
+                    Some((name, uri))
+                });
+
+                let mut seen_keys: HashSet<String> = HashSet::new();
+                let mut rows: Vec<(String, String, String, String, String, bool)> = Vec::new();
+                let mut push_entry = |entry: &gpui_telegram_proto::miniapp_contracts::MiniAppEntry,
+                                      is_recent: bool| {
+                    let key = format!(
+                        "{}:{}",
+                        entry.bot_username.trim().trim_start_matches('@').to_ascii_lowercase(),
+                        entry.short_name.trim().to_ascii_lowercase()
+                    );
+                    if entry.bot_username.trim().is_empty()
+                        || entry.short_name.trim().is_empty()
+                        || !seen_keys.insert(key)
+                    {
+                        return;
+                    }
+                    rows.push((
+                        entry.bot_username.trim().trim_start_matches('@').to_string(),
+                        entry.short_name.trim().to_string(),
+                        if entry.title.trim().is_empty() {
+                            entry.short_name.clone()
+                        } else {
+                            entry.title.clone()
+                        },
+                        entry.description.clone(),
+                        entry.web_url.clone(),
+                        is_recent,
+                    ));
+                };
+                for a in &self.miniapps.recent_mini_apps {
+                    push_entry(a, true);
+                }
+                for a in &self.miniapps.installed_miniapps {
+                    push_entry(a, false);
+                }
+                for a in &self.miniapps.catalog_miniapps {
+                    push_entry(a, false);
+                }
+
+                let mut list = div()
+                    .id("openbot-sp-miniapps-list")
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .p(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0));
+
+                list = list.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(9.0))
+                        .bg(ob.bg_surface())
+                        .border_1()
+                        .border_color(ob.border_hairline())
+                        .text_size(px(11.5))
+                        .text_color(ob.text_secondary())
+                        .child(tr_str(
+                            lang,
+                            "小程序默认在右侧边栏打开；拖动任意标签页到聊天窗口或左侧联系人列表可转为悬浮窗，对应 Bot 即可感知标签内容。",
+                            "Mini Apps open in this right sidebar by default. Drag any tab into a chat or onto a contact/bot on the left to float it so that chat's bot can see it.",
+                        )),
+                );
+
+                if let Some((chat_name, uri)) = active_chat_miniapp {
+                    let uri_open = uri.clone();
+                    list = list.child(
+                        div()
+                            .id("openbot-sp-miniapps-active-chat-card")
+                            .cursor_pointer()
+                            .w_full()
+                            .p(px(12.0))
+                            .rounded(px(12.0))
+                            .bg(ob.bg_surface())
+                            .border_1()
+                            .border_color(ob.accent())
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let cid = this.stage.read(cx).active_chat_id;
+                                    this.launch_miniapp_from_uri(
+                                        &uri_open,
+                                        cid,
+                                        gpui_telegram_proto::miniapp_contracts::MiniAppLaunchMode::MainMiniApp,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .w(px(34.0))
+                                            .h(px(34.0))
+                                            .rounded(px(9.0))
+                                            .bg(rgba(0x4C8DFF24))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(tg_icon_rgba(
+                                                IconName::HubAppStore,
+                                                16.0,
+                                                ob.accent(),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(ob.text_primary())
+                                                    .child(chat_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(11.0))
+                                                    .text_color(ob.text_muted())
+                                                    .child(tr_str(
+                                                        lang,
+                                                        "当前对话关联小程序",
+                                                        "Linked to current chat",
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(8.0))
+                                    .bg(ob.accent())
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child(tr_str(lang, "打开", "Open")),
+                            ),
+                    );
+                }
+
+                if rows.is_empty() {
+                    list = list.child(
+                        div()
+                            .w_full()
+                            .py(px(28.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(tg_icon_rgba(IconName::HubAppStore, 28.0, ob.text_muted()))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(ob.text_secondary())
+                                    .child(tr_str(
+                                        lang,
+                                        "暂无可用小程序，可点击刷新或前往应用中心发现",
+                                        "No Mini Apps cached yet. Refresh or browse Apps Center.",
+                                    )),
+                            ),
+                    );
+                } else {
+                    for (idx, (bot_un, short_name, title, desc, web_url, is_recent)) in
+                        rows.into_iter().enumerate()
+                    {
+                        let b_open = bot_un.clone();
+                        let s_open = short_name.clone();
+                        let u_open = (!web_url.trim().is_empty()).then_some(web_url);
+                        let sub = if !desc.trim().is_empty() {
+                            desc
+                        } else {
+                            format!("@{bot_un}")
+                        };
+                        list = list.child(
+                            div()
+                                .id(("openbot-sp-miniapp-item", idx))
+                                .cursor_pointer()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(10.0))
+                                .rounded(px(11.0))
+                                .bg(ob.bg_surface())
+                                .border_1()
+                                .border_color(ob.border_hairline())
+                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let cid = this.stage.read(cx).active_chat_id;
+                                        this.launch_miniapp_with_url(
+                                            &b_open,
+                                            &s_open,
+                                            cid,
+                                            gpui_telegram_proto::miniapp_contracts::MiniAppLaunchMode::DirectLink,
+                                            None,
+                                            u_open.clone(),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .w(px(32.0))
+                                                .h(px(32.0))
+                                                .rounded(px(8.0))
+                                                .bg(ob.bg_control())
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(tg_icon_rgba(
+                                                    IconName::HubAppStore,
+                                                    15.0,
+                                                    ob.text_secondary(),
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_size(px(13.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(ob.text_primary())
+                                                                .child(title),
+                                                        )
+                                                        .when(is_recent, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .px(px(5.0))
+                                                                    .py(px(1.0))
+                                                                    .rounded(px(4.0))
+                                                                    .bg(ob.bg_control())
+                                                                    .text_size(px(9.5))
+                                                                    .text_color(ob.text_muted())
+                                                                    .child(tr_str(
+                                                                        lang, "最近", "Recent",
+                                                                    )),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(11.0))
+                                                        .text_color(ob.text_muted())
+                                                        .child(sub),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(7.0))
+                                        .bg(ob.bg_control())
+                                        .text_size(px(11.0))
+                                        .text_color(ob.text_primary())
+                                        .child(tr_str(lang, "打开", "Open")),
+                                ),
+                        );
+                    }
+                }
+
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(42.0))
+                            .px(px(14.0))
+                            .flex_shrink_0()
+                            .border_b_1()
+                            .border_color(ob.border_hairline())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(tg_icon_rgba(
+                                        IconName::HubAppStore,
+                                        15.0,
+                                        ob.text_primary(),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ob.text_primary())
+                                            .child(tr_str(lang, "小程序", "Mini Apps")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("openbot-sp-miniapps-refresh")
+                                            .cursor_pointer()
+                                            .px(px(8.0))
+                                            .py(px(4.0))
+                                            .rounded(px(7.0))
+                                            .bg(ob.bg_control())
+                                            .hover(|s| s.bg(ob.bg_control_hover()))
+                                            .text_size(px(11.5))
+                                            .text_color(ob.text_secondary())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.refresh_miniapps_catalog(None, cx);
+                                                }),
+                                            )
+                                            .child(tr_str(lang, "刷新", "Refresh")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("openbot-sp-miniapps-center")
+                                            .cursor_pointer()
+                                            .px(px(8.0))
+                                            .py(px(4.0))
+                                            .rounded(px(7.0))
+                                            .bg(ob.bg_control())
+                                            .hover(|s| s.bg(ob.bg_control_hover()))
+                                            .text_size(px(11.5))
+                                            .text_color(ob.text_secondary())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_miniapps_center(cx);
+                                                }),
+                                            )
+                                            .child(tr_str(lang, "发现更多", "Explore")),
+                                    ),
+                            ),
+                    )
+                    .child(list)
                     .into_any_element()
             }
             SidePanelPaneKind::Files => {

@@ -645,6 +645,8 @@ pub struct ExtendedSendMessageRequest {
     pub inline_query: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub skip_server_bot_reply: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floating_tabs_context: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

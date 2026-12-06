@@ -262,8 +262,18 @@ impl AppShell {
         } else {
             active_topic_id
         };
+        let floating_tabs_base = if !(run_local_fabushi || run_local_group) {
+            self.collect_chat_floating_tabs_context(active_chat_id, cx)
+        } else {
+            None
+        };
+        let floating_live_backends = if !(run_local_fabushi || run_local_group) {
+            self.collect_chat_floating_tab_live_backends(active_chat_id, cx)
+        } else {
+            Vec::new()
+        };
         {
-            let http_req = RichSendMessageRequest {
+            let mut http_req = RichSendMessageRequest {
                 chat_id: wire_chat_id as i64,
                 text: Some(wire_text.clone()),
                 content: Some(gpui_telegram_proto::message::MessageContent::Text {
@@ -282,6 +292,7 @@ impl AppShell {
                 inline_keyboard: None,
                 send_as_peer_id,
                 skip_server_bot_reply: run_local_fabushi || run_local_group,
+                floating_tabs_context: floating_tabs_base.clone(),
                 ..Default::default()
             };
             let sent_msg_id = msg_id;
@@ -289,6 +300,37 @@ impl AppShell {
             cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
                 if !fence.preflight_ui(&weak_shell, app).await {
                     return;
+                }
+                if !floating_live_backends.is_empty() {
+                    let live_parts = fence
+                        .client
+                        .runtime()
+                        .spawn(async move {
+                            let mut parts = Vec::new();
+                            for (win_id, title, backend) in floating_live_backends {
+                                if let Some(snap) =
+                                    crate::views::app_shell::shell_floating_tabs::capture_live_backend_text_snapshot(
+                                        backend,
+                                    )
+                                    .await
+                                {
+                                    parts.push(format!(
+                                        "### Live Snapshot ({title}, window_id={win_id})\n{snap}"
+                                    ));
+                                }
+                            }
+                            parts
+                        })
+                        .await
+                        .unwrap_or_default();
+                    if !live_parts.is_empty() {
+                        let mut merged = http_req.floating_tabs_context.take().unwrap_or_default();
+                        if !merged.is_empty() {
+                            merged.push_str("\n\n");
+                        }
+                        merged.push_str(&live_parts.join("\n\n"));
+                        http_req.floating_tabs_context = Some(merged);
+                    }
                 }
                 let res = fence
                     .client

@@ -6,7 +6,7 @@ use crate::routes::{
 use crate::search::schema::SearchDocument;
 use crate::server::{
     AppState, AuthBearer, detect_target_bots_in_chat, extract_message_content_text,
-    maybe_trigger_bot_reply_with_context,
+    maybe_trigger_bot_reply_with_floating_context,
 };
 use axum::{
     body::Bytes,
@@ -1509,10 +1509,22 @@ pub async fn send_for_chat(
                 if has_ai_target {
                     let weak_state = Arc::downgrade(state);
                     let tp = text_preview.clone();
+                    let floating_tabs_context = payload
+                        .get("floating_tabs_context")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(24_000).collect::<String>());
                     tokio::spawn(async move {
                         if let Some(state_bg) = weak_state.upgrade() {
-                            maybe_trigger_bot_reply_with_context(
-                                &state_bg, chat_id, auth_user, &tp, reply_to, topic_id,
+                            maybe_trigger_bot_reply_with_floating_context(
+                                &state_bg,
+                                chat_id,
+                                auth_user,
+                                &tp,
+                                reply_to,
+                                topic_id,
+                                floating_tabs_context.as_deref(),
                             )
                             .await;
                         }

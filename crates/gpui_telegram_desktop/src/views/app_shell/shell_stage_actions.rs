@@ -634,6 +634,13 @@ impl AppShell {
             channel_create_dialog: self.channel_create_dialog.as_ref(),
         };
         propagate_theme_and_locale(targets, &pal, lang, cx);
+        for miniapp_ent in self.all_miniapp_entities() {
+            miniapp_ent.update(cx, |w, wcx| {
+                w.set_palette(pal.clone());
+                w.set_language(lang);
+                wcx.notify();
+            });
+        }
         if self.theme_state.palette.is_apple_style()
             && self.active_panel != ActiveWorkspacePanel::Chats
             && self.sidebar.read(cx).is_plus_menu_open
@@ -1479,6 +1486,7 @@ impl AppShell {
         }
         if prev_chat_id != Some(chat_id) {
             self.clear_compose_isolation_snapshot();
+            self.floating_tabs.focused_custom_tab_window_id = None;
         }
         let mut selected = false;
         let mut flushed_bot_patch = None;

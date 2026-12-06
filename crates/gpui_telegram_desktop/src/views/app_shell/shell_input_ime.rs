@@ -189,12 +189,18 @@ impl AppShell {
         {
             return ShellInputTarget::CreateBotBox(ent);
         }
-        // Z #5a: MiniAppOverlay (unminimized)
+        // Z #5a: Legacy ModalSheet MiniAppOverlay (unminimized) blocks underlying workspace input.
         if let Some(ov) = self
             .miniapps
             .miniapp_overlay
             .as_ref()
-            .filter(|w| w.read(cx).is_open && !self.miniapps.is_miniapp_minimized)
+            .filter(|w| {
+                let r = w.read(cx);
+                r.presentation_mode
+                    == crate::components::bots::bot_attach_web_view::MiniAppPresentationMode::ModalSheet
+                    && r.is_open
+                    && !self.miniapps.is_miniapp_minimized
+            })
             .cloned()
         {
             return if ov.read(cx).has_focused_text_input() {
@@ -289,10 +295,40 @@ impl AppShell {
                 return ShellInputTarget::StageSearch;
             }
         }
-        if self.bot_fusion.side_panel.state.open {
-            if self.active_focused_side_terminal_id(cx).is_some() {
-                return ShellInputTarget::SidePanelTerminal;
+        // Embedded MiniApp GPUI text inputs (floating in active chat or active right-sidebar tab).
+        let active_chat_id = self.stage.read(cx).active_chat_id;
+        if let Some(cid) = active_chat_id {
+            for fw in self.floating_tabs.windows_for_chat(cid).into_iter().rev() {
+                if fw.collapsed {
+                    continue;
+                }
+                if let crate::views::app_shell::shell_floating_tabs::FloatingTabContent::MiniApp(
+                    ref tab,
+                ) = fw.content
+                {
+                    if tab.webview.read(cx).has_focused_text_input() {
+                        return ShellInputTarget::MiniAppInput(tab.webview.clone());
+                    }
+                }
             }
+        }
+        if self.bot_fusion.side_panel.state.open {
+            if let Some(tab) = self.bot_fusion.side_panel.active_miniapp_tab() {
+                if tab.webview.read(cx).has_focused_text_input() {
+                    return ShellInputTarget::MiniAppInput(tab.webview.clone());
+                }
+            }
+        }
+        if self.active_focused_side_terminal_id(cx).is_some() {
+            return ShellInputTarget::SidePanelTerminal;
+        }
+        if self.bot_fusion.side_panel.custom_tab_editor_focused
+            && self.floating_tabs.focused_custom_tab_window_id.is_some()
+            && self.active_editable_custom_tab().is_some()
+        {
+            return ShellInputTarget::SidePanelCustomTabEditor;
+        }
+        if self.bot_fusion.side_panel.state.open {
             if self.bot_fusion.side_panel.browser_address_focused
                 && self.is_side_panel_browser_visible()
             {
@@ -313,6 +349,49 @@ impl AppShell {
             return ShellInputTarget::Absorbed;
         }
         ShellInputTarget::Composer
+    }
+
+    pub(crate) fn active_editable_custom_tab(
+        &self,
+    ) -> Option<&crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTab> {
+        if let Some(ref fid) = self.floating_tabs.focused_custom_tab_window_id {
+            if let Some(fw) = self
+                .floating_tabs
+                .windows
+                .iter()
+                .find(|w| &w.id == fid && !w.collapsed)
+            {
+                if let crate::views::app_shell::shell_floating_tabs::FloatingTabContent::CustomTab(
+                    ref t,
+                ) = fw.content
+                {
+                    return Some(t);
+                }
+            }
+        }
+        self.bot_fusion.side_panel.active_custom_tab()
+    }
+
+    pub(crate) fn active_editable_custom_tab_mut(
+        &mut self,
+    ) -> Option<&mut crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTab> {
+        if let Some(ref fid) = self.floating_tabs.focused_custom_tab_window_id {
+            let fid = fid.clone();
+            if let Some(fw) = self
+                .floating_tabs
+                .windows
+                .iter_mut()
+                .find(|w| w.id == fid && !w.collapsed)
+            {
+                if let crate::views::app_shell::shell_floating_tabs::FloatingTabContent::CustomTab(
+                    ref mut t,
+                ) = fw.content
+                {
+                    return Some(t);
+                }
+            }
+        }
+        self.bot_fusion.side_panel.active_custom_tab_mut()
     }
 
     /// Returns `true` when any blocking modal or fullscreen overlay occludes global workspace shortcuts.
@@ -383,12 +462,12 @@ impl AppShell {
                 .bot_profile_box
                 .as_ref()
                 .is_some_and(|b| b.read(cx).is_visible)
-            || (self
-                .miniapps
-                .miniapp_overlay
-                .as_ref()
-                .is_some_and(|ov| ov.read(cx).is_open)
-                && !self.miniapps.is_miniapp_minimized)
+            || (self.miniapps.miniapp_overlay.as_ref().is_some_and(|ov| {
+                let r = ov.read(cx);
+                r.presentation_mode
+                    == crate::components::bots::bot_attach_web_view::MiniAppPresentationMode::ModalSheet
+                    && r.is_open
+            }) && !self.miniapps.is_miniapp_minimized)
     }
 
     /// Returns `true` when any shell modal/drawer/overlay/popover/lockscreen/search blocks
@@ -860,9 +939,7 @@ impl AppShell {
             ),
             ShellInputTarget::SidePanelCustomTabEditor => {
                 let txt = self
-                    .bot_fusion
-                    .side_panel
-                    .active_custom_tab()
+                    .active_editable_custom_tab()
                     .map(|t| match t.kind {
                         crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page => {
                             t.body.clone()
@@ -1042,7 +1119,7 @@ impl AppShell {
                 self.bot_fusion.side_panel.new_tab_selected_suggestion_idx = 0;
             }
             ShellInputTarget::SidePanelCustomTabEditor => {
-                if let Some(tab) = self.bot_fusion.side_panel.active_custom_tab_mut() {
+                if let Some(tab) = self.active_editable_custom_tab_mut() {
                     match tab.kind {
                         crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page => {
                             tab.body.clear();
@@ -1338,7 +1415,7 @@ impl AppShell {
                 }
             }
             ShellInputTarget::SidePanelCustomTabEditor => {
-                if let Some(tab) = self.bot_fusion.side_panel.active_custom_tab_mut() {
+                if let Some(tab) = self.active_editable_custom_tab_mut() {
                     match tab.kind {
                         crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page => {
                             if !clean_multiline.is_empty() {
@@ -1588,12 +1665,18 @@ impl AppShell {
             }
             return true;
         }
-        // Step 12 — Z #5a: MiniAppOverlay (unminimized)
+        // Step 12 — Z #5a: Legacy ModalSheet MiniAppOverlay (unminimized)
         if let Some(ov) = self
             .miniapps
             .miniapp_overlay
             .as_ref()
-            .filter(|ov| ov.read(cx).is_open && !self.miniapps.is_miniapp_minimized)
+            .filter(|ov| {
+                let r = ov.read(cx);
+                r.presentation_mode
+                    == crate::components::bots::bot_attach_web_view::MiniAppPresentationMode::ModalSheet
+                    && r.is_open
+                    && !self.miniapps.is_miniapp_minimized
+            })
             .cloned()
         {
             self.clear_all_ime_preedits(cx);
@@ -3047,7 +3130,7 @@ impl AppShell {
             ShellInputTarget::SidePanelCustomTabEditor => match key {
                 "backspace" => {
                     if self.ime.ime_preedit.take().is_none() {
-                        if let Some(tab) = self.bot_fusion.side_panel.active_custom_tab_mut() {
+                        if let Some(tab) = self.active_editable_custom_tab_mut() {
                             match tab.kind {
                                 crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page => {
                                     backspace_string(&mut tab.body, is_alt);
@@ -3067,20 +3150,16 @@ impl AppShell {
                 }
                 "enter" => {
                     if !(self.take_ime_preedit_commit(cx) || self.ime.take_just_committed()) {
-                        let kind = self
-                            .bot_fusion
-                            .side_panel
-                            .active_custom_tab()
-                            .map(|t| t.kind);
+                        let kind = self.active_editable_custom_tab().map(|t| t.kind);
                         match kind {
                             Some(crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal) => {}
                             Some(crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page) => {
-                                if let Some(tab) = self.bot_fusion.side_panel.active_custom_tab_mut() {
+                                if let Some(tab) = self.active_editable_custom_tab_mut() {
                                     tab.body.push('\n');
                                 }
                             }
                             Some(crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Presentation) => {
-                                if let Some(tab) = self.bot_fusion.side_panel.active_custom_tab_mut() {
+                                if let Some(tab) = self.active_editable_custom_tab_mut() {
                                     let idx = tab.active_slide_idx;
                                     if let Some((_, body)) = tab.slides.get_mut(idx) {
                                         body.push('\n');

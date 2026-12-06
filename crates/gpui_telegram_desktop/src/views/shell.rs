@@ -38,11 +38,11 @@ use crate::theme::{
 };
 use crate::views::app_shell::account_isolation::AccountStorageLayout;
 use crate::views::app_shell::{
-    FabushiLocalHarness, ModalContainer, ShellBotBrowserState, ShellBotFusionState,
-    ShellContentHubState, ShellPanelState, ShellThemeTargets, build_account_record,
-    compute_shell_palette, local_subscription_bridge::ShellMagpieLocalState,
-    propagate_theme_and_locale, resolve_active_target_chat_id,
-    shell_theme::tdesktop_mode_for_window_appearance,
+    FabushiLocalHarness, FloatingTabContent, ModalContainer, ShellBotBrowserState,
+    ShellBotFusionState, ShellContentHubState, ShellFloatingTabsState, ShellPanelState,
+    ShellThemeTargets, TabDragPayload, build_account_record, compute_shell_palette,
+    local_subscription_bridge::ShellMagpieLocalState, propagate_theme_and_locale,
+    resolve_active_target_chat_id, shell_theme::tdesktop_mode_for_window_appearance,
     window_connecting_widget::ConnectionStatus as BannerConnectionStatus,
 };
 use crate::views::apple_sidebar::{
@@ -220,6 +220,7 @@ pub struct AppShell {
     pub magpie_local: ShellMagpieLocalState,
     pub bot_browser: ShellBotBrowserState,
     pub bot_fusion: ShellBotFusionState,
+    pub floating_tabs: ShellFloatingTabsState,
     pub theme_state: ShellThemeVisualState,
     pub last_window_appearance: Option<WindowAppearance>,
     pub scheduled_toast_id: Option<u64>,
@@ -474,6 +475,7 @@ impl AppShell {
             magpie_local: ShellMagpieLocalState::new(),
             bot_browser: ShellBotBrowserState::new(),
             bot_fusion: ShellBotFusionState::default(),
+            floating_tabs: ShellFloatingTabsState::new(),
             theme_state: init_theme_state,
             last_window_appearance: None,
             scheduled_toast_id: None,
@@ -1509,13 +1511,19 @@ impl AppShell {
         self.e2ee_state.reset_for_account_boundary();
         self.overlays.clear_overlays();
         self.overlays.is_passcode_locked = false;
-        if let Some(ov) = self.miniapps.miniapp_overlay.take() {
+        for ov in self.all_miniapp_entities() {
             ov.update(cx, |w, _| {
                 w.close();
                 w.set_account_scope_slug(None);
             });
         }
+        self.miniapps.miniapp_overlay = None;
         self.miniapps.reset();
+        self.floating_tabs.reset();
+        self.sidebar.update(cx, |sb, _| {
+            sb.pending_drop_tab_to_chat = None;
+            sb.floating_window_counts_by_chat.clear();
+        });
         self.computers.reset_on_logout();
         if let Some(ref handler) = self.remote_host.ipc_handler {
             handler.set_local_node_id(None);
@@ -4799,27 +4807,83 @@ impl AppShell {
             || self.usage_dialog.is_some()
             || self.global_search_modal.is_some()
             || self.channel_create_dialog.is_some()
+            || cx.has_active_drag()
+            || self.floating_tabs.resizing_window.is_some()
         {
             return false;
         }
-        let miniapp_owns = !self.has_miniapp_top_modal(cx)
+        let no_miniapp_blocker = !self.has_miniapp_top_modal(cx)
             && !self.main_menu_drawer.read(cx).is_open
-            && !self.sidebar.read(cx).search_focused
-            && self
-                .miniapps
-                .miniapp_overlay
-                .as_ref()
-                .is_some_and(|ov| ov.read(cx).allows_native_webview_keyboard_focus());
-        if miniapp_owns {
+            && !self.sidebar.read(cx).search_focused;
+        let modal_miniapp_owns = no_miniapp_blocker
+            && self.miniapps.miniapp_overlay.as_ref().is_some_and(|ov| {
+                let r = ov.read(cx);
+                r.presentation_mode
+                    == crate::components::bots::bot_attach_web_view::MiniAppPresentationMode::ModalSheet
+                    && r.allows_native_webview_keyboard_focus()
+            });
+        if modal_miniapp_owns {
             return true;
+        }
+        let rail_menu_open = {
+            let rail = self.apple_sidebar.read(cx);
+            rail.more_menu_open || rail.help_menu_open
+        };
+        let chat_native_unblocked = self.active_panel == ActiveWorkspacePanel::Chats
+            && no_miniapp_blocker
+            && !rail_menu_open
+            && !self.composer.read(cx).is_input_focused
+            && !self.bot_fusion.side_panel.browser_address_focused
+            && !self.bot_fusion.side_panel.browser_page_menu_open
+            && !self.bot_fusion.side_panel.add_menu_open
+            && !self.bot_fusion.side_panel.more_menu_open
+            && !self.bot_fusion.side_panel.new_tab_search_focused
+            && !self.bot_fusion.side_panel.custom_tab_editor_focused;
+        if chat_native_unblocked {
+            if let Some(active_cid) = self.stage.read(cx).active_chat_id {
+                let floating_miniapp_owns = self
+                    .floating_tabs
+                    .windows_for_chat(active_cid)
+                    .into_iter()
+                    .any(|fw| {
+                        !fw.collapsed
+                            && matches!(
+                                &fw.content,
+                                FloatingTabContent::MiniApp(tab)
+                                    if tab.webview.read(cx).allows_native_webview_keyboard_focus()
+                            )
+                    });
+                if floating_miniapp_owns {
+                    return true;
+                }
+                let floating_browser_owns = !self
+                    .floating_tabs
+                    .visible_browser_tab_ids_for_chat(Some(active_cid))
+                    .is_empty()
+                    && !self.has_browser_shell_blocker(cx)
+                    && self.browser_workspace.as_ref().is_some_and(|bw| {
+                        let r = bw.read(cx);
+                        r.active_engine == crate::views::browser::BrowserEngineKind::WkWebView
+                            && !r.drag_passthrough
+                    });
+                if floating_browser_owns {
+                    return true;
+                }
+            }
+            if self.bot_fusion.side_panel.state.open
+                && self
+                    .bot_fusion
+                    .side_panel
+                    .active_miniapp_tab()
+                    .is_some_and(|tab| tab.webview.read(cx).allows_native_webview_keyboard_focus())
+            {
+                return true;
+            }
         }
         let full_browser_owns = self.active_panel == ActiveWorkspacePanel::Browser
             && !self.has_browser_shell_blocker(cx)
             && !self.is_browser_workspace_input_active(cx)
-            && !{
-                let rail = self.apple_sidebar.read(cx);
-                rail.more_menu_open || rail.help_menu_open
-            }
+            && !rail_menu_open
             && self.browser_workspace.as_ref().is_some_and(|bw| {
                 let bw_read = bw.read(cx);
                 bw_read.active_engine == crate::views::browser::BrowserEngineKind::WkWebView
@@ -4829,20 +4893,9 @@ impl AppShell {
         if full_browser_owns {
             return true;
         }
-        self.active_panel == ActiveWorkspacePanel::Chats
+        chat_native_unblocked
             && self.is_side_panel_browser_visible()
             && !self.has_browser_shell_blocker(cx)
-            && !self.bot_fusion.side_panel.browser_address_focused
-            && !self.bot_fusion.side_panel.browser_page_menu_open
-            && !self.bot_fusion.side_panel.add_menu_open
-            && !self.bot_fusion.side_panel.more_menu_open
-            && !self.bot_fusion.side_panel.new_tab_search_focused
-            && !self.bot_fusion.side_panel.custom_tab_editor_focused
-            && !self.composer.read(cx).is_input_focused
-            && !{
-                let rail = self.apple_sidebar.read(cx);
-                rail.more_menu_open || rail.help_menu_open
-            }
             && self.browser_workspace.as_ref().is_some_and(|bw| {
                 let bw_read = bw.read(cx);
                 bw_read.active_engine == crate::views::browser::BrowserEngineKind::WkWebView
@@ -4902,6 +4955,18 @@ impl Render for AppShell {
             || rail_help_open
             || global_search_open
             || channel_create_open;
+        let drag_passthrough = cx.has_active_drag() || self.floating_tabs.resizing_window.is_some();
+        self.sync_webview_drag_passthrough(drag_passthrough, cx);
+        let active_chat_for_floating = self.stage.read(cx).active_chat_id;
+        let visible_floating_browser_tabs = if self.is_authenticated
+            && self.active_panel == ActiveWorkspacePanel::Chats
+            && !modal_occluded
+        {
+            self.floating_tabs
+                .visible_browser_tab_ids_for_chat(active_chat_for_floating)
+        } else {
+            std::collections::HashSet::new()
+        };
         let browser_occluded = modal_occluded || self.active_panel != ActiveWorkspacePanel::Browser;
         let want_side_panel_browser = self.is_authenticated
             && self.active_panel == ActiveWorkspacePanel::Chats
@@ -4924,18 +4989,22 @@ impl Render for AppShell {
             let needs_side_panel_sync = bw_read.is_side_panel_preview_active()
                 != want_side_panel_browser
                 || bw_read.is_side_panel_occluded() != modal_occluded;
+            let needs_floating_sync =
+                bw_read.floating_visible_tab_ids != visible_floating_browser_tabs;
             if bw_read.is_externally_occluded() != browser_occluded
                 || bw_read.is_workspace_visible() != want_visible
                 || (should_hide_native && bw_read.is_native_webview_visible())
                 || entering_occlusion_or_leaving
                 || needs_fabushi_sync
                 || needs_side_panel_sync
+                || needs_floating_sync
             {
                 if entering_occlusion_or_leaving {
                     self.ime.clear_preedit();
                     self.bot_browser.ime_preedit_input_gen = None;
                 }
                 let fabushi_opt = self.bot_browser.local_fabushi.clone();
+                let floating_tabs_set = visible_floating_browser_tabs;
                 bw.update(cx, |w, wcx| {
                     if let Some(host) = fabushi_opt {
                         w.set_local_fabushi(host);
@@ -4949,6 +5018,7 @@ impl Render for AppShell {
                             wcx,
                         );
                     }
+                    w.sync_floating_visible_tabs(floating_tabs_set, modal_occluded);
                     w.sync_visibility_state(
                         want_visible,
                         browser_occluded,
@@ -5590,6 +5660,16 @@ impl Render for AppShell {
                 app.notify(entity_id);
             });
         }
+        let chat_floating_windows: Vec<AnyElement> =
+            if show_chat_pane && !is_apple_compose_mode {
+                if let Some(active_cid) = active_chat_for_floating {
+                    self.render_chat_floating_windows(active_cid, modal_occluded, &pal, cx)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
         let unified_side_panel = (shell_frame.right_drawer.mount_unified_side_panel
             && !full_view_showing_bot)
             .then(|| {
@@ -5729,6 +5809,7 @@ impl Render for AppShell {
                             })
                             .flatten();
 
+                        let chat_drop_border = rgb(pal.accent);
                         r.child(
                             div()
                                 .id("app-shell-chat-column")
@@ -5740,6 +5821,36 @@ impl Render for AppShell {
                                 .h_full()
                                 .overflow_hidden()
                                 .bg(ob_canvas)
+                                .on_drag_move::<TabDragPayload>(cx.listener(
+                                    |this, ev: &DragMoveEvent<TabDragPayload>, _, _| {
+                                        let lx = f32::from(ev.event.position.x - ev.bounds.origin.x);
+                                        let ly = f32::from(ev.event.position.y - ev.bounds.origin.y);
+                                        let cw = f32::from(ev.bounds.size.width);
+                                        let ch = f32::from(ev.bounds.size.height);
+                                        this.floating_tabs.last_chat_drop_local_pos =
+                                            Some((lx, ly, cw, ch));
+                                    },
+                                ))
+                                .drag_over::<TabDragPayload>(move |s, _, _, _| {
+                                    s.border_2().border_color(chat_drop_border)
+                                })
+                                .on_drop(cx.listener(|this, payload: &TabDragPayload, _, cx| {
+                                    let target_cid = this
+                                        .stage
+                                        .read(cx)
+                                        .active_chat_id
+                                        .or_else(|| this.sidebar.read(cx).active_chat_id);
+                                    let drop_pos =
+                                        this.floating_tabs.last_chat_drop_local_pos.take();
+                                    if let Some(cid) = target_cid {
+                                        this.handle_drop_tab_to_chat(
+                                            payload.clone(),
+                                            cid,
+                                            drop_pos,
+                                            cx,
+                                        );
+                                    }
+                                }))
                                 .child(
                                     div()
                                         .id("app-shell-stage-slot")
@@ -5799,6 +5910,7 @@ impl Render for AppShell {
                                     })
                                     .child(self.composer.clone())
                                 })
+                                .children(chat_floating_windows)
                                 .when(show_floating_profile_card, |el| {
                                     let edge = profile_motion_frame.edge_inset_px;
                                     let card_w = profile_motion_frame.card_width_px;
@@ -5983,6 +6095,17 @@ impl Render for AppShell {
                         }
                     }
                 }
+                if let Some(resizing) = this.floating_tabs.resizing_window.clone() {
+                    let dx = mouse_x - resizing.start_mouse_x;
+                    let dy = f32::from(ev.position.y) - resizing.start_mouse_y;
+                    if this.floating_tabs.resize_window(
+                        &resizing.window_id,
+                        resizing.start_width + dx,
+                        resizing.start_height + dy,
+                    ) {
+                        changed = true;
+                    }
+                }
                 if changed {
                     cx.notify();
                 }
@@ -6008,6 +6131,9 @@ impl Render for AppShell {
                         this.bot_fusion.side_panel.resize_pull_overshoot_px = 0.0;
                         this.bot_fusion.side_panel.is_resizing_split = false;
                         this.bot_fusion.side_panel.split_drag_start_y = None;
+                        changed = true;
+                    }
+                    if this.floating_tabs.resizing_window.take().is_some() {
                         changed = true;
                     }
                     if changed {

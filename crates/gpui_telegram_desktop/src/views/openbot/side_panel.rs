@@ -91,6 +91,7 @@ pub const LAUNCHER_PRIMARY_PANES: [SidePanelPaneKind; 4] = [
 #[serde(rename_all = "lowercase")]
 pub enum SidePanelPaneKind {
     Browser,
+    MiniApps,
     Files,
     Threads,
     Settings,
@@ -101,8 +102,9 @@ pub enum SidePanelPaneKind {
 }
 
 impl SidePanelPaneKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Browser,
+        Self::MiniApps,
         Self::Files,
         Self::Threads,
         Self::Settings,
@@ -115,6 +117,7 @@ impl SidePanelPaneKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Browser => "browser",
+            Self::MiniApps => "miniapps",
             Self::Files => "files",
             Self::Threads => "threads",
             Self::Settings => "settings",
@@ -128,6 +131,7 @@ impl SidePanelPaneKind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Browser => "Browser",
+            Self::MiniApps => "Mini Apps",
             Self::Files => "Files",
             Self::Threads => "Threads",
             Self::Settings => "Settings",
@@ -141,6 +145,7 @@ impl SidePanelPaneKind {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "browser" => Some(Self::Browser),
+            "miniapps" | "miniapp" | "mini_apps" | "mini-apps" | "小程序" => Some(Self::MiniApps),
             "files" => Some(Self::Files),
             "threads" => Some(Self::Threads),
             "settings" => Some(Self::Settings),
@@ -155,6 +160,7 @@ impl SidePanelPaneKind {
     pub const fn icon(self) -> IconName {
         match self {
             Self::Browser => IconName::ComputerDesktop,
+            Self::MiniApps => IconName::HubAppStore,
             Self::Files => IconName::FileDoc,
             Self::Threads => IconName::Reply,
             Self::Settings => IconName::SettingsGear,
@@ -173,6 +179,8 @@ impl SidePanelPaneKind {
         match (self, is_zh) {
             (Self::Browser, true) => "打开 浏览器",
             (Self::Browser, false) => "Open Browser",
+            (Self::MiniApps, true) => "打开 小程序",
+            (Self::MiniApps, false) => "Open Mini Apps",
             (Self::Files, true) => "打开 文件",
             (Self::Files, false) => "Open Files",
             (Self::Threads, true) => "打开 话题",
@@ -197,6 +205,8 @@ impl SidePanelPaneKind {
         match (self, is_zh) {
             (Self::Browser, true) => "浏览器",
             (Self::Browser, false) => "Browser",
+            (Self::MiniApps, true) => "小程序",
+            (Self::MiniApps, false) => "Mini Apps",
             (Self::Files, true) => "文件",
             (Self::Files, false) => "Files",
             (Self::Threads, true) => "话题",

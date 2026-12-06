@@ -14,16 +14,16 @@ use crate::views::sidebar::dialogs_overlays::{
 };
 use crate::views::sidebar::dialogs_renderer::{
     compute_sidebar_empty_state_layout, render_archived_header_row,
-    render_pinned_chats_grid_localized, render_plus_dropdown, render_stories_strip,
+    render_pinned_chats_grid_localized_with_drop, render_plus_dropdown, render_stories_strip,
     render_suggestion_bar,
 };
 use crate::views::sidebar::dialogs_row_view::{
-    render_dialog_row_item_with_width, SidebarDialogMeta,
+    render_dialog_row_item_with_drop, SidebarDialogMeta,
 };
 use crate::views::sidebar::gemini_unified_sidebar::{
-    render_collapsed_gemini_sidebar, render_expanded_community_entry_pill,
+    render_collapsed_gemini_sidebar_with_drop, render_expanded_community_entry_pill,
     render_expanded_gemini_footer, render_expanded_gemini_search_bar,
-    render_expanded_gemini_top_bar, render_openbot_compact_sidebar, UnifiedNavSnapshot,
+    render_expanded_gemini_top_bar, render_openbot_compact_sidebar_with_drop, UnifiedNavSnapshot,
     UnifiedSidebarAction,
 };
 use crate::views::sidebar::openbot_sidebar_chrome::{
@@ -47,7 +47,7 @@ fn render_sidebar_dialog_row(
 ) -> AnyElement {
     let did = item.id;
     let is_sel = active_id == Some(did);
-    render_dialog_row_item_with_width(
+    render_dialog_row_item_with_drop(
         item,
         idx,
         is_sel,
@@ -75,6 +75,11 @@ fn render_sidebar_dialog_row(
             this.close_openbot_popovers();
             this.search_focused = false;
             this.pending_launch_dialog_miniapp = Some((did, uri));
+            cx.notify();
+        },
+        move |this, payload, cx| {
+            this.close_openbot_popovers();
+            this.pending_drop_tab_to_chat = Some((payload, did));
             cx.notify();
         },
     )
@@ -134,7 +139,7 @@ impl Render for ChatSidebar {
                 let resize_hover = ob.border_strong_hairline();
                 let resize_active = ob.accent();
                 let is_resizing_now = self.is_resizing;
-                let compact_el = render_openbot_compact_sidebar(
+                let compact_el = render_openbot_compact_sidebar_with_drop(
                     &rail_dialogs,
                     self.is_loading_dialogs,
                     row_active_id,
@@ -144,6 +149,11 @@ impl Render for ChatSidebar {
                     &lang_id,
                     cx,
                     |this, action, cx| this.handle_unified_action(action, cx),
+                    |this, did, payload, cx| {
+                        this.close_openbot_popovers();
+                        this.pending_drop_tab_to_chat = Some((payload, did));
+                        cx.notify();
+                    },
                 );
                 return div()
                     .relative()
@@ -199,7 +209,7 @@ impl Render for ChatSidebar {
                     )
                     .into_any_element();
             }
-            return render_collapsed_gemini_sidebar(
+            return render_collapsed_gemini_sidebar_with_drop(
                 &nav_snapshot,
                 &rail_dialogs,
                 self.is_loading_dialogs,
@@ -211,6 +221,11 @@ impl Render for ChatSidebar {
                 &lang_id,
                 cx,
                 |this, action, cx| this.handle_unified_action(action, cx),
+                |this, did, payload, cx| {
+                    this.close_openbot_popovers();
+                    this.pending_drop_tab_to_chat = Some((payload, did));
+                    cx.notify();
+                },
             );
         }
 
@@ -635,7 +650,7 @@ impl Render for ChatSidebar {
 
             let mut scroll_sections: Vec<AnyElement> = Vec::new();
             if is_apple {
-                if let Some(pinned_grid) = render_pinned_chats_grid_localized(
+                if let Some(pinned_grid) = render_pinned_chats_grid_localized_with_drop(
                     &pinned_grid_items,
                     row_active_id,
                     &palette,
@@ -650,6 +665,11 @@ impl Render for ChatSidebar {
                     |this, did, pos, cx| {
                         this.close_openbot_popovers();
                         this.context_menu = Some((did, pos));
+                        cx.notify();
+                    },
+                    |this, did, payload, cx| {
+                        this.close_openbot_popovers();
+                        this.pending_drop_tab_to_chat = Some((payload, did));
                         cx.notify();
                     },
                 ) {

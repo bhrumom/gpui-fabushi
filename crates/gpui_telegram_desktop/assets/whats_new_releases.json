@@ -1,5 +1,38 @@
 [
   {
+    "version": "2.4.8",
+    "date": "2026-12-06",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.4.8",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "小程序默认在右侧边栏以标签页形式打开，并在右侧边栏「新标签页 / 打开」网格、顶栏「+」菜单与地址栏中新增「小程序」独立入口与启动器面板。",
+            "支持通用标签页拖拽悬浮模式：可将右侧边栏中的小程序以及任意标签页（浏览器网页、新建页面、终端、演示文稿、文件、话题、设置等）直接拖入聊天窗口转为交互式悬浮窗，或直接拖放至左侧联系人/机器人列表绑定到指定对话；拖拽悬浮窗标题栏可在聊天内移动、拖放到其他联系人/机器人重新绑定，或拖回右侧边栏无刷新停靠。",
+            "每个悬浮窗严格绑定所属聊天窗口（切换其他聊天时自动隐藏对应悬浮窗与原生 WebView，绝不串窗显示），并在左侧联系人/机器人行显示简洁浮窗数量角标。",
+            "悬浮窗内容实时对所属聊天窗口的 AI 机器人可见：本地与云端机器人均可安全读取（经随机 nonce 围栏隔离）当前聊天中拖入的小程序页面状态/WebMCP、网页正文与标题、页面笔记、实时终端输出、演示文稿与文件上下文，且严格按聊天窗口隔离不泄漏到其他机器人。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Mini Apps now open by default as tabs inside the right sidebar, with a dedicated Mini Apps launcher entry in the right sidebar New Tab grid, `+` pane menu, and omnibox.",
+            "Universal tab-to-floating-window drag-and-drop: drag any Mini App tab or right-sidebar tab (Browser page, Page, Terminal, Presentation, Files, Threads, Settings, etc.) into the chat window to detach it as an interactive floating window, or drop it directly onto any contact/bot in the left sidebar to bind it there; drag floating windows across contacts/bots to rebind or back onto the right sidebar to dock without reloading.",
+            "Strict per-chat floating window binding: floating windows appear exclusively inside their bound chat window (hiding native WebViews when switching chats) with compact floating-window count badges on left-sidebar rows.",
+            "Chat-scoped Bot Awareness: both local Fabushi bots and server-hosted bots perceive live content from floating windows attached to their own chat (Mini App UI/WebMCP/DOM text, Browser tab URL/title/DOM text, Page notes, live PTY Terminal output, Presentation slides, and Files) inside random nonce-fenced context packets with strict per-chat isolation."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.4.7",
     "date": "2026-12-06",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.4.7",

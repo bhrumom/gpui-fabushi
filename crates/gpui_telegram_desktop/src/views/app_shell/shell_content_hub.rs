@@ -2944,14 +2944,24 @@ impl AppShell {
                 }
             });
         }
-        // Z #5a: MiniAppOverlay (full minimize: is_open = false, clear popups, hide native WKWebView)
-        if let Some(ov) = self.miniapps.miniapp_overlay.clone() {
-            self.miniapps.is_miniapp_minimized = true;
-            ov.update(cx, |w, wcx| {
-                w.minimize();
-                w.focused_input = None;
-                wcx.notify();
-            });
+        // Z #5a: MiniAppOverlay (only minimize legacy ModalSheet; hide embedded native WKWebViews)
+        for ov in self.all_miniapp_entities() {
+            let is_modal_sheet = ov.read(cx).presentation_mode
+                == crate::components::bots::bot_attach_web_view::MiniAppPresentationMode::ModalSheet;
+            if is_modal_sheet {
+                self.miniapps.is_miniapp_minimized = true;
+                ov.update(cx, |w, wcx| {
+                    w.minimize();
+                    w.focused_input = None;
+                    wcx.notify();
+                });
+            } else {
+                ov.update(cx, |w, wcx| {
+                    w.hide_native_webview();
+                    w.focused_input = None;
+                    wcx.notify();
+                });
+            }
         }
         // Z #4 / #3 / #2: IvViewer / MediaViewer / TalkMode
         self.overlays.iv_viewer_overlay = None;

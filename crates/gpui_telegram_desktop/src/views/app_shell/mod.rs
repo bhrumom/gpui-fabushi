@@ -51,6 +51,12 @@ pub mod shell_e2ee;
 pub use shell_e2ee::ShellE2eeState;
 pub mod shell_extension_bridge;
 pub use shell_extension_bridge::{DesktopExtensionSnapshot, ShellExtensionBridgeState};
+pub mod shell_floating_tabs;
+pub mod shell_floating_tabs_render;
+pub use shell_floating_tabs::{
+    ChatFloatingWindow, FloatingTabContent, ShellFloatingTabsState, SidePanelMiniAppTab,
+    TabDragGhostView, TabDragPayload, TabDragSource,
+};
 pub mod shell_group_orchestrator;
 pub mod shell_hermes_studio_sync;
 pub mod shell_input_ime;

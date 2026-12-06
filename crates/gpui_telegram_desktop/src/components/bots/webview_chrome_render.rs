@@ -7,7 +7,9 @@ use gpui_telegram_proto::miniapp_contracts::{MiniAppActionRequest, MiniAppContro
 
 #[cfg(target_os = "macos")]
 use super::macos_wkwebview::MacOsWkWebView;
-use super::bot_attach_web_view::{BotAttachWebView, BotWebViewPendingAction};
+use super::bot_attach_web_view::{
+    BotAttachWebView, BotWebViewPendingAction, MiniAppPresentationMode,
+};
 use crate::i18n::tr_str;
 use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
 
@@ -278,41 +280,59 @@ impl Render for BotAttachWebView {
                     .as_ref()
                     .is_some_and(|b| b.is_visible));
 
+        let is_embedded_side = self.presentation_mode == MiniAppPresentationMode::SidePanel;
+        let is_embedded_float = self.presentation_mode == MiniAppPresentationMode::FloatingWindow;
+        let is_embedded = is_embedded_side || is_embedded_float;
+        let header_h = if is_embedded_float {
+            28.0
+        } else if is_embedded_side {
+            36.0
+        } else {
+            50.0
+        };
+        let bot_sub_header = bot_sub.clone();
+        let header_bot_username = self.bot_username.clone();
+
         let sheet = div()
             .id("bot-attach-webview-sheet")
-            .when(is_full, |el| el.w_full().h_full())
-            .when(!is_full, |el| {
-                el.w(px(500.0)).h(px(680.0)).rounded(px(16.0)).shadow_lg()
+            .when(is_full || is_embedded, |el| el.w_full().h_full())
+            .when(!is_full && !is_embedded, |el| {
+                el.w(px(500.0))
+                    .h(px(680.0))
+                    .rounded(px(16.0))
+                    .shadow_lg()
+                    .border_1()
+                    .border_color(rgb(pal.border_fg))
             })
             .bg(rgb(pal.modal_bg))
-            .border_1()
-            .border_color(rgb(pal.border_fg))
             .overflow_hidden()
             .flex()
             .flex_col()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(move |this, _, _, cx| {
                     if this.menu_open {
                         this.menu_open = false;
                         cx.notify();
                     }
-                    cx.stop_propagation();
+                    if !is_embedded_float {
+                        cx.stop_propagation();
+                    }
                 }),
             )
-            // 1. Clean Telegram Desktop Mini App Header
+            // 1. Mini App Header (adapts cleanly for ModalSheet, SidePanel, and FloatingWindow)
             .child(
                 div()
                     .w_full()
-                    .h(px(50.0))
-                    .px(px(12.0))
+                    .h(px(header_h))
+                    .px(px(if is_embedded { 10.0 } else { 12.0 }))
                     .bg(rgb(header_bg))
                     .border_b_1()
                     .border_color(rgb(pal.border_fg))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
                             .flex()
@@ -325,8 +345,8 @@ impl Render for BotAttachWebView {
                                     div()
                                         .id("miniapp-back-btn")
                                         .cursor_pointer()
-                                        .w(px(30.0))
-                                        .h(px(30.0))
+                                        .w(px(26.0))
+                                        .h(px(26.0))
                                         .rounded_full()
                                         .hover(|s| s.bg(rgb(pal.hover_bg)))
                                         .flex()
@@ -335,6 +355,7 @@ impl Render for BotAttachWebView {
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
                                                 if this.has_native_webview() {
                                                     this.dispatch_js_event(
                                                         "back_button_pressed",
@@ -357,59 +378,144 @@ impl Render for BotAttachWebView {
                                                 cx.notify();
                                             }),
                                         )
-                                        .child(tg_icon(IconName::BackArrow, 17.0, pal.icon_fg)),
+                                        .child(tg_icon(IconName::BackArrow, 15.0, pal.icon_fg)),
                                 )
                             })
-                            .child(
-                                div()
-                                    .id("miniapp-close-btn")
-                                    .cursor_pointer()
-                                    .w(px(30.0))
-                                    .h(px(30.0))
-                                    .rounded_full()
-                                    .hover(|s| s.bg(rgb(pal.hover_bg)))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            if (this.is_dirty || this.closing_confirmation)
-                                                && !this.confirm_close_open
-                                            {
-                                                this.confirm_close_open = true;
-                                            } else {
-                                                this.close();
-                                                this.pending_actions
-                                                    .push_back(BotWebViewPendingAction::Close);
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(tg_icon(IconName::Close, 16.0, pal.icon_fg)),
-                            ),
+                            .when(!is_embedded, |row| {
+                                row.child(
+                                    div()
+                                        .id("miniapp-close-btn")
+                                        .cursor_pointer()
+                                        .w(px(30.0))
+                                        .h(px(30.0))
+                                        .rounded_full()
+                                        .hover(|s| s.bg(rgb(pal.hover_bg)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                if (this.is_dirty || this.closing_confirmation)
+                                                    && !this.confirm_close_open
+                                                {
+                                                    this.confirm_close_open = true;
+                                                } else {
+                                                    this.close();
+                                                    this.pending_actions
+                                                        .push_back(BotWebViewPendingAction::Close);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tg_icon(IconName::Close, 16.0, pal.icon_fg)),
+                                )
+                            }),
                     )
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(0.0))
                             .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(px(5.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(pal.text_primary))
-                                    .child(app_title.clone()),
-                            )
-                            .child(tg_icon(IconName::Verified, 13.0, pal.accent)),
+                            .when(!is_embedded_float, |row| {
+                                row.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(if is_embedded_side { 13.0 } else { 14.5 }))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(pal.text_primary))
+                                        .child(app_title.clone()),
+                                )
+                                .child(tg_icon(IconName::Verified, 12.5, pal.accent))
+                            })
+                            .when(is_embedded, |row| {
+                                row.child(
+                                    div()
+                                        .id("miniapp-inline-bot-link")
+                                        .cursor_pointer()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(pal.text_secondary))
+                                        .hover(|s| s.text_color(rgb(pal.accent)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.pending_actions.push_back(
+                                                    BotWebViewPendingAction::OpenBotProfile(
+                                                        header_bot_username.clone(),
+                                                    ),
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(bot_sub_header),
+                                )
+                            }),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(4.0))
+                            .when(is_embedded, |row| {
+                                row.child(
+                                    div()
+                                        .id("miniapp-reload-inline-btn")
+                                        .cursor_pointer()
+                                        .h(px(22.0))
+                                        .px(px(6.0))
+                                        .rounded(px(6.0))
+                                        .hover(|s| s.bg(rgb(pal.hover_bg)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(pal.icon_fg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.reload_webview();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("↻"),
+                                )
+                            })
+                            .when(is_embedded_side, |row| {
+                                row.child(
+                                    div()
+                                        .id("miniapp-float-in-chat-btn")
+                                        .cursor_pointer()
+                                        .h(px(22.0))
+                                        .px(px(7.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(pal.card_bg))
+                                        .hover(|s| s.bg(rgb(pal.hover_bg)))
+                                        .border_1()
+                                        .border_color(rgb(pal.border_fg))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(pal.text_secondary))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.pending_actions.push_back(
+                                                    BotWebViewPendingAction::FloatInActiveChat,
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "悬浮窗", "Float")),
+                                )
+                            })
                             .when(show_settings, |row| {
                                 let b_user = self.bot_username.clone();
                                 let s_name = short_name.clone();
@@ -417,8 +523,8 @@ impl Render for BotAttachWebView {
                                     div()
                                         .id("miniapp-settings-btn")
                                         .cursor_pointer()
-                                        .w(px(28.0))
-                                        .h(px(28.0))
+                                        .w(px(24.0))
+                                        .h(px(24.0))
                                         .rounded_full()
                                         .hover(|s| s.bg(rgb(pal.hover_bg)))
                                         .flex()
@@ -427,6 +533,7 @@ impl Render for BotAttachWebView {
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
                                                 if this.has_native_webview() {
                                                     this.dispatch_js_event(
                                                         "settings_button_pressed",
@@ -450,40 +557,42 @@ impl Render for BotAttachWebView {
                                                 cx.notify();
                                             }),
                                         )
-                                        .child(tg_icon(IconName::SettingsGear, 15.0, pal.icon_fg)),
+                                        .child(tg_icon(IconName::SettingsGear, 14.0, pal.icon_fg)),
+                                )
+                            })
+                            .when(!is_embedded, |row| {
+                                row.child(
+                                    div()
+                                        .id("miniapp-minimize-btn")
+                                        .cursor_pointer()
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .rounded_full()
+                                        .hover(|s| s.bg(rgb(pal.hover_bg)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(pal.icon_fg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.minimize();
+                                                this.pending_actions
+                                                    .push_back(BotWebViewPendingAction::Minimize);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("—"),
                                 )
                             })
                             .child(
                                 div()
-                                    .id("miniapp-minimize-btn")
-                                    .cursor_pointer()
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .rounded_full()
-                                    .hover(|s| s.bg(rgb(pal.hover_bg)))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(pal.icon_fg))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.minimize();
-                                            this.pending_actions
-                                                .push_back(BotWebViewPendingAction::Minimize);
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child("—"),
-                            )
-                            .child(
-                                div()
                                     .id("miniapp-more-btn")
                                     .cursor_pointer()
-                                    .w(px(28.0))
-                                    .h(px(28.0))
+                                    .w(px(24.0))
+                                    .h(px(24.0))
                                     .rounded_full()
                                     .hover(|s| s.bg(rgb(pal.hover_bg)))
                                     .flex()
@@ -497,7 +606,7 @@ impl Render for BotAttachWebView {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(tg_icon(IconName::MoreVertical, 15.0, pal.icon_fg)),
+                                    .child(tg_icon(IconName::MoreVertical, 14.0, pal.icon_fg)),
                             ),
                     ),
             )
@@ -999,42 +1108,48 @@ impl Render for BotAttachWebView {
                         .child(msg),
                 )
             })
-            // 6. Clean @bot_username Footer Bar
-            .child(
-                div()
-                    .id("miniapp-bot-footer")
-                    .cursor_pointer()
-                    .w_full()
-                    .h(px(30.0))
-                    .px(px(12.0))
-                    .bg(rgb(pal.top_bar_bg))
-                    .border_t_1()
-                    .border_color(rgb(pal.border_fg))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(rgb(pal.hover_bg)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.minimize();
-                            this.pending_actions.push_back(
-                                BotWebViewPendingAction::OpenBotProfile(
-                                    footer_bot_username.clone(),
-                                ),
-                            );
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(pal.text_secondary))
-                            .child(bot_sub),
-                    ),
-            );
+            // 6. Clean @bot_username Footer Bar (ModalSheet only; embedded modes show it in header)
+            .when(!is_embedded, |el| {
+                el.child(
+                    div()
+                        .id("miniapp-bot-footer")
+                        .cursor_pointer()
+                        .w_full()
+                        .h(px(30.0))
+                        .px(px(12.0))
+                        .bg(rgb(pal.top_bar_bg))
+                        .border_t_1()
+                        .border_color(rgb(pal.border_fg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(rgb(pal.hover_bg)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.minimize();
+                                this.pending_actions.push_back(
+                                    BotWebViewPendingAction::OpenBotProfile(
+                                        footer_bot_username.clone(),
+                                    ),
+                                );
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(pal.text_secondary))
+                                .child(bot_sub),
+                        ),
+                )
+            });
+
+        if is_embedded {
+            return sheet.into_any_element();
+        }
 
         div()
             .id("bot-attach-webview-backdrop")

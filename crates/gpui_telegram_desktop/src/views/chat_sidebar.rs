@@ -422,6 +422,11 @@ pub struct ChatSidebar {
     pub adaptive_width_override: Option<f32>,
     /// Transient compact-rail override computed by `AppShell` on tight 3-column windows (never mutates user prefs).
     pub adaptive_compact_override: bool,
+    /// Pending right-sidebar tab or floating window dropped onto a specific contact/bot row (`(payload, target_chat_id)`).
+    pub pending_drop_tab_to_chat:
+        Option<(crate::views::app_shell::shell_floating_tabs::TabDragPayload, u64)>,
+    /// Count of floating windows currently bound to each chat ID (for subtle contact/bot row badges).
+    pub floating_window_counts_by_chat: std::collections::HashMap<u64, usize>,
 }
 
 /// Atomic JSON filename for persisted OpenBot `ChatSidebar` width & collapse state.
@@ -555,6 +560,8 @@ impl ChatSidebar {
             pending_persist_openbot_width: false,
             adaptive_width_override: None,
             adaptive_compact_override: false,
+            pending_drop_tab_to_chat: None,
+            floating_window_counts_by_chat: std::collections::HashMap::new(),
         }
     }
 

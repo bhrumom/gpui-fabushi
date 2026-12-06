@@ -650,6 +650,9 @@ pub struct BrowserWorkspace {
     last_synced_cef_state_gen: u64,
     last_preview_sync_at: std::time::Instant,
     auto_opened_download_ids: std::collections::HashSet<String>,
+    pub floating_visible_tab_ids: std::collections::HashSet<String>,
+    pub tab_text_snapshots: std::collections::HashMap<String, String>,
+    pub drag_passthrough: bool,
 }
 
 impl BrowserWorkspace {
@@ -899,6 +902,9 @@ impl BrowserWorkspace {
                 .checked_sub(std::time::Duration::from_secs(10))
                 .unwrap_or_else(std::time::Instant::now),
             auto_opened_download_ids: std::collections::HashSet::new(),
+            floating_visible_tab_ids: std::collections::HashSet::new(),
+            tab_text_snapshots: std::collections::HashMap::new(),
+            drag_passthrough: false,
         }
     }
 
@@ -1600,14 +1606,17 @@ impl BrowserWorkspace {
         #[cfg(target_os = "macos")]
         {
             if hidden {
-                for wv in self.wkwebviews.values_mut() {
+                for (k, wv) in self.wkwebviews.iter_mut() {
+                    if self.floating_visible_tab_ids.contains(k) {
+                        continue;
+                    }
                     wv.set_allow_first_responder(false);
                     wv.set_hidden(true);
                 }
             } else {
                 let active_key = self.active_wkwebview_tab_key();
                 for (k, wv) in self.wkwebviews.iter_mut() {
-                    if *k == active_key {
+                    if *k == active_key || self.floating_visible_tab_ids.contains(k) {
                         wv.set_hidden(false);
                     } else {
                         wv.set_allow_first_responder(false);
@@ -1618,6 +1627,72 @@ impl BrowserWorkspace {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = hidden;
+    }
+
+    /// Reconciles the set of Browser tab IDs currently mounted inside visible chat-bound floating
+    /// windows and immediately hides any native `WKWebView` belonging to another chat or modal-occluded state.
+    pub fn sync_floating_visible_tabs(
+        &mut self,
+        visible_ids: std::collections::HashSet<String>,
+        modal_occluded: bool,
+    ) {
+        let next = if modal_occluded {
+            std::collections::HashSet::new()
+        } else {
+            visible_ids
+        };
+        #[cfg(target_os = "macos")]
+        {
+            let active_key = self.active_wkwebview_tab_key();
+            let main_visible = self.is_wkwebview_surface_visible() && !modal_occluded;
+            for (k, wv) in self.wkwebviews.iter_mut() {
+                let keep_visible =
+                    next.contains(k) || (main_visible && *k == active_key);
+                if !keep_visible {
+                    wv.set_allow_first_responder(false);
+                    wv.set_hidden(true);
+                }
+            }
+        }
+        self.floating_visible_tab_ids = next;
+    }
+
+    /// Toggles hit-test pass-through on all attached native `WKWebView`s during GPUI drag/resize.
+    pub fn set_drag_passthrough(&mut self, passthrough: bool) {
+        self.drag_passthrough = passthrough;
+        #[cfg(target_os = "macos")]
+        for wv in self.wkwebviews.values() {
+            wv.set_drag_passthrough(passthrough);
+        }
+    }
+
+    /// Raises the native `WKWebView` for `tab_id` to the front of its parent `NSView` z-order.
+    pub fn bring_tab_wkwebview_to_front(&self, tab_id: &str) {
+        #[cfg(target_os = "macos")]
+        if let Some(wv) = self.wkwebviews.get(tab_id) {
+            wv.bring_to_front();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = tab_id;
+    }
+
+    /// Returns a live `BrowserSessionBackend` for `tab_id` when available (used for live bot
+    /// page-text extraction on chat-bound floating browser tabs).
+    pub fn backend_for_tab(
+        &self,
+        tab_id: &str,
+    ) -> Option<Arc<dyn BrowserSessionBackend>> {
+        #[cfg(target_os = "macos")]
+        if let Some(wv) = self.wkwebviews.get(tab_id) {
+            let backend: Arc<dyn BrowserSessionBackend> = wv.backend();
+            return Some(backend);
+        }
+        if self.session.active_tab_id.as_deref() == Some(tab_id) {
+            return self.active_backend.clone();
+        }
+        self.session_registry
+            .get_session(tab_id)
+            .map(|s| s.backend())
     }
 
     pub fn is_cdp_surface_visible(&self) -> bool {
@@ -3850,7 +3925,7 @@ impl BrowserWorkspace {
                         self.url_input.clone()
                     };
                     for (k, wv) in self.wkwebviews.iter_mut() {
-                        if *k != active_key {
+                        if *k != active_key && !self.floating_visible_tab_ids.contains(k) {
                             wv.set_allow_first_responder(false);
                             wv.set_hidden(true);
                         }
@@ -5066,7 +5141,7 @@ impl BrowserWorkspace {
                 #[cfg(target_os = "macos")]
                 {
                     for (k, wv) in self.wkwebviews.iter_mut() {
-                        if k != tab_id {
+                        if k != tab_id && !self.floating_visible_tab_ids.contains(k) {
                             wv.set_allow_first_responder(false);
                             wv.set_hidden(true);
                         }
@@ -6985,9 +7060,9 @@ impl BrowserWorkspace {
             self.active_backend = None;
         }
 
-        // Always hide non-active tabs so only the foreground tab paints inside the viewport.
+        // Always hide non-active tabs EXCEPT tabs currently rendered in active chat floating windows.
         for (k, wv) in self.wkwebviews.iter_mut() {
-            if *k != active_key {
+            if *k != active_key && !self.floating_visible_tab_ids.contains(k) {
                 wv.set_allow_first_responder(false);
                 wv.set_hidden(true);
             }
@@ -7067,10 +7142,85 @@ impl BrowserWorkspace {
             }
         }
         self.drain_wkwebview_events_for_tab(&active_key, cx);
-        let allow_focus = visible && !self.has_focused_text_input();
+        let allow_focus = visible && !self.drag_passthrough && !self.has_focused_text_input();
         if let Some(wv) = self.wkwebviews.get_mut(&active_key) {
+            wv.set_drag_passthrough(self.drag_passthrough);
             wv.set_allow_first_responder(allow_focus);
             wv.sync_bounds(bounds, visible);
+        }
+    }
+
+    /// Synchronizes an individual chat-bound floating browser tab's native `WKWebView` into
+    /// its floating window canvas bounds without perturbing the right sidebar's active browser tab.
+    pub(crate) fn sync_native_wkwebview_for_floating_tab(
+        &mut self,
+        tab_id: &str,
+        window: &mut Window,
+        bounds: Bounds<Pixels>,
+        visible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(target_os = "macos")]
+        {
+            if Self::is_headless_or_offline_env() {
+                return;
+            }
+            if let Some(addr) = EmbeddedWkWebView::window_parent_ns_view_addr(window) {
+                self.wkwebview_host_ns_view = Some(addr);
+            }
+            if let Some(existing) = self.wkwebviews.get(tab_id) {
+                if !existing.matches_window(window) {
+                    if let Some(mut old) = self.wkwebviews.remove(tab_id) {
+                        let cur = old.current_url();
+                        if !cur.trim().is_empty() && !cur.eq_ignore_ascii_case("about:blank") {
+                            self.wkwebview_pending_urls.insert(tab_id.to_string(), cur);
+                        }
+                        old.destroy();
+                    }
+                    self.wkwebview_listeners.remove(tab_id);
+                }
+            }
+            if !self.wkwebviews.contains_key(tab_id) {
+                let cfg = self.build_wkwebview_config();
+                if let Some((mut wv, wakeup_rx)) = EmbeddedWkWebView::attach_with_config(window, cfg)
+                {
+                    let backend: Arc<dyn BrowserSessionBackend> = wv.backend();
+                    wv.set_dom_recording(self.recorder.is_dom_recording);
+                    if let Some(&zoom) = self.wkwebview_zooms.get(tab_id) {
+                        wv.set_page_zoom(zoom);
+                    }
+                    self.wkwebviews.insert(tab_id.to_string(), wv);
+                    let _ = self
+                        .session_registry
+                        .register_active_backend(tab_id, backend);
+                    self.spawn_wkwebview_listener_for_tab(tab_id.to_string(), wakeup_rx, cx);
+                    let target_url = self
+                        .wkwebview_pending_urls
+                        .remove(tab_id)
+                        .or_else(|| {
+                            self.session
+                                .tab_by_id(tab_id)
+                                .map(|t| t.url.clone())
+                                .filter(|u| !u.trim().is_empty())
+                        });
+                    if let (Some(wv), Some(url)) =
+                        (self.wkwebviews.get_mut(tab_id), target_url.as_deref())
+                    {
+                        wv.load_url(url);
+                    }
+                }
+            }
+            self.drain_wkwebview_events_for_tab(tab_id, cx);
+            let allow_focus = visible && !self.drag_passthrough && !self.has_focused_text_input();
+            if let Some(wv) = self.wkwebviews.get_mut(tab_id) {
+                wv.set_drag_passthrough(self.drag_passthrough);
+                wv.set_allow_first_responder(allow_focus);
+                wv.sync_bounds(bounds, visible);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (tab_id, window, bounds, visible, cx);
         }
     }
     /// Returns `(viewport_bounds, frame_pixel_size, css_viewport_size)` for Design Mode overlay projection.

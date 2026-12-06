@@ -1293,6 +1293,7 @@ pub struct SharedWebViewState {
     pub load_popups_in_same_tab: AtomicBool,
     pub allow_first_responder: AtomicBool,
     pub ignore_hit_test: AtomicBool,
+    pub drag_passthrough: AtomicBool,
     pub became_first_responder: AtomicBool,
     pub downloads_dir: RwLock<Option<PathBuf>>,
     pub event_queue: Arc<Mutex<VecDeque<WkWebViewEvent>>>,
@@ -1317,6 +1318,7 @@ impl SharedWebViewState {
             load_popups_in_same_tab: AtomicBool::new(config.load_popups_in_same_tab),
             allow_first_responder: AtomicBool::new(false),
             ignore_hit_test: AtomicBool::new(true),
+            drag_passthrough: AtomicBool::new(false),
             became_first_responder: AtomicBool::new(false),
             downloads_dir: RwLock::new(config.downloads_dir.clone()),
             event_queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -1978,7 +1980,9 @@ extern "C" fn gpui_wkwebview_become_first_responder(this: &Object, _cmd: Sel) ->
 extern "C" fn gpui_wkwebview_hit_test(this: &Object, _cmd: Sel, point: CgPoint) -> *mut Object {
     unsafe {
         if let Some(shared) = get_shared_from_ivar(this) {
-            if shared.ignore_hit_test.load(Ordering::Acquire) {
+            if shared.ignore_hit_test.load(Ordering::Acquire)
+                || shared.drag_passthrough.load(Ordering::Acquire)
+            {
                 return ptr::null_mut();
             }
         }
@@ -4713,6 +4717,21 @@ impl EmbeddedWkWebView {
         self.set_hidden(false);
     }
 
+    pub fn set_drag_passthrough(&self, passthrough: bool) {
+        self.shared
+            .drag_passthrough
+            .store(passthrough, Ordering::Release);
+    }
+
+    pub fn bring_to_front(&self) {
+        if self.webview.is_null() || self.parent_ns_view.is_null() {
+            return;
+        }
+        unsafe {
+            let _: () = msg_send![self.parent_ns_view, addSubview: self.webview];
+        }
+    }
+
     pub fn set_page_zoom(&mut self, zoom: f64) {
         if self.webview.is_null() || self.last_zoom == Some(zoom) {
             return;
@@ -4958,6 +4977,18 @@ impl MacOsWkWebView {
     /// Synchronizes child `WKWebView` frame and visibility against GPUI canvas `bounds` (top-left origin).
     pub fn sync_bounds(&mut self, bounds: Bounds<Pixels>, visible: bool) {
         self.inner.sync_bounds(bounds, visible);
+    }
+
+    pub fn set_drag_passthrough(&self, passthrough: bool) {
+        self.inner.set_drag_passthrough(passthrough);
+    }
+
+    pub fn bring_to_front(&self) {
+        self.inner.bring_to_front();
+    }
+
+    pub fn backend(&self) -> Arc<dyn BrowserSessionBackend> {
+        self.inner.backend()
     }
 
     pub fn set_page_zoom(&mut self, zoom: f64) {

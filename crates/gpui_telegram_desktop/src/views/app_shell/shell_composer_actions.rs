@@ -1145,6 +1145,11 @@ impl AppShell {
 
         let caption_for_bot = clean_caption.clone();
         let active_topic_id = self.active_topic_id_for_chat(chat_id);
+        let floating_tabs_ctx_for_server = if !skip_server_bot_reply {
+            self.collect_chat_floating_tabs_context(chat_id, cx)
+        } else {
+            None
+        };
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             let mut remaining_caption = clean_caption;
             for path in paths {
@@ -1398,6 +1403,7 @@ impl AppShell {
                 let exp_epoch = fence.client_epoch;
                 let exp_tok = fence.token.clone();
                 let item_grouped_id = if is_visual_media { album_grouped_id } else { None };
+                let floating_ctx_for_item = floating_tabs_ctx_for_server.clone();
                 let _ = fence
                     .client
                     .runtime()
@@ -1424,6 +1430,7 @@ impl AppShell {
                             inline_keyboard: None,
                             send_as_peer_id,
                             skip_server_bot_reply,
+                            floating_tabs_context: floating_ctx_for_item,
                             ..Default::default()
                         };
                         req.grouped_id = item_grouped_id;

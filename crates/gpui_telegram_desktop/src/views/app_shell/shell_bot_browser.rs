@@ -4925,6 +4925,9 @@ impl AppShell {
             out
         }
 
+        let floating_tabs_base = self.collect_chat_floating_tabs_context(chat_id, cx);
+        let floating_live_backends = self.collect_chat_floating_tab_live_backends(chat_id, cx);
+
         let (ev_tx, mut ev_rx) =
             tokio::sync::mpsc::unbounded_channel::<Result<HermesEvent, String>>();
 
@@ -4968,8 +4971,36 @@ impl AppShell {
                     core
                 };
 
-                let (system_prompt, profile_delta) =
+                let mut floating_combined = floating_tabs_base.unwrap_or_default();
+                for (win_id, title, backend) in floating_live_backends {
+                    if let Some(snap) =
+                        crate::views::app_shell::shell_floating_tabs::capture_live_backend_text_snapshot(
+                            backend,
+                        )
+                        .await
+                    {
+                        if !floating_combined.is_empty() {
+                            floating_combined.push_str("\n\n");
+                        }
+                        floating_combined.push_str(&format!(
+                            "### Live Snapshot ({title}, window_id={win_id})\n{snap}"
+                        ));
+                    }
+                }
+                let floating_fenced =
+                    crate::views::app_shell::shell_floating_tabs::fence_chat_floating_tabs_context(
+                        chat_id,
+                        &floating_combined,
+                    );
+
+                let (mut system_prompt, profile_delta) =
                     host.build_turn_system_prompt(bot_user_id, chat_id as i64, "", &[], &[]);
+                if let Some(fenced_tabs) = floating_fenced {
+                    if !system_prompt.trim().is_empty() {
+                        system_prompt.push_str("\n\n");
+                    }
+                    system_prompt.push_str(&fenced_tabs);
+                }
                 let effective_prompt = match profile_delta {
                     Some(prefix) => format!("{prefix}\n\n{prompt}"),
                     None => prompt,

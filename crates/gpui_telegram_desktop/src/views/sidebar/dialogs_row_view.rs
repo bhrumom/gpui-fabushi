@@ -17,6 +17,7 @@ use crate::components::grok_bot_avatar::{
 };
 use crate::i18n::tr_str;
 use crate::theme::{IconName, TdesktopThemePalette, tg_icon, tg_icon_rgba};
+use crate::views::app_shell::shell_floating_tabs::TabDragPayload;
 use crate::views::chat_sidebar::{
     BotGrokAvatarVisual, DialogDeliveryStatus, DialogItemModel, OPENBOT_HIDE_TIMESTAMP_WIDTH,
     ROW_HEIGHT,
@@ -293,6 +294,7 @@ pub struct SidebarDialogMeta {
     pub is_topics_expanded: bool,
     pub folder_tags: Vec<String>,
     pub miniapp_open_uri: Option<String>,
+    pub floating_window_count: usize,
 }
 
 fn delivery_svg(
@@ -1384,6 +1386,39 @@ pub fn render_dialog_row_item_with_width<V: 'static>(
     on_toggle_topics: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_open_miniapp: impl Fn(&mut V, String, &mut Context<V>) + 'static,
 ) -> AnyElement {
+    render_dialog_row_item_with_drop(
+        item,
+        index,
+        is_selected,
+        sidebar_width_px,
+        meta,
+        palette,
+        lang_id,
+        cx,
+        on_select,
+        on_context,
+        on_toggle_topics,
+        on_open_miniapp,
+        |_, _, _| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_dialog_row_item_with_drop<V: 'static>(
+    item: &DialogItemModel,
+    index: usize,
+    is_selected: bool,
+    sidebar_width_px: f32,
+    meta: &SidebarDialogMeta,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_select: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_context: impl Fn(&mut V, Point<Pixels>, &mut Context<V>) + 'static,
+    on_toggle_topics: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_open_miniapp: impl Fn(&mut V, String, &mut Context<V>) + 'static,
+    on_drop_tab: impl Fn(&mut V, TabDragPayload, &mut Context<V>) + 'static,
+) -> AnyElement {
     let is_narrow = sidebar_width_px <= OPENBOT_HIDE_TIMESTAMP_WIDTH;
     let mut entry = DialogsEntry::new(item.id as i64, item.peer_name.clone());
     entry.data.is_forum = meta.topics.as_ref().is_some_and(|t| !t.topics.is_empty());
@@ -1636,6 +1671,31 @@ pub fn render_dialog_row_item_with_width<V: 'static>(
         let mut right_aux = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
         let mut has_aux = false;
 
+        if meta.floating_window_count > 0 {
+            has_aux = true;
+            let f_count = meta.floating_window_count;
+            let f_bg = TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.16);
+            let f_fg = rgb(palette.accent);
+            right_aux = right_aux.child(
+                div()
+                    .id(("dialog-row-floating-count", item.id))
+                    .h(px(16.0))
+                    .px(px(5.0))
+                    .rounded_full()
+                    .bg(f_bg)
+                    .flex()
+                    .items_center()
+                    .gap(px(2.5))
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(f_fg)
+                    .child(format!(
+                        "{} {f_count}",
+                        tr_str(lang_id, "浮窗", "Float")
+                    )),
+            );
+        }
+
         if let Some(ref open_uri) = meta.miniapp_open_uri {
             has_aux = true;
             let uri_owned = open_uri.clone();
@@ -1700,6 +1760,9 @@ pub fn render_dialog_row_item_with_width<V: 'static>(
             .child(preview_slot)
             .when(has_aux, |el| el.child(right_aux));
 
+        let drop_tint_bg = TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.16);
+        let drop_border = rgb(palette.accent);
+
         return div()
             .id(("sidebar-dialog-row", item.id))
             .cursor_pointer()
@@ -1709,9 +1772,17 @@ pub fn render_dialog_row_item_with_width<V: 'static>(
             .p(px(palette.scaled_px(8.0)))
             .mb(px(2.0))
             .rounded(px(row_layout.radius_px))
+            .border_1()
+            .border_color(gpui::transparent_black())
             .opacity(row_layout.opacity)
             .when(is_selected, |el| el.bg(row_active_bg))
             .hover(move |s| if is_selected { s } else { s.bg(row_hover_bg) })
+            .drag_over::<TabDragPayload>(move |s, _, _, _| {
+                s.bg(drop_tint_bg).border_color(drop_border)
+            })
+            .on_drop(cx.listener(move |this, payload: &TabDragPayload, _w, cx| {
+                on_drop_tab(this, payload.clone(), cx);
+            }))
             .on_hover(cx.listener(move |_this, hovered: &bool, _w, cx| {
                 if set_live_avatar_group_hover(&row_hover_key, *hovered) {
                     cx.notify();
@@ -1793,6 +1864,8 @@ pub fn render_dialog_row_item_with_width<V: 'static>(
     };
     let avatar_size_px = palette.scaled_px(46.0);
     let avatar = render_dialog_avatar(item, meta, palette, avatar_size_px, row_bg_hex, row_bg);
+    let classic_drop_bg = TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.18);
+    let classic_drop_border = rgb(palette.accent);
 
     let root = div()
         .id(("sidebar-dialog-row", item.id))
@@ -1802,8 +1875,16 @@ pub fn render_dialog_row_item_with_width<V: 'static>(
         .w_full()
         .px(px(palette.scaled_px(10.0)))
         .py(px(palette.scaled_px(8.0)))
+        .border_1()
+        .border_color(gpui::transparent_black())
         .bg(row_bg)
         .hover(move |s| if is_selected { s } else { s.bg(hover_bg) })
+        .drag_over::<TabDragPayload>(move |s, _, _, _| {
+            s.bg(classic_drop_bg).border_color(classic_drop_border)
+        })
+        .on_drop(cx.listener(move |this, payload: &TabDragPayload, _w, cx| {
+            on_drop_tab(this, payload.clone(), cx);
+        }))
         .flex()
         .items_center()
         .gap(px(palette.scaled_px(12.0)))
@@ -1943,6 +2024,34 @@ pub fn render_dialog_row_item_with_width<V: 'static>(
         .items_center()
         .gap(px(palette.scaled_px(5.0)))
         .flex_shrink_0();
+    if meta.floating_window_count > 0 {
+        let f_bg = if use_inverted_sel {
+            TdesktopThemePalette::rgba_with_alpha(palette.active_button_fg, 0.24)
+        } else {
+            TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.16)
+        };
+        let f_fg = if use_inverted_sel {
+            rgb(palette.active_button_fg)
+        } else {
+            rgb(palette.accent)
+        };
+        right_badges = right_badges.child(
+            div()
+                .id(("dialog-row-floating-count", item.id))
+                .px(px(palette.scaled_px(5.0)))
+                .py(px(palette.scaled_px(1.5)))
+                .rounded_full()
+                .bg(f_bg)
+                .text_size(px(palette.scaled_px(9.5)))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(f_fg)
+                .child(format!(
+                    "{} {}",
+                    tr_str(lang_id, "浮窗", "Float"),
+                    meta.floating_window_count
+                )),
+        );
+    }
     if let Some(ref open_uri) = meta.miniapp_open_uri {
         let uri_owned = open_uri.clone();
         let pill_bg = if use_inverted_sel {

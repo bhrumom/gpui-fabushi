@@ -8,7 +8,7 @@ use gpui_telegram_proto::miniapp_contracts::{
 };
 
 use crate::components::bots::bot_attach_web_view::{
-    BotAttachWebView, BotWebViewInputTarget, BotWebViewPendingAction,
+    BotAttachWebView, BotWebViewInputTarget, BotWebViewPendingAction, MiniAppPresentationMode,
 };
 use crate::i18n::tr_str;
 use crate::views::app_shell::shell_actions::resolve_active_target_chat_id;
@@ -195,25 +195,21 @@ fn spawn_cloud_storage_op(
 }
 
 impl AppShell {
-    /// Lazily initializes or updates the attached Mini-App WebView overlay entity.
-    pub fn ensure_miniapp_overlay(&mut self, cx: &mut Context<Self>) -> Entity<BotAttachWebView> {
-        self.occlude_browser_for_overlay(cx);
+    /// Creates a new observed Mini-App `BotAttachWebView` entity for right-sidebar tabs or floating windows.
+    pub fn spawn_miniapp_webview_entity(
+        &mut self,
+        presentation: MiniAppPresentationMode,
+        cx: &mut Context<Self>,
+    ) -> Entity<BotAttachWebView> {
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id().to_string();
         let scope_slug = self.active_account_scope_slug();
-        if let Some(ref existing) = self.miniapps.miniapp_overlay {
-            existing.update(cx, |w, _| {
-                w.set_palette(pal);
-                w.set_language(lang);
-                w.set_account_scope_slug(scope_slug);
-            });
-            return existing.clone();
-        }
         let ent = cx.new(|_| {
             let mut w = BotAttachWebView::new();
             w.set_palette(pal);
             w.set_language(lang);
             w.set_account_scope_slug(scope_slug);
+            w.presentation_mode = presentation;
             w
         });
         let mut prev_miniapp_input: Option<BotWebViewInputTarget> = None;
@@ -242,6 +238,79 @@ impl AppShell {
             },
         )
         .detach();
+        ent
+    }
+
+    /// Closes and removes a specific Mini-App entity whether hosted in the right sidebar,
+    /// a chat-bound floating window, or legacy modal overlay.
+    pub fn close_miniapp_entity(
+        &mut self,
+        overlay: &Entity<BotAttachWebView>,
+        cx: &mut Context<Self>,
+    ) {
+        let target_eid = overlay.entity_id();
+        if let Some(inst_id) = self
+            .bot_fusion
+            .side_panel
+            .miniapp_tabs
+            .iter()
+            .find(|t| t.webview.entity_id() == target_eid)
+            .map(|t| t.instance_id.clone())
+        {
+            self.close_side_panel_miniapp_tab(inst_id, cx);
+            return;
+        }
+        if let Some(win_id) = self
+            .floating_tabs
+            .windows
+            .iter()
+            .find(|fw| {
+                matches!(
+                    &fw.content,
+                    crate::views::app_shell::shell_floating_tabs::FloatingTabContent::MiniApp(t)
+                        if t.webview.entity_id() == target_eid
+                )
+            })
+            .map(|fw| fw.id.clone())
+        {
+            self.close_floating_window(&win_id, cx);
+            return;
+        }
+        self.miniapps.bump_launch_generation();
+        self.miniapps.is_miniapp_minimized = false;
+        self.miniapps.floating_pip_status = None;
+        if self
+            .miniapps
+            .miniapp_overlay
+            .as_ref()
+            .is_some_and(|ov| ov.entity_id() == target_eid)
+        {
+            if let Some(ov) = self.miniapps.miniapp_overlay.take() {
+                ov.update(cx, |w, _| w.close());
+            }
+        } else {
+            overlay.update(cx, |w, _| w.close());
+        }
+        self.miniapps.miniapp_overlay = self.all_miniapp_entities().into_iter().next();
+        self.clear_ime_if_miniapp_unoccluded(cx);
+        cx.notify();
+    }
+
+    /// Lazily initializes or updates the attached Mini-App WebView overlay entity.
+    pub fn ensure_miniapp_overlay(&mut self, cx: &mut Context<Self>) -> Entity<BotAttachWebView> {
+        self.occlude_browser_for_overlay(cx);
+        let pal = self.theme_state.palette;
+        let lang = self.active_lang_id().to_string();
+        let scope_slug = self.active_account_scope_slug();
+        if let Some(ref existing) = self.miniapps.miniapp_overlay {
+            existing.update(cx, |w, _| {
+                w.set_palette(pal);
+                w.set_language(lang);
+                w.set_account_scope_slug(scope_slug);
+            });
+            return existing.clone();
+        }
+        let ent = self.spawn_miniapp_webview_entity(MiniAppPresentationMode::ModalSheet, cx);
         self.miniapps.miniapp_overlay = Some(ent.clone());
         ent
     }
@@ -776,24 +845,49 @@ impl AppShell {
         for act in actions {
             match act {
                 BotWebViewPendingAction::Close => {
-                    self.miniapps.bump_launch_generation();
-                    self.miniapps.is_miniapp_minimized = false;
-                    self.miniapps.floating_pip_status = None;
-                    if let Some(ov) = self.miniapps.miniapp_overlay.take() {
-                        ov.update(cx, |w, _| w.close());
-                    }
-                    self.clear_ime_if_miniapp_unoccluded(cx);
-                    cx.notify();
+                    self.close_miniapp_entity(overlay, cx);
                 }
                 BotWebViewPendingAction::Minimize => {
-                    self.miniapps.is_miniapp_minimized = true;
-                    overlay.update(cx, |w, wcx| {
-                        w.minimize();
-                        w.focused_input = None;
-                        wcx.notify();
-                    });
-                    self.clear_ime_if_miniapp_unoccluded(cx);
-                    cx.notify();
+                    let mode = overlay.read(cx).presentation_mode;
+                    match mode {
+                        MiniAppPresentationMode::FloatingWindow => {
+                            let target_eid = overlay.entity_id();
+                            if let Some(win_id) = self
+                                .floating_tabs
+                                .windows
+                                .iter()
+                                .find(|fw| {
+                                    matches!(
+                                        &fw.content,
+                                        crate::views::app_shell::shell_floating_tabs::FloatingTabContent::MiniApp(t)
+                                            if t.webview.entity_id() == target_eid
+                                    )
+                                })
+                                .map(|fw| fw.id.clone())
+                            {
+                                self.floating_tabs.toggle_collapsed(&win_id);
+                                self.hide_floating_window_native_view(&win_id, cx);
+                            }
+                            cx.notify();
+                        }
+                        MiniAppPresentationMode::SidePanel => {
+                            overlay.update(cx, |w, wcx| {
+                                w.focused_input = None;
+                                wcx.notify();
+                            });
+                            cx.notify();
+                        }
+                        MiniAppPresentationMode::ModalSheet => {
+                            self.miniapps.is_miniapp_minimized = true;
+                            overlay.update(cx, |w, wcx| {
+                                w.minimize();
+                                w.focused_input = None;
+                                wcx.notify();
+                            });
+                            self.clear_ime_if_miniapp_unoccluded(cx);
+                            cx.notify();
+                        }
+                    }
                 }
                 BotWebViewPendingAction::Reload {
                     bot_username,
@@ -1000,9 +1094,15 @@ impl AppShell {
                     .detach();
                 }
                 BotWebViewPendingAction::OpenBotProfile(bot_un) => {
-                    self.miniapps.is_miniapp_minimized = true;
+                    let is_modal_sheet =
+                        overlay.read(cx).presentation_mode == MiniAppPresentationMode::ModalSheet;
+                    if is_modal_sheet {
+                        self.miniapps.is_miniapp_minimized = true;
+                    }
                     overlay.update(cx, |w, wcx| {
-                        w.minimize();
+                        if is_modal_sheet {
+                            w.minimize();
+                        }
                         w.focused_input = None;
                         wcx.notify();
                     });
@@ -1014,9 +1114,15 @@ impl AppShell {
                 BotWebViewPendingAction::OpenMiniAppTos => {
                     self.occlude_browser_for_overlay(cx);
                     self.prepare_for_lower_z_overlay_open(cx);
-                    self.miniapps.is_miniapp_minimized = true;
+                    let is_modal_sheet =
+                        overlay.read(cx).presentation_mode == MiniAppPresentationMode::ModalSheet;
+                    if is_modal_sheet {
+                        self.miniapps.is_miniapp_minimized = true;
+                    }
                     overlay.update(cx, |w, wcx| {
-                        w.minimize();
+                        if is_modal_sheet {
+                            w.minimize();
+                        }
                         w.focused_input = None;
                         wcx.notify();
                     });
@@ -1056,9 +1162,15 @@ impl AppShell {
                             .trim_start_matches('@')
                             .to_string();
                         if !clean.is_empty() {
-                            self.miniapps.is_miniapp_minimized = true;
+                            let is_modal_sheet = overlay.read(cx).presentation_mode
+                                == MiniAppPresentationMode::ModalSheet;
+                            if is_modal_sheet {
+                                self.miniapps.is_miniapp_minimized = true;
+                            }
                             overlay.update(cx, |w, wcx| {
-                                w.minimize();
+                                if is_modal_sheet {
+                                    w.minimize();
+                                }
                                 w.focused_input = None;
                                 wcx.notify();
                             });
@@ -1073,9 +1185,15 @@ impl AppShell {
                     companion_chat_id,
                     bot_username,
                 } => {
-                    self.miniapps.is_miniapp_minimized = true;
+                    let is_modal_sheet =
+                        overlay.read(cx).presentation_mode == MiniAppPresentationMode::ModalSheet;
+                    if is_modal_sheet {
+                        self.miniapps.is_miniapp_minimized = true;
+                    }
                     overlay.update(cx, |w, wcx| {
-                        w.minimize();
+                        if is_modal_sheet {
+                            w.minimize();
+                        }
                         w.focused_input = None;
                         wcx.notify();
                     });
@@ -1126,13 +1244,7 @@ impl AppShell {
                     bot_username,
                     short_name,
                 } => {
-                    self.miniapps.bump_launch_generation();
-                    self.miniapps.is_miniapp_minimized = false;
-                    self.miniapps.floating_pip_status = None;
-                    if let Some(ov) = self.miniapps.miniapp_overlay.take() {
-                        ov.update(cx, |w, _| w.close());
-                    }
-                    self.clear_ime_if_miniapp_unoccluded(cx);
+                    self.close_miniapp_entity(overlay, cx);
                     let Some(fence) = fence.clone() else {
                         continue;
                     };
@@ -1224,13 +1336,9 @@ impl AppShell {
                                         w_cx.notify();
                                     });
                                     if close_after {
-                                        shell.miniapps.bump_launch_generation();
-                                        shell.miniapps.is_miniapp_minimized = false;
-                                        shell.miniapps.floating_pip_status = None;
-                                        if let Some(ov) = shell.miniapps.miniapp_overlay.take() {
-                                            ov.update(cx, |w, _| w.close());
+                                        if let Some(ov_ent) = ov_weak.upgrade() {
+                                            shell.close_miniapp_entity(&ov_ent, cx);
                                         }
-                                        shell.clear_ime_if_miniapp_unoccluded(cx);
                                     }
                                     if let Some(ref toast) = toast_opt {
                                         if let Some(cid) = source_cid {
@@ -1439,6 +1547,27 @@ impl AppShell {
                     });
                     self.reconcile_chat_scoped_toasts(cx);
                     cx.notify();
+                }
+                BotWebViewPendingAction::FloatInActiveChat => {
+                    self.float_side_panel_miniapp_entity_in_active_chat(overlay, cx);
+                }
+                BotWebViewPendingAction::DockToSidePanel => {
+                    let target_eid = overlay.entity_id();
+                    if let Some(win_id) = self
+                        .floating_tabs
+                        .windows
+                        .iter()
+                        .find(|fw| {
+                            matches!(
+                                &fw.content,
+                                crate::views::app_shell::shell_floating_tabs::FloatingTabContent::MiniApp(t)
+                                    if t.webview.entity_id() == target_eid
+                            )
+                        })
+                        .map(|fw| fw.id.clone())
+                    {
+                        self.dock_floating_window_to_side_panel(&win_id, cx);
+                    }
                 }
                 BotWebViewPendingAction::WebMcpResponseReady(resp) => {
                     self.client.send_webmcp_result(resp);

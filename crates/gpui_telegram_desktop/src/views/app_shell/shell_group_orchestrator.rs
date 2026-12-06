@@ -1889,11 +1889,51 @@ impl AppShell {
 
         let runtime = self.client.runtime().clone();
         let client = self.client.clone();
+        let floating_tabs_base = self.collect_chat_floating_tabs_context(chat_id, cx);
+        let floating_live_backends = self.collect_chat_floating_tab_live_backends(chat_id, cx);
 
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             if !fence.preflight_ui(&weak, app).await {
                 return;
             }
+            let floating_tabs_fenced: Option<String> = if floating_tabs_base.is_some()
+                || !floating_live_backends.is_empty()
+            {
+                let mut combined = floating_tabs_base.unwrap_or_default();
+                if !floating_live_backends.is_empty() {
+                    let live_parts = runtime
+                        .spawn(async move {
+                            let mut parts = Vec::new();
+                            for (win_id, title, backend) in floating_live_backends {
+                                if let Some(snap) =
+                                    crate::views::app_shell::shell_floating_tabs::capture_live_backend_text_snapshot(
+                                        backend,
+                                    )
+                                    .await
+                                {
+                                    parts.push(format!(
+                                        "### Live Snapshot ({title}, window_id={win_id})\n{snap}"
+                                    ));
+                                }
+                            }
+                            parts
+                        })
+                        .await
+                        .unwrap_or_default();
+                    if !live_parts.is_empty() {
+                        if !combined.is_empty() {
+                            combined.push_str("\n\n");
+                        }
+                        combined.push_str(&live_parts.join("\n\n"));
+                    }
+                }
+                crate::views::app_shell::shell_floating_tabs::fence_chat_floating_tabs_context(
+                    chat_id,
+                    &combined,
+                )
+            } else {
+                None
+            };
 
             // 1. Ensure authoritative group member roster is hydrated (handles cold cache!).
             let member_items: Vec<ChatMemberItem> = if let Some(items) = cached_members {
@@ -2296,6 +2336,7 @@ impl AppShell {
                     let cfg_c = effective_config.clone();
                     let gname_c = group_name.clone();
                     let transcript_c = wave_transcript.clone();
+                    let floating_tabs_c = floating_tabs_fenced.clone();
 
                     let join_handle = runtime.spawn(async move {
                         let Ok(_permit) = sem.acquire_owned().await else {
@@ -2390,7 +2431,7 @@ impl AppShell {
                             &bot_prompt,
                             remaining_hops,
                         );
-                        let (system_prompt, profile_delta) = host_c
+                        let (mut system_prompt, profile_delta) = host_c
                             .build_turn_system_prompt_with_group_context(
                                 bot.bot_user_id,
                                 chat_id as i64,
@@ -2399,6 +2440,12 @@ impl AppShell {
                                 &[],
                                 Some(&gctx),
                             );
+                        if let Some(ref fenced_tabs) = floating_tabs_c {
+                            if !system_prompt.trim().is_empty() {
+                                system_prompt.push_str("\n\n");
+                            }
+                            system_prompt.push_str(fenced_tabs);
+                        }
                         let effective_prompt = match profile_delta {
                             Some(prefix) => format!("{prefix}\n\n{bot_prompt}"),
                             None => bot_prompt.clone(),

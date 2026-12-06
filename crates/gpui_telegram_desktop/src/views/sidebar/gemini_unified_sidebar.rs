@@ -6,6 +6,7 @@ use gpui::*;
 use crate::components::bloub_avatar::set_live_avatar_group_hover;
 use crate::i18n::tr_str;
 use crate::theme::{tg_icon, tg_icon_rgba, IconName, TdesktopThemePalette};
+use crate::views::app_shell::shell_floating_tabs::TabDragPayload;
 use crate::views::chat_sidebar::{
     DialogItemModel, COLLAPSED_WIDTH, OPENBOT_SIDEBAR_COMPACT_WIDTH,
 };
@@ -259,6 +260,33 @@ pub fn render_openbot_compact_sidebar<V: 'static>(
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, UnifiedSidebarAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
+    render_openbot_compact_sidebar_with_drop(
+        dialogs,
+        is_loading_dialogs,
+        active_chat_id,
+        hovered_dialog_id,
+        external_topbar_hosted,
+        palette,
+        lang_id,
+        cx,
+        on_action,
+        |_, _, _, _| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_openbot_compact_sidebar_with_drop<V: 'static>(
+    dialogs: &[(&DialogItemModel, SidebarDialogMeta)],
+    is_loading_dialogs: bool,
+    active_chat_id: Option<u64>,
+    hovered_dialog_id: Option<u64>,
+    external_topbar_hosted: bool,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, UnifiedSidebarAction, &mut Context<V>) + Clone + 'static,
+    on_drop_tab: impl Fn(&mut V, u64, TabDragPayload, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
     let search_layout = crate::views::sidebar::openbot_sidebar_chrome::compute_openbot_sidebar_search_row_layout(
         true,
         false,
@@ -398,6 +426,12 @@ pub fn render_openbot_compact_sidebar<V: 'static>(
                     let is_hovered = hovered_dialog_id == Some(dialog_id);
                     let on_d_hover = on_action.clone();
                     let on_d_click = on_action.clone();
+                    let on_d_drop = on_drop_tab.clone();
+                    let floating_count = meta.floating_window_count;
+                    let drop_bg = TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.18);
+                    let drop_border = rgb(palette.accent);
+                    let float_badge_bg =
+                        TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.90);
                     let tile_surface_hex = if is_active {
                         if is_dark { 0x212121 } else { 0xE8E8EB }
                     } else if is_dark {
@@ -432,6 +466,8 @@ pub fn render_openbot_compact_sidebar<V: 'static>(
                         .h(px(compact_grid.tile_h_px))
                         .p(px(6.0))
                         .rounded(px(8.0))
+                        .border_1()
+                        .border_color(gpui::transparent_black())
                         .flex_shrink_0()
                         .cursor_pointer()
                         .flex()
@@ -439,6 +475,12 @@ pub fn render_openbot_compact_sidebar<V: 'static>(
                         .justify_center()
                         .when(is_active, |el| el.bg(active_bg))
                         .when(!is_active && is_hovered, |el| el.bg(hover_bg))
+                        .drag_over::<TabDragPayload>(move |s, _, _, _| {
+                            s.bg(drop_bg).border_color(drop_border)
+                        })
+                        .on_drop(cx.listener(move |this, payload: &TabDragPayload, _w, cx| {
+                            on_d_drop(this, dialog_id, payload.clone(), cx);
+                        }))
                         .on_hover(cx.listener(move |this, hovered, _w, cx| {
                             set_live_avatar_group_hover(&hover_key, *hovered);
                             let next = if *hovered { Some(dialog_id) } else { None };
@@ -451,6 +493,26 @@ pub fn render_openbot_compact_sidebar<V: 'static>(
                             }),
                         )
                         .child(avatar)
+                        .when(floating_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .top(px(2.0))
+                                    .right(px(2.0))
+                                    .h(px(15.0))
+                                    .min_w(px(15.0))
+                                    .px(px(3.5))
+                                    .rounded_full()
+                                    .bg(float_badge_bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child(format!("{floating_count}")),
+                            )
+                        })
                         .when(is_hovered, |el| {
                             el.child(render_floating_pill_tooltip_at(
                                 &dialog.peer_name,
@@ -479,9 +541,40 @@ pub fn render_collapsed_gemini_sidebar<V: 'static>(
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, UnifiedSidebarAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
+    render_collapsed_gemini_sidebar_with_drop(
+        nav,
+        dialogs,
+        is_loading_dialogs,
+        active_chat_id,
+        hovered_item,
+        hovered_dialog_id,
+        has_leading_app_sidebar,
+        palette,
+        lang_id,
+        cx,
+        on_action,
+        |_, _, _, _| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_collapsed_gemini_sidebar_with_drop<V: 'static>(
+    nav: &UnifiedNavSnapshot,
+    dialogs: &[(&DialogItemModel, SidebarDialogMeta)],
+    is_loading_dialogs: bool,
+    active_chat_id: Option<u64>,
+    hovered_item: Option<&'static str>,
+    hovered_dialog_id: Option<u64>,
+    has_leading_app_sidebar: bool,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_action: impl Fn(&mut V, UnifiedSidebarAction, &mut Context<V>) + Clone + 'static,
+    on_drop_tab: impl Fn(&mut V, u64, TabDragPayload, &mut Context<V>) + Clone + 'static,
+) -> AnyElement {
     let is_apple = palette.is_apple_style();
     if is_apple && has_leading_app_sidebar {
-        return render_openbot_compact_sidebar(
+        return render_openbot_compact_sidebar_with_drop(
             dialogs,
             is_loading_dialogs,
             active_chat_id,
@@ -491,6 +584,7 @@ pub fn render_collapsed_gemini_sidebar<V: 'static>(
             lang_id,
             cx,
             on_action,
+            on_drop_tab,
         );
     }
     let toggle_hovered = hovered_item == Some("toggle");
@@ -807,6 +901,12 @@ pub fn render_collapsed_gemini_sidebar<V: 'static>(
                         )
                     });
 
+                    let on_d_drop = on_drop_tab.clone();
+                    let floating_count = meta.floating_window_count;
+                    let drop_bg = TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.22);
+                    let float_badge_bg =
+                        TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.90);
+
                     div()
                         .id(("rail-dialog-btn", dialog_id as usize))
                         .relative()
@@ -820,6 +920,12 @@ pub fn render_collapsed_gemini_sidebar<V: 'static>(
                         .justify_center()
                         .when(is_active, |el| el.border_2().border_color(active_ring))
                         .when(!is_active && is_hovered, |el| el.bg(hover_bg))
+                        .drag_over::<TabDragPayload>(move |s, _, _, _| {
+                            s.bg(drop_bg).border_2().border_color(active_ring)
+                        })
+                        .on_drop(cx.listener(move |this, payload: &TabDragPayload, _w, cx| {
+                            on_d_drop(this, dialog_id, payload.clone(), cx);
+                        }))
                         .on_hover(cx.listener(move |this, hovered, _w, cx| {
                             let next = if *hovered { Some(dialog_id) } else { None };
                             on_d_hover(this, UnifiedSidebarAction::SetHoverDialog(next), cx);
@@ -831,6 +937,26 @@ pub fn render_collapsed_gemini_sidebar<V: 'static>(
                             }),
                         )
                         .child(avatar)
+                        .when(floating_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(-2.0))
+                                    .left(px(-2.0))
+                                    .h(px(14.0))
+                                    .min_w(px(14.0))
+                                    .px(px(3.0))
+                                    .rounded_full()
+                                    .bg(float_badge_bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(8.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child(format!("{floating_count}")),
+                            )
+                        })
                         .when(is_hovered, |el| {
                             el.child(render_floating_pill_tooltip(&dialog.peer_name, palette))
                         })

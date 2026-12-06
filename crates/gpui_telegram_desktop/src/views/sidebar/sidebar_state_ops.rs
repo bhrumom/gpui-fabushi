@@ -1523,6 +1523,11 @@ impl ChatSidebar {
             topics,
             folder_tags,
             miniapp_open_uri: self.bot_main_app_uris.get(&item.id).cloned(),
+            floating_window_count: self
+                .floating_window_counts_by_chat
+                .get(&item.id)
+                .copied()
+                .unwrap_or(0),
         }
     }
 

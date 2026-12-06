@@ -8,6 +8,7 @@ use crate::components::bloub_avatar::{
 };
 use crate::i18n::tr_str;
 use crate::theme::{tg_icon, tg_icon_rgba, IconName, TdesktopThemePalette};
+use crate::views::app_shell::shell_floating_tabs::TabDragPayload;
 use crate::views::chat_sidebar::{
     AddContactKind, DialogItemModel, SEARCH_HEADER_HEIGHT, SEARCH_HEIGHT, SEARCH_RADIUS,
 };
@@ -467,6 +468,31 @@ pub fn render_pinned_chats_grid_localized<V: 'static>(
     on_select: impl Fn(&mut V, u64, &mut Context<V>) + Clone + 'static,
     on_context: impl Fn(&mut V, u64, Point<Pixels>, &mut Context<V>) + Clone + 'static,
 ) -> Option<AnyElement> {
+    render_pinned_chats_grid_localized_with_drop(
+        pinned_dialogs,
+        active_id,
+        palette,
+        lang_id,
+        cx,
+        on_select,
+        on_context,
+        |_, _, _, _| {},
+    )
+}
+
+/// Drop-aware variant of [`render_pinned_chats_grid_localized`] that accepts dragged tabs/floating
+/// windows directly onto any pinned contact or bot tile.
+#[allow(clippy::too_many_arguments)]
+pub fn render_pinned_chats_grid_localized_with_drop<V: 'static>(
+    pinned_dialogs: &[(DialogItemModel, SidebarDialogMeta)],
+    active_id: Option<u64>,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    cx: &mut Context<V>,
+    on_select: impl Fn(&mut V, u64, &mut Context<V>) + Clone + 'static,
+    on_context: impl Fn(&mut V, u64, Point<Pixels>, &mut Context<V>) + Clone + 'static,
+    on_drop_tab: impl Fn(&mut V, u64, TabDragPayload, &mut Context<V>) + Clone + 'static,
+) -> Option<AnyElement> {
     let grid = compute_openbot_pinned_grid_layout(pinned_dialogs.len(), false, palette);
     if !grid.visible {
         return None;
@@ -478,6 +504,9 @@ pub fn render_pinned_chats_grid_localized<V: 'static>(
     let hover_bg = ob.hover();
     let active_bg = if is_dark { ob.bg_surface() } else { rgb(0xE8E8EB) };
     let text_pri = ob.text_primary();
+    let drop_ring_bg = TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.16);
+    let drop_ring_border = rgb(palette.accent);
+    let float_badge_bg = TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.90);
 
     let tiles: Vec<AnyElement> = shown
         .iter()
@@ -486,6 +515,8 @@ pub fn render_pinned_chats_grid_localized<V: 'static>(
             let is_selected = active_id == Some(did);
             let sel_cb = on_select.clone();
             let ctx_cb = on_context.clone();
+            let drop_cb = on_drop_tab.clone();
+            let floating_count = meta.floating_window_count;
             let tile_surface_hex = if is_selected {
                 if is_dark { 0x212121 } else { 0xE8E8EB }
             } else if is_dark {
@@ -516,6 +547,7 @@ pub fn render_pinned_chats_grid_localized<V: 'static>(
 
             div()
                 .id(("sidebar-pinned-tile", did))
+                .relative()
                 .cursor_pointer()
                 .w(px(grid.tile_w_px))
                 .h(px(grid.tile_h_px))
@@ -523,8 +555,16 @@ pub fn render_pinned_chats_grid_localized<V: 'static>(
                 .px(px(2.0))
                 .py(px(4.0))
                 .rounded(px(8.0))
+                .border_1()
+                .border_color(gpui::transparent_black())
                 .when(is_selected, |el| el.bg(active_bg))
                 .hover(move |s| if is_selected { s } else { s.bg(hover_bg) })
+                .drag_over::<TabDragPayload>(move |s, _, _, _| {
+                    s.bg(drop_ring_bg).border_color(drop_ring_border)
+                })
+                .on_drop(cx.listener(move |this, payload: &TabDragPayload, _w, cx| {
+                    drop_cb(this, did, payload.clone(), cx);
+                }))
                 .on_hover(cx.listener(move |_this, hovered: &bool, _w, cx| {
                     if set_live_avatar_group_hover(&hover_key, *hovered) {
                         cx.notify();
@@ -548,6 +588,26 @@ pub fn render_pinned_chats_grid_localized<V: 'static>(
                     }),
                 )
                 .child(avatar)
+                .when(floating_count > 0, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(3.0))
+                            .right(px(3.0))
+                            .h(px(15.0))
+                            .min_w(px(15.0))
+                            .px(px(3.5))
+                            .rounded_full()
+                            .bg(float_badge_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child(format!("{floating_count}")),
+                    )
+                })
                 .child(
                     div()
                         .w_full()

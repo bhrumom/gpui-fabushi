@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.9.0",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.9.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "推出本地自主「动态」个性化内容引擎（`fabushi_harness::feed`，SQLite Schema v4）：内置零轮询本地早晚自适应定时调度（与工作流引擎共享统一 `FabushiScheduler`）、编辑「动态指令（Brief）」实质改动后自动生成新条目置顶、支持按需即刻生成，以及近 72 小时实用度智能排序（未读/可执行/临近截止加权、过期下沉、支持手动调序）与 72 小时前按时间倒序归档。",
+            "引入蒸馏「口味画像（Taste Profile）」与严格链接溯源：仅从主对话（严格隔离支线对话与群聊）、点赞/删除反馈及动态讨论中提炼兴趣摘要，生成器绝不直读原始聊天记录；外部网络与 MCP 线索经随机 Nonce 围栏隔离且所有输出链接经公网 URL 安全校验与真实来源核对，未配置真实大模型时诚实报错绝不伪造内容。",
+            "新增消息页右侧栏可停靠「动态」标签页与全链路 AI 工具接入：支持左上角 `[| ]` 按钮在独立动态页与消息分屏侧栏间一键切换，消息顶栏、右侧栏顶条、`+` 菜单、新标签页与搜索框均可直接打开动态，点击「讨论」或「立即开始」直达主 AI 助手会话；同步开放 8 个 `fabushi_feed_*` Agent 原生工具与 11 个 `/api/v1/fabushi/feed/*` 用户隔离服务端接口。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "重构「动态 / 社区」独立视图为极简居中单栏阅读流：移除内部左右导航栏干扰，提供可折叠 Brief 与控制抽屉、蓝色内联可信链接、单图/双图圆角预览卡片、点赞/编辑/调序/已读/「为什么看这个」/删除等完整交互，并保留一键进入原社区广场与 Bot 工作室的入口。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched the local autonomous Personal Editorial Feed engine (`fabushi_harness::feed`, SQLite schema v4): zero-polling adaptive morning/evening local scheduler sharing the unified `FabushiScheduler` with workflows, automatic top-stacked post generation on real Brief edits, on-demand generation, 72-hour usefulness ranking (unread/actionable/approaching-deadline boosts, expired-deadline sink, manual reorder) with reverse-chronological archive beyond 72 hours.",
+            "Added distilled Taste Profile and strict source-link grounding: distills preferences strictly from main-chat turns (excluding side chats and group rooms), post likes/deletes, and post discussions so the generator never reads raw chat logs; wraps external web/MCP context in random-nonce fences, validates every emitted link against public-URL policy and gathered sources, and fails closed honestly when no real LLM provider is configured.",
+            "Added dockable `Feed` (`动态`) tab inside the Messages right sidebar plus full agent/server parity: one-click top-left `[| ]` toggle between standalone Feed and Messages split view, direct `Feed` entry points in the Messages top bar, right-sidebar header, `+` menu, New Tab launcher, and omnibox, one-click `Discuss` / `Start now` handoff into the primary AI assistant chat, 8 native `fabushi_feed_*` agent tools, and 11 `AuthBearer`-protected `/api/v1/fabushi/feed/*` endpoints."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Redesigned the standalone Community (`Feed` / `动态`) view into a minimalist centered single-column editorial reader removing internal left-nav and right-rail clutter, complete with collapsible Brief & Controls panel, inline clickable grounded links, 1-up/2-up rounded preview cards, full post CRUD/reorder/why-shown controls, and a subtle switcher to the legacy Community hub and Bot Studio."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.8.2",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.8.2",

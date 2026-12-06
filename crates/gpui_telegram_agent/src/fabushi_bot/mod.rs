@@ -375,6 +375,7 @@ pub struct FabushiBotHost {
     shared_mcp_registry: RwLock<Option<Arc<RwLock<McpRegistry>>>>,
     workflow_service: RwLock<Option<Arc<fabushi_harness::FabushiWorkflowService>>>,
     workflow_scheduler_started: std::sync::atomic::AtomicBool,
+    feed_service: RwLock<Option<Arc<fabushi_harness::feed::FabushiFeedService>>>,
     instances: RwLock<HashMap<i64, Arc<FabushiBotInstance>>>,
     agent_id_index: RwLock<HashMap<String, i64>>,
     username_index: RwLock<HashMap<String, i64>>,
@@ -429,6 +430,7 @@ impl FabushiBotHost {
             shared_mcp_registry: RwLock::new(None),
             workflow_service: RwLock::new(None),
             workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
+            feed_service: RwLock::new(None),
             instances: RwLock::new(HashMap::new()),
             agent_id_index: RwLock::new(HashMap::new()),
             username_index: RwLock::new(HashMap::new()),
@@ -476,6 +478,7 @@ impl FabushiBotHost {
             shared_mcp_registry: RwLock::new(None),
             workflow_service: RwLock::new(None),
             workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
+            feed_service: RwLock::new(None),
             instances: RwLock::new(HashMap::new()),
             agent_id_index: RwLock::new(HashMap::new()),
             username_index: RwLock::new(HashMap::new()),
@@ -512,6 +515,7 @@ impl FabushiBotHost {
             shared_mcp_registry: RwLock::new(None),
             workflow_service: RwLock::new(None),
             workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
+            feed_service: RwLock::new(None),
             instances: RwLock::new(HashMap::new()),
             agent_id_index: RwLock::new(HashMap::new()),
             username_index: RwLock::new(HashMap::new()),
@@ -975,6 +979,56 @@ impl FabushiBotHost {
         }
     }
 
+    /// Attaches the local autonomous [`fabushi_harness::feed::FabushiFeedService`] to the core
+    /// engine and every provisioned bot engine so all bots can invoke `fabushi_feed_*` tools.
+    pub fn attach_feed_service(&self, service: Arc<fabushi_harness::feed::FabushiFeedService>) {
+        if let Ok(mut guard) = self.feed_service.write() {
+            *guard = Some(Arc::clone(&service));
+        }
+        self.core_engine.set_feed_service(Arc::clone(&service));
+        if let Ok(instances) = self.instances.read() {
+            for inst in instances.values() {
+                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
+                    inst.hermes.set_feed_service(Arc::clone(&service));
+                }
+            }
+        }
+    }
+
+    pub fn feed_service(&self) -> Option<Arc<fabushi_harness::feed::FabushiFeedService>> {
+        self.feed_service.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Constructs a real [`fabushi_harness::feed::FeedGenerationDriver`] backed by the specified
+    /// bot's [`HermesEngine`] (or the official core engine when `bot_user_id` is `None`),
+    /// optionally scoped to `user_id`'s isolated `ProviderRouter`.
+    pub fn build_feed_driver(
+        &self,
+        bot_user_id: Option<i64>,
+        user_id: Option<String>,
+    ) -> Arc<dyn fabushi_harness::feed::FeedGenerationDriver> {
+        let engine = self.engine_for_bot(bot_user_id);
+        let mut driver = crate::feed_tools::FabushiFeedDriverImpl::new(engine);
+        if let Some(uid) = user_id {
+            driver = driver.with_user_id(uid);
+        }
+        driver.into_arc()
+    }
+
+    /// Convenience helper attaching `service` to this host and registering a real
+    /// [`crate::feed_tools::FabushiFeedDriverImpl`] on `service` in one call.
+    pub fn attach_feed_service_with_driver(
+        &self,
+        service: Arc<fabushi_harness::feed::FabushiFeedService>,
+        bot_user_id: Option<i64>,
+        user_id: Option<String>,
+    ) -> Arc<dyn fabushi_harness::feed::FeedGenerationDriver> {
+        let driver = self.build_feed_driver(bot_user_id, user_id);
+        service.set_driver(Arc::clone(&driver));
+        self.attach_feed_service(service);
+        driver
+    }
+
     pub fn sync_all_providers(&self) {
         let upstream = self.core_engine.providers();
         if let Ok(instances) = self.instances.read() {
@@ -1205,6 +1259,11 @@ impl FabushiBotHost {
             "x.com",
             "发布",
             "登录",
+            "动态",
+            "信息流",
+            "口味",
+            "brief",
+            "feed",
         ]
         .iter()
         .any(|kw| lower.contains(kw) || trimmed.contains(kw));
@@ -1722,6 +1781,11 @@ impl FabushiBotHost {
                 engine.set_shared_mcp_registry(self.core_engine.effective_mcp_registry());
             }
             engine.set_workflow_service(self.workflow_service());
+            if let Some(feed) = self.feed_service.read().ok().and_then(|g| g.clone()) {
+                engine.set_feed_service(feed);
+            } else if let Some(feed) = self.core_engine.feed_service() {
+                engine.set_feed_service(feed);
+            }
             let runner = Arc::new(
                 AcpRunner::new(&runner_default_model).with_hermes_engine(Arc::clone(&engine)),
             );

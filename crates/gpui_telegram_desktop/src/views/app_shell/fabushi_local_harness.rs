@@ -15,6 +15,9 @@ use fabushi_harness::brand::{
     BRAND_NAME, BRAND_SLUG, BrandConfigPaths, BrandEnvResolver, KeyringServicePolicy,
     ResolvedEnvVar, ResolvedPath,
 };
+use fabushi_harness::feed::FabushiFeedService;
+use fabushi_harness::memory::{FabushiMemoryService, L1MemoryLimits};
+use fabushi_harness::scheduler::FabushiScheduler;
 use fabushi_harness::security::approval::ApprovalLedger;
 use fabushi_harness::storage::{CrashRecoveryReport, FabushiStateDb, StorageError};
 use fabushi_harness::workflows::{
@@ -148,9 +151,9 @@ impl WorkflowEventSink for DynamicDesktopWorkflowEventSink {
 /// Single local desktop runtime anchor owned by [`crate::views::shell::AppShell`].
 ///
 /// All local desktop subsystems (`shell_bot_browser`, `shell_bot_fusion`, `shell_orca`,
-/// `shell_coding_host`) coordinate storage roots, brand config/env lookups, durable state,
-/// unified workflow scheduling/execution, and approval policy through this handle instead of
-/// constructing parallel roots independently.
+/// `shell_coding_host`, `shell_community`) coordinate storage roots, brand config/env lookups,
+/// durable state, 3-tier memory, unified workflow scheduling/execution, autonomous personal feed,
+/// and approval policy through this handle instead of constructing parallel roots independently.
 pub struct FabushiLocalHarness {
     brand_paths: BrandConfigPaths,
     state_db: Arc<FabushiStateDb>,
@@ -159,13 +162,18 @@ pub struct FabushiLocalHarness {
     workflow_event_sink: Arc<DynamicDesktopWorkflowEventSink>,
     workflow_scheduler_started: Arc<AtomicBool>,
     workflows_root: PathBuf,
+    memory_service: Option<Arc<FabushiMemoryService>>,
+    scheduler: Arc<FabushiScheduler>,
+    feed_service: Arc<FabushiFeedService>,
+    feed_scheduler_started: AtomicBool,
     approvals: Arc<ApprovalLedger>,
     keyring_policy: KeyringServicePolicy,
     app_root_dir: PathBuf,
     storage_root: PathBuf,
     account_scope_slug: Option<String>,
     ephemeral_state_db: bool,
-    // Declared LAST so `state_db` drops and releases SQLite/WAL handles before temp dir removal.
+    // Declared LAST so `workflow_service`, `feed_service`, `scheduler`, `memory_service`, and
+    // `state_db` drop and release SQLite/WAL handles before temp dir removal.
     _ephemeral_dir_guard: Option<EphemeralHarnessDir>,
 }
 
@@ -182,6 +190,11 @@ impl std::fmt::Debug for FabushiLocalHarness {
             .field(
                 "workflow_scheduler_started",
                 &self.workflow_scheduler_started.load(Ordering::Acquire),
+            )
+            .field("memory_service_ready", &self.memory_service.is_some())
+            .field(
+                "feed_scheduler_started",
+                &self.feed_scheduler_started.load(Ordering::Relaxed),
             )
             .field("ephemeral_state_db", &self.ephemeral_state_db)
             .finish()
@@ -265,10 +278,12 @@ impl FabushiLocalHarness {
         db_path: PathBuf,
         ephemeral_state_db: bool,
     ) -> Result<Self, StorageError> {
+        let db_dir = db_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| storage_root.clone());
         let ephemeral_dir_guard = if ephemeral_state_db {
-            db_path
-                .parent()
-                .map(|dir| EphemeralHarnessDir(dir.to_path_buf()))
+            Some(EphemeralHarnessDir(db_dir.clone()))
         } else {
             None
         };
@@ -295,6 +310,21 @@ impl FabushiLocalHarness {
                 ))
                 .with_event_sink(Arc::clone(&workflow_event_sink) as Arc<dyn WorkflowEventSink>),
         );
+        let memory_l1_dir = db_dir.join("memory");
+        let memory_search_cache = db_dir.join("fabushi_search_cache.db");
+        let memory_service = FabushiMemoryService::open(
+            memory_l1_dir,
+            Arc::clone(&state_db),
+            memory_search_cache,
+            L1MemoryLimits::default(),
+        )
+        .ok()
+        .map(Arc::new);
+        let scheduler = Arc::clone(workflow_service.scheduler());
+        let feed_service = Arc::new(FabushiFeedService::new(
+            Arc::clone(&state_db),
+            memory_service.clone(),
+        ));
         let keyring_policy = KeyringServicePolicy::for_component(
             "desktop",
             &[
@@ -311,6 +341,10 @@ impl FabushiLocalHarness {
             workflow_event_sink,
             workflow_scheduler_started: Arc::new(AtomicBool::new(false)),
             workflows_root,
+            memory_service,
+            scheduler,
+            feed_service,
+            feed_scheduler_started: AtomicBool::new(false),
             approvals: Arc::new(ApprovalLedger::new()),
             keyring_policy,
             app_root_dir,
@@ -438,6 +472,32 @@ impl FabushiLocalHarness {
         self.workflow_scheduler_started.load(Ordering::Acquire)
     }
 
+    pub fn memory_service(&self) -> Option<&Arc<FabushiMemoryService>> {
+        self.memory_service.as_ref()
+    }
+
+    pub fn scheduler(&self) -> &Arc<FabushiScheduler> {
+        &self.scheduler
+    }
+
+    pub fn feed_service(&self) -> &Arc<FabushiFeedService> {
+        &self.feed_service
+    }
+
+    /// Binds a Tokio runtime handle and starts the local zero-polling autonomous Editorial Feed
+    /// scheduler idempotently (safe to call from GPUI's main UI thread).
+    pub fn start_autonomous_feed_scheduler(&self, runtime: &tokio::runtime::Handle) {
+        self.feed_service.set_runtime_handle(runtime.clone());
+        if !self.feed_scheduler_started.swap(true, Ordering::AcqRel) {
+            if self
+                .feed_service
+                .start_autonomous_scheduler_on(Arc::clone(&self.scheduler), runtime)
+                .is_err()
+            {
+                self.feed_scheduler_started.store(false, Ordering::Release);
+            }
+        }
+    }
     pub fn startup_recovery(&self) -> &CrashRecoveryReport {
         self.state_db.startup_recovery()
     }

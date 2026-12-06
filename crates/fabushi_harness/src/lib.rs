@@ -13,6 +13,7 @@ pub mod brand;
 pub mod brand_preamble;
 pub mod drivers;
 pub mod engine;
+pub mod feed;
 pub mod gateway;
 pub mod group_coord;
 pub mod marketplace;
@@ -146,6 +147,16 @@ pub use engine::{
     AgentMailbox, DagError, DagExecutionPlan, DagRunReport, DagTaskNode, DagTaskSpec,
     DagTaskStatus, DagWorkerContext, DagWorkerExecutor, EngineError, FabushiAgentEngine,
     MailboxMessage, MailboxMessageKind, SessionTurnContext, ToolDispatchOutcome, ToolExecutor,
+};
+pub use feed::{
+    CreateFeedPostInput, DEFAULT_FEED_BRIEF, FEED_SCHEDULER_JOB_ID, FEED_TOOL_NAMES,
+    FabushiFeedService, FeedActionKind, FeedBrief, FeedBriefUpdateResult,
+    FeedContextGatherRequest, FeedDriverError, FeedEngagement, FeedEngagementKind, FeedError,
+    FeedEvent, FeedExternalContext, FeedExternalSnippet, FeedGenerationDriver,
+    FeedGenerationOutcome, FeedMainChatTurn, FeedPost, FeedPreviewCard, FeedRankedItem,
+    FeedScheduleState, FeedSnapshot, FeedSourceLink, FeedTasteProfile, FeedToolSpec,
+    FeedTriggerKind, RECENT_WINDOW_MS, UpdateFeedPostPatch, execute_feed_tool,
+    fabushi_feed_tool_specs, is_feed_tool, register_feed_tools_into_catalog,
 };
 pub use mcp::{
     BotRelayGrant, FabushiMcpHub, LoopbackToolRelay, LoopbackToolRelayConfig,

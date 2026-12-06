@@ -166,6 +166,12 @@ pub(crate) fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> 
             tx.commit()?;
         }
     }
+    if current < 4 {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::feed::schema::migrate_v4(&tx)?;
+        tx.pragma_update(None, "user_version", 4u32)?;
+        tx.commit()?;
+    }
     Ok(())
 }
 

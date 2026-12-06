@@ -46,10 +46,10 @@ use crate::views::openbot::channel_view::{
     render_tucked_awaiting_replies_section, render_tucked_stopped_tasks_section,
 };
 use crate::views::openbot::side_panel::{
-    BROWSER_SIDE_PANEL_DEFAULT, CONVERSATION_PANEL_MIN, DRAG_START_PX, LAUNCHER_PRIMARY_PANES,
-    MAX_SIDE_SPLITS, OPENBOT_SIDE_PANEL_HEADER_HEIGHT, SETTINGS_PANEL_DEFAULT, SETTINGS_PANEL_MAX,
-    SIDE_MAIN_GROUP_MIN, SIDE_SPLIT_MIN, SidePanelPaneKind, SidePanelSettingsTarget,
-    SidePanelState,
+    BROWSER_SIDE_PANEL_DEFAULT, CONVERSATION_PANEL_MIN, DRAG_START_PX, FEED_SIDE_PANEL_DEFAULT,
+    LAUNCHER_PRIMARY_PANES, MAX_SIDE_SPLITS, OPENBOT_SIDE_PANEL_HEADER_HEIGHT,
+    SETTINGS_PANEL_DEFAULT, SETTINGS_PANEL_MAX, SIDE_MAIN_GROUP_MIN, SIDE_SPLIT_MIN,
+    SidePanelPaneKind, SidePanelSettingsTarget, SidePanelState,
 };
 use crate::views::app_shell::shell_floating_tabs::{
     SidePanelMiniAppTab, TabDragGhostView, TabDragPayload, TabDragSource,
@@ -141,6 +141,8 @@ pub enum SidePanelOmniboxItemKind {
     WorkspaceTool(WorkspaceCustomTabKind),
     FilesPane,
     BrowserPane,
+    FeedPane,
+    MiniAppsPane,
 }
 
 /// Action executed when selecting a suggestion row in the New Tab omnibox.
@@ -320,6 +322,9 @@ pub fn classify_side_panel_new_tab_query(
             return Some(SidePanelNewTabRoute::OpenFiles {
                 filter: String::new(),
             });
+        }
+        "动态" | "feed" | "moments" | "社区" | "信息流" | "打开动态" => {
+            return Some(SidePanelNewTabRoute::OpenPane(SidePanelPaneKind::Feed));
         }
         "浏览器" | "browser" | "打开浏览器" => {
             return Some(SidePanelNewTabRoute::OpenPane(SidePanelPaneKind::Browser));
@@ -7361,13 +7366,36 @@ impl AppShell {
                     });
                 }
                 SidePanelNewTabRoute::OpenPane(pane) => {
+                    let (title, subtitle, kind) = match pane {
+                        SidePanelPaneKind::Feed => (
+                            tr_str(lang, "动态", "Feed").to_string(),
+                            tr_str(lang, "打开个人精选动态", "Open personal editorial feed")
+                                .to_string(),
+                            SidePanelOmniboxItemKind::FeedPane,
+                        ),
+                        SidePanelPaneKind::MiniApps => (
+                            tr_str(lang, "小程序", "Mini Apps").to_string(),
+                            tr_str(lang, "打开小程序列表", "Open Mini Apps").to_string(),
+                            SidePanelOmniboxItemKind::MiniAppsPane,
+                        ),
+                        SidePanelPaneKind::Browser => (
+                            tr_str(lang, "浏览器", "Browser").to_string(),
+                            tr_str(lang, "打开内置浏览器", "Open built-in browser").to_string(),
+                            SidePanelOmniboxItemKind::BrowserPane,
+                        ),
+                        _ => (
+                            pane.localized_tab_label(SidePanelSettingsTarget::Assistant, is_zh)
+                                .to_string(),
+                            tr_str(lang, "打开右侧面板", "Open side panel").to_string(),
+                            SidePanelOmniboxItemKind::BrowserPane,
+                        ),
+                    };
                     items.push(SidePanelOmniboxItem {
                         id: "nt-primary-pane".to_string(),
-                        title: tr_str(lang, "浏览器", "Browser").to_string(),
-                        subtitle: tr_str(lang, "打开内置浏览器", "Open built-in browser")
-                            .to_string(),
+                        title,
+                        subtitle,
                         badge: tr_str(lang, "打开", "Open").to_string(),
-                        kind: SidePanelOmniboxItemKind::BrowserPane,
+                        kind,
                         forget_history_url: None,
                         action: SidePanelOmniboxAction::OpenPane(pane),
                     });
@@ -7691,6 +7719,31 @@ impl AppShell {
                 || sp.split_bottom_pane == Some(SidePanelPaneKind::Browser))
     }
 
+    pub fn is_side_panel_feed_visible(&self, cx: &App) -> bool {
+        let sp = &self.bot_fusion.side_panel;
+        let docked = sp.state.open
+            && !(sp.state.maximized && sp.full_view_showing_bot)
+            && sp.active_custom_tab_id.is_none()
+            && sp.active_miniapp_tab_id.is_none()
+            && (sp.active_top_tab == Some(SidePanelPaneKind::Feed)
+                || sp.split_bottom_pane == Some(SidePanelPaneKind::Feed));
+        if docked {
+            return true;
+        }
+        if let Some(cid) = self.stage.read(cx).active_chat_id {
+            return self.floating_tabs.windows_for_chat(cid).iter().any(|fw| {
+                !fw.collapsed
+                    && matches!(
+                        fw.content,
+                        crate::views::app_shell::shell_floating_tabs::FloatingTabContent::SidePane(
+                            SidePanelPaneKind::Feed
+                        )
+                    )
+            });
+        }
+        false
+    }
+
     pub fn focus_side_panel_browser_address(&mut self, initial_url: &str, cx: &mut Context<Self>) {
         crate::components::ui::notify_caret_activity();
         self.blur_side_terminals(cx);
@@ -7793,6 +7846,22 @@ impl AppShell {
                     });
                 }
             }
+            if pane == SidePanelPaneKind::Feed {
+                if !self.bot_fusion.side_panel.user_resized_width
+                    && self.bot_fusion.side_panel.state.width_px < FEED_SIDE_PANEL_DEFAULT
+                {
+                    self.bot_fusion.side_panel.state.width_px = FEED_SIDE_PANEL_DEFAULT;
+                }
+                let _ = self.ensure_community_workspace_background(cx);
+            } else if self.bot_fusion.side_panel.split_bottom_pane != Some(SidePanelPaneKind::Feed)
+            {
+                if let Some(cw) = self.community_workspace.clone() {
+                    if cw.read(cx).has_focused_text_input() {
+                        cw.update(cx, |w, wcx| w.blur_active_input(wcx));
+                        self.community_ime_preedit_input_gen = None;
+                    }
+                }
+            }
             if pane == SidePanelPaneKind::MiniApps {
                 if self.is_authenticated
                     && self.miniapps.catalog_miniapps.is_empty()
@@ -7879,6 +7948,14 @@ impl AppShell {
         self.bot_fusion.side_panel.browser_address_focused = false;
         self.bot_fusion.side_panel.custom_tab_editor_focused = false;
         self.bot_fusion.companion_open = false;
+        if let Some(cw) = self.community_workspace.clone() {
+            if self.active_panel != ActiveWorkspacePanel::Community
+                && cw.read(cx).has_focused_text_input()
+            {
+                cw.update(cx, |w, wcx| w.blur_active_input(wcx));
+                self.community_ime_preedit_input_gen = None;
+            }
+        }
         if let Some(ref bw) = self.browser_workspace {
             bw.update(cx, |w, wcx| {
                 w.set_side_panel_preview_active(false, wcx);
@@ -7921,6 +7998,16 @@ impl AppShell {
                 bw.update(cx, |w, wcx| {
                     w.set_side_panel_preview_active(false, wcx);
                 });
+            }
+        }
+        if pane == SidePanelPaneKind::Feed
+            && self.bot_fusion.side_panel.split_bottom_pane != Some(SidePanelPaneKind::Feed)
+        {
+            if let Some(cw) = self.community_workspace.clone() {
+                if cw.read(cx).has_focused_text_input() {
+                    cw.update(cx, |w, wcx| w.blur_active_input(wcx));
+                    self.community_ime_preedit_input_gen = None;
+                }
             }
         }
         self.sync_unified_side_panel_flags(cx);
@@ -10058,6 +10145,12 @@ impl AppShell {
             && !(active_top == Some(SidePanelPaneKind::Browser)
                 && active_custom_id.is_none()
                 && !is_on_new_tab);
+        let feed_is_active_top = !showing_bot
+            && active_top == Some(SidePanelPaneKind::Feed)
+            && active_custom_id.is_none()
+            && self.bot_fusion.side_panel.active_miniapp_tab_id.is_none();
+        let show_hdr_feed_quick = !feed_is_active_top;
+        let feed_unread_count = self.apple_sidebar.read(cx).community_unread_count;
 
         slot.child(tabs_row)
             .child(
@@ -10066,6 +10159,55 @@ impl AppShell {
                     .items_center()
                     .gap(px(3.0))
                     .flex_shrink_0()
+                    .when(show_hdr_feed_quick, |acts| {
+                        acts.child(
+                            div()
+                                .id("openbot-sp-hdr-feed-quick")
+                                .relative()
+                                .cursor_pointer()
+                                .h(px(26.0))
+                                .px(px(7.0))
+                                .rounded(px(7.0))
+                                .bg(ob.bg_control())
+                                .border_1()
+                                .border_color(ob.border_hairline())
+                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open_unified_side_panel_pane(
+                                            SidePanelPaneKind::Feed,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(openbot_stage_icon(
+                                    OpenBotStageIcon::Sparkles,
+                                    12.5,
+                                    ob.text_secondary(),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ob.text_primary())
+                                        .child(tr_str(&lang, "动态", "Feed")),
+                                )
+                                .when(feed_unread_count > 0, |pill| {
+                                    pill.child(
+                                        div()
+                                            .w(px(5.0))
+                                            .h(px(5.0))
+                                            .rounded_full()
+                                            .bg(ob.accent()),
+                                    )
+                                }),
+                        )
+                    })
                     .when(show_hdr_more, |acts| {
                         acts.child(
                             div()
@@ -10260,12 +10402,10 @@ impl AppShell {
                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
                         if ev.click_count >= 2 {
-                            let default_w = if this.bot_fusion.side_panel.active_top_tab
-                                == Some(SidePanelPaneKind::Browser)
-                            {
-                                BROWSER_SIDE_PANEL_DEFAULT
-                            } else {
-                                SETTINGS_PANEL_DEFAULT
+                            let default_w = match this.bot_fusion.side_panel.active_top_tab {
+                                Some(SidePanelPaneKind::Browser) => BROWSER_SIDE_PANEL_DEFAULT,
+                                Some(SidePanelPaneKind::Feed) => FEED_SIDE_PANEL_DEFAULT,
+                                _ => SETTINGS_PANEL_DEFAULT,
                             };
                             this.bot_fusion.side_panel.state.width_px = default_w;
                             this.bot_fusion.side_panel.user_resized_width = false;
@@ -10640,6 +10780,8 @@ impl AppShell {
                     SidePanelOmniboxItemKind::WorkspaceTool(
                         WorkspaceCustomTabKind::Presentation,
                     ) => OpenBotStageIcon::Presentation,
+                    SidePanelOmniboxItemKind::FeedPane => OpenBotStageIcon::Sparkles,
+                    SidePanelOmniboxItemKind::MiniAppsPane => OpenBotStageIcon::Puzzle,
                 };
                 let icon_color = if is_selected
                     || matches!(
@@ -10786,6 +10928,7 @@ impl AppShell {
 
         #[derive(Clone, Copy)]
         enum NewTabAction {
+            Feed,
             Page,
             Terminal,
             Presentation,
@@ -10801,6 +10944,13 @@ impl AppShell {
             &'static str,
             NewTabAction,
         )] = &[
+            (
+                "newtab-open-feed",
+                OpenBotStageIcon::Sparkles,
+                "动态",
+                "Feed",
+                NewTabAction::Feed,
+            ),
             (
                 "newtab-open-page",
                 OpenBotStageIcon::FileText,
@@ -10847,10 +10997,14 @@ impl AppShell {
         let filtered: Vec<_> = all_cards
             .iter()
             .copied()
-            .filter(|(_, _, zh, en, _)| {
+            .filter(|(_, _, zh, en, act)| {
                 q_lower.is_empty()
                     || zh.to_ascii_lowercase().contains(&q_lower)
                     || en.to_ascii_lowercase().contains(&q_lower)
+                    || (matches!(act, NewTabAction::Feed)
+                        && ("moments".contains(&q_lower)
+                            || "社区".contains(&q_lower)
+                            || "信息流".contains(&q_lower)))
             })
             .collect();
 
@@ -10889,6 +11043,12 @@ impl AppShell {
                                 cx.stop_propagation();
                                 this.bot_fusion.side_panel.new_tab_search_focused = false;
                                 match act {
+                                    NewTabAction::Feed => {
+                                        this.open_unified_side_panel_pane(
+                                            SidePanelPaneKind::Feed,
+                                            cx,
+                                        );
+                                    }
                                     NewTabAction::Page => {
                                         this.open_side_panel_custom_tab(
                                             WorkspaceCustomTabKind::Page,
@@ -12286,6 +12446,7 @@ impl AppShell {
         let ob = pal.openbot_palette();
         let snap = self.bot_fusion.snapshot.clone();
         match pane {
+            SidePanelPaneKind::Feed => self.render_docked_feed_side_pane(pal, lang, cx),
             SidePanelPaneKind::Settings => self.inspector.clone().into_any_element(),
             SidePanelPaneKind::Browser => {
                 let is_zh = lang.starts_with("zh");
@@ -16364,6 +16525,12 @@ mod tests {
             classify_side_panel_new_tab_query("浏览器", SearchEngine::Google, &shared),
             Some(SidePanelNewTabRoute::OpenPane(SidePanelPaneKind::Browser))
         );
+        for feed_kw in ["动态", "feed", "moments", "社区"] {
+            assert_eq!(
+                classify_side_panel_new_tab_query(feed_kw, SearchEngine::Google, &shared),
+                Some(SidePanelNewTabRoute::OpenPane(SidePanelPaneKind::Feed))
+            );
+        }
         assert_eq!(
             classify_side_panel_new_tab_query("   ", SearchEngine::Google, &shared),
             None

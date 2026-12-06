@@ -12,6 +12,7 @@ use axum::{http::StatusCode, response::Response};
 use fabushi_harness::brand::{
     BRAND_NAME, BrandConfigPaths, BrandEnvResolver, PRIMARY_ENV_PREFIX, PathSource,
 };
+use fabushi_harness::feed::FabushiFeedService;
 use fabushi_harness::mcp::{
     FabushiMcpHub, McpRegisteredTool, McpServerDescriptor, McpServerHealth, McpToolRiskLevel,
 };
@@ -58,12 +59,13 @@ const DIRECT_CORE_TOOL_NAMES: &[&str] = &[
 ];
 
 /// Per-user account-isolated Fabushi harness operations handle backed by one per-user
-/// `FabushiStateDb` + `FabushiMemoryService` + `FabushiServerOps`.
+/// `FabushiStateDb` + `FabushiMemoryService` + `FabushiServerOps` + `FabushiFeedService`.
 pub struct FabushiUserWorkspace {
     pub user_id: UserId,
     pub data_dir: PathBuf,
     pub webhook_base_url: String,
     pub ops: Arc<FabushiServerOps>,
+    pub feed: Arc<FabushiFeedService>,
     pub im_links: Arc<RwLock<HashMap<String, i64>>>,
 }
 
@@ -179,6 +181,7 @@ pub struct FabushiHarnessService {
     memory_service: Arc<FabushiMemoryService>,
     workflow_service: Arc<FabushiWorkflowService>,
     workflow_scheduler_started: AtomicBool,
+    feed_service: Arc<FabushiFeedService>,
     approvals: Arc<ApprovalLedger>,
     tool_catalog: Arc<RwLock<FabushiToolCatalog>>,
     mcp_hub: Arc<FabushiMcpHub>,
@@ -247,6 +250,11 @@ impl FabushiHarnessService {
             )
             .map_err(|e| format!("Failed to initialize FabushiMemoryService: {e}"))?,
         );
+        let feed_service = Arc::new(FabushiFeedService::new(
+            Arc::clone(&state_db),
+            Some(Arc::clone(&memory_service)),
+        ));
+        let _ = fabushi_bots.attach_feed_service_with_driver(Arc::clone(&feed_service), None, None);
 
         let workflows_root = bootstrap.data_root.join("workflows");
         std::fs::create_dir_all(&workflows_root).map_err(|e| {
@@ -279,6 +287,7 @@ impl FabushiHarnessService {
             memory_service,
             workflow_service,
             workflow_scheduler_started: AtomicBool::new(false),
+            feed_service,
             approvals,
             tool_catalog,
             mcp_hub,
@@ -315,6 +324,9 @@ impl FabushiHarnessService {
     }
     pub fn workflow_service(&self) -> &Arc<FabushiWorkflowService> {
         &self.workflow_service
+    }
+    pub fn feed_service(&self) -> &Arc<FabushiFeedService> {
+        &self.feed_service
     }
     /// Idempotently performs workflow crash recovery and starts the reactive background
     /// `FabushiScheduler` when running inside an active Tokio runtime.
@@ -527,6 +539,16 @@ impl FabushiHarnessService {
         engine.set_workflow_service(Arc::clone(&self.workflow_service));
         engine.set_permission_dock(permission_dock);
         engine.set_shared_mcp_registry(mcp_registry);
+        if let Some(ws) = self.user_workspaces.read().get(&user_id.0).cloned() {
+            engine.set_feed_service(Arc::clone(&ws.feed));
+            if !ws.feed.has_driver() {
+                ws.feed.set_driver(
+                    gpui_telegram_agent::FabushiFeedDriverImpl::new(Arc::clone(&engine))
+                        .with_user_id(user_id.0.to_string())
+                        .into_arc(),
+                );
+            }
+        }
 
         let mut guard = self.user_agents.write();
         if let Some(existing) = guard.get(&user_id.0) {
@@ -547,8 +569,8 @@ impl FabushiHarnessService {
     }
 
     /// Returns a strictly account-isolated [`FabushiUserWorkspace`] backed by one per-user
-    /// `FabushiStateDb` + `FabushiMemoryService` + `FabushiServerOps`, returning HTTP 500 on
-    /// initialization failure instead of panicking or falling back to shared state.
+    /// `FabushiStateDb` + `FabushiMemoryService` + `FabushiServerOps` + `FabushiFeedService`,
+    /// returning HTTP 500 on initialization failure instead of panicking or falling back to shared state.
     pub fn try_workspace_for_user(
         &self,
         user_id: UserId,
@@ -578,6 +600,18 @@ impl FabushiHarnessService {
             )
             .map_err(|e| workspace_init_err(user_id, "memory service", &e))?,
         );
+        let feed = Arc::new(FabushiFeedService::new(
+            Arc::clone(&state_db),
+            Some(Arc::clone(&memory)),
+        ));
+        if let Some(engine) = self.user_agents.read().get(&user_id.0).cloned() {
+            engine.set_feed_service(Arc::clone(&feed));
+            feed.set_driver(
+                gpui_telegram_agent::FabushiFeedDriverImpl::new(engine)
+                    .with_user_id(user_id.0.to_string())
+                    .into_arc(),
+            );
+        }
         let ops = Arc::new(FabushiServerOps::new(
             state_db,
             memory,
@@ -588,6 +622,7 @@ impl FabushiHarnessService {
             data_dir: user_root,
             webhook_base_url: public_base_url.to_string(),
             ops,
+            feed,
             im_links: Arc::new(RwLock::new(HashMap::new())),
         });
 
@@ -821,6 +856,7 @@ impl FabushiHarnessService {
                 "durable_workflows",
                 "reactive_scheduler",
                 "unified_rpc_v3",
+                "personal_editorial_feed",
             ]
             .into_iter()
             .map(str::to_string)
@@ -855,6 +891,10 @@ fn build_initial_tool_catalog() -> FabushiToolCatalog {
         } else if spec.toolset == ToolsetId::Browser {
             ToolExposureTier::DirectScene {
                 scene: "browser".to_string(),
+            }
+        } else if gpui_telegram_agent::is_personal_feed_tool(&spec.name) {
+            ToolExposureTier::DirectScene {
+                scene: "personal_feed".to_string(),
             }
         } else {
             ToolExposureTier::Deferred

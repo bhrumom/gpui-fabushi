@@ -19,6 +19,8 @@ pub const SETTINGS_PANEL_DEFAULT: f32 = 360.0;
 /// Comfortable default width when the embedded Browser pane opens (`440px`), matching Codex so
 /// standard desktop pages with `min-width: 400px` (like `google.com`) fit edge-to-edge without clipping.
 pub const BROWSER_SIDE_PANEL_DEFAULT: f32 = 440.0;
+/// Comfortable default width when the docked Editorial Feed (`动态`) pane opens (`460px`).
+pub const FEED_SIDE_PANEL_DEFAULT: f32 = 460.0;
 /// Maximum right side panel width in logical pixels (`1600px`).
 pub const SETTINGS_PANEL_MAX: f32 = 1600.0;
 /// Minimum width reserved for the conversation pane when expanding the side panel (`96px`).
@@ -86,10 +88,11 @@ pub const LAUNCHER_PRIMARY_PANES: [SidePanelPaneKind; 4] = [
     SidePanelPaneKind::Settings,
 ];
 
-/// All dockable OpenBot right side-panel panes (`SidePanel.tsx` + Background `Tasks` + `Review / Changes`).
+/// All dockable OpenBot right side-panel panes (`SidePanel.tsx` + Editorial `Feed` + `MiniApps` + `Tasks` + `Review`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SidePanelPaneKind {
+    Feed,
     Browser,
     MiniApps,
     Files,
@@ -102,7 +105,8 @@ pub enum SidePanelPaneKind {
 }
 
 impl SidePanelPaneKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
+        Self::Feed,
         Self::Browser,
         Self::MiniApps,
         Self::Files,
@@ -116,6 +120,7 @@ impl SidePanelPaneKind {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Feed => "feed",
             Self::Browser => "browser",
             Self::MiniApps => "miniapps",
             Self::Files => "files",
@@ -130,6 +135,7 @@ impl SidePanelPaneKind {
 
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Feed => "Feed",
             Self::Browser => "Browser",
             Self::MiniApps => "Mini Apps",
             Self::Files => "Files",
@@ -144,6 +150,9 @@ impl SidePanelPaneKind {
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "feed" | "moments" | "editorial" | "community" | "动态" | "信息流" | "社区" => {
+                Some(Self::Feed)
+            }
             "browser" => Some(Self::Browser),
             "miniapps" | "miniapp" | "mini_apps" | "mini-apps" | "小程序" => Some(Self::MiniApps),
             "files" => Some(Self::Files),
@@ -159,6 +168,7 @@ impl SidePanelPaneKind {
 
     pub const fn icon(self) -> IconName {
         match self {
+            Self::Feed => IconName::CommunityGlobe,
             Self::Browser => IconName::ComputerDesktop,
             Self::MiniApps => IconName::HubAppStore,
             Self::Files => IconName::FileDoc,
@@ -177,6 +187,8 @@ impl SidePanelPaneKind {
         is_zh: bool,
     ) -> &'static str {
         match (self, is_zh) {
+            (Self::Feed, true) => "打开 动态",
+            (Self::Feed, false) => "Open Feed",
             (Self::Browser, true) => "打开 浏览器",
             (Self::Browser, false) => "Open Browser",
             (Self::MiniApps, true) => "打开 小程序",
@@ -203,6 +215,8 @@ impl SidePanelPaneKind {
         is_zh: bool,
     ) -> &'static str {
         match (self, is_zh) {
+            (Self::Feed, true) => "动态",
+            (Self::Feed, false) => "Feed",
             (Self::Browser, true) => "浏览器",
             (Self::Browser, false) => "Browser",
             (Self::MiniApps, true) => "小程序",

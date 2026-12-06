@@ -23,6 +23,7 @@ use super::bookmarks_lists_view::{
     BskyStarterPackWizardState,
 };
 use super::bot_studio_view::{BotStudioPanelTab, BskyAtprotoAccountState};
+use super::editorial_feed_controls::EditorialFeedUiState;
 use super::mod_queue_view::{
     BskyOzoneConsoleState, BskyReportDialogState, BskyUserModerationPrefsState,
 };
@@ -67,6 +68,18 @@ pub enum CommunityWorkspaceAction {
     ShowToast { text: String, is_error: bool },
     UnreadCountChanged(u32),
     OpenExternalUrl(String),
+    ToggleDockFeedToMessages,
+    DiscussFeedPost {
+        post_id: String,
+        title: String,
+        excerpt: String,
+    },
+    StartFeedPostAction {
+        post_id: String,
+        title: String,
+        prompt: String,
+    },
+    OpenProviderSettings,
 }
 
 /// Focused text input field inside Community for centralized English + CJK IME routing.
@@ -172,9 +185,34 @@ pub enum ActiveCommunityInput {
     OzoneComment,
     AtprotoNewHandle,
     AtprotoAppPassName,
+    // Minimalist Editorial Feed (`动态`) inputs
+    EditorialBrief,
+    EditorialTopicPrompt,
+    EditorialManualTitle,
+    EditorialManualBody,
+    EditorialManualLinkUrl,
+    EditorialEditTitle,
+    EditorialEditBody,
+    EditorialEditWhyShown,
+    EditorialEditDeadline,
 }
 
 impl ActiveCommunityInput {
+    pub fn is_editorial_input(self) -> bool {
+        matches!(
+            self,
+            Self::EditorialBrief
+                | Self::EditorialTopicPrompt
+                | Self::EditorialManualTitle
+                | Self::EditorialManualBody
+                | Self::EditorialManualLinkUrl
+                | Self::EditorialEditTitle
+                | Self::EditorialEditBody
+                | Self::EditorialEditWhyShown
+                | Self::EditorialEditDeadline
+        )
+    }
+
     pub fn allows_newlines(self) -> bool {
         matches!(
             self,
@@ -201,6 +239,9 @@ impl ActiveCommunityInput {
                 | Self::StarterPackDesc
                 | Self::ReportReason
                 | Self::OzoneComment
+                | Self::EditorialBrief
+                | Self::EditorialManualBody
+                | Self::EditorialEditBody
         )
     }
 
@@ -1850,6 +1891,8 @@ pub struct CommunityWorkspaceState {
     pub bsky_ozone_console: BskyOzoneConsoleState,
     pub bsky_bot_studio_tab: BotStudioPanelTab,
     pub bsky_atproto_account: BskyAtprotoAccountState,
+    // Minimalist Muse-style Editorial Feed (`动态`) UI state
+    pub editorial: EditorialFeedUiState,
 }
 
 impl Default for CommunityWorkspaceState {
@@ -2172,6 +2215,7 @@ impl Default for CommunityWorkspaceState {
             bsky_ozone_console: BskyOzoneConsoleState::default(),
             bsky_bot_studio_tab: BotStudioPanelTab::AiBotStudio,
             bsky_atproto_account: BskyAtprotoAccountState::default(),
+            editorial: EditorialFeedUiState::default(),
         }
     }
 }
@@ -2425,6 +2469,15 @@ impl CommunityWorkspaceState {
             ActiveCommunityInput::AtprotoAppPassName => {
                 &self.bsky_atproto_account.app_password_name_draft
             }
+            ActiveCommunityInput::EditorialBrief => &self.editorial.brief_draft,
+            ActiveCommunityInput::EditorialTopicPrompt => &self.editorial.topic_prompt_draft,
+            ActiveCommunityInput::EditorialManualTitle => &self.editorial.manual_title_draft,
+            ActiveCommunityInput::EditorialManualBody => &self.editorial.manual_body_draft,
+            ActiveCommunityInput::EditorialManualLinkUrl => &self.editorial.manual_link_url_draft,
+            ActiveCommunityInput::EditorialEditTitle => &self.editorial.edit_title_draft,
+            ActiveCommunityInput::EditorialEditBody => &self.editorial.edit_body_draft,
+            ActiveCommunityInput::EditorialEditWhyShown => &self.editorial.edit_why_draft,
+            ActiveCommunityInput::EditorialEditDeadline => &self.editorial.edit_deadline_draft,
         }
     }
 
@@ -2557,6 +2610,25 @@ impl CommunityWorkspaceState {
             }
             ActiveCommunityInput::AtprotoAppPassName => {
                 Some(&mut self.bsky_atproto_account.app_password_name_draft)
+            }
+            ActiveCommunityInput::EditorialBrief => Some(&mut self.editorial.brief_draft),
+            ActiveCommunityInput::EditorialTopicPrompt => {
+                Some(&mut self.editorial.topic_prompt_draft)
+            }
+            ActiveCommunityInput::EditorialManualTitle => {
+                Some(&mut self.editorial.manual_title_draft)
+            }
+            ActiveCommunityInput::EditorialManualBody => {
+                Some(&mut self.editorial.manual_body_draft)
+            }
+            ActiveCommunityInput::EditorialManualLinkUrl => {
+                Some(&mut self.editorial.manual_link_url_draft)
+            }
+            ActiveCommunityInput::EditorialEditTitle => Some(&mut self.editorial.edit_title_draft),
+            ActiveCommunityInput::EditorialEditBody => Some(&mut self.editorial.edit_body_draft),
+            ActiveCommunityInput::EditorialEditWhyShown => Some(&mut self.editorial.edit_why_draft),
+            ActiveCommunityInput::EditorialEditDeadline => {
+                Some(&mut self.editorial.edit_deadline_draft)
             }
         }
     }

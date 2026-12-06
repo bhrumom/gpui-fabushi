@@ -11,12 +11,17 @@ use std::sync::Arc;
 
 use axum::{
     Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::{Path, Query, State},
     http::{HeaderName, HeaderValue, Request, StatusCode, Uri},
     middleware::Next,
     response::{IntoResponse, Json, Response},
     routing::{delete, get, patch, post, put},
+};
+use fabushi_harness::feed::{
+    CreateFeedPostInput, FabushiFeedService, FeedActionKind, FeedBrief, FeedDriverError, FeedError,
+    FeedGenerationOutcome, FeedPost, FeedPreviewCard, FeedRankedItem, FeedScheduleState,
+    FeedSnapshot, FeedSourceLink, FeedTasteProfile, FeedTriggerKind, UpdateFeedPostPatch,
 };
 use fabushi_harness::mcp::{BotRelayGrant, RelayToolAuth, RelayToolRegistration};
 use fabushi_harness::memory::MemoryAddOutcome;
@@ -24,7 +29,14 @@ use fabushi_harness::server_ops::{CreateBotInput, PatchBotInput, ServerOpsError}
 use gpui_telegram_core::types::{ChatId, UserId};
 use gpui_telegram_proto::fabushi_harness_contracts::{
     FABUSHI_CANONICAL_API_PREFIX, FABUSHI_CANONICAL_PREFIX_HEADER, FABUSHI_DEPRECATED_API_PREFIXES,
-    FabushiErrorDetail, FabushiProviderUnavailableDto, FabushiRpcRequest, FabushiRpcResponse,
+    FabushiErrorDetail, FabushiFeedBriefDto, FabushiFeedCreatePostRequest,
+    FabushiFeedDeleteResponse, FabushiFeedGenerateRequest, FabushiFeedGenerateResponse,
+    FabushiFeedMarkReadRequest, FabushiFeedPostDto, FabushiFeedPreviewCardDto,
+    FabushiFeedRankedItemDto, FabushiFeedReorderRequest, FabushiFeedReorderResponse,
+    FabushiFeedScheduleDto, FabushiFeedSnapshotResponse, FabushiFeedSourceLinkDto,
+    FabushiFeedTasteProfileDto, FabushiFeedUpdateBriefRequest, FabushiFeedUpdateBriefResponse,
+    FabushiFeedUpdatePostRequest, FabushiProviderUnavailableDto, FabushiRpcRequest,
+    FabushiRpcResponse,
 };
 use gpui_telegram_proto::miniapp_contracts::{ChatCallbackRequest, PeerBotActionResult};
 use serde::Deserialize;
@@ -1854,6 +1866,484 @@ pub async fn handle_harness_chat_callback(
     })
 }
 
+// ---------------------------------------------------------------------------
+// 7. Personal Editorial Feed ("动态") Routes (`/api/v1/fabushi/feed/*`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct FeedListQuery {
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FeedDeleteQuery {
+    pub reason: Option<String>,
+}
+
+fn feed_unavailable_response(message: String) -> Response {
+    let dto = FabushiProviderUnavailableDto {
+        error: FabushiErrorDetail {
+            code: "feed_provider_unavailable".to_string(),
+            message,
+        },
+        outcome: "unavailable".to_string(),
+        provider_configured: false,
+        memory_service_ready: true,
+    };
+    (StatusCode::SERVICE_UNAVAILABLE, Json(dto)).into_response()
+}
+
+fn feed_err(err: FeedError) -> Response {
+    match err {
+        FeedError::NotFound(msg) => crate::routes::err_resp(StatusCode::NOT_FOUND, "not_found", &msg),
+        FeedError::InvalidArgument(msg) => {
+            crate::routes::err_resp(StatusCode::BAD_REQUEST, "invalid_argument", &msg)
+        }
+        FeedError::Driver(FeedDriverError::Unavailable(msg)) => feed_unavailable_response(msg),
+        FeedError::Driver(FeedDriverError::Failed(msg)) => {
+            crate::routes::err_resp(StatusCode::BAD_GATEWAY, "feed_generation_failed", &msg)
+        }
+        other => {
+            let safe_msg = fabushi_harness::engine::p0::bounded_diag_snippet(&other.to_string(), 512);
+            tracing::error!(
+                phase = "fabushi_feed_route",
+                error_code = "feed_internal_error",
+                error = %safe_msg,
+                "Personal editorial feed route returned 500 error"
+            );
+            crate::routes::err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "feed_internal_error",
+                &safe_msg,
+            )
+        }
+    }
+}
+
+fn feed_post_to_dto(post: FeedPost) -> FabushiFeedPostDto {
+    FabushiFeedPostDto {
+        id: post.id,
+        title: post.title,
+        body: post.body,
+        icon: post.icon,
+        category: post.category,
+        why_shown: post.why_shown,
+        source_links: post
+            .source_links
+            .into_iter()
+            .map(|l| FabushiFeedSourceLinkDto {
+                label: l.label,
+                url: l.url,
+                domain: l.domain,
+            })
+            .collect(),
+        preview_cards: post
+            .preview_cards
+            .into_iter()
+            .map(|c| FabushiFeedPreviewCardDto {
+                title: c.title,
+                excerpt: c.excerpt,
+                url: c.url,
+                site_name: c.site_name,
+                domain: c.domain,
+                image_url: c.image_url,
+            })
+            .collect(),
+        action_kind: post.action_kind.as_str().to_string(),
+        action_label: post.action_label,
+        action_prompt: post.action_prompt,
+        deadline_at_ms: post.deadline_at_ms,
+        is_read: post.is_read,
+        is_liked: post.is_liked,
+        manual_rank: post.manual_rank,
+        author_name: post.author_name,
+        trigger_kind: post.trigger_kind.as_str().to_string(),
+        created_at_ms: post.created_at_ms,
+        updated_at_ms: post.updated_at_ms,
+    }
+}
+
+fn feed_ranked_to_dto(item: FeedRankedItem) -> FabushiFeedRankedItemDto {
+    FabushiFeedRankedItemDto {
+        post: feed_post_to_dto(item.post),
+        usefulness_score: item.usefulness_score,
+        is_recent_bucket: item.is_recent_bucket,
+    }
+}
+
+fn feed_brief_to_dto(brief: FeedBrief) -> FabushiFeedBriefDto {
+    FabushiFeedBriefDto {
+        id: brief.id,
+        brief_text: brief.brief_text,
+        updated_at_ms: brief.updated_at_ms,
+        updated_by: brief.updated_by,
+        revision: brief.revision,
+    }
+}
+
+fn feed_taste_to_dto(taste: FeedTasteProfile) -> FabushiFeedTasteProfileDto {
+    FabushiFeedTasteProfileDto {
+        id: taste.id,
+        summary_text: taste.summary_text,
+        preferred_topics: taste.preferred_topics,
+        avoid_topics: taste.avoid_topics,
+        reaction_signals: taste.reaction_signals,
+        main_chat_signals: taste.main_chat_signals,
+        activity_score: taste.activity_score,
+        updated_at_ms: taste.updated_at_ms,
+    }
+}
+
+fn feed_schedule_to_dto(schedule: FeedScheduleState) -> FabushiFeedScheduleDto {
+    FabushiFeedScheduleDto {
+        id: schedule.id,
+        last_run_at_ms: schedule.last_run_at_ms,
+        next_run_at_ms: schedule.next_run_at_ms,
+        last_window: schedule.last_window,
+        last_status: schedule.last_status,
+        last_error: schedule.last_error,
+        consecutive_empty: schedule.consecutive_empty,
+        activity_score: schedule.activity_score,
+        runs_today: schedule.runs_today,
+        updated_at_ms: schedule.updated_at_ms,
+    }
+}
+
+fn feed_snapshot_to_dto(snap: FeedSnapshot) -> FabushiFeedSnapshotResponse {
+    FabushiFeedSnapshotResponse {
+        items: snap.items.into_iter().map(feed_ranked_to_dto).collect(),
+        brief: feed_brief_to_dto(snap.brief),
+        taste: feed_taste_to_dto(snap.taste),
+        schedule: feed_schedule_to_dto(snap.schedule),
+        unread_count: snap.unread_count,
+        is_generating: snap.is_generating,
+    }
+}
+
+fn ensure_user_feed_driver(
+    state: &Arc<AppState>,
+    user_id: UserId,
+    feed: &Arc<FabushiFeedService>,
+) -> Result<(), Response> {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        feed.set_runtime_handle(handle);
+    }
+    let engine = state.try_harness_agent_for_user(user_id)?;
+    engine.set_feed_service(Arc::clone(feed));
+    if !feed.has_driver() {
+        feed.set_driver(
+            gpui_telegram_agent::FabushiFeedDriverImpl::new(engine)
+                .with_user_id(user_id.0.to_string())
+                .into_arc(),
+        );
+    }
+    Ok(())
+}
+
+fn parse_optional_json_body<T: serde::de::DeserializeOwned + Default>(
+    bytes: &Bytes,
+) -> Result<T, Response> {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice::<T>(bytes).map_err(|err| {
+        crate::routes::err_resp_with_hint(
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+            &format!("Malformed JSON payload: {err}"),
+            "Send a valid JSON object body or omit the body.",
+        )
+    })
+}
+
+async fn feed_snapshot_get(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<FeedListQuery>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    match ws.feed.snapshot(limit) {
+        Ok(snap) => ok_json(feed_snapshot_to_dto(snap)),
+        Err(err) => feed_err(err),
+    }
+}
+
+async fn feed_generate_post(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
+    let req: FabushiFeedGenerateRequest = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    if let Err(r) = ensure_user_feed_driver(&state, auth.user_id, &ws.feed) {
+        return r;
+    }
+    let topic = req
+        .topic_instruction
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match ws.feed.generate_now(topic, FeedTriggerKind::OnDemand).await {
+        Ok(FeedGenerationOutcome::Created { post }) => created_json(FabushiFeedGenerateResponse {
+            outcome: "created".to_string(),
+            post: Some(feed_post_to_dto(post)),
+            reason: None,
+        }),
+        Ok(FeedGenerationOutcome::SkippedDuplicate { reason }) => {
+            ok_json(FabushiFeedGenerateResponse {
+                outcome: "skipped_duplicate".to_string(),
+                post: None,
+                reason: Some(reason),
+            })
+        }
+        Err(FeedDriverError::Unavailable(msg)) => feed_unavailable_response(msg),
+        Err(FeedDriverError::Failed(msg)) => {
+            crate::routes::err_resp(StatusCode::BAD_GATEWAY, "feed_generation_failed", &msg)
+        }
+    }
+}
+
+async fn feed_posts_create(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<FabushiFeedCreatePostRequest>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    let input = CreateFeedPostInput {
+        title: req.title,
+        body: req.body,
+        icon: req.icon,
+        category: req.category,
+        why_shown: req.why_shown,
+        source_links: req
+            .source_links
+            .into_iter()
+            .map(|l| FeedSourceLink {
+                label: l.label,
+                url: l.url,
+                domain: l.domain,
+            })
+            .collect(),
+        preview_cards: req
+            .preview_cards
+            .into_iter()
+            .map(|c| FeedPreviewCard {
+                title: c.title,
+                excerpt: c.excerpt,
+                url: c.url,
+                site_name: c.site_name,
+                domain: c.domain,
+                image_url: c.image_url,
+            })
+            .collect(),
+        action_kind: req
+            .action_kind
+            .as_deref()
+            .map(FeedActionKind::parse)
+            .unwrap_or(FeedActionKind::Discuss),
+        action_label: req.action_label,
+        action_prompt: req.action_prompt,
+        deadline_at_ms: req.deadline_at_ms,
+        author_name: req.author_name,
+        trigger_kind: Some(FeedTriggerKind::UserCreated),
+        manual_rank: req.manual_rank,
+    };
+    match ws.feed.create_post(input) {
+        Ok(post) => created_json(feed_post_to_dto(post)),
+        Err(err) => feed_err(err),
+    }
+}
+
+async fn feed_posts_patch(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(post_id): Path<String>,
+    Json(req): Json<FabushiFeedUpdatePostRequest>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    let patch = UpdateFeedPostPatch {
+        title: req.title,
+        body: req.body,
+        icon: req.icon,
+        category: req.category,
+        why_shown: req.why_shown,
+        source_links: req.source_links.map(|links| {
+            links
+                .into_iter()
+                .map(|l| FeedSourceLink {
+                    label: l.label,
+                    url: l.url,
+                    domain: l.domain,
+                })
+                .collect()
+        }),
+        preview_cards: req.preview_cards.map(|cards| {
+            cards
+                .into_iter()
+                .map(|c| FeedPreviewCard {
+                    title: c.title,
+                    excerpt: c.excerpt,
+                    url: c.url,
+                    site_name: c.site_name,
+                    domain: c.domain,
+                    image_url: c.image_url,
+                })
+                .collect()
+        }),
+        action_kind: req.action_kind.as_deref().map(FeedActionKind::parse),
+        action_label: req.action_label,
+        action_prompt: if req.clear_action_prompt {
+            Some(None)
+        } else {
+            req.action_prompt.map(Some)
+        },
+        deadline_at_ms: if req.clear_deadline {
+            Some(None)
+        } else {
+            req.deadline_at_ms.map(Some)
+        },
+        is_read: req.is_read,
+        is_liked: req.is_liked,
+        manual_rank: if req.clear_manual_rank {
+            Some(None)
+        } else {
+            req.manual_rank.map(Some)
+        },
+    };
+    match ws.feed.update_post(&post_id, patch) {
+        Ok(post) => ok_json(feed_post_to_dto(post)),
+        Err(err) => feed_err(err),
+    }
+}
+
+async fn feed_posts_delete(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(post_id): Path<String>,
+    Query(query): Query<FeedDeleteQuery>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.feed.delete_post(&post_id, query.reason.as_deref()) {
+        Ok(deleted) => ok_json(FabushiFeedDeleteResponse { post_id, deleted }),
+        Err(err) => feed_err(err),
+    }
+}
+
+async fn feed_reorder_post(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<FabushiFeedReorderRequest>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    let count = req.ordered_post_ids.len();
+    match ws.feed.reorder_posts(&req.ordered_post_ids) {
+        Ok(items) => ok_json(FabushiFeedReorderResponse {
+            reordered_count: count,
+            items: items.into_iter().map(feed_ranked_to_dto).collect(),
+        }),
+        Err(err) => feed_err(err),
+    }
+}
+
+async fn feed_posts_like(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(post_id): Path<String>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.feed.toggle_like(&post_id) {
+        Ok(post) => ok_json(feed_post_to_dto(post)),
+        Err(err) => feed_err(err),
+    }
+}
+
+async fn feed_posts_read(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(post_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let req: FabushiFeedMarkReadRequest = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    let is_read = req.is_read.unwrap_or(true);
+    match ws.feed.mark_read(&post_id, is_read) {
+        Ok(post) => ok_json(feed_post_to_dto(post)),
+        Err(err) => feed_err(err),
+    }
+}
+
+async fn feed_brief_get(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.feed.get_brief() {
+        Ok(brief) => ok_json(feed_brief_to_dto(brief)),
+        Err(err) => feed_err(err),
+    }
+}
+
+async fn feed_brief_put(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<FabushiFeedUpdateBriefRequest>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    let _ = ensure_user_feed_driver(&state, auth.user_id, &ws.feed);
+    match ws.feed.update_brief(&req.brief_text, "user") {
+        Ok(result) => ok_json(FabushiFeedUpdateBriefResponse {
+            brief: feed_brief_to_dto(result.brief),
+            changed: result.changed,
+            triggered_generation: result.triggered_generation,
+        }),
+        Err(err) => feed_err(err),
+    }
+}
+
+async fn feed_taste_get(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.feed.get_taste_profile() {
+        Ok(taste) => ok_json(feed_taste_to_dto(taste)),
+        Err(err) => feed_err(err),
+    }
+}
+
 /// Canonical `/api/v1/fabushi/*` router backed exclusively by `fabushi_harness::server_ops`.
 pub fn canonical_router() -> Router<Arc<AppState>> {
     Router::new()
@@ -1861,6 +2351,22 @@ pub fn canonical_router() -> Router<Arc<AppState>> {
         .route("/api/v1/fabushi/harness/overview", get(harness_overview))
         .route("/api/v1/fabushi/harness/tools", get(harness_tools_list))
         .route("/api/v1/fabushi/rpc", post(handle_rpc))
+        // Personal Editorial Feed ("动态")
+        .route("/api/v1/fabushi/feed", get(feed_snapshot_get))
+        .route("/api/v1/fabushi/feed/generate", post(feed_generate_post))
+        .route("/api/v1/fabushi/feed/posts", post(feed_posts_create))
+        .route(
+            "/api/v1/fabushi/feed/posts/{id}",
+            patch(feed_posts_patch).delete(feed_posts_delete),
+        )
+        .route("/api/v1/fabushi/feed/reorder", post(feed_reorder_post))
+        .route("/api/v1/fabushi/feed/posts/{id}/like", post(feed_posts_like))
+        .route("/api/v1/fabushi/feed/posts/{id}/read", post(feed_posts_read))
+        .route(
+            "/api/v1/fabushi/feed/brief",
+            get(feed_brief_get).put(feed_brief_put),
+        )
+        .route("/api/v1/fabushi/feed/taste", get(feed_taste_get))
         .route(
             "/api/v1/fabushi/gateway/v1/models",
             get(magpie_api::magpie_gateway_models),
@@ -2659,5 +3165,207 @@ mod tests {
         assert!(unauth.headers().get("x-request-id").is_some());
         let unauth_json = read_json(unauth).await;
         assert!(unauth_json["hint"].as_str().is_some_and(|h| h.contains("Bearer")));
+    }
+
+    #[tokio::test]
+    async fn personal_feed_routes_auth_crud_reorder_brief_taste_and_honest_503() {
+        let state = Arc::new(AppState::new(ServerConfig::default()));
+        let app = build_router_with_state(Arc::clone(&state));
+
+        // 1. AuthBearer protection
+        let unauth = send_req(&app, Method::GET, "/api/v1/fabushi/feed", None, None).await;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let auth_a = format!("Bearer {}", issue_test_bearer(&app, "feed_user_a").await);
+        let auth_b = format!("Bearer {}", issue_test_bearer(&app, "feed_user_b").await);
+
+        // 2. Initial snapshot returns default brief + schedule + taste
+        let init_resp = send_req(&app, Method::GET, "/api/v1/fabushi/feed", Some(&auth_a), None).await;
+        assert_eq!(init_resp.status(), StatusCode::OK);
+        let init_snap: FabushiFeedSnapshotResponse =
+            serde_json::from_value(read_json(init_resp).await).expect("parse init snapshot");
+        assert!(init_snap.items.is_empty());
+        assert!(!init_snap.brief.brief_text.is_empty());
+
+        // 3. Create two posts (public link kept, private loopback link stripped)
+        let create_1 = json!({
+            "title": "Rust Compiler Notes",
+            "body": "Faster incremental builds worth tracking.",
+            "category": "Rust",
+            "source_links": [
+                { "label": "Rust Blog", "url": "https://blog.rust-lang.org/" },
+                { "label": "Internal", "url": "http://127.0.0.1:9000/secret" }
+            ]
+        })
+        .to_string();
+        let resp_1 = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/feed/posts",
+            Some(&auth_a),
+            Some(&create_1),
+        )
+        .await;
+        assert_eq!(resp_1.status(), StatusCode::CREATED);
+        let post_1: FabushiFeedPostDto =
+            serde_json::from_value(read_json(resp_1).await).expect("parse post 1");
+        assert_eq!(post_1.source_links.len(), 1);
+        assert!(post_1.source_links[0].url.starts_with("https://blog.rust-lang.org/"));
+
+        let create_2 = json!({
+            "title": "GPUI Layout Dispatch",
+            "body": "Editorial feed docked sidebar polish.",
+            "category": "GPUI",
+            "action_kind": "start_now",
+            "action_prompt": "Inspect editorial feed layout"
+        })
+        .to_string();
+        let resp_2 = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/feed/posts",
+            Some(&auth_a),
+            Some(&create_2),
+        )
+        .await;
+        assert_eq!(resp_2.status(), StatusCode::CREATED);
+        let post_2: FabushiFeedPostDto =
+            serde_json::from_value(read_json(resp_2).await).expect("parse post 2");
+
+        // 4. Patch post 1
+        let patch_body = json!({ "title": "Rust Compiler Notes (Updated)" }).to_string();
+        let patched = send_req(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/fabushi/feed/posts/{}", post_1.id),
+            Some(&auth_a),
+            Some(&patch_body),
+        )
+        .await;
+        assert_eq!(patched.status(), StatusCode::OK);
+        let patched_dto: FabushiFeedPostDto =
+            serde_json::from_value(read_json(patched).await).expect("parse patched");
+        assert_eq!(patched_dto.title, "Rust Compiler Notes (Updated)");
+
+        // 5. Reorder posts explicitly (post_2 above post_1)
+        let reorder_body = json!({ "ordered_post_ids": [&post_2.id, &post_1.id] }).to_string();
+        let reordered = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/feed/reorder",
+            Some(&auth_a),
+            Some(&reorder_body),
+        )
+        .await;
+        assert_eq!(reordered.status(), StatusCode::OK);
+        let reordered_dto: FabushiFeedReorderResponse =
+            serde_json::from_value(read_json(reordered).await).expect("parse reorder");
+        assert_eq!(reordered_dto.reordered_count, 2);
+        assert_eq!(reordered_dto.items[0].post.id, post_2.id);
+
+        // 6. Toggle like & mark read
+        let liked = send_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/fabushi/feed/posts/{}/like", post_1.id),
+            Some(&auth_a),
+            None,
+        )
+        .await;
+        assert_eq!(liked.status(), StatusCode::OK);
+        let liked_dto: FabushiFeedPostDto =
+            serde_json::from_value(read_json(liked).await).expect("parse liked");
+        assert!(liked_dto.is_liked);
+
+        let read_resp = send_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/fabushi/feed/posts/{}/read", post_1.id),
+            Some(&auth_a),
+            None,
+        )
+        .await;
+        assert_eq!(read_resp.status(), StatusCode::OK);
+        let read_dto: FabushiFeedPostDto =
+            serde_json::from_value(read_json(read_resp).await).expect("parse read");
+        assert!(read_dto.is_read);
+
+        // 7. Brief get/put & Taste get
+        let brief_get = send_req(
+            &app,
+            Method::GET,
+            "/api/v1/fabushi/feed/brief",
+            Some(&auth_a),
+            None,
+        )
+        .await;
+        assert_eq!(brief_get.status(), StatusCode::OK);
+
+        let brief_put_body = json!({
+            "brief_text": "Curate deep Rust compiler and GPUI engineering notes only."
+        })
+        .to_string();
+        let brief_put = send_req(
+            &app,
+            Method::PUT,
+            "/api/v1/fabushi/feed/brief",
+            Some(&auth_a),
+            Some(&brief_put_body),
+        )
+        .await;
+        assert_eq!(brief_put.status(), StatusCode::OK);
+        let brief_res: FabushiFeedUpdateBriefResponse =
+            serde_json::from_value(read_json(brief_put).await).expect("parse brief update");
+        assert!(brief_res.changed);
+        assert!(brief_res.triggered_generation);
+
+        let taste_resp = send_req(
+            &app,
+            Method::GET,
+            "/api/v1/fabushi/feed/taste",
+            Some(&auth_a),
+            None,
+        )
+        .await;
+        assert_eq!(taste_resp.status(), StatusCode::OK);
+        let taste_dto: FabushiFeedTasteProfileDto =
+            serde_json::from_value(read_json(taste_resp).await).expect("parse taste");
+        assert!(!taste_dto.reaction_signals.is_empty());
+
+        // 8. Honest 503 Service Unavailable when generating with no configured LLM provider
+        let gen_resp = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/feed/generate",
+            Some(&auth_a),
+            Some(r#"{"topic_instruction":"Rust async updates"}"#),
+        )
+        .await;
+        assert_eq!(gen_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let unavail: FabushiProviderUnavailableDto =
+            serde_json::from_value(read_json(gen_resp).await).expect("parse unavailable");
+        assert_eq!(unavail.error.code, "feed_provider_unavailable");
+        assert_eq!(unavail.outcome, "unavailable");
+
+        // 9. Strict per-user tenant isolation: user B sees zero posts from user A
+        let snap_b_resp = send_req(&app, Method::GET, "/api/v1/fabushi/feed", Some(&auth_b), None).await;
+        assert_eq!(snap_b_resp.status(), StatusCode::OK);
+        let snap_b: FabushiFeedSnapshotResponse =
+            serde_json::from_value(read_json(snap_b_resp).await).expect("parse snap B");
+        assert!(snap_b.items.is_empty());
+
+        // 10. Delete post 1
+        let del_resp = send_req(
+            &app,
+            Method::DELETE,
+            &format!("/api/v1/fabushi/feed/posts/{}", post_1.id),
+            Some(&auth_a),
+            None,
+        )
+        .await;
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        let del_dto: FabushiFeedDeleteResponse =
+            serde_json::from_value(read_json(del_resp).await).expect("parse delete");
+        assert!(del_dto.deleted);
     }
 }

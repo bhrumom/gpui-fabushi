@@ -720,6 +720,7 @@ impl AppShell {
         let scope_slug = self.active_account_scope_slug();
         if let Some(ref existing) = self.fabushi_harness {
             if existing.matches_scope(&self.preferences_dir, scope_slug.as_deref()) {
+                existing.start_autonomous_feed_scheduler(self.client.runtime().handle());
                 return Arc::clone(existing);
             }
         }
@@ -750,6 +751,7 @@ impl AppShell {
         if self.persist_account_stores {
             let _ = harness.start_workflow_scheduler_on(self.client.runtime().handle());
         }
+        harness.start_autonomous_feed_scheduler(self.client.runtime().handle());
         self.fabushi_harness = Some(Arc::clone(&harness));
         harness
     }
@@ -5256,6 +5258,19 @@ impl Render for AppShell {
         {
             let _ = self.consume_embedded_miniapp_focus_claims(cx);
         }
+        if self.is_authenticated
+            && self.active_panel == ActiveWorkspacePanel::Chats
+            && self.composer.read(cx).is_input_focused
+            && self
+                .community_workspace
+                .as_ref()
+                .is_some_and(|cw| cw.read(cx).has_focused_text_input())
+        {
+            if let Some(cw) = self.community_workspace.clone() {
+                cw.update(cx, |w, wcx| w.blur_active_input(wcx));
+            }
+            self.community_ime_preedit_input_gen = None;
+        }
 
         let vp = window.viewport_size();
         let (vp_w, vp_h) = (f32::from(vp.width), f32::from(vp.height));
@@ -6587,6 +6602,17 @@ impl Render for AppShell {
                             cx.notify();
                             return;
                         }
+                        if this.is_side_panel_feed_visible(cx) {
+                            if let Some(cw) = this.community_workspace.clone() {
+                                if cw.update(cx, |w, wcx| {
+                                    w.handle_editorial_key_down("escape", false, false, wcx)
+                                }) {
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                    return;
+                                }
+                            }
+                        }
                         if this.close_unified_side_panel_popovers() {
                             cx.stop_propagation();
                             cx.notify();
@@ -6929,6 +6955,79 @@ impl Render for AppShell {
                                                             ),
                                                     )
                                                 })
+                                                .when(
+                                                    !right_panel_slot_open
+                                                        && use_unified_openbot_side_panel
+                                                        && !unified_maximized,
+                                                    |s| {
+                                                        let ob_hdr = pal.openbot_palette();
+                                                        let feed_unread = self
+                                                            .apple_sidebar
+                                                            .read(cx)
+                                                            .community_unread_count;
+                                                        let feed_lbl =
+                                                            tr_str(&lang_hdr, "动态", "Feed");
+                                                        s.child(
+                                                            div()
+                                                                .id("hdr-open-feed-side-panel")
+                                                                .relative()
+                                                                .cursor_pointer()
+                                                                .h(px(26.0))
+                                                                .px(px(8.0))
+                                                                .mr(px(6.0))
+                                                                .flex_shrink_0()
+                                                                .rounded(px(7.0))
+                                                                .bg(ob_hdr.bg_control())
+                                                                .border_1()
+                                                                .border_color(
+                                                                    ob_hdr.border_hairline(),
+                                                                )
+                                                                .hover(|st| {
+                                                                    st.bg(ob_hdr.bg_control_hover())
+                                                                })
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(5.0))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(|this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.open_unified_side_panel_pane(
+                                                                            crate::views::openbot::side_panel::SidePanelPaneKind::Feed,
+                                                                            cx,
+                                                                        );
+                                                                    }),
+                                                                )
+                                                                .child(
+                                                                    crate::views::stage::openbot_stage_chrome::openbot_stage_icon(
+                                                                        crate::views::stage::openbot_stage_chrome::OpenBotStageIcon::Sparkles,
+                                                                        13.0,
+                                                                        ob_hdr.text_secondary(),
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(12.0))
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(
+                                                                            ob_hdr.text_primary(),
+                                                                        )
+                                                                        .child(feed_lbl),
+                                                                )
+                                                                .when(feed_unread > 0, |pill| {
+                                                                    pill.child(
+                                                                        div()
+                                                                            .w(px(6.0))
+                                                                            .h(px(6.0))
+                                                                            .rounded_full()
+                                                                            .bg(ob_hdr.accent()),
+                                                                    )
+                                                                }),
+                                                        )
+                                                    },
+                                                )
                                                 .when(right_panel_slot_open, |s| {
                                                     if use_unified_openbot_side_panel {
                                                         s.child(

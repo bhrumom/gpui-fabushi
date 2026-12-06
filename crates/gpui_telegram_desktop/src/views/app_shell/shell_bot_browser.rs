@@ -524,6 +524,10 @@ pub struct ShellBotBrowserState {
         Arc<parking_lot::RwLock<super::desktop_platform_im_bridge::DesktopCommunityIdentitySnapshot>>,
     /// Generation guard for the `DesktopPlatformImBridge` -> `AppShell` community event listener.
     pub platform_im_event_listener_generation: u64,
+    /// Generation guard for the `FabushiFeedService::subscribe_events()` silent UI refresh loop.
+    pub feed_event_listener_generation: u64,
+    /// Whether the `FabushiFeedService` broadcast listener task is currently active for this session.
+    pub feed_event_listener_running: bool,
 }
 
 impl Default for ShellBotBrowserState {
@@ -595,6 +599,8 @@ impl ShellBotBrowserState {
                 super::desktop_platform_im_bridge::DesktopCommunityIdentitySnapshot::default(),
             )),
             platform_im_event_listener_generation: 0,
+            feed_event_listener_generation: 0,
+            feed_event_listener_running: false,
         }
     }
 
@@ -612,6 +618,9 @@ impl ShellBotBrowserState {
         self.platform_im_identities.write().clear();
         self.platform_im_event_listener_generation =
             self.platform_im_event_listener_generation.wrapping_add(1);
+        self.feed_event_listener_generation =
+            self.feed_event_listener_generation.wrapping_add(1);
+        self.feed_event_listener_running = false;
         self.local_fabushi = None;
         *self.shared_local_fabushi.write() = None;
         if let Ok(mut reg) = self.shared_mcp_registry.write() {
@@ -2039,6 +2048,9 @@ impl AppShell {
         }
         *self.bot_browser.shared_local_fabushi.write() = Some(Arc::clone(&host));
         self.sync_browser_subagent_preferences_to_host(&host);
+        let feed_service = Arc::clone(self.ensure_fabushi_harness().feed_service());
+        let feed_user_id = self.session_sync.user_id.map(|uid| uid.to_string());
+        host.attach_feed_service_with_driver(feed_service, None, feed_user_id);
         self.bot_browser.local_fabushi = Some(host);
         self.sync_local_fabushi_provider_preferences();
     }
@@ -2133,7 +2145,8 @@ impl AppShell {
 
     /// Attaches an in-process `FabushiBotHost` and immediately synchronizes it into any
     /// already-open `BrowserWorkspace` instance plus live Marketplace connectors, MCP tools,
-    /// the unified background workflow scheduler, and `DesktopPlatformImBridge`.
+    /// the unified background workflow scheduler, local autonomous Editorial Feed driver/listener,
+    /// and `DesktopPlatformImBridge`.
     pub fn attach_local_fabushi_host_with_cx(
         &mut self,
         host: Arc<FabushiBotHost>,
@@ -2144,6 +2157,22 @@ impl AppShell {
         self.attach_desktop_platform_im_bridge_with_events(&host, cx);
         self.ensure_local_webmcp_bridge_listener(cx);
         self.sync_local_miniapp_bridge_snapshot(cx);
+        self.ensure_feed_event_listener(cx);
+        if let Some(cw) = self.community_workspace.clone() {
+            let feed_service = Arc::clone(self.ensure_fabushi_harness().feed_service());
+            let needs_attach = cw
+                .read(cx)
+                .feed_service
+                .as_ref()
+                .is_none_or(|cur| !Arc::ptr_eq(cur, &feed_service));
+            cw.update(cx, |w, wcx| {
+                if needs_attach {
+                    w.attach_feed_service(feed_service, wcx);
+                } else {
+                    w.refresh_editorial_feed(wcx);
+                }
+            });
+        }
         self.ensure_extension_bridge_started(cx);
         self.register_browser_origin_allow_always_persistence_hook(&host, cx);
         self.spawn_watch_runtime_listener(host, cx);
@@ -5515,14 +5544,46 @@ impl AppShell {
         }
         self.ensure_local_webmcp_bridge_listener(cx);
         self.sync_local_miniapp_bridge_snapshot(cx);
-        if !prompt.trim_start().starts_with("[REACTIVE_WAKEUP]") {
+        let is_reactive_wakeup = prompt.trim_start().starts_with("[REACTIVE_WAKEUP]");
+        if !is_reactive_wakeup {
             self.bot_browser.consecutive_auto_wakeups.insert(chat_id, 0);
         }
         self.bot_browser.local_turn_seq = self.bot_browser.local_turn_seq.wrapping_add(1);
         let turn_seq = self.bot_browser.local_turn_seq;
         let active_turns_arc = Arc::clone(&self.bot_browser.active_local_turns);
+        let (stage_thread_id, stage_draft_side_chat, stage_is_group) = {
+            let st = self.stage.read(cx);
+            if st.active_chat_id == Some(chat_id) {
+                (
+                    st.active_thread_id.clone(),
+                    st.draft_side_chat,
+                    st.is_effective_group_chat(),
+                )
+            } else {
+                (None, false, false)
+            }
+        };
+        let active_topic_id = self.active_topic_id_for_chat(chat_id);
+        let explicit_session_is_side = explicit_session_id.as_deref().is_some_and(|sid| {
+            let low = sid.to_ascii_lowercase();
+            low.contains("thread") || low.contains("side") || low.starts_with("group:")
+        });
         let session_id = explicit_session_id
             .unwrap_or_else(|| format!("local_chat_{chat_id}_bot_{}", target.bot_user_id));
+        let is_group_room = stage_is_group
+            || self
+                .session_sync
+                .rich_chats_by_id
+                .get(&chat_id)
+                .is_some_and(|rc| rc.is_group || rc.is_channel)
+            || gpui_telegram_agent::fabushi_bot::is_room_session_key(&session_id);
+        let is_eligible_main_chat_turn = !is_reactive_wakeup
+            && !explicit_session_is_side
+            && stage_thread_id.is_none()
+            && !stage_draft_side_chat
+            && active_topic_id.is_none()
+            && !is_group_room;
+        let user_prompt_for_feed = is_eligible_main_chat_turn.then(|| prompt.clone());
         self.bot_browser
             .active_browser_sessions
             .insert(session_id.clone(), session_id.clone());
@@ -6897,10 +6958,42 @@ impl AppShell {
                             .or_else(|| last_commentary_text.clone());
                         let is_sleeping_done = turn_entered_sleep;
                         let sleep_detail_done = sleep_status_detail.clone();
+                        let feed_turn_payload = (is_eligible_main_chat_turn && !is_sleeping_done)
+                            .then(|| {
+                                user_prompt_for_feed.clone().map(|user_message| {
+                                    let joined_reply = pairs_for_ui
+                                        .iter()
+                                        .map(|(_, t)| t.trim())
+                                        .filter(|t| !t.is_empty())
+                                        .collect::<Vec<_>>()
+                                        .join("\n\n");
+                                    let assistant_reply = if !joined_reply.is_empty() {
+                                        Some(joined_reply)
+                                    } else {
+                                        last_preview_text.clone()
+                                    };
+                                    fabushi_harness::feed::FeedMainChatTurn {
+                                        session_id: session_id.clone(),
+                                        user_message,
+                                        assistant_reply,
+                                        is_side_chat: false,
+                                        thread_id: None,
+                                        topic_id: None,
+                                        is_group_room: false,
+                                        occurred_at_ms: chrono::Utc::now().timestamp_millis(),
+                                    }
+                                })
+                            })
+                            .flatten();
 
                         let _ = weak.update(app, |shell, cx| {
                             if !fence.is_valid(shell) {
                                 return;
+                            }
+                            if let Some(feed_turn) = feed_turn_payload {
+                                let feed_svc =
+                                    shell.ensure_fabushi_harness().feed_service().clone();
+                                let _ = feed_svc.ingest_main_chat_signal(feed_turn);
                             }
                             let ts = format_authoritative_timestamp(Some(
                                 chrono::Utc::now().timestamp_millis(),

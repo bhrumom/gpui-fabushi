@@ -5,6 +5,11 @@
 
 use std::sync::Arc;
 
+use fabushi_harness::feed::{
+    CreateFeedPostInput, FabushiFeedService, FeedActionKind, FeedDriverError, FeedEvent,
+    FeedGenerationOutcome, FeedPreviewCard, FeedRankedItem, FeedSnapshot, FeedSourceLink,
+    FeedTriggerKind, UpdateFeedPostPatch,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_client::{
@@ -39,6 +44,14 @@ use super::community_page_view::{
     render_create_community_modal,
 };
 use super::composer_modal::{compute_composer_autocomplete, render_composer_modal};
+use super::editorial_feed::{
+    extract_domain_label, is_safe_http_url, render_editorial_feed,
+};
+use super::editorial_feed_controls::{
+    format_deadline_input_ms, parse_deadline_input_ms, EditorialActionKind,
+    EditorialFeedDisplayMode, EditorialFeedFilter, EditorialPostItem, EditorialPreviewCard,
+    EditorialScheduleInfo, EditorialSourceLink, EditorialTasteSummary, DEFAULT_EDITORIAL_BRIEF,
+};
 use super::explore_search_view::{
     build_search_request, filter_search_result_by_operators, render_advanced_search_modal,
     render_explore_search_view,
@@ -82,9 +95,11 @@ where
         .map_err(|_| "community tokio task cancelled".to_string())
 }
 
-/// Root GPUI desktop view for the fused Reddit + X Community workspace.
+/// Root GPUI desktop view for the minimalist Editorial Feed (`动态`) & legacy Community workspace.
 pub struct CommunityWorkspace {
     pub facade: CommunityClientFacade,
+    pub feed_service: Option<Arc<FabushiFeedService>>,
+    feed_event_sub_gen: u64,
     pub media_base_url: String,
     pub palette: TdesktopThemePalette,
     pub language_id: String,
@@ -115,6 +130,8 @@ impl CommunityWorkspace {
         }
         let mut ws = Self {
             facade,
+            feed_service: None,
+            feed_event_sub_gen: 0,
             media_base_url,
             palette: super::shared_widgets::community_openbot_palette(palette),
             language_id: language_id.into(),
@@ -958,6 +975,29 @@ impl CommunityWorkspace {
                     ActiveCommunityInput::AtprotoAppPassName => {
                         self.submit_create_app_password(cx);
                     }
+                    ActiveCommunityInput::EditorialBrief => {
+                        self.save_editorial_brief(cx);
+                    }
+                    ActiveCommunityInput::EditorialTopicPrompt => {
+                        self.trigger_editorial_generate_now(cx);
+                    }
+                    ActiveCommunityInput::EditorialManualTitle => {
+                        self.state.focus_input(ActiveCommunityInput::EditorialManualBody);
+                        cx.notify();
+                    }
+                    ActiveCommunityInput::EditorialManualBody
+                    | ActiveCommunityInput::EditorialManualLinkUrl => {
+                        self.submit_editorial_manual_post(cx);
+                    }
+                    ActiveCommunityInput::EditorialEditTitle => {
+                        self.state.focus_input(ActiveCommunityInput::EditorialEditBody);
+                        cx.notify();
+                    }
+                    ActiveCommunityInput::EditorialEditBody
+                    | ActiveCommunityInput::EditorialEditWhyShown
+                    | ActiveCommunityInput::EditorialEditDeadline => {
+                        self.save_edit_editorial_post(cx);
+                    }
                     ActiveCommunityInput::None => return false,
                 }
                 true
@@ -1039,6 +1079,33 @@ impl CommunityWorkspace {
                     ActiveCommunityInput::AtprotoAppPassName => {
                         ActiveCommunityInput::AtprotoNewHandle
                     }
+                    ActiveCommunityInput::EditorialBrief => {
+                        ActiveCommunityInput::EditorialTopicPrompt
+                    }
+                    ActiveCommunityInput::EditorialTopicPrompt => {
+                        ActiveCommunityInput::EditorialBrief
+                    }
+                    ActiveCommunityInput::EditorialManualTitle => {
+                        ActiveCommunityInput::EditorialManualBody
+                    }
+                    ActiveCommunityInput::EditorialManualBody => {
+                        ActiveCommunityInput::EditorialManualLinkUrl
+                    }
+                    ActiveCommunityInput::EditorialManualLinkUrl => {
+                        ActiveCommunityInput::EditorialManualTitle
+                    }
+                    ActiveCommunityInput::EditorialEditTitle => {
+                        ActiveCommunityInput::EditorialEditBody
+                    }
+                    ActiveCommunityInput::EditorialEditBody => {
+                        ActiveCommunityInput::EditorialEditWhyShown
+                    }
+                    ActiveCommunityInput::EditorialEditWhyShown => {
+                        ActiveCommunityInput::EditorialEditDeadline
+                    }
+                    ActiveCommunityInput::EditorialEditDeadline => {
+                        ActiveCommunityInput::EditorialEditTitle
+                    }
                     other => other,
                 };
                 self.state.focus_input(next);
@@ -1049,13 +1116,72 @@ impl CommunityWorkspace {
         }
     }
 
+    /// Returns `true` when any text input inside the minimalist Editorial Feed (`动态`) is focused.
+    pub fn has_active_editorial_input(&self) -> bool {
+        self.state.active_input.is_editorial_input()
+    }
+
+    /// Commits text / CJK IME input into the focused Editorial Feed input (used in both Standalone and DockedSidebar modes).
+    pub fn handle_editorial_ime_commit(&mut self, raw_text: &str, cx: &mut Context<Self>) -> bool {
+        if !self.has_active_editorial_input() {
+            return false;
+        }
+        self.insert_text_to_active_input(raw_text, cx)
+    }
+
+    /// Handles non-character keystrokes (`backspace`, `enter`, `tab`, `space`, `escape`) for the Editorial Feed.
+    pub fn handle_editorial_key_down(
+        &mut self,
+        key: &str,
+        is_shift: bool,
+        is_alt: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if key.eq_ignore_ascii_case("escape") {
+            return self.dismiss_editorial_escape(cx);
+        }
+        if !self.has_active_editorial_input() {
+            return false;
+        }
+        self.handle_non_char_key_input(key, is_shift, is_alt, cx)
+    }
+
+    fn dismiss_editorial_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.state.editorial.open_menu_post_id.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        if self.state.editorial.editing_post_id.is_some() {
+            self.cancel_edit_editorial_post(cx);
+            return true;
+        }
+        if self.has_active_editorial_input() {
+            self.state.blur_input();
+            cx.notify();
+            return true;
+        }
+        if self.state.editorial.manual_composer_open {
+            self.state.editorial.manual_composer_open = false;
+            self.state.editorial.manual_error = None;
+            cx.notify();
+            return true;
+        }
+        if self.state.editorial.controls_open {
+            self.state.editorial.controls_open = false;
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     /// Progressive Escape cascade inside Community (strictly matching visual Z-order):
     /// 1) Close topmost open Community popover (Identity Switcher / Algo Tuner / Explain / Award / Quote / Summon Bot)
     /// 2) Dismiss open Composer `@/#`/`c/` autocomplete popup
     /// 3) Close open Community modal sheet (Composer / Create Community / Edit Profile)
     /// 4) Close open inline List Editor / Bookmark Folder Move picker
-    /// 5) Blur focused Community text input
-    /// 6) Return `false` so `AppShell::dismiss_post_auth_escape` exits Community back to `Chats`.
+    /// 5) Dismiss open Editorial Feed menu/editor/input/controls
+    /// 6) Blur focused Community text input
+    /// 7) Return `false` so `AppShell::dismiss_post_auth_escape` exits Community back to `Chats`.
     pub fn handle_escape_key(&mut self, cx: &mut Context<Self>) -> bool {
         if self.state.active_popover.is_some() {
             self.state.active_popover = None;
@@ -1133,6 +1259,9 @@ impl CommunityWorkspace {
         if self.state.bookmark_moving_post_id.is_some() {
             self.state.bookmark_moving_post_id = None;
             cx.notify();
+            return true;
+        }
+        if !self.state.editorial.legacy_community_mode && self.dismiss_editorial_escape(cx) {
             return true;
         }
         if self.state.active_input != ActiveCommunityInput::None {
@@ -5165,7 +5294,798 @@ impl CommunityWorkspace {
         }
     }
 
-    /// Builds the full Bluesky-refactored Community GPUI element tree for a given window viewport width.
+    // -------------------------------------------------------------------------
+    // Local Autonomous Editorial Feed (`动态`) Bridge & Actions
+    // -------------------------------------------------------------------------
+
+    /// Attaches the local `FabushiFeedService` from `FabushiLocalHarness`, configures its Tokio
+    /// runtime handle for autonomous/brief-edit background generation, loads the initial snapshot,
+    /// and subscribes silently to real-time `FeedEvent` broadcasts.
+    pub fn attach_feed_service(
+        &mut self,
+        service: Arc<FabushiFeedService>,
+        cx: &mut Context<Self>,
+    ) {
+        let rt_handle = self.facade.runtime_handle().clone();
+        service.set_runtime_handle(rt_handle.clone());
+        self.feed_service = Some(Arc::clone(&service));
+        self.refresh_editorial_feed(cx);
+
+        let mut rx = service.subscribe_events();
+        self.feed_event_sub_gen = self.feed_event_sub_gen.wrapping_add(1);
+        let my_gen = self.feed_event_sub_gen;
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            loop {
+                let recv_pair = run_on_community_tokio(&rt_handle, async move {
+                    let ev = rx.recv().await;
+                    (rx, ev)
+                })
+                .await;
+                let Ok((next_rx, recv_res)) = recv_pair else {
+                    break;
+                };
+                rx = next_rx;
+                match recv_res {
+                    Ok(ev) => {
+                        let keep_going = weak
+                            .update(app, |this, cx| {
+                                if this.feed_event_sub_gen != my_gen {
+                                    return false;
+                                }
+                                this.apply_feed_event(ev, cx);
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let keep_going = weak
+                            .update(app, |this, cx| {
+                                if this.feed_event_sub_gen != my_gen {
+                                    return false;
+                                }
+                                this.refresh_editorial_feed(cx);
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_feed_event(&mut self, ev: FeedEvent, cx: &mut Context<Self>) {
+        match ev {
+            FeedEvent::GenerationStarted { .. } => {
+                self.state.editorial.is_generating = true;
+                self.state.editorial.provider_unavailable_reason = None;
+                cx.notify();
+            }
+            FeedEvent::GenerationFailed {
+                unavailable,
+                message,
+                ..
+            } => {
+                self.refresh_editorial_feed(cx);
+                self.state.editorial.is_generating = false;
+                if unavailable {
+                    self.state.editorial.provider_unavailable_reason = Some(message);
+                } else {
+                    self.state.editorial.status_notice = Some((message, true));
+                }
+                cx.notify();
+            }
+            FeedEvent::PostsChanged { .. }
+            | FeedEvent::BriefUpdated { .. }
+            | FeedEvent::TasteUpdated { .. }
+            | FeedEvent::ScheduleUpdated { .. } => {
+                self.refresh_editorial_feed(cx);
+            }
+        }
+    }
+
+    /// Reloads the ranked editorial feed, brief, taste profile, and local schedule from `FabushiFeedService`.
+    pub fn refresh_editorial_feed(&mut self, cx: &mut Context<Self>) {
+        let Some(svc) = self.feed_service.clone() else {
+            return;
+        };
+        if let Ok(snap) = svc.snapshot(120) {
+            self.apply_feed_snapshot(snap);
+            cx.notify();
+        }
+    }
+
+    fn apply_feed_snapshot(&mut self, snap: FeedSnapshot) {
+        let ed = &mut self.state.editorial;
+        let editing_brief = self.state.active_input == ActiveCommunityInput::EditorialBrief;
+        let brief_dirty = ed.brief_is_dirty();
+
+        ed.posts = snap.items.into_iter().map(map_ranked_feed_item).collect();
+        ed.brief_saved = snap.brief.brief_text.clone();
+        if !editing_brief && !brief_dirty {
+            ed.brief_draft = snap.brief.brief_text;
+        }
+        ed.brief_revision = snap.brief.revision.max(1) as u64;
+        ed.taste = EditorialTasteSummary {
+            summary_text: snap.taste.summary_text,
+            preferred_topics: snap.taste.preferred_topics,
+            avoid_topics: snap.taste.avoid_topics,
+            activity_score: snap.taste.activity_score,
+            updated_at_ms: (snap.taste.updated_at_ms > 0).then_some(snap.taste.updated_at_ms),
+        };
+        ed.schedule = EditorialScheduleInfo {
+            last_run_at_ms: snap.schedule.last_run_at_ms,
+            next_run_at_ms: snap.schedule.next_run_at_ms,
+            last_window: (!snap.schedule.last_window.trim().is_empty())
+                .then_some(snap.schedule.last_window),
+            last_status: snap.schedule.last_status.clone(),
+            last_error: snap.schedule.last_error.clone(),
+            runs_today: snap.schedule.runs_today.max(0) as u32,
+        };
+        ed.is_generating = snap.is_generating;
+        if snap.schedule.last_status.eq_ignore_ascii_case("unavailable") {
+            if ed.provider_unavailable_reason.is_none() {
+                ed.provider_unavailable_reason = snap.schedule.last_error;
+            }
+        } else if snap.schedule.last_status.eq_ignore_ascii_case("ok") {
+            ed.provider_unavailable_reason = None;
+        }
+    }
+
+    /// Sets whether the unified editorial renderer paints in Standalone (`image.png`) or DockedSidebar (`image_3.png`) layout.
+    pub fn set_editorial_display_mode(
+        &mut self,
+        mode: EditorialFeedDisplayMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.editorial.display_mode != mode {
+            self.state.editorial.display_mode = mode;
+            self.state.editorial.open_menu_post_id = None;
+            cx.notify();
+        }
+    }
+
+    /// Renders the minimalist editorial feed tuned for the Messages right sidebar (`image_3.png`).
+    pub fn render_docked_editorial_feed(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        render_editorial_feed(self, EditorialFeedDisplayMode::DockedSidebar, cx)
+    }
+
+    /// Renders the minimalist editorial feed for an explicit display mode without requiring `&mut Window`.
+    pub fn render_editorial_for_mode(
+        &mut self,
+        mode: EditorialFeedDisplayMode,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        render_editorial_feed(self, mode, cx)
+    }
+
+    pub fn editorial_unread_count(&self) -> u32 {
+        self.state.editorial.unread_count()
+    }
+
+    pub(super) fn toggle_dock_feed_to_messages(&mut self, cx: &mut Context<Self>) {
+        self.state.editorial.open_menu_post_id = None;
+        if self.has_active_editorial_input() {
+            self.state.blur_input();
+        }
+        self.emit_action(CommunityWorkspaceAction::ToggleDockFeedToMessages, cx);
+    }
+
+    pub(super) fn toggle_editorial_controls(&mut self, cx: &mut Context<Self>) {
+        let next = !self.state.editorial.controls_open;
+        self.state.editorial.controls_open = next;
+        self.state.editorial.open_menu_post_id = None;
+        if next && !self.state.editorial.brief_is_dirty() {
+            self.state.editorial.brief_draft = self.state.editorial.brief_saved.clone();
+        } else if !next && self.has_active_editorial_input() {
+            self.state.blur_input();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn focus_editorial_input(
+        &mut self,
+        target: ActiveCommunityInput,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.editorial.manual_error = None;
+        self.state.editorial.edit_error = None;
+        self.state.focus_input(target);
+        cx.notify();
+    }
+
+    pub(super) fn save_editorial_brief(&mut self, cx: &mut Context<Self>) {
+        let lang = self.language_id.as_str();
+        let trimmed = self.state.editorial.brief_draft.trim().to_string();
+        if trimmed.is_empty() {
+            self.state.editorial.status_notice = Some((
+                tr_str(lang, "Brief 提示词不能为空", "Brief cannot be empty").to_string(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        if self.state.active_input == ActiveCommunityInput::EditorialBrief {
+            self.state.blur_input();
+        }
+        let Some(svc) = self.feed_service.clone() else {
+            self.state.editorial.brief_saved = trimmed.clone();
+            self.state.editorial.brief_draft = trimmed;
+            self.state.editorial.provider_unavailable_reason = Some(
+                tr_str(
+                    lang,
+                    "本地动态服务尚未就绪，请先配置可用 AI 模型",
+                    "Local feed service is not ready; configure an AI provider first",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+
+        match svc.update_brief(&trimmed, "user") {
+            Ok(res) => {
+                self.state.editorial.brief_saved = res.brief.brief_text.clone();
+                self.state.editorial.brief_draft = res.brief.brief_text;
+                self.state.editorial.brief_revision = res.brief.revision.max(1) as u64;
+                if res.changed {
+                    self.state.editorial.provider_unavailable_reason = None;
+                    self.state.editorial.is_generating = true;
+                    self.state.editorial.status_notice = Some((
+                        tr_str(
+                            lang,
+                            "Brief 已保存，正在为你生成新动态…",
+                            "Brief saved — generating a fresh post…",
+                        )
+                        .to_string(),
+                        false,
+                    ));
+                    if !res.triggered_generation {
+                        self.spawn_editorial_generation(svc, None, FeedTriggerKind::BriefChanged, cx);
+                    }
+                } else {
+                    self.state.editorial.status_notice = Some((
+                        tr_str(lang, "Brief 内容未发生变化", "Brief is unchanged").to_string(),
+                        false,
+                    ));
+                }
+            }
+            Err(err) => {
+                self.state.editorial.status_notice = Some((err.to_string(), true));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn reset_editorial_brief_default(&mut self, cx: &mut Context<Self>) {
+        self.state.editorial.brief_draft = DEFAULT_EDITORIAL_BRIEF.to_string();
+        self.state.editorial.status_notice = None;
+        cx.notify();
+    }
+
+    pub(super) fn trigger_editorial_generate_now(&mut self, cx: &mut Context<Self>) {
+        let lang = self.language_id.as_str();
+        let topic = self.state.editorial.topic_prompt_draft.trim().to_string();
+        let topic_opt = (!topic.is_empty()).then_some(topic);
+        self.state.editorial.topic_prompt_draft.clear();
+        if self.state.active_input == ActiveCommunityInput::EditorialTopicPrompt {
+            self.state.blur_input();
+        }
+        let Some(svc) = self.feed_service.clone() else {
+            self.state.editorial.provider_unavailable_reason = Some(
+                tr_str(
+                    lang,
+                    "本地动态服务尚未就绪，请先配置可用 AI 模型",
+                    "Local feed service is not ready; configure an AI provider first",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        self.state.editorial.is_generating = true;
+        self.state.editorial.provider_unavailable_reason = None;
+        self.state.editorial.status_notice = None;
+        cx.notify();
+        self.spawn_editorial_generation(svc, topic_opt, FeedTriggerKind::OnDemand, cx);
+    }
+
+    fn spawn_editorial_generation(
+        &mut self,
+        svc: Arc<FabushiFeedService>,
+        topic: Option<String>,
+        trigger: FeedTriggerKind,
+        cx: &mut Context<Self>,
+    ) {
+        let rt_handle = self.facade.runtime_handle().clone();
+        let is_zh = self.language_id.starts_with("zh");
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let outcome = run_on_community_tokio(&rt_handle, async move {
+                svc.generate_now(topic, trigger).await
+            })
+            .await;
+            let _ = weak.update(app, |this, cx| {
+                this.state.editorial.is_generating = false;
+                this.refresh_editorial_feed(cx);
+                match outcome {
+                    Ok(Ok(FeedGenerationOutcome::Created { .. })) => {
+                        this.state.editorial.provider_unavailable_reason = None;
+                        this.state.editorial.status_notice = Some((
+                            if is_zh {
+                                "已为你生成一条新动态".to_string()
+                            } else {
+                                "Generated a new feed post".to_string()
+                            },
+                            false,
+                        ));
+                    }
+                    Ok(Ok(FeedGenerationOutcome::SkippedDuplicate { reason })) => {
+                        this.state.editorial.status_notice = Some((reason, false));
+                    }
+                    Ok(Err(FeedDriverError::Unavailable(msg))) => {
+                        this.state.editorial.provider_unavailable_reason = Some(msg);
+                    }
+                    Ok(Err(FeedDriverError::Failed(msg))) => {
+                        this.state.editorial.status_notice = Some((msg, true));
+                    }
+                    Err(err) => {
+                        this.state.editorial.status_notice = Some((err, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn toggle_editorial_manual_composer(&mut self, cx: &mut Context<Self>) {
+        let next = !self.state.editorial.manual_composer_open;
+        self.state.editorial.manual_composer_open = next;
+        self.state.editorial.manual_error = None;
+        if next {
+            self.state
+                .focus_input(ActiveCommunityInput::EditorialManualTitle);
+        } else if matches!(
+            self.state.active_input,
+            ActiveCommunityInput::EditorialManualTitle
+                | ActiveCommunityInput::EditorialManualBody
+                | ActiveCommunityInput::EditorialManualLinkUrl
+        ) {
+            self.state.blur_input();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn submit_editorial_manual_post(&mut self, cx: &mut Context<Self>) {
+        let lang = self.language_id.as_str();
+        let title = self.state.editorial.manual_title_draft.trim().to_string();
+        let body = self.state.editorial.manual_body_draft.trim().to_string();
+        let link_raw = self.state.editorial.manual_link_url_draft.trim().to_string();
+        if title.is_empty() || body.is_empty() {
+            self.state.editorial.manual_error = Some(
+                tr_str(
+                    lang,
+                    "请填写标题和正文内容",
+                    "Please enter both a headline and body",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        if !link_raw.is_empty() && !is_safe_http_url(&link_raw) {
+            self.state.editorial.manual_error = Some(
+                tr_str(
+                    lang,
+                    "参考链接必须以 http:// 或 https:// 开头",
+                    "Reference URL must start with http:// or https://",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(svc) = self.feed_service.clone() else {
+            self.state.editorial.manual_error = Some(
+                tr_str(lang, "本地动态服务尚未就绪", "Local feed service not ready").to_string(),
+            );
+            cx.notify();
+            return;
+        };
+
+        let mut source_links = Vec::new();
+        let mut preview_cards = Vec::new();
+        if !link_raw.is_empty() {
+            let domain = extract_domain_label(&link_raw);
+            source_links.push(FeedSourceLink {
+                label: domain.clone(),
+                url: link_raw.clone(),
+                domain: domain.clone(),
+            });
+            let excerpt: String = body.chars().take(120).collect();
+            preview_cards.push(FeedPreviewCard {
+                title: title.clone(),
+                excerpt,
+                url: link_raw,
+                site_name: domain.clone(),
+                domain,
+                image_url: None,
+            });
+        }
+        let action_kind = match self.state.editorial.manual_action_kind {
+            EditorialActionKind::Discuss => FeedActionKind::Discuss,
+            EditorialActionKind::StartNow => FeedActionKind::StartNow,
+        };
+        let input = CreateFeedPostInput {
+            title,
+            body,
+            icon: Some("📝".to_string()),
+            category: Some("manual".to_string()),
+            why_shown: Some(
+                tr_str(lang, "你手动添加的动态", "Manually added by you").to_string(),
+            ),
+            source_links,
+            preview_cards,
+            action_kind,
+            action_label: None,
+            action_prompt: None,
+            deadline_at_ms: None,
+            author_name: Some("You".to_string()),
+            trigger_kind: Some(FeedTriggerKind::UserCreated),
+            manual_rank: None,
+        };
+
+        match svc.create_post(input) {
+            Ok(_) => {
+                self.state.editorial.manual_title_draft.clear();
+                self.state.editorial.manual_body_draft.clear();
+                self.state.editorial.manual_link_url_draft.clear();
+                self.state.editorial.manual_error = None;
+                self.state.editorial.manual_composer_open = false;
+                self.state.blur_input();
+                self.refresh_editorial_feed(cx);
+            }
+            Err(err) => {
+                self.state.editorial.manual_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn set_editorial_filter(
+        &mut self,
+        filter: EditorialFeedFilter,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.editorial.filter = filter;
+        self.state.editorial.open_menu_post_id = None;
+        cx.notify();
+    }
+
+    pub(super) fn mark_all_editorial_posts_read(&mut self, cx: &mut Context<Self>) {
+        if let Some(svc) = self.feed_service.clone() {
+            let _ = svc.mark_all_read();
+            self.refresh_editorial_feed(cx);
+        }
+    }
+
+    pub(super) fn enter_legacy_community_mode(&mut self, cx: &mut Context<Self>) {
+        self.state.editorial.legacy_community_mode = true;
+        self.state.editorial.controls_open = false;
+        self.state.editorial.open_menu_post_id = None;
+        self.state.blur_input();
+        cx.notify();
+    }
+
+    pub(super) fn exit_legacy_community_mode(&mut self, cx: &mut Context<Self>) {
+        self.state.editorial.legacy_community_mode = false;
+        self.state.route = CommunityRoute::Feed;
+        self.state.route_stack.clear();
+        self.state.active_modal = None;
+        self.state.active_popover = None;
+        self.state.blur_input();
+        cx.notify();
+    }
+
+    pub(super) fn open_editorial_provider_settings(&mut self, cx: &mut Context<Self>) {
+        self.emit_action(CommunityWorkspaceAction::OpenProviderSettings, cx);
+    }
+
+    pub(super) fn open_editorial_url(&mut self, url: String, cx: &mut Context<Self>) {
+        let trimmed = url.trim();
+        if is_safe_http_url(trimmed) {
+            self.emit_action(
+                CommunityWorkspaceAction::OpenExternalUrl(trimmed.to_string()),
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn toggle_editorial_post_like(&mut self, post_id: String, cx: &mut Context<Self>) {
+        if let Some(svc) = self.feed_service.clone() {
+            let _ = svc.toggle_like(&post_id);
+            self.refresh_editorial_feed(cx);
+        } else if let Some(post) = self
+            .state
+            .editorial
+            .posts
+            .iter_mut()
+            .find(|p| p.id == post_id)
+        {
+            post.is_liked = !post.is_liked;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_editorial_post_read(&mut self, post_id: String, cx: &mut Context<Self>) {
+        self.state.editorial.open_menu_post_id = None;
+        let currently_read = self
+            .state
+            .editorial
+            .posts
+            .iter()
+            .find(|p| p.id == post_id)
+            .is_some_and(|p| p.is_read);
+        if let Some(svc) = self.feed_service.clone() {
+            let _ = svc.mark_read(&post_id, !currently_read);
+            self.refresh_editorial_feed(cx);
+        } else if let Some(post) = self
+            .state
+            .editorial
+            .posts
+            .iter_mut()
+            .find(|p| p.id == post_id)
+        {
+            post.is_read = !currently_read;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn mark_editorial_post_read(&mut self, post_id: String, cx: &mut Context<Self>) {
+        let is_unread = self
+            .state
+            .editorial
+            .posts
+            .iter()
+            .find(|p| p.id == post_id)
+            .is_some_and(|p| !p.is_read);
+        if !is_unread {
+            return;
+        }
+        if let Some(svc) = self.feed_service.clone() {
+            let _ = svc.mark_read(&post_id, true);
+            self.refresh_editorial_feed(cx);
+        } else if let Some(post) = self
+            .state
+            .editorial
+            .posts
+            .iter_mut()
+            .find(|p| p.id == post_id)
+        {
+            post.is_read = true;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn discuss_editorial_post(&mut self, post_id: String, cx: &mut Context<Self>) {
+        self.state.editorial.open_menu_post_id = None;
+        let Some((title, excerpt)) = self
+            .state
+            .editorial
+            .posts
+            .iter()
+            .find(|p| p.id == post_id)
+            .map(|p| {
+                let snip: String = p.body.chars().take(140).collect();
+                (p.title.clone(), snip)
+            })
+        else {
+            return;
+        };
+        if let Some(svc) = self.feed_service.clone() {
+            let _ = svc.mark_read(&post_id, true);
+            let _ = svc.record_discussion(&post_id, Some(&title));
+            self.refresh_editorial_feed(cx);
+        }
+        self.emit_action(
+            CommunityWorkspaceAction::DiscussFeedPost {
+                post_id,
+                title,
+                excerpt,
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn start_editorial_post_action(&mut self, post_id: String, cx: &mut Context<Self>) {
+        self.state.editorial.open_menu_post_id = None;
+        let is_zh = self.language_id.starts_with("zh");
+        let Some((title, prompt)) = self
+            .state
+            .editorial
+            .posts
+            .iter()
+            .find(|p| p.id == post_id)
+            .map(|p| {
+                let explicit = p
+                    .action_prompt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let prompt = explicit.unwrap_or_else(|| {
+                    let snip: String = p.body.chars().take(160).collect();
+                    if is_zh {
+                        format!("请帮我立即开始处理这条动态：{}\n{}", p.title, snip)
+                    } else {
+                        format!("Help me start on this feed item: {}\n{}", p.title, snip)
+                    }
+                });
+                (p.title.clone(), prompt)
+            })
+        else {
+            return;
+        };
+        if let Some(svc) = self.feed_service.clone() {
+            let _ = svc.mark_read(&post_id, true);
+            let _ = svc.record_action(&post_id, Some(&title));
+            self.refresh_editorial_feed(cx);
+        }
+        self.emit_action(
+            CommunityWorkspaceAction::StartFeedPostAction {
+                post_id,
+                title,
+                prompt,
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn toggle_editorial_post_menu(&mut self, post_id: String, cx: &mut Context<Self>) {
+        if self.state.editorial.open_menu_post_id.as_deref() == Some(post_id.as_str()) {
+            self.state.editorial.open_menu_post_id = None;
+        } else {
+            self.state.editorial.open_menu_post_id = Some(post_id);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_editorial_post_why_shown(
+        &mut self,
+        post_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.editorial.open_menu_post_id = None;
+        if !self.state.editorial.expanded_why_post_ids.remove(&post_id) {
+            self.state.editorial.expanded_why_post_ids.insert(post_id);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn begin_edit_editorial_post(&mut self, post_id: String, cx: &mut Context<Self>) {
+        self.state.editorial.open_menu_post_id = None;
+        let Some(post) = self
+            .state
+            .editorial
+            .posts
+            .iter()
+            .find(|p| p.id == post_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.state.editorial.editing_post_id = Some(post_id);
+        self.state.editorial.edit_title_draft = post.title;
+        self.state.editorial.edit_body_draft = post.body;
+        self.state.editorial.edit_why_draft = post.why_shown;
+        self.state.editorial.edit_deadline_draft = format_deadline_input_ms(post.deadline_at_ms);
+        self.state.editorial.edit_error = None;
+        self.state
+            .focus_input(ActiveCommunityInput::EditorialEditTitle);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_edit_editorial_post(&mut self, cx: &mut Context<Self>) {
+        self.state.editorial.editing_post_id = None;
+        self.state.editorial.edit_error = None;
+        if matches!(
+            self.state.active_input,
+            ActiveCommunityInput::EditorialEditTitle
+                | ActiveCommunityInput::EditorialEditBody
+                | ActiveCommunityInput::EditorialEditWhyShown
+                | ActiveCommunityInput::EditorialEditDeadline
+        ) {
+            self.state.blur_input();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn save_edit_editorial_post(&mut self, cx: &mut Context<Self>) {
+        let lang = self.language_id.as_str();
+        let Some(post_id) = self.state.editorial.editing_post_id.clone() else {
+            return;
+        };
+        let title = self.state.editorial.edit_title_draft.trim().to_string();
+        let body = self.state.editorial.edit_body_draft.trim().to_string();
+        let why = self.state.editorial.edit_why_draft.trim().to_string();
+        if title.is_empty() || body.is_empty() {
+            self.state.editorial.edit_error = Some(
+                tr_str(lang, "标题和正文不能为空", "Title and body cannot be empty").to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let deadline_opt = match parse_deadline_input_ms(&self.state.editorial.edit_deadline_draft)
+        {
+            Ok(v) => v,
+            Err(err) => {
+                self.state.editorial.edit_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        if let Some(svc) = self.feed_service.clone() {
+            let patch = UpdateFeedPostPatch {
+                title: Some(title),
+                body: Some(body),
+                why_shown: Some(why),
+                deadline_at_ms: Some(deadline_opt),
+                ..Default::default()
+            };
+            match svc.update_post(&post_id, patch) {
+                Ok(_) => {
+                    self.cancel_edit_editorial_post(cx);
+                    self.refresh_editorial_feed(cx);
+                }
+                Err(err) => {
+                    self.state.editorial.edit_error = Some(err.to_string());
+                    cx.notify();
+                }
+            }
+        } else {
+            self.cancel_edit_editorial_post(cx);
+        }
+    }
+
+    pub(super) fn move_editorial_post(
+        &mut self,
+        post_id: String,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.editorial.open_menu_post_id = None;
+        if let Some(svc) = self.feed_service.clone() {
+            let _ = svc.move_post(&post_id, delta);
+            self.refresh_editorial_feed(cx);
+        }
+    }
+
+    pub(super) fn delete_editorial_post(&mut self, post_id: String, cx: &mut Context<Self>) {
+        self.state.editorial.open_menu_post_id = None;
+        if let Some(svc) = self.feed_service.clone() {
+            let _ = svc.delete_post(&post_id, Some("user_deleted"));
+            self.refresh_editorial_feed(cx);
+        } else {
+            self.state.editorial.posts.retain(|p| p.id != post_id);
+            cx.notify();
+        }
+    }
+
+    /// Builds the active Community GPUI element tree for a given window viewport width.
+    ///
+    /// By default renders the minimalist single-column Editorial Feed (`动态`, `image.png` / `image_3.png`),
+    /// while preserving legacy Bluesky/ATProto Community routes when explicitly entered or under route tests.
     pub fn render_for_viewport_width(
         &mut self,
         viewport_width_px: f32,
@@ -5179,7 +6099,18 @@ impl CommunityWorkspace {
             BlueskyLayoutSpec::resolve(viewport_width_px, self.host_sidebar_width_px);
         self.state.bsky_last_layout = bsky_layout;
 
+        let showing_legacy_surface = self.state.editorial.legacy_community_mode
+            || self.state.route != CommunityRoute::Feed
+            || self.state.active_modal.is_some()
+            || self.state.active_popover.is_some();
+
+        if !showing_legacy_surface {
+            return render_editorial_feed(self, self.state.editorial.display_mode, cx);
+        }
+
         let bsky = self.bsky_palette();
+        let ob = self.palette.openbot_palette();
+        let lang = self.language_id.as_str();
         let is_mobile = bsky_layout.breakpoint == BlueskyBreakpoint::MobileOneCol;
         let show_right = bsky_layout.right_nav_visible
             && !matches!(
@@ -5188,6 +6119,7 @@ impl CommunityWorkspace {
             );
         let active_modal = self.state.active_modal;
         let active_popover = self.state.active_popover.clone();
+        let show_return_bar = self.state.editorial.legacy_community_mode;
         let center = self.render_route_content(cx);
 
         div()
@@ -5201,6 +6133,52 @@ impl CommunityWorkspace {
             .overflow_hidden()
             .flex()
             .flex_col()
+            .when(show_return_bar, |col| {
+                col.child(
+                    div()
+                        .id("legacy-community-return-bar")
+                        .w_full()
+                        .h(px(34.0))
+                        .px(px(14.0))
+                        .flex_shrink_0()
+                        .bg(ob.bg_surface())
+                        .border_b_1()
+                        .border_color(ob.border_hairline())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .id("legacy-community-back-to-editorial")
+                                .cursor_pointer()
+                                .px(px(9.0))
+                                .py(px(3.5))
+                                .rounded(px(6.0))
+                                .hover(|s| s.bg(ob.hover()))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_primary())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.exit_legacy_community_mode(cx);
+                                    }),
+                                )
+                                .child(tr_str(lang, "← 返回动态", "← Back to Feed")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(ob.text_muted())
+                                .child(tr_str(
+                                    lang,
+                                    "社区广场 / Bot 工作室",
+                                    "Community Hub / Bot Studio",
+                                )),
+                        ),
+                )
+            })
             .when(is_mobile, |col| col.child(render_compact_top_nav(self, cx)))
             .child(
                 div()
@@ -5252,6 +6230,53 @@ impl CommunityWorkspace {
                 root.child(self.render_active_popover_overlay(&pop, cx))
             })
             .into_any_element()
+    }
+}
+
+fn map_ranked_feed_item(item: FeedRankedItem) -> EditorialPostItem {
+    let p = item.post;
+    EditorialPostItem {
+        id: p.id,
+        title: p.title,
+        body: p.body,
+        icon: p.icon,
+        category: p.category,
+        why_shown: p.why_shown,
+        source_links: p
+            .source_links
+            .into_iter()
+            .map(|s| EditorialSourceLink {
+                label: s.label,
+                url: s.url,
+                domain: s.domain,
+            })
+            .collect(),
+        preview_cards: p
+            .preview_cards
+            .into_iter()
+            .map(|c| EditorialPreviewCard {
+                site_name: c.site_name,
+                tag: None,
+                title: c.title,
+                excerpt: c.excerpt,
+                domain: c.domain,
+                url: c.url,
+                image_url: c.image_url,
+            })
+            .collect(),
+        action_kind: match p.action_kind {
+            FeedActionKind::Discuss => EditorialActionKind::Discuss,
+            FeedActionKind::StartNow => EditorialActionKind::StartNow,
+        },
+        action_label: p.action_label,
+        action_prompt: p.action_prompt,
+        deadline_at_ms: p.deadline_at_ms,
+        is_read: p.is_read,
+        is_liked: p.is_liked,
+        manual_rank: p.manual_rank,
+        created_at_ms: p.created_at_ms,
+        usefulness_score: item.usefulness_score,
+        is_recent_bucket: item.is_recent_bucket,
     }
 }
 

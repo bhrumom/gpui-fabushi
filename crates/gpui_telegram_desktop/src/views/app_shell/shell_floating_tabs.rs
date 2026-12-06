@@ -215,6 +215,7 @@ impl FloatingTabContent {
                 WorkspaceCustomTabKind::Presentation => tr_str(lang, "演示", "Deck"),
             },
             Self::SidePane(pane) => match pane {
+                SidePanelPaneKind::Feed => tr_str(lang, "动态", "Feed"),
                 SidePanelPaneKind::Browser => tr_str(lang, "浏览器", "Browser"),
                 SidePanelPaneKind::MiniApps => tr_str(lang, "小程序", "Apps"),
                 SidePanelPaneKind::Files => tr_str(lang, "文件", "Files"),
@@ -1369,6 +1370,29 @@ impl AppShell {
                                 block.push_str(&format!("\nChanged Files:\n{}", files.join("\n")));
                             }
                         }
+                        SidePanelPaneKind::Feed => {
+                            if let Some(ref harness) = self.fabushi_harness {
+                                if let Ok(items) = harness.feed_service().list_ranked_posts(8) {
+                                    let titles: Vec<String> = items
+                                        .into_iter()
+                                        .map(|item| {
+                                            format!(
+                                                "- [{}] {} ({})",
+                                                item.post.id,
+                                                item.post.title,
+                                                if item.post.is_read { "read" } else { "unread" }
+                                            )
+                                        })
+                                        .collect();
+                                    if !titles.is_empty() {
+                                        block.push_str(&format!(
+                                            "\nVisible Editorial Feed Posts:\n{}",
+                                            titles.join("\n")
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                         SidePanelPaneKind::MiniApps => {
                             let names: Vec<String> = self
                                 .miniapps
@@ -1550,6 +1574,30 @@ mod tests {
         );
         assert_eq!(zh, "小程序");
         assert_eq!(en, "Mini Apps");
+    }
+
+    #[std::prelude::v1::test]
+    fn feed_side_panel_pane_is_registered_and_localized() {
+        assert!(SidePanelPaneKind::ALL.contains(&SidePanelPaneKind::Feed));
+        assert_eq!(SidePanelPaneKind::Feed.as_str(), "feed");
+        assert_eq!(SidePanelPaneKind::Feed.label(), "Feed");
+        assert_eq!(SidePanelPaneKind::parse("feed"), Some(SidePanelPaneKind::Feed));
+        assert_eq!(SidePanelPaneKind::parse("动态"), Some(SidePanelPaneKind::Feed));
+        assert_eq!(SidePanelPaneKind::parse("moments"), Some(SidePanelPaneKind::Feed));
+        assert_eq!(SidePanelPaneKind::parse("社区"), Some(SidePanelPaneKind::Feed));
+        let zh = SidePanelPaneKind::Feed.localized_tab_label(
+            crate::views::openbot::side_panel::SidePanelSettingsTarget::Assistant,
+            true,
+        );
+        let en = SidePanelPaneKind::Feed.localized_tab_label(
+            crate::views::openbot::side_panel::SidePanelSettingsTarget::Assistant,
+            false,
+        );
+        assert_eq!(zh, "动态");
+        assert_eq!(en, "Feed");
+        let content = FloatingTabContent::SidePane(SidePanelPaneKind::Feed);
+        assert_eq!(content.kind_badge(true), "动态");
+        assert_eq!(content.kind_badge(false), "Feed");
     }
 
     #[std::prelude::v1::test]

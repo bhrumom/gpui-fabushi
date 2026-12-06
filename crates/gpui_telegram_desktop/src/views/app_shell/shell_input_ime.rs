@@ -353,6 +353,15 @@ impl AppShell {
                 return ShellInputTarget::SidePanelCustomTabEditor;
             }
         }
+        if self.is_side_panel_feed_visible(cx)
+            && !self.composer.read(cx).is_input_focused
+            && self
+                .community_workspace
+                .as_ref()
+                .is_some_and(|cw| cw.read(cx).has_focused_text_input())
+        {
+            return ShellInputTarget::CommunityInput;
+        }
         if self.should_hide_composer(cx) {
             return ShellInputTarget::Absorbed;
         }
@@ -3884,8 +3893,22 @@ impl EntityInputHandler for AppShell {
             | ShellInputTarget::OrcaBotsInput
             | ShellInputTarget::OrcaIdeInput => {
                 let apple_w = self.apple_sidebar.read(cx).effective_width();
-                let caret_x =
-                    container.origin.x + px(apple_w + 260.0 + (char_count as f32 * 8.0).min(420.0));
+                let is_docked_feed = self.active_panel == ActiveWorkspacePanel::Chats
+                    && self.is_side_panel_feed_visible(cx);
+                let caret_x = if is_docked_feed {
+                    let sp_w = self
+                        .bot_fusion
+                        .side_panel
+                        .state
+                        .width_px
+                        .max(320.0);
+                    let panel_left =
+                        (f32::from(container.size.width) - sp_w).max(apple_w + 260.0);
+                    container.origin.x
+                        + px(panel_left + 28.0 + (char_count as f32 * 8.0).min((sp_w - 64.0).max(160.0)))
+                } else {
+                    container.origin.x + px(apple_w + 260.0 + (char_count as f32 * 8.0).min(420.0))
+                };
                 Bounds::new(
                     point(caret_x, container.origin.y + px(140.0)),
                     size(px(2.0), px(18.0)),

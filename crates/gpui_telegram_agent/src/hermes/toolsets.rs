@@ -1327,6 +1327,7 @@ pub struct HermesToolContext {
     pub bound_miniapps: Vec<BoundMiniAppContext>,
     /// Pre-projected first-class Mini-App tools (`miniapp__<short>__<tool>`) available on this turn.
     pub projected_miniapp_tools: Vec<ProjectedMiniAppTool>,
+    pub feed_service: Option<Arc<fabushi_harness::feed::FabushiFeedService>>,
 }
 
 impl HermesToolContext {
@@ -1397,6 +1398,7 @@ impl HermesToolContext {
             workflow_service: None,
             bound_miniapps: Vec::new(),
             projected_miniapp_tools: Vec::new(),
+            feed_service: None,
         }
     }
 
@@ -1457,6 +1459,14 @@ impl HermesToolContext {
     pub fn with_bound_miniapps(mut self, bound_miniapps: Vec<BoundMiniAppContext>) -> Self {
         self.projected_miniapp_tools = project_bound_miniapp_tools(&bound_miniapps);
         self.bound_miniapps = bound_miniapps;
+        self
+    }
+
+    pub fn with_feed_service(
+        mut self,
+        service: Arc<fabushi_harness::feed::FabushiFeedService>,
+    ) -> Self {
+        self.feed_service = Some(service);
         self
     }
 
@@ -2652,6 +2662,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         ),
     ];
     specs.extend(crate::community_tools::community_tool_specs());
+    specs.extend(crate::feed_tools::personal_feed_tool_specs());
     specs
 }
 
@@ -3202,7 +3213,13 @@ impl HermesToolExecutor {
             | ToolsetId::Memory
             | ToolsetId::Honcho
             | ToolsetId::Voice => execute_agentic_tool(effective_name, args, ctx).await,
-            ToolsetId::PlatformIm => execute_platform_im_tool(effective_name, args, ctx).await,
+            ToolsetId::PlatformIm => {
+                if crate::feed_tools::is_personal_feed_tool(effective_name) {
+                    crate::feed_tools::execute_personal_feed_tool(effective_name, args, ctx).await
+                } else {
+                    execute_platform_im_tool(effective_name, args, ctx).await
+                }
+            }
         };
 
         finalize_tool_result(res, feedback_note, ctx, start)
@@ -3419,6 +3436,9 @@ const PROGRESSIVE_COMPUTER_USE_SCENE_TOOLS: &[&str] = &[
     "computer_screen",
 ];
 
+const PROGRESSIVE_PERSONAL_FEED_SCENE_TOOLS: &[&str] =
+    crate::feed_tools::PERSONAL_FEED_TOOL_NAMES;
+
 fn compact_tool_summary(description: &str) -> String {
     let trimmed = description.trim();
     if trimmed.is_empty() {
@@ -3449,6 +3469,11 @@ pub fn classify_tool_exposure_tier(spec: &HermesToolSpec) -> ToolExposureTier {
             scene: "browser".to_string(),
         };
     }
+    if PROGRESSIVE_PERSONAL_FEED_SCENE_TOOLS.contains(&spec.name.as_str()) {
+        return ToolExposureTier::DirectScene {
+            scene: "personal_feed".to_string(),
+        };
+    }
     if PROGRESSIVE_COMMUNITY_SCENE_TOOLS.contains(&spec.name.as_str()) {
         return ToolExposureTier::DirectScene {
             scene: "community".to_string(),
@@ -3470,6 +3495,39 @@ pub fn classify_tool_exposure_tier(spec: &HermesToolSpec) -> ToolExposureTier {
         };
     }
     ToolExposureTier::Deferred
+}
+
+fn prompt_mentions_personal_feed(prompt: &str, lower: &str) -> bool {
+    const CN_KEYWORDS: &[&str] = &[
+        "动态",
+        "个人动态",
+        "信息流",
+        "口味",
+        "偏好",
+        "简报",
+        "早报",
+        "晚报",
+        "生成一条",
+        "重排",
+        "置顶",
+        "更新动态",
+        "改一下动态",
+    ];
+    if CN_KEYWORDS.iter().any(|kw| prompt.contains(kw)) {
+        return true;
+    }
+    const EN_KEYWORDS: &[&str] = &[
+        "feed",
+        "brief",
+        "taste",
+        "editorial",
+        "personal feed",
+        "fabushi_feed",
+        "digest",
+        "curated",
+        "reorder",
+    ];
+    EN_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
 fn prompt_mentions_community(prompt: &str, lower: &str) -> bool {
@@ -3569,6 +3627,16 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
         || prompt.contains("截图");
     if has_active_browser || mentions_browser {
         scenes.push("browser");
+    }
+    if ctx.feed_service.is_some() {
+        let has_hydrated_feed = ctx
+            .hydrated_tools
+            .read()
+            .ok()
+            .is_some_and(|h| h.iter().any(|t| crate::feed_tools::is_personal_feed_tool(t)));
+        if has_hydrated_feed || prompt_mentions_personal_feed(prompt, &lower) {
+            scenes.push("personal_feed");
+        }
     }
     if ctx.platform_im_bridge.is_some() {
         let has_hydrated_community = ctx

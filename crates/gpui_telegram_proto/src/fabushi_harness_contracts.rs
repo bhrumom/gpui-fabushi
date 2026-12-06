@@ -257,6 +257,258 @@ pub type FabushiWatchPrRequest = orca_contracts::OrcaWatchPrRequest;
 pub type FabushiImLinkRequest = orca_contracts::OrcaTelegramLinkRequest;
 pub type FabushiImCardPostRequest = orca_contracts::OrcaTelegramCardPostRequest;
 
+// ---------------------------------------------------------------------------
+// 7. Canonical Personal Editorial Feed ("动态") Contracts (`/api/v1/fabushi/feed/*`)
+// ---------------------------------------------------------------------------
+
+/// Grounded public HTTP(S) source link attached to an editorial feed post.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabushiFeedSourceLinkDto {
+    #[serde(default)]
+    pub label: String,
+    pub url: String,
+    #[serde(default)]
+    pub domain: String,
+}
+
+/// Rich editorial preview card attached to a feed post.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabushiFeedPreviewCardDto {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub excerpt: String,
+    pub url: String,
+    #[serde(default)]
+    pub site_name: String,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
+}
+
+/// Wire representation of one personal editorial feed post.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabushiFeedPostDto {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub icon: String,
+    pub category: String,
+    pub why_shown: String,
+    #[serde(default)]
+    pub source_links: Vec<FabushiFeedSourceLinkDto>,
+    #[serde(default)]
+    pub preview_cards: Vec<FabushiFeedPreviewCardDto>,
+    pub action_kind: String,
+    pub action_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at_ms: Option<i64>,
+    pub is_read: bool,
+    pub is_liked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_rank: Option<i64>,
+    pub author_name: String,
+    pub trigger_kind: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Ranked editorial feed entry returned by `GET /api/v1/fabushi/feed`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FabushiFeedRankedItemDto {
+    pub post: FabushiFeedPostDto,
+    pub usefulness_score: f64,
+    pub is_recent_bucket: bool,
+}
+
+/// Editable editorial brief controlling tone, cadence, and topic focus.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabushiFeedBriefDto {
+    pub id: String,
+    pub brief_text: String,
+    pub updated_at_ms: i64,
+    pub updated_by: String,
+    pub revision: i64,
+}
+
+/// Compact distilled taste profile learned from main-chat turns and feed reactions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FabushiFeedTasteProfileDto {
+    pub id: String,
+    pub summary_text: String,
+    #[serde(default)]
+    pub preferred_topics: Vec<String>,
+    #[serde(default)]
+    pub avoid_topics: Vec<String>,
+    #[serde(default)]
+    pub reaction_signals: Vec<String>,
+    #[serde(default)]
+    pub main_chat_signals: Vec<String>,
+    pub activity_score: f64,
+    pub updated_at_ms: i64,
+}
+
+/// Autonomous local morning/evening scheduler state for the personal editorial feed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FabushiFeedScheduleDto {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at_ms: Option<i64>,
+    pub last_window: String,
+    pub last_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub consecutive_empty: i64,
+    pub activity_score: f64,
+    pub runs_today: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Full personal editorial feed snapshot returned by `GET /api/v1/fabushi/feed`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FabushiFeedSnapshotResponse {
+    #[serde(default)]
+    pub items: Vec<FabushiFeedRankedItemDto>,
+    pub brief: FabushiFeedBriefDto,
+    pub taste: FabushiFeedTasteProfileDto,
+    pub schedule: FabushiFeedScheduleDto,
+    pub unread_count: usize,
+    pub is_generating: bool,
+}
+
+/// Request payload for `POST /api/v1/fabushi/feed/generate`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabushiFeedGenerateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_instruction: Option<String>,
+}
+
+/// Response payload for `POST /api/v1/fabushi/feed/generate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabushiFeedGenerateResponse {
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post: Option<FabushiFeedPostDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Request payload for `POST /api/v1/fabushi/feed/posts`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabushiFeedCreatePostRequest {
+    pub title: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why_shown: Option<String>,
+    #[serde(default)]
+    pub source_links: Vec<FabushiFeedSourceLinkDto>,
+    #[serde(default)]
+    pub preview_cards: Vec<FabushiFeedPreviewCardDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_rank: Option<i64>,
+}
+
+/// Request payload for `PATCH /api/v1/fabushi/feed/posts/{id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabushiFeedUpdatePostRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why_shown: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_links: Option<Vec<FabushiFeedSourceLinkDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_cards: Option<Vec<FabushiFeedPreviewCardDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_prompt: Option<String>,
+    #[serde(default)]
+    pub clear_action_prompt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at_ms: Option<i64>,
+    #[serde(default)]
+    pub clear_deadline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_read: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_liked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_rank: Option<i64>,
+    #[serde(default)]
+    pub clear_manual_rank: bool,
+}
+
+/// Request payload for `POST /api/v1/fabushi/feed/reorder`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabushiFeedReorderRequest {
+    #[serde(default)]
+    pub ordered_post_ids: Vec<String>,
+}
+
+/// Response payload for `POST /api/v1/fabushi/feed/reorder`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FabushiFeedReorderResponse {
+    pub reordered_count: usize,
+    #[serde(default)]
+    pub items: Vec<FabushiFeedRankedItemDto>,
+}
+
+/// Request payload for `PUT /api/v1/fabushi/feed/brief`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabushiFeedUpdateBriefRequest {
+    pub brief_text: String,
+}
+
+/// Response payload for `PUT /api/v1/fabushi/feed/brief`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabushiFeedUpdateBriefResponse {
+    pub brief: FabushiFeedBriefDto,
+    pub changed: bool,
+    pub triggered_generation: bool,
+}
+
+/// Request payload for `POST /api/v1/fabushi/feed/posts/{id}/read`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabushiFeedMarkReadRequest {
+    #[serde(default)]
+    pub is_read: Option<bool>,
+}
+
+/// Response payload for `DELETE /api/v1/fabushi/feed/posts/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FabushiFeedDeleteResponse {
+    pub post_id: String,
+    pub deleted: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +591,83 @@ mod tests {
         assert_eq!(canonical.name, legacy.name);
         assert_eq!(canonical.agent, legacy.agent);
         assert_eq!(canonical.first_run, legacy.first_run);
+    }
+
+    #[test]
+    fn feed_contract_dtos_roundtrip_serde() {
+        let snapshot = FabushiFeedSnapshotResponse {
+            items: vec![FabushiFeedRankedItemDto {
+                post: FabushiFeedPostDto {
+                    id: "fpost_1".to_string(),
+                    title: "Rust 1.90 Notes".to_string(),
+                    body: "Concise highlights for your workspace.".to_string(),
+                    icon: "🦀".to_string(),
+                    category: "Rust".to_string(),
+                    why_shown: "Matches your Rust interest.".to_string(),
+                    source_links: vec![FabushiFeedSourceLinkDto {
+                        label: "Rust Blog".to_string(),
+                        url: "https://blog.rust-lang.org/".to_string(),
+                        domain: "blog.rust-lang.org".to_string(),
+                    }],
+                    preview_cards: vec![FabushiFeedPreviewCardDto {
+                        title: "Rust Blog".to_string(),
+                        excerpt: "Release notes".to_string(),
+                        url: "https://blog.rust-lang.org/".to_string(),
+                        site_name: "Rust".to_string(),
+                        domain: "blog.rust-lang.org".to_string(),
+                        image_url: None,
+                    }],
+                    action_kind: "discuss".to_string(),
+                    action_label: "讨论".to_string(),
+                    action_prompt: None,
+                    deadline_at_ms: None,
+                    is_read: false,
+                    is_liked: true,
+                    manual_rank: Some(1),
+                    author_name: "Fabushi".to_string(),
+                    trigger_kind: "on_demand".to_string(),
+                    created_at_ms: 1_700_000_000_000,
+                    updated_at_ms: 1_700_000_000_000,
+                },
+                usefulness_score: 52.5,
+                is_recent_bucket: true,
+            }],
+            brief: FabushiFeedBriefDto {
+                id: "default".to_string(),
+                brief_text: "Focus on Rust systems engineering.".to_string(),
+                updated_at_ms: 1_700_000_000_000,
+                updated_by: "user".to_string(),
+                revision: 2,
+            },
+            taste: FabushiFeedTasteProfileDto {
+                id: "default".to_string(),
+                summary_text: "Prefers Rust and GPUI.".to_string(),
+                preferred_topics: vec!["Rust".to_string()],
+                avoid_topics: vec!["clickbait".to_string()],
+                reaction_signals: vec!["liked:Rust".to_string()],
+                main_chat_signals: vec!["gpui".to_string()],
+                activity_score: 0.72,
+                updated_at_ms: 1_700_000_000_000,
+            },
+            schedule: FabushiFeedScheduleDto {
+                id: "default".to_string(),
+                last_run_at_ms: Some(1_700_000_000_000),
+                next_run_at_ms: Some(1_700_040_000_000),
+                last_window: "morning".to_string(),
+                last_status: "ok".to_string(),
+                last_error: None,
+                consecutive_empty: 0,
+                activity_score: 0.72,
+                runs_today: 1,
+                updated_at_ms: 1_700_000_000_000,
+            },
+            unread_count: 1,
+            is_generating: false,
+        };
+
+        let raw = serde_json::to_string(&snapshot).expect("serialize feed snapshot");
+        let parsed: FabushiFeedSnapshotResponse =
+            serde_json::from_str(&raw).expect("deserialize feed snapshot");
+        assert_eq!(parsed, snapshot);
     }
 }

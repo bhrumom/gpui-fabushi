@@ -203,7 +203,7 @@ impl AppleSidebarSection {
         match self {
             Self::Chats => tr_str(lang, "消息", "Chats"),
             Self::Marketplace => tr_str(lang, "市场", "Marketplace"),
-            Self::Community => tr_str(lang, "社区", "Community"),
+            Self::Community => tr_str(lang, "动态", "Feed"),
             Self::Books => tr_str(lang, "图书", "Books"),
             Self::Music => tr_str(lang, "音乐", "Music"),
             Self::Games => tr_str(lang, "游戏", "Games"),

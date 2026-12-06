@@ -52,7 +52,8 @@ pub struct FabushiScheduler {
     config: SchedulerConfig,
     wake_notify: Arc<Notify>,
     concurrency: Arc<Semaphore>,
-    executor: Mutex<Option<Arc<dyn JobExecutor>>>,
+    executor: Arc<Mutex<Option<Arc<dyn JobExecutor>>>>,
+    job_executors: Arc<Mutex<HashMap<String, Arc<dyn JobExecutor>>>>,
     watchers: Mutex<HashMap<String, RecommendedWatcher>>,
     cancel: Mutex<CancellationToken>,
     loop_handle: Mutex<Option<JoinHandle<()>>>,
@@ -68,7 +69,8 @@ impl FabushiScheduler {
             config,
             wake_notify: Arc::new(Notify::new()),
             concurrency,
-            executor: Mutex::new(None),
+            executor: Arc::new(Mutex::new(None)),
+            job_executors: Arc::new(Mutex::new(HashMap::new())),
             watchers: Mutex::new(HashMap::new()),
             cancel: Mutex::new(CancellationToken::new()),
             loop_handle: Mutex::new(None),
@@ -79,9 +81,27 @@ impl FabushiScheduler {
         &self.store
     }
 
-    /// Registers or replaces the [`JobExecutor`] used by [`Self::trigger_now`] and [`Self::start`].
+    /// Registers or replaces the default [`JobExecutor`] used by [`Self::trigger_now`] and [`Self::start`].
     pub fn set_executor(&self, executor: Arc<dyn JobExecutor>) {
         *self.executor.lock() = Some(executor);
+    }
+
+    /// Registers a job-specific [`JobExecutor`] routed strictly to `job_id`, taking precedence
+    /// over the default executor so independent subsystems (e.g. workflows + autonomous feed)
+    /// can share a single `FabushiScheduler` without stealing each other's jobs.
+    pub fn register_job_executor(
+        &self,
+        job_id: impl Into<String>,
+        executor: Arc<dyn JobExecutor>,
+    ) {
+        self.job_executors.lock().insert(job_id.into(), executor);
+    }
+
+    fn resolve_executor_for_job(&self, job_id: &str) -> Option<Arc<dyn JobExecutor>> {
+        if let Some(specific) = self.job_executors.lock().get(job_id).cloned() {
+            return Some(specific);
+        }
+        self.executor.lock().clone()
     }
 
     /// Persists or updates a scheduled job and wakes the timing wheel immediately.
@@ -238,9 +258,7 @@ impl FabushiScheduler {
         inputs: Value,
     ) -> Result<JobRunRecord, SchedulerError> {
         let executor = self
-            .executor
-            .lock()
-            .clone()
+            .resolve_executor_for_job(job_id)
             .ok_or(SchedulerError::ExecutorUnavailable)?;
         let job = self
             .store
@@ -352,9 +370,16 @@ impl FabushiScheduler {
         self.watchers.lock().remove(watch_id).is_some()
     }
 
-    /// Starts the reactive `Notify + sleep_until` timing loop dispatching due jobs concurrently.
+    /// Sets the default [`JobExecutor`] and starts the reactive `Notify + sleep_until` timing loop
+    /// dispatching due jobs concurrently.
     pub fn start(&self, executor: Arc<dyn JobExecutor>) {
-        *self.executor.lock() = Some(Arc::clone(&executor));
+        *self.executor.lock() = Some(executor);
+        self.ensure_started();
+    }
+
+    /// Idempotently starts the reactive `Notify + sleep_until` timing loop if it is not already
+    /// running, without overwriting any previously registered default executor.
+    pub fn ensure_started(&self) {
         let mut handle_guard = self.loop_handle.lock();
         if handle_guard.is_some() {
             return;
@@ -372,6 +397,8 @@ impl FabushiScheduler {
         let config = self.config.clone();
         let wake = Arc::clone(&self.wake_notify);
         let sem = Arc::clone(&self.concurrency);
+        let default_executor = Arc::clone(&self.executor);
+        let job_executors = Arc::clone(&self.job_executors);
 
         let task = tokio::spawn(async move {
             loop {
@@ -405,40 +432,54 @@ impl FabushiScheduler {
                                     break;
                                 };
                                 let db_c = Arc::clone(&state_db);
-                                let exec_c = Arc::clone(&executor);
+                                let exec_opt = job_executors
+                                    .lock()
+                                    .get(&job.job_id)
+                                    .cloned()
+                                    .or_else(|| default_executor.lock().clone());
                                 let wake_c = Arc::clone(&wake);
                                 tokio::spawn(async move {
                                     let _guard = PermitWakeGuard {
                                         permit: Some(permit),
                                         wake: wake_c,
                                     };
-                                    let job_for_exec = job.clone();
-                                    let ctx = JobExecutionContext {
-                                        run_id: run_id.clone(),
-                                        dry_run: false,
-                                        trigger_source: "schedule".to_string(),
-                                        inputs: Value::Null,
-                                    };
-                                    let outcome = match tokio::spawn(async move {
-                                        exec_c.execute_with_context(&job_for_exec, &ctx).await
-                                    })
-                                    .await
-                                    {
-                                        Ok(res) => res,
-                                        Err(join_err) => {
-                                            let reason = if join_err.is_panic() {
-                                                format!("job executor panicked: {join_err}")
-                                            } else {
-                                                format!("job executor cancelled: {join_err}")
+                                    let outcome = match exec_opt {
+                                        Some(exec_c) => {
+                                            let job_for_exec = job.clone();
+                                            let ctx = JobExecutionContext {
+                                                run_id: run_id.clone(),
+                                                dry_run: false,
+                                                trigger_source: "schedule".to_string(),
+                                                inputs: Value::Null,
                                             };
-                                            tracing::error!(
-                                                job_id = %job.job_id,
-                                                run_id = %run_id,
-                                                error = %reason,
-                                                "scheduled job task terminated abnormally"
-                                            );
-                                            Err(reason)
+                                            match tokio::spawn(async move {
+                                                exec_c
+                                                    .execute_with_context(&job_for_exec, &ctx)
+                                                    .await
+                                            })
+                                            .await
+                                            {
+                                                Ok(res) => res,
+                                                Err(join_err) => {
+                                                    let reason = if join_err.is_panic() {
+                                                        format!("job executor panicked: {join_err}")
+                                                    } else {
+                                                        format!("job executor cancelled: {join_err}")
+                                                    };
+                                                    tracing::error!(
+                                                        job_id = %job.job_id,
+                                                        run_id = %run_id,
+                                                        error = %reason,
+                                                        "scheduled job task terminated abnormally"
+                                                    );
+                                                    Err(reason)
+                                                }
+                                            }
                                         }
+                                        None => Err(format!(
+                                            "no job executor registered for scheduled job `{}`",
+                                            job.job_id
+                                        )),
                                     };
                                     let finished_ms = Utc::now().timestamp_millis();
                                     if let Err(err) = finalize_job_run(

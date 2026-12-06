@@ -3883,6 +3883,7 @@ pub(crate) struct HermesEngineInner {
     workflow_browser_backend: Arc<DynamicBotBrowserWorkflowBackend>,
     workflow_service: RwLock<Arc<fabushi_harness::FabushiWorkflowService>>,
     workflow_scheduler_started: AtomicBool,
+    feed_service: RwLock<Option<Arc<fabushi_harness::feed::FabushiFeedService>>>,
 }
 
 #[derive(Clone)]
@@ -4207,6 +4208,7 @@ impl HermesEngine {
             workflow_browser_backend,
             workflow_service: RwLock::new(workflow_service),
             workflow_scheduler_started: AtomicBool::new(false),
+            feed_service: RwLock::new(None),
             config,
         });
         let local_transport = Arc::new(LocalBrowserSubagentTransport::new(
@@ -5085,6 +5087,16 @@ impl HermesEngine {
             .and_then(|g| g.clone())
     }
 
+    pub fn set_feed_service(&self, service: Arc<fabushi_harness::feed::FabushiFeedService>) {
+        if let Ok(mut guard) = self.inner.feed_service.write() {
+            *guard = Some(service);
+        }
+    }
+
+    pub fn feed_service(&self) -> Option<Arc<fabushi_harness::feed::FabushiFeedService>> {
+        self.inner.feed_service.read().ok().and_then(|g| g.clone())
+    }
+
     pub fn set_agentic_backend(&self, backend: Arc<dyn AgenticStateBackend>) {
         if let Ok(mut guard) = self.inner.agentic_backend.write() {
             *guard = Some(backend);
@@ -5902,6 +5914,7 @@ impl HermesEngine {
         ctx.terminal_backend = self.inner.config.terminal_backend.clone();
         ctx.teammate_handler = self.teammate_handler();
         ctx.platform_im_bridge = self.platform_im_bridge();
+        ctx.feed_service = self.feed_service();
         ctx.group_workspace_bridge = self.group_workspace_bridge();
         ctx.permission_dock = self.permission_dock();
         ctx.bound_agent_id = self.bound_agent_id();
@@ -9043,6 +9056,11 @@ impl HermesEngine {
             })
             .unwrap_or_default();
 
+        let mut effective_prefetch = ephemeral_prefetch.to_vec();
+        if self.feed_service().is_some() {
+            effective_prefetch.push(crate::feed_tools::personal_feed_prompt_guidance().to_string());
+        }
+
         PromptBuilder::new().build(PromptBuildInput {
             soul: Some(&soul),
             active_toolsets: &active_toolsets,
@@ -9067,7 +9085,7 @@ impl HermesEngine {
                 workspace_root,
                 connected_integrations,
                 active_watches: self.watch_runtime().active_summary_for_session(session_id),
-                ephemeral_prefetch: ephemeral_prefetch.to_vec(),
+                ephemeral_prefetch: effective_prefetch,
             },
             enable_prompt_caching: self.inner.config.enable_prompt_caching,
         })

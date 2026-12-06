@@ -20,6 +20,8 @@ pub mod bookmarks_lists_view;
 pub mod bot_studio_view;
 pub mod community_page_view;
 pub mod composer_modal;
+pub mod editorial_feed;
+pub mod editorial_feed_controls;
 pub mod explore_search_view;
 pub mod feed_view;
 pub mod left_nav;
@@ -31,6 +33,19 @@ pub mod right_rail;
 pub mod shared_widgets;
 pub mod state;
 pub mod workspace;
+
+pub use editorial_feed::{
+    extract_domain_label, filtered_editorial_posts, format_editorial_deadline_badge,
+    format_editorial_relative_time, is_safe_http_url, parse_editorial_body_links,
+    render_editorial_feed, EditorialParsedBody,
+};
+pub use editorial_feed_controls::{
+    format_deadline_input_ms, format_editorial_next_run, normalize_brief_for_compare,
+    parse_deadline_input_ms, render_editorial_controls_panel, EditorialActionKind,
+    EditorialFeedDisplayMode, EditorialFeedFilter, EditorialFeedUiState, EditorialPostItem,
+    EditorialPreviewCard, EditorialScheduleInfo, EditorialSourceLink, EditorialTasteSummary,
+    DEFAULT_EDITORIAL_BRIEF,
+};
 
 pub use actor_profile_view::{
     build_chat_with_bot_action, compute_bsky_profile_visibility,

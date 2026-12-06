@@ -2,6 +2,7 @@ pub mod acp;
 pub mod community_tools;
 pub mod computer;
 pub mod fabushi_bot;
+pub mod feed_tools;
 pub mod hermes;
 pub mod mcp;
 pub mod opencode;
@@ -84,6 +85,10 @@ pub mod fabushi {
         HermesTurnResult as FabushiTurnResult, MessageQueueManager, QueuedMessage,
         RecordedToolStep, SessionRuntimeSettings,
     };
+    pub use crate::feed_tools::{
+        execute_personal_feed_tool, is_personal_feed_tool, personal_feed_prompt_guidance,
+        personal_feed_tool_specs, FabushiFeedDriverImpl, PERSONAL_FEED_TOOL_NAMES,
+    };
     pub use crate::mcp::{register_reverse_mcp_bridge_tools, McpRuntimeBridge};
     pub use crate::opencode::tool_io::ToolOutputSpiller as ToolOutputSpooler;
     pub use crate::opencode::*;
@@ -117,6 +122,10 @@ pub use acp::{
 };
 pub use community_tools::{
     community_tool_specs, is_community_tool, validate_community_tool_args, COMMUNITY_TOOL_NAMES,
+};
+pub use feed_tools::{
+    execute_personal_feed_tool, is_personal_feed_tool, personal_feed_prompt_guidance,
+    personal_feed_tool_specs, FabushiFeedDriverImpl, PERSONAL_FEED_TOOL_NAMES,
 };
 pub use computer::{
     parse_cloud_credentials_from_prompt, redact_cloud_secrets, AgentCloudServerConfigInput,

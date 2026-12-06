@@ -6,19 +6,248 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use gpui::{App, AppContext, AsyncApp, Context, Entity, WeakEntity};
+use fabushi_harness::feed::FeedEvent;
+use gpui::{
+    AnyElement, App, AppContext, AsyncApp, Context, Entity, InteractiveElement, IntoElement,
+    ParentElement, Styled, WeakEntity, div, px,
+};
 use gpui_telegram_client::{ClientDomainEvent, TelegramBotSyncInput, TelegramHumanSyncInput};
 use gpui_telegram_proto::contracts::CreateChatRequest;
 
 use crate::i18n::tr_str;
+use crate::theme::TdesktopThemePalette;
+use crate::views::app_shell::provider_reauth::open_external_url_in_system_browser;
 use crate::views::boxes::modal_types::ModalDialogKind;
-use crate::views::community::{ActiveCommunityInput, CommunityWorkspace, CommunityWorkspaceAction};
+use crate::views::community::{
+    ActiveCommunityInput, CommunityWorkspace, CommunityWorkspaceAction, EditorialFeedDisplayMode,
+};
 use crate::views::content_hub::ContentHubInputTarget;
 use crate::views::nav_rail::NavDestination;
+use crate::views::openbot::side_panel::SidePanelPaneKind;
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 
 impl AppShell {
-    /// Opens or focuses the fused Reddit + X `CommunityWorkspace` main-pane panel.
+    /// Lazily initializes `CommunityWorkspace` without switching `active_panel`, attaches the
+    /// local `FabushiFeedService`, and starts the silent `FeedEvent` broadcast listener.
+    pub fn ensure_community_workspace_background(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Entity<CommunityWorkspace> {
+        let pal = self.theme_state.palette;
+        let lang = self.active_lang_id().to_string();
+        let sidebar_w = self.apple_sidebar.read(cx).effective_width();
+        let owned_actor_ids = self.collect_shell_owned_community_actor_ids();
+        let feed_service = Arc::clone(self.ensure_fabushi_harness().feed_service());
+
+        let cw = if let Some(existing) = self.community_workspace.clone() {
+            let needs_attach = existing
+                .read(cx)
+                .feed_service
+                .as_ref()
+                .is_none_or(|cur| !Arc::ptr_eq(cur, &feed_service));
+            existing.update(cx, |w, wcx| {
+                w.set_host_sidebar_width(sidebar_w);
+                w.set_known_owned_actor_ids(owned_actor_ids);
+                if needs_attach {
+                    w.attach_feed_service(Arc::clone(&feed_service), wcx);
+                }
+            });
+            existing
+        } else {
+            let client = Arc::clone(&self.client);
+            let feed_for_init = Arc::clone(&feed_service);
+            let created = cx.new(|wcx| {
+                let mut w = CommunityWorkspace::new(client, pal, lang, wcx);
+                w.set_host_sidebar_width(sidebar_w);
+                w.set_known_owned_actor_ids(owned_actor_ids);
+                w.attach_feed_service(feed_for_init, wcx);
+                w
+            });
+            let mut last_input_gen = created.read(cx).active_input_generation();
+            cx.observe(&created, move |shell, cw, cx| {
+                let (cur_input, cur_gen) = {
+                    let r = cw.read(cx);
+                    (r.state.active_input, r.active_input_generation())
+                };
+                if cur_gen != last_input_gen {
+                    last_input_gen = cur_gen;
+                    let preedit_matches = cur_input != ActiveCommunityInput::None
+                        && shell.community_ime_preedit_input_gen == Some(cur_gen);
+                    let community_visible = shell.active_panel == ActiveWorkspacePanel::Community
+                        || (shell.active_panel == ActiveWorkspacePanel::Chats
+                            && shell.is_side_panel_feed_visible(cx));
+                    let community_unoccluded =
+                        community_visible && !shell.has_community_visual_occlusion_overlay(cx);
+                    if cur_input != ActiveCommunityInput::None {
+                        if community_unoccluded {
+                            if shell.sidebar.read(cx).search_focused {
+                                shell.sidebar.update(cx, |sb, scx| {
+                                    sb.search_focused = false;
+                                    scx.notify();
+                                });
+                            }
+                            if shell.content_hub.read(cx).active_input
+                                == ContentHubInputTarget::QuickDrawerSearch
+                            {
+                                shell.content_hub.update(cx, |h, hcx| {
+                                    h.blur_input();
+                                    hcx.notify();
+                                });
+                            }
+                            if shell.active_panel == ActiveWorkspacePanel::Chats {
+                                shell.bot_fusion.side_panel.new_tab_search_focused = false;
+                                shell.bot_fusion.side_panel.browser_address_focused = false;
+                                shell.bot_fusion.side_panel.custom_tab_editor_focused = false;
+                                shell.composer.update(cx, |c, ccx| {
+                                    if c.is_input_focused {
+                                        c.is_input_focused = false;
+                                        ccx.notify();
+                                    }
+                                });
+                            }
+                            if !preedit_matches {
+                                shell.clear_all_ime_preedits(cx);
+                            }
+                            cx.notify();
+                        } else {
+                            if shell.community_ime_preedit_input_gen.is_some() {
+                                shell.ime.clear_preedit();
+                                shell.community_ime_preedit_input_gen = None;
+                            }
+                            cw.update(cx, |w, wcx| w.blur_active_input(wcx));
+                            last_input_gen = cw.read(cx).active_input_generation();
+                            cx.notify();
+                        }
+                    } else if shell.community_ime_preedit_input_gen.is_some()
+                        || (community_unoccluded
+                            && shell.active_panel == ActiveWorkspacePanel::Community
+                            && !shell.sidebar.read(cx).search_focused
+                            && !shell.content_hub.read(cx).has_focused_input(false))
+                    {
+                        shell.ime.clear_preedit();
+                        shell.community_ime_preedit_input_gen = None;
+                        cx.notify();
+                    }
+                }
+                let actions = cw.update(cx, |w, _| w.take_pending_actions());
+                for act in actions {
+                    shell.handle_community_action(act, cx);
+                }
+            })
+            .detach();
+            self.community_workspace = Some(created.clone());
+            created
+        };
+
+        self.ensure_feed_event_listener(cx);
+        cw
+    }
+
+    /// Subscribes to `FabushiFeedService::subscribe_events()` once per authenticated session so
+    /// autonomous background posts silently refresh the Editorial Feed UI and unread dot
+    /// (zero toast spam, zero chat spam).
+    pub fn ensure_feed_event_listener(&mut self, cx: &mut Context<Self>) {
+        if self.bot_browser.feed_event_listener_running {
+            return;
+        }
+        let Some(fence) = self.capture_client_fence() else {
+            return;
+        };
+        let harness = self.ensure_fabushi_harness();
+        let feed_service = Arc::clone(harness.feed_service());
+        let mut rx = feed_service.subscribe_events();
+        self.bot_browser.feed_event_listener_generation = self
+            .bot_browser
+            .feed_event_listener_generation
+            .wrapping_add(1)
+            .max(1);
+        self.bot_browser.feed_event_listener_running = true;
+        let listener_gen = self.bot_browser.feed_event_listener_generation;
+
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            loop {
+                let should_refresh = match rx.recv().await {
+                    Ok(
+                        FeedEvent::PostsChanged { .. }
+                        | FeedEvent::BriefUpdated { .. }
+                        | FeedEvent::ScheduleUpdated { .. }
+                        | FeedEvent::GenerationStarted { .. }
+                        | FeedEvent::GenerationFailed { .. },
+                    ) => true,
+                    Ok(FeedEvent::TasteUpdated { .. }) => false,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                if !should_refresh {
+                    continue;
+                }
+                let unread_opt = feed_service
+                    .snapshot(1)
+                    .ok()
+                    .map(|s| s.unread_count.min(u32::MAX as usize) as u32);
+                let keep_going = weak
+                    .update(app, |shell, cx| {
+                        if !fence.is_valid(shell)
+                            || shell.bot_browser.feed_event_listener_generation != listener_gen
+                        {
+                            return false;
+                        }
+                        if let Some(cw) = shell.community_workspace.clone() {
+                            cw.update(cx, |w, wcx| w.refresh_editorial_feed(wcx));
+                        }
+                        if let Some(unread) = unread_opt {
+                            shell.set_community_unread_badge(unread, cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+            let _ = weak.update(app, |shell, _| {
+                if shell.bot_browser.feed_event_listener_generation == listener_gen {
+                    shell.bot_browser.feed_event_listener_running = false;
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Renders the minimalist Editorial Feed (`动态`) docked inside the Messages right sidebar (`image_3.png`).
+    pub fn render_docked_feed_side_pane(
+        &mut self,
+        pal: &TdesktopThemePalette,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cw = self.ensure_community_workspace_background(cx);
+        let needs_sync = {
+            let r = cw.read(cx);
+            r.state.editorial.display_mode != EditorialFeedDisplayMode::DockedSidebar
+                || r.palette != *pal
+                || r.language_id != lang
+        };
+        if needs_sync {
+            let lang_owned = lang.to_string();
+            cw.update(cx, |w, wcx| {
+                w.set_editorial_display_mode(EditorialFeedDisplayMode::DockedSidebar, wcx);
+                w.sync_theme_and_locale(*pal, lang_owned, wcx);
+            });
+        }
+        div()
+            .id("openbot-sp-feed-body")
+            .flex_1()
+            .w_full()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(cw)
+            .into_any_element()
+    }
+
+    /// Opens or focuses the standalone Editorial Feed (`动态`, `image.png`) / Community main-pane panel.
     pub fn open_community_workspace(
         &mut self,
         cx: &mut Context<Self>,
@@ -85,85 +314,12 @@ impl AppShell {
 
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id().to_string();
-        let sidebar_w = self.apple_sidebar.read(cx).effective_width();
-        let owned_actor_ids = self.collect_shell_owned_community_actor_ids();
-
-        let cw = if let Some(existing) = self.community_workspace.clone() {
-            existing.update(cx, |w, wcx| {
-                w.set_host_sidebar_width(sidebar_w);
-                w.set_known_owned_actor_ids(owned_actor_ids);
-                w.sync_theme_and_locale(pal, lang.clone(), wcx);
-            });
-            existing
-        } else {
-            let client = Arc::clone(&self.client);
-            let created = cx.new(|wcx| {
-                let mut w = CommunityWorkspace::new(client, pal, lang, wcx);
-                w.set_host_sidebar_width(sidebar_w);
-                w.set_known_owned_actor_ids(owned_actor_ids);
-                w
-            });
-            let mut last_input_gen = created.read(cx).active_input_generation();
-            cx.observe(&created, move |shell, cw, cx| {
-                let (cur_input, cur_gen) = {
-                    let r = cw.read(cx);
-                    (r.state.active_input, r.active_input_generation())
-                };
-                if cur_gen != last_input_gen {
-                    last_input_gen = cur_gen;
-                    let preedit_matches = cur_input != ActiveCommunityInput::None
-                        && shell.community_ime_preedit_input_gen == Some(cur_gen);
-                    let community_unoccluded = shell.active_panel
-                        == ActiveWorkspacePanel::Community
-                        && !shell.has_community_visual_occlusion_overlay(cx);
-                    if cur_input != ActiveCommunityInput::None {
-                        if community_unoccluded {
-                            if shell.sidebar.read(cx).search_focused {
-                                shell.sidebar.update(cx, |sb, scx| {
-                                    sb.search_focused = false;
-                                    scx.notify();
-                                });
-                            }
-                            if shell.content_hub.read(cx).active_input
-                                == ContentHubInputTarget::QuickDrawerSearch
-                            {
-                                shell.content_hub.update(cx, |h, hcx| {
-                                    h.blur_input();
-                                    hcx.notify();
-                                });
-                            }
-                            if !preedit_matches {
-                                shell.clear_all_ime_preedits(cx);
-                            }
-                            cx.notify();
-                        } else {
-                            if shell.community_ime_preedit_input_gen.is_some() {
-                                shell.ime.clear_preedit();
-                                shell.community_ime_preedit_input_gen = None;
-                            }
-                            cw.update(cx, |w, wcx| w.blur_active_input(wcx));
-                            last_input_gen = cw.read(cx).active_input_generation();
-                            cx.notify();
-                        }
-                    } else if shell.community_ime_preedit_input_gen.is_some()
-                        || (community_unoccluded
-                            && !shell.sidebar.read(cx).search_focused
-                            && !shell.content_hub.read(cx).has_focused_input(false))
-                    {
-                        shell.ime.clear_preedit();
-                        shell.community_ime_preedit_input_gen = None;
-                        cx.notify();
-                    }
-                }
-                let actions = cw.update(cx, |w, _| w.take_pending_actions());
-                for act in actions {
-                    shell.handle_community_action(act, cx);
-                }
-            })
-            .detach();
-            self.community_workspace = Some(created.clone());
-            created
-        };
+        let cw = self.ensure_community_workspace_background(cx);
+        cw.update(cx, |w, wcx| {
+            w.set_editorial_display_mode(EditorialFeedDisplayMode::Standalone, wcx);
+            w.sync_theme_and_locale(pal, lang, wcx);
+            w.refresh_editorial_feed(wcx);
+        });
 
         self.sync_community_identities(cx);
         self.reconcile_chat_scoped_toasts(cx);
@@ -798,18 +954,276 @@ impl AppShell {
             CommunityWorkspaceAction::OpenExternalUrl(url) => {
                 let trimmed = url.trim();
                 if !trimmed.is_empty() {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(trimmed.to_string()));
-                    self.show_non_chat_toast(
-                        if lang.starts_with("zh") {
-                            format!("已复制链接: {trimmed}")
-                        } else {
-                            format!("Link copied: {trimmed}")
-                        },
-                        2200,
-                        cx,
-                    );
+                    if let Err(err) = open_external_url_in_system_browser(trimmed) {
+                        self.show_non_chat_toast(
+                            if lang.starts_with("zh") {
+                                format!("无法打开链接: {err}")
+                            } else {
+                                format!("Could not open link: {err}")
+                            },
+                            3200,
+                            cx,
+                        );
+                    }
                 }
             }
+            CommunityWorkspaceAction::ToggleDockFeedToMessages => {
+                if self.active_panel == ActiveWorkspacePanel::Community {
+                    self.dock_feed_into_messages(false, cx);
+                } else {
+                    self.expand_feed_to_standalone(cx);
+                }
+            }
+            CommunityWorkspaceAction::DiscussFeedPost {
+                post_id,
+                title,
+                excerpt,
+            } => {
+                if self
+                    .community_workspace
+                    .as_ref()
+                    .is_none_or(|cw| cw.read(cx).feed_service.is_none())
+                {
+                    let feed_svc = Arc::clone(self.ensure_fabushi_harness().feed_service());
+                    let _ = feed_svc.mark_read(&post_id, true);
+                    let _ = feed_svc.record_discussion(&post_id, Some(&title));
+                }
+                self.dock_feed_into_messages(true, cx);
+                if let Some(cw) = self.community_workspace.clone() {
+                    cw.update(cx, |w, wcx| w.blur_active_input(wcx));
+                    self.community_ime_preedit_input_gen = None;
+                }
+                let clean_title = title.trim();
+                let reply_sender = if clean_title.is_empty() {
+                    tr_str(lang, "动态", "Feed").to_string()
+                } else {
+                    clean_title.chars().take(60).collect::<String>()
+                };
+                let clean_excerpt = excerpt.trim();
+                let reply_snippet = if clean_excerpt.is_empty() {
+                    reply_sender.clone()
+                } else {
+                    let mut s: String = clean_excerpt.chars().take(180).collect();
+                    if clean_excerpt.chars().count() > 180 {
+                        s.push('…');
+                    }
+                    s
+                };
+                self.composer.update(cx, |c, ccx| {
+                    c.begin_reply(0, reply_sender, reply_snippet);
+                    c.is_input_focused = true;
+                    ccx.notify();
+                });
+                cx.notify();
+            }
+            CommunityWorkspaceAction::StartFeedPostAction {
+                post_id,
+                title,
+                prompt,
+            } => {
+                if self
+                    .community_workspace
+                    .as_ref()
+                    .is_none_or(|cw| cw.read(cx).feed_service.is_none())
+                {
+                    let feed_svc = Arc::clone(self.ensure_fabushi_harness().feed_service());
+                    let _ = feed_svc.mark_read(&post_id, true);
+                    let _ = feed_svc.record_action(&post_id, Some(&title));
+                }
+                let target_chat = self.dock_feed_into_messages(true, cx);
+                if let Some(cw) = self.community_workspace.clone() {
+                    cw.update(cx, |w, wcx| w.blur_active_input(wcx));
+                    self.community_ime_preedit_input_gen = None;
+                }
+                let clean_title = title.trim();
+                let reply_sender = if clean_title.is_empty() {
+                    tr_str(lang, "动态", "Feed").to_string()
+                } else {
+                    clean_title.chars().take(60).collect::<String>()
+                };
+                let effective_prompt = {
+                    let trimmed = prompt.trim();
+                    if !trimmed.is_empty() {
+                        trimmed.to_string()
+                    } else if lang.starts_with("zh") {
+                        format!("请围绕「{reply_sender}」立即帮我推进下一步。")
+                    } else {
+                        format!("Help me get started right away on: {reply_sender}")
+                    }
+                };
+                if target_chat.is_some() {
+                    self.composer.update(cx, |c, ccx| {
+                        c.begin_reply(0, reply_sender.clone(), reply_sender.clone());
+                        c.set_text(String::new());
+                        c.is_input_focused = true;
+                        ccx.notify();
+                    });
+                    self.send_rich_text_options(effective_prompt, false, None, cx);
+                } else {
+                    self.composer.update(cx, |c, ccx| {
+                        c.begin_reply(0, reply_sender.clone(), reply_sender.clone());
+                        c.set_text(effective_prompt);
+                        c.is_input_focused = true;
+                        ccx.notify();
+                    });
+                }
+                cx.notify();
+            }
+            CommunityWorkspaceAction::OpenProviderSettings => {
+                self.open_ai_providers_settings(cx);
+            }
         }
+    }
+
+    /// Resolves the best target chat `(chat_id, title_hint, is_bot)` for Editorial Feed discussions
+    /// and actions: keeps an already-selected 1:1 Fabushi AI bot chat, otherwise prefers the
+    /// primary Fabushi AI bot chat (`OFFICIAL_DEFAULT_BOT_USER_ID` or first owned Fabushi bot),
+    /// falling back to the active chat or first dialog.
+    fn resolve_primary_fabushi_bot_chat_target(
+        &self,
+        cx: &App,
+    ) -> Option<(u64, Option<String>, bool)> {
+        let official_id = gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID;
+        let is_non_group = |cid: u64| -> bool {
+            self.session_sync
+                .rich_chats_by_id
+                .get(&cid)
+                .is_none_or(|rc| !rc.is_group && !rc.is_channel)
+        };
+        let dialog_title = |cid: u64| -> Option<String> {
+            self.sidebar
+                .read(cx)
+                .dialogs
+                .iter()
+                .find(|d| d.id == cid)
+                .map(|d| d.peer_name.clone())
+                .filter(|s| !s.trim().is_empty())
+        };
+
+        let active_cid = self
+            .stage
+            .read(cx)
+            .active_chat_id
+            .or_else(|| self.sidebar.read(cx).active_chat_id);
+        if let Some(cid) = active_cid {
+            if self.is_chat_bot(cid, cx) && is_non_group(cid) {
+                return Some((cid, dialog_title(cid), true));
+            }
+        }
+
+        // Prefer the official default Fabushi AI assistant first, then any Fabushi bot companion chat.
+        if let Some(fb) = self
+            .miniapps
+            .fabushi_bots
+            .iter()
+            .find(|b| b.bot_user_id == official_id && b.companion_chat_id.is_some_and(|c| c > 0))
+            .or_else(|| {
+                self.miniapps
+                    .fabushi_bots
+                    .iter()
+                    .find(|b| b.companion_chat_id.is_some_and(|c| c > 0))
+            })
+        {
+            if let Some(cid) = fb.companion_chat_id.filter(|&c| c > 0).map(|c| c as u64) {
+                let title = (!fb.display_name.trim().is_empty())
+                    .then(|| fb.display_name.clone())
+                    .or_else(|| dialog_title(cid));
+                return Some((cid, title, true));
+            }
+        }
+
+        // Check peer user mapping for the official default assistant.
+        let official_uid = official_id.max(0) as u64;
+        if let Some((&cid, _)) = self
+            .session_sync
+            .chat_peer_user_ids
+            .iter()
+            .find(|(cid, pid)| **pid == official_uid && is_non_group(**cid))
+        {
+            return Some((cid, dialog_title(cid), true));
+        }
+        if let Some((&cid, _)) = self
+            .session_sync
+            .rich_chats_by_id
+            .iter()
+            .find(|(_, rc)| !rc.is_group && !rc.is_channel && rc.peer_user_id == Some(official_uid))
+        {
+            return Some((cid, dialog_title(cid), true));
+        }
+
+        // Fallback to any non-group bot dialog in the sidebar.
+        if let Some(d) = self
+            .sidebar
+            .read(cx)
+            .dialogs
+            .iter()
+            .find(|d| self.is_chat_bot(d.id, cx) && is_non_group(d.id))
+        {
+            return Some((d.id, Some(d.peer_name.clone()), true));
+        }
+
+        // Final fallback: currently active chat or first dialog.
+        if let Some(cid) = active_cid {
+            return Some((cid, dialog_title(cid), self.is_chat_bot(cid, cx)));
+        }
+        self.sidebar
+            .read(cx)
+            .dialogs
+            .first()
+            .map(|d| (d.id, Some(d.peer_name.clone()), self.is_chat_bot(d.id, cx)))
+    }
+
+    /// Switches to `ActiveWorkspacePanel::Chats`, ensures a target chat is selected, and opens
+    /// `动态` (`SidePanelPaneKind::Feed`) docked inside the Messages right sidebar (`image_3.png`).
+    pub fn dock_feed_into_messages(
+        &mut self,
+        prefer_primary_bot: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        self.leave_community_panel_if_active(cx);
+        let active_cid = self
+            .stage
+            .read(cx)
+            .active_chat_id
+            .or_else(|| self.sidebar.read(cx).active_chat_id);
+        let chosen_target = if prefer_primary_bot || active_cid.is_none() {
+            self.resolve_primary_fabushi_bot_chat_target(cx)
+        } else {
+            active_cid.map(|cid| (cid, None, self.is_chat_bot(cid, cx)))
+        };
+
+        let resolved_cid = if let Some((cid, title_hint, is_bot)) = chosen_target {
+            if self.active_panel != ActiveWorkspacePanel::Chats
+                || self.stage.read(cx).active_chat_id != Some(cid)
+            {
+                self.open_or_select_chat(cid, title_hint, is_bot, cx);
+            }
+            Some(cid)
+        } else {
+            self.active_panel = ActiveWorkspacePanel::Chats;
+            self.sync_nav_rail_destination_silent(NavDestination::Chats, cx);
+            None
+        };
+
+        self.sync_apple_sidebar_to_active_panel(cx);
+        let cw = self.ensure_community_workspace_background(cx);
+        cw.update(cx, |w, wcx| {
+            w.set_editorial_display_mode(EditorialFeedDisplayMode::DockedSidebar, wcx);
+        });
+        self.open_unified_side_panel_pane(SidePanelPaneKind::Feed, cx);
+        resolved_cid
+    }
+
+    /// Expands the docked Editorial Feed (`image_3.png`) back into standalone `动态` (`image.png`).
+    pub fn expand_feed_to_standalone(&mut self, cx: &mut Context<Self>) {
+        if self
+            .bot_fusion
+            .side_panel
+            .open_tabs
+            .contains(&SidePanelPaneKind::Feed)
+        {
+            self.close_unified_side_panel_tab(SidePanelPaneKind::Feed, cx);
+        }
+        let _ = self.open_community_workspace(cx);
     }
 }

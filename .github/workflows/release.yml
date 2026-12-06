@@ -30,6 +30,36 @@ jobs:
     name: Prepare Draft GitHub Release
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            Cargo.toml
+          sparse-checkout-cone-mode: false
+      - name: Verify Release Tag Matches Cargo.toml Workspace Version
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        run: |
+          set -euo pipefail
+          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
+          EXPECTED_VERSION="${TAG_NAME#v}"
+          CARGO_VERSION="$(python3 -c '
+          import pathlib
+          in_ws = False
+          for line in pathlib.Path("Cargo.toml").read_text(encoding="utf-8").splitlines():
+              s = line.strip()
+              if s == "[workspace.package]":
+                  in_ws = True
+                  continue
+              if in_ws and s.startswith("["):
+                  break
+              if in_ws and s.startswith("version"):
+                  print(s.split("=", 1)[1].strip().strip("\"\x27"))
+                  break
+          ')"
+          echo "Release tag: ${TAG_NAME} -> expected version ${EXPECTED_VERSION}; Cargo.toml workspace version: ${CARGO_VERSION}"
+          if [ -z "$CARGO_VERSION" ] || [ "$CARGO_VERSION" != "$EXPECTED_VERSION" ]; then
+            echo "::error::Release tag ${TAG_NAME} expects version ${EXPECTED_VERSION}, but Cargo.toml [workspace.package].version is '${CARGO_VERSION}'. Bump Cargo.toml before tagging so compiled binaries match the release version and do not cause an update loop."
+            exit 1
+          fi
       - name: Create Draft Release if Missing
         if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
         env:
@@ -201,7 +231,11 @@ jobs:
           }
 
           TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
-          VERSION="${TAG_NAME#v}"
+          if [[ "$TAG_NAME" == v* ]]; then
+            VERSION="${TAG_NAME#v}"
+          else
+            VERSION="$(python3 -c 'import pathlib, re; print(re.search(r"\[workspace\.package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text(encoding="utf-8"), re.M).group(1))')"
+          fi
           cargo build --release --bin gpui_telegram_desktop --bin gpui_telegram_server --bin fabushi --bin fabushi-remote-daemon
           codesign_with_retry --force --options runtime --timestamp --sign "$MACOS_CODESIGN_IDENTITY" target/release/gpui_telegram_server
           codesign_with_retry --force --options runtime --timestamp --sign "$MACOS_CODESIGN_IDENTITY" target/release/fabushi
@@ -268,12 +302,35 @@ jobs:
           xcrun stapler validate -v "$installed_app"
           spctl --assess --type execute --verbose=4 "$installed_app"
 
+          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
+          if [[ "$TAG_NAME" == v* ]]; then
+            EXPECTED_VERSION="${TAG_NAME#v}"
+          else
+            EXPECTED_VERSION="$(python3 -c 'import pathlib, re; print(re.search(r"\[workspace\.package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text(encoding="utf-8"), re.M).group(1))')"
+          fi
+          plist_short="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$installed_app/Contents/Info.plist")"
+          plist_bundle="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$installed_app/Contents/Info.plist")"
+          echo "Verified Fabushi.app Info.plist versions: short=$plist_short bundle=$plist_bundle (expected $EXPECTED_VERSION)"
+          test "$plist_short" = "$EXPECTED_VERSION"
+          test "$plist_bundle" = "$EXPECTED_VERSION"
+          manifest_ver="$(python3 -c 'import json; print(json.load(open("dist/latest-mac.json"))["version"])')"
+          test "$manifest_ver" = "$EXPECTED_VERSION"
+
+          desktop_ver="$("$installed_app/Contents/MacOS/gpui_telegram_desktop" --version)"
+          echo "Verified macOS desktop binary version: $desktop_ver"
+          echo "$desktop_ver" | grep -Fq "$EXPECTED_VERSION"
+
           cli_link="$RUNNER_TEMP/fabushi"
           ln -sf "$installed_app/Contents/MacOS/gpui_telegram_desktop" "$cli_link"
           cli_ver="$("$cli_link" --version)"
           echo "Verified multi-call macOS CLI symlink: $cli_ver"
           echo "$cli_ver" | grep -qi "fabushi"
+          echo "$cli_ver" | grep -Fq "$EXPECTED_VERSION"
           rm -f "$cli_link"
+
+          daemon_ver="$(./target/release/fabushi-remote-daemon --version)"
+          echo "Verified macOS remote daemon version: $daemon_ver"
+          echo "$daemon_ver" | grep -Fq "$EXPECTED_VERSION"
       - uses: actions/upload-artifact@v4
         with:
           name: gpui-telegram-macos-arm64
@@ -359,15 +416,27 @@ jobs:
         run: |
           set -euo pipefail
           TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
+          if [[ "$TAG_NAME" == v* ]]; then
+            EXPECTED_VERSION="${TAG_NAME#v}"
+          else
+            EXPECTED_VERSION="$(python3 -c 'import pathlib, re; print(re.search(r"\[workspace\.package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text(encoding="utf-8"), re.M).group(1))')"
+          fi
           cargo build --release --bin gpui_telegram_desktop --bin gpui_telegram_server --bin fabushi-remote-daemon
           stage_dir="$RUNNER_TEMP/linux-stage"
           rm -rf "$stage_dir"
           mkdir -p "$stage_dir"
           cp target/release/gpui_telegram_desktop target/release/gpui_telegram_server target/release/fabushi-remote-daemon "$stage_dir/"
           ln -s gpui_telegram_desktop "$stage_dir/fabushi"
+          desktop_ver="$("$stage_dir/gpui_telegram_desktop" --version)"
+          echo "Verified Linux desktop binary version: $desktop_ver"
+          echo "$desktop_ver" | grep -Fq "$EXPECTED_VERSION"
           cli_ver="$("$stage_dir/fabushi" --version)"
           echo "Verified multi-call Linux CLI symlink: $cli_ver"
           echo "$cli_ver" | grep -qi "fabushi"
+          echo "$cli_ver" | grep -Fq "$EXPECTED_VERSION"
+          daemon_ver="$("$stage_dir/fabushi-remote-daemon" --version)"
+          echo "Verified Linux remote daemon version: $daemon_ver"
+          echo "$daemon_ver" | grep -Fq "$EXPECTED_VERSION"
           tar -czf "gpui_telegram-${TAG_NAME}-linux-x86_64.tar.gz" -C "$stage_dir" gpui_telegram_desktop gpui_telegram_server fabushi fabushi-remote-daemon
           sccache --show-stats || true
       - uses: actions/upload-artifact@v4
@@ -412,22 +481,39 @@ jobs:
         run: |
           set -euo pipefail
           TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
-          VERSION="${TAG_NAME#v}"
+          if [[ "$TAG_NAME" == v* ]]; then
+            VERSION="${TAG_NAME#v}"
+          else
+            VERSION="$(python -c 'import pathlib, re; print(re.search(r"\[workspace\.package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text(encoding="utf-8"), re.M).group(1))')"
+          fi
           cargo build --release --bin gpui_telegram_desktop --bin gpui_telegram_server --bin fabushi --bin fabushi-cli-shim --bin fabushi-remote-daemon
           python scripts/package_windows.py --version "$VERSION" --require-installer
       - name: Smoke Test Windows Release Artifacts
         shell: bash
         run: |
           set -euo pipefail
+          TAG_NAME="${{ inputs.tag_name || github.ref_name }}"
+          if [[ "$TAG_NAME" == v* ]]; then
+            EXPECTED_VERSION="${TAG_NAME#v}"
+          else
+            EXPECTED_VERSION="$(python -c 'import pathlib, re; print(re.search(r"\[workspace\.package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text(encoding="utf-8"), re.M).group(1))')"
+          fi
           test -f dist/Fabushi-*-windows-x86_64-setup.exe
           test -f dist/Fabushi-*-windows-x86_64.zip
           test -f dist/latest-windows.json
           test -f dist/SHA256SUMS-windows.txt
-          ./target/release/fabushi.exe --version
+          manifest_ver="$(python -c 'import json; print(json.load(open("dist/latest-windows.json"))["version"])')"
+          test "$manifest_ver" = "$EXPECTED_VERSION"
+          cli_ver="$(./target/release/fabushi.exe --version)"
+          echo "Verified Windows standalone CLI: $cli_ver"
+          echo "$cli_ver" | grep -Fq "$EXPECTED_VERSION"
           shim_ver="$(./dist/windows-stage/bin/fabushi.exe --version)"
           echo "Verified Windows console shim CLI: $shim_ver"
           echo "$shim_ver" | grep -qi "fabushi"
-          ./target/release/fabushi-remote-daemon.exe --version
+          echo "$shim_ver" | grep -Fq "$EXPECTED_VERSION"
+          daemon_ver="$(./target/release/fabushi-remote-daemon.exe --version)"
+          echo "Verified Windows remote daemon: $daemon_ver"
+          echo "$daemon_ver" | grep -Fq "$EXPECTED_VERSION"
           ls -lh dist/ dist/windows-stage/ dist/windows-stage/bin/
       - uses: actions/upload-artifact@v4
         with:

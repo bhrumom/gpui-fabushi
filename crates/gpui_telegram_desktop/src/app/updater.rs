@@ -1274,6 +1274,127 @@ fn verify_staged_app_bundle(app_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Extracts a dotted semantic version string from `--version` output emitted by
+/// `gpui_telegram_desktop` or `fabushi` (e.g. `Fabushi Desktop v2.4.1`, `fabushi 2.4.1`).
+pub fn parse_binary_version_output(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        for token in trimmed.split_whitespace().rev() {
+            let cleaned =
+                token.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']'));
+            if cleaned.contains('.') && parse_semver(cleaned).is_some() {
+                return Some(normalize_version_string(cleaned));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn probe_executable_version(exec_path: &Path) -> Option<String> {
+    let mut child = Command::new(exec_path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut stdout_str = String::new();
+                if let Some(out) = child.stdout.take() {
+                    let mut limited = out.take(8192);
+                    let _ = limited.read_to_string(&mut stdout_str);
+                }
+                return parse_binary_version_output(&stdout_str);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn verify_staged_app_bundle_version(
+    app_dir: &Path,
+    expected_version: &str,
+) -> Result<(), String> {
+    let expected = normalize_version_string(expected_version);
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let plist = app_dir.join("Contents").join("Info.plist");
+    let plist_text = fs::read_to_string(&plist)
+        .map_err(|e| format!("Failed reading staged Info.plist {}: {e}", plist.display()))?;
+    if let Some(plist_ver) = plist_string_value(&plist_text, "CFBundleShortVersionString") {
+        let norm_plist = normalize_version_string(&plist_ver);
+        if !norm_plist.is_empty() && compare_semver(&norm_plist, &expected) == Ordering::Less {
+            return Err(format!(
+                "Staged bundle Info.plist version (v{norm_plist}) is older than expected update v{expected}"
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Some(exec_name) = plist_string_value(&plist_text, "CFBundleExecutable") {
+            let exec_path = app_dir.join("Contents").join("MacOS").join(&exec_name);
+            if exec_path.is_file() {
+                if let Some(bin_ver) = probe_executable_version(&exec_path) {
+                    if compare_semver(&bin_ver, &expected) == Ordering::Less {
+                        return Err(format!(
+                            "Staged binary {exec_name} reports stale version v{bin_ver} (expected v{expected}); refusing update to prevent update loop"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_non_updatable_bundle_location(app_dir: &Path) -> bool {
+    let path_str = app_dir.to_string_lossy();
+    if path_str.contains("/AppTranslocation/") || path_str.contains("\\AppTranslocation\\") {
+        return true;
+    }
+    if path_str.starts_with("/Volumes/") {
+        if let Some(parent) = app_dir.parent() {
+            let probe = parent.join(".fabushi_update_probe");
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe)
+            {
+                Ok(_) => {
+                    let _ = fs::remove_file(&probe);
+                }
+                Err(_) => return true,
+            }
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
 /// Core desktop auto-updater service handling remote discovery, SHA-256 verification, and self-replacement.
 pub struct DesktopUpdater;
 
@@ -1827,6 +1948,7 @@ impl DesktopUpdater {
             "Extracted update archive did not contain a valid .app bundle".to_string()
         })?;
         verify_staged_app_bundle(&staged_app)?;
+        verify_staged_app_bundle_version(&staged_app, &info.version)?;
         let _ = fs::remove_file(&archive_path);
         Ok(staged_app)
     }
@@ -1838,7 +1960,10 @@ impl DesktopUpdater {
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("app"));
-            if is_app && anc.join("Contents").join("MacOS").is_dir() {
+            if is_app
+                && anc.join("Contents").join("MacOS").is_dir()
+                && !is_non_updatable_bundle_location(anc)
+            {
                 return anc.to_path_buf();
             }
         }

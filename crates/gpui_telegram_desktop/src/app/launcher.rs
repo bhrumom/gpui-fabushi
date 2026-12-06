@@ -10,28 +10,7 @@ use std::sync::Arc;
 /// Launches the Fabushi GPUI desktop application (including desktop `--version`, `--help`,
 /// and `--probe-macos-permissions` flags).
 pub fn run_desktop_gui() {
-    ensure_rustls_crypto_provider();
-    // Pre-warm the user's login-shell PATH & CLI env cache asynchronously (zero UI startup delay)
-    // so Finder/Dock-launched macOS/Linux/Windows desktop sessions immediately find `gcloud`,
-    // `gh`, Homebrew, and local developer CLIs on the first bot turn or MCP launch.
-    gpui_telegram_core::shell_env::warm_login_shell_env_background();
-    fabushi_harness::gateway::set_shell_env_proxy_resolver(Some(|| {
-        fabushi_harness::gateway::parse_proxy_config_from_lookup(|name| {
-            gpui_telegram_core::shell_env::resolve_env_var(name)
-        })
-    }));
-
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--probe-macos-permissions") {
-        let screen_preflight =
-            fabushi_remote_engine::macos_permissions::preflight_screen_capture_access();
-        let accessibility = fabushi_remote_engine::macos_permissions::is_accessibility_trusted();
-        println!(
-            "{{\"screen_preflight\":{},\"accessibility\":{}}}",
-            screen_preflight, accessibility
-        );
-        std::process::exit(0);
-    }
     if args
         .iter()
         .any(|a| a == "--version" || a == "-V" || a == "-v")
@@ -53,6 +32,28 @@ pub fn run_desktop_gui() {
         println!("    --fabushi-cli <ARGS...>   Run the unified Fabushi CLI");
         println!("    -h, --help                Print help information");
         println!("    -V, --version             Print version information");
+        std::process::exit(0);
+    }
+
+    ensure_rustls_crypto_provider();
+    // Pre-warm the user's login-shell PATH & CLI env cache asynchronously (zero UI startup delay)
+    // so Finder/Dock-launched macOS/Linux/Windows desktop sessions immediately find `gcloud`,
+    // `gh`, Homebrew, and local developer CLIs on the first bot turn or MCP launch.
+    gpui_telegram_core::shell_env::warm_login_shell_env_background();
+    fabushi_harness::gateway::set_shell_env_proxy_resolver(Some(|| {
+        fabushi_harness::gateway::parse_proxy_config_from_lookup(|name| {
+            gpui_telegram_core::shell_env::resolve_env_var(name)
+        })
+    }));
+
+    if args.iter().any(|a| a == "--probe-macos-permissions") {
+        let screen_preflight =
+            fabushi_remote_engine::macos_permissions::preflight_screen_capture_access();
+        let accessibility = fabushi_remote_engine::macos_permissions::is_accessibility_trusted();
+        println!(
+            "{{\"screen_preflight\":{},\"accessibility\":{}}}",
+            screen_preflight, accessibility
+        );
         std::process::exit(0);
     }
 

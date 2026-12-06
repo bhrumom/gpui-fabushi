@@ -1,5 +1,59 @@
 [
   {
+    "version": "2.4.1",
+    "date": "2026-12-06",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.4.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复软件一键更新或重新安装 v2.4.0 后应用内版本号仍停留在旧版本（v2.3.2）并导致反复识别到同一更新的问题：同步更新 Workspace 编译版本号，并在客户端暂存校验、打包脚本与 CI 发布流水线中新增编译二进制版本一致性强门禁（fail-closed），同时防止从只读 DMG 或 App Translocation 路径更新时原地替换失败。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed an auto-update loop where updating to v2.4.0 left the embedded app binary version on the previous v2.3.2 and immediately re-prompted for the same update: synchronized workspace Cargo version metadata, added fail-closed binary/tag version parity checks across the desktop updater, release packagers, and GitHub Actions release pipeline, and hardened App Translocation / read-only DMG target bundle resolution."
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "version": "2.4.0",
+    "date": "2026-12-06",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.4.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "新增 Fabushi Chrome 扩展 v1.0 桥接、PKCE 3 选 1 数字匹配配对登录、桌面端浏览器联动与 Marketplace 插件包支持，并强化子代理会话隔离与值绑定权限审批。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Added the Fabushi Chrome Extension v1.0 bridge, PKCE S256 3-choice number-matching sign-in, desktop browser linkage, and schema-validated Marketplace plugin bundles with value-bound approvals and isolated subagent routing."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.3.2",
     "date": "2026-12-06",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.3.2",

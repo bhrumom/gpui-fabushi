@@ -19,6 +19,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -56,6 +57,30 @@ def read_workspace_version(repo_root: Path) -> str:
     raise RuntimeError("Could not determine workspace version from Cargo.toml")
 
 
+def version_token_present(output: str, expected_version: str) -> bool:
+    pattern = rf"(?<![0-9A-Za-z._-])v?{re.escape(expected_version)}(?![0-9A-Za-z._-])"
+    return re.search(pattern, output) is not None
+
+
+def verify_windows_binary_version(bin_path: Path, expected_version: str) -> None:
+    if os.name != "nt" or not bin_path.is_file():
+        return
+    res = subprocess.run(
+        [str(bin_path), "--version"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    combined = f"{res.stdout}\n{res.stderr}".strip()
+    if not version_token_present(combined, expected_version):
+        raise RuntimeError(
+            f"Compiled binary {bin_path} reported {combined!r}, which does not match "
+            f"expected release version {expected_version!r}. Rebuild after bumping Cargo.toml."
+        )
+    log(f"Verified binary version parity ({bin_path.name}): {combined.splitlines()[0]}")
+
+
 def find_iscc() -> str | None:
     found = shutil.which("iscc") or shutil.which("ISCC.exe")
     if found:
@@ -84,7 +109,14 @@ def main() -> int:
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
-    version = args.version.lstrip("v") if args.version else read_workspace_version(repo_root)
+    cargo_version = read_workspace_version(repo_root)
+    version = args.version.strip().lstrip("v") if args.version else cargo_version
+    if version != cargo_version:
+        raise RuntimeError(
+            f"Release version mismatch: --version requested {version!r}, but Cargo.toml "
+            f"[workspace.package].version is {cargo_version!r}. Bump Cargo.toml before tagging "
+            "or packaging so compiled binaries do not report a stale version and trigger an update loop."
+        )
     tag_name = f"v{version}"
     arch = args.arch
 
@@ -119,11 +151,15 @@ def main() -> int:
         shutil.copy2(bundled_cli_src, dst)
         staged_files.append(dst)
         log(f"Staged {dst} from {bundled_cli_src.name} ({dst.stat().st_size:,} bytes)")
+        verify_windows_binary_version(dst, version)
+    if cli_exe.is_file():
+        verify_windows_binary_version(cli_exe, version)
     if daemon_exe.is_file():
         dst = bin_stage_dir / "fabushi-remote-daemon.exe"
         shutil.copy2(daemon_exe, dst)
         staged_files.append(dst)
         log(f"Staged {dst} ({dst.stat().st_size:,} bytes)")
+        verify_windows_binary_version(dst, version)
 
     readme_path = stage_dir / "README.txt"
     readme_path.write_text(

@@ -388,3 +388,136 @@ fn test_settings_advanced_and_about_fabushi_integration() {
     assert_eq!(adv.latest_version.as_deref(), Some("1.9.0"));
     assert!(adv.update_available);
 }
+
+#[test]
+fn test_parse_binary_version_output_and_stale_bundle_rejection() {
+    assert_eq!(
+        gpui_telegram_desktop::app::parse_binary_version_output(
+            "Fabushi Desktop v2.4.1\ngpui_telegram_desktop 2.4.1\n"
+        )
+        .as_deref(),
+        Some("2.4.1")
+    );
+    assert_eq!(
+        gpui_telegram_desktop::app::parse_binary_version_output("fabushi 2.3.2\n").as_deref(),
+        Some("2.3.2")
+    );
+    assert_eq!(
+        gpui_telegram_desktop::app::parse_binary_version_output("Exit code 0\n"),
+        None
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Case 1: Reproduces the v2.4.0 regression where Info.plist says 2.4.0
+    // but the binary inside still reports stale 2.3.2 (causing an infinite update loop).
+    #[cfg(unix)]
+    let mismatched_info = {
+        use std::os::unix::fs::PermissionsExt;
+        let mismatched_build = tmp.path().join("mismatched_v240");
+        let mismatched_app = create_mock_app_bundle(&mismatched_build, "2.4.0");
+        let mismatched_exe = mismatched_app.join("Contents/MacOS/gpui_telegram_desktop");
+        fs::write(
+            &mismatched_exe,
+            "#!/bin/sh\necho \"Fabushi Desktop v2.3.2\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&mismatched_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let mismatched_zip = tmp.path().join("Fabushi-2.4.0-macos-arm64.zip");
+        let zip_ok = if Path::new("/usr/bin/ditto").exists() {
+            Command::new("/usr/bin/ditto")
+                .args([
+                    "-c",
+                    "-k",
+                    "--sequesterRsrc",
+                    "--keepParent",
+                    &mismatched_app.to_string_lossy(),
+                    &mismatched_zip.to_string_lossy(),
+                ])
+                .status()
+                .unwrap()
+                .success()
+        } else {
+            Command::new("zip")
+                .current_dir(&mismatched_build)
+                .args(["-qr", &mismatched_zip.to_string_lossy(), "Fabushi.app"])
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(zip_ok, "mismatched test archive creation must succeed");
+
+        AvailableUpdateInfo {
+            version: "2.4.0".to_string(),
+            asset_url: format!("file://{}", mismatched_zip.display()),
+            sha256: Some(sha256_hex(&mismatched_zip)),
+            size_bytes: Some(fs::metadata(&mismatched_zip).unwrap().len()),
+            release_notes: None,
+            dmg_url: None,
+            pkg_url: None,
+        }
+    };
+
+    // Case 2: Info.plist itself is older than advertised manifest version.
+    let (stale_plist_zip, _, stale_plist_sha) = create_mock_app_zip(tmp.path(), "2.3.2");
+    let stale_plist_info = AvailableUpdateInfo {
+        version: "2.4.1".to_string(),
+        asset_url: format!("file://{}", stale_plist_zip.display()),
+        sha256: Some(stale_plist_sha),
+        size_bytes: Some(fs::metadata(&stale_plist_zip).unwrap().len()),
+        release_notes: None,
+        dmg_url: None,
+        pkg_url: None,
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        #[cfg(unix)]
+        {
+            let err = DesktopUpdater::download_and_stage_update(
+                &mismatched_info,
+                &tmp.path().join("stage_mismatched"),
+                |_, _, _| {},
+            )
+            .await
+            .expect_err("bundle with stale binary version must be rejected");
+            assert!(
+                err.contains("stale version v2.3.2") && err.contains("expected v2.4.0"),
+                "unexpected error: {err}"
+            );
+        }
+
+        let err2 = DesktopUpdater::download_and_stage_update(
+            &stale_plist_info,
+            &tmp.path().join("stage_stale_plist"),
+            |_, _, _| {},
+        )
+        .await
+        .expect_err("bundle with stale Info.plist version must be rejected");
+        assert!(
+            err2.contains("Info.plist version (v2.3.2)") && err2.contains("v2.4.1"),
+            "unexpected error: {err2}"
+        );
+    });
+
+    // Case 3: AppTranslocation bundles must not be targeted for in-place replacement.
+    let translocated_root = tmp
+        .path()
+        .join("AppTranslocation")
+        .join("UUID-TEST")
+        .join("d");
+    let translocated_app = create_mock_app_bundle(&translocated_root, "2.4.1");
+    let resolved = DesktopUpdater::resolve_target_app_bundle(
+        &translocated_app.join("Contents/MacOS/gpui_telegram_desktop"),
+    );
+    assert_ne!(
+        resolved, translocated_app,
+        "translocated app bundle must fall back to Applications install target"
+    );
+    assert!(
+        resolved.ends_with("Fabushi.app"),
+        "fallback target must end with Fabushi.app, got {}",
+        resolved.display()
+    );
+}
+

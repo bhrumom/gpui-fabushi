@@ -21,6 +21,7 @@ Enforces:
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 import json
@@ -179,6 +180,61 @@ def extract_version_from_cargo(repo_root: Path) -> str:
                     if len(parts) == 2:
                         return parts[1].strip().strip('"').strip("'")
     return "0.1.0"
+
+
+def version_token_present(output: str, expected_version: str) -> bool:
+    pattern = rf"(?<![0-9A-Za-z._-])v?{re.escape(expected_version)}(?![0-9A-Za-z._-])"
+    return re.search(pattern, output) is not None
+
+
+def is_binary_runnable_on_host(bin_path: Path) -> bool:
+    if not bin_path.is_file():
+        return False
+    try:
+        magic = bin_path.read_bytes()[:4]
+    except OSError:
+        return False
+    if magic.startswith(b"#!"):
+        return True
+    host = platform.system()
+    if host == "Darwin":
+        return magic in (
+            b"\xfe\xed\xfa\xce",
+            b"\xce\xfa\xed\xfe",
+            b"\xfe\xed\xfa\xcf",
+            b"\xcf\xfa\xed\xfe",
+            b"\xca\xfe\xba\xbe",
+            b"\xbe\xba\xfe\xca",
+            b"\xca\xfe\xba\xbf",
+            b"\xbf\xba\xfe\xca",
+        )
+    if host == "Linux":
+        return magic == b"\x7fELF"
+    if host == "Windows":
+        return magic[:2] == b"MZ"
+    return False
+
+
+def verify_compiled_binary_version(bin_path: Path, expected_version: str) -> None:
+    if not is_binary_runnable_on_host(bin_path):
+        log(f"Skipping --version probe for cross-platform binary: {bin_path.name}")
+        return
+    res = subprocess.run(
+        [str(bin_path), "--version"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    combined = f"{res.stdout}\n{res.stderr}".strip()
+    if not version_token_present(combined, expected_version):
+        raise RuntimeError(
+            f"Compiled binary {bin_path} reported {combined!r}, which does not match "
+            f"expected release version {expected_version!r}. Rebuild after bumping Cargo.toml "
+            "so installed updates never report a stale version or trigger an update loop."
+        )
+    first_line = combined.splitlines()[0] if combined else expected_version
+    log(f"Verified binary version parity ({bin_path.name}): {first_line}")
 
 
 def get_git_commit(repo_root: Path) -> str:
@@ -1420,7 +1476,14 @@ def main():
     target_dir = Path(args.target_dir).resolve() if args.target_dir else repo_root / "target"
     dist_dir = Path(args.dist_dir).resolve() if args.dist_dir else repo_root / "dist"
 
-    version = args.version or extract_version_from_cargo(repo_root)
+    cargo_version = extract_version_from_cargo(repo_root)
+    version = args.version.strip().lstrip("v") if args.version else cargo_version
+    if version != cargo_version:
+        raise RuntimeError(
+            f"Release version mismatch: --version requested {version!r}, but Cargo.toml "
+            f"[workspace.package].version is {cargo_version!r}. Bump Cargo.toml before tagging "
+            "or packaging so compiled binaries do not report a stale version and trigger an update loop."
+        )
     git_commit = get_git_commit(repo_root)
     arch = platform.machine() or "arm64"
 
@@ -1450,6 +1513,7 @@ def main():
             sys.exit(1)
 
     log(f"Verified release binary: {release_bin} ({release_bin.stat().st_size} bytes)")
+    verify_compiled_binary_version(release_bin, version)
 
     # Step 2b: Resolve remote daemon (`fabushi-remote-daemon`) helper.
     # The unified `fabushi` CLI is served directly via multi-call `Contents/MacOS/gpui_telegram_desktop`
@@ -1465,6 +1529,7 @@ def main():
                 check=True,
             )
         if helper_path.is_file():
+            verify_compiled_binary_version(helper_path, version)
             helper_bins.append(helper_path)
             log(f"Verified helper binary: {helper_path} ({helper_path.stat().st_size} bytes)")
         else:

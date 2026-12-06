@@ -31,11 +31,12 @@ pub use preferences::{
     NotificationPreferences, ThemeMode,
 };
 pub use updater::{
-    compare_semver, is_newer_version, parse_github_release_json, parse_github_releases_list_json,
-    parse_release_manifest, AvailableUpdateInfo, DesktopUpdateSnapshot, DesktopUpdateState,
-    DesktopUpdater, PlatformAssetEntry, UpdateReleaseManifest, UpdaterNetworkOptions,
-    CURRENT_APP_VERSION, DEFAULT_GITHUB_LATEST_API_URL, DEFAULT_GITHUB_RELEASES_LIST_API_URL,
-    DEFAULT_GITHUB_REPO, DEFAULT_MANIFEST_URL,
+    compare_semver, is_newer_version, parse_binary_version_output, parse_github_release_json,
+    parse_github_releases_list_json, parse_release_manifest, AvailableUpdateInfo,
+    DesktopUpdateSnapshot, DesktopUpdateState, DesktopUpdater, PlatformAssetEntry,
+    UpdateReleaseManifest, UpdaterNetworkOptions, CURRENT_APP_VERSION,
+    DEFAULT_GITHUB_LATEST_API_URL, DEFAULT_GITHUB_RELEASES_LIST_API_URL, DEFAULT_GITHUB_REPO,
+    DEFAULT_MANIFEST_URL,
 };
 pub use whats_new::{
     bundled_whats_new_releases, claim_whats_new_version, evaluate_whats_new_startup,

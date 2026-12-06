@@ -372,3 +372,36 @@ fn right_sidebar_new_tab_custom_tabs_and_fullscreen_three_state_bot_dock() {
     assert!(!sp.full_view_showing_bot);
     assert_eq!(sp.full_view_bot_dock_mode, FullViewBotDockMode::ComposerBar);
 }
+
+#[test]
+fn fullview_minimized_bot_avatar_has_no_dark_circle_backdrop() {
+    let src = include_str!("../src/views/app_shell/shell_bot_fusion.rs");
+    let start = src
+        .find(".id(\"fullview-bot-dock-minimized-icon\")")
+        .expect("fullview-bot-dock-minimized-icon element must exist");
+    let end = src[start..]
+        .find(".child(fab_avatar)")
+        .expect("fullview-bot-dock-minimized-icon must render fab_avatar");
+    let block = &src[start..start + end];
+
+    assert!(
+        !block.contains(".bg("),
+        "minimized floating bot avatar must not paint a circular background disc: {block}"
+    );
+    assert!(
+        !block.contains(".rounded_full()"),
+        "minimized floating bot avatar must not wrap the plush silhouette in a rounded_full frame: {block}"
+    );
+    assert!(
+        !block.contains(".border_1()"),
+        "minimized floating bot avatar must not paint a circular border ring: {block}"
+    );
+    assert!(
+        !block.contains(".shadow("),
+        "minimized floating bot avatar must not paint a circular box-shadow halo: {block}"
+    );
+    assert!(
+        block.contains(".occlude()"),
+        "minimized floating bot avatar must still occlude pointer events over the browser surface"
+    );
+}

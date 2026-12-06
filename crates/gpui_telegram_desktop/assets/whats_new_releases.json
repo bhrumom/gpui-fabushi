@@ -1,5 +1,34 @@
 [
   {
+    "version": "2.3.2",
+    "date": "2026-12-06",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.3.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复内置浏览器全屏视图右下角悬浮机器人头像周围出现黑色圆形底框与阴影外圈的问题，移除不透明圆底与边框使毛绒头像直接清爽悬浮，并保留悬浮动画与点击展开交互。",
+            "修复对话压缩加载转圈卡死与重复思考状态胶囊/输入栏模式条，恢复用量与配额面板实时同步，并避免只读网页检视时误触发登录接管。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed a dark circular backdrop and border ring appearing behind the bottom-right floating bot avatar in full-view browser mode, rendering the live plush avatar cleanly without an opaque disc while preserving hover animation and click-to-expand behavior.",
+            "Resolved stuck compaction spinners and duplicate thinking/composer mode strips, restored live Usage & Quotas synchronization, and prevented unsolicited login takeover prompts during read-only page inspections."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.3.0",
     "date": "2026-12-05",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.3.0",

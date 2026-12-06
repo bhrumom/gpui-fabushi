@@ -5306,6 +5306,13 @@ impl Render for AppShell {
         let show_chat_sidebar = !in_content_hub && !in_full_workspace;
         let want_external_topbar = show_chat_sidebar && !is_narrow_viewport && pal.is_apple_style();
         let want_external_stage_header = want_external_topbar && !is_apple_compose_mode;
+        let want_external_workflow_topbar = self.active_panel == ActiveWorkspacePanel::OpenBot
+            && !is_narrow_viewport
+            && pal.is_apple_style()
+            && self
+                .openbot_workspace
+                .as_ref()
+                .is_some_and(|ws| ws.read(cx).active_page == crate::views::openbot::OpenBotPage::Workflows);
         if self.sidebar.read(cx).external_topbar_hosted != want_external_topbar {
             self.sidebar.update(cx, |sb, _| {
                 sb.external_topbar_hosted = want_external_topbar;
@@ -5315,6 +5322,13 @@ impl Render for AppShell {
             self.stage.update(cx, |st, _| {
                 st.external_header_hosted = want_external_stage_header;
             });
+        }
+        if let Some(ws) = self.openbot_workspace.clone() {
+            if ws.read(cx).workflow_canvas.window_topbar_hosted != want_external_workflow_topbar {
+                ws.update(cx, |w, _| {
+                    w.workflow_canvas.window_topbar_hosted = want_external_workflow_topbar;
+                });
+            }
         }
         let stage_agent_busy = {
             let st = self.stage.read(cx);
@@ -5601,7 +5615,7 @@ impl Render for AppShell {
             .w_full()
             .flex()
             .overflow_hidden()
-            .bg(if is_browser_full_view {
+            .bg(if is_browser_full_view || want_external_workflow_topbar {
                 ob_frame
             } else {
                 ob_canvas
@@ -6473,8 +6487,56 @@ impl Render for AppShell {
                                                     }
                                                 })
                                         })
+                                        .when(want_external_workflow_topbar, |strip| {
+                                            if let Some(ws_entity) = self.openbot_workspace.clone() {
+                                                let (wf_snap, wf_palette, wf_lang) = {
+                                                    let w = ws_entity.read(cx);
+                                                    (
+                                                        w.workflow_canvas.clone(),
+                                                        w.palette.clone(),
+                                                        w.lang_id.clone(),
+                                                    )
+                                                };
+                                                let ws_for_action = ws_entity.clone();
+                                                strip.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .h_full()
+                                                        .child(
+                                                            crate::views::openbot::render_workflow_window_topbar(
+                                                                &wf_snap,
+                                                                &wf_palette,
+                                                                &wf_lang,
+                                                                sidebar_can_back,
+                                                                sidebar_can_forward,
+                                                                cx,
+                                                                |this, cx| {
+                                                                    this.navigate_chat_history(-1, cx)
+                                                                },
+                                                                |this, cx| {
+                                                                    this.navigate_chat_history(1, cx)
+                                                                },
+                                                                move |_this, action, cx| {
+                                                                    ws_for_action.update(
+                                                                        cx,
+                                                                        |w, wcx| {
+                                                                            w.dispatch_workflow_action(action);
+                                                                            wcx.notify();
+                                                                        },
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            ),
+                                                        ),
+                                                )
+                                            } else {
+                                                strip
+                                            }
+                                        })
                                         .when(
-                                            !want_external_stage_header,
+                                            !want_external_stage_header
+                                                && !want_external_workflow_topbar,
                                             |strip| {
                                                 strip.child(
                                                     div()

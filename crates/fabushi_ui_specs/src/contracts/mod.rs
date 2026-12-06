@@ -18,6 +18,7 @@ pub mod queue;
 pub mod routines;
 pub mod tags;
 pub mod voice;
+pub mod workflow_ops;
 pub mod workflows;
 
 pub use avatar::{BloubExpression, BloubParametricState, BloubShape, EngineShapeId};

@@ -15,7 +15,9 @@ use fabushi_ui_specs::contracts::routines::{
     RoutineLimitPolicy, RoutineMissedPolicy, RoutineRunKind, RoutineRunPlace, RoutineSchedule,
 };
 use fabushi_ui_specs::contracts::workflows::{
-    WorkflowBranch, WorkflowEdge, WorkflowFieldValue, WorkflowGraph, WorkflowNode, WorkflowNodeKind,
+    WORKFLOW_MAX_VERSIONS, WorkflowBranch, WorkflowDetail, WorkflowEdge, WorkflowFieldValue,
+    WorkflowGraph, WorkflowLastRunSummary, WorkflowNode, WorkflowNodeKind, WorkflowRunStatus,
+    WorkflowSummary, WorkflowVersionKind,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -151,11 +153,14 @@ pub struct WorkflowSaveRequest {
 pub struct WorkflowSaveResult {
     pub workflow_id: String,
     pub node_count: usize,
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowLastRun {
     pub status: String,
+    #[serde(default)]
+    pub at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,12 +168,53 @@ pub struct WorkflowSummaryRecord {
     pub id: String,
     pub title: String,
     pub steps: u32,
+    #[serde(default)]
+    pub updated_at: String,
     pub last_run: Option<WorkflowLastRun>,
+    #[serde(default)]
+    pub paused: Option<bool>,
+}
+
+impl WorkflowSummaryRecord {
+    pub fn to_contract_summary(&self) -> WorkflowSummary {
+        WorkflowSummary {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            steps: self.steps,
+            updated_at: self.updated_at.clone(),
+            last_run: self.last_run.as_ref().map(|lr| WorkflowLastRunSummary {
+                status: parse_fusion_run_status(&lr.status),
+                at: lr.at.clone(),
+            }),
+            paused: self.paused.filter(|p| *p),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowDetailRecord {
     pub summary: WorkflowSummaryRecord,
+    pub graph: WorkflowGraph,
+    #[serde(default)]
+    pub revision: u64,
+}
+
+impl WorkflowDetailRecord {
+    pub fn to_contract_detail(&self) -> WorkflowDetail {
+        WorkflowDetail {
+            summary: self.summary.to_contract_summary(),
+            graph: self.graph.clone(),
+            revision: self.revision,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredWorkflowVersion {
+    pub id: String,
+    pub revision: u64,
+    pub kind: WorkflowVersionKind,
+    pub at: String,
     pub graph: WorkflowGraph,
 }
 
@@ -188,6 +234,10 @@ pub struct WorkflowRunStepOutcome {
     pub kind: String,
     pub status: String,
     pub output: Option<String>,
+    #[serde(default)]
+    pub branch: Option<WorkflowBranch>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -198,17 +248,46 @@ pub struct WorkflowRunOutcome {
     pub pending_approval_node: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct WorkflowRunHistoryRecord {
+    pub run_id: String,
+    pub workflow_id: String,
+    pub number: u32,
+    pub status: String,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub steps: Vec<WorkflowRunStepOutcome>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredFusionWorkflowRun {
     run_id: String,
     workflow_id: String,
+    #[serde(default)]
+    number: u32,
     graph: WorkflowGraph,
     payload: Option<String>,
     status: String,
+    #[serde(default)]
+    started_at: String,
+    #[serde(default)]
+    ended_at: Option<String>,
     steps: Vec<WorkflowRunStepOutcome>,
     pending_approval_node: Option<String>,
     #[serde(default)]
     condition_results: BTreeMap<String, bool>,
+}
+
+fn parse_fusion_run_status(raw: &str) -> WorkflowRunStatus {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "running" | "queued" => WorkflowRunStatus::Running,
+        "approval" | "awaiting_approval" => WorkflowRunStatus::Approval,
+        "stopping" => WorkflowRunStatus::Stopping,
+        "done" | "completed" => WorkflowRunStatus::Done,
+        "stopped" | "cancelled" | "canceled" => WorkflowRunStatus::Stopped,
+        "failed" | "rejected" | "error" => WorkflowRunStatus::Failed,
+        _ => WorkflowRunStatus::Done,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -333,6 +412,10 @@ struct PersistedFusionState {
     mcp_servers: Vec<McpServerConfig>,
     routines: Vec<FusionRoutineRecord>,
     workflows: Vec<WorkflowDetailRecord>,
+    #[serde(default)]
+    workflow_versions: BTreeMap<String, Vec<StoredWorkflowVersion>>,
+    #[serde(default)]
+    workflow_run_counters: BTreeMap<String, u32>,
     #[serde(default)]
     workflow_runs: BTreeMap<String, StoredFusionWorkflowRun>,
     queues: BTreeMap<String, FusionQueueList>,
@@ -806,6 +889,16 @@ impl FabushiBotFusionRuntime {
         Ok(self.state.read().workflows.clone())
     }
 
+    pub fn list_workflow_summaries(&self) -> Result<Vec<WorkflowSummary>, String> {
+        Ok(self
+            .state
+            .read()
+            .workflows
+            .iter()
+            .map(|w| w.summary.to_contract_summary())
+            .collect())
+    }
+
     pub fn get_workflow(&self, wf_id: &str) -> Result<Option<WorkflowDetailRecord>, String> {
         Ok(self
             .state
@@ -816,28 +909,264 @@ impl FabushiBotFusionRuntime {
             .cloned())
     }
 
+    pub fn create_workflow(
+        &self,
+        title: String,
+        graph: Option<WorkflowGraph>,
+        paused: Option<bool>,
+    ) -> Result<WorkflowDetailRecord, String> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let id = format!("wf-{}", uuid::Uuid::new_v4().simple());
+        let graph = graph.unwrap_or_default();
+        let steps = graph.nodes.iter().filter(|n| n.kind.is_step()).count() as u32;
+        let detail = WorkflowDetailRecord {
+            summary: WorkflowSummaryRecord {
+                id: id.clone(),
+                title: if title.trim().is_empty() {
+                    "Untitled workflow".to_string()
+                } else {
+                    title
+                },
+                steps,
+                updated_at: now.clone(),
+                last_run: None,
+                paused: paused.filter(|p| *p),
+            },
+            graph: graph.clone(),
+            revision: 1,
+        };
+        let mut st = self.state.write();
+        st.workflows.insert(0, detail.clone());
+        st.workflow_versions.insert(
+            id,
+            vec![StoredWorkflowVersion {
+                id: format!("ver-{}", uuid::Uuid::new_v4().simple()),
+                revision: 1,
+                kind: WorkflowVersionKind::Auto,
+                at: now,
+                graph,
+            }],
+        );
+        drop(st);
+        self.persist()?;
+        Ok(detail)
+    }
+
+    pub fn rename_workflow(
+        &self,
+        wf_id: &str,
+        title: String,
+    ) -> Result<WorkflowDetailRecord, String> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err("workflow title cannot be empty".to_string());
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut st = self.state.write();
+        let wf = st
+            .workflows
+            .iter_mut()
+            .find(|w| w.summary.id == wf_id)
+            .ok_or_else(|| format!("workflow '{wf_id}' not found"))?;
+        wf.summary.title = trimmed.to_string();
+        wf.summary.updated_at = now;
+        wf.revision = wf.revision.saturating_add(1);
+        let cloned = wf.clone();
+        drop(st);
+        self.persist()?;
+        Ok(cloned)
+    }
+
+    pub fn set_workflow_paused(
+        &self,
+        wf_id: &str,
+        paused: bool,
+    ) -> Result<WorkflowDetailRecord, String> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut st = self.state.write();
+        let wf = st
+            .workflows
+            .iter_mut()
+            .find(|w| w.summary.id == wf_id)
+            .ok_or_else(|| format!("workflow '{wf_id}' not found"))?;
+        wf.summary.paused = paused.then_some(true);
+        wf.summary.updated_at = now;
+        let cloned = wf.clone();
+        drop(st);
+        self.persist()?;
+        Ok(cloned)
+    }
+
+    pub fn delete_workflow(&self, wf_id: &str) -> Result<bool, String> {
+        let mut st = self.state.write();
+        let before = st.workflows.len();
+        st.workflows.retain(|w| w.summary.id != wf_id);
+        let removed = st.workflows.len() != before;
+        if removed {
+            st.workflow_versions.remove(wf_id);
+            st.workflow_run_counters.remove(wf_id);
+            st.workflow_runs.retain(|_, r| r.workflow_id != wf_id);
+        }
+        drop(st);
+        if removed {
+            self.persist()?;
+        }
+        Ok(removed)
+    }
+
+    pub fn list_workflow_versions(&self, wf_id: &str) -> Result<Vec<StoredWorkflowVersion>, String> {
+        Ok(self
+            .state
+            .read()
+            .workflow_versions
+            .get(wf_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub fn workflow_version_graph(
+        &self,
+        wf_id: &str,
+        version_id: &str,
+    ) -> Result<Option<WorkflowGraph>, String> {
+        Ok(self
+            .state
+            .read()
+            .workflow_versions
+            .get(wf_id)
+            .and_then(|list| list.iter().find(|v| v.id == version_id))
+            .map(|v| v.graph.clone()))
+    }
+
+    pub fn restore_workflow_version(
+        &self,
+        wf_id: &str,
+        version_id: &str,
+    ) -> Result<WorkflowDetailRecord, String> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut st = self.state.write();
+        let target_graph = st
+            .workflow_versions
+            .get(wf_id)
+            .and_then(|list| list.iter().find(|v| v.id == version_id))
+            .map(|v| v.graph.clone())
+            .ok_or_else(|| format!("workflow version '{version_id}' not found"))?;
+        let wf = st
+            .workflows
+            .iter_mut()
+            .find(|w| w.summary.id == wf_id)
+            .ok_or_else(|| format!("workflow '{wf_id}' not found"))?;
+        wf.graph = target_graph.clone();
+        wf.summary.steps = target_graph.nodes.iter().filter(|n| n.kind.is_step()).count() as u32;
+        wf.summary.updated_at = now.clone();
+        wf.revision = wf.revision.saturating_add(1);
+        let next_rev = wf.revision;
+        let cloned = wf.clone();
+        let versions = st.workflow_versions.entry(wf_id.to_string()).or_default();
+        versions.insert(
+            0,
+            StoredWorkflowVersion {
+                id: format!("ver-{}", uuid::Uuid::new_v4().simple()),
+                revision: next_rev,
+                kind: WorkflowVersionKind::Restore,
+                at: now,
+                graph: target_graph,
+            },
+        );
+        versions.truncate(WORKFLOW_MAX_VERSIONS);
+        drop(st);
+        self.persist()?;
+        Ok(cloned)
+    }
+
+    pub fn list_workflow_runs(
+        &self,
+        wf_id: &str,
+        limit: usize,
+    ) -> Result<Vec<WorkflowRunHistoryRecord>, String> {
+        let st = self.state.read();
+        let mut runs: Vec<WorkflowRunHistoryRecord> = st
+            .workflow_runs
+            .values()
+            .filter(|r| r.workflow_id == wf_id)
+            .map(|r| WorkflowRunHistoryRecord {
+                run_id: r.run_id.clone(),
+                workflow_id: r.workflow_id.clone(),
+                number: r.number.max(1),
+                status: r.status.clone(),
+                started_at: r.started_at.clone(),
+                ended_at: r.ended_at.clone(),
+                steps: r.steps.clone(),
+            })
+            .collect();
+        runs.sort_by(|a, b| {
+            b.number
+                .cmp(&a.number)
+                .then_with(|| b.started_at.cmp(&a.started_at))
+        });
+        if limit > 0 && runs.len() > limit {
+            runs.truncate(limit);
+        }
+        Ok(runs)
+    }
+
     pub fn save_workflow(&self, req: WorkflowSaveRequest) -> Result<WorkflowSaveResult, String> {
+        let now = chrono::Utc::now().to_rfc3339();
         let id = req
             .workflow_id
             .unwrap_or_else(|| format!("wf-{}", uuid::Uuid::new_v4().simple()));
         let node_count = req.graph.nodes.len();
+        let step_count = req.graph.nodes.iter().filter(|n| n.kind.is_step()).count() as u32;
+        let mut st = self.state.write();
+        let existing_pos = st.workflows.iter().position(|w| w.summary.id == id);
+        let (prev_last_run, prev_paused, next_rev) = if let Some(pos) = existing_pos {
+            let prev = &st.workflows[pos];
+            (
+                prev.summary.last_run.clone(),
+                prev.summary.paused,
+                prev.revision.saturating_add(1).max(1),
+            )
+        } else {
+            (None, None, 1)
+        };
         let detail = WorkflowDetailRecord {
             summary: WorkflowSummaryRecord {
                 id: id.clone(),
                 title: req.title,
-                steps: node_count as u32,
-                last_run: None,
+                steps: step_count,
+                updated_at: now.clone(),
+                last_run: prev_last_run,
+                paused: prev_paused,
             },
-            graph: req.graph,
+            graph: req.graph.clone(),
+            revision: next_rev,
         };
-        let mut st = self.state.write();
-        st.workflows.retain(|w| w.summary.id != id);
-        st.workflows.push(detail);
+        if let Some(pos) = existing_pos {
+            st.workflows[pos] = detail;
+        } else {
+            st.workflows.insert(0, detail);
+        }
+        let versions = st.workflow_versions.entry(id.clone()).or_default();
+        let should_snapshot = versions.first().is_none_or(|v| v.graph != req.graph);
+        if should_snapshot {
+            versions.insert(
+                0,
+                StoredWorkflowVersion {
+                    id: format!("ver-{}", uuid::Uuid::new_v4().simple()),
+                    revision: next_rev,
+                    kind: WorkflowVersionKind::Auto,
+                    at: now,
+                    graph: req.graph,
+                },
+            );
+            versions.truncate(WORKFLOW_MAX_VERSIONS);
+        }
         drop(st);
         self.persist()?;
         Ok(WorkflowSaveResult {
             workflow_id: id,
             node_count,
+            revision: next_rev,
         })
     }
 
@@ -845,26 +1174,46 @@ impl FabushiBotFusionRuntime {
         let detail = self
             .get_workflow(&req.workflow_id)?
             .ok_or_else(|| format!("workflow '{}' not found", req.workflow_id))?;
+        let now = chrono::Utc::now().to_rfc3339();
         let run_id = req
             .run_id
             .clone()
             .unwrap_or_else(|| format!("wfrun-{}", uuid::Uuid::new_v4().simple()));
 
-        let mut run = {
-            let st = self.state.read();
-            st.workflow_runs
+        let (is_new_run, mut run) = {
+            let mut st = self.state.write();
+            let is_new = !st.workflow_runs.contains_key(&run_id);
+            let run_number = if is_new {
+                let counter = st
+                    .workflow_run_counters
+                    .entry(detail.summary.id.clone())
+                    .or_insert(0);
+                *counter = counter.saturating_add(1);
+                *counter
+            } else {
+                st.workflow_runs
+                    .get(&run_id)
+                    .map(|r| r.number)
+                    .unwrap_or(1)
+            };
+            let existing_or_new = st
+                .workflow_runs
                 .get(&run_id)
                 .cloned()
                 .unwrap_or_else(|| StoredFusionWorkflowRun {
                     run_id: run_id.clone(),
                     workflow_id: detail.summary.id.clone(),
+                    number: run_number,
                     graph: detail.graph.clone(),
                     payload: req.payload.clone(),
                     status: "running".to_string(),
+                    started_at: now.clone(),
+                    ended_at: None,
                     steps: Vec::new(),
                     pending_approval_node: None,
                     condition_results: BTreeMap::new(),
-                })
+                });
+            (is_new, existing_or_new)
         };
 
         if let Some(ref approved_id) = req.approve_node {
@@ -894,8 +1243,12 @@ impl FabushiBotFusionRuntime {
             req.reject_node.as_deref(),
             self.workflow_executor.as_deref(),
         );
+        if run.pending_approval_node.is_none() {
+            run.ended_at = Some(chrono::Utc::now().to_rfc3339());
+        }
 
         let outcome = run.to_outcome();
+        let finished_at = run.ended_at.clone().unwrap_or_else(|| now.clone());
         {
             let mut st = self.state.write();
             if let Some(wf) = st
@@ -905,7 +1258,30 @@ impl FabushiBotFusionRuntime {
             {
                 wf.summary.last_run = Some(WorkflowLastRun {
                     status: run.status.clone(),
+                    at: finished_at.clone(),
                 });
+                wf.summary.updated_at = finished_at;
+            }
+            if is_new_run {
+                let versions = st
+                    .workflow_versions
+                    .entry(detail.summary.id.clone())
+                    .or_default();
+                if versions.first().is_none_or(|v| {
+                    v.kind != WorkflowVersionKind::Run || v.revision != detail.revision
+                }) {
+                    versions.insert(
+                        0,
+                        StoredWorkflowVersion {
+                            id: format!("ver-{}", uuid::Uuid::new_v4().simple()),
+                            revision: detail.revision.max(1),
+                            kind: WorkflowVersionKind::Run,
+                            at: now,
+                            graph: detail.graph.clone(),
+                        },
+                    );
+                    versions.truncate(WORKFLOW_MAX_VERSIONS);
+                }
             }
             st.workflow_runs.insert(run_id, run);
         }
@@ -919,6 +1295,7 @@ impl FabushiBotFusionRuntime {
         node_id: &str,
         approve: bool,
     ) -> Result<WorkflowRunOutcome, String> {
+        let now = chrono::Utc::now().to_rfc3339();
         let mut run = {
             let st = self.state.read();
             st.workflow_runs
@@ -946,6 +1323,9 @@ impl FabushiBotFusionRuntime {
             run.pending_approval_node = None;
             run.status = "rejected".to_string();
         }
+        if run.pending_approval_node.is_none() {
+            run.ended_at = Some(now.clone());
+        }
 
         let workflow_id = run.workflow_id.clone();
         let final_status = run.status.clone();
@@ -959,7 +1339,9 @@ impl FabushiBotFusionRuntime {
             {
                 wf.summary.last_run = Some(WorkflowLastRun {
                     status: final_status,
+                    at: now.clone(),
                 });
+                wf.summary.updated_at = now;
             }
             st.workflow_runs.insert(run_id.to_string(), run);
         }
@@ -1319,6 +1701,8 @@ fn advance_workflow_run(
                     kind: format!("{:?}", node.kind),
                     status: "skipped".to_string(),
                     output: None,
+                    branch: None,
+                    error: None,
                 });
                 progressed = true;
                 continue;
@@ -1385,6 +1769,8 @@ fn advance_workflow_run(
                         kind: format!("{:?}", node.kind),
                         status: "skipped".to_string(),
                         output: None,
+                        branch: None,
+                        error: None,
                     });
                     progressed = true;
                     continue;
@@ -1398,6 +1784,7 @@ fn advance_workflow_run(
                     .find(|s| s.node_id == edge.from)
                     .and_then(|s| s.output.clone())
             });
+            let mut step_branch = None;
 
             let (status, output) = match node.kind {
                 WorkflowNodeKind::Trigger => (
@@ -1434,6 +1821,11 @@ fn advance_workflow_run(
                         match eval_res {
                             Ok(branch_ok) => {
                                 run.condition_results.insert(node.id.clone(), branch_ok);
+                                step_branch = Some(if branch_ok {
+                                    WorkflowBranch::Yes
+                                } else {
+                                    WorkflowBranch::No
+                                });
                                 (
                                     "done".to_string(),
                                     Some(if branch_ok { "yes" } else { "no" }.to_string()),
@@ -1452,10 +1844,12 @@ fn advance_workflow_run(
                                 match norm.as_str() {
                                     "true" | "yes" | "1" => {
                                         run.condition_results.insert(node.id.clone(), true);
+                                        step_branch = Some(WorkflowBranch::Yes);
                                         ("done".to_string(), Some("yes".to_string()))
                                     }
                                     "false" | "no" | "0" => {
                                         run.condition_results.insert(node.id.clone(), false);
+                                        step_branch = Some(WorkflowBranch::No);
                                         ("done".to_string(), Some("no".to_string()))
                                     }
                                     _ => (
@@ -1548,12 +1942,19 @@ fn advance_workflow_run(
                 }
             };
 
+            let step_error = if status == "failed" || status == "unavailable" {
+                output.clone()
+            } else {
+                None
+            };
             settled.insert(node.id.clone(), status.clone());
             run.steps.push(WorkflowRunStepOutcome {
                 node_id: node.id.clone(),
                 kind: format!("{:?}", node.kind),
                 status,
                 output,
+                branch: step_branch,
+                error: step_error,
             });
             progressed = true;
         }
@@ -2254,5 +2655,109 @@ mod tests {
             })
             .expect_err("must not fake an Ok side question answer");
         assert!(err.contains("side_question_executor_unavailable"));
+    }
+
+    #[test]
+    fn workflow_crud_versions_pause_and_run_history_persist_across_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = FabushiBotFusionRuntime::open(dir.path()).expect("open runtime");
+
+        let created = rt
+            .workflows()
+            .create_workflow("Daily Ops".to_string(), Some(WorkflowGraph::default()), None)
+            .expect("create workflow");
+        assert_eq!(created.revision, 1);
+        assert_eq!(created.summary.steps, 0);
+
+        let renamed = rt
+            .workflows()
+            .rename_workflow(&created.summary.id, "Daily Ops v2".to_string())
+            .expect("rename workflow");
+        assert_eq!(renamed.summary.title, "Daily Ops v2");
+
+        let paused = rt
+            .workflows()
+            .set_workflow_paused(&created.summary.id, true)
+            .expect("pause workflow");
+        assert_eq!(paused.summary.paused, Some(true));
+
+        let graph = sample_four_node_agent_approval_graph();
+        let saved = rt
+            .workflows()
+            .save_workflow(WorkflowSaveRequest {
+                workflow_id: Some(created.summary.id.clone()),
+                title: "Daily Ops v2".to_string(),
+                graph: graph.clone(),
+                raw_json_bytes: None,
+                allow_loops: true,
+                base_revision: Some(renamed.revision),
+            })
+            .expect("save workflow graph");
+        assert!(saved.revision > renamed.revision);
+
+        let versions = rt
+            .workflows()
+            .list_workflow_versions(&created.summary.id)
+            .expect("list versions");
+        assert!(versions.len() >= 2);
+        let initial_ver_id = versions.last().expect("initial version").id.clone();
+
+        let restored = rt
+            .workflows()
+            .restore_workflow_version(&created.summary.id, &initial_ver_id)
+            .expect("restore initial version");
+        assert!(restored.graph.nodes.is_empty());
+
+        // Save graph back, run, and reopen from disk
+        rt.workflows()
+            .save_workflow(WorkflowSaveRequest {
+                workflow_id: Some(created.summary.id.clone()),
+                title: "Daily Ops v2".to_string(),
+                graph,
+                raw_json_bytes: None,
+                allow_loops: true,
+                base_revision: None,
+            })
+            .expect("resave graph");
+        let _ = rt
+            .workflows()
+            .run_workflow(WorkflowRunRequest {
+                workflow_id: created.summary.id.clone(),
+                run_id: None,
+                payload: Some("manual".to_string()),
+                approve_node: None,
+                reject_node: None,
+                idempotency_key: None,
+            })
+            .expect("run workflow");
+
+        let reopened = FabushiBotFusionRuntime::open(dir.path()).expect("reopen runtime");
+        let summaries = reopened
+            .workflows()
+            .list_workflow_summaries()
+            .expect("list summaries");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].title, "Daily Ops v2");
+        assert_eq!(summaries[0].paused, Some(true));
+        let runs = reopened
+            .workflows()
+            .list_workflow_runs(&created.summary.id, 10)
+            .expect("list runs");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].number, 1);
+
+        assert!(
+            reopened
+                .workflows()
+                .delete_workflow(&created.summary.id)
+                .expect("delete workflow")
+        );
+        assert!(
+            reopened
+                .workflows()
+                .list_workflow_summaries()
+                .expect("list after delete")
+                .is_empty()
+        );
     }
 }

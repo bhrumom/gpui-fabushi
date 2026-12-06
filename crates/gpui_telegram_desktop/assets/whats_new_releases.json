@@ -1,5 +1,34 @@
 [
   {
+    "version": "2.4.4",
+    "date": "2026-12-06",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.4.4",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复「工作流」页面仅显示占位卡片的问题，完整恢复可视化交互式工作流画布与多标签页顶栏：支持自由平移/缩放、拖拽节点与连线、5 套内置模板、零 Token `Run` 确定性动作节点与 `Json` 端口、人工审批节点批准/拒绝、版本历史预览与恢复、运行记录回放、工作流文件夹分组，以及 `fabushi.workflow` 便携导入/导出（只读兼容历史 `openbot.workflow`）。",
+            "修复 macOS 顶部更新提示横幅与工作流顶部标签栏被左上角红黄绿窗口控制按钮遮挡的问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed the Workflows page rendering only a fallback placeholder card by restoring the full interactive Workflows Studio canvas and hosted multi-tab topbar: pan/zoom canvas, drag-and-drop nodes and edges, 5 starter templates, zero-token `Run` step nodes with `Json` ports, human approval approve/reject gates, version history preview & restore, run history playback, folder organization, and portable `fabushi.workflow` import/export (with read-only legacy `openbot.workflow` fallback).",
+            "Fixed macOS window traffic-light buttons overlapping the top update notification banner and the Workflows top tab bar."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.4.3",
     "date": "2026-12-06",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.4.3",

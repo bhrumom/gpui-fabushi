@@ -2,6 +2,13 @@
 
 use super::limits::{INPUT_LIMITS, is_bounded_string, is_identifier, non_null_option};
 use super::routines::RoutineSchedule;
+pub use super::workflow_ops::{
+    LEGACY_WORKFLOW_FILE_FORMAT, WORKFLOW_FILE_EXTENSION, WORKFLOW_FILE_FORMAT,
+    WORKFLOW_FILE_VERSION, WORKFLOW_FORMAT, WORKFLOW_MAX_VERSIONS, WorkflowDetail,
+    WorkflowLastRunSummary, WorkflowRunStatus, WorkflowStepStatus, WorkflowSummary,
+    WorkflowVersionKind, workflow_edge_problem, workflow_graph_has_unknown_key,
+    workflow_graph_problem, workflow_graph_problem_at, workflow_loop_edges,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

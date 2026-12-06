@@ -2913,3 +2913,27 @@ Verified on **2026-12-06** after upgrading the default macOS built-in browser en
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 Gate 6.7 source violations; macOS `macos-15` compilation & app bundle staging verified in GitHub Actions release pipeline).
+
+
+---
+
+## 18. Fabushi v2.4.4 Interactive Workflows Studio UI & macOS Topbar Clearance Verification (Append-Only)
+
+Verified on **2026-12-06** after restoring the full interactive Workflows Studio UI (`workflow_canvas.rs`, `workflow_interactive.rs`, `workspace_shell.rs`, hosted topbar in `shell.rs`), zero-token `WorkflowNodeKind::Run` + `WorkflowPortType::Json` contracts (`fabushi_ui_specs/src/contracts/workflow_ops.rs` 408L, `workflows.rs` 508L), fail-closed executor/condition workflow runtime (`bot_fusion_runtime.rs`), and macOS traffic-light clearance on both update banners (`shell_updater.rs`) and the Workflows hosted tab topbar:
+
+- **`crates/fabushi_ui_specs` (`CARGO_BUILD_JOBS=1 cargo test --offline -p fabushi_ui_specs -- --test-threads=2`, 11 / 11 PASS)**:
+  - Covers `WorkflowNodeKind::Run` (`is_zero_token()`), `WorkflowPortType::Json`, Tarjan SCC loop detection (`workflow_loop_edges`), edge validation (`workflow_edge_problem`), unknown key guards (`workflow_graph_has_unknown_key`), and all 15 UI probe scenarios.
+- **`crates/gpui_telegram_desktop` (`CARGO_BUILD_JOBS=1 cargo test --offline -p gpui_telegram_desktop ... -- --test-threads=2`, 30 / 30 PASS + `fabushi_app --bins` check PASS)**:
+  - `--lib bot_fusion_runtime`: **8 / 8 PASS** (approval pause/resume/reject, fail-closed `Agent`/`Run`/`Condition` without executor vs real `WorkflowStepExecutor`, routine fail-closed, corrupt state quarantine, side-question fail-closed, workflow CRUD/pause/version restore/run history persistence across reopen).
+  - `--test openbot_ui_fusion_tests`: **5 / 5 PASS** (including full Workflows Studio lifecycle with `weeklyReport`, `Run` node, `Json` port, executor-backed approval completion, `fabushi.workflow` export & legacy `openbot.workflow` read-only import, paused safety default, delete/undo, shortcuts, and R5 layout contracts).
+  - `--test native_bot_fusion_tests`: **6 / 6 PASS**.
+  - `--test account_isolation_e2e`: **3 / 3 PASS**.
+  - `--test openbot_marketplace_alignment_tests`: **3 / 3 PASS**.
+  - `--test desktop_autoupdate_e2e_tests`: **5 / 5 PASS** (including `v2.4.4` version parity).
+  - `cargo check --offline -p fabushi_app --bins`: **PASS**.
+- **Release Parity & Guardrails**:
+  - Workspace version synchronized to `2.4.4` across `Cargo.toml`, `Cargo.lock` (28 workspace crates), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json`.
+  - `python3 scripts/clean_build_garbage.py`: PASS.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 Gate 6.7 source violations; macOS/Windows/Linux release packaging verified in GitHub Actions release pipeline).

@@ -199,3 +199,173 @@ fn workspace_shell_usage_actions_cover_all_interactive_controls() {
     );
     assert_eq!(ws.active_page, OpenBotPage::Library);
 }
+
+#[test]
+fn workspace_shell_workflows_studio_full_lifecycle_and_run_node() {
+    use fabushi_ui_specs::contracts::workflows::{
+        WorkflowNode, WorkflowNodeKind, WorkflowPortType, WorkflowRunStatus, WorkflowStepStatus,
+    };
+    use gpui_telegram_desktop::views::app_shell::bot_fusion_runtime::{
+        FabushiBotFusionRuntime, WorkflowStepExecutor,
+    };
+    use gpui_telegram_desktop::views::openbot::{
+        OPENBOT_WORKFLOW_TEMPLATES, WORKFLOW_ALL_NODE_KIND_STRS, WORKFLOW_EXPORT_FORMAT,
+        WORKFLOW_STEP_KINDS, WorkflowUiAction,
+    };
+    use std::sync::Arc;
+
+    struct TestWorkflowExecutor;
+    impl WorkflowStepExecutor for TestWorkflowExecutor {
+        fn execute_node(
+            &self,
+            node: &WorkflowNode,
+            upstream_output: Option<&str>,
+            payload: Option<&str>,
+        ) -> Result<String, String> {
+            Ok(format!(
+                "exec:{}:{}:{}",
+                node.kind.as_str(),
+                upstream_output.unwrap_or("none"),
+                payload.unwrap_or("none")
+            ))
+        }
+    }
+
+    assert_eq!(WORKFLOW_STEP_KINDS.len(), 10);
+    assert!(WORKFLOW_STEP_KINDS.contains(&WorkflowNodeKind::Run));
+    assert_eq!(WORKFLOW_ALL_NODE_KIND_STRS.len(), 13);
+    assert!(WORKFLOW_ALL_NODE_KIND_STRS.contains(&"run"));
+    assert_eq!(WORKFLOW_EXPORT_FORMAT, "fabushi.workflow");
+    assert_eq!(OPENBOT_WORKFLOW_TEMPLATES.len(), 5);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = FabushiBotFusionRuntime::open(dir.path())
+        .expect("open runtime")
+        .with_workflow_executor(Arc::new(TestWorkflowExecutor));
+
+    let mut ws = OpenBotWorkspaceShell::with_data_dir(dir.path());
+    ws.sync_locale("zh-CN");
+    ws.set_workflow_runtime(rt);
+    ws.sync_workflow_agents(vec![("agent-alpha".to_string(), "Alpha Bot".to_string())]);
+    ws.open_workflows_page();
+
+    // 1. Empty workspace hydrates cleanly without stale sample data
+    assert_eq!(ws.active_page, OpenBotPage::Workflows);
+    assert!(ws.workflow_canvas.hydrated_from_store);
+    assert!(!ws.workflow_canvas.has_active_workflow);
+    assert!(ws.workflow_canvas.library.is_empty());
+
+    // 2. Apply starter template with approval gate -> creates & persists real workflow
+    ws.dispatch_workflow_action(WorkflowUiAction::ApplyTemplate("weeklyReport"));
+    assert!(ws.workflow_canvas.has_active_workflow);
+    assert_eq!(ws.workflow_canvas.library.len(), 1);
+    assert_eq!(ws.workflow_canvas.graph.nodes.len(), 4);
+
+    // 3. Add a zero-token Run node & verify it persists and can be wired with a Json port
+    ws.dispatch_workflow_action(WorkflowUiAction::AddNode {
+        kind: WorkflowNodeKind::Run,
+        preset: None,
+    });
+    assert_eq!(ws.workflow_canvas.graph.nodes.len(), 5);
+    let run_node = ws
+        .workflow_canvas
+        .graph
+        .nodes
+        .iter()
+        .find(|n| n.kind == WorkflowNodeKind::Run)
+        .expect("Run node must be present")
+        .clone();
+    assert!(run_node.kind.is_zero_token());
+    let trigger_id = ws
+        .workflow_canvas
+        .graph
+        .nodes
+        .iter()
+        .find(|n| n.kind == WorkflowNodeKind::Trigger)
+        .expect("Trigger node")
+        .id
+        .clone();
+    ws.dispatch_workflow_action(WorkflowUiAction::StartConnectFrom {
+        node_id: trigger_id,
+        port_type: WorkflowPortType::Json,
+        branch: None,
+    });
+    ws.dispatch_workflow_action(WorkflowUiAction::CompleteConnectTo {
+        target_node_id: run_node.id.clone(),
+    });
+    assert!(
+        ws.workflow_canvas
+            .graph
+            .edges
+            .iter()
+            .any(|e| e.to == run_node.id && e.port_type == WorkflowPortType::Json)
+    );
+
+    // 4. Run workflow -> pauses at approval gate -> approve -> completes and logs run history
+    ws.dispatch_workflow_action(WorkflowUiAction::RunWorkflow { from_node_id: None });
+    let (run_id, approval_node_id) = ws
+        .workflow_canvas
+        .pending_approval
+        .clone()
+        .expect("weekly-digest must pause at approval gate");
+    assert_eq!(
+        ws.workflow_canvas.hud_run.as_ref().map(|r| r.status),
+        Some(WorkflowRunStatus::Approval)
+    );
+    ws.dispatch_workflow_action(WorkflowUiAction::DecideApproval {
+        run_id,
+        node_id: approval_node_id,
+        approve: true,
+    });
+    assert!(ws.workflow_canvas.pending_approval.is_none());
+    assert_eq!(
+        ws.workflow_canvas.hud_run.as_ref().map(|r| r.status),
+        Some(WorkflowRunStatus::Done)
+    );
+    assert!(
+        ws.workflow_canvas
+            .hud_run
+            .as_ref()
+            .expect("hud run")
+            .steps
+            .iter()
+            .any(|s| s.node_id == run_node.id && s.status == WorkflowStepStatus::Done)
+    );
+
+    // 5. Portable export uses Fabushi format, and import accepts both Fabushi and legacy formats
+    let exported = ws.workflow_canvas.export_portable_json();
+    assert_eq!(exported["format"], "fabushi.workflow");
+    let mut legacy = exported.clone();
+    legacy["format"] = serde_json::json!("openbot.workflow");
+    ws.dispatch_workflow_action(WorkflowUiAction::OpenImportDialog);
+    ws.handle_text_input(&serde_json::to_string(&legacy).expect("serialize legacy"));
+    ws.dispatch_workflow_action(WorkflowUiAction::ConfirmImportJson);
+    assert!(ws.workflow_canvas.import_error.is_none());
+    assert_eq!(ws.workflow_canvas.library.len(), 2);
+
+    // 6. Imported workflows start paused for safety; verify TogglePaused, delete, undo delete, and shortcuts
+    assert!(ws.workflow_canvas.paused);
+    ws.dispatch_workflow_action(WorkflowUiAction::TogglePaused);
+    assert!(!ws.workflow_canvas.paused);
+    ws.dispatch_workflow_action(WorkflowUiAction::TogglePaused);
+    assert!(ws.workflow_canvas.paused);
+    ws.dispatch_workflow_action(WorkflowUiAction::DeleteCurrentWorkflow);
+    assert_eq!(ws.workflow_canvas.library.len(), 1);
+    ws.dispatch_workflow_action(WorkflowUiAction::UndoDeleteWorkflow);
+    assert_eq!(ws.workflow_canvas.library.len(), 2);
+
+    let zoom_before = ws.workflow_canvas.zoom;
+    ws.handle_text_input("+");
+    assert!(ws.workflow_canvas.zoom > zoom_before);
+    let search_chord = ShortcutChord::new(
+        ws.platform != gpui_telegram_desktop::views::openbot::ServerPlatform::MacOs,
+        false,
+        false,
+        ws.platform == gpui_telegram_desktop::views::openbot::ServerPlatform::MacOs,
+        "KeyF",
+    );
+    assert!(ws.handle_shortcut(&search_chord));
+    assert!(ws.workflow_canvas.search_open);
+    ws.handle_escape();
+    assert!(!ws.workflow_canvas.search_open);
+}

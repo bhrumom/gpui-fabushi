@@ -18,6 +18,7 @@ pub mod steps_and_trace;
 pub mod tool_permission_dock;
 pub mod ui_probe;
 pub mod workflow_canvas;
+pub mod workflow_interactive;
 pub mod workspace_shell;
 
 pub use agent_studio::{
@@ -81,7 +82,19 @@ pub use steps_and_trace::{
     render_interactive_trace_waterfall_modal, render_radial_progress,
 };
 pub use ui_probe::{ALL_UI_PROBE_SCENARIOS, LiveFusionSnapshot, UiProbeError, evaluate_ui_probe};
-pub use workflow_canvas::{WorkflowCanvasState, render_workflow_window_topbar};
+pub use workflow_canvas::{
+    WORKFLOW_ALL_NODE_KIND_STRS, WORKFLOW_ANNOTATION_KIND_STRS, WORKFLOW_ANNOTATION_KINDS,
+    WORKFLOW_DEFAULT_NODE_HEIGHT, WORKFLOW_DEFAULT_NODE_WIDTH, WORKFLOW_EXPORT_FORMAT,
+    WORKFLOW_EXPORT_VERSION, WORKFLOW_MAX_EDGES, WORKFLOW_MAX_NODES, WORKFLOW_MAX_STROKES,
+    WORKFLOW_STEP_KINDS, WORKFLOW_ZOOM_MAX, WORKFLOW_ZOOM_MIN, WORKFLOW_ZOOM_PRESETS,
+    WorkflowCanvasState, WorkflowInkTool, WorkflowSubToolPanel, WorkflowTextInputTarget,
+    parse_workflow_graph_json, render_workflow_canvas,
+};
+pub use workflow_interactive::{
+    OPENBOT_WORKFLOW_TEMPLATES, WorkflowUiAction, apply_workflow_ui_action,
+    build_openbot_template_graph, hydrate_workflows_from_runtime, render_workflow_canvas_interactive,
+    render_workflow_window_topbar,
+};
 pub use workspace_shell::{
     ActiveOpenBotTarget, OpenBotWorkspaceEvent, OpenBotWorkspaceShell, WorkspaceAgentEntry,
 };

@@ -19,7 +19,14 @@ use super::secondary_pages::{
     render_usage_and_credits_interactive_with_rings,
 };
 use super::shell_state::{OpenBotPage, OpenBotShellState, ServerPlatform, UsageRingMetric};
-use super::workflow_canvas::WorkflowCanvasState;
+use super::workflow_canvas::{
+    WorkflowCanvasState, WorkflowInkTool, WorkflowSubToolPanel, WorkflowTextInputTarget,
+};
+use super::workflow_interactive::{
+    WorkflowUiAction, apply_workflow_ui_action, handle_canvas_pointer_down,
+    handle_canvas_pointer_move, handle_canvas_pointer_up, handle_canvas_scroll_wheel,
+    handle_node_pointer_down, hydrate_workflows_from_runtime, render_workflow_canvas_interactive,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ActiveOpenBotTarget {
@@ -96,7 +103,7 @@ impl OpenBotWorkspaceShell {
             usage_rings: Vec::new(),
             usage_credits: UsageAndCreditsState::default(),
             library_panel: LibraryPanelState::default(),
-            workflow_canvas: WorkflowCanvasState::default(),
+            workflow_canvas: WorkflowCanvasState::empty_workspace(),
             agents: Vec::new(),
             window_width_px: 1200,
             active_input_draft: String::new(),
@@ -137,15 +144,57 @@ impl OpenBotWorkspaceShell {
         self.workflow_runtime = Some(runtime);
     }
 
+    pub fn ensure_workflow_runtime(&mut self) -> Option<Arc<FabushiBotFusionRuntime>> {
+        if let Some(ref rt) = self.workflow_runtime {
+            return Some(Arc::clone(rt));
+        }
+        if let Ok(rt) = FabushiBotFusionRuntime::open(&self.data_dir) {
+            self.workflow_runtime = Some(Arc::clone(&rt));
+            return Some(rt);
+        }
+        None
+    }
+
     pub fn sync_workflow_agents(&mut self, live_agents: Vec<(String, String)>) {
-        self.agents = live_agents
-            .into_iter()
-            .map(|(id, name)| WorkspaceAgentEntry { id, name })
+        let mut merged: Vec<(String, String)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (id, name) in live_agents {
+            if !id.is_empty() && seen.insert(id.clone()) {
+                merged.push((id, name));
+            }
+        }
+        if let Some(rt) = self.workflow_runtime.as_ref() {
+            for agent in rt.agents().list_agents() {
+                if !agent.id.is_empty() && seen.insert(agent.id.clone()) {
+                    merged.push((agent.id, agent.name));
+                }
+            }
+        }
+        self.agents = merged
+            .iter()
+            .map(|(id, name)| WorkspaceAgentEntry {
+                id: id.clone(),
+                name: name.clone(),
+            })
             .collect();
+        self.workflow_canvas.available_agents = merged;
     }
 
     pub fn hydrate_workflows_live(&mut self) {
-        self.workflow_canvas.hydrated_from_store = true;
+        let prev_id = self.workflow_canvas.workflow_id.clone();
+        let was_hydrated = self.workflow_canvas.hydrated_from_store;
+        if let Some(rt) = self.ensure_workflow_runtime() {
+            hydrate_workflows_from_runtime(&mut self.workflow_canvas, &rt, &self.data_dir);
+            if self.workflow_canvas.has_active_workflow
+                && !self.workflow_canvas.graph.nodes.is_empty()
+                && (!was_hydrated || self.workflow_canvas.workflow_id != prev_id)
+            {
+                self.workflow_canvas.fit_to_view(960.0, 560.0);
+            }
+        } else if !self.workflow_canvas.hydrated_from_store {
+            self.workflow_canvas = WorkflowCanvasState::empty_workspace();
+            self.workflow_canvas.hydrated_from_store = true;
+        }
     }
 
     pub fn sync_wallet_credits(
@@ -166,36 +215,317 @@ impl OpenBotWorkspaceShell {
 
     pub fn open_workflows_page(&mut self) {
         self.select_page(OpenBotPage::Workflows);
+        self.hydrate_workflows_live();
+    }
+
+    /// Executes an interactive Workflows Studio action against state + live per-account persistence.
+    pub fn dispatch_workflow_action(&mut self, action: WorkflowUiAction) {
+        let rt = self.ensure_workflow_runtime();
+        let lang = self.lang_id.clone();
+        let data_dir = self.data_dir.clone();
+        apply_workflow_ui_action(
+            &mut self.workflow_canvas,
+            action,
+            rt.as_deref(),
+            Some(data_dir.as_path()),
+            &lang,
+        );
+    }
+
+    pub fn workflow_active_input_text(&self) -> &str {
+        match self.workflow_canvas.active_text_input {
+            WorkflowTextInputTarget::None => "",
+            WorkflowTextInputTarget::SearchNodes => &self.workflow_canvas.search_query,
+            WorkflowTextInputTarget::SearchAddMenu => &self.workflow_canvas.add_menu_query,
+            _ => &self.workflow_canvas.input_buffer,
+        }
     }
 
     pub fn active_input_text(&self) -> &str {
+        if self.active_page == OpenBotPage::Workflows {
+            return self.workflow_active_input_text();
+        }
         &self.active_input_draft
     }
 
     pub fn clear_active_input(&mut self) {
+        if self.active_page == OpenBotPage::Workflows {
+            match self.workflow_canvas.active_text_input {
+                WorkflowTextInputTarget::None => {}
+                WorkflowTextInputTarget::SearchNodes => self.workflow_canvas.search_query.clear(),
+                WorkflowTextInputTarget::SearchAddMenu => {
+                    self.workflow_canvas.add_menu_query.clear();
+                }
+                _ => {
+                    self.workflow_canvas.input_buffer.clear();
+                    self.workflow_canvas.import_error = None;
+                }
+            }
+            return;
+        }
         self.active_input_draft.clear();
     }
 
     pub fn handle_text_input(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.active_page == OpenBotPage::Workflows {
+            if self.workflow_canvas.has_active_text_input() {
+                if self.workflow_canvas.active_text_input == WorkflowTextInputTarget::SearchNodes {
+                    self.workflow_canvas.search_query.push_str(text);
+                } else if self.workflow_canvas.active_text_input
+                    == WorkflowTextInputTarget::SearchAddMenu
+                {
+                    self.workflow_canvas.add_menu_query.push_str(text);
+                } else {
+                    self.workflow_canvas.input_buffer.push_str(text);
+                    self.workflow_canvas.import_error = None;
+                }
+                return;
+            }
+            if self.workflow_canvas.has_active_workflow
+                && !self.workflow_canvas.import_dialog_open
+                && text.chars().count() == 1
+            {
+                match text {
+                    "v" | "V" => {
+                        self.dispatch_workflow_action(WorkflowUiAction::SetTool(
+                            WorkflowInkTool::Select,
+                        ));
+                    }
+                    "h" | "H" => {
+                        self.dispatch_workflow_action(WorkflowUiAction::SetTool(
+                            WorkflowInkTool::Pan,
+                        ));
+                    }
+                    "p" | "P" => {
+                        self.dispatch_workflow_action(WorkflowUiAction::ToggleSubToolPanel(
+                            WorkflowSubToolPanel::Draw,
+                        ));
+                    }
+                    "n" | "N" => {
+                        self.dispatch_workflow_action(WorkflowUiAction::ToggleSubToolPanel(
+                            WorkflowSubToolPanel::Note,
+                        ));
+                    }
+                    "r" | "R" => {
+                        self.dispatch_workflow_action(WorkflowUiAction::ToggleSubToolPanel(
+                            WorkflowSubToolPanel::Shape,
+                        ));
+                    }
+                    "T" => {
+                        self.dispatch_workflow_action(WorkflowUiAction::TidyLayout);
+                    }
+                    "!" => {
+                        self.dispatch_workflow_action(WorkflowUiAction::FitToView);
+                    }
+                    "+" | "=" => {
+                        self.dispatch_workflow_action(WorkflowUiAction::ZoomIn);
+                    }
+                    "-" => {
+                        self.dispatch_workflow_action(WorkflowUiAction::ZoomOut);
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         self.active_input_draft.push_str(text);
     }
 
     pub fn handle_backspace(&mut self) {
+        if self.active_page == OpenBotPage::Workflows {
+            if self.workflow_canvas.has_active_text_input() {
+                if self.workflow_canvas.active_text_input == WorkflowTextInputTarget::SearchNodes {
+                    self.workflow_canvas.search_query.pop();
+                } else if self.workflow_canvas.active_text_input
+                    == WorkflowTextInputTarget::SearchAddMenu
+                {
+                    self.workflow_canvas.add_menu_query.pop();
+                } else {
+                    self.workflow_canvas.input_buffer.pop();
+                    self.workflow_canvas.import_error = None;
+                }
+            } else if self.workflow_canvas.has_active_workflow
+                && !self.workflow_canvas.selected_node_ids.is_empty()
+            {
+                self.dispatch_workflow_action(WorkflowUiAction::DeleteSelected);
+            }
+            return;
+        }
         self.active_input_draft.pop();
     }
 
     pub fn handle_delete(&mut self) {
+        if self.active_page == OpenBotPage::Workflows {
+            if !self.workflow_canvas.has_active_text_input()
+                && self.workflow_canvas.has_active_workflow
+                && !self.workflow_canvas.selected_node_ids.is_empty()
+            {
+                self.dispatch_workflow_action(WorkflowUiAction::DeleteSelected);
+            }
+            return;
+        }
         self.active_input_draft.clear();
     }
 
-    pub fn handle_enter(&mut self, _submit_mod: bool) {}
+    pub fn handle_enter(&mut self, submit_mod: bool) {
+        if self.active_page == OpenBotPage::Workflows {
+            if submit_mod {
+                if self.workflow_canvas.has_active_workflow {
+                    self.dispatch_workflow_action(WorkflowUiAction::RunWorkflow {
+                        from_node_id: None,
+                    });
+                }
+                return;
+            }
+            if self.workflow_canvas.has_active_text_input() {
+                if self.workflow_canvas.active_text_input == WorkflowTextInputTarget::ImportJson {
+                    self.workflow_canvas.input_buffer.push('\n');
+                } else {
+                    self.dispatch_workflow_action(WorkflowUiAction::CommitTextInput);
+                }
+            }
+        }
+    }
 
     pub fn handle_tab(&mut self) {}
 
-    pub fn handle_escape(&mut self) {}
+    pub fn handle_escape(&mut self) {
+        if self.active_page == OpenBotPage::Workflows {
+            if self.workflow_canvas.has_active_text_input() {
+                self.dispatch_workflow_action(WorkflowUiAction::CancelTextInput);
+            } else if self.workflow_canvas.import_dialog_open {
+                self.dispatch_workflow_action(WorkflowUiAction::CloseImportDialog);
+            } else if self.workflow_canvas.search_open {
+                self.dispatch_workflow_action(WorkflowUiAction::ToggleSearch);
+            } else if self.workflow_canvas.connecting_from.is_some() {
+                self.dispatch_workflow_action(WorkflowUiAction::CancelConnect);
+            } else if self.workflow_canvas.switcher_open
+                || self.workflow_canvas.add_menu_open
+                || self.workflow_canvas.runs_menu_open
+                || self.workflow_canvas.zoom_menu_open
+                || self.workflow_canvas.open_node_picker.is_some()
+                || self.workflow_canvas.tab_context_menu_id.is_some()
+                || self.workflow_canvas.sub_tool_panel != WorkflowSubToolPanel::None
+            {
+                self.workflow_canvas.close_transient_menus();
+                self.workflow_canvas.sub_tool_panel = WorkflowSubToolPanel::None;
+            } else if self.workflow_canvas.preview_version_id.is_some() {
+                self.dispatch_workflow_action(WorkflowUiAction::CloseVersionPreview);
+            } else if !self.workflow_canvas.selected_node_ids.is_empty() {
+                self.dispatch_workflow_action(WorkflowUiAction::ClearSelection);
+            }
+        }
+    }
 
-    pub fn handle_shortcut(&mut self, _chord: &super::command_palette::ShortcutChord) -> bool {
+    pub fn handle_shortcut(&mut self, chord: &super::command_palette::ShortcutChord) -> bool {
+        let primary_mod = if self.platform == ServerPlatform::MacOs {
+            chord.meta && !chord.ctrl
+        } else {
+            chord.ctrl && !chord.meta
+        };
+        if self.active_page == OpenBotPage::Workflows && primary_mod && !chord.alt {
+            if chord.code.eq_ignore_ascii_case("KeyZ") {
+                if chord.shift {
+                    self.dispatch_workflow_action(WorkflowUiAction::Redo);
+                } else {
+                    self.dispatch_workflow_action(WorkflowUiAction::Undo);
+                }
+                return true;
+            }
+            if !chord.shift && chord.code.eq_ignore_ascii_case("KeyY") {
+                self.dispatch_workflow_action(WorkflowUiAction::Redo);
+                return true;
+            }
+            if !chord.shift && chord.code.eq_ignore_ascii_case("KeyF") {
+                self.dispatch_workflow_action(WorkflowUiAction::ToggleSearch);
+                return true;
+            }
+            if !chord.shift && chord.code.eq_ignore_ascii_case("Equal") {
+                self.dispatch_workflow_action(WorkflowUiAction::ZoomIn);
+                return true;
+            }
+            if !chord.shift && chord.code.eq_ignore_ascii_case("Minus") {
+                self.dispatch_workflow_action(WorkflowUiAction::ZoomOut);
+                return true;
+            }
+            if !self.workflow_canvas.has_active_text_input() {
+                if !chord.shift && chord.code.eq_ignore_ascii_case("KeyA") {
+                    self.dispatch_workflow_action(WorkflowUiAction::SelectAllNodes);
+                    return true;
+                }
+                if !chord.shift && chord.code.eq_ignore_ascii_case("KeyC") {
+                    self.dispatch_workflow_action(WorkflowUiAction::CopySelected);
+                    return true;
+                }
+                if !chord.shift && chord.code.eq_ignore_ascii_case("KeyV") {
+                    self.dispatch_workflow_action(WorkflowUiAction::PasteClipboard);
+                    return true;
+                }
+                if !chord.shift && chord.code.eq_ignore_ascii_case("KeyD") {
+                    self.dispatch_workflow_action(WorkflowUiAction::DuplicateSelected);
+                    return true;
+                }
+                if chord.shift && chord.code.eq_ignore_ascii_case("KeyL") {
+                    self.dispatch_workflow_action(WorkflowUiAction::ToggleLockSelected);
+                    return true;
+                }
+                if !chord.shift && chord.code.eq_ignore_ascii_case("Slash") {
+                    self.dispatch_workflow_action(WorkflowUiAction::ToggleHud);
+                    return true;
+                }
+            }
+        }
         false
+    }
+
+    fn apply_workflow_ui_action_cx(&mut self, action: WorkflowUiAction, cx: &mut Context<Self>) {
+        self.dispatch_workflow_action(action);
+        cx.notify();
+    }
+
+    fn workflow_canvas_pointer_down(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        handle_canvas_pointer_down(&mut self.workflow_canvas, x, y);
+        cx.notify();
+    }
+
+    fn workflow_node_pointer_down(
+        &mut self,
+        node_id: String,
+        additive: bool,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        handle_node_pointer_down(&mut self.workflow_canvas, &node_id, additive, x, y);
+        cx.notify();
+    }
+
+    fn workflow_canvas_pointer_move(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        if handle_canvas_pointer_move(&mut self.workflow_canvas, x, y) {
+            cx.notify();
+        }
+    }
+
+    fn workflow_canvas_pointer_up(&mut self, cx: &mut Context<Self>) {
+        let rt = self.ensure_workflow_runtime();
+        let lang = self.lang_id.clone();
+        if handle_canvas_pointer_up(&mut self.workflow_canvas, rt.as_deref(), &lang) {
+            cx.notify();
+        }
+    }
+
+    fn workflow_canvas_scroll_wheel(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        is_zoom_gesture: bool,
+        cx: &mut Context<Self>,
+    ) {
+        handle_canvas_scroll_wheel(&mut self.workflow_canvas, dx, dy, is_zoom_gesture);
+        cx.notify();
     }
 
     /// Applies a [`UsageAndCreditsUiAction`] directly to `self.usage_credits` / `self.active_page`.
@@ -318,7 +648,24 @@ impl Render for OpenBotWorkspaceShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette.clone();
         let is_zh = self.lang_id.starts_with("zh");
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
         let body: Div = match self.active_page {
+            OpenBotPage::Workflows => render_workflow_canvas_interactive(
+                &self.workflow_canvas,
+                &palette,
+                &self.lang_id,
+                now_sec,
+                cx,
+                Self::apply_workflow_ui_action_cx,
+                Self::workflow_canvas_pointer_down,
+                Self::workflow_node_pointer_down,
+                Self::workflow_canvas_pointer_move,
+                Self::workflow_canvas_pointer_up,
+                Self::workflow_canvas_scroll_wheel,
+            ),
             OpenBotPage::Usage => render_usage_and_credits_interactive_with_rings(
                 &self.usage_credits,
                 &self.usage_rings,
@@ -380,7 +727,13 @@ impl Render for OpenBotWorkspaceShell {
         div()
             .id("fabushi-workspace-shell-root")
             .size_full()
-            .bg(palette.bg_canvas())
+            .bg(if self.active_page == OpenBotPage::Workflows {
+                palette
+                    .rgba("--openbot-bg-frame")
+                    .unwrap_or_else(|| palette.bg_canvas())
+            } else {
+                palette.bg_canvas()
+            })
             .flex()
             .flex_col()
             .overflow_hidden()

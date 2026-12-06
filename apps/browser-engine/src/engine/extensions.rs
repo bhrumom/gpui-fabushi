@@ -499,6 +499,7 @@ impl EngineManager {
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
             #[cfg(windows)]
             None,
             #[cfg(target_os = "linux")]

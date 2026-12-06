@@ -223,6 +223,7 @@ wrap_render_handler! {
         frame_seq: Arc<AtomicU64>,
         awake: Arc<AtomicBool>,
         dropped_frame: Arc<AtomicBool>,
+        last_painted_px: Arc<AtomicU64>,
         frames: FrameRing,
         failures: Failures,
     }
@@ -270,16 +271,22 @@ wrap_render_handler! {
             #[cfg(target_os = "macos")]
             {
                 let port = self.mach_port.load(Ordering::Relaxed);
+                let w = info.extra.coded_size.width.max(0) as u32;
+                let h = info.extra.coded_size.height.max(0) as u32;
                 let sent = unsafe {
                     mach_tx::send_surface(
                         port,
                         self.tab_id,
                         id,
-                        info.extra.coded_size.width as u32,
-                        info.extra.coded_size.height as u32,
+                        w,
+                        h,
                         info.shared_texture_io_surface,
                     )
                 };
+                if sent && w > 0 && h > 0 {
+                    self.last_painted_px
+                        .store((u64::from(w) << 32) | u64::from(h), Ordering::Release);
+                }
                 self.dropped_frame.store(!sent && port != 0, Ordering::Release);
             }
             #[cfg(not(target_os = "macos"))]
@@ -289,6 +296,12 @@ wrap_render_handler! {
                 let handle = windows::Win32::Foundation::HANDLE(info.shared_texture_handle);
                 let copied = ring.lock().unwrap().copy(handle, id);
                 if let Some(f) = copied {
+                    if f.width > 0 && f.height > 0 {
+                        self.last_painted_px.store(
+                            (u64::from(f.width) << 32) | u64::from(f.height),
+                            Ordering::Release,
+                        );
+                    }
                     let _ = self.out_tx.send(EngineMsg::SharedFrame {
                         tab_id: self.tab_id,
                         frame_id: id,
@@ -301,6 +314,12 @@ wrap_render_handler! {
             }
             #[cfg(target_os = "linux")]
             if let Some(ring) = &self.frames {
+                let w = info.extra.coded_size.width.max(0) as u32;
+                let h = info.extra.coded_size.height.max(0) as u32;
+                if w > 0 && h > 0 {
+                    self.last_painted_px
+                        .store((u64::from(w) << 32) | u64::from(h), Ordering::Release);
+                }
                 let effects = ring.lock().unwrap().paint(info, id);
                 let host = _browser.and_then(|b| cef::ImplBrowser::host(b));
                 let failures = self.failures.clone();
@@ -334,12 +353,16 @@ wrap_render_handler! {
             let id = self.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
             let len = (width as usize) * (height as usize) * 4;
             let slice = unsafe { std::slice::from_raw_parts(buffer, len) };
+            let w = width as u32;
+            let h = height as u32;
+            self.last_painted_px
+                .store((u64::from(w) << 32) | u64::from(h), Ordering::Release);
             // OnPaint owns the full buffer only for this call. A replacement must contain all
             // pixels: the app may never have seen the paints preceding this dirty rectangle.
             self.out_tx.paint(self.tab_id, Paint {
                 frame_id: id,
-                width: width as u32,
-                height: height as u32,
+                width: w,
+                height: h,
                 bgra: slice.to_vec(),
             });
         }

@@ -7344,6 +7344,17 @@ impl AppShell {
         cx.notify();
     }
 
+    /// Signals to any mounted `BrowserWorkspace` live surface (`CefEngineSurface` /
+    /// `CdpViewportSurface`) that its hosting container layout changed so the next paint pass
+    /// forces a fresh viewport resize and convergence verification.
+    pub fn notify_browser_surface_view_transition(&self, cx: &mut Context<Self>) {
+        if let Some(ref bw) = self.browser_workspace {
+            bw.update(cx, |w, wcx| {
+                w.notify_surface_view_transition(wcx);
+            });
+        }
+    }
+
     pub fn open_unified_side_panel_pane(
         &mut self,
         pane: SidePanelPaneKind,
@@ -7367,6 +7378,7 @@ impl AppShell {
             bw.update(cx, |w, wcx| {
                 w.session.mark_all_tabs_noticed();
                 w.set_side_panel_preview_active(true, wcx);
+                w.notify_surface_view_transition(wcx);
             });
             self.sync_side_browser_pane_from_workspace(cx);
         } else {
@@ -7520,6 +7532,9 @@ impl AppShell {
             );
             return;
         }
+        if self.is_side_panel_browser_visible() {
+            self.notify_browser_surface_view_transition(cx);
+        }
         self.sync_unified_side_panel_flags(cx);
         cx.notify();
     }
@@ -7527,6 +7542,9 @@ impl AppShell {
     pub fn close_unified_side_panel_split(&mut self, cx: &mut Context<Self>) {
         self.bot_fusion.side_panel.split_bottom_pane = None;
         self.bot_fusion.side_panel.sync_active_splits();
+        if self.is_side_panel_browser_visible() {
+            self.notify_browser_surface_view_transition(cx);
+        }
         self.sync_unified_side_panel_flags(cx);
         cx.notify();
     }
@@ -7558,6 +7576,7 @@ impl AppShell {
             if let Some(ref bw) = self.browser_workspace {
                 bw.update(cx, |w, wcx| {
                     w.set_side_panel_preview_active(true, wcx);
+                    w.notify_surface_view_transition(wcx);
                 });
             }
             self.composer.update(cx, |c, ccx| {
@@ -7593,6 +7612,7 @@ impl AppShell {
             if let Some(ref bw) = self.browser_workspace {
                 bw.update(cx, |w, wcx| {
                     w.set_side_panel_preview_active(true, wcx);
+                    w.notify_surface_view_transition(wcx);
                 });
             }
         }
@@ -7615,6 +7635,7 @@ impl AppShell {
             if let Some(ref bw) = self.browser_workspace {
                 bw.update(cx, |w, wcx| {
                     w.set_side_panel_preview_active(true, wcx);
+                    w.notify_surface_view_transition(wcx);
                 });
             }
         }
@@ -7628,6 +7649,9 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.bot_fusion.side_panel.set_full_view_bot_dock_mode(mode);
+        if self.is_side_panel_browser_visible() {
+            self.notify_browser_surface_view_transition(cx);
+        }
         let focus_composer = mode == FullViewBotDockMode::ExpandedChat;
         if focus_composer {
             self.blur_side_terminals(cx);
@@ -8437,11 +8461,11 @@ impl AppShell {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
+                                this.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
                                 let bw = this.ensure_browser_workspace_background(cx);
                                 bw.update(cx, |w, wcx| {
                                     w.activate_tab(&tid_open, wcx);
                                 });
-                                this.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
                             }),
                         )
                         .child(
@@ -9143,6 +9167,9 @@ impl AppShell {
                                     cx.stop_propagation();
                                     this.bot_fusion.side_panel.swap_split_panes();
                                     this.bot_fusion.side_panel.more_menu_open = false;
+                                    if this.is_side_panel_browser_visible() {
+                                        this.notify_browser_surface_view_transition(cx);
+                                    }
                                     this.sync_unified_side_panel_flags(cx);
                                     cx.notify();
                                 }),
@@ -9812,6 +9839,10 @@ impl AppShell {
                                                             this.bot_fusion
                                                                 .side_panel
                                                                 .swap_split_panes();
+                                                            if this.is_side_panel_browser_visible()
+                                                            {
+                                                                this.notify_browser_surface_view_transition(cx);
+                                                            }
                                                             this.sync_unified_side_panel_flags(cx);
                                                             cx.notify();
                                                         }),

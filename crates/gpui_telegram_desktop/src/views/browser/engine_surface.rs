@@ -334,6 +334,9 @@ pub struct CefEngineSurface {
     last_sent_viewport: (u32, u32, u32),
     last_scale_factor: f32,
     last_aspect_repair_at: Option<Instant>,
+    force_next_resize: bool,
+    resize_watchdog_generation: u64,
+    pending_resize_target: Option<(u32, u32, u32)>,
     pressed_buttons_mask: u8,
     last_engine_ready: bool,
     interactive_enabled: bool,
@@ -383,6 +386,9 @@ impl CefEngineSurface {
             last_sent_viewport: (0, 0, 0),
             last_scale_factor: 2.0,
             last_aspect_repair_at: None,
+            force_next_resize: false,
+            resize_watchdog_generation: 0,
+            pending_resize_target: None,
             pressed_buttons_mask: 0,
             last_engine_ready: initial_ready,
             interactive_enabled: true,
@@ -414,11 +420,16 @@ impl CefEngineSurface {
         }
         self.visible = visible;
         if visible {
+            self.last_sent_viewport = (0, 0, 0);
             self.last_aspect_repair_at = None;
+            self.force_next_resize = true;
             if self.sync_latest_frame(cx) {
                 self.last_frame_notify_at = Instant::now();
             }
             cx.notify();
+        } else {
+            self.resize_watchdog_generation = self.resize_watchdog_generation.wrapping_add(1);
+            self.pending_resize_target = None;
         }
     }
 
@@ -427,6 +438,17 @@ impl CefEngineSurface {
     pub fn request_repaint_resize(&mut self) {
         self.last_sent_viewport = (0, 0, 0);
         self.last_aspect_repair_at = None;
+        self.force_next_resize = true;
+    }
+
+    /// Signals that the hosting view layout changed (e.g. Full View <-> Split View, SidePanel
+    /// split/maximize/swap, or Browser Workspace <-> Chat+SidePanel). Forces the next GPUI paint
+    /// pass to re-measure bounds, push a forced resize to CEF, and verify frame convergence.
+    pub fn notify_view_transition(&mut self, cx: &mut Context<Self>) {
+        self.last_sent_viewport = (0, 0, 0);
+        self.last_aspect_repair_at = None;
+        self.force_next_resize = true;
+        cx.notify();
     }
 
     fn frame_sync_interval(&self) -> Duration {
@@ -526,7 +548,17 @@ impl CefEngineSurface {
 
     pub fn set_tab_id(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         if self.tab_id == tab_id {
-            if self.sync_latest_frame(cx) {
+            let frame_changed = self.sync_latest_frame(cx);
+            let needs_repair = self.visible
+                && self.viewport_bounds.lock().is_some_and(|bounds| {
+                    self.force_next_resize || !self.frame_converged_for_bounds(bounds)
+                });
+            if needs_repair {
+                self.last_sent_viewport = (0, 0, 0);
+                self.last_aspect_repair_at = None;
+                self.force_next_resize = true;
+                cx.notify();
+            } else if frame_changed {
                 cx.notify();
             }
             return;
@@ -536,6 +568,8 @@ impl CefEngineSurface {
         self.rendered_generation = 0;
         self.last_sent_viewport = (0, 0, 0);
         self.last_aspect_repair_at = None;
+        self.resize_watchdog_generation = self.resize_watchdog_generation.wrapping_add(1);
+        self.pending_resize_target = None;
         self.pressed_buttons_mask = 0;
         self.dismissed_download_banner = None;
         if let Some(prev) = self.rendered_frame.take() {
@@ -543,21 +577,37 @@ impl CefEngineSurface {
         }
         self.frame_pixel_size = None;
         // Proactively push our known desktop pane size to the newly selected tab BEFORE first
-        // paint so tab opens/switches never flash a wide `1280x800` letterboxed window.
-        if let Some(bounds) = *self.viewport_bounds.lock() {
-            let raw_w = f32::from(bounds.size.width);
-            let raw_h = f32::from(bounds.size.height);
-            if raw_w.is_finite() && raw_h.is_finite() && raw_w >= 120.0 && raw_h >= 120.0 {
-                let w = raw_w.round().max(120.0) as u32;
-                let h = raw_h.round().max(120.0) as u32;
-                let scale = self.last_scale_factor.clamp(1.0, 4.0);
-                let scale_q = (scale * 100.0).round() as u32;
-                self.last_sent_viewport = (w, h, scale_q);
-                self.host
-                    .resize_from_ui(tab_id, w as f32, h as f32, scale, false);
-            }
-        }
+        // paint so tab opens/switches never flash a wide `1280x800` letterboxed window — unless a
+        // layout view transition is already pending (in which case `viewport_bounds` belongs to
+        // the previous layout and we wait for the upcoming `canvas` paint to measure the new box).
+        let proactive_target = if !self.force_next_resize {
+            (*self.viewport_bounds.lock()).and_then(|bounds| {
+                let raw_w = f32::from(bounds.size.width);
+                let raw_h = f32::from(bounds.size.height);
+                if raw_w.is_finite() && raw_h.is_finite() && raw_w >= 120.0 && raw_h >= 120.0 {
+                    let w = raw_w.round().max(120.0) as u32;
+                    let h = raw_h.round().max(120.0) as u32;
+                    let scale = self.last_scale_factor.clamp(1.0, 4.0);
+                    let scale_q = (scale * 100.0).round() as u32;
+                    self.last_sent_viewport = (w, h, scale_q);
+                    self.host
+                        .resize_from_ui(tab_id, w as f32, h as f32, scale, false);
+                    Some((bounds, (w, h, scale_q)))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         self.sync_latest_frame(cx);
+        if self.visible
+            && let Some((bounds, target)) = proactive_target
+            && self.host.status().is_ready()
+            && !self.frame_converged_for_bounds(bounds)
+        {
+            self.arm_resize_convergence_watchdog(target, self.rendered_generation, cx);
+        }
         cx.notify();
     }
 
@@ -645,6 +695,14 @@ impl CefEngineSurface {
                 self.fallback_preview = None;
                 self.frame_pixel_size = Some(dims);
                 self.rendered_generation = generation;
+                if self.pending_resize_target.is_some()
+                    && (*self.viewport_bounds.lock())
+                        .is_some_and(|bounds| self.frame_matches_bounds_aspect(bounds))
+                {
+                    self.pending_resize_target = None;
+                    self.resize_watchdog_generation =
+                        self.resize_watchdog_generation.wrapping_add(1);
+                }
                 (true, prev)
             }
             Err(_) => (false, None),
@@ -673,7 +731,111 @@ impl CefEngineSurface {
         ((frame_aspect - bounds_aspect).abs() / bounds_aspect.max(0.01)) <= 0.06
     }
 
-    fn sync_bounds_and_resize(&mut self, bounds: Bounds<Pixels>, scale: f32) {
+    fn frame_converged_for_bounds(&self, bounds: Bounds<Pixels>) -> bool {
+        self.rendered_frame.is_some()
+            && self.frame_pixel_size.is_some()
+            && self.frame_matches_bounds_aspect(bounds)
+    }
+
+    fn arm_resize_convergence_watchdog(
+        &mut self,
+        target: (u32, u32, u32),
+        base_generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.resize_watchdog_generation = self.resize_watchdog_generation.wrapping_add(1);
+        let gen_id = self.resize_watchdog_generation;
+        self.pending_resize_target = Some(target);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            const RETRY_DELAYS_MS: [u64; 4] = [90, 180, 350, 650];
+            for delay_ms in RETRY_DELAYS_MS {
+                app.background_executor()
+                    .timer(Duration::from_millis(delay_ms))
+                    .await;
+                let keep_going = weak
+                    .update(app, |this, scx| {
+                        if this.resize_watchdog_generation != gen_id || !this.visible {
+                            return false;
+                        }
+                        let frame_updated = this.sync_latest_frame(scx);
+                        let Some(cur_bounds) = *this.viewport_bounds.lock() else {
+                            this.pending_resize_target = None;
+                            return false;
+                        };
+                        let raw_w = f32::from(cur_bounds.size.width);
+                        let raw_h = f32::from(cur_bounds.size.height);
+                        if !raw_w.is_finite()
+                            || !raw_h.is_finite()
+                            || raw_w < 120.0
+                            || raw_h < 120.0
+                        {
+                            this.pending_resize_target = None;
+                            return false;
+                        }
+                        let tab_snap = this.host.tab(this.tab_id);
+                        if tab_snap.as_ref().is_some_and(|t| t.device.is_some()) {
+                            this.pending_resize_target = None;
+                            return false;
+                        }
+                        let cw = raw_w.round().max(120.0) as u32;
+                        let ch = raw_h.round().max(120.0) as u32;
+                        let cscale = this.last_scale_factor.clamp(1.0, 4.0);
+                        let cscale_q = (cscale * 100.0).round() as u32;
+                        let aspect_ok = this.frame_converged_for_bounds(cur_bounds);
+                        let vp_ok = tab_snap.as_ref().is_some_and(|t| {
+                            (t.viewport_pt.0 - cw as f32).abs() <= 2.0
+                                && (t.viewport_pt.1 - ch as f32).abs() <= 2.0
+                        });
+                        let pixel_scale_ok = this.frame_pixel_size.is_some_and(|(fw, fh)| {
+                            let ew = (cw as f32 * cscale).max(1.0);
+                            let eh = (ch as f32 * cscale).max(1.0);
+                            (fw as f32 - ew).abs() / ew <= 0.12
+                                && (fh as f32 - eh).abs() / eh <= 0.12
+                        });
+                        if aspect_ok
+                            && vp_ok
+                            && (this.rendered_generation > base_generation || pixel_scale_ok)
+                        {
+                            this.pending_resize_target = None;
+                            if frame_updated {
+                                scx.notify();
+                            }
+                            return false;
+                        }
+                        if this.host.status().is_ready() {
+                            this.last_sent_viewport = (cw, ch, cscale_q);
+                            this.last_aspect_repair_at = Some(Instant::now());
+                            this.host.resize_from_ui(
+                                this.tab_id,
+                                cw as f32,
+                                ch as f32,
+                                cscale,
+                                true,
+                            );
+                            scx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+            let _ = weak.update(app, |this, _| {
+                if this.resize_watchdog_generation == gen_id {
+                    this.pending_resize_target = None;
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn sync_bounds_and_resize(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) {
         let raw_w = f32::from(bounds.size.width);
         let raw_h = f32::from(bounds.size.height);
         if !raw_w.is_finite() || !raw_h.is_finite() || raw_w < 120.0 || raw_h < 120.0 {
@@ -681,6 +843,11 @@ impl CefEngineSurface {
             // tiny viewport that breaks page layout or produces blank frames.
             return;
         }
+        let prev_bounds = *self.viewport_bounds.lock();
+        let bounds_significantly_changed = prev_bounds.is_none_or(|pb| {
+            (f32::from(pb.size.width) - raw_w).abs() > 2.0
+                || (f32::from(pb.size.height) - raw_h).abs() > 2.0
+        });
         *self.viewport_bounds.lock() = Some(bounds);
         let clamped_scale = scale.clamp(1.0, 4.0);
         self.last_scale_factor = clamped_scale;
@@ -688,25 +855,52 @@ impl CefEngineSurface {
         if is_ready && !self.last_engine_ready {
             self.last_sent_viewport = (0, 0, 0);
             self.last_aspect_repair_at = None;
+            self.force_next_resize = true;
         }
         self.last_engine_ready = is_ready;
 
         let w = raw_w.round().max(120.0) as u32;
         let h = raw_h.round().max(120.0) as u32;
         let scale_q = (clamped_scale * 100.0).round() as u32;
-        if (w, h, scale_q) != self.last_sent_viewport {
+        let forced = std::mem::take(&mut self.force_next_resize);
+        if forced || (w, h, scale_q) != self.last_sent_viewport {
+            let (prev_w, prev_h, _) = self.last_sent_viewport;
             self.last_sent_viewport = (w, h, scale_q);
             self.last_aspect_repair_at = None;
             self.host
-                .resize_from_ui(self.tab_id, w as f32, h as f32, clamped_scale, false);
+                .resize_from_ui(self.tab_id, w as f32, h as f32, clamped_scale, forced);
+            if bounds_significantly_changed || forced {
+                // Re-evaluate `fit_mode` against the newly measured bounds without waiting for
+                // unrelated user input.
+                cx.notify();
+            }
+            if self.visible && is_ready {
+                let is_plain_adaptive = self
+                    .host
+                    .tab(self.tab_id)
+                    .is_some_and(|t| t.device.is_none());
+                let large_jump = prev_w == 0
+                    || prev_h == 0
+                    || w.abs_diff(prev_w) >= 32
+                    || h.abs_diff(prev_h) >= 32;
+                if is_plain_adaptive
+                    && (forced || large_jump || !self.frame_converged_for_bounds(bounds))
+                {
+                    self.arm_resize_convergence_watchdog(
+                        (w, h, scale_q),
+                        self.rendered_generation,
+                        cx,
+                    );
+                }
+            }
         } else if is_ready {
             // Self-heal if a programmatic resize or dropped post-resize Mach frame left the
             // rendered image stuck at a mismatched aspect ratio (floating letterboxed window).
             let tab_snap = self.host.tab(self.tab_id);
             let is_plain_adaptive = tab_snap.as_ref().is_some_and(|t| t.device.is_none());
             if is_plain_adaptive {
-                let aspect_drifted =
-                    self.rendered_frame.is_some() && !self.frame_matches_bounds_aspect(bounds);
+                let aspect_drifted = !self.frame_converged_for_bounds(bounds)
+                    && (self.rendered_frame.is_some() || self.fallback_preview.is_some());
                 let vp_drifted = tab_snap.as_ref().is_some_and(|t| {
                     (t.viewport_pt.0 - w as f32).abs() > 2.0
                         || (t.viewport_pt.1 - h as f32).abs() > 2.0
@@ -726,6 +920,13 @@ impl CefEngineSurface {
                     self.last_aspect_repair_at = Some(Instant::now());
                     self.host
                         .resize_from_ui(self.tab_id, w as f32, h as f32, clamped_scale, true);
+                    if self.visible && self.pending_resize_target.is_none() {
+                        self.arm_resize_convergence_watchdog(
+                            (w, h, scale_q),
+                            self.rendered_generation,
+                            cx,
+                        );
+                    }
                 }
             }
         }
@@ -2911,8 +3112,8 @@ impl Render for CefEngineSurface {
                 canvas(
                     |bounds, _, _| bounds,
                     move |bounds, _, _, cx| {
-                        entity.update(cx, |this, _| {
-                            this.sync_bounds_and_resize(bounds, scale_factor);
+                        entity.update(cx, |this, scx| {
+                            this.sync_bounds_and_resize(bounds, scale_factor, scx);
                         });
                     },
                 )

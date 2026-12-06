@@ -1546,13 +1546,13 @@ impl BrowserWorkspace {
                 self.cef_host.connect_async();
             }
             if let Some(tid) = self.active_cef_tab_id() {
-                self.cef_host.focus_tab(tid);
                 if let Some(ref surface) = self.cef_surface {
                     surface.update(cx, |s, scx| {
                         s.set_tab_id(tid, scx);
                         s.sync_latest_frame(scx);
                     });
                 }
+                self.cef_host.focus_tab(tid);
             }
         }
         if !changed {
@@ -1568,6 +1568,113 @@ impl BrowserWorkspace {
         self.sync_cdp_surface_interactivity(cx);
         if let Some(ref surface) = self.cdp_surface {
             if self.is_cdp_surface_visible() {
+                surface.update(cx, |s, scx| {
+                    if !s.has_rendered_frame() && !s.is_refreshing() {
+                        s.refresh_frame(scx);
+                    }
+                    s.ensure_auto_refresh(std::time::Duration::from_millis(900), scx);
+                });
+            } else {
+                surface.update(cx, |s, _| s.stop_auto_refresh());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Signals to the active live browser surface (`CefEngineSurface` / `CdpViewportSurface`)
+    /// that its hosting layout container transitioned (e.g. Full View <-> Split View, SidePanel
+    /// split/maximize/swap, or Browser Workspace <-> Chat+SidePanel) so the next paint pass
+    /// forces a fresh viewport resize and verifies frame convergence.
+    pub fn notify_surface_view_transition(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref surface) = self.cef_surface {
+            surface.update(cx, |s, scx| s.notify_view_transition(scx));
+        }
+        if let Some(ref surface) = self.cdp_surface {
+            surface.update(cx, |s, scx| s.request_repaint_resize(scx));
+        }
+    }
+
+    /// Atomically updates all four workspace/side-panel visibility flags before synchronizing CEF
+    /// visibility once, preventing a transient `SetVisibleTabs([])` (`was_hidden(1)`) sleep ->
+    /// wake cycle when moving between `BrowserWorkspace` full view and Chat+SidePanel Browser.
+    pub fn sync_visibility_state(
+        &mut self,
+        workspace_visible: bool,
+        external_occluded: bool,
+        side_panel_occluded: bool,
+        side_panel_preview_active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_workspace_visible = self.workspace_visible;
+        let prev_external_occluded = self.external_occluded;
+        let prev_side_panel_occluded = self.side_panel_occluded;
+        let prev_side_panel_preview = self.side_panel_preview_active;
+        let was_workspace_occluded = self.is_workspace_occluded();
+        let was_cdp_visible = self.is_cdp_surface_visible();
+        let prev_in_workspace = !was_workspace_occluded;
+        let prev_in_side_panel = prev_side_panel_preview && !prev_side_panel_occluded;
+
+        let any_flag_changed = prev_workspace_visible != workspace_visible
+            || prev_external_occluded != external_occluded
+            || prev_side_panel_occluded != side_panel_occluded
+            || prev_side_panel_preview != side_panel_preview_active;
+
+        self.workspace_visible = workspace_visible;
+        self.external_occluded = external_occluded;
+        self.side_panel_occluded = side_panel_occluded;
+        self.side_panel_preview_active = side_panel_preview_active;
+
+        if external_occluded || !workspace_visible {
+            self.set_native_webview_hidden(true);
+        }
+
+        let now_cdp_visible = self.is_cdp_surface_visible();
+        let now_in_workspace = !self.is_workspace_occluded();
+        let now_in_side_panel = side_panel_preview_active && !side_panel_occluded;
+        let host_container_changed =
+            prev_in_workspace != now_in_workspace || prev_in_side_panel != now_in_side_panel;
+
+        self.sync_cef_visibility(cx);
+
+        if now_cdp_visible && (host_container_changed || !was_cdp_visible) {
+            self.notify_surface_view_transition(cx);
+        }
+
+        if now_cdp_visible
+            && (host_container_changed || !was_cdp_visible)
+            && self.active_engine == BrowserEngineKind::CefEngine
+        {
+            if !Self::is_headless_or_offline_env()
+                && self.cef_host.is_installed()
+                && !self.cef_host.is_connected()
+            {
+                self.cef_host.connect_async();
+            }
+            if let Some(tid) = self.active_cef_tab_id() {
+                if let Some(ref surface) = self.cef_surface {
+                    surface.update(cx, |s, scx| {
+                        s.set_tab_id(tid, scx);
+                        s.sync_latest_frame(scx);
+                    });
+                }
+                self.cef_host.focus_tab(tid);
+            }
+        }
+
+        if !any_flag_changed {
+            if side_panel_preview_active && now_cdp_visible {
+                if let Some(ref surface) = self.cdp_surface {
+                    surface.update(cx, |s, scx| {
+                        s.ensure_auto_refresh(std::time::Duration::from_millis(900), scx);
+                    });
+                }
+            }
+            return;
+        }
+
+        self.sync_cdp_surface_interactivity(cx);
+        if let Some(ref surface) = self.cdp_surface {
+            if now_cdp_visible {
                 surface.update(cx, |s, scx| {
                     if !s.has_rendered_frame() && !s.is_refreshing() {
                         s.refresh_frame(scx);
@@ -1631,13 +1738,13 @@ impl BrowserWorkspace {
                 self.cef_host.connect_async();
             }
             if let Some(tid) = self.active_cef_tab_id() {
-                self.cef_host.focus_tab(tid);
                 if let Some(ref surface) = self.cef_surface {
                     surface.update(cx, |s, scx| {
                         s.set_tab_id(tid, scx);
                         s.sync_latest_frame(scx);
                     });
                 }
+                self.cef_host.focus_tab(tid);
             }
         }
         if !visible {
@@ -2837,10 +2944,10 @@ impl BrowserWorkspace {
                 .as_ref()
                 .is_some_and(|s| s.read(cx).tab_id() == cef_tid);
             if !already_active_tab || !surface_already_on_tab {
-                self.cef_host.focus_tab(cef_tid);
                 if let Some(ref surface) = self.cef_surface {
                     surface.update(cx, |s, scx| s.set_tab_id(cef_tid, scx));
                 }
+                self.cef_host.focus_tab(cef_tid);
             }
             if !Self::is_headless_or_offline_env()
                 && self.cef_host.is_installed()
@@ -3032,7 +3139,6 @@ impl BrowserWorkspace {
             .session
             .tab_by_id(tab_key)
             .and_then(|t| t.preview.image.clone());
-        self.cef_host.focus_tab(tid);
         if let Some(ref surface) = self.cef_surface {
             surface.update(cx, |s, scx| {
                 s.set_tab_id(tid, scx);
@@ -3041,6 +3147,7 @@ impl BrowserWorkspace {
                 }
             });
         }
+        self.cef_host.focus_tab(tid);
         tid
     }
 

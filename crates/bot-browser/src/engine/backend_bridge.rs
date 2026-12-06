@@ -469,7 +469,7 @@ impl CdpTransport for CefEngineCdpTransport {
         height: u32,
         device_scale_factor: f64,
     ) -> Result<(), BotBrowserError> {
-        if self.host.ui_viewport().is_some() && self.host.is_tab_ui_attached(self.tab_id) {
+        if self.host.ui_viewport().is_some() {
             return Ok(());
         }
         let w = (width as f32).clamp(240.0, 4096.0);
@@ -1367,7 +1367,7 @@ impl BrowserSessionBackend for CefEngineBackend {
         height: u32,
         device_scale_factor: f64,
     ) -> Result<bool, BotBrowserError> {
-        if self.host.ui_viewport().is_some() && self.host.is_tab_ui_attached(self.tab_id) {
+        if self.host.ui_viewport().is_some() {
             return Ok(true);
         }
         let dpr = if device_scale_factor.is_finite() {

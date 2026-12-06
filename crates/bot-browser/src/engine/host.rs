@@ -3218,19 +3218,69 @@ impl CefEngineHost {
 
     /// Updates whether the desktop browser split pane is visible and unoccluded. When `false`,
     /// emits an empty `SetVisibleTabs` so CEF puts user tabs into low-power hidden mode (1 FPS +
-    /// `was_hidden(1)`), saving GPU and compositor CPU while the user works in chat.
+    /// `was_hidden(1)`), saving GPU and compositor CPU while the user works in chat. When `true`,
+    /// synchronizes any active tab to the latest authoritative `ui_viewport` BEFORE waking it so
+    /// CEF never paints a stale-aspect frame on reveal.
     pub fn set_ui_visible(&self, visible: bool) {
+        let mut pre_wake_resizes: Vec<(u64, f32, f32, f32)> = Vec::new();
+        let mut pre_wake_zooms: Vec<(u64, f64)> = Vec::new();
         let maybe_visible_ids = if let Ok(mut guard) = self.inner.lock() {
             if guard.ui_visible == visible {
                 return;
             }
             guard.ui_visible = visible;
-            Some(guard.compute_visible_tab_ids())
+            let visible_ids = guard.compute_visible_tab_ids();
+            if visible && guard.conn.is_some() {
+                if let Some(((uw, uh), usc)) = guard.ui_viewport {
+                    for &tid in &visible_ids {
+                        if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tid) {
+                            if tab.device.is_none() {
+                                tab.viewport_pt = (uw, uh);
+                                tab.scale = usc;
+                                tab.responsive_zoom = compute_responsive_narrow_zoom(uw);
+                            }
+                            let desired_vp = (tab.viewport_pt.0, tab.viewport_pt.1, tab.scale);
+                            let sent_matches = tab.sent_viewport_pt.is_some_and(|(sw, sh, ss)| {
+                                (sw - desired_vp.0).abs() <= 0.5
+                                    && (sh - desired_vp.1).abs() <= 0.5
+                                    && (ss - desired_vp.2).abs() <= 0.01
+                            });
+                            if !sent_matches {
+                                tab.sent_viewport_pt = Some(desired_vp);
+                                pre_wake_resizes.push((tid, desired_vp.0, desired_vp.1, desired_vp.2));
+                            }
+                            let eff = tab.effective_zoom();
+                            if (eff - tab.applied_zoom).abs() > 0.005 {
+                                tab.applied_zoom = eff;
+                                pre_wake_zooms.push((tid, eff));
+                            }
+                        }
+                    }
+                }
+            }
+            Some(visible_ids)
         } else {
             None
         };
+        for (tid, w, h, s) in pre_wake_resizes {
+            if !self.send(HostMsg::Resize {
+                tab_id: tid,
+                width_pt: w,
+                height_pt: h,
+                scale: s,
+            }) {
+                if let Ok(mut guard) = self.inner.lock() {
+                    if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tid) {
+                        tab.sent_viewport_pt = None;
+                    }
+                }
+            }
+        }
         if let Some(tab_ids) = maybe_visible_ids {
             self.send(HostMsg::SetVisibleTabs { tab_ids });
+            for (tid, factor) in pre_wake_zooms {
+                self.send(HostMsg::SetZoom { tab_id: tid, factor });
+            }
             self.wake();
         }
     }
@@ -3251,13 +3301,26 @@ impl CefEngineHost {
             guard.focused_tab = Some(tab_id);
             let now = Instant::now();
             let connected = guard.conn.is_some();
+            let ui_vp = guard.ui_viewport;
             let mut found = false;
             for tab in &mut guard.tabs {
                 if tab.id == tab_id {
                     found = true;
                     step_residency(&mut tab.residency, ResidencyEvent::BecameAwake);
+                    if tab.device.is_none() {
+                        if let Some(((uw, uh), usc)) = ui_vp {
+                            tab.viewport_pt = (uw, uh);
+                            tab.scale = usc;
+                            tab.responsive_zoom = compute_responsive_narrow_zoom(uw);
+                        }
+                    }
                     let desired_vp = (tab.viewport_pt.0, tab.viewport_pt.1, tab.scale);
-                    if connected && tab.sent_viewport_pt != Some(desired_vp) {
+                    let sent_matches = tab.sent_viewport_pt.is_some_and(|(sw, sh, ss)| {
+                        (sw - desired_vp.0).abs() <= 0.5
+                            && (sh - desired_vp.1).abs() <= 0.5
+                            && (ss - desired_vp.2).abs() <= 0.01
+                    });
+                    if connected && !sent_matches {
                         resend_resize = Some(desired_vp);
                         tab.sent_viewport_pt = Some(desired_vp);
                     }
@@ -3282,20 +3345,28 @@ impl CefEngineHost {
             let _ = self.respawn_tab(tab_id, None);
             return;
         }
+        // Send pending resize BEFORE waking/focusing the tab so CEF updates `view_state` prior to
+        // `was_hidden(0)` and never paints a stale-aspect frame from a previous view layout.
+        if let Some((w, h, s)) = resend_resize {
+            if !self.send(HostMsg::Resize {
+                tab_id,
+                width_pt: w,
+                height_pt: h,
+                scale: s,
+            }) {
+                if let Ok(mut guard) = self.inner.lock() {
+                    if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.sent_viewport_pt = None;
+                    }
+                }
+            }
+        }
         // Always mark the tab visible before focusing so `LifecycleMode::Explicit` wakes the tab
         // and triggers an immediate compositor repaint.
         self.send(HostMsg::SetVisibleTabs {
             tab_ids: visible_ids,
         });
         self.send(HostMsg::FocusTab { tab_id });
-        if let Some((w, h, s)) = resend_resize {
-            self.send(HostMsg::Resize {
-                tab_id,
-                width_pt: w,
-                height_pt: h,
-                scale: s,
-            });
-        }
         if let Some(factor) = resend_zoom {
             self.send(HostMsg::SetZoom { tab_id, factor });
         }
@@ -3612,17 +3683,28 @@ impl CefEngineHost {
         let w = width_pt.max(1.0);
         let h = height_pt.max(1.0);
         let s = scale.clamp(1.0, 4.0);
-        let (should_send_resize, new_wire_zoom, wake_visible_ids) = {
+        let (should_send_resize, should_send_nudge, new_wire_zoom, wake_visible_ids) = {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
             };
             if from_ui {
                 guard.ui_viewport = Some(((w, h), s));
+                guard.ui_attached_tabs.insert(tab_id);
+                guard.last_viewport = ((w, h), s);
+            } else if guard.ui_viewport.is_none() {
+                guard.last_viewport = ((w, h), s);
             }
-            guard.last_viewport = ((w, h), s);
             let connected = guard.conn.is_some();
             let visible_ids = if force && connected {
-                guard.compute_visible_tab_ids()
+                let mut ids = guard.compute_visible_tab_ids();
+                if from_ui
+                    && guard.ui_visible
+                    && !ids.contains(&tab_id)
+                    && guard.tabs.iter().any(|t| t.id == tab_id && t.has_engine_tab)
+                {
+                    ids.push(tab_id);
+                }
+                ids
             } else {
                 Vec::new()
             };
@@ -3630,11 +3712,11 @@ impl CefEngineHost {
                 tab.viewport_pt = (w, h);
                 tab.scale = s;
                 tab.responsive_zoom = compute_responsive_narrow_zoom(w);
-                let sent_matches = !force
-                    && tab.sent_viewport_pt.is_some_and(|(sw, sh, ss)| {
-                        (sw - w).abs() <= 0.5 && (sh - h).abs() <= 0.5 && (ss - s).abs() <= 0.01
-                    });
-                let send_resize = connected && !sent_matches;
+                let prev_sent_matched = tab.sent_viewport_pt.is_some_and(|(sw, sh, ss)| {
+                    (sw - w).abs() <= 0.5 && (sh - h).abs() <= 0.5 && (ss - s).abs() <= 0.01
+                });
+                let send_resize = connected && (force || !prev_sent_matched);
+                let send_nudge = connected && force && prev_sent_matched;
                 if send_resize {
                     tab.sent_viewport_pt = Some((w, h, s));
                 }
@@ -3645,14 +3727,26 @@ impl CefEngineHost {
                 } else {
                     None
                 };
-                (send_resize, zoom_update, visible_ids)
+                (send_resize, send_nudge, zoom_update, visible_ids)
             } else {
-                (false, None, Vec::new())
+                (false, false, None, Vec::new())
             }
         };
         if force && wake_visible_ids.contains(&tab_id) {
             self.send(HostMsg::SetVisibleTabs {
                 tab_ids: wake_visible_ids,
+            });
+        }
+        if should_send_nudge {
+            // Break Chromium's same-rect `CefRenderWidgetHostViewOSR::WasResized()` early return
+            // even against older sidecar binaries by sending a 1pt width nudge immediately prior
+            // to the exact target resize.
+            let nudge_w = if w > 2.0 { w - 1.0 } else { w + 1.0 };
+            let _ = self.send(HostMsg::Resize {
+                tab_id,
+                width_pt: nudge_w,
+                height_pt: h,
+                scale: s,
             });
         }
         if should_send_resize {

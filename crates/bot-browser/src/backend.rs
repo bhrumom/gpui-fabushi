@@ -2468,6 +2468,9 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         device_scale_factor: f64,
     ) -> Result<bool, BotBrowserError> {
         if let Some((host, tab_id)) = self.bridge.transport().cef_surface_target() {
+            if host.ui_viewport().is_some() {
+                return Ok(true);
+            }
             let dpr = if device_scale_factor.is_finite() {
                 device_scale_factor.clamp(1.0, 4.0) as f32
             } else {
@@ -4613,6 +4616,236 @@ mod native_viewport_tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cef_view_switch_pre_wake_resize_and_forced_nudge_convergence() {
+        use crate::engine::{ContextKind, CursorKind, EngineMsg, HostMsg, TabSnapshot};
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sock_path = tmp.path().join("mock-cef-view-switch.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock unix socket");
+        let received_msgs: Arc<Mutex<Vec<HostMsg>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_for_server = Arc::clone(&received_msgs);
+
+        let server_thread = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept mock engine connection");
+            let mut writer = stream.try_clone().expect("clone stream");
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let mut send_engine = |msg: EngineMsg| {
+                let mut payload = serde_json::to_string(&msg).expect("serialize EngineMsg");
+                payload.push('\n');
+                let _ = writer.write_all(payload.as_bytes());
+                let _ = writer.flush();
+            };
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+                if let Ok(msg) = serde_json::from_str::<HostMsg>(trimmed) {
+                    recorded_for_server.lock().unwrap().push(msg.clone());
+                    match msg {
+                        HostMsg::Hello { .. } => {
+                            send_engine(EngineMsg::Ready {
+                                chromium_major: 156,
+                                pid: 99997,
+                                downloads: true,
+                                policy: true,
+                                prompts: true,
+                                popups: true,
+                                find: true,
+                                context_menu: true,
+                                partitions: true,
+                                remote_proxy: false,
+                                agent_tools: true,
+                                preview: false,
+                                permission_sync: true,
+                                preview_credit: false,
+                                frame_authority: true,
+                                extensions: false,
+                                cookies: true,
+                                agent_files: true,
+                                passkeys: true,
+                                trace_isolation: true,
+                                menu_extras: true,
+                                tab_lifecycle: true,
+                                tab_hibernation: true,
+                                host_clipboard: true,
+                                x11_clipboard: false,
+                            });
+                        }
+                        HostMsg::OpenTab { tab_id, url, .. } => {
+                            send_engine(EngineMsg::TabUpdate {
+                                tab: TabSnapshot {
+                                    tab_id,
+                                    url,
+                                    title: "Switch Test Tab".to_string(),
+                                    loading: false,
+                                    audible: false,
+                                    can_go_back: false,
+                                    can_go_forward: false,
+                                    zoom: 1.0,
+                                    cursor: CursorKind::Default,
+                                    load_error: None,
+                                    favicon: None,
+                                    context: ContextKind::Default,
+                                    preview: None,
+                                    agent_driven: false,
+                                    document: 1,
+                                },
+                            });
+                        }
+                        HostMsg::Shutdown => break,
+                        _ => {}
+                    }
+                }
+                line.clear();
+            }
+        });
+
+        let host = Arc::new(CefEngineHost::new(tmp.path()));
+        host.connect_to_existing_socket(&sock_path)
+            .expect("connect mock CEF socket");
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !host.status().is_ready() && std::time::Instant::now() < ready_deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(host.status().is_ready(), "mock engine must reach Ready");
+
+        // 1. Open tab_a and tab_b while in Full View (1400x900 @ 2x).
+        let tab_a = host.open_tab("https://x.com/home", false, false);
+        host.resize_from_ui(tab_a, 1400.0, 900.0, 2.0, false);
+        let tab_b = host.open_tab("https://example.com/wide", false, false);
+        assert_eq!(host.tab(tab_b).unwrap().viewport_pt, (1400.0, 900.0));
+
+        // 2. Guard check: once `ui_viewport` is active, ALL non-UI `set_viewport` entrypoints
+        //    (including unattached tabs and `CdpBrowserBackend`) must NOT clobber viewport to 1280x800.
+        let unattached_tab = host.open_tab("https://example.com/agent", false, true);
+        let unattached_transport =
+            Arc::new(CefEngineCdpTransport::new(Arc::clone(&host), unattached_tab));
+        unattached_transport
+            .host_set_viewport(1280, 800, 1.0)
+            .await
+            .expect("guarded no-op");
+        let wrapped_transport: Arc<dyn CdpTransport> = unattached_transport.clone();
+        let wrapped = CdpBrowserBackend::from_transport(
+            BrowserBackendKind::CefEngine,
+            wrapped_transport,
+        );
+        assert!(wrapped.set_viewport(1280, 800, 1.0).await.unwrap());
+        let direct = CefEngineBackend::new(Arc::clone(&host), unattached_tab);
+        assert!(direct.set_viewport(1280, 800, 1.0).await.unwrap());
+        assert_eq!(
+            host.tab(unattached_tab).unwrap().viewport_pt,
+            (1400.0, 900.0),
+            "unattached desktop tabs must keep ui_viewport and ignore 1280x800 overrides"
+        );
+
+        // 3. Switch layout to narrow Split View (460x729 @ 2x) on tab_a, then focus tab_b:
+        //    `focus_tab(tab_b)` must sync tab_b to 460x729 and send Resize BEFORE SetVisibleTabs + FocusTab!
+        host.resize_from_ui(tab_a, 460.0, 729.0, 2.0, false);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let mark_before_focus = received_msgs.lock().unwrap().len();
+        host.focus_tab(tab_b);
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(host.tab(tab_b).unwrap().viewport_pt, (460.0, 729.0));
+        {
+            let msgs = received_msgs.lock().unwrap();
+            let tail = &msgs[mark_before_focus..];
+            let resize_idx = tail.iter().position(|m| {
+                matches!(
+                    m,
+                    HostMsg::Resize { tab_id, width_pt, height_pt, .. }
+                        if *tab_id == tab_b
+                            && (*width_pt - 460.0).abs() < 0.5
+                            && (*height_pt - 729.0).abs() < 0.5
+                )
+            });
+            let wake_idx = tail
+                .iter()
+                .position(|m| matches!(m, HostMsg::SetVisibleTabs { tab_ids } if tab_ids.contains(&tab_b)));
+            let focus_idx = tail
+                .iter()
+                .position(|m| matches!(m, HostMsg::FocusTab { tab_id } if *tab_id == tab_b));
+            let (Some(r_i), Some(w_i), Some(f_i)) = (resize_idx, wake_idx, focus_idx) else {
+                panic!("expected Resize, SetVisibleTabs, and FocusTab for tab_b; got: {tail:?}");
+            };
+            assert!(
+                r_i < w_i && w_i < f_i,
+                "Resize must arrive BEFORE SetVisibleTabs and FocusTab so CEF never paints stale aspect: {tail:?}"
+            );
+        }
+
+        // 4. Forced corrective resize on already-matching `sent_viewport_pt` (460x729) MUST emit
+        //    a 1pt width nudge (459x729) immediately before exact (460x729) so Chromium allocates
+        //    a fresh viz::LocalSurfaceId even on same-rect repair.
+        let mark_before_force = received_msgs.lock().unwrap().len();
+        host.resize_from_ui(tab_b, 460.0, 729.0, 2.0, true);
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        {
+            let msgs = received_msgs.lock().unwrap();
+            let tail = &msgs[mark_before_force..];
+            let nudge_idx = tail.iter().position(|m| {
+                matches!(
+                    m,
+                    HostMsg::Resize { tab_id, width_pt, height_pt, .. }
+                        if *tab_id == tab_b
+                            && (*width_pt - 459.0).abs() < 0.5
+                            && (*height_pt - 729.0).abs() < 0.5
+                )
+            });
+            let exact_idx = tail.iter().rposition(|m| {
+                matches!(
+                    m,
+                    HostMsg::Resize { tab_id, width_pt, height_pt, .. }
+                        if *tab_id == tab_b
+                            && (*width_pt - 460.0).abs() < 0.5
+                            && (*height_pt - 729.0).abs() < 0.5
+                )
+            });
+            assert!(
+                matches!((nudge_idx, exact_idx), (Some(n), Some(e)) if n < e),
+                "forced same-size resize must send 1pt nudge (459x729) before exact (460x729); got: {tail:?}"
+            );
+        }
+
+        // 5. Hiding UI, changing ui_viewport to Full View (1200x840), and showing UI again must
+        //    send Resize(1200x840) BEFORE SetVisibleTabs wakes the active tab.
+        host.set_ui_visible(false);
+        host.resize_from_ui(tab_a, 1200.0, 840.0, 2.0, false);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let mark_before_show = received_msgs.lock().unwrap().len();
+        host.set_ui_visible(true);
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        {
+            let msgs = received_msgs.lock().unwrap();
+            let tail = &msgs[mark_before_show..];
+            let resize_idx = tail.iter().position(|m| {
+                matches!(
+                    m,
+                    HostMsg::Resize { tab_id, width_pt, height_pt, .. }
+                        if *tab_id == tab_b
+                            && (*width_pt - 1200.0).abs() < 0.5
+                            && (*height_pt - 840.0).abs() < 0.5
+                )
+            });
+            let wake_idx = tail
+                .iter()
+                .position(|m| matches!(m, HostMsg::SetVisibleTabs { tab_ids } if tab_ids.contains(&tab_b)));
+            assert!(
+                matches!((resize_idx, wake_idx), (Some(r), Some(w)) if r < w),
+                "set_ui_visible(true) must resize active tab to ui_viewport BEFORE SetVisibleTabs; got: {tail:?}"
+            );
+        }
+
+        host.shutdown();
+        let _ = server_thread.join();
     }
 }
 

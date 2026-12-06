@@ -521,6 +521,246 @@ impl BrowserSessionBackend for LiveSyncMockBackend {
     }
 }
 
+#[cfg(unix)]
+fn run_cef_surface_view_transition_and_atomic_visibility_sync(cx: &mut App) {
+    use bot_browser::engine::{
+        CefEngineHost, ContextKind, CursorKind, EngineMsg, HostMsg, TabSnapshot,
+    };
+    use gpui::{px, size, Bounds, Point};
+    use gpui_telegram_agent::hermes::browser_session::BrowserSessionRegistry;
+    use gpui_telegram_desktop::views::browser::{
+        BrowserWorkspace, BrowserWorkspaceConfig, CefEngineSurface,
+    };
+    use gpui_telegram_desktop::views::tdesktop_theme::{TdesktopThemeMode, TdesktopThemePalette};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let sock_path = tmp.path().join("mock-gpui-view-switch.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
+    let received_msgs: Arc<Mutex<Vec<HostMsg>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_for_server = Arc::clone(&received_msgs);
+
+    let server_thread = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept mock engine connection");
+        let mut writer = stream.try_clone().expect("clone stream");
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let mut send_engine = |msg: EngineMsg| {
+            let mut payload = serde_json::to_string(&msg).expect("serialize EngineMsg");
+            payload.push('\n');
+            let _ = writer.write_all(payload.as_bytes());
+            let _ = writer.flush();
+        };
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                line.clear();
+                continue;
+            }
+            if let Ok(msg) = serde_json::from_str::<HostMsg>(trimmed) {
+                recorded_for_server.lock().unwrap().push(msg.clone());
+                match msg {
+                    HostMsg::Hello { .. } => {
+                        send_engine(EngineMsg::Ready {
+                            chromium_major: 156,
+                            pid: 99996,
+                            downloads: true,
+                            policy: true,
+                            prompts: true,
+                            popups: true,
+                            find: true,
+                            context_menu: true,
+                            partitions: true,
+                            remote_proxy: false,
+                            agent_tools: true,
+                            preview: false,
+                            permission_sync: true,
+                            preview_credit: false,
+                            frame_authority: true,
+                            extensions: false,
+                            cookies: true,
+                            agent_files: true,
+                            passkeys: true,
+                            trace_isolation: true,
+                            menu_extras: true,
+                            tab_lifecycle: true,
+                            tab_hibernation: true,
+                            host_clipboard: true,
+                            x11_clipboard: false,
+                        });
+                    }
+                    HostMsg::OpenTab { tab_id, url, .. } => {
+                        send_engine(EngineMsg::TabUpdate {
+                            tab: TabSnapshot {
+                                tab_id,
+                                url,
+                                title: "View Switch Tab".to_string(),
+                                loading: false,
+                                audible: false,
+                                can_go_back: false,
+                                can_go_forward: false,
+                                zoom: 1.0,
+                                cursor: CursorKind::Default,
+                                load_error: None,
+                                favicon: None,
+                                context: ContextKind::Default,
+                                preview: None,
+                                agent_driven: false,
+                                document: 1,
+                            },
+                        });
+                    }
+                    HostMsg::Shutdown => break,
+                    _ => {}
+                }
+            }
+            line.clear();
+        }
+    });
+
+    let host = Arc::new(CefEngineHost::new(tmp.path()));
+    host.connect_to_existing_socket(&sock_path)
+        .expect("connect mock CEF host");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !host.status().is_ready() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(host.status().is_ready(), "mock engine must reach Ready");
+
+    let palette = TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x3b82f6, 14, 10);
+
+    // 1. Test `CefEngineSurface` Full View (1400x900) -> Split View (460x729) view transition
+    //    and automatic resize convergence watchdog recovery when a stale wide frame remains.
+    let tab_id = host.open_tab("https://x.com/home", false, false);
+    let surface_frame = host.tab_surface(tab_id).expect("tab surface frame");
+    // Simulate a wide Full-View frame (140x90 -> aspect 1.555) already painted on the tab.
+    surface_frame.push_bgra(1, 140, 90, vec![0x33u8; 140 * 90 * 4]);
+
+    let surface = cx.new(|scx| {
+        CefEngineSurface::new(
+            Arc::clone(&host),
+            tab_id,
+            None,
+            palette,
+            "zh-CN".to_string(),
+            scx,
+        )
+    });
+
+    let full_bounds = Bounds {
+        origin: Point::default(),
+        size: size(px(1400.0), px(900.0)),
+    };
+    surface.update(cx, |s, scx| {
+        s.sync_bounds_and_resize(full_bounds, 2.0, scx);
+    });
+    assert_eq!(surface.read(cx).frame_pixel_size(), Some((140, 90)));
+
+    // Simulate view transition to tall narrow Split View (460x729) while the frame stays 140x90.
+    let split_bounds = Bounds {
+        origin: Point::default(),
+        size: size(px(460.0), px(729.0)),
+    };
+    let mark_before_switch = received_msgs.lock().unwrap().len();
+    surface.update(cx, |s, scx| {
+        s.notify_view_transition(scx);
+        s.sync_bounds_and_resize(split_bounds, 2.0, scx);
+    });
+    assert_eq!(host.tab(tab_id).unwrap().viewport_pt, (460.0, 729.0));
+
+    // Give the async convergence watchdog time to fire its forced repair nudge even without
+    // any further GPUI paint or user input!
+    let host_for_async = Arc::clone(&host);
+    let msgs_for_async = Arc::clone(&received_msgs);
+    let surface_for_async = surface.clone();
+    let workspace = cx.new(|wcx| {
+        BrowserWorkspace::new(
+            BrowserWorkspaceConfig {
+                data_dir: tmp.path().to_path_buf(),
+                account_scope_slug: None,
+                client: None,
+                session_registry: Arc::new(BrowserSessionRegistry::new()),
+                orchestrator: None,
+                cef_host: Some(Arc::clone(&host)),
+                local_fabushi: None,
+                unlocked_vault_key: None,
+                tokio_handle: None,
+                palette,
+                language_id: "zh-CN".to_string(),
+            },
+            wcx,
+        )
+    });
+
+    // 2. Test `BrowserWorkspace::sync_visibility_state` moving from Full View -> Split View
+    //    WITHOUT ever emitting `SetVisibleTabs { tab_ids: [] }` (zero sleep/wake thrashing!).
+    workspace.update(cx, |w, wcx| {
+        w.sync_visibility_state(true, false, false, false, wcx);
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    let mark_before_atomic_switch = received_msgs.lock().unwrap().len();
+    workspace.update(cx, |w, wcx| {
+        w.sync_visibility_state(false, false, false, true, wcx);
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    {
+        let msgs = received_msgs.lock().unwrap();
+        let switch_slice = &msgs[mark_before_atomic_switch..];
+        assert!(
+            !switch_slice
+                .iter()
+                .any(|m| matches!(m, HostMsg::SetVisibleTabs { tab_ids } if tab_ids.is_empty())),
+            "atomic Browser->SidePanel switch must NEVER emit empty SetVisibleTabs([]): {switch_slice:?}"
+        );
+    }
+
+    cx.spawn(async move |app: &mut gpui::AsyncApp| {
+        app.background_executor()
+            .timer(Duration::from_millis(220))
+            .await;
+
+        let watchdog_sent_nudge = {
+            let msgs = msgs_for_async.lock().unwrap();
+            let tail = &msgs[mark_before_switch..];
+            tail.iter().any(|m| {
+                matches!(
+                    m,
+                    HostMsg::Resize { tab_id: tid, width_pt, height_pt, .. }
+                        if *tid == tab_id
+                            && (*width_pt - 459.0).abs() < 0.5
+                            && (*height_pt - 729.0).abs() < 0.5
+                )
+            }) && tail.iter().any(|m| {
+                matches!(
+                    m,
+                    HostMsg::Resize { tab_id: tid, width_pt, height_pt, .. }
+                        if *tid == tab_id
+                            && (*width_pt - 460.0).abs() < 0.5
+                            && (*height_pt - 729.0).abs() < 0.5
+                )
+            })
+        };
+        assert!(
+            watchdog_sent_nudge,
+            "CefEngineSurface convergence watchdog must fire forced 1pt nudge resize (459x729 -> 460x729) when stale wide frame persists"
+        );
+
+        // Deliver a converged narrow Split-View frame (46x73 -> aspect 0.630 matching 460x729).
+        surface_frame.push_bgra(2, 46, 73, vec![0x77u8; 46 * 73 * 4]);
+        let _ = surface_for_async.update(app, |s, scx| {
+            assert!(s.sync_latest_frame(scx));
+            assert_eq!(s.frame_pixel_size(), Some((46, 73)));
+        });
+
+        host_for_async.shutdown();
+        let _ = server_thread.join();
+        std::process::exit(0);
+    })
+    .detach();
+}
+
 const HEADLESS_CHILD_ENV: &str = "GPUI_SYNC_PASTE_HEADLESS_CHILD";
 const HEADLESS_TARGET_ENV: &str = "GPUI_SYNC_PASTE_HEADLESS_TARGET";
 
@@ -531,20 +771,22 @@ fn dispatch_headless_target(target: &str) -> ! {
             .with_assets(TelegramAssetSource::new())
             .run(move |cx: &mut App| {
                 let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _ = cx;
-                    panic!("unknown headless sync/paste test target: {target_owned}");
-                }));
-                match inner {
-                    Ok(()) => std::process::exit(0),
-                    Err(payload) => {
-                        let msg = payload
-                            .downcast_ref::<&str>()
-                            .copied()
-                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                            .unwrap_or("panic");
-                        eprintln!("[headless sync/paste panic] {target_owned}: {msg}");
-                        std::process::exit(101);
+                    match target_owned.as_str() {
+                        #[cfg(unix)]
+                        "test_cef_surface_view_transition_and_atomic_visibility_sync" => {
+                            run_cef_surface_view_transition_and_atomic_visibility_sync(cx);
+                        }
+                        _ => panic!("unknown headless sync/paste test target: {target_owned}"),
                     }
+                }));
+                if let Err(payload) = inner {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("panic");
+                    eprintln!("[headless sync/paste panic] {target_owned}: {msg}");
+                    std::process::exit(101);
                 }
             });
     }));
@@ -596,4 +838,10 @@ fn run_headless_subprocess(test_fn_name: &str) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cef_surface_view_transition_and_atomic_visibility_sync() {
+    run_headless_subprocess("test_cef_surface_view_transition_and_atomic_visibility_sync");
 }

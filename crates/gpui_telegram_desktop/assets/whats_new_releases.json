@@ -1,5 +1,32 @@
 [
   {
+    "version": "2.4.2",
+    "date": "2026-12-06",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.4.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "根治内置浏览器在全屏视图、右侧分屏、标签页切换及多窗格切换过程中页面缩成窄条并出现大面积黑边的问题：消除视图切换期间 CEF 休眠/唤醒抖动，确保切换标签与恢复显示前先同步当前视口尺寸；在浏览器内核（rev 8）与宿主层引入 1pt 视口扰动强制重排机制以突破 Chromium 同矩形 WasResized 早退限制，并在桌面端视图层新增有界异步视口收敛看门狗与非 UI 视口覆盖保护，确保任意视图切换后网页立即铺满容器。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed a root-cause viewport bug where the built-in browser could shrink into a letterboxed strip with large dark bars after switching between Full View, Split View, Side Panel layouts, or tabs: eliminated transient CEF sleep/wake thrashing during container switches, synchronized authoritative viewport dimensions prior to waking or focusing tabs, added forced LocalSurfaceId relayout on same-rect corrective resizes and post-hidden wakes (browser-engine rev 8 + host nudge), added a bounded async resize-convergence watchdog on the desktop surface, and guarded non-UI viewport overrides once desktop UI bounds are active."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.4.1",
     "date": "2026-12-06",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.4.1",

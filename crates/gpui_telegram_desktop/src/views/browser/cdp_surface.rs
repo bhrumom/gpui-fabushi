@@ -2,7 +2,7 @@
 //! from a [`BrowserSessionBackend`] and forwarding pointer/scroll/keyboard inputs.
 
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bot_browser::{
     BrowserSessionBackend, KeyEventKind, KeyInputEvent, PointerButton, PointerEventKind,
@@ -211,6 +211,7 @@ pub struct CdpViewportSurface {
     focus_handle: FocusHandle,
     viewport_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     last_sent_viewport: (u32, u32, u32),
+    last_aspect_repair_at: Option<Instant>,
     viewport_resize_generation: u64,
     tokio_handle: Option<tokio::runtime::Handle>,
     palette: TdesktopThemePalette,
@@ -267,6 +268,7 @@ impl CdpViewportSurface {
             focus_handle: cx.focus_handle(),
             viewport_bounds: Arc::new(Mutex::new(None)),
             last_sent_viewport: (0, 0, 0),
+            last_aspect_repair_at: None,
             viewport_resize_generation: 0,
             tokio_handle,
             palette: TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x3b82f6, 14, 10),
@@ -290,6 +292,16 @@ impl CdpViewportSurface {
         cx.notify();
     }
 
+    /// Forces the next paint pass to re-sync viewport bounds and capture a fresh frame
+    /// (called on view transitions such as Full View <-> Split View).
+    pub fn request_repaint_resize(&mut self, cx: &mut Context<Self>) {
+        self.last_sent_viewport = (0, 0, 0);
+        self.last_aspect_repair_at = None;
+        self.last_png_hash = None;
+        self.unchanged_frame_streak = 0;
+        cx.notify();
+    }
+
     /// Synchronizes the live browser viewport (`Emulation.setDeviceMetricsOverride` / CEF resize)
     /// to match the actual GPUI layout container bounds edge-to-edge so embedded side-panel and
     /// full-view pages reflow natively without letterboxing.
@@ -299,12 +311,17 @@ impl CdpViewportSurface {
         scale_factor: f32,
         cx: &mut Context<Self>,
     ) {
+        let prev_bounds = *self.viewport_bounds.lock();
         *self.viewport_bounds.lock() = Some(bounds);
         let raw_w = f32::from(bounds.size.width);
         let raw_h = f32::from(bounds.size.height);
         if !raw_w.is_finite() || !raw_h.is_finite() || raw_w < 120.0 || raw_h < 120.0 {
             return;
         }
+        let bounds_significantly_changed = prev_bounds.is_none_or(|pb| {
+            (f32::from(pb.size.width) - raw_w).abs() > 2.0
+                || (f32::from(pb.size.height) - raw_h).abs() > 2.0
+        });
         let w = (raw_w.round() as u32).clamp(240, 4096);
         let h = (raw_h.round() as u32).clamp(200, 4096);
         let dpr = if scale_factor.is_finite() {
@@ -313,15 +330,31 @@ impl CdpViewportSurface {
             1.0
         };
         let scale_q = (dpr * 100.0).round() as u32;
-        if (w, h, scale_q) == self.last_sent_viewport {
-            return;
-        }
+        let is_aspect_repair = if (w, h, scale_q) == self.last_sent_viewport {
+            let drifted = self.rendered_frame.is_some() && !self.frame_matches_bounds_aspect();
+            let cooled_down = self
+                .last_aspect_repair_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(450));
+            if drifted && cooled_down {
+                self.last_aspect_repair_at = Some(Instant::now());
+                true
+            } else {
+                return;
+            }
+        } else {
+            self.last_aspect_repair_at = None;
+            false
+        };
         let (prev_w, prev_h, _) = self.last_sent_viewport;
-        let is_initial_or_large_jump = prev_w == 0
+        let is_initial_or_large_jump = is_aspect_repair
+            || prev_w == 0
             || prev_h == 0
             || w.abs_diff(prev_w) >= 120
             || h.abs_diff(prev_h) >= 120;
         self.last_sent_viewport = (w, h, scale_q);
+        if bounds_significantly_changed {
+            cx.notify();
+        }
         self.viewport_resize_generation = self.viewport_resize_generation.wrapping_add(1);
         let gen_id = self.viewport_resize_generation;
         let backend = Arc::clone(&self.backend);
@@ -352,6 +385,13 @@ impl CdpViewportSurface {
                     this.last_png_hash = None;
                     this.unchanged_frame_streak = 0;
                     this.refresh_frame(scx);
+                });
+            } else {
+                // Allow a subsequent paint to retry if the backend resize was rejected or failed.
+                let _ = weak.update(app, |this, _| {
+                    if this.viewport_resize_generation == gen_id {
+                        this.last_sent_viewport = (0, 0, 0);
+                    }
                 });
             }
         })

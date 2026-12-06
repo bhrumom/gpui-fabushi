@@ -66,6 +66,8 @@ pub(crate) struct ManagedTab {
     pub(crate) awake: Arc<AtomicBool>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) dropped_frame: Arc<AtomicBool>,
+    pub(crate) last_painted_px: Arc<AtomicU64>,
+    pub(crate) resize_while_hidden: bool,
     /// Linux: whether it's currently visible in a desktop pane, to reopen it so on transport reset.
     #[cfg(target_os = "linux")]
     shown: bool,
@@ -1213,6 +1215,7 @@ impl EngineManager {
         let shared_texture = true;
         let awake = Arc::new(AtomicBool::new(true));
         let dropped_frame = Arc::new(AtomicBool::new(false));
+        let last_painted_px = Arc::new(AtomicU64::new(0));
         let render = TabRenderHandler::new(
             tab_id,
             view_state.clone(),
@@ -1221,6 +1224,7 @@ impl EngineManager {
             Arc::new(AtomicU64::new(0)),
             awake.clone(),
             dropped_frame.clone(),
+            last_painted_px.clone(),
             frames.clone(),
             #[cfg(target_os = "linux")]
             self.events.clone(),
@@ -1503,6 +1507,8 @@ impl EngineManager {
                 render_mode: lifecycle::TabRenderMode::AwakeBackground,
                 awake,
                 dropped_frame,
+                last_painted_px,
+                resize_while_hidden: false,
                 #[cfg(target_os = "linux")]
                 shown: focused,
                 #[cfg(any(windows, target_os = "linux"))]

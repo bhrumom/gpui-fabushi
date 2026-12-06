@@ -4914,10 +4914,13 @@ impl Render for AppShell {
                             wcx,
                         );
                     }
-                    w.set_workspace_visible(want_visible, wcx);
-                    w.set_occluded(browser_occluded, wcx);
-                    w.set_side_panel_occluded(modal_occluded, wcx);
-                    w.set_side_panel_preview_active(want_side_panel_browser, wcx);
+                    w.sync_visibility_state(
+                        want_visible,
+                        browser_occluded,
+                        modal_occluded,
+                        want_side_panel_browser,
+                        wcx,
+                    );
                 });
             }
         }
@@ -5888,6 +5891,9 @@ impl Render for AppShell {
                             == crate::views::app_shell::shell_bot_fusion::SidePanelWidthDragOutcome::EnteredFullView
                         {
                             this.cancel_floating_profile_card_immediately(cx);
+                            if this.is_side_panel_browser_visible() {
+                                this.notify_browser_surface_view_transition(cx);
+                            }
                             this.sync_unified_side_panel_flags(cx);
                         }
                         changed = true;

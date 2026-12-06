@@ -103,6 +103,50 @@ fn step_render_mode(state: &mut TabRenderMode, event: RenderModeEvent) -> Render
     }
 }
 
+fn expected_view_px(v: &crate::handlers::ViewRectState) -> (u32, u32) {
+    let w = (v.width_pt.max(1.0) * v.scale.max(1.0)).round().max(1.0) as u32;
+    let h = (v.height_pt.max(1.0) * v.scale.max(1.0)).round().max(1.0) as u32;
+    (w, h)
+}
+
+fn last_painted_matches_view(t: &ManagedTab) -> bool {
+    let packed = t.last_painted_px.load(Ordering::Acquire);
+    let pw = (packed >> 32) as u32;
+    let ph = (packed & 0xFFFF_FFFF) as u32;
+    if pw == 0 || ph == 0 {
+        return false;
+    }
+    let v = t.view_state.lock().unwrap();
+    let (ew, eh) = expected_view_px(&v);
+    let tol = (v.scale.max(1.0).ceil() as u32).saturating_mul(2).max(4);
+    pw.abs_diff(ew) <= tol && ph.abs_diff(eh) <= tol
+}
+
+/// Forces Chromium's `CefRenderWidgetHostViewOSR` to allocate a new `viz::LocalSurfaceId` and
+/// dispatch `SynchronizeVisualProperties()` even when `view_state` already equals the target size.
+///
+/// Simply calling `was_resized()` + `invalidate(PET_VIEW)` is a no-op whenever `GetViewRect()`
+/// returns the identical rectangle cached in `CefRenderWidgetHostViewOSR` (for example after a
+/// hidden-tab resize or dropped Viz frame). Briefly nudging `width_pt` by 1pt across two
+/// synchronous `was_resized()` calls breaks the same-rect early return without issuing CDP
+/// emulation calls.
+fn force_cef_relayout_and_repaint(t: &ManagedTab) {
+    let orig_w = {
+        let mut v = t.view_state.lock().unwrap();
+        let orig = v.width_pt;
+        v.width_pt = if orig > 2.0 { orig - 1.0 } else { orig + 1.0 };
+        orig
+    };
+    t.host.was_resized();
+    {
+        let mut v = t.view_state.lock().unwrap();
+        v.width_pt = orig_w;
+    }
+    t.host.notify_screen_info_changed();
+    t.host.was_resized();
+    t.host.invalidate(PaintElementType::default());
+}
+
 /// Applies `effect` to `t` and returns `Some(frozen)` when `ExtensionHost` should be notified
 /// of a frozen-state transition.
 fn apply_render_effect(
@@ -163,8 +207,13 @@ fn apply_render_effect(
             if visible && focused {
                 t.host.set_focus(1);
             }
-            t.host.was_resized();
-            t.host.invalidate(PaintElementType::default());
+            if t.resize_while_hidden || !last_painted_matches_view(t) {
+                t.resize_while_hidden = false;
+                force_cef_relayout_and_repaint(t);
+            } else {
+                t.host.was_resized();
+                t.host.invalidate(PaintElementType::default());
+            }
             unfreeze.then_some(false)
         }
         RenderModeEffect::BecameVisible => {
@@ -173,8 +222,13 @@ fn apply_render_effect(
             if focused {
                 t.host.set_focus(1);
             }
-            t.host.was_resized();
-            t.host.invalidate(PaintElementType::default());
+            if t.resize_while_hidden || !last_painted_matches_view(t) {
+                t.resize_while_hidden = false;
+                force_cef_relayout_and_repaint(t);
+            } else {
+                t.host.was_resized();
+                t.host.invalidate(PaintElementType::default());
+            }
             None
         }
         RenderModeEffect::BecameBackground => {
@@ -475,13 +529,22 @@ impl EngineManager {
             }
             awake = t.render_mode.is_awake();
             if changed {
+                if awake {
+                    t.resize_while_hidden = false;
+                } else {
+                    // Hidden tabs often do not commit a new Viz surface until woken; remember so
+                    // `Wake` forces a fresh `LocalSurfaceId` even when `view_state` already matches.
+                    t.resize_while_hidden = true;
+                }
                 t.host.notify_screen_info_changed();
                 t.host.was_resized();
             } else if awake {
-                // Force a fresh OSR frame even when `view_state` already matched so a host
-                // corrective resize can always recover from a dropped post-resize frame.
-                t.host.was_resized();
-                t.host.invalidate(PaintElementType::default());
+                // Corrective same-rect resize: nudge `width_pt` by 1pt and restore so Chromium
+                // allocates a fresh `LocalSurfaceId` instead of early-returning from `WasResized()`.
+                t.resize_while_hidden = false;
+                force_cef_relayout_and_repaint(t);
+            } else {
+                t.resize_while_hidden = true;
             }
         }
         if changed {
@@ -586,13 +649,19 @@ impl EngineManager {
             t.host.set_focus(i32::from(id == tab_id));
         }
         self.sync_tab_visibility();
-        // If already visible, `sync_tab_visibility` emitted `None`; keep legacy repaint on FocusTab.
+        // If already visible, `sync_tab_visibility` emitted `None`; keep legacy repaint on FocusTab
+        // and force a genuine OSR relayout if the last painted surface does not match `view_state`.
         if was_visible
-            && let Some(t) = self.tabs.get(&tab_id)
+            && let Some(t) = self.tabs.get_mut(&tab_id)
             && t.render_mode == TabRenderMode::Visible
         {
-            t.host.was_resized();
-            t.host.invalidate(PaintElementType::default());
+            if t.resize_while_hidden || !last_painted_matches_view(t) {
+                t.resize_while_hidden = false;
+                force_cef_relayout_and_repaint(t);
+            } else {
+                t.host.was_resized();
+                t.host.invalidate(PaintElementType::default());
+            }
         }
         self.on_tab_focus_extensions(tab_id);
     }

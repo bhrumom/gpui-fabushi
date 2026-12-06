@@ -10259,12 +10259,15 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.hide_browser_native_webview(cx);
-        self.activate_nav_destination(NavDestination::Chats, cx);
         if open_browser_side_panel {
             self.open_unified_side_panel_pane(
                 crate::views::openbot::side_panel::SidePanelPaneKind::Browser,
                 cx,
             );
+        }
+        self.activate_nav_destination(NavDestination::Chats, cx);
+        if open_browser_side_panel {
+            self.notify_browser_surface_view_transition(cx);
         }
         self.sync_side_browser_pane_from_workspace(cx);
         cx.notify();
@@ -10304,8 +10307,9 @@ impl AppShell {
                 w.set_active_input(ActiveBrowserInput::None, None, wcx);
             }
             w.set_shared_local_fabushi(shared_fabushi);
-            w.set_workspace_visible(true, wcx);
-            w.set_occluded(false, wcx);
+            let side_occluded = w.is_side_panel_occluded();
+            w.sync_visibility_state(true, false, side_occluded, false, wcx);
+            w.notify_surface_view_transition(wcx);
             if let Some(ref orch) = self.bot_browser.orchestrator {
                 w.set_orchestrator(Arc::clone(orch));
             }

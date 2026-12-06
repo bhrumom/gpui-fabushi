@@ -3,6 +3,7 @@
 pub mod account_isolation;
 pub mod bot_fusion_runtime;
 pub mod desktop_ipc_host;
+pub mod desktop_platform_im_bridge;
 pub mod fabushi_local_harness;
 pub mod gift_resale_filter;
 pub mod local_coding_runtime;

@@ -367,8 +367,84 @@ impl AppShell {
             .any(|owned| owned == aid)
     }
 
+    /// Refreshes the shared `DesktopCommunityIdentitySnapshot` used by `DesktopPlatformImBridge`
+    /// so every in-process local bot resolves its owner-verified `b:{bot_user_id}` community actor
+    /// (while keeping shared official assistant `OFFICIAL_DEFAULT_BOT_USER_ID` scoped cleanly).
+    pub fn sync_desktop_platform_im_identities(&self, cx: &App) {
+        let Some((human, raw_bots)) = self.build_community_identity_sync_inputs(cx) else {
+            self.bot_browser.platform_im_identities.write().clear();
+            return;
+        };
+        let uid_i64 = human.user_id;
+        let official_id = gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID;
+
+        let mut owned_bots = Vec::new();
+        let mut bot_agent_ids = std::collections::HashMap::new();
+        let mut bot_usernames = std::collections::HashMap::new();
+
+        for bot in raw_bots {
+            // Exclude shared official default assistant unless explicitly owned by this user.
+            if bot.bot_user_id == official_id {
+                let explicitly_owned = self
+                    .miniapps
+                    .fabushi_bots
+                    .iter()
+                    .any(|fb| fb.bot_user_id == official_id && fb.owner_user_id == uid_i64)
+                    || self
+                        .miniapps
+                        .my_bots
+                        .iter()
+                        .any(|mb| mb.bot_user_id == official_id && mb.owner_user_id == uid_i64);
+                if !explicitly_owned {
+                    continue;
+                }
+            }
+            if !bot.username.trim().is_empty() {
+                bot_usernames.insert(bot.username.trim().to_ascii_lowercase(), bot.bot_user_id);
+            }
+            owned_bots.push(bot);
+        }
+
+        for fb in &self.miniapps.fabushi_bots {
+            if owned_bots.iter().any(|b| b.bot_user_id == fb.bot_user_id) {
+                if !fb.agent_id.trim().is_empty() {
+                    bot_agent_ids
+                        .insert(fb.agent_id.trim().to_ascii_lowercase(), fb.bot_user_id);
+                }
+                if !fb.username.trim().is_empty() {
+                    bot_usernames
+                        .insert(fb.username.trim().to_ascii_lowercase(), fb.bot_user_id);
+                }
+            }
+        }
+
+        let mut guard = self.bot_browser.platform_im_identities.write();
+        guard.human = Some(human);
+        guard.owned_bots = owned_bots;
+        guard.bot_agent_ids = bot_agent_ids;
+        guard.bot_usernames = bot_usernames;
+    }
+
+    /// Eagerly synchronizes the logged-in human + owned bots into both local `community.db` and
+    /// remote `/api/v1/community/identities` in the background, even before the user opens the
+    /// Community tab, so bot-initiated `community_*` tool calls work immediately on the first turn.
+    pub fn background_sync_community_identities_for_bots(&self, cx: &App) {
+        self.sync_desktop_platform_im_identities(cx);
+        let snap = self.bot_browser.platform_im_identities.read().clone();
+        let Some(human) = snap.human else {
+            return;
+        };
+        let owned_bots = snap.owned_bots;
+        let facade = self.client.community().clone();
+        let handle = facade.runtime_handle().clone();
+        handle.spawn(async move {
+            let _ = facade.sync_identities(&human, &owned_bots).await;
+        });
+    }
+
     /// Synchronizes the logged-in Human and all owned Bots into the mounted `CommunityWorkspace`.
     pub fn sync_community_identities(&mut self, cx: &mut Context<Self>) {
+        self.sync_desktop_platform_im_identities(cx);
         let Some(cw) = self.community_workspace.clone() else {
             return;
         };

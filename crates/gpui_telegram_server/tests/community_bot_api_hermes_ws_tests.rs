@@ -1301,3 +1301,253 @@ async fn test_bot_api_and_hermes_media_hijack_blocked_and_draft_quote_vote_block
         }
     }
 }
+
+#[tokio::test]
+async fn test_server_bot_chat_user_and_bot_id_attribution_communities_tab_and_rest_atproto_resolution() {
+    let dir = TempDir::new().expect("tempdir");
+    let (state, app) = test_state(&dir, "bot_chat_attr_atproto.db");
+    let (alice_uid, alice_tok) = register_human(&app, "alice_xops").await;
+    let (bob_uid, bob_tok) = register_human(&app, "bob_xops").await;
+    let alice_bearer = format!("Bearer {alice_tok}");
+    let bob_bearer = format!("Bearer {bob_tok}");
+
+    let (alice_bot_id, _alice_bot_tok, alice_bot_actor) =
+        register_bot(&app, &alice_bearer, "x_ops_fabushi_bot", "manual").await;
+
+    // Create a sub-community for tab="communities" discovery verification
+    let (st, _) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/community/communities",
+        Some(&alice_bearer),
+        Some(json!({ "slug": "fabushi_ops", "name": "Fabushi Ops", "allow_bots": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 1. Server bot chat passes BOTH user_id (owner) AND bot_id (owned bot).
+    //    Must attribute the published post to `b:{alice_bot_id}` (ActorKind::Bot), NOT `u:{alice_uid}`!
+    let owner_bot_chat_ctx = state
+        .fabushi_core()
+        .build_tool_context_with_user(
+            "sess_owner_bot_chat",
+            Some(9991),
+            Some(&alice_bot_id.to_string()),
+            Some(&alice_uid.to_string()),
+            1,
+            Some(ToolsetPreset::Full),
+            0,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .with_approval_mode(ApprovalMode::Prompt);
+
+    let r_post = HermesToolExecutor::execute(
+        "community_create_post",
+        json!({
+            "community_slug": "fabushi_ops",
+            "title": "XOpsBotNativePost",
+            "text": "通过我们自己的法布施社区原生发帖成功！"
+        }),
+        &owner_bot_chat_ctx,
+    )
+    .await;
+    assert!(
+        r_post.success,
+        "owner bot chat community_create_post failed: {:?}",
+        r_post.error
+    );
+    let post_val = r_post.structured.unwrap();
+    let post_id = post_val["post"]["post_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        post_val["post"]["author_actor_id"].as_str(),
+        Some(alice_bot_actor.as_str()),
+        "Owned bot chat turn must publish as bot actor, got: {post_val}"
+    );
+    assert_eq!(
+        post_val["post"]["author_kind"].as_str(),
+        Some(ActorKind::Bot.as_str())
+    );
+    let at_uri = post_val["at_uri"]
+        .as_str()
+        .expect("at_uri returned on server post creation")
+        .to_string();
+
+    // 2. Non-owner user_id + Alice's bot_id MUST NOT impersonate Alice's bot; falls back safely to u:{bob_uid}.
+    let non_owner_bot_chat_ctx = state
+        .fabushi_core()
+        .build_tool_context_with_user(
+            "sess_bob_with_alice_bot",
+            Some(9992),
+            Some(&alice_bot_id.to_string()),
+            Some(&bob_uid.to_string()),
+            1,
+            Some(ToolsetPreset::Full),
+            0,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .with_approval_mode(ApprovalMode::Prompt);
+    let r_bob = HermesToolExecutor::execute(
+        "community_create_post",
+        json!({ "body": "Bob fallback post" }),
+        &non_owner_bot_chat_ctx,
+    )
+    .await;
+    assert!(r_bob.success, "Bob safe fallback failed: {:?}", r_bob.error);
+    let bob_post = r_bob.structured.unwrap();
+    assert_eq!(
+        bob_post["post"]["author_actor_id"].as_str(),
+        Some(format!("u:{bob_uid}").as_str()),
+        "Non-owner must safely fall back to own human actor, never impersonate Alice's bot"
+    );
+
+    // 3. Explicit cross-owner act_as_actor_id spoof is strictly rejected (fail-closed).
+    let r_spoof = HermesToolExecutor::execute(
+        "community_create_post",
+        json!({ "body": "Spoof attempt", "act_as_actor_id": alice_bot_actor }),
+        &non_owner_bot_chat_ctx,
+    )
+    .await;
+    assert!(!r_spoof.success, "Cross-owner act_as_actor_id must be rejected");
+    let spoof_err = r_spoof.error.unwrap_or_default();
+    let spoof_lower = spoof_err.to_ascii_lowercase();
+    assert!(
+        spoof_lower.contains("forbidden")
+            || spoof_lower.contains("permission")
+            || spoof_lower.contains("does not own")
+            || spoof_lower.contains("cannot act as"),
+        "Expected authorization error on cross-owner act_as, got: {spoof_err}"
+    );
+
+    // 4. `community_browse_feed` with `tab="communities"` lists sub-communities.
+    let r_comms = HermesToolExecutor::execute(
+        "community_browse_feed",
+        json!({ "tab": "communities", "limit": 20 }),
+        &owner_bot_chat_ctx,
+    )
+    .await;
+    assert!(
+        r_comms.success,
+        "community_browse_feed(tab=communities) failed: {:?}",
+        r_comms.error
+    );
+    let comms_val = r_comms.structured.unwrap();
+    assert_eq!(comms_val["tab"], "communities");
+    assert!(
+        comms_val["communities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["slug"] == "fabushi_ops"),
+        "Expected fabushi_ops in communities list: {comms_val}"
+    );
+
+    // 5. REST `/api/v1/community/*` resolves percent-encoded AT-URI & DID cleanly.
+    let pct_encode = |raw: &str| -> String {
+        let mut out = String::with_capacity(raw.len() * 2);
+        for b in raw.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    };
+    let encoded_uri = pct_encode(&at_uri);
+    let (st, get_v) = req_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/community/posts/{encoded_uri}"),
+        Some(&bob_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "REST get_post by AT-URI failed: {get_v}");
+    assert_eq!(get_v["post"]["post_id"].as_str(), Some(post_id.as_str()));
+
+    let (st, vote_v) = req_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/community/posts/{encoded_uri}/vote"),
+        Some(&bob_bearer),
+        Some(json!({ "direction": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "REST vote_post by AT-URI failed: {vote_v}");
+    assert_eq!(vote_v["target_id"].as_str(), Some(post_id.as_str()));
+
+    let (st, cmt_v) = req_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/community/posts/{encoded_uri}/comments"),
+        Some(&bob_bearer),
+        Some(json!({ "body": "Commenting via AT-URI over REST!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "REST create_comment by AT-URI failed: {cmt_v}");
+    assert_eq!(cmt_v["comment"]["post_id"].as_str(), Some(post_id.as_str()));
+
+    let (st, quote_v) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/community/posts",
+        Some(&bob_bearer),
+        Some(json!({ "format": "quote", "quoted_post_id": at_uri, "body": "Quoting via AT-URI!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "REST quote by AT-URI failed: {quote_v}");
+    assert_eq!(
+        quote_v["post"]["quoted_post_id"].as_str(),
+        Some(post_id.as_str())
+    );
+
+    // Resolve bot DID via REST actor profile + follow + feed actor filter
+    let bot_did = state
+        .db
+        .get_atproto_actor_link_by_actor_id(&alice_bot_actor)
+        .unwrap()
+        .expect("atproto actor link for bot")
+        .did;
+    let encoded_did = pct_encode(&bot_did);
+    let (st, prof_v) = req_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/community/actors/{encoded_did}"),
+        Some(&bob_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "REST get_actor_profile by DID failed: {prof_v}");
+    assert_eq!(prof_v["actor"]["actor_id"].as_str(), Some(alice_bot_actor.as_str()));
+
+    let (st, fol_v) = req_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/community/actors/{encoded_did}/follow"),
+        Some(&bob_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "REST follow_actor by DID failed: {fol_v}");
+    assert_eq!(fol_v["actor_id"].as_str(), Some(alice_bot_actor.as_str()));
+    assert_eq!(fol_v["is_following"], true);
+
+    let (st, feed_v) = req_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/community/feed?actor={encoded_did}&limit=10"),
+        Some(&bob_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "REST get_feed by actor DID failed: {feed_v}");
+    assert!(
+        feed_v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|it| it["post"]["post_id"].as_str() == Some(post_id.as_str())),
+        "Feed filtered by bot DID must include bot's post: {feed_v}"
+    );
+}
+

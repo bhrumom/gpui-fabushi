@@ -204,6 +204,12 @@ pub struct ShellBotBrowserState {
     pub macos_host_ns_view: Option<usize>,
     /// Generation guard for the macOS `NativeBrowserBackendFactory` main-thread listener.
     pub native_wkwebview_factory_generation: u64,
+    /// Live human + owned-bot identity snapshot shared with `DesktopPlatformImBridge` so local
+    /// bots publish to Fabushi Community under their own verified `b:{bot_user_id}` actor.
+    pub platform_im_identities:
+        Arc<parking_lot::RwLock<super::desktop_platform_im_bridge::DesktopCommunityIdentitySnapshot>>,
+    /// Generation guard for the `DesktopPlatformImBridge` -> `AppShell` community event listener.
+    pub platform_im_event_listener_generation: u64,
 }
 
 impl Default for ShellBotBrowserState {
@@ -271,6 +277,10 @@ impl ShellBotBrowserState {
                 super::shell_extension_bridge::ShellExtensionBridgeState::new(),
             macos_host_ns_view: None,
             native_wkwebview_factory_generation: 0,
+            platform_im_identities: Arc::new(parking_lot::RwLock::new(
+                super::desktop_platform_im_bridge::DesktopCommunityIdentitySnapshot::default(),
+            )),
+            platform_im_event_listener_generation: 0,
         }
     }
 
@@ -285,6 +295,9 @@ impl ShellBotBrowserState {
         self.browser_registry = Arc::new(BrowserSessionRegistry::new());
         self.native_wkwebview_factory_generation =
             self.native_wkwebview_factory_generation.wrapping_add(1);
+        self.platform_im_identities.write().clear();
+        self.platform_im_event_listener_generation =
+            self.platform_im_event_listener_generation.wrapping_add(1);
         self.local_fabushi = None;
         *self.shared_local_fabushi.write() = None;
         if let Ok(mut reg) = self.shared_mcp_registry.write() {
@@ -1644,11 +1657,20 @@ impl AppShell {
         }
     }
 
-    /// Attaches an in-process `FabushiBotHost`, immediately wiring the active `BotBrowserOrchestrator`
-    /// and shared desktop `McpRegistry` (Marketplace connectors + MCP tools) if attached.
+    /// Attaches an in-process `FabushiBotHost`, immediately wiring the active `BotBrowserOrchestrator`,
+    /// `DesktopPlatformImBridge` (Fabushi Community + IM tools), and shared desktop `McpRegistry`
+    /// (Marketplace connectors + MCP tools) if attached.
     pub fn attach_local_fabushi_host(&mut self, host: Arc<FabushiBotHost>) {
         host.set_browser_registry(Arc::clone(&self.bot_browser.browser_registry));
         host.set_mcp_registry(Arc::clone(&self.bot_browser.shared_mcp_registry));
+        let im_bridge = Arc::new(
+            super::desktop_platform_im_bridge::DesktopPlatformImBridge::new(
+                Arc::clone(&self.client),
+                Arc::clone(&self.bot_browser.platform_im_identities),
+                None,
+            ),
+        );
+        host.set_platform_im_bridge(im_bridge);
         if let Some(ref orch) = self.bot_browser.orchestrator {
             host.set_bot_browser(Arc::clone(orch));
         }
@@ -1679,18 +1701,22 @@ impl AppShell {
     }
 
     /// Attaches an in-process `FabushiBotHost` and immediately synchronizes it into any
-    /// already-open `BrowserWorkspace` instance plus live Marketplace connectors & MCP tools.
+    /// already-open `BrowserWorkspace` instance plus live Marketplace connectors, MCP tools,
+    /// and the event-wired `DesktopPlatformImBridge` for Fabushi Community.
     pub fn attach_local_fabushi_host_with_cx(
         &mut self,
         host: Arc<FabushiBotHost>,
         cx: &mut Context<Self>,
     ) {
+        self.sync_desktop_platform_im_identities(cx);
         self.attach_local_fabushi_host(Arc::clone(&host));
+        self.attach_desktop_platform_im_bridge_with_events(&host, cx);
         self.ensure_extension_bridge_started(cx);
         self.register_browser_origin_allow_always_persistence_hook(&host, cx);
         self.spawn_watch_runtime_listener(host, cx);
         self.sync_local_fabushi_to_browser_workspace(cx);
         self.sync_marketplace_connections_to_local_fabushi(cx);
+        self.background_sync_community_identities_for_bots(cx);
         let needs_server_sync = {
             let mp = &self.content_hub.read(cx).marketplace;
             !mp.server_synced && !mp.server_sync_loading
@@ -1698,6 +1724,58 @@ impl AppShell {
         if needs_server_sync {
             self.refresh_marketplace_from_server(cx);
         }
+    }
+
+    /// Wires `DesktopPlatformImBridge` with an unbounded UI event channel onto `host` so every
+    /// community post/comment/vote emitted by a local desktop bot immediately refreshes
+    /// `CommunityWorkspace` and unread badges.
+    pub fn attach_desktop_platform_im_bridge_with_events(
+        &mut self,
+        host: &Arc<FabushiBotHost>,
+        cx: &mut Context<Self>,
+    ) {
+        self.bot_browser.platform_im_event_listener_generation = self
+            .bot_browser
+            .platform_im_event_listener_generation
+            .wrapping_add(1);
+        let expected_gen = self.bot_browser.platform_im_event_listener_generation;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<
+            super::desktop_platform_im_bridge::DesktopCommunityBridgeEvent,
+        >();
+        let bridge = Arc::new(
+            super::desktop_platform_im_bridge::DesktopPlatformImBridge::new(
+                Arc::clone(&self.client),
+                Arc::clone(&self.bot_browser.platform_im_identities),
+                Some(tx),
+            ),
+        );
+        host.set_platform_im_bridge(bridge);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            while let Some(ev) = rx.recv().await {
+                let keep_running = weak
+                    .update(app, |shell, cx| {
+                        if shell.bot_browser.platform_im_event_listener_generation != expected_gen {
+                            return false;
+                        }
+                        shell.handle_community_ws_event(
+                            ev.event_kind,
+                            ev.community_id,
+                            ev.post_id,
+                            ev.comment_id,
+                            ev.actor_id,
+                            ev.payload_json,
+                            ev.timestamp_ms,
+                            cx,
+                        );
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Synchronizes `BrowserPreferences` (subagent-only mode, domain allow/block/loopback policy,

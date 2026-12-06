@@ -1014,4 +1014,33 @@ impl CommunityClientFacade {
             Err(api_err) => Err(TelegramError::from(api_err)),
         }
     }
+
+    /// Synchronizes Human and owned Bot actors into the local SQLite store only (no network round-trip),
+    /// ensuring offline fallback and per-bot `*_as` calls resolve `b:{bot_user_id}` cleanly even if the
+    /// user has not opened `CommunityWorkspace` yet in the current session.
+    pub async fn sync_identities_local_only(
+        &self,
+        human: &TelegramHumanSyncInput,
+        owned_bots: &[TelegramBotSyncInput],
+    ) -> Result<CommunityIdentitiesResponse> {
+        let start_epoch = self.inner.session_epoch.load(Ordering::SeqCst);
+        let human_owned = human.clone();
+        let bots_owned = owned_bots.to_vec();
+        let local = Arc::clone(&self.inner.local);
+        let session_epoch = Arc::clone(&self.inner.session_epoch);
+        self.inner
+            .runtime_handle
+            .spawn_blocking(move || {
+                if session_epoch.load(Ordering::SeqCst) != start_epoch {
+                    return Err(TelegramError::Auth(
+                        "Session changed before community local identity sync".to_string(),
+                    ));
+                }
+                local.sync_identities_local(&human_owned, &bots_owned)
+            })
+            .await
+            .map_err(|e| {
+                TelegramError::Internal(format!("Community local identity sync panicked: {e}"))
+            })?
+    }
 }

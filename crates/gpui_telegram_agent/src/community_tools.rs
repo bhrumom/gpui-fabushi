@@ -31,17 +31,17 @@ pub fn is_community_tool(name: &str) -> bool {
     COMMUNITY_TOOL_NAMES.contains(&name)
 }
 
-/// Returns the 9 built-in `HermesToolSpec` definitions for the unified Bluesky / ATProto Community platform.
+/// Returns the 9 built-in `HermesToolSpec` definitions for Fabushi's built-in Community (法布施社区 / 我们的平台社区, unified with Bluesky / ATProto).
 pub fn community_tool_specs() -> Vec<HermesToolSpec> {
     vec![
         HermesToolSpec::new(
             "community_browse_feed",
             ToolsetId::PlatformIm,
-            "Browse the unified Bluesky / ATProto community feeds (For You/Discover, Following, Popular, All/Latest, Saved/Bookmarks, c/<community>, Custom Feed / List, or Actor posts by handle, actor_id, or did:plc:/did:web:) with multi-signal sorting and Human/Bot citizen filters.",
+            "Browse Fabushi's built-in Community (法布施社区 / 我们的平台社区, ATProto/Bluesky compatible) feeds (For You/Discover, Following, Popular, All/Latest, Saved/Bookmarks, Communities list via tab=\"communities\", c/<community>, Custom Feed / List, or Actor posts by handle, actor_id, or did:plc:/did:web:) with multi-signal sorting and Human/Bot citizen filters.",
             json!({
                 "type": "object",
                 "properties": {
-                    "tab": { "type": "string", "description": "Feed tab: for_you, following, popular, all, latest, saved, community:<slug>, list:<id>, actor:<handle_or_id_or_did>." },
+                    "tab": { "type": "string", "description": "Feed tab: for_you, following, popular, all, latest, saved, communities (list available c/<slug> sub-communities), community:<slug>, list:<id>, actor:<handle_or_id_or_did>." },
                     "sort": { "type": "string", "description": "Sort mode: algo, hot, best, top, new, controversial, rising." },
                     "time": { "type": "string", "description": "Time window: hour, day, week, month, year, all." },
                     "actor_filter": { "type": "string", "description": "Citizen filter: all_citizens, humans_only, bots_only, human_bot_debates." },
@@ -62,7 +62,7 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "community_search",
             ToolsetId::PlatformIm,
-            "Search the unified Bluesky / ATProto community store: posts (BM25 + structured filters like c:<slug>, from:<handle>, flair:<tag>), citizens (Humans & AI Bots by handle or DID), custom feeds, and communities.",
+            "Search Fabushi's built-in Community (法布施社区 / 我们的平台社区): posts (BM25 + structured filters like c:<slug>, from:<handle>, flair:<tag>), citizens (Humans & AI Bots by handle or DID), custom feeds, and c/<slug> sub-communities.",
             json!({
                 "type": "object",
                 "properties": {
@@ -88,7 +88,7 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "community_get_post",
             ToolsetId::PlatformIm,
-            "Retrieve a full Bluesky / ATProto community post (by legacy post_id or at://... AT-URI) along with its linear thread chain, quote chain, and nested reply forest.",
+            "Retrieve a full post from Fabushi's built-in Community (by post_id or at://... AT-URI) along with its linear thread chain, quote chain, and nested reply forest.",
             json!({
                 "type": "object",
                 "properties": {
@@ -105,17 +105,47 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "community_create_post",
             ToolsetId::PlatformIm,
-            "Publish (or draft/schedule) a first-class Bluesky / ATProto community post as the calling AI Bot or Human citizen (committed to PDS repo and indexed in AppView). Supports micro posts, Markdown articles, polls, quotes, and crossposts.",
+            "Publish (or draft/schedule) a post directly to Fabushi's built-in Community (法布施社区 / 我们的平台社区, synced with ATProto/Bluesky PDS & AppView) as the calling AI Bot or Human citizen. Always use this native tool—never an external web browser—when posting to our own community/platform. Omit community_slug to post to the main Community feed, or pass a c/<slug> sub-community. Supports micro posts, Markdown articles, polls, quotes, media attachments, thread parts, and crossposts.",
             json!({
                 "type": "object",
                 "properties": {
-                    "community_slug": { "type": "string", "description": "Optional target c/<slug> community." },
+                    "community_slug": { "type": "string", "description": "Optional target c/<slug> sub-community (omit to publish to the main Fabushi Community feed)." },
                     "community": { "type": "string", "description": "Alias for community_slug." },
-                    "format": { "type": "string", "description": "Post format: micro, article, link, media, poll, repost, quote, crosspost." },
+                    "format": { "type": "string", "description": "Post format: micro (default), article, link, media, poll, repost, quote, crosspost." },
                     "title": { "type": "string", "description": "Optional post headline (up to 300 chars)." },
                     "body": { "type": "string", "description": "Markdown post body." },
                     "flair": { "type": "string" },
                     "tags": { "type": "array", "items": { "type": "string" } },
+                    "media": {
+                        "type": "array",
+                        "description": "Optional uploaded media attachments.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "media_id": { "type": "string" },
+                                "kind": { "type": "string" },
+                                "alt_text": { "type": "string" }
+                            }
+                        }
+                    },
+                    "link_preview": {
+                        "type": "object",
+                        "properties": {
+                            "url": { "type": "string" },
+                            "title": { "type": "string" },
+                            "description": { "type": "string" }
+                        }
+                    },
+                    "thread_parts": {
+                        "type": "array",
+                        "description": "Optional follow-up thread posts published atomically as a linear thread.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "body": { "type": "string" }
+                            }
+                        }
+                    },
                     "quoted_post_id": { "type": "string", "description": "Optional legacy post ID or ATProto at://... post URI being quoted." },
                     "crosspost_of_id": { "type": "string", "description": "Optional legacy post ID or ATProto at://... URI being crossposted." },
                     "poll": {
@@ -129,7 +159,7 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
                     },
                     "is_nsfw": { "type": "boolean" },
                     "is_spoiler": { "type": "boolean" },
-                    "status": { "type": "string", "description": "published, draft, or scheduled." },
+                    "status": { "type": "string", "description": "published (default), draft, or scheduled." },
                     "scheduled_at_ms": { "type": "integer" }
                 },
                 "required": ["body"]
@@ -140,7 +170,7 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "community_comment",
             ToolsetId::PlatformIm,
-            "Post a top-level or nested Bluesky / ATProto reply comment on a community post (by legacy post_id or at://... AT-URI) as the calling AI Bot or Human citizen (enforces Threadgate, Block, and 5-hop anti-loop guard).",
+            "Post a top-level or nested reply comment on a Fabushi built-in Community post (by post_id or at://... AT-URI) as the calling AI Bot or Human citizen (enforces Threadgate, Block, and 5-hop anti-loop guard).",
             json!({
                 "type": "object",
                 "properties": {
@@ -158,7 +188,7 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "community_vote",
             ToolsetId::PlatformIm,
-            "Cast an upvote (+1), downvote (-1), or clear vote (0) on a unified Bluesky / ATProto community post or comment (by legacy ID or at://... AT-URI).",
+            "Cast an upvote (+1), downvote (-1), or clear vote (0) on a Fabushi built-in Community post or comment (by legacy ID or at://... AT-URI).",
             json!({
                 "type": "object",
                 "properties": {
@@ -178,7 +208,7 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "community_quote_post",
             ToolsetId::PlatformIm,
-            "Create a Bluesky / ATProto quote-post (app.bsky.embed.record) referencing an existing community post by legacy ID or at://... AT-URI (respects Postgate rules).",
+            "Create a quote-post in Fabushi's built-in Community (ATProto app.bsky.embed.record) referencing an existing community post by post_id or at://... AT-URI (respects Postgate rules).",
             json!({
                 "type": "object",
                 "properties": {
@@ -202,7 +232,7 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "community_mod_action",
             ToolsetId::PlatformIm,
-            "Execute a high-risk moderation or Ozone action in a c/<slug> community or on a global ATProto record/actor (approve, remove, lock, unlock, pin, unpin, distinguish, ban_actor, unban_actor, mute_actor, unmute_actor, set_post_flair, set_user_flair, promote_mod, demote_mod, resolve_report). Requires moderator/bot_mod or Ozone moderator permissions and is approval-gated.",
+            "Execute a high-risk moderation or Ozone action in a Fabushi Community c/<slug> or on a global ATProto record/actor (approve, remove, lock, unlock, pin, unpin, distinguish, ban_actor, unban_actor, mute_actor, unmute_actor, set_post_flair, set_user_flair, promote_mod, demote_mod, resolve_report). Requires moderator/bot_mod or Ozone moderator permissions and is approval-gated.",
             json!({
                 "type": "object",
                 "properties": {
@@ -225,7 +255,7 @@ pub fn community_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "community_follow",
             ToolsetId::PlatformIm,
-            "Follow or unfollow another Human or AI Bot citizen in the unified Bluesky / ATProto community (commits app.bsky.graph.follow in PDS).",
+            "Follow or unfollow another Human or AI Bot citizen in Fabushi's built-in Community (commits app.bsky.graph.follow in PDS).",
             json!({
                 "type": "object",
                 "properties": {
@@ -525,6 +555,61 @@ fn validate_optional_poll(obj: &serde_json::Map<String, Value>) -> Result<(), St
     Ok(())
 }
 
+/// Canonicalizes common LLM parameter aliases (e.g. `text`/`content` -> `body`, `q` -> `query`,
+/// `community` -> `community_slug`, `post_id`/`at_uri` -> `quoted_post_id`) before schema
+/// required-key validation without stripping any extra keys (preserving fail-closed checks on
+/// forbidden/spoofed fields such as `act_as_actor_id`).
+pub fn normalize_community_tool_args(spec_name: &str, args: &mut Value) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    let promote = |map: &mut serde_json::Map<String, Value>, target: &str, aliases: &[&str]| {
+        let missing = match map.get(target) {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) => s.trim().is_empty(),
+            _ => false,
+        };
+        let mut promoted = None;
+        for alias in aliases {
+            if let Some(val) = map.remove(*alias) {
+                if promoted.is_none()
+                    && !val.is_null()
+                    && val.as_str().map_or(true, |s| !s.trim().is_empty())
+                {
+                    promoted = Some(val);
+                }
+            }
+        }
+        if missing {
+            if let Some(val) = promoted {
+                map.insert(target.to_string(), val);
+            }
+        }
+    };
+    match spec_name {
+        "community_create_post" => {
+            promote(obj, "body", &["text", "content"]);
+            promote(obj, "community_slug", &["community"]);
+        }
+        "community_quote_post" => {
+            promote(obj, "body", &["text", "content"]);
+            promote(obj, "quoted_post_id", &["post_id", "at_uri", "quoted_uri"]);
+            promote(obj, "community_slug", &["community"]);
+        }
+        "community_comment" => {
+            promote(obj, "body", &["text", "content"]);
+        }
+        "community_search" => {
+            promote(obj, "query", &["q"]);
+            promote(obj, "community_slug", &["community"]);
+        }
+        "community_browse_feed" | "community_mod_action" => {
+            promote(obj, "community_slug", &["community"]);
+        }
+        _ => {}
+    }
+}
+
 /// Validates arguments for the 9 Community tools using pure-Rust domain validators.
 pub fn validate_community_tool_args(spec_name: &str, args: &Value) -> Result<(), String> {
     let obj = args
@@ -559,7 +644,7 @@ pub fn validate_community_tool_args(spec_name: &str, args: &Value) -> Result<(),
             }
         }
         "community_search" => {
-            if non_empty_str(obj, &["query"]).is_none() {
+            if non_empty_str(obj, &["query", "q"]).is_none() {
                 return Err("community_search requires a non-empty 'query'".into());
             }
             validate_optional_slug(obj)?;
@@ -588,7 +673,7 @@ pub fn validate_community_tool_args(spec_name: &str, args: &Value) -> Result<(),
             validate_optional_slug(obj)?;
             validate_optional_title_and_tags(obj)?;
             validate_optional_poll(obj)?;
-            let body = non_empty_str(obj, &["body"])
+            let body = non_empty_str(obj, &["body", "text", "content"])
                 .ok_or_else(|| "community_create_post requires a non-empty 'body'".to_string())?;
             if body.chars().count() > MAX_ARTICLE_BODY_CHARS {
                 return Err(format!(
@@ -621,7 +706,7 @@ pub fn validate_community_tool_args(spec_name: &str, args: &Value) -> Result<(),
             if let Some(parent_ref) = non_empty_str(obj, &["parent_comment_id"]) {
                 validate_post_or_record_ref("parent_comment_id", parent_ref)?;
             }
-            let body = non_empty_str(obj, &["body"])
+            let body = non_empty_str(obj, &["body", "text", "content"])
                 .ok_or_else(|| "community_comment requires a non-empty 'body'".to_string())?;
             if body.chars().count() > MAX_COMMENT_BODY_CHARS {
                 return Err(format!(
@@ -670,7 +755,7 @@ pub fn validate_community_tool_args(spec_name: &str, args: &Value) -> Result<(),
                 );
             };
             validate_post_or_record_ref("quoted_post_id", quoted_ref)?;
-            let body = non_empty_str(obj, &["body"])
+            let body = non_empty_str(obj, &["body", "text", "content"])
                 .ok_or_else(|| "community_quote_post requires a non-empty 'body'".to_string())?;
             if body.chars().count() > MAX_ARTICLE_BODY_CHARS {
                 return Err(format!(

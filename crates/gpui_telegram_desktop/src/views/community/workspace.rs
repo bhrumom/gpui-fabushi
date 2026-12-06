@@ -536,6 +536,25 @@ impl CommunityWorkspace {
                     if let Some(first) = self.state.bsky_pinned_feeds.first_mut() {
                         first.unread_dot = true;
                     }
+                } else {
+                    let already_in_feed = post_id.is_some_and(|pid| {
+                        self.state
+                            .feed_items
+                            .iter()
+                            .any(|it| it.post.post_id == pid)
+                    });
+                    if !already_in_feed {
+                        self.load_feed(cx);
+                        match self.state.route.clone() {
+                            CommunityRoute::CommunityPage(slug) => {
+                                self.load_community_page(slug, cx);
+                            }
+                            CommunityRoute::ActorProfile(handle) => {
+                                self.load_actor_profile(handle, cx);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             "mention" | "reply" | "comment_created" | "award" | "notification"

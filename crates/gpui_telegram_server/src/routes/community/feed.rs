@@ -19,8 +19,13 @@ use std::sync::Arc;
 pub async fn get_feed(
     auth: ActorAuth,
     State(state): State<Arc<AppState>>,
-    Query(query): Query<FeedQueryParams>,
+    Query(mut query): Query<FeedQueryParams>,
 ) -> Response {
+    if let Some(ref raw_actor) = query.actor {
+        query.actor = Some(crate::routes::community::hermes_bridge::resolve_did_to_actor_id(
+            &state.db, raw_actor,
+        ));
+    }
     let req = query.into_feed_request();
     let now_ms = Utc::now().timestamp_millis();
     match state.db.pool().with_reader(|conn| {

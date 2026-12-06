@@ -389,7 +389,7 @@ fn classify_non_success(resp: &RawCommunityHttpResponse) -> CommunityApiError {
 /// Unicode whitespace NBSP/U+3000/NEL/U+2028, zero-width/BOM U+200B..U+FEFF, and obs-text smuggling),
 /// empty/ASCII-space-only values, and embedded ASCII spaces. Valid actor IDs (`u:123`, `b:456`,
 /// `"  b:42  "`) normalize cleanly to printable non-space ASCII (`0x21..=0x7e`).
-pub(crate) fn validate_and_normalize_actor_id(
+pub fn validate_and_normalize_actor_id(
     raw: &str,
 ) -> std::result::Result<&str, &'static str> {
     if raw.bytes().any(|b| b < 0x20 || b >= 0x7f) {

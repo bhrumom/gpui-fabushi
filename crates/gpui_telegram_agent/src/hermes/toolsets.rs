@@ -3252,7 +3252,22 @@ const PROGRESSIVE_BROWSER_SCENE_TOOLS: &[&str] = &[
     "browser_type",
 ];
 
-const PROGRESSIVE_PLATFORM_IM_SCENE_TOOLS: &[&str] = &["send_message", "get_chat_history"];
+const PROGRESSIVE_PLATFORM_IM_SCENE_TOOLS: &[&str] = &[
+    "send_message",
+    "get_chat_history",
+    "community_create_post",
+    "community_browse_feed",
+];
+
+const PROGRESSIVE_COMMUNITY_SCENE_TOOLS: &[&str] = &[
+    "community_search",
+    "community_get_post",
+    "community_comment",
+    "community_vote",
+    "community_quote_post",
+    "community_follow",
+    "community_mod_action",
+];
 
 const PROGRESSIVE_COMPUTER_USE_SCENE_TOOLS: &[&str] = &[
     "computer_list",
@@ -3295,6 +3310,11 @@ pub fn classify_tool_exposure_tier(spec: &HermesToolSpec) -> ToolExposureTier {
             scene: "browser".to_string(),
         };
     }
+    if PROGRESSIVE_COMMUNITY_SCENE_TOOLS.contains(&spec.name.as_str()) {
+        return ToolExposureTier::DirectScene {
+            scene: "community".to_string(),
+        };
+    }
     if PROGRESSIVE_PLATFORM_IM_SCENE_TOOLS.contains(&spec.name.as_str()) {
         return ToolExposureTier::DirectScene {
             scene: "platform_im".to_string(),
@@ -3306,6 +3326,72 @@ pub fn classify_tool_exposure_tier(spec: &HermesToolSpec) -> ToolExposureTier {
         };
     }
     ToolExposureTier::Deferred
+}
+
+fn prompt_mentions_community(prompt: &str, lower: &str) -> bool {
+    const CN_KEYWORDS: &[&str] = &[
+        "社区",
+        "发帖",
+        "发个帖",
+        "发一条帖",
+        "发动态",
+        "发个动态",
+        "发文章",
+        "发长文",
+        "发文",
+        "回帖",
+        "帖子",
+        "动态",
+        "广场",
+        "评论",
+        "点赞",
+        "转发",
+        "引用",
+        "关注",
+        "我们平台",
+        "我们的平台",
+        "本平台",
+        "发到平台",
+        "法布施社区",
+        "法布施",
+        "发布",
+        "发出去",
+        "发出来",
+        "发一篇",
+        "发一条",
+        "草稿",
+        "投票",
+        "版块",
+        "板块",
+    ];
+    if CN_KEYWORDS.iter().any(|kw| prompt.contains(kw)) {
+        return true;
+    }
+    const EN_KEYWORDS: &[&str] = &[
+        "community",
+        "create_post",
+        "publish",
+        "post ",
+        "post?",
+        "post!",
+        "post.",
+        "a post",
+        "new post",
+        "feed",
+        "comment",
+        "upvote",
+        "downvote",
+        "quote post",
+        "follow",
+        "timeline",
+        "thread",
+        "poll",
+        "bsky",
+        "bluesky",
+        "at://",
+        "c/",
+    ];
+    EN_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
 /// Determines which progressive tool scenes should be promoted to Tier 1 for the current turn.
@@ -3330,8 +3416,19 @@ pub fn active_progressive_scenes(prompt: &str, ctx: &HermesToolContext) -> Vec<&
     if has_active_browser || mentions_browser {
         scenes.push("browser");
     }
-    if ctx.platform_im_bridge.is_some() && ctx.chat_id.is_some() {
-        scenes.push("platform_im");
+    if ctx.platform_im_bridge.is_some() {
+        let has_hydrated_community = ctx
+            .hydrated_tools
+            .read()
+            .ok()
+            .is_some_and(|h| h.iter().any(|t| crate::community_tools::is_community_tool(t)));
+        let mentions_community = prompt_mentions_community(prompt, &lower);
+        if ctx.chat_id.is_some() || has_hydrated_community || mentions_community {
+            scenes.push("platform_im");
+        }
+        if has_hydrated_community || mentions_community {
+            scenes.push("community");
+        }
     }
     if ctx.computer_provider.is_some() {
         let mentions_computer = lower.contains("computer")
@@ -4616,6 +4713,10 @@ async fn execute_platform_im_tool(
             spec_name,
             format!("Platform IM tool '{spec_name}' denied by active ApprovalMode::Deny policy"),
         );
+    }
+
+    if crate::community_tools::is_community_tool(spec_name) {
+        crate::community_tools::normalize_community_tool_args(spec_name, &mut args);
     }
 
     if let Err(reason) = validate_platform_im_args(spec_name, &args) {

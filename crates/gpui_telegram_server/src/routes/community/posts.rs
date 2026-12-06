@@ -321,8 +321,23 @@ pub fn load_post_detail_conn(
 pub async fn create_post(
     auth: ActorAuth,
     State(state): State<Arc<AppState>>,
-    Json(req): Json<CreatePostRequest>,
+    Json(mut req): Json<CreatePostRequest>,
 ) -> Response {
+    if let Some(ref qid) = req.quoted_post_id {
+        req.quoted_post_id = Some(crate::routes::community::hermes_bridge::resolve_at_uri_to_entity_id(
+            &state.db, qid,
+        ));
+    }
+    if let Some(ref rid) = req.reposted_post_id {
+        req.reposted_post_id = Some(crate::routes::community::hermes_bridge::resolve_at_uri_to_entity_id(
+            &state.db, rid,
+        ));
+    }
+    if let Some(ref xid) = req.crosspost_of_id {
+        req.crosspost_of_id = Some(crate::routes::community::hermes_bridge::resolve_at_uri_to_entity_id(
+            &state.db, xid,
+        ));
+    }
     let media_ids = collect_post_media_ids(&req);
     if let Err(resp) = validate_community_media_access_for_auth(&state, &auth, &media_ids) {
         return resp;
@@ -384,9 +399,11 @@ pub async fn create_post(
 pub async fn get_post(
     auth: ActorAuth,
     State(state): State<Arc<AppState>>,
-    Path(post_id): Path<String>,
+    Path(raw_post_id): Path<String>,
     Query(query): Query<CommentsQueryParams>,
 ) -> Response {
+    let post_id =
+        crate::routes::community::hermes_bridge::resolve_at_uri_to_entity_id(&state.db, &raw_post_id);
     let sort = query.sort.unwrap_or(CommentSort::Best);
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     match state.db.pool().with_reader(|conn| {
@@ -529,9 +546,11 @@ pub async fn delete_post(
 pub async fn vote_post(
     auth: ActorAuth,
     State(state): State<Arc<AppState>>,
-    Path(post_id): Path<String>,
+    Path(raw_post_id): Path<String>,
     Json(req): Json<VoteRequest>,
 ) -> Response {
+    let post_id =
+        crate::routes::community::hermes_bridge::resolve_at_uri_to_entity_id(&state.db, &raw_post_id);
     let now_ms = Utc::now().timestamp_millis();
     match state.db.pool().with_transaction(|tx| {
         let comm_id = ensure_post_publicly_interactable_conn(tx, &post_id)?;

@@ -284,6 +284,14 @@ pub async fn apply_mod_action(
 ) -> Response {
     let target_kind = req.target_kind.trim().to_ascii_lowercase();
     req.target_kind = target_kind.clone();
+    req.target_id = if target_kind == "actor" {
+        crate::routes::community::hermes_bridge::resolve_did_to_actor_id(&state.db, &req.target_id)
+    } else {
+        crate::routes::community::hermes_bridge::resolve_at_uri_to_entity_id(
+            &state.db,
+            &req.target_id,
+        )
+    };
     let now_ms = Utc::now().timestamp_millis();
     let res = state.db.pool().with_transaction(|tx| {
         if target_kind == "post" {

@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.4.10",
+    "date": "2026-12-06",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.4.10",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "全面打通桌面端与服务端 Bot 向法布施内置社区直接发帖与互动能力：为桌面端本地 `FabushiBotHost` 接入 `DesktopPlatformImBridge`，完整桥接全部 9 个社区原生工具（发帖、浏览动态/发现版块、搜索、看帖、评论、投票、引用转发、关注与版主操作），彻底修复聊天中的 Bot 因未接入社区桥接而无法向本平台发帖、误跳内置浏览器打开外部站点的问题。",
+            "优化社区工具的渐进式发现与系统提示词：在 Bot 对话中持续直接暴露核心发帖/浏览工具，并在识别到社区/发帖意图时自动展开全部 9 个社区工具，同时兼容 `text`/`content`/`q`/`community` 等常见模型参数别名。",
+            "修复服务端 Bot 对话场景下同时携带用户与 Bot 身份时误归属为人类账号的问题，确保自有 Bot 以独立 `b:{bot_user_id}` 身份发帖且不干扰桌面端当前 UI 切换身份；共享官方助手安全回退至用户账号并明确提示，跨归属 `act_as_actor_id` 伪造严格拦截；补齐登录后台自动身份同步、远程未同步自动重试、社区列表实时刷新与 REST ATProto URI/DID 解析。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fully wired desktop and server bots end-to-end into Fabushi's built-in Community: attached `DesktopPlatformImBridge` to the local in-process `FabushiBotHost` for all 9 native `community_*` tools (publish post, browse feed & sub-communities, search, read post, comment, vote, quote, follow, and moderation), fixing the issue where bots in chat failed to post to Fabushi Community or mistakenly tried opening external websites in the built-in browser.",
+            "Upgraded progressive tool discovery and operational guidance for Fabushi Community: core posting/browsing tools stay directly exposed across multi-turn bot chats while all 9 community tools activate automatically on community intent, with alias normalization for `text`/`content`/`q`/`community`.",
+            "Fixed server bot-chat actor attribution so owner-verified bots publish as their dedicated `b:{bot_user_id}` identity without mutating the desktop UI's active actor; added safe human fallback with clear notice for the shared official assistant, fail-closed cross-owner spoof rejection, background identity sync with one-shot remote retry, live `CommunityWorkspace` refresh on bot-authored posts, and ATProto URI/DID resolution parity across REST endpoints."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.4.9",
     "date": "2026-12-06",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.4.9",

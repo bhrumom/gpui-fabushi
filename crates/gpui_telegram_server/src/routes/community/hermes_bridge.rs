@@ -98,7 +98,10 @@ fn b_arg(args: &Value, keys: &[&str]) -> Option<bool> {
 }
 
 /// Resolves the first-class `CommunityActorDto` for a `PlatformImCaller`:
-/// - `user_id = Some(uid)` -> `"u:{uid}"` (or `"b:{uid}"` if `uid` is a bot user; optional owner-verified `act_as_actor_id`)
+/// - `user_id = Some(uid)` + explicit `act_as_actor_id`: owner-verified target actor (rejects spoofs).
+/// - `user_id = Some(uid)` + `bot_id = Some(bid)` (or `bound_agent_id`): resolves to the owned Bot `"b:{bid}"`
+///   when `bot.owner_user_id == uid`, otherwise safely falls back to the caller's Human `"u:{uid}"`
+///   (e.g. for the shared official default assistant `777_000` or pure human sessions).
 /// - `user_id = None, bot_id = Some(bid)` -> `"b:{bid}"` (auto-synced from `bots_registry`)
 /// - `bound_agent_id = Some(aid)` -> matched bot `"b:{bot_user_id}"`
 pub fn resolve_community_caller_actor(
@@ -130,6 +133,23 @@ pub fn resolve_community_caller_actor(
                 }
             }
             return Ok(target);
+        }
+        // When an authenticated owner chats with one of their own bots (both `user_id` and `bot_id`
+        // or `bound_agent_id` set on the turn), attribute community actions to that owned Bot identity!
+        if let Some(bid) = caller.bot_id.filter(|&b| b > 0) {
+            if let Ok(Some(bot)) = db.get_bot_by_user_id(bid) {
+                if bot.owner_user_id == uid as i64 {
+                    return ensure_bot_actor_synced(db, &bot, now_ms).map_err(|e| e.to_string());
+                }
+            }
+        } else if let Some(ref agent_id) = caller.bound_agent_id {
+            if let Ok(bots) = db.list_bots_by_owner(uid as i64) {
+                if let Some(bot) = bots.into_iter().find(|b| {
+                    b.agent_id == *agent_id || b.username.eq_ignore_ascii_case(agent_id)
+                }) {
+                    return ensure_bot_actor_synced(db, &bot, now_ms).map_err(|e| e.to_string());
+                }
+            }
         }
         let hid = human_actor_id(uid as i64);
         return db
@@ -248,6 +268,13 @@ fn build_post_request_from_tool_args(
             obj.insert("community_slug".to_string(), c);
         }
     }
+    let fallback_text = obj.remove("text");
+    let fallback_content = obj.remove("content");
+    if !obj.contains_key("body") {
+        if let Some(b) = fallback_text.or(fallback_content) {
+            obj.insert("body".to_string(), b);
+        }
+    }
     if force_quote {
         if !obj.contains_key("quoted_post_id") {
             if let Some(pid) = obj
@@ -278,7 +305,7 @@ fn build_post_request_from_tool_args(
     Ok(req)
 }
 
-fn resolve_at_uri_to_entity_id(db: &ServerDatabase, raw: &str) -> String {
+pub(crate) fn resolve_at_uri_to_entity_id(db: &ServerDatabase, raw: &str) -> String {
     if raw.starts_with("at://")
         && let Ok(Some(link)) = db.get_atproto_record_link_by_uri(raw)
     {
@@ -287,7 +314,7 @@ fn resolve_at_uri_to_entity_id(db: &ServerDatabase, raw: &str) -> String {
     raw.to_owned()
 }
 
-fn resolve_did_to_actor_id(db: &ServerDatabase, raw: &str) -> String {
+pub(crate) fn resolve_did_to_actor_id(db: &ServerDatabase, raw: &str) -> String {
     if raw.starts_with("did:")
         && let Ok(Some(link)) = db.get_atproto_actor_link_by_did(raw)
     {
@@ -308,6 +335,23 @@ pub async fn execute_community_im_tool(
 
     match tool_name {
         "community_browse_feed" => {
+            if s_arg(args, &["tab"]).is_some_and(|t| t.eq_ignore_ascii_case("communities")) {
+                let limit = i_arg(args, &["limit"]).unwrap_or(50).clamp(1, 100) as usize;
+                let category = s_arg(args, &["category", "flair"]);
+                let communities = ctx
+                    .db
+                    .pool()
+                    .with_reader(|conn| {
+                        ops::list_communities_conn(conn, Some(&actor.actor_id), category, limit)
+                    })
+                    .map_err(|e| e.to_string())?;
+                return Ok(json!({
+                    "tab": "communities",
+                    "count": communities.len(),
+                    "communities": communities,
+                    "viewer_actor_id": actor.actor_id,
+                }));
+            }
             let actor_filter_target = s_arg(args, &["actor", "actor_did"])
                 .map(|raw| resolve_did_to_actor_id(ctx.db, raw));
             let q = FeedQueryParams {
@@ -482,7 +526,8 @@ pub async fn execute_community_im_tool(
             let raw_post_id = s_arg(args, &["post_id", "at_uri"])
                 .ok_or_else(|| "post_id or at_uri is required".to_string())?;
             let post_id = resolve_at_uri_to_entity_id(ctx.db, raw_post_id);
-            let body = s_arg(args, &["body"]).ok_or_else(|| "body is required".to_string())?;
+            let body = s_arg(args, &["body", "text", "content"])
+                .ok_or_else(|| "body is required".to_string())?;
             let parent_comment_id =
                 s_arg(args, &["parent_comment_id"]).map(|s| resolve_at_uri_to_entity_id(ctx.db, s));
             let is_mod_distinguished = b_arg(args, &["is_mod_distinguished"]).unwrap_or(false);

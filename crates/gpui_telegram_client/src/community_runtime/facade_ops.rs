@@ -1018,4 +1018,267 @@ impl CommunityClientFacade {
         )
         .await
     }
+
+    // -------------------------------------------------------------------------
+    // H. Per-Call Actor-Scoped Facade Helpers (for Bot & Multi-Actor Tools)
+    // -------------------------------------------------------------------------
+
+    fn normalize_explicit_actor<'a>(actor_id: &'a str) -> Result<&'a str> {
+        crate::net::api_community::validate_and_normalize_actor_id(actor_id)
+            .map_err(|msg| gpui_telegram_core::error::TelegramError::Validation(msg.to_string()))
+    }
+
+    pub async fn get_feed_as(
+        &self,
+        actor_id: &str,
+        req: &FeedRequestDto,
+    ) -> Result<FeedResponseDto> {
+        let normalized = Self::normalize_explicit_actor(actor_id)?;
+        let req_remote = req.clone();
+        let req_local = req.clone();
+        self.execute_with_fallback(
+            true,
+            Some(normalized),
+            move |http, tok, act| async move {
+                http.community_get_feed(tok.as_deref(), act.as_deref(), &req_remote)
+                    .await
+            },
+            move |local, act| local.get_feed(act.as_deref(), &req_local),
+        )
+        .await
+    }
+
+    pub async fn search_as(
+        &self,
+        actor_id: &str,
+        req: &CommunitySearchRequestDto,
+    ) -> Result<CommunitySearchResultDto> {
+        let normalized = Self::normalize_explicit_actor(actor_id)?;
+        let req_remote = req.clone();
+        let req_local = req.clone();
+        self.execute_with_fallback(
+            true,
+            Some(normalized),
+            move |http, tok, act| async move {
+                http.community_search(tok.as_deref(), act.as_deref(), &req_remote)
+                    .await
+            },
+            move |local, act| local.search(act.as_deref(), &req_local),
+        )
+        .await
+    }
+
+    pub async fn get_post_as(
+        &self,
+        actor_id: &str,
+        post_id: &str,
+        comment_sort: Option<CommentSort>,
+    ) -> Result<PostDetailResponse> {
+        let normalized = Self::normalize_explicit_actor(actor_id)?;
+        let pid_remote = post_id.to_string();
+        let pid_local = post_id.to_string();
+        self.execute_with_fallback(
+            false,
+            Some(normalized),
+            move |http, tok, act| async move {
+                http.community_get_post(tok.as_deref(), act.as_deref(), &pid_remote, comment_sort)
+                    .await
+            },
+            move |local, act| local.get_post(act.as_deref(), &pid_local, comment_sort),
+        )
+        .await
+    }
+
+    pub async fn create_comment_as(
+        &self,
+        actor_id: &str,
+        post_id: &str,
+        req: &CreateCommentRequest,
+    ) -> Result<CreateCommentResponse> {
+        let normalized = Self::normalize_explicit_actor(actor_id)?;
+        let pid_remote = post_id.to_string();
+        let pid_local = post_id.to_string();
+        let req_remote = req.clone();
+        let req_local = req.clone();
+        self.execute_with_fallback(
+            false,
+            Some(normalized),
+            move |http, tok, act| async move {
+                http.community_create_comment(
+                    tok.as_deref(),
+                    act.as_deref(),
+                    &pid_remote,
+                    &req_remote,
+                )
+                .await
+            },
+            move |local, act| local.create_comment(act.as_deref(), &pid_local, &req_local),
+        )
+        .await
+    }
+
+    pub async fn vote_post_as(
+        &self,
+        actor_id: &str,
+        post_id: &str,
+        req: &VoteRequest,
+    ) -> Result<VoteResponse> {
+        let normalized = Self::normalize_explicit_actor(actor_id)?;
+        let pid_remote = post_id.to_string();
+        let pid_local = post_id.to_string();
+        let req_remote = req.clone();
+        let req_local = req.clone();
+        self.execute_with_fallback(
+            false,
+            Some(normalized),
+            move |http, tok, act| async move {
+                http.community_vote_post(tok.as_deref(), act.as_deref(), &pid_remote, &req_remote)
+                    .await
+            },
+            move |local, act| local.vote_post(act.as_deref(), &pid_local, &req_local),
+        )
+        .await
+    }
+
+    pub async fn vote_comment_as(
+        &self,
+        actor_id: &str,
+        comment_id: &str,
+        req: &VoteRequest,
+    ) -> Result<VoteResponse> {
+        let normalized = Self::normalize_explicit_actor(actor_id)?;
+        let cid_remote = comment_id.to_string();
+        let cid_local = comment_id.to_string();
+        let req_remote = req.clone();
+        let req_local = req.clone();
+        self.execute_with_fallback(
+            false,
+            Some(normalized),
+            move |http, tok, act| async move {
+                http.community_vote_comment(
+                    tok.as_deref(),
+                    act.as_deref(),
+                    &cid_remote,
+                    &req_remote,
+                )
+                .await
+            },
+            move |local, act| local.vote_comment(act.as_deref(), &cid_local, &req_local),
+        )
+        .await
+    }
+
+    pub async fn follow_actor_as(
+        &self,
+        actor_id: &str,
+        target_actor_id: &str,
+    ) -> Result<FollowActionResponse> {
+        let normalized = Self::normalize_explicit_actor(actor_id)?;
+        let target_remote = target_actor_id.to_string();
+        let target_local = target_actor_id.to_string();
+        self.execute_with_fallback(
+            false,
+            Some(normalized),
+            move |http, tok, act| async move {
+                http.community_follow_actor(tok.as_deref(), act.as_deref(), &target_remote)
+                    .await
+            },
+            move |local, act| local.follow_actor(act.as_deref(), &target_local),
+        )
+        .await
+    }
+
+    pub async fn unfollow_actor_as(
+        &self,
+        actor_id: &str,
+        target_actor_id: &str,
+    ) -> Result<FollowActionResponse> {
+        let normalized = Self::normalize_explicit_actor(actor_id)?;
+        let target_remote = target_actor_id.to_string();
+        let target_local = target_actor_id.to_string();
+        self.execute_with_fallback(
+            false,
+            Some(normalized),
+            move |http, tok, act| async move {
+                http.community_unfollow_actor(tok.as_deref(), act.as_deref(), &target_remote)
+                    .await
+            },
+            move |local, act| local.unfollow_actor(act.as_deref(), &target_local),
+        )
+        .await
+    }
+
+    pub async fn execute_mod_action_as(
+        &self,
+        actor_id: &str,
+        slug: &str,
+        req: &ModActionRequest,
+    ) -> Result<ModLogEntryDto> {
+        let normalized = Self::normalize_explicit_actor(actor_id)?;
+        let s_remote = slug.to_string();
+        let s_local = slug.to_string();
+        let req_remote = req.clone();
+        let req_local = req.clone();
+        self.execute_with_fallback(
+            false,
+            Some(normalized),
+            move |http, tok, act| async move {
+                http.community_execute_mod_action(
+                    tok.as_deref(),
+                    act.as_deref(),
+                    &s_remote,
+                    &req_remote,
+                )
+                .await
+            },
+            move |local, act| local.execute_mod_action(act.as_deref(), &s_local, &req_local),
+        )
+        .await
+    }
+
+    pub async fn list_communities_as(
+        &self,
+        actor_id: &str,
+        category: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<ListCommunitiesResponse> {
+        let normalized = Self::normalize_explicit_actor(actor_id)?;
+        let cat_remote = category.map(str::to_string);
+        let cat_local = category.map(str::to_string);
+        self.execute_with_fallback(
+            true,
+            Some(normalized),
+            move |http, tok, act| async move {
+                http.community_list_communities(
+                    tok.as_deref(),
+                    act.as_deref(),
+                    cat_remote.as_deref(),
+                    limit,
+                )
+                .await
+            },
+            move |local, act| local.list_communities(act.as_deref(), cat_local.as_deref(), limit),
+        )
+        .await
+    }
+
+    pub async fn get_actor_profile_as(
+        &self,
+        actor_id: &str,
+        handle_or_id: &str,
+    ) -> Result<ActorProfileResponse> {
+        let normalized = Self::normalize_explicit_actor(actor_id)?;
+        let h_remote = handle_or_id.to_string();
+        let h_local = handle_or_id.to_string();
+        self.execute_with_fallback(
+            false,
+            Some(normalized),
+            move |http, tok, act| async move {
+                http.community_get_actor_profile(tok.as_deref(), act.as_deref(), &h_remote)
+                    .await
+            },
+            move |local, act| local.get_actor_profile(act.as_deref(), &h_local),
+        )
+        .await
+    }
 }

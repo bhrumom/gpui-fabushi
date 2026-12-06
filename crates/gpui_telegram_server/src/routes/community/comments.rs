@@ -113,9 +113,16 @@ pub async fn list_comments(
 pub async fn create_comment(
     auth: ActorAuth,
     State(state): State<Arc<AppState>>,
-    Path(post_id): Path<String>,
-    Json(req): Json<CreateCommentRequest>,
+    Path(raw_post_id): Path<String>,
+    Json(mut req): Json<CreateCommentRequest>,
 ) -> Response {
+    let post_id =
+        crate::routes::community::hermes_bridge::resolve_at_uri_to_entity_id(&state.db, &raw_post_id);
+    if let Some(ref pcid) = req.parent_comment_id {
+        req.parent_comment_id = Some(
+            crate::routes::community::hermes_bridge::resolve_at_uri_to_entity_id(&state.db, pcid),
+        );
+    }
     let media_ids: Vec<&str> = req.media.iter().map(|m| m.media_id.as_str()).collect();
     if let Err(resp) = validate_community_media_access_for_auth(&state, &auth, &media_ids) {
         return resp;
@@ -341,9 +348,13 @@ pub async fn delete_comment(
 pub async fn vote_comment(
     auth: ActorAuth,
     State(state): State<Arc<AppState>>,
-    Path(comment_id): Path<String>,
+    Path(raw_comment_id): Path<String>,
     Json(req): Json<VoteRequest>,
 ) -> Response {
+    let comment_id = crate::routes::community::hermes_bridge::resolve_at_uri_to_entity_id(
+        &state.db,
+        &raw_comment_id,
+    );
     let now_ms = Utc::now().timestamp_millis();
     match state.db.pool().with_transaction(|tx| {
         let (post_id, comm_id) = ensure_comment_publicly_interactable_conn(tx, &comment_id)?;

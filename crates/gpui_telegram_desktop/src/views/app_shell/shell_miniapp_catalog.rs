@@ -348,8 +348,11 @@ impl AppShell {
                 });
                 shell.sync_composer_and_inspector_miniapp_state(cx);
                 shell.sync_fabushi_bots_to_views(cx);
+                shell.sync_desktop_platform_im_identities(cx);
                 if shell.community_workspace.is_some() {
                     shell.sync_community_identities(cx);
+                } else {
+                    shell.background_sync_community_identities_for_bots(cx);
                 }
                 cx.notify();
             });
@@ -396,6 +399,7 @@ impl AppShell {
 
     /// Propagates cached Fabushi Bot geometric visuals and active Stage/Inspector metadata.
     pub fn sync_fabushi_bots_to_views(&mut self, cx: &mut Context<Self>) {
+        self.sync_desktop_platform_im_identities(cx);
         let mut visuals: std::collections::HashMap<u64, (String, u32)> =
             std::collections::HashMap::new();
         let mut grok_visuals: std::collections::HashMap<

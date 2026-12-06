@@ -492,8 +492,12 @@ pub async fn register_bot_identity(
 pub async fn get_actor_profile(
     auth: ActorAuth,
     State(state): State<Arc<AppState>>,
-    Path(handle_or_id): Path<String>,
+    Path(raw_handle_or_id): Path<String>,
 ) -> Response {
+    let handle_or_id = crate::routes::community::hermes_bridge::resolve_did_to_actor_id(
+        &state.db,
+        &raw_handle_or_id,
+    );
     let viewer_id = auth.actor_id.clone();
     let res = state.db.pool().with_reader(|conn| {
         let actor = ops::get_actor_conn(conn, &handle_or_id, Some(&viewer_id))?
@@ -691,8 +695,10 @@ pub async fn patch_actor_profile(
 pub async fn follow_actor(
     auth: ActorAuth,
     State(state): State<Arc<AppState>>,
-    Path(actor_id): Path<String>,
+    Path(raw_actor_id): Path<String>,
 ) -> Response {
+    let actor_id =
+        crate::routes::community::hermes_bridge::resolve_did_to_actor_id(&state.db, &raw_actor_id);
     let now_ms = Utc::now().timestamp_millis();
     let res = state.db.pool().with_transaction(|tx| {
         let target = ops::get_actor_conn(tx, &actor_id, None)?
@@ -728,8 +734,10 @@ pub async fn follow_actor(
 pub async fn unfollow_actor(
     auth: ActorAuth,
     State(state): State<Arc<AppState>>,
-    Path(actor_id): Path<String>,
+    Path(raw_actor_id): Path<String>,
 ) -> Response {
+    let actor_id =
+        crate::routes::community::hermes_bridge::resolve_did_to_actor_id(&state.db, &raw_actor_id);
     let res = state.db.pool().with_transaction(|tx| {
         let target = ops::get_actor_conn(tx, &actor_id, None)?
             .ok_or_else(|| TelegramError::NotFound(format!("Actor '{actor_id}' not found")))?;

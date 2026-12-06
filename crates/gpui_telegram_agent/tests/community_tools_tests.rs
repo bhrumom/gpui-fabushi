@@ -342,4 +342,149 @@ fn test_hermes_tools_utf8_cjk_emoji_no_panic_and_input_hardening() {
         })
     )
     .is_ok());
+
+    // Alias parity: `text` / `content` for body, `q` for query, `tab="communities"` for browse.
+    assert!(validate_community_tool_args(
+        "community_create_post",
+        &json!({ "text": "使用 text 别名在法布施社区发帖" })
+    )
+    .is_ok());
+    assert!(validate_community_tool_args(
+        "community_create_post",
+        &json!({ "content": "使用 content 别名发帖" })
+    )
+    .is_ok());
+    assert!(validate_community_tool_args(
+        "community_comment",
+        &json!({ "post_id": "p_1", "text": "评论内容" })
+    )
+    .is_ok());
+    assert!(validate_community_tool_args(
+        "community_search",
+        &json!({ "q": "法布施", "tab": "communities" })
+    )
+    .is_ok());
+    assert!(validate_community_tool_args(
+        "community_browse_feed",
+        &json!({ "tab": "communities", "limit": 20 })
+    )
+    .is_ok());
 }
+
+#[test]
+fn test_progressive_community_scene_activation_multiturn_retention_and_prompt_doctrine() {
+    use fabushi_harness::ToolExposureTier;
+    use gpui_telegram_agent::hermes::context::{PromptBuildInput, PromptBuilder};
+    use gpui_telegram_agent::hermes::toolsets::{
+        active_progressive_scenes, build_progressive_tool_catalog, classify_tool_exposure_tier,
+        hydrate_tool, snapshot_hydrated_tools,
+    };
+
+    // 1. Exposure tier classification: core posting & browsing live in `platform_im` (always
+    //    available during bot chat turns), while the remaining 7 live in `community`.
+    for core_comm in ["community_create_post", "community_browse_feed"] {
+        let spec = find_tool_spec(core_comm).expect("spec");
+        assert_eq!(
+            classify_tool_exposure_tier(&spec),
+            ToolExposureTier::DirectScene {
+                scene: "platform_im".to_string()
+            },
+            "{core_comm} must be directly exposed in platform_im scene"
+        );
+    }
+    for extended_comm in [
+        "community_search",
+        "community_get_post",
+        "community_comment",
+        "community_vote",
+        "community_quote_post",
+        "community_follow",
+        "community_mod_action",
+    ] {
+        let spec = find_tool_spec(extended_comm).expect("spec");
+        assert_eq!(
+            classify_tool_exposure_tier(&spec),
+            ToolExposureTier::DirectScene {
+                scene: "community".to_string()
+            },
+            "{extended_comm} must be classified in community scene"
+        );
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let bridge = Arc::new(RecordingBridge::default());
+    let all_specs = all_builtin_tool_specs();
+
+    // 2. Without PlatformImBridge attached, neither scene is activated.
+    let ctx_no_bridge = HermesToolContext::new(dir.path())
+        .with_session("sess_no_bridge", 1)
+        .with_chat_and_bot(Some(101), Some(600001));
+    let scenes_no_bridge = active_progressive_scenes("你可以去发帖子吗", &ctx_no_bridge);
+    assert!(!scenes_no_bridge.contains(&"community"));
+    assert!(!scenes_no_bridge.contains(&"platform_im"));
+
+    // 3. With PlatformImBridge + active bot chat, community prompts expose ALL 9 tools upfront.
+    let ctx_chat = HermesToolContext::new(dir.path())
+        .with_session("sess_chat", 1)
+        .with_chat_and_bot(Some(101), Some(600001))
+        .with_preset(ToolsetPreset::Full)
+        .with_platform_im_bridge(bridge.clone());
+
+    for prompt in [
+        "你可以去发帖子吗",
+        "是发布到我们的平台上",
+        "帮我在法布施社区发一条动态",
+        "publish a post to our community",
+        "check feed in c/rust",
+    ] {
+        let scenes = active_progressive_scenes(prompt, &ctx_chat);
+        assert!(
+            scenes.contains(&"platform_im") && scenes.contains(&"community"),
+            "Prompt '{prompt}' must activate both platform_im and community scenes, got {scenes:?}"
+        );
+        let catalog = build_progressive_tool_catalog(&all_specs, &ctx_chat);
+        let payload = catalog.build_prompt_payload(&scenes, &snapshot_hydrated_tools(&ctx_chat));
+        let names: Vec<&str> = payload.direct_schemas.iter().map(|s| s.name.as_str()).collect();
+        for &tool_name in COMMUNITY_TOOL_NAMES {
+            assert!(
+                names.contains(&tool_name),
+                "All 9 community tools must be in Tier-1 direct_schemas for '{prompt}'; missing {tool_name}"
+            );
+        }
+    }
+
+    // 4. Multi-turn follow-up without community keywords STILL exposes community_create_post
+    //    and community_browse_feed directly so the bot never falls back to browser automation.
+    let followup_scenes = active_progressive_scenes("内容就写：大家好，欢迎来交流！", &ctx_chat);
+    assert!(followup_scenes.contains(&"platform_im"));
+    let catalog = build_progressive_tool_catalog(&all_specs, &ctx_chat);
+    let payload = catalog.build_prompt_payload(&followup_scenes, &snapshot_hydrated_tools(&ctx_chat));
+    let followup_names: Vec<&str> = payload.direct_schemas.iter().map(|s| s.name.as_str()).collect();
+    assert!(followup_names.contains(&"community_create_post"));
+    assert!(followup_names.contains(&"community_browse_feed"));
+
+    // 5. Hydrating any community tool keeps the full `community` scene active across follow-ups.
+    hydrate_tool(&ctx_chat, "community_comment");
+    let hydrated_scenes = active_progressive_scenes("好的继续", &ctx_chat);
+    assert!(hydrated_scenes.contains(&"community"));
+
+    // 6. Autonomous/cron context (chat_id = None): community intent still activates both scenes,
+    //    while unrelated prompts keep both scenes inactive.
+    let ctx_cron = HermesToolContext::new(dir.path())
+        .with_session("sess_cron", 1)
+        .with_platform_im_bridge(bridge);
+    let cron_comm = active_progressive_scenes("帮我发一篇帖子到社区", &ctx_cron);
+    assert!(cron_comm.contains(&"platform_im") && cron_comm.contains(&"community"));
+    let cron_other = active_progressive_scenes("check local disk usage", &ctx_cron);
+    assert!(!cron_other.contains(&"platform_im") && !cron_other.contains(&"community"));
+
+    // 7. Tier-1 Operational Doctrine explicitly directs bots to Fabushi Built-in Community tools.
+    let assembled = PromptBuilder::new().build(PromptBuildInput::default());
+    assert!(
+        assembled.tier1_stable.content.contains("Fabushi Built-in Community")
+            && assembled.tier1_stable.content.contains("community_create_post")
+            && assembled.tier1_stable.content.contains("NEVER open X/Twitter"),
+        "Tier-1 system prompt must include Fabushi Built-in Community guidance"
+    );
+}
+

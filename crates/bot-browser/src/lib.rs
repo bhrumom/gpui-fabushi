@@ -50,10 +50,12 @@ pub use design_mode::{
 pub use e2ee_sync::*;
 pub use script_app::{
     AutomationScriptApp, BrowserActionTrace, BrowserControlGate, BrowserControlMode,
-    BrowserControlWaiterGuard, CredentialVaultSecretResolver, DeterministicScriptRunner,
-    InMemoryVaultSecretResolver, RecordedActionKind, RecordedBrowserAction,
-    SCRIPT_APP_SCHEMA_VERSION, ScriptAppMetadata, ScriptCompiler, ScriptParameter,
-    ScriptReplayReport, ScriptStep, TraceParameterBinding, VaultSecretResolver,
+    BrowserControlWaiterGuard, CredentialVaultSecretResolver, DEFAULT_WAIT_FOR_URL_TIMEOUT_MS,
+    DeterministicScriptRunner, InMemoryVaultSecretResolver, MAX_SCRIPT_WAIT_MS,
+    RecordedActionKind, RecordedBrowserAction, SCRIPT_APP_SCHEMA_VERSION, ScriptAppMetadata,
+    ScriptCheckpointPause, ScriptCompiler, ScriptParameter, ScriptReplayReport, ScriptRunOptions,
+    ScriptRunReport, ScriptStep, ScriptStepStatus, ScriptStepTrace, TraceParameterBinding,
+    VaultSecretResolver, WorkflowBrowserScriptOutcome, WorkflowBrowserScriptStatus,
     scan_json_value_for_secret_leaks, scan_text_for_secret_leaks,
     validate_script_app_safe_for_publish,
 };

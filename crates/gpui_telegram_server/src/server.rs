@@ -27,6 +27,7 @@ use uuid::Uuid;
 struct AppShutdownGuard {
     gateway_hub: std::sync::Weak<GatewayHub>,
     bot_event_hub: std::sync::Weak<crate::ws::bot_event_hub::BotEventHub>,
+    workflow_service: std::sync::Weak<fabushi_harness::FabushiWorkflowService>,
     atproto_relay: atproto_relay::RelayService,
 }
 
@@ -37,6 +38,13 @@ impl Drop for AppShutdownGuard {
         }
         if let Some(bot_hub) = self.bot_event_hub.upgrade() {
             bot_hub.shutdown_all();
+        }
+        if let Some(wf) = self.workflow_service.upgrade() {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    wf.shutdown().await;
+                });
+            }
         }
         self.atproto_relay.shutdown();
     }
@@ -1031,6 +1039,15 @@ impl AppState {
             &db,
             Arc::clone(&fabushi_bots),
         )?);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            if let Err(err) = harness.start_workflow_scheduler() {
+                tracing::warn!(
+                    phase = "workflow_scheduler_startup",
+                    error = %err,
+                    "Failed to start FabushiWorkflowService background scheduler during AppState init"
+                );
+            }
+        }
         let user_hermes_cores = Arc::clone(harness.user_agents());
         let harness_workspace_root = harness.workspace_root().to_path_buf();
 
@@ -1045,6 +1062,7 @@ impl AppState {
         let _shutdown_guard = Arc::new(AppShutdownGuard {
             gateway_hub: Arc::downgrade(&gateway_hub),
             bot_event_hub: Arc::downgrade(&bot_event_hub),
+            workflow_service: Arc::downgrade(harness.workflow_service()),
             atproto_relay: atproto.relay.clone(),
         });
         let metrics = Arc::new(ServerMetrics::default());
@@ -2222,6 +2240,10 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/fabushi/cron/{id}/run",
             post(routes::hermes::hermes_cron_run),
+        )
+        .route(
+            "/api/v1/fabushi/cron/{id}/history",
+            get(routes::hermes::hermes_cron_history),
         )
         .route(
             "/api/v1/fabushi/heartbeat",

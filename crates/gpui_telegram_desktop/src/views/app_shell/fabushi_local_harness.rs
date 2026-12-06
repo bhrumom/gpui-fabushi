@@ -7,8 +7,9 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use bot_browser::orchestrator::BotBrowserOrchestrator;
 use chrono::Utc;
 use fabushi_harness::brand::{
     BRAND_NAME, BRAND_SLUG, BrandConfigPaths, BrandEnvResolver, KeyringServicePolicy,
@@ -16,12 +17,23 @@ use fabushi_harness::brand::{
 };
 use fabushi_harness::security::approval::ApprovalLedger;
 use fabushi_harness::storage::{CrashRecoveryReport, FabushiStateDb, StorageError};
+use fabushi_harness::workflows::{
+    ExecutionSurface, FabushiWorkflowService, VaultWorkflowSecretResolver,
+    WorkflowBootRecoveryReport, WorkflowBrowserBackend, WorkflowEventSink, WorkflowRuntimeEvent,
+    WorkflowServiceError,
+};
+use gpui_telegram_agent::hermes::DynamicBotBrowserWorkflowBackend;
+use parking_lot::RwLock;
 
 use crate::views::app_shell::shell_bot_browser::{user_bot_browser_dir, user_local_fabushi_dir};
 use crate::views::app_shell::shell_coding_host::user_coding_host_dir;
 
 /// Canonical filename of the unified local harness SQLite database under each storage root.
 pub const FABUSHI_STATE_DB_FILE: &str = "fabushi_state.db";
+
+/// Breadcrumb file under `~/.fabushi/` recording Desktop's active persistent storage root so
+/// `fabushi workflow` CLI can automatically discover Desktop's workflow database.
+pub const LAST_DESKTOP_DATA_DIR_BREADCRUMB: &str = "last_desktop_data_dir.txt";
 
 /// Canonical Fabushi portable workflow file extension (preferred on export).
 pub const FABUSHI_WORKFLOW_FILE_EXTENSION: &str = "fabushi-workflow.json";
@@ -36,6 +48,31 @@ pub const FABUSHI_WORKFLOW_EXPORT_FORMAT: &str = "fabushi.workflow";
 pub const LEGACY_WORKFLOW_EXPORT_FORMAT: &str = "openbot.workflow";
 
 static EPHEMERAL_HARNESS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_path_inside_temp_dir(path: &Path) -> bool {
+    let temp_dir = std::env::temp_dir();
+    if path.starts_with(&temp_dir) {
+        return true;
+    }
+    if let (Ok(canon_path), Ok(canon_temp)) =
+        (std::fs::canonicalize(path), std::fs::canonicalize(&temp_dir))
+    {
+        if canon_path.starts_with(&canon_temp) {
+            return true;
+        }
+    }
+    false
+}
+
+fn write_cli_discovery_breadcrumb_at(breadcrumb_path: &Path, storage_root: &Path) {
+    if is_path_inside_temp_dir(storage_root) {
+        return;
+    }
+    if let Some(parent) = breadcrumb_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(breadcrumb_path, storage_root.to_string_lossy().as_bytes());
+}
 
 /// Strips legacy gateway/CLI prefixes and suffixes (e.g. `"Magpie "`, `" (Magpie)"`,
 /// `" (OpenCode CLI)"`) from user-facing provider or subscription labels without altering
@@ -86,14 +123,42 @@ impl Drop for EphemeralHarnessDir {
     }
 }
 
+/// Late-binding [`WorkflowEventSink`] allowing Desktop `AppShell` to attach a UI/chat notification
+/// listener to the single long-lived [`FabushiWorkflowService`] without restarting the scheduler.
+#[derive(Default)]
+struct DynamicDesktopWorkflowEventSink {
+    inner: RwLock<Option<Arc<dyn WorkflowEventSink>>>,
+}
+
+impl DynamicDesktopWorkflowEventSink {
+    fn set(&self, sink: Arc<dyn WorkflowEventSink>) {
+        *self.inner.write() = Some(sink);
+    }
+}
+
+impl WorkflowEventSink for DynamicDesktopWorkflowEventSink {
+    fn on_event(&self, event: WorkflowRuntimeEvent) {
+        let sink = self.inner.read().clone();
+        if let Some(s) = sink {
+            s.on_event(event);
+        }
+    }
+}
+
 /// Single local desktop runtime anchor owned by [`crate::views::shell::AppShell`].
 ///
 /// All local desktop subsystems (`shell_bot_browser`, `shell_bot_fusion`, `shell_orca`,
 /// `shell_coding_host`) coordinate storage roots, brand config/env lookups, durable state,
-/// and approval policy through this handle instead of constructing parallel roots independently.
+/// unified workflow scheduling/execution, and approval policy through this handle instead of
+/// constructing parallel roots independently.
 pub struct FabushiLocalHarness {
     brand_paths: BrandConfigPaths,
     state_db: Arc<FabushiStateDb>,
+    workflow_service: Arc<FabushiWorkflowService>,
+    workflow_browser_backend: Arc<DynamicBotBrowserWorkflowBackend>,
+    workflow_event_sink: Arc<DynamicDesktopWorkflowEventSink>,
+    workflow_scheduler_started: Arc<AtomicBool>,
+    workflows_root: PathBuf,
     approvals: Arc<ApprovalLedger>,
     keyring_policy: KeyringServicePolicy,
     app_root_dir: PathBuf,
@@ -111,8 +176,13 @@ impl std::fmt::Debug for FabushiLocalHarness {
             .field("primary_config_dir", &self.brand_paths.primary_config_dir())
             .field("app_root_dir", &self.app_root_dir)
             .field("storage_root", &self.storage_root)
+            .field("workflows_root", &self.workflows_root)
             .field("account_scope_slug", &self.account_scope_slug)
             .field("state_db_path", &self.state_db.path())
+            .field(
+                "workflow_scheduler_started",
+                &self.workflow_scheduler_started.load(Ordering::Acquire),
+            )
             .field("ephemeral_state_db", &self.ephemeral_state_db)
             .finish()
     }
@@ -202,7 +272,29 @@ impl FabushiLocalHarness {
         } else {
             None
         };
+        let workflows_root = if ephemeral_state_db {
+            db_path
+                .parent()
+                .map(|p| p.join("workflows"))
+                .unwrap_or_else(|| storage_root.join("workflows"))
+        } else {
+            storage_root.join("workflows")
+        };
         let (state_db, _recovery) = FabushiStateDb::open_with_recovery(db_path)?;
+        let state_db = Arc::new(state_db);
+        let workflow_browser_backend = Arc::new(DynamicBotBrowserWorkflowBackend::new_empty());
+        let workflow_event_sink = Arc::new(DynamicDesktopWorkflowEventSink::default());
+        let workflow_service = Arc::new(
+            FabushiWorkflowService::new(Arc::clone(&state_db), workflows_root.clone())
+                .with_default_surface(ExecutionSurface::Desktop)
+                .with_browser_backend(
+                    Arc::clone(&workflow_browser_backend) as Arc<dyn WorkflowBrowserBackend>
+                )
+                .with_secret_resolver(Arc::new(
+                    VaultWorkflowSecretResolver::open_default_os_keyring(),
+                ))
+                .with_event_sink(Arc::clone(&workflow_event_sink) as Arc<dyn WorkflowEventSink>),
+        );
         let keyring_policy = KeyringServicePolicy::for_component(
             "desktop",
             &[
@@ -213,7 +305,12 @@ impl FabushiLocalHarness {
         );
         let harness = Self {
             brand_paths,
-            state_db: Arc::new(state_db),
+            state_db,
+            workflow_service,
+            workflow_browser_backend,
+            workflow_event_sink,
+            workflow_scheduler_started: Arc::new(AtomicBool::new(false)),
+            workflows_root,
             approvals: Arc::new(ApprovalLedger::new()),
             keyring_policy,
             app_root_dir,
@@ -223,7 +320,20 @@ impl FabushiLocalHarness {
             _ephemeral_dir_guard: ephemeral_dir_guard,
         };
         let _ = harness.record_harness_anchor();
+        #[cfg(not(test))]
+        harness.record_cli_discovery_breadcrumb();
         Ok(harness)
+    }
+
+    #[cfg(not(test))]
+    fn record_cli_discovery_breadcrumb(&self) {
+        if self.ephemeral_state_db {
+            return;
+        }
+        if let Some(detected) = BrandConfigPaths::detect() {
+            let breadcrumb = detected.primary_file_for_write(LAST_DESKTOP_DATA_DIR_BREADCRUMB);
+            write_cli_discovery_breadcrumb_at(&breadcrumb, &self.storage_root);
+        }
     }
 
     fn record_harness_anchor(&self) -> Result<(), StorageError> {
@@ -232,6 +342,7 @@ impl FabushiLocalHarness {
             "slug": BRAND_SLUG,
             "primary_config_dir": self.brand_paths.primary_config_dir().to_string_lossy(),
             "storage_root": self.storage_root.to_string_lossy(),
+            "workflows_root": self.workflows_root.to_string_lossy(),
             "account_scope_slug": self.account_scope_slug,
             "ephemeral_state_db": self.ephemeral_state_db,
             "updated_at": Utc::now().to_rfc3339(),
@@ -262,6 +373,69 @@ impl FabushiLocalHarness {
 
     pub fn state_db(&self) -> &Arc<FabushiStateDb> {
         &self.state_db
+    }
+
+    /// Returns the single unified [`FabushiWorkflowService`] shared by Desktop UI, local AI tools,
+    /// and the background reactive scheduler.
+    pub fn workflow_service(&self) -> Arc<FabushiWorkflowService> {
+        Arc::clone(&self.workflow_service)
+    }
+
+    /// Managed internal workflow scripts & workdir root (`<storage_root>/workflows`).
+    pub fn workflows_root(&self) -> &Path {
+        &self.workflows_root
+    }
+
+    /// Late-binds Desktop's shared [`BotBrowserOrchestrator`] (backed by CEF 156 / CDP) into the
+    /// live [`FabushiWorkflowService`] so internal `BrowserScript` workflows drive Fabushi's
+    /// built-in browser with persistent cookies and automatic login/CAPTCHA checkpointing.
+    pub fn attach_browser_orchestrator(&self, orchestrator: Arc<BotBrowserOrchestrator>) {
+        self.workflow_browser_backend.set_orchestrator(orchestrator);
+    }
+
+    /// Installs or replaces the Desktop [`WorkflowEventSink`] receiving scheduled run completions,
+    /// failures, and human-checkpoint takeover alerts.
+    pub fn set_event_sink(&self, sink: Arc<dyn WorkflowEventSink>) {
+        self.workflow_event_sink.set(sink);
+    }
+
+    /// Idempotently starts the background reactive [`fabushi_harness::FabushiScheduler`] when
+    /// already running inside a Tokio runtime context.
+    pub fn start_workflow_scheduler(
+        &self,
+    ) -> Result<Option<WorkflowBootRecoveryReport>, WorkflowServiceError> {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Ok(None);
+        }
+        if self
+            .workflow_scheduler_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        match self.workflow_service.start_scheduler_background() {
+            Ok(report) => Ok(Some(report)),
+            Err(err) => {
+                self.workflow_scheduler_started
+                    .store(false, Ordering::Release);
+                Err(err)
+            }
+        }
+    }
+
+    /// Idempotently starts the background reactive scheduler on an explicit Tokio runtime handle
+    /// (safe to call from GPUI's main OS thread).
+    pub fn start_workflow_scheduler_on(
+        &self,
+        handle: &tokio::runtime::Handle,
+    ) -> Result<Option<WorkflowBootRecoveryReport>, WorkflowServiceError> {
+        let _guard = handle.enter();
+        self.start_workflow_scheduler()
+    }
+
+    pub fn is_workflow_scheduler_started(&self) -> bool {
+        self.workflow_scheduler_started.load(Ordering::Acquire)
     }
 
     pub fn startup_recovery(&self) -> &CrashRecoveryReport {
@@ -375,8 +549,133 @@ impl FabushiLocalHarness {
         self.state_db.kv_get(&key).ok().flatten()
     }
 
+    /// Returns `true` if a live [`WorkflowEventSink`] has already been bound to this harness.
+    pub fn has_event_sink(&self) -> bool {
+        self.workflow_event_sink.inner.read().is_some()
+    }
+
     /// Revokes all single-use and session-scoped approvals associated with `session_id`.
     pub fn revoke_session_approvals(&self, session_id: &str) {
         self.approvals.revoke_session(session_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabushi_harness::scheduler::{MisfirePolicy, ScheduleSpec};
+    use fabushi_harness::workflows::{
+        FABUSHI_INTERNAL_RUNTIME, QuickScriptWorkflowRequest, WorkflowRunStatus,
+    };
+
+    #[tokio::test]
+    async fn fabushi_local_harness_boots_workflow_service_and_runs_zero_token_script_dry_and_live()
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let harness = FabushiLocalHarness::open_ephemeral(tmp.path(), tmp.path(), None)
+            .expect("open ephemeral FabushiLocalHarness");
+        let svc = harness.workflow_service();
+
+        let monthly = ScheduleSpec::Cron {
+            expression: "0 9 1 * *".to_string(),
+            timezone: Some("Asia/Shanghai".to_string()),
+        };
+        let previews = svc
+            .preview_schedule(&monthly, 2)
+            .expect("monthly Asia/Shanghai preview");
+        assert_eq!(previews.len(), 2);
+        assert!(
+            previews[0].rfc3339.contains("T09:00:00+08:00"),
+            "expected 09:00 +08:00 monthly fire, got {:?}",
+            previews[0]
+        );
+
+        let rec = svc
+            .create_quick_script_workflow(QuickScriptWorkflowRequest {
+                workflow_id: Some("desktop_tax_check".to_string()),
+                name: "Monthly Tax Script".to_string(),
+                description: "Desktop local pure-script workflow".to_string(),
+                owner_bot_id: None,
+                owner_user_id: None,
+                interpreter: Some("sh".to_string()),
+                inline_script: Some("echo desktop_wf:$FABUSHI_WORKFLOW_DRY_RUN".to_string()),
+                program: None,
+                args: Vec::new(),
+                cwd: None,
+                env: Default::default(),
+                timeout_secs: Some(30),
+                schedule: Some(monthly),
+                misfire_policy: MisfirePolicy::RunOnceOnWake {
+                    misfire_grace_secs: None,
+                },
+                enabled: true,
+            })
+            .expect("create quick script workflow");
+        assert_eq!(rec.workflow_id, "desktop_tax_check");
+
+        let dry = svc
+            .run_workflow_now("desktop_tax_check", true, serde_json::Value::Null)
+            .await
+            .expect("dry-run must execute");
+        assert_eq!(dry.status, WorkflowRunStatus::Completed);
+        assert_eq!(dry.runtime, FABUSHI_INTERNAL_RUNTIME);
+        assert_eq!(dry.llm_tokens_used, 0);
+        assert!(dry.dry_run);
+        assert!(
+            dry.traces
+                .iter()
+                .any(|t| t.stdout_preview.as_deref().unwrap_or("").contains("desktop_wf:1")),
+            "dry-run trace must capture real stdout, got {:?}",
+            dry.traces
+        );
+
+        let live = svc
+            .run_workflow_now("desktop_tax_check", false, serde_json::Value::Null)
+            .await
+            .expect("live run must execute");
+        assert_eq!(live.status, WorkflowRunStatus::Completed);
+        assert_eq!(live.llm_tokens_used, 0);
+        assert!(!live.dry_run);
+        assert!(
+            live.traces
+                .iter()
+                .any(|t| t.stdout_preview.as_deref().unwrap_or("").contains("desktop_wf:0")),
+            "live trace must capture real stdout, got {:?}",
+            live.traces
+        );
+
+        // Background scheduler starts idempotently inside Tokio context without panicking.
+        let started = harness
+            .start_workflow_scheduler()
+            .expect("start_workflow_scheduler");
+        assert!(started.is_some());
+        assert!(harness.is_workflow_scheduler_started());
+        let second = harness
+            .start_workflow_scheduler()
+            .expect("idempotent second call");
+        assert!(second.is_none());
+        svc.shutdown().await;
+    }
+
+    #[test]
+    fn cli_discovery_breadcrumb_skips_temp_dirs_and_writes_persistent_root() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let breadcrumb = tmp
+            .path()
+            .join("fabushi_home")
+            .join(LAST_DESKTOP_DATA_DIR_BREADCRUMB);
+
+        assert!(is_path_inside_temp_dir(tmp.path()));
+        write_cli_discovery_breadcrumb_at(&breadcrumb, tmp.path());
+        assert!(
+            !breadcrumb.exists(),
+            "temp dir storage_root must never be written as CLI discovery breadcrumb"
+        );
+
+        let persistent = Path::new("/fabushi-persistent-home/accounts/u42");
+        assert!(!is_path_inside_temp_dir(persistent));
+        write_cli_discovery_breadcrumb_at(&breadcrumb, persistent);
+        let recorded = std::fs::read_to_string(&breadcrumb).expect("read breadcrumb");
+        assert_eq!(recorded.as_str(), persistent.to_string_lossy().as_ref());
     }
 }

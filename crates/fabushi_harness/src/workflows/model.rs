@@ -7,6 +7,57 @@ use bot_browser::script_app::AutomationScriptApp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::workflows::browser_bridge::ExecutionSurface;
+
+/// Canonical runtime identifier emitted on every [`WorkflowRunReport`] produced by Fabushi.
+pub const FABUSHI_INTERNAL_RUNTIME: &str = "fabushi_internal";
+
+/// Execution mode governing whether a workflow is strictly zero-token or permits AI nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowExecutionMode {
+    ZeroTokenScript,
+    #[default]
+    ZeroTokenWorkflow,
+    HybridWorkflow,
+    AiPrompt,
+}
+
+impl WorkflowExecutionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ZeroTokenScript => "zero_token_script",
+            Self::ZeroTokenWorkflow => "zero_token_workflow",
+            Self::HybridWorkflow => "hybrid_workflow",
+            Self::AiPrompt => "ai_prompt",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "zero_token_script" | "script" | "pure_script" => Some(Self::ZeroTokenScript),
+            "zero_token_workflow" | "workflow" | "pure_workflow" => Some(Self::ZeroTokenWorkflow),
+            "hybrid_workflow" | "hybrid" => Some(Self::HybridWorkflow),
+            "ai_prompt" | "prompt" | "ai" => Some(Self::AiPrompt),
+            _ => None,
+        }
+    }
+
+    pub fn is_strictly_zero_token(self) -> bool {
+        matches!(self, Self::ZeroTokenScript | Self::ZeroTokenWorkflow)
+    }
+}
+
+/// Per-node error handling policy when all retry attempts fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeErrorPolicy {
+    #[default]
+    Fail,
+    Continue,
+    PauseForHuman,
+}
+
 /// Top-level durable workflow definition (Plan B: minimal macro-topology + deterministic blocks).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DurableWorkflow {
@@ -35,6 +86,38 @@ pub struct FlowNode {
     /// Optional zero-token guard predicate; when `false`, the node is cleanly `Skipped`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<PredicateExpr>,
+    /// Optional explicit upstream node IDs validated acyclic by `workflows::validator`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    /// Maximum automatic retries after an initial node execution failure (`0` = no retries).
+    #[serde(default)]
+    pub retry_max: u32,
+    /// Delay in milliseconds between retry attempts.
+    #[serde(default)]
+    pub retry_backoff_ms: u64,
+    /// Optional per-node execution wall-clock timeout in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Action taken when this node fails after exhausting retries.
+    #[serde(default)]
+    pub on_error: NodeErrorPolicy,
+}
+
+impl FlowNode {
+    /// Creates a new [`FlowNode`] with default reliability settings (`Fail`, 0 retries).
+    pub fn new(id: impl Into<String>, title: impl Into<String>, kind: FlowNodeKind) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            kind,
+            when: None,
+            depends_on: Vec::new(),
+            retry_max: 0,
+            retry_backoff_ms: 0,
+            timeout_ms: None,
+            on_error: NodeErrorPolicy::Fail,
+        }
+    }
 }
 
 /// The 4 core primitives replacing n8n's sprawling node catalog.
@@ -45,7 +128,7 @@ pub enum FlowNodeKind {
     Trigger {
         source: String,
     },
-    /// Zero-token deterministic execution block (sequential micro-ops with KV, HTTP, MCP, Browser).
+    /// Zero-token deterministic execution block (sequential micro-ops with KV, HTTP, MCP, Browser, Script).
     Run {
         ops: Vec<RunOp>,
         #[serde(default = "default_max_loop_items")]
@@ -72,6 +155,15 @@ fn default_max_loop_items() -> usize {
 impl FlowNodeKind {
     pub fn is_zero_token(&self) -> bool {
         !matches!(self, Self::AiStep { .. })
+    }
+
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Trigger { .. } => "trigger",
+            Self::Run { .. } => "run",
+            Self::AiStep { .. } => "ai_step",
+            Self::Approval { .. } => "approval",
+        }
     }
 }
 
@@ -144,18 +236,27 @@ pub enum RunOp {
         #[serde(default)]
         has_http_fallback: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_namespace: Option<String>,
+        #[serde(default = "default_true")]
+        auto_checkpoint_on_protected_page: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         output_key: Option<String>,
     },
     /// Durable sleep: checkpoints state and yields `Paused` with `resume_after_ms`.
     Sleep {
         duration_ms: u64,
     },
-    /// Direct zero-token execution of a local Python / Shell / binary script inside
-    /// `fabushi_harness::security::sandbox::SupervisedChild` (0 LLM tokens).
+    /// Direct zero-token execution of a local or managed-inline Python / Shell / Node script
+    /// inside `fabushi_harness::security::sandbox::SupervisedChild` (0 LLM tokens).
     ShellScript {
+        #[serde(default)]
         program: String,
         #[serde(default)]
         args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interpreter: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline_script: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
         #[serde(default)]
@@ -226,7 +327,7 @@ fn default_max_heal_attempts() -> u32 {
 }
 
 /// Structured takeover request emitted when a browser automation hits a `HumanCheckpoint`
-/// (login, payment, or CAPTCHA) so mobile/Telegram clients can take over interactively.
+/// (login, payment, or CAPTCHA) so Desktop or Mobile/Telegram clients can take over interactively.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TakeoverRequest {
     pub run_id: String,
@@ -234,6 +335,12 @@ pub struct TakeoverRequest {
     pub reason: String,
     pub page_url: Option<String>,
     pub remote_stream_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_index: Option<usize>,
 }
 
 /// Gated patch proposal produced by `AiSelfHealDriver` when a zero-token node fails.
@@ -260,6 +367,138 @@ pub enum WorkflowRunStatus {
     PausedForEvent,
     Completed,
     Failed,
+    InterruptedRecovered,
+    Cancelled,
+}
+
+impl WorkflowRunStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::PausedForApproval => "paused_for_approval",
+            Self::PausedForTakeover => "paused_for_takeover",
+            Self::PausedForSleep => "paused_for_sleep",
+            Self::PausedForEvent => "paused_for_event",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::InterruptedRecovered => "interrupted_recovered",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn is_paused(self) -> bool {
+        matches!(
+            self,
+            Self::PausedForApproval
+                | Self::PausedForTakeover
+                | Self::PausedForSleep
+                | Self::PausedForEvent
+        )
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "running" => Self::Running,
+            "paused_for_approval" => Self::PausedForApproval,
+            "paused_for_takeover" => Self::PausedForTakeover,
+            "paused_for_sleep" => Self::PausedForSleep,
+            "paused_for_event" => Self::PausedForEvent,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            "interrupted_recovered" => Self::InterruptedRecovered,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Failed,
+        }
+    }
+}
+
+/// Options controlling a single [`crate::workflows::DurableWorkflowEngine`] run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowRunOptions {
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default = "default_trigger_source")]
+    pub trigger_source: String,
+    #[serde(default)]
+    pub inputs: Value,
+    #[serde(default)]
+    pub surface: ExecutionSurface,
+    /// When `true`, guarantees `llm_tokens_used == 0` by refusing any `AiStep` or AI self-heal call.
+    #[serde(default)]
+    pub strict_zero_token: bool,
+}
+
+impl Default for WorkflowRunOptions {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            trigger_source: default_trigger_source(),
+            inputs: Value::Null,
+            surface: ExecutionSurface::Desktop,
+            strict_zero_token: false,
+        }
+    }
+}
+
+fn default_trigger_source() -> String {
+    "manual".to_string()
+}
+
+fn default_runtime_name() -> String {
+    FABUSHI_INTERNAL_RUNTIME.to_string()
+}
+
+/// Decision supplied when resuming a paused workflow run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ResumeDecision {
+    Approve {
+        #[serde(default)]
+        payload: Value,
+    },
+    Reject {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    TakeoverCompleted {
+        #[serde(default)]
+        payload: Value,
+        /// Optional browser step index to continue from inside the paused node.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_step_index: Option<usize>,
+    },
+    EventReceived {
+        #[serde(default)]
+        payload: Value,
+    },
+    SleepElapsed,
+}
+
+/// Detailed per-node execution audit trace stored in [`WorkflowRunState`] and [`WorkflowRunReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeExecutionTrace {
+    pub node_id: String,
+    pub node_kind: String,
+    pub status: String,
+    pub started_at_ms: i64,
+    pub finished_at_ms: i64,
+    pub duration_ms: u64,
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub llm_tokens_used: u64,
 }
 
 /// Persisted checkpoint record for crash-safe & pause/resume durable execution.
@@ -269,9 +508,19 @@ pub struct WorkflowRunState {
     pub workflow_id: String,
     pub status: WorkflowRunStatus,
     pub trigger_payload: Value,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default = "default_trigger_source")]
+    pub trigger_source: String,
+    #[serde(default)]
+    pub strict_zero_token: bool,
     pub next_node_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_browser_step_index: Option<usize>,
     pub step_outputs: BTreeMap<String, Value>,
     pub skipped_nodes: Vec<String>,
+    #[serde(default)]
+    pub traces: Vec<NodeExecutionTrace>,
     pub llm_tokens_used: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_takeover: Option<TakeoverRequest>,
@@ -285,6 +534,10 @@ pub struct WorkflowRunState {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_heal_proposal: Option<SelfHealPatchProposal>,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<i64>,
     pub updated_at_ms: i64,
 }
 
@@ -293,16 +546,30 @@ pub struct WorkflowRunState {
 pub struct WorkflowRunReport {
     pub run_id: String,
     pub workflow_id: String,
+    #[serde(default = "default_runtime_name")]
+    pub runtime: String,
     pub status: WorkflowRunStatus,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default = "default_trigger_source")]
+    pub trigger_source: String,
     pub llm_tokens_used: u64,
     pub steps_executed: usize,
     pub steps_skipped: usize,
     pub steps_replayed_from_checkpoint: usize,
+    pub started_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<i64>,
+    pub duration_ms: u64,
     pub step_outputs: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub traces: Vec<NodeExecutionTrace>,
     pub pending_takeover: Option<TakeoverRequest>,
     pub pending_approval_reason: Option<String>,
     pub pending_event_key: Option<String>,
     pub resume_after_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at_ms: Option<i64>,
     pub error: Option<String>,
     pub self_heal_proposal: Option<SelfHealPatchProposal>,
 }
@@ -327,21 +594,22 @@ impl DurableWorkflow {
             version: 1,
             description: format!("Zero-token script workflow: {name_str}"),
             nodes: vec![
-                FlowNode {
-                    id: "trigger".to_string(),
-                    title: "Trigger".to_string(),
-                    kind: FlowNodeKind::Trigger {
+                FlowNode::new(
+                    "trigger",
+                    "Trigger",
+                    FlowNodeKind::Trigger {
                         source: source.into(),
                     },
-                    when: None,
-                },
-                FlowNode {
-                    id: "run_script".to_string(),
-                    title: name_str,
-                    kind: FlowNodeKind::Run {
+                ),
+                FlowNode::new(
+                    "run_script",
+                    name_str,
+                    FlowNodeKind::Run {
                         ops: vec![RunOp::ShellScript {
                             program: program.into(),
                             args,
+                            interpreter: None,
+                            inline_script: None,
                             cwd,
                             env,
                             timeout_secs,
@@ -350,8 +618,104 @@ impl DurableWorkflow {
                         }],
                         max_loop_items: 64,
                     },
-                    when: None,
-                },
+                ),
+            ],
+            self_heal: SelfHealPolicy::default(),
+        }
+    }
+
+    /// Convenience builder creating a 2-node zero-token workflow storing an inline script
+    /// (`sh`, `bash`, `python3`, `node`) materialized inside Fabushi's managed workflow directory.
+    pub fn inline_script(
+        workflow_id: impl Into<String>,
+        name: impl Into<String>,
+        source: impl Into<String>,
+        interpreter: impl Into<String>,
+        inline_script: impl Into<String>,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+        timeout_secs: Option<u64>,
+    ) -> Self {
+        let name_str = name.into();
+        let interp = interpreter.into();
+        Self {
+            workflow_id: workflow_id.into(),
+            name: name_str.clone(),
+            version: 1,
+            description: format!("Zero-token managed inline script workflow: {name_str}"),
+            nodes: vec![
+                FlowNode::new(
+                    "trigger",
+                    "Trigger",
+                    FlowNodeKind::Trigger {
+                        source: source.into(),
+                    },
+                ),
+                FlowNode::new(
+                    "run_script",
+                    name_str,
+                    FlowNodeKind::Run {
+                        ops: vec![RunOp::ShellScript {
+                            program: interp.clone(),
+                            args,
+                            interpreter: Some(interp),
+                            inline_script: Some(inline_script.into()),
+                            cwd: None,
+                            env,
+                            timeout_secs,
+                            allow_workspace_write: true,
+                            output_key: Some("script".to_string()),
+                        }],
+                        max_loop_items: 64,
+                    },
+                ),
+            ],
+            self_heal: SelfHealPolicy::default(),
+        }
+    }
+
+    /// Convenience builder creating a 2-node zero-token browser automation workflow
+    /// (`Trigger -> Run(BrowserScript)`) with persistent session cookies and protected-page checkpointing.
+    pub fn browser_script(
+        workflow_id: impl Into<String>,
+        name: impl Into<String>,
+        source: impl Into<String>,
+        app: AutomationScriptApp,
+        params: BTreeMap<String, String>,
+        session_namespace: Option<String>,
+    ) -> Self {
+        let wf_id = workflow_id.into();
+        let name_str = name.into();
+        let ns = session_namespace.or_else(|| Some(format!("wf:{wf_id}")));
+        Self {
+            workflow_id: wf_id,
+            name: name_str.clone(),
+            version: 1,
+            description: format!("Zero-token browser script workflow: {name_str}"),
+            nodes: vec![
+                FlowNode::new(
+                    "trigger",
+                    "Trigger",
+                    FlowNodeKind::Trigger {
+                        source: source.into(),
+                    },
+                ),
+                FlowNode::new(
+                    "run_browser",
+                    name_str,
+                    FlowNodeKind::Run {
+                        ops: vec![RunOp::BrowserScript {
+                            app,
+                            params,
+                            route: BrowserExecutionTarget::Auto,
+                            has_http_fallback: false,
+                            session_namespace: ns,
+                            auto_checkpoint_on_protected_page: true,
+                            output_key: Some("browser".to_string()),
+                        }],
+                        max_loop_items: 64,
+                    },
+                ),
             ],
             self_heal: SelfHealPolicy::default(),
         }

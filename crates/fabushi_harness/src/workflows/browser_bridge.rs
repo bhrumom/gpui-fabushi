@@ -8,6 +8,7 @@
 //! - Or via zero-browser `HttpDistilled` fallback in mobile background tasks.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use async_trait::async_trait;
 use bot_browser::script_app::AutomationScriptApp;
@@ -98,6 +99,34 @@ pub fn select_browser_route(
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Structured browser script execution request passed to [`WorkflowBrowserBackend::run_script`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrowserRunRequest {
+    pub run_id: String,
+    pub workflow_id: String,
+    pub node_id: String,
+    pub route: ResolvedBrowserRoute,
+    pub app: AutomationScriptApp,
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
+    /// Persistent cookie/storage namespace (defaults to `wf:<workflow_id>` when omitted by caller).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_namespace: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default = "default_true")]
+    pub auto_checkpoint_on_protected_page: bool,
+    /// Optional resume offset when continuing after a [`TakeoverRequest`] pause.
+    #[serde(default)]
+    pub start_step_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_dir: Option<PathBuf>,
+}
+
 /// Outcome returned by [`WorkflowBrowserBackend::run_script`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum BrowserRunOutcome {
@@ -105,6 +134,14 @@ pub enum BrowserRunOutcome {
     Completed {
         route: ResolvedBrowserRoute,
         extracted: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        final_url: Option<String>,
+        #[serde(default)]
+        step_traces: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        screenshot_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_facts: Option<Value>,
     },
     /// Script hit a `HumanCheckpoint` (login, payment, or CAPTCHA) and paused cleanly
     /// for interactive takeover on Desktop or Mobile/Telegram.
@@ -115,12 +152,5 @@ pub enum BrowserRunOutcome {
 /// CEF 156 / CDP, `fabushi_remote_engine`, or a mobile `WKWebView` / Android `WebView` adapter.
 #[async_trait]
 pub trait WorkflowBrowserBackend: Send + Sync {
-    async fn run_script(
-        &self,
-        run_id: &str,
-        node_id: &str,
-        route: ResolvedBrowserRoute,
-        app: &AutomationScriptApp,
-        params: &BTreeMap<String, String>,
-    ) -> Result<BrowserRunOutcome, String>;
+    async fn run_script(&self, req: &BrowserRunRequest) -> Result<BrowserRunOutcome, String>;
 }

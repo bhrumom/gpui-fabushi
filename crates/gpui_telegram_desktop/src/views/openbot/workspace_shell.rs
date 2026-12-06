@@ -4,9 +4,17 @@
 //! for Usage/Credits telemetry, Machine/Storage metrics, and unified Fabushi workspace routing.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::views::app_shell::bot_fusion_runtime::FabushiBotFusionRuntime;
+use crate::views::app_shell::fabushi_local_harness::FABUSHI_STATE_DB_FILE;
+use crate::views::app_shell::workflow_executors::{
+    HarnessRoutineStepExecutor, HarnessWorkflowStepExecutor,
+};
+use fabushi_harness::storage::FabushiStateDb;
+use fabushi_harness::workflows::{
+    ExecutionSurface, FabushiWorkflowService, SafeWorkflowHttpClient, VaultWorkflowSecretResolver,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -144,11 +152,61 @@ impl OpenBotWorkspaceShell {
         self.workflow_runtime = Some(runtime);
     }
 
+    fn standalone_workflow_tokio_handle() -> Option<tokio::runtime::Handle> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                return Some(handle);
+            }
+        }
+        static STANDALONE_WORKFLOW_TOKIO_RT: OnceLock<Option<tokio::runtime::Runtime>> =
+            OnceLock::new();
+        STANDALONE_WORKFLOW_TOKIO_RT
+            .get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_name("fabushi-ws-wf")
+                    .enable_all()
+                    .build()
+                    .ok()
+            })
+            .as_ref()
+            .map(tokio::runtime::Runtime::handle)
+            .cloned()
+    }
+
     pub fn ensure_workflow_runtime(&mut self) -> Option<Arc<FabushiBotFusionRuntime>> {
         if let Some(ref rt) = self.workflow_runtime {
             return Some(Arc::clone(rt));
         }
         if let Ok(rt) = FabushiBotFusionRuntime::open(&self.data_dir) {
+            let db_path = self.data_dir.join(FABUSHI_STATE_DB_FILE);
+            let workflows_root = self.data_dir.join("workflows");
+            let rt = match (
+                FabushiStateDb::open_with_recovery(db_path),
+                Self::standalone_workflow_tokio_handle(),
+            ) {
+                (Ok((state_db, _recovery)), Some(rt_handle)) => {
+                    let mut svc = FabushiWorkflowService::new(Arc::new(state_db), workflows_root)
+                        .with_default_surface(ExecutionSurface::Desktop)
+                        .with_secret_resolver(Arc::new(
+                            VaultWorkflowSecretResolver::open_default_os_keyring(),
+                        ));
+                    if let Ok(http) = SafeWorkflowHttpClient::default_client() {
+                        svc = svc.with_http_client(Arc::new(http));
+                    }
+                    let wf_service = Arc::new(svc);
+                    rt.with_workflow_service(Arc::clone(&wf_service))
+                        .with_workflow_executor(Arc::new(HarnessWorkflowStepExecutor::new(
+                            Arc::clone(&wf_service),
+                            rt_handle.clone(),
+                        )))
+                        .with_routine_executor(Arc::new(HarnessRoutineStepExecutor::new(
+                            wf_service,
+                            rt_handle,
+                        )))
+                }
+                _ => rt,
+            };
             self.workflow_runtime = Some(Arc::clone(&rt));
             return Some(rt);
         }
@@ -738,5 +796,154 @@ impl Render for OpenBotWorkspaceShell {
             .flex_col()
             .overflow_hidden()
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod pre_auth_workflow_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use crate::views::app_shell::bot_fusion_runtime::{
+        RoutineRunRequest, RoutineSaveRequest, WorkflowRunRequest, WorkflowSaveRequest,
+    };
+    use fabushi_ui_specs::contracts::routines::{
+        RoutineLimitPolicy, RoutineMissedPolicy, RoutineRunKind, RoutineRunPlace,
+    };
+    use fabushi_ui_specs::contracts::workflows::{
+        WorkflowEdge, WorkflowFieldValue, WorkflowGraph, WorkflowNode, WorkflowNodeKind,
+        WorkflowPoint, WorkflowPortType,
+    };
+
+    #[std::prelude::v1::test]
+    fn pre_auth_ensure_workflow_runtime_wires_service_and_executors_without_unavailable() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut ws = OpenBotWorkspaceShell::with_data_dir(tmp.path());
+        let rt = ws
+            .ensure_workflow_runtime()
+            .expect("standalone pre-auth workflow runtime must open");
+        assert!(
+            rt.workflow_service().is_some(),
+            "pre-auth fallback runtime must wire FabushiWorkflowService"
+        );
+        assert!(tmp.path().join(FABUSHI_STATE_DB_FILE).exists());
+
+        let mut run_fields = BTreeMap::new();
+        run_fields.insert(
+            "run_mode".to_string(),
+            WorkflowFieldValue::Text("shell_script".to_string()),
+        );
+        run_fields.insert(
+            "interpreter".to_string(),
+            WorkflowFieldValue::Text("sh".to_string()),
+        );
+        run_fields.insert(
+            "inline_script".to_string(),
+            WorkflowFieldValue::Text("echo preauth_ok:$FABUSHI_WORKFLOW_DRY_RUN".to_string()),
+        );
+
+        let graph = WorkflowGraph {
+            nodes: vec![
+                WorkflowNode {
+                    id: "trig_1".to_string(),
+                    kind: WorkflowNodeKind::Trigger,
+                    at: WorkflowPoint { x: 0.0, y: 0.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::new(),
+                    schedule: None,
+                },
+                WorkflowNode {
+                    id: "run_1".to_string(),
+                    kind: WorkflowNodeKind::Run,
+                    at: WorkflowPoint { x: 240.0, y: 0.0 },
+                    size: None,
+                    locked: None,
+                    fields: run_fields,
+                    schedule: None,
+                },
+            ],
+            edges: vec![WorkflowEdge {
+                id: "e1".to_string(),
+                from: "trig_1".to_string(),
+                to: "run_1".to_string(),
+                port_type: WorkflowPortType::Json,
+                branch: None,
+            }],
+            strokes: Vec::new(),
+        };
+
+        let saved = rt
+            .workflows()
+            .save_workflow(WorkflowSaveRequest {
+                workflow_id: None,
+                title: "Pre-Auth Script".to_string(),
+                graph,
+                raw_json_bytes: None,
+                allow_loops: false,
+                base_revision: None,
+            })
+            .expect("save pre-auth workflow");
+        let outcome = rt
+            .workflows()
+            .run_workflow(WorkflowRunRequest {
+                workflow_id: saved.workflow_id,
+                run_id: None,
+                payload: Some("[dry_run] Pre-auth test".to_string()),
+                approve_node: None,
+                reject_node: None,
+                idempotency_key: None,
+            })
+            .expect("pre-auth workflow must run without executor_unavailable");
+        assert_eq!(outcome.status, "completed");
+        let step = outcome
+            .steps
+            .iter()
+            .find(|s| s.node_id == "run_1")
+            .expect("run_1 step");
+        assert!(
+            step.output
+                .as_deref()
+                .unwrap_or("")
+                .contains("preauth_ok:1"),
+            "expected script output, got {:?}",
+            step.output
+        );
+
+        let routine = rt
+            .routines()
+            .save_routine(RoutineSaveRequest {
+                owner_id: "preauth_bot".to_string(),
+                routine_id: None,
+                is_channel: false,
+                name: "Pre-Auth Routine".to_string(),
+                instruction: "sh: echo preauth_routine_ok".to_string(),
+                timezone: "UTC".to_string(),
+                active: true,
+                schedule: None,
+                webhook_event_type: None,
+                webhook_filters: Vec::new(),
+                webhook_secret: None,
+                limit_policy: RoutineLimitPolicy::Wait,
+                missed_policy: RoutineMissedPolicy::Skip,
+                run_in: RoutineRunPlace::Chat,
+            })
+            .expect("save pre-auth routine");
+        let routine_out = rt
+            .routines()
+            .run_routine(RoutineRunRequest {
+                owner_id: "preauth_bot".to_string(),
+                routine_id: routine.id,
+                is_channel: false,
+                kind: RoutineRunKind::Manual,
+                source: None,
+                payload: None,
+                wait_id: None,
+                quiet_no_update: false,
+                report_text: None,
+                await_events: Vec::new(),
+            })
+            .expect("pre-auth routine must run without routine_executor_unavailable");
+        assert_eq!(routine_out.status, "completed");
     }
 }

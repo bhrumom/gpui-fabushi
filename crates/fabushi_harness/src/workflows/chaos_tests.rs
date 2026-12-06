@@ -81,18 +81,17 @@ async fn concurrent_resume_executes_downstream_side_effects_exactly_once() {
         description: "Must never execute twice on duplicate approval clicks".to_string(),
         self_heal: SelfHealPolicy::default(),
         nodes: vec![
-            FlowNode {
-                id: "approve".to_string(),
-                title: "Approve".to_string(),
-                kind: FlowNodeKind::Approval {
+            FlowNode::new(
+                "approve",
+                "Approve",
+                FlowNodeKind::Approval {
                     reason_template: "Approve transfer {{ $trigger.amount }}".to_string(),
                 },
-                when: None,
-            },
-            FlowNode {
-                id: "execute_transfer".to_string(),
-                title: "Transfer".to_string(),
-                kind: FlowNodeKind::Run {
+            ),
+            FlowNode::new(
+                "execute_transfer",
+                "Transfer",
+                FlowNodeKind::Run {
                     max_loop_items: 8,
                     ops: vec![RunOp::ToolCall {
                         tool_name: "payments.send".to_string(),
@@ -100,8 +99,7 @@ async fn concurrent_resume_executes_downstream_side_effects_exactly_once() {
                         output_key: Some("tx".to_string()),
                     }],
                 },
-                when: None,
-            },
+            ),
         ],
     });
 
@@ -181,10 +179,10 @@ async fn concurrent_kv_dedupe_emits_zero_duplicates_and_rejects_corrupt_state() 
         version: 1,
         description: "Dedupe across concurrent triggers".to_string(),
         self_heal: SelfHealPolicy::default(),
-        nodes: vec![FlowNode {
-            id: "dedupe_and_send".to_string(),
-            title: "Dedupe + Notify".to_string(),
-            kind: FlowNodeKind::Run {
+        nodes: vec![FlowNode::new(
+            "dedupe_and_send",
+            "Dedupe + Notify",
+            FlowNodeKind::Run {
                 max_loop_items: 32,
                 ops: vec![
                     RunOp::KvDedupe {
@@ -205,8 +203,7 @@ async fn concurrent_kv_dedupe_emits_zero_duplicates_and_rejects_corrupt_state() 
                     },
                 ],
             },
-            when: None,
-        }],
+        )],
     });
 
     let barrier = Arc::new(Barrier::new(12));
@@ -404,17 +401,16 @@ async fn sleep_sign_wrap_indexed_paths_secret_redaction_and_foreach_budgets_are_
         version: 1,
         description: String::new(),
         self_heal: SelfHealPolicy::default(),
-        nodes: vec![FlowNode {
-            id: "sleep".to_string(),
-            title: "Sleep".to_string(),
-            kind: FlowNodeKind::Run {
+        nodes: vec![FlowNode::new(
+            "sleep",
+            "Sleep",
+            FlowNodeKind::Run {
                 max_loop_items: 4,
                 ops: vec![RunOp::Sleep {
                     duration_ms: u64::MAX,
                 }],
             },
-            when: None,
-        }],
+        )],
     };
     let slept = engine
         .run(&sleep_wf, json!({}), ExecutionSurface::Desktop)
@@ -433,17 +429,16 @@ async fn sleep_sign_wrap_indexed_paths_secret_redaction_and_foreach_budgets_are_
         version: 1,
         description: String::new(),
         self_heal: SelfHealPolicy::default(),
-        nodes: vec![FlowNode {
-            id: "wait".to_string(),
-            title: "Wait".to_string(),
-            kind: FlowNodeKind::Run {
+        nodes: vec![FlowNode::new(
+            "wait",
+            "Wait",
+            FlowNodeKind::Run {
                 max_loop_items: 4,
                 ops: vec![RunOp::WaitEvent {
                     event_key: "cb:{{ $secrets.tok }}".to_string(),
                 }],
             },
-            when: None,
-        }],
+        )],
     };
     let waited = engine
         .run(&wait_wf, json!({}), ExecutionSurface::Desktop)
@@ -476,15 +471,14 @@ async fn sleep_sign_wrap_indexed_paths_secret_redaction_and_foreach_budgets_are_
             require_approval: true,
             max_attempts: 0,
         },
-        nodes: vec![FlowNode {
-            id: "loop".to_string(),
-            title: "Loop".to_string(),
-            kind: FlowNodeKind::Run {
+        nodes: vec![FlowNode::new(
+            "loop",
+            "Loop",
+            FlowNodeKind::Run {
                 max_loop_items: 4,
                 ops: vec![nested_op],
             },
-            when: None,
-        }],
+        )],
     };
     let failed_loop = engine
         .run(&nested_wf, json!({ "one": [1] }), ExecutionSurface::Desktop)

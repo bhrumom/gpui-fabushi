@@ -14,6 +14,7 @@ pub mod session_store;
 pub mod ui_eval;
 pub mod unified_commands;
 pub mod unified_parser;
+pub mod workflow_cmd;
 
 use crate::approval::{
     ApprovalDecisionPrompt, prompt_local_approval, resolve_remote_gate_decision,
@@ -26,6 +27,7 @@ use crate::http_client::{ActionHttpClient, ActionHttpOutcome};
 use crate::registry::{PROGRAM_NAME, build_default_registry, default_cli_schema, resolve_action};
 use crate::ui_eval::execute_ui_eval;
 use crate::unified_commands::execute_unified;
+use crate::workflow_cmd::execute_workflow_command;
 use gpui_telegram_core::action_bus::{
     ActionContext, ActionError, ActionRegistry, CliExporter, CliSchemaExport, HermesToolExporter,
     McpExporter, OpenApiExporter,
@@ -102,6 +104,7 @@ pub async fn execute_command_outcome(
         }
         CliCommand::Unified(unified) => execute_unified(&opts, unified).await,
         CliCommand::UiEval(ui_cmd) => execute_ui_eval(&opts, ui_cmd).await,
+        CliCommand::Workflow(wf_cmd) => execute_workflow_command(&opts, wf_cmd).await,
         CliCommand::ExportSchema { format } => {
             let val = match format {
                 ExportFormat::Cli => {

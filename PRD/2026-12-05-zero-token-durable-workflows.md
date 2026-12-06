@@ -45,3 +45,17 @@ n8n 的核心价值是**零 LLM Token 的确定性自动化**，但直接复制�
 - `crates/fabushi_ui_specs/src/contracts/workflows.rs`：扩展 `WorkflowNodeKind::Run`、`WorkflowPortType::Json`、`is_zero_token()`、`WorkflowExecutionTarget`。
 - `crates/fabushi_harness/src/engine/dag.rs`：为 `DagTaskStatus` 增加 `Skipped` 与 `skip_task` 级联剪枝能力。
 - `crates/fabushi_harness/src/workflows/`：`model.rs`、`expr.rs`、`browser_bridge.rs`、`durable.rs`、`runtime.rs`、`tests.rs`。
+
+---
+
+## 5. Implementation & v2.7.0 Production Wiring Status
+
+> **状态更新（2026-12-06 / `v2.7.0`）**：Layer 0–3 全链路生产接入已完成，统一收口至单内核 `FabushiWorkflowService` + `FabushiScheduler`，所有纯脚本与内置浏览器自动化工作流默认运行于 Fabushi 内部引擎且严格满足 `llm_tokens_used == 0`。
+
+| 架构层 | 关键模块与文件 | 生产落点能力 |
+| :--- | :--- | :--- |
+| **Layer 0（纯底座契约）** | `crates/fabushi_ui_specs/src/contracts/{workflows.rs, workflow_runtime.rs}` | 统一声明式 Cron/月度/时区调度契约、`Run` 节点运行模式（`browser_script` / `shell_script` / `http_fetch` / `tool_call` / `transform`）、Dry-Run / Trace / `HumanCheckpoint` 共享只读模型 |
+| **Layer 1（唯一内核 & 浏览器栈）** | `crates/fabushi_harness/src/workflows/{service.rs, service_types.rs, store.rs, script_store.rs, backends.rs, validator.rs, trace.rs, scheduler_bridge.rs, runtime.rs, browser_bridge.rs}`、`crates/fabushi_harness/src/scheduler/{cron.rs, types.rs, runtime.rs, store.rs}`、`crates/bot-browser/src/{orchestrator.rs, script_app.rs}` | 规范 `FabushiWorkflowService`（统一落盘 `fabushi_state.db` + 隔离托管脚本目录 `~/.fabushi/workflows/`）、标准 5 段 Cron / `@monthly` / IANA 时区 / `RunOnceOnWake` 补跑调度器、`SafeWorkflowHttpClient`、`VaultWorkflowSecretResolver`、`BotBrowserWorkflowBackend`（共享 CEF 156 栈 + Cookie 持久化 + 策略/SSRF 拦截 + 登录/验证码/支付自动 `HumanCheckpoint` 挂起与续跑） |
+| **Layer 2（薄代理适配）** | `crates/gpui_telegram_agent/src/hermes/{workflow_tools.rs, mod.rs, toolsets.rs, tools_agentic.rs, tools_web_media.rs, context.rs, security.rs}`、`crates/gpui_telegram_agent/src/fabushi_bot/mod.rs` | 一等内置工具 `workflow_manage` 与 `replay_browser_script_app`、`DynamicBotBrowserWorkflowBackend` 延迟绑定、修复并统一 `cronjob_manage`（移除假触发桩）、Tier-1 系统提示词「内部工作流优先原则」、以及外部 OS 定时任务（`launchctl` / `crontab` / `schtasks` / `systemd`）高危护栏 |
+| **Layer 3（Desktop / Server / CLI）** | `crates/gpui_telegram_desktop/src/views/{app_shell/{fabushi_local_harness.rs, workflow_executors.rs, shell_bot_browser.rs, shell_bot_fusion.rs, shell_hermes_studio_sync.rs}, openbot/{workflow_canvas.rs, workflow_interactive.rs, workspace_shell.rs}, global_tasks_workspace.rs}`；`crates/gpui_telegram_server/src/{harness_service.rs, server.rs, db/{migrations.rs, agentic_store.rs}, routes/{fabushi_workflows.rs, fabushi_harness.rs, hermes.rs}}`；`crates/gpui_telegram_cli/src/{workflow_cmd.rs, cli_parser.rs, help.rs}` | 桌面端单一本地 `FabushiLocalHarness` + 共享 CEF 156 浏览器桥 + 启动后台调度 + Workflows Studio（月度/Cron/时区编辑器、Run 节点编辑器、`试跑 (Dry-Run)`、实时追踪 HUD 与断点续跑）+ Global Tasks 交互式定时工作流管理；服务端 `/api/v1/fabushi/workflows*` 与升级版 `/api/v1/fabushi/cron*`（Migration `v55`）；原生 `fabushi workflow` CLI 套件（支持 `--data-dir` / `--desktop-account` 与桌面端状态库自动发现对齐） |
+

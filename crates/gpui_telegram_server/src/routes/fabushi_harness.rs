@@ -16,7 +16,7 @@ use axum::{
     http::{HeaderName, HeaderValue, Request, StatusCode, Uri},
     middleware::Next,
     response::{IntoResponse, Json, Response},
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
 };
 use fabushi_harness::mcp::{BotRelayGrant, RelayToolAuth, RelayToolRegistration};
 use fabushi_harness::memory::MemoryAddOutcome;
@@ -31,7 +31,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::routes::magpie_api;
+use crate::routes::{fabushi_workflows, magpie_api};
 use crate::server::{AppState, AuthBearer};
 
 #[derive(Debug, Default, Deserialize)]
@@ -2021,6 +2021,50 @@ pub fn canonical_router() -> Router<Arc<AppState>> {
         .route(
             "/api/v1/fabushi/automations/watch-pr/{watch_id}/wake",
             post(automations_wake),
+        )
+        // Durable Workflows & Reactive Schedules (Layer-1 FabushiWorkflowService)
+        .route(
+            "/api/v1/fabushi/workflows",
+            get(fabushi_workflows::workflows_list).post(fabushi_workflows::workflows_create),
+        )
+        .route(
+            "/api/v1/fabushi/workflows/validate",
+            post(fabushi_workflows::workflows_validate),
+        )
+        .route(
+            "/api/v1/fabushi/workflows/runs/{run_id}",
+            get(fabushi_workflows::workflows_run_get),
+        )
+        .route(
+            "/api/v1/fabushi/workflows/runs/{run_id}/resume",
+            post(fabushi_workflows::workflows_run_resume),
+        )
+        .route(
+            "/api/v1/fabushi/workflows/{id}",
+            get(fabushi_workflows::workflows_get)
+                .put(fabushi_workflows::workflows_update)
+                .patch(fabushi_workflows::workflows_update)
+                .delete(fabushi_workflows::workflows_delete),
+        )
+        .route(
+            "/api/v1/fabushi/workflows/{id}/run",
+            post(fabushi_workflows::workflows_run),
+        )
+        .route(
+            "/api/v1/fabushi/workflows/{id}/pause",
+            post(fabushi_workflows::workflows_pause),
+        )
+        .route(
+            "/api/v1/fabushi/workflows/{id}/resume",
+            post(fabushi_workflows::workflows_resume),
+        )
+        .route(
+            "/api/v1/fabushi/workflows/{id}/runs",
+            get(fabushi_workflows::workflows_runs_list),
+        )
+        .route(
+            "/api/v1/fabushi/schedules/preview",
+            post(fabushi_workflows::schedules_preview),
         )
         .route("/api/v1/fabushi/relay/start", post(relay_start))
         .route("/api/v1/fabushi/relay/status", get(relay_status))

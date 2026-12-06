@@ -742,6 +742,12 @@ impl AppShell {
             )
         };
         let harness = Arc::new(opened.expect("open FabushiLocalHarness ephemeral fallback"));
+        if let Some(ref orch) = self.bot_browser.orchestrator {
+            harness.attach_browser_orchestrator(Arc::clone(orch));
+        }
+        if self.persist_account_stores {
+            let _ = harness.start_workflow_scheduler_on(self.client.runtime().handle());
+        }
         self.fabushi_harness = Some(Arc::clone(&harness));
         harness
     }

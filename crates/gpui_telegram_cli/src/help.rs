@@ -177,7 +177,7 @@ pub fn format_top_level_help(schema: &CliSchemaExport) -> String {
     );
     let _ = writeln!(
         out,
-        "  workflow save|run                             Save and execute Fabushi workflows"
+        "  workflow list|show|create|validate|run|pause|resume|delete|runs|schedule-preview  Manage & run internal Fabushi workflows"
     );
     let _ = writeln!(
         out,
@@ -450,8 +450,28 @@ Launch Fabushi Desktop, inspect OS permissions, or build, sign, verify, install,
         "orchestration" => Some(format!(
             "Usage: {p} orchestration <run-create|...>\nManage Fabushi multi-agent orchestration runs and handoffs.\n"
         )),
-        "workflow" => Some(format!(
-            "Usage: {p} workflow <save|run> [flags] [--data-dir <dir>] [--json]\nSave and execute Fabushi workflows (compat alias: '{p} openbot platform workflow-save|workflow-run').\n"
+        "workflow" | "workflows" => Some(format!(
+            "Usage: {p} workflow <COMMAND> [OPTIONS]\n\
+Manage, validate, schedule, and run internal Fabushi zero-token script & durable workflows on ~/.fabushi/fabushi_state.db.\n\
+\n\
+COMMANDS:\n\
+  list [--enabled-only] [--data-dir DIR | --desktop-account SLUG] [--json]\n\
+  show <id> [--data-dir DIR | --desktop-account SLUG] [--json]\n\
+  create --name <name> [--script-file <path> | --inline <code>] [--interpreter python3|node|sh|bash]\n\
+         [--file <workflow.json>] [--cron \"<expr>\"] [--tz \"<iana>\"] [--misfire run_once_on_wake|skip] [--disabled] [--data-dir DIR | --desktop-account SLUG] [--json]\n\
+  validate <workflow.json> [--mode script|workflow|hybrid] [--cron \"<expr>\"] [--tz \"<iana>\"] [--json]\n\
+  run <id> [--dry-run] [--inputs JSON] [--data-dir DIR | --desktop-account SLUG] [--json]\n\
+  pause <id> [--data-dir DIR | --desktop-account SLUG] [--json]\n\
+  resume <id> [--data-dir DIR | --desktop-account SLUG] [--json]\n\
+  delete <id> [--data-dir DIR | --desktop-account SLUG] [--json]\n\
+  runs <id> [--limit N] [--data-dir DIR | --desktop-account SLUG] [--json]\n\
+  schedule-preview \"<cron>\" [--tz Asia/Shanghai] [--count 5] [--json]\n\
+\n\
+DATA DIRECTORY DISCOVERY:\n\
+  1. --data-dir <DIR>\n\
+  2. --desktop-account <SLUG> (~/.config/gpui_telegram/accounts/<SLUG>)\n\
+  3. FABUSHI_DATA_DIR environment variable\n\
+  4. ~/.fabushi/ (if fabushi_state.db exists) or ~/.fabushi/last_desktop_data_dir.txt (active Desktop store)\n"
         )),
         "webhook" | "webhooks" => Some(format!(
             "Usage: {p} webhook <list|create|...>\nManage signed Fabushi webhook triggers (zero-leak output).\n"

@@ -26,6 +26,7 @@ pub mod toolsets;
 pub mod trajectory;
 pub mod user_providers;
 pub mod watch_runtime;
+pub mod workflow_tools;
 
 pub use progress::{
     HermesPlanStep, HermesPlanStepStatus, extract_command_preview, extract_thought_title,
@@ -37,6 +38,7 @@ pub use watch_runtime::{
     RegisterWatchRequest, TurnSuspendSpec, WakeupEvent, WakeupReason, WatchRuntime,
     WatchRuntimeEvent, WatchTarget, WatchTaskKind, WatchTaskStatus,
 };
+pub use workflow_tools::DynamicBotBrowserWorkflowBackend;
 
 use crate::computer::{ComputerCloudProvider, ComputerLeaseBroker};
 use crate::mcp::{McpRegistry, ToolPermissionDock};
@@ -1321,19 +1323,9 @@ impl HermesStateBridge for ToolContextBridge {
                         let outcome = eng.run_cron_job_now(id).await.map_err(|e| e.to_string())?;
                         return serde_json::to_value(outcome).map_err(|e| e.to_string());
                     }
-                    let rec = self
-                        .store
-                        .record_cron_run(RecordCronRunRequest {
-                            job_id: id.to_string(),
-                            run_at: Some(Utc::now().timestamp_millis()),
-                            status: "completed".to_string(),
-                            output_preview: Some("Triggered cron job".to_string()),
-                            error: None,
-                            duration_ms: 0,
-                            next_run_at: None,
-                        })
-                        .map_err(|e| e.to_string())?;
-                    serde_json::to_value(rec).map_err(|e| e.to_string())
+                    Err(format!(
+                        "Cannot execute cron job '{id}': HermesEngine runtime is unavailable (refusing fake trigger stub)"
+                    ))
                 }
                 other => Err(format!("Unsupported cron action '{other}'")),
             }
@@ -3866,6 +3858,9 @@ pub(crate) struct HermesEngineInner {
     layered_config: RwLock<OpenCodeConfig>,
     tool_output_spiller: Arc<ToolOutputSpiller>,
     reverse_mcp_bridge: Arc<ReverseMcpBridge>,
+    workflow_browser_backend: Arc<DynamicBotBrowserWorkflowBackend>,
+    workflow_service: RwLock<Arc<fabushi_harness::FabushiWorkflowService>>,
+    workflow_scheduler_started: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -4132,6 +4127,12 @@ impl HermesEngine {
             config.workspace_root.clone(),
             home_dir,
         ));
+        let workflow_browser_backend = Arc::new(DynamicBotBrowserWorkflowBackend::new_empty());
+        let workflow_service = workflow_tools::default_engine_workflow_service(
+            config.data_dir.as_deref(),
+            &config.workspace_root,
+            Arc::clone(&workflow_browser_backend),
+        );
         let inner = Arc::new(HermesEngineInner {
             store,
             memory,
@@ -4181,6 +4182,9 @@ impl HermesEngine {
             layered_config: RwLock::new(layered_config),
             tool_output_spiller,
             reverse_mcp_bridge,
+            workflow_browser_backend,
+            workflow_service: RwLock::new(workflow_service),
+            workflow_scheduler_started: AtomicBool::new(false),
             config,
         });
         let local_transport = Arc::new(LocalBrowserSubagentTransport::new(
@@ -5189,9 +5193,52 @@ impl HermesEngine {
     ) {
         self.browser_registry()
             .set_orchestrator(Arc::clone(&orchestrator));
+        self.inner
+            .workflow_browser_backend
+            .set_orchestrator(Arc::clone(&orchestrator));
         if let Ok(mut guard) = self.inner.bot_browser.write() {
             *guard = Some(orchestrator);
         }
+    }
+
+    pub fn workflow_service(&self) -> Arc<fabushi_harness::FabushiWorkflowService> {
+        self.inner
+            .workflow_service
+            .read()
+            .map(|g| Arc::clone(&*g))
+            .unwrap_or_else(|e| Arc::clone(&*e.into_inner()))
+    }
+
+    pub fn set_workflow_service(&self, service: Arc<fabushi_harness::FabushiWorkflowService>) {
+        if let Ok(mut guard) = self.inner.workflow_service.write() {
+            *guard = service;
+        }
+    }
+
+    pub fn attach_browser_orchestrator_to_workflows(
+        &self,
+        orchestrator: Arc<bot_browser::orchestrator::BotBrowserOrchestrator>,
+    ) {
+        self.inner
+            .workflow_browser_backend
+            .set_orchestrator(Arc::clone(&orchestrator));
+        self.set_bot_browser(orchestrator);
+    }
+
+    pub fn start_workflow_scheduler(
+        &self,
+    ) -> Result<fabushi_harness::WorkflowBootRecoveryReport> {
+        if self
+            .inner
+            .workflow_scheduler_started
+            .swap(true, Ordering::SeqCst)
+        {
+            return Ok(fabushi_harness::WorkflowBootRecoveryReport::default());
+        }
+        let svc = self.workflow_service();
+        svc.start_scheduler_background().map_err(|e| {
+            TelegramError::Internal(format!("Failed starting workflow scheduler: {e}"))
+        })
     }
 
     pub fn bot_browser(&self) -> Option<Arc<bot_browser::orchestrator::BotBrowserOrchestrator>> {
@@ -5805,6 +5852,7 @@ impl HermesEngine {
         ctx.tool_output_spiller = Some(Arc::clone(&self.inner.tool_output_spiller));
         ctx.reverse_mcp_bridge = Some(Arc::clone(&self.inner.reverse_mcp_bridge));
         ctx.provider_router = Some(self.resolve_providers(user_id_for_providers.as_deref()));
+        ctx.workflow_service = Some(self.workflow_service());
         ctx
     }
 

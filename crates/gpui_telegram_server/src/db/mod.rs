@@ -54,10 +54,26 @@ impl<T> SqliteResultExt<T> for std::result::Result<T, rusqlite::Error> {
     }
 }
 
+use std::sync::Arc;
+
 /// ServerDatabase provides the persistence abstraction for GPUI Telegram Server.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServerDatabase {
     pub(crate) pool: SqlitePool,
+    pub(crate) workflow_service:
+        Arc<parking_lot::RwLock<Option<Arc<fabushi_harness::FabushiWorkflowService>>>>,
+}
+
+impl std::fmt::Debug for ServerDatabase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerDatabase")
+            .field("pool", &self.pool)
+            .field(
+                "workflow_service_attached",
+                &self.workflow_service.read().is_some(),
+            )
+            .finish()
+    }
 }
 
 impl ServerDatabase {
@@ -65,14 +81,31 @@ impl ServerDatabase {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let pool = SqlitePool::open(path)?;
         pool.with_conn(|conn| run_migrations(conn))?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            workflow_service: Arc::new(parking_lot::RwLock::new(None)),
+        })
     }
 
     /// Opens an in-memory SQLite database and runs all schema migrations.
     pub fn open_in_memory() -> Result<Self> {
         let pool = SqlitePool::open_in_memory()?;
         pool.with_conn(|conn| run_migrations(conn))?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            workflow_service: Arc::new(parking_lot::RwLock::new(None)),
+        })
+    }
+
+    /// Attaches the shared server-side [`fabushi_harness::FabushiWorkflowService`] so
+    /// `AgenticStateBackend::cron_op` executes real workflows instead of stubbing.
+    pub fn set_workflow_service(&self, service: Arc<fabushi_harness::FabushiWorkflowService>) {
+        *self.workflow_service.write() = Some(service);
+    }
+
+    /// Returns the attached [`fabushi_harness::FabushiWorkflowService`], if configured.
+    pub fn workflow_service(&self) -> Option<Arc<fabushi_harness::FabushiWorkflowService>> {
+        self.workflow_service.read().clone()
     }
 
     pub fn pool(&self) -> &SqlitePool {

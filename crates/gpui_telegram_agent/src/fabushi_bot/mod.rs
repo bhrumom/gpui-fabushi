@@ -373,6 +373,8 @@ pub struct FabushiBotHost {
     group_workspace_bridge: RwLock<Option<Arc<dyn GroupWorkspaceBridge>>>,
     permission_dock: RwLock<Option<Arc<ToolPermissionDock>>>,
     shared_mcp_registry: RwLock<Option<Arc<RwLock<McpRegistry>>>>,
+    workflow_service: RwLock<Option<Arc<fabushi_harness::FabushiWorkflowService>>>,
+    workflow_scheduler_started: std::sync::atomic::AtomicBool,
     instances: RwLock<HashMap<i64, Arc<FabushiBotInstance>>>,
     agent_id_index: RwLock<HashMap<String, i64>>,
     username_index: RwLock<HashMap<String, i64>>,
@@ -425,6 +427,8 @@ impl FabushiBotHost {
             group_workspace_bridge: RwLock::new(None),
             permission_dock: RwLock::new(None),
             shared_mcp_registry: RwLock::new(None),
+            workflow_service: RwLock::new(None),
+            workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
             instances: RwLock::new(HashMap::new()),
             agent_id_index: RwLock::new(HashMap::new()),
             username_index: RwLock::new(HashMap::new()),
@@ -470,6 +474,8 @@ impl FabushiBotHost {
             group_workspace_bridge: RwLock::new(None),
             permission_dock: RwLock::new(None),
             shared_mcp_registry: RwLock::new(None),
+            workflow_service: RwLock::new(None),
+            workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
             instances: RwLock::new(HashMap::new()),
             agent_id_index: RwLock::new(HashMap::new()),
             username_index: RwLock::new(HashMap::new()),
@@ -504,6 +510,8 @@ impl FabushiBotHost {
             group_workspace_bridge: RwLock::new(None),
             permission_dock: RwLock::new(None),
             shared_mcp_registry: RwLock::new(None),
+            workflow_service: RwLock::new(None),
+            workflow_scheduler_started: std::sync::atomic::AtomicBool::new(false),
             instances: RwLock::new(HashMap::new()),
             agent_id_index: RwLock::new(HashMap::new()),
             username_index: RwLock::new(HashMap::new()),
@@ -640,6 +648,61 @@ impl FabushiBotHost {
                 }
             }
         }
+    }
+
+    pub fn workflow_service(&self) -> Arc<fabushi_harness::FabushiWorkflowService> {
+        if let Ok(guard) = self.workflow_service.read() {
+            if let Some(svc) = guard.as_ref() {
+                return Arc::clone(svc);
+            }
+        }
+        self.core_engine.workflow_service()
+    }
+
+    pub fn set_workflow_service(&self, service: Arc<fabushi_harness::FabushiWorkflowService>) {
+        if let Ok(mut guard) = self.workflow_service.write() {
+            *guard = Some(Arc::clone(&service));
+        }
+        self.core_engine
+            .set_workflow_service(Arc::clone(&service));
+        if let Ok(instances) = self.instances.read() {
+            for inst in instances.values() {
+                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
+                    inst.hermes.set_workflow_service(Arc::clone(&service));
+                }
+            }
+        }
+    }
+
+    pub fn attach_browser_orchestrator_to_workflows(
+        &self,
+        orchestrator: Arc<bot_browser::orchestrator::BotBrowserOrchestrator>,
+    ) {
+        self.set_bot_browser(Arc::clone(&orchestrator));
+        self.core_engine
+            .attach_browser_orchestrator_to_workflows(Arc::clone(&orchestrator));
+        if let Ok(instances) = self.instances.read() {
+            for inst in instances.values() {
+                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
+                    inst.hermes
+                        .attach_browser_orchestrator_to_workflows(Arc::clone(&orchestrator));
+                }
+            }
+        }
+    }
+
+    pub fn start_workflow_scheduler(
+        &self,
+    ) -> Result<fabushi_harness::WorkflowBootRecoveryReport> {
+        if self
+            .workflow_scheduler_started
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(fabushi_harness::WorkflowBootRecoveryReport::default());
+        }
+        let svc = self.workflow_service();
+        svc.start_scheduler_background()
+            .map_err(|e| TelegramError::Internal(format!("Failed starting workflow scheduler: {e}")))
     }
 
     pub fn bot_browser(&self) -> Option<Arc<bot_browser::orchestrator::BotBrowserOrchestrator>> {
@@ -1632,6 +1695,7 @@ impl FabushiBotHost {
             } else {
                 engine.set_shared_mcp_registry(self.core_engine.effective_mcp_registry());
             }
+            engine.set_workflow_service(self.workflow_service());
             let runner = Arc::new(
                 AcpRunner::new(&runner_default_model).with_hermes_engine(Arc::clone(&engine)),
             );

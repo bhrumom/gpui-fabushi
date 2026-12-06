@@ -4,7 +4,7 @@ use crate::routes::{
 };
 use crate::server::{AppState, AuthBearer, ensure_default_ai_bot};
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Json, Response},
@@ -480,9 +480,14 @@ fn skill_to_dto(doc: &SkillDocument, updated_at_ms: i64) -> Value {
 fn cron_to_dto(rec: &CronJobRecord) -> Value {
     json!({
         "job_id": rec.id,
+        "id": rec.id,
         "name": rec.name,
         "schedule": rec.schedule,
+        "timezone": rec.timezone,
         "prompt": rec.prompt,
+        "execution_mode": "ai_prompt",
+        "mode": "ai_prompt",
+        "runtime": "hermes_prompt",
         "chat_id": rec.target_chat_id.or(rec.origin_chat_id),
         "bot_id": rec.deliver_to.as_deref().and_then(parse_bot_id_str_u64),
         "enabled": rec.enabled,
@@ -5877,32 +5882,73 @@ fn resolve_engine_for_cron_job(
     Ok(None)
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct CronHistoryQuery {
+    pub bot_id: Option<u64>,
+    pub limit: Option<usize>,
+}
+
+fn append_workflow_backed_cron_jobs(
+    state: &AppState,
+    user_id: UserId,
+    bot_id_filter: Option<u64>,
+    seen: &mut HashSet<String>,
+    jobs: &mut Vec<Value>,
+) {
+    let wf_svc = state.harness.workflow_service();
+    let Ok(records) = wf_svc.list_workflows(None, None, false) else {
+        return;
+    };
+    for rec in records {
+        if crate::routes::fabushi_workflows::authorize_workflow_access(state, user_id, &rec)
+            .is_err()
+        {
+            continue;
+        }
+        if let Some(bid) = bot_id_filter {
+            let rec_bid = rec.owner_bot_id.as_deref().and_then(parse_bot_id_str_u64);
+            if rec_bid != Some(bid) {
+                continue;
+            }
+        }
+        if seen.insert(rec.workflow_id.clone()) {
+            jobs.push(crate::routes::fabushi_workflows::workflow_record_to_cron_dto(
+                wf_svc, &rec,
+            ));
+        }
+    }
+}
+
 pub async fn hermes_cron_list(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(q): Query<OptionalBotScopeQuery>,
 ) -> Response {
-    if q.bot_id.is_some() {
-        let engine = resolve_hermes_for_bot(&state, q.bot_id);
-        return match engine.store().list_cron_jobs(false) {
-            Ok(list) => {
-                let jobs: Vec<Value> = list
-                    .iter()
-                    .filter(|j| authorize_cron_job_access(&state, &engine, auth.user_id, j).is_ok())
-                    .map(cron_to_dto)
-                    .collect();
-                (
-                    StatusCode::OK,
-                    Json(json!({ "jobs": jobs, "total": jobs.len() })),
-                )
-                    .into_response()
-            }
-            Err(e) => map_telegram_err(e),
-        };
-    }
-
     let mut seen = HashSet::new();
     let mut jobs = Vec::new();
+
+    if q.bot_id.is_some() {
+        let engine = resolve_hermes_for_bot(&state, q.bot_id);
+        match engine.store().list_cron_jobs(false) {
+            Ok(list) => {
+                for j in list {
+                    if authorize_cron_job_access(&state, &engine, auth.user_id, &j).is_ok()
+                        && seen.insert(j.id.clone())
+                    {
+                        jobs.push(cron_to_dto(&j));
+                    }
+                }
+            }
+            Err(e) => return map_telegram_err(e),
+        }
+        append_workflow_backed_cron_jobs(&state, auth.user_id, q.bot_id, &mut seen, &mut jobs);
+        return (
+            StatusCode::OK,
+            Json(json!({ "jobs": jobs, "total": jobs.len() })),
+        )
+            .into_response();
+    }
+
     for (_, engine) in state.fabushi_bots.all_engines() {
         match engine.store().list_cron_jobs(false) {
             Ok(list) => {
@@ -5917,6 +5963,7 @@ pub async fn hermes_cron_list(
             Err(e) => return map_telegram_err(e),
         }
     }
+    append_workflow_backed_cron_jobs(&state, auth.user_id, None, &mut seen, &mut jobs);
     (
         StatusCode::OK,
         Json(json!({ "jobs": jobs, "total": jobs.len() })),
@@ -5952,6 +5999,7 @@ pub async fn hermes_cron_create(
 ) -> Response {
     let job_id = payload
         .get("job_id")
+        .or_else(|| payload.get("workflow_id"))
         .or_else(|| payload.get("id"))
         .and_then(|v| v.as_str())
         .map(str::trim)
@@ -5965,6 +6013,7 @@ pub async fn hermes_cron_create(
         .to_string();
     let schedule = payload
         .get("schedule")
+        .or_else(|| payload.get("schedule_cron"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim()
@@ -6022,6 +6071,60 @@ pub async fn hermes_cron_create(
         .get("timezone")
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
+
+    if let Some(bid) = requested_bid {
+        if let Err(resp) = authorize_cron_bot_for_chat(&state, auth.user_id, bid, chat_id) {
+            return resp;
+        }
+    }
+
+    // Unified Layer-1 path: workflow/script-backed scheduled jobs go directly into FabushiWorkflowService.
+    if crate::routes::fabushi_workflows::payload_is_workflow_backed(&payload) {
+        let wf_svc = state.harness.workflow_service();
+        if let Some(ref existing_id) = job_id {
+            if let Ok(Some(existing)) = wf_svc.get_workflow(existing_id) {
+                if let Err(resp) = crate::routes::fabushi_workflows::authorize_workflow_access(
+                    &state,
+                    auth.user_id,
+                    &existing,
+                ) {
+                    return resp;
+                }
+                let patch =
+                    match crate::routes::fabushi_workflows::build_update_input_from_json(&payload) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return crate::routes::fabushi_workflows::map_workflow_service_err(e);
+                        }
+                    };
+                return match wf_svc.update_workflow(existing_id, patch) {
+                    Ok(rec) => (
+                        StatusCode::OK,
+                        Json(crate::routes::fabushi_workflows::workflow_record_to_cron_dto(
+                            wf_svc, &rec,
+                        )),
+                    )
+                        .into_response(),
+                    Err(e) => crate::routes::fabushi_workflows::map_workflow_service_err(e),
+                };
+            }
+        }
+        return match crate::routes::fabushi_workflows::create_workflow_from_json(
+            wf_svc,
+            &payload,
+            bot_id,
+            Some(auth.user_id.0.to_string()),
+        ) {
+            Ok(rec) => (
+                StatusCode::CREATED,
+                Json(crate::routes::fabushi_workflows::workflow_record_to_cron_dto(
+                    wf_svc, &rec,
+                )),
+            )
+                .into_response(),
+            Err(e) => crate::routes::fabushi_workflows::map_workflow_service_err(e),
+        };
+    }
 
     let mut routine = CronRoutine::new("cron_check".to_string(), schedule.clone())
         .with_time_zone(timezone.clone());
@@ -6087,12 +6190,6 @@ pub async fn hermes_cron_create(
         }
     }
 
-    if let Some(bid) = requested_bid {
-        if let Err(resp) = authorize_cron_bot_for_chat(&state, auth.user_id, bid, chat_id) {
-            return resp;
-        }
-    }
-
     let engine = resolve_hermes_for_bot(&state, requested_bid.or(q.bot_id));
     match engine.store().create_cron_job(CreateCronJobRequest {
         id: job_id,
@@ -6128,6 +6225,31 @@ pub async fn hermes_cron_patch(
     Query(q): Query<OptionalBotScopeQuery>,
     Json(payload): Json<Value>,
 ) -> Response {
+    let wf_svc = state.harness.workflow_service();
+    if let Ok(Some(existing_wf)) = wf_svc.get_workflow(&job_id) {
+        if let Err(resp) = crate::routes::fabushi_workflows::authorize_workflow_access(
+            &state,
+            auth.user_id,
+            &existing_wf,
+        ) {
+            return resp;
+        }
+        let patch = match crate::routes::fabushi_workflows::build_update_input_from_json(&payload) {
+            Ok(p) => p,
+            Err(e) => return crate::routes::fabushi_workflows::map_workflow_service_err(e),
+        };
+        return match wf_svc.update_workflow(&job_id, patch) {
+            Ok(updated) => (
+                StatusCode::OK,
+                Json(crate::routes::fabushi_workflows::workflow_record_to_cron_dto(
+                    wf_svc, &updated,
+                )),
+            )
+                .into_response(),
+            Err(e) => crate::routes::fabushi_workflows::map_workflow_service_err(e),
+        };
+    }
+
     let scoped_bid = q.bot_id.or_else(|| parse_bot_id_u64(payload.get("bot_id")));
     let (engine, existing) = match resolve_engine_for_cron_job(&state, scoped_bid, &job_id) {
         Ok(Some(pair)) => pair,
@@ -6246,6 +6368,25 @@ pub async fn hermes_cron_delete(
     Path(job_id): Path<String>,
     Query(q): Query<OptionalBotScopeQuery>,
 ) -> Response {
+    let wf_svc = state.harness.workflow_service();
+    if let Ok(Some(existing_wf)) = wf_svc.get_workflow(&job_id) {
+        if let Err(resp) = crate::routes::fabushi_workflows::authorize_workflow_access(
+            &state,
+            auth.user_id,
+            &existing_wf,
+        ) {
+            return resp;
+        }
+        return match wf_svc.delete_workflow(&job_id) {
+            Ok(deleted) => (
+                StatusCode::OK,
+                Json(json!({ "deleted": deleted, "job_id": job_id })),
+            )
+                .into_response(),
+            Err(e) => crate::routes::fabushi_workflows::map_workflow_service_err(e),
+        };
+    }
+
     let (engine, existing) = match resolve_engine_for_cron_job(&state, q.bot_id, &job_id) {
         Ok(Some(pair)) => pair,
         Ok(None) => {
@@ -6280,7 +6421,64 @@ pub async fn hermes_cron_run(
     State(state): State<Arc<AppState>>,
     Path(job_id): Path<String>,
     Query(q): Query<OptionalBotScopeQuery>,
+    body: Bytes,
 ) -> Response {
+    let run_payload = if body.is_empty() {
+        json!({})
+    } else {
+        match crate::routes::parse_json_object(&body) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        }
+    };
+    let dry_run = run_payload
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let inputs = run_payload.get("inputs").cloned().unwrap_or(Value::Null);
+
+    let wf_svc = state.harness.workflow_service();
+    if let Ok(Some(existing_wf)) = wf_svc.get_workflow(&job_id) {
+        if let Err(resp) = crate::routes::fabushi_workflows::authorize_workflow_access(
+            &state,
+            auth.user_id,
+            &existing_wf,
+        ) {
+            return resp;
+        }
+        return match wf_svc.run_workflow_now(&job_id, dry_run, inputs).await {
+            Ok(report) => {
+                let summary = crate::routes::fabushi_workflows::summarize_run_report(&report);
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "run_id": report.run_id,
+                        "job_id": job_id,
+                        "workflow_id": report.workflow_id,
+                        "job_name": existing_wf.name,
+                        "runtime": report.runtime,
+                        "status": report.status.as_str(),
+                        "dry_run": report.dry_run,
+                        "response_text": summary,
+                        "output": summary,
+                        "summary": summary,
+                        "llm_tokens_used": report.llm_tokens_used,
+                        "duration_ms": report.duration_ms,
+                        "traces": report.traces,
+                        "step_outputs": report.step_outputs,
+                        "pending_takeover": report.pending_takeover,
+                        "pending_approval_reason": report.pending_approval_reason,
+                        "next_run_at": report.next_run_at_ms,
+                        "next_run_at_ms": report.next_run_at_ms,
+                        "error": report.error,
+                    })),
+                )
+                    .into_response()
+            }
+            Err(e) => crate::routes::fabushi_workflows::map_workflow_service_err(e),
+        };
+    }
+
     let (engine, existing) = match resolve_engine_for_cron_job(&state, q.bot_id, &job_id) {
         Ok(Some(pair)) => pair,
         Ok(None) => {
@@ -6311,7 +6509,111 @@ pub async fn hermes_cron_run(
                     .await;
                 }
             }
-            (StatusCode::OK, Json(json!(outcome))).into_response()
+            let run_id = format!("crun_{}", Uuid::new_v4().simple());
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "run_id": run_id,
+                    "job_id": outcome.job_id,
+                    "job_name": outcome.job_name,
+                    "status": outcome.status,
+                    "response_text": outcome.response_text,
+                    "output": outcome.response_text,
+                    "summary": outcome.response_text,
+                    "target_chat_id": outcome.target_chat_id,
+                    "next_run_at": outcome.next_run_at,
+                    "duration_ms": outcome.duration_ms,
+                    "traces": [],
+                    "llm_tokens_used": 0,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => map_telegram_err(e),
+    }
+}
+
+pub async fn hermes_cron_history(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(job_id): Path<String>,
+    Query(q): Query<CronHistoryQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(20).clamp(1, 200);
+    let wf_svc = state.harness.workflow_service();
+    if let Ok(Some(existing_wf)) = wf_svc.get_workflow(&job_id) {
+        if let Err(resp) = crate::routes::fabushi_workflows::authorize_workflow_access(
+            &state,
+            auth.user_id,
+            &existing_wf,
+        ) {
+            return resp;
+        }
+        return match wf_svc.list_runs(Some(&job_id), limit) {
+            Ok(runs) => {
+                let history: Vec<Value> = runs
+                    .iter()
+                    .map(crate::routes::fabushi_workflows::workflow_run_state_to_history_dto)
+                    .collect();
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "job_id": job_id,
+                        "workflow_id": job_id,
+                        "history": history,
+                        "runs": history,
+                        "total": history.len(),
+                    })),
+                )
+                    .into_response()
+            }
+            Err(e) => crate::routes::fabushi_workflows::map_workflow_service_err(e),
+        };
+    }
+
+    let (engine, existing) = match resolve_engine_for_cron_job(&state, q.bot_id, &job_id) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "cron_not_found",
+                "Cron job not found",
+            );
+        }
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = authorize_cron_job_access(&state, &engine, auth.user_id, &existing) {
+        return resp;
+    }
+
+    match engine.store().list_cron_history(&job_id, limit) {
+        Ok(rows) => {
+            let history: Vec<Value> = rows
+                .into_iter()
+                .map(|r| {
+                    json!({
+                        "id": r.id,
+                        "run_id": r.id,
+                        "job_id": r.job_id,
+                        "run_at": r.run_at,
+                        "status": r.status,
+                        "output_preview": r.output_preview,
+                        "summary": r.output_preview,
+                        "error": r.error,
+                        "duration_ms": r.duration_ms,
+                    })
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "job_id": job_id,
+                    "history": history,
+                    "runs": history,
+                    "total": history.len(),
+                })),
+            )
+                .into_response()
         }
         Err(e) => map_telegram_err(e),
     }

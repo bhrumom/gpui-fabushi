@@ -9,10 +9,11 @@ use serde_json::{Value, json};
 use tempfile::tempdir;
 
 use crate::engine::runner::ToolExecutor;
+use crate::scheduler::MisfirePolicy;
 use crate::storage::FabushiStateDb;
 use crate::workflows::browser_bridge::{
-    BrowserRouteError, BrowserRunOutcome, ExecutionSurface, ResolvedBrowserRoute,
-    WorkflowBrowserBackend, select_browser_route,
+    BrowserRouteError, BrowserRunOutcome, BrowserRunRequest, ExecutionSurface,
+    ResolvedBrowserRoute, WorkflowBrowserBackend, select_browser_route,
 };
 use crate::workflows::model::{
     BrowserExecutionTarget, DurableWorkflow, FlowNode, FlowNodeKind, PredicateExpr, RunOp,
@@ -106,27 +107,27 @@ struct MockBrowserBackend {
 
 #[async_trait]
 impl WorkflowBrowserBackend for MockBrowserBackend {
-    async fn run_script(
-        &self,
-        run_id: &str,
-        node_id: &str,
-        route: ResolvedBrowserRoute,
-        _app: &AutomationScriptApp,
-        _params: &BTreeMap<String, String>,
-    ) -> Result<BrowserRunOutcome, String> {
-        self.routes_used.lock().push(route);
+    async fn run_script(&self, req: &BrowserRunRequest) -> Result<BrowserRunOutcome, String> {
+        self.routes_used.lock().push(req.route);
         if self.trigger_takeover {
             return Ok(BrowserRunOutcome::HumanCheckpointRequired(TakeoverRequest {
-                run_id: run_id.to_string(),
-                node_id: node_id.to_string(),
+                run_id: req.run_id.clone(),
+                node_id: req.node_id.clone(),
                 reason: "CAPTCHA verification required".to_string(),
                 page_url: Some("https://example.com/login".to_string()),
                 remote_stream_hint: Some("fabushi-remote://session/tab-1".to_string()),
+                checkpoint_kind: Some("captcha_challenge".to_string()),
+                screenshot_path: None,
+                step_index: Some(0),
             }));
         }
         Ok(BrowserRunOutcome::Completed {
-            route,
+            route: req.route,
             extracted: json!({ "price": "199.00" }),
+            final_url: Some("https://example.com/item".to_string()),
+            step_traces: Vec::new(),
+            screenshot_path: None,
+            host_facts: None,
         })
     }
 }
@@ -214,6 +215,28 @@ async fn zero_token_http_dedupe_foreach_mcp_and_cross_run_deduplication() {
         .with_http_client(http.clone())
         .with_secret_resolver(secrets);
 
+    let mut notify_node = FlowNode::new(
+        "notify",
+        "Notify Telegram via MCP",
+        FlowNodeKind::Run {
+            max_loop_items: 64,
+            ops: vec![RunOp::ForEach {
+                items_expr: "$steps.fetch_and_dedupe.new_items".to_string(),
+                output_key: Some("sent".to_string()),
+                body: vec![RunOp::ToolCall {
+                    tool_name: "telegram.send_message".to_string(),
+                    args: json!({
+                        "text": "New PR {{ $item.id }}: {{ $item.title }}"
+                    }),
+                    output_key: None,
+                }],
+            }],
+        },
+    );
+    notify_node.when = Some(PredicateExpr::NonEmpty {
+        value: json!("{{ $steps.fetch_and_dedupe.new_items }}"),
+    });
+
     let workflow = DurableWorkflow {
         workflow_id: "wf_github_watch".to_string(),
         name: "GitHub PR Watch".to_string(),
@@ -221,18 +244,17 @@ async fn zero_token_http_dedupe_foreach_mcp_and_cross_run_deduplication() {
         description: "Fetch PRs, dedupe via SQLite KV, notify Telegram at 0 tokens".to_string(),
         self_heal: SelfHealPolicy::default(),
         nodes: vec![
-            FlowNode {
-                id: "trigger".to_string(),
-                title: "Cron Trigger".to_string(),
-                kind: FlowNodeKind::Trigger {
+            FlowNode::new(
+                "trigger",
+                "Cron Trigger",
+                FlowNodeKind::Trigger {
                     source: "schedule".to_string(),
                 },
-                when: None,
-            },
-            FlowNode {
-                id: "fetch_and_dedupe".to_string(),
-                title: "Fetch + KV Dedupe".to_string(),
-                kind: FlowNodeKind::Run {
+            ),
+            FlowNode::new(
+                "fetch_and_dedupe",
+                "Fetch + KV Dedupe",
+                FlowNodeKind::Run {
                     max_loop_items: 64,
                     ops: vec![
                         RunOp::HttpFetch {
@@ -261,29 +283,8 @@ async fn zero_token_http_dedupe_foreach_mcp_and_cross_run_deduplication() {
                         },
                     ],
                 },
-                when: None,
-            },
-            FlowNode {
-                id: "notify".to_string(),
-                title: "Notify Telegram via MCP".to_string(),
-                kind: FlowNodeKind::Run {
-                    max_loop_items: 64,
-                    ops: vec![RunOp::ForEach {
-                        items_expr: "$steps.fetch_and_dedupe.new_items".to_string(),
-                        output_key: Some("sent".to_string()),
-                        body: vec![RunOp::ToolCall {
-                            tool_name: "telegram.send_message".to_string(),
-                            args: json!({
-                                "text": "New PR {{ $item.id }}: {{ $item.title }}"
-                            }),
-                            output_key: None,
-                        }],
-                    }],
-                },
-                when: Some(PredicateExpr::NonEmpty {
-                    value: json!("{{ $steps.fetch_and_dedupe.new_items }}"),
-                }),
-            },
+            ),
+            notify_node,
         ],
     };
 
@@ -384,10 +385,10 @@ async fn mobile_browser_routing_and_durable_human_checkpoint_takeover_resume() {
             .to_string(),
         self_heal: SelfHealPolicy::default(),
         nodes: vec![
-            FlowNode {
-                id: "preflight".to_string(),
-                title: "Preflight HTTP".to_string(),
-                kind: FlowNodeKind::Run {
+            FlowNode::new(
+                "preflight",
+                "Preflight HTTP",
+                FlowNodeKind::Run {
                     max_loop_items: 16,
                     ops: vec![RunOp::HttpFetch {
                         method: "GET".to_string(),
@@ -397,27 +398,27 @@ async fn mobile_browser_routing_and_durable_human_checkpoint_takeover_resume() {
                         output_key: Some("health".to_string()),
                     }],
                 },
-                when: None,
-            },
-            FlowNode {
-                id: "web_step".to_string(),
-                title: "Browser Checkout Check".to_string(),
-                kind: FlowNodeKind::Run {
+            ),
+            FlowNode::new(
+                "web_step",
+                "Browser Checkout Check",
+                FlowNodeKind::Run {
                     max_loop_items: 16,
                     ops: vec![RunOp::BrowserScript {
                         app: sample_browser_app(),
                         params: BTreeMap::new(),
                         route: BrowserExecutionTarget::Auto,
                         has_http_fallback: false,
+                        session_namespace: None,
+                        auto_checkpoint_on_protected_page: true,
                         output_key: Some("web".to_string()),
                     }],
                 },
-                when: None,
-            },
-            FlowNode {
-                id: "finish".to_string(),
-                title: "Push Result".to_string(),
-                kind: FlowNodeKind::Run {
+            ),
+            FlowNode::new(
+                "finish",
+                "Push Result",
+                FlowNodeKind::Run {
                     max_loop_items: 16,
                     ops: vec![RunOp::ToolCall {
                         tool_name: "telegram.send_message".to_string(),
@@ -425,8 +426,7 @@ async fn mobile_browser_routing_and_durable_human_checkpoint_takeover_resume() {
                         output_key: None,
                     }],
                 },
-                when: None,
-            },
+            ),
         ],
     };
 
@@ -437,7 +437,10 @@ async fn mobile_browser_routing_and_durable_human_checkpoint_takeover_resume() {
     assert_eq!(paused.status, WorkflowRunStatus::PausedForTakeover);
     assert_eq!(paused.llm_tokens_used, 0);
     assert_eq!(http.call_count.load(Ordering::SeqCst), 1);
-    assert_eq!(*browser.routes_used.lock(), vec![ResolvedBrowserRoute::RemoteDesktop]);
+    assert_eq!(
+        *browser.routes_used.lock(),
+        vec![ResolvedBrowserRoute::RemoteDesktop]
+    );
     assert!(paused.pending_takeover.is_some());
 
     // User completes CAPTCHA on mobile -> resume run -> preflight is NOT re-executed!
@@ -478,10 +481,10 @@ async fn zero_token_first_ai_on_failure_produces_gated_self_heal_proposal() {
             require_approval: true,
             max_attempts: 2,
         },
-        nodes: vec![FlowNode {
-            id: "scrape".to_string(),
-            title: "Scrape".to_string(),
-            kind: FlowNodeKind::Run {
+        nodes: vec![FlowNode::new(
+            "scrape",
+            "Scrape",
+            FlowNodeKind::Run {
                 max_loop_items: 16,
                 ops: vec![RunOp::ToolCall {
                     tool_name: "scrape.dom".to_string(),
@@ -489,8 +492,7 @@ async fn zero_token_first_ai_on_failure_produces_gated_self_heal_proposal() {
                     output_key: None,
                 }],
             },
-            when: None,
-        }],
+        )],
     };
 
     let failed = engine
@@ -513,7 +515,10 @@ async fn zero_token_first_ai_on_failure_produces_gated_self_heal_proposal() {
         .expect("re-run healed workflow");
     assert_eq!(healed.status, WorkflowRunStatus::Completed);
     assert_eq!(healed.llm_tokens_used, 0);
-    assert_eq!(healed.step_outputs["scrape"]["healed_output"]["healed"], json!(true));
+    assert_eq!(
+        healed.step_outputs["scrape"]["healed_output"]["healed"],
+        json!(true)
+    );
 }
 
 #[tokio::test]
@@ -555,6 +560,7 @@ async fn shell_script_and_scheduler_adapter_execute_at_zero_tokens() {
         name: "Pure Script Test".to_string(),
         schedule: ScheduleSpec::OnceAt { run_at_ms: 0 },
         payload_json: serde_json::to_string(&payload).expect("serialize payload"),
+        misfire_policy: MisfirePolicy::default(),
         enabled: true,
         next_run_at_ms: Some(0),
         lease_owner: None,
@@ -562,7 +568,10 @@ async fn shell_script_and_scheduler_adapter_execute_at_zero_tokens() {
     };
 
     let adapter = WorkflowSchedulerAdapter::new(engine);
-    let out = adapter.execute(&job, "sched_run_1").await.expect("scheduled run");
+    let out = adapter
+        .execute(&job, "sched_run_1")
+        .await
+        .expect("scheduled run");
     assert_eq!(out["status"], json!("completed"));
     assert_eq!(out["llm_tokens_used"], json!(0));
     let stdout = out["step_outputs"]["run_script"]["script"]["stdout"]

@@ -87,6 +87,21 @@ pub struct CronHistoryEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledWorkflowItem {
+    pub id: String,
+    pub name: String,
+    pub mode_label: String,
+    pub schedule_label: String,
+    pub next_run_label: Option<String>,
+    pub status_label: String,
+    pub enabled: bool,
+    pub is_local_workflow: bool,
+    pub last_run_summary: Option<String>,
+    pub pending_checkpoint_run_id: Option<String>,
+    pub pending_checkpoint_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TasksWorkspaceAction {
     RefreshAll,
     CreateTask(String),
@@ -145,6 +160,27 @@ pub enum TasksWorkspaceAction {
     },
     RunCronNow(String),
     DeleteCronJob(String),
+    DryRunWorkflowOrCron {
+        id: String,
+        is_local_workflow: bool,
+    },
+    RunWorkflowOrCron {
+        id: String,
+        is_local_workflow: bool,
+    },
+    ToggleWorkflowOrCron {
+        id: String,
+        enabled: bool,
+        is_local_workflow: bool,
+    },
+    DeleteWorkflowOrCron {
+        id: String,
+        is_local_workflow: bool,
+    },
+    ResumeWorkflowCheckpoint {
+        run_id: String,
+        workflow_id: String,
+    },
     SaveHeartbeat(HermesHeartbeatConfigDto),
     SearchSessions(String),
     BranchSession(String),
@@ -246,6 +282,7 @@ pub struct GlobalTasksWorkspace {
     pub terminal_backend: String,
     pub terminal_processes: Vec<HermesTerminalProcessDto>,
     pub cron_jobs: Vec<HermesCronJobDto>,
+    pub scheduled_workflows: Vec<ScheduledWorkflowItem>,
     pub cron_history: Vec<CronHistoryEntry>,
     pub cron_name_draft: String,
     pub cron_schedule_draft: String,
@@ -321,6 +358,7 @@ impl GlobalTasksWorkspace {
             terminal_backend: "local".to_string(),
             terminal_processes: Vec::new(),
             cron_jobs: Vec::new(),
+            scheduled_workflows: Vec::new(),
             cron_history: Vec::new(),
             cron_name_draft: String::new(),
             cron_schedule_draft: "*/15 * * * *".to_string(),
@@ -486,6 +524,14 @@ impl GlobalTasksWorkspace {
 
     pub fn sync_cron_jobs(&mut self, jobs: Vec<HermesCronJobDto>) {
         self.cron_jobs = jobs;
+    }
+
+    pub fn sync_scheduled_workflows(&mut self, items: Vec<ScheduledWorkflowItem>) {
+        self.scheduled_workflows = items;
+    }
+
+    pub fn sync_cron_history(&mut self, history: Vec<CronHistoryEntry>) {
+        self.cron_history = history;
     }
 
     pub fn sync_heartbeat(&mut self, hb: HermesHeartbeatConfigDto) {
@@ -847,19 +893,354 @@ impl Render for GlobalTasksWorkspace {
                 div().flex().flex_col().gap(px(8.0)).children(rows).into_any_element()
             }
             TasksWorkspaceTab::Cron => {
-                let rows: Vec<AnyElement> = if self.cron_jobs.is_empty() {
-                    vec![summary_row(
-                        tr_str(&lang, "定时与心跳", "Schedules & Heartbeat").to_string(),
-                        tr_str(&lang, "由 Fabushi 响应式调度器驱动。", "Driven by the unified Fabushi reactive scheduler.").to_string(),
-                    )]
+                let is_zh = lang.starts_with("zh");
+                let amber: u32 = 0xD97706;
+                let mut combined: Vec<ScheduledWorkflowItem> = self.scheduled_workflows.clone();
+                for j in &self.cron_jobs {
+                    if combined.iter().any(|it| it.id == j.job_id) {
+                        continue;
+                    }
+                    let next_label = j.next_run_ms.and_then(|ms| {
+                        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+                            .map(|dt| dt.to_rfc3339())
+                    });
+                    combined.push(ScheduledWorkflowItem {
+                        id: j.job_id.clone(),
+                        name: j.name.clone(),
+                        mode_label: tr_str(&lang, "AI 定时", "AI Cron").to_string(),
+                        schedule_label: j.schedule.clone(),
+                        next_run_label: next_label,
+                        status_label: if j.enabled {
+                            tr_str(&lang, "运行中", "Active").to_string()
+                        } else {
+                            tr_str(&lang, "已暂停", "Paused").to_string()
+                        },
+                        enabled: j.enabled,
+                        is_local_workflow: false,
+                        last_run_summary: j
+                            .last_status
+                            .clone()
+                            .or_else(|| (!j.prompt.trim().is_empty()).then(|| j.prompt.clone())),
+                        pending_checkpoint_run_id: None,
+                        pending_checkpoint_reason: None,
+                    });
+                }
+
+                let mut rows: Vec<AnyElement> = Vec::new();
+                if combined.is_empty() {
+                    rows.push(summary_row(
+                        tr_str(&lang, "定时工作流与调度", "Scheduled Workflows & Cron")
+                            .to_string(),
+                        tr_str(
+                            &lang,
+                            "当前暂无内部定时工作流。在对话中创建纯脚本/浏览器工作流或前往「工作流」画布即可统一调度。",
+                            "No internal scheduled workflows yet. Create a zero-token script/browser workflow in chat or Workflows Studio.",
+                        )
+                        .to_string(),
+                    ));
                 } else {
-                    self.cron_jobs
-                        .iter()
-                        .take(24)
-                        .map(|j| summary_row(j.name.clone(), format!("{} · {}", j.schedule, j.prompt)))
-                        .collect()
-                };
-                div().flex().flex_col().gap(px(8.0)).children(rows).into_any_element()
+                    for item in combined.into_iter().take(32) {
+                        let id_dry = item.id.clone();
+                        let id_run = item.id.clone();
+                        let id_tog = item.id.clone();
+                        let id_del = item.id.clone();
+                        let is_local = item.is_local_workflow;
+                        let enabled = item.enabled;
+                        let has_cp = item.pending_checkpoint_run_id.is_some();
+                        let status_color = if has_cp {
+                            amber
+                        } else if enabled {
+                            pal.success
+                        } else {
+                            pal.text_secondary
+                        };
+
+                        let mut meta_parts = vec![item.schedule_label.clone()];
+                        if let Some(ref next_at) = item.next_run_label {
+                            meta_parts.push(if is_zh {
+                                format!("下次执行: {next_at}")
+                            } else {
+                                format!("Next: {next_at}")
+                            });
+                        }
+
+                        let mut card = div()
+                            .w_full()
+                            .px(px(14.0))
+                            .py(px(11.0))
+                            .rounded(px(10.0))
+                            .bg(rgb(pal.card_bg))
+                            .border_1()
+                            .border_color(rgb(if has_cp { amber } else { pal.border_fg }))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(pal.text_primary))
+                                                    .child(item.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(TdesktopThemePalette::rgba_with_alpha(
+                                                        pal.accent, 0.16,
+                                                    ))
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(pal.accent))
+                                                    .child(item.mode_label.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(TdesktopThemePalette::rgba_with_alpha(
+                                                        status_color,
+                                                        0.16,
+                                                    ))
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(status_color))
+                                                    .child(item.status_label.clone()),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(pal.text_secondary))
+                                    .child(meta_parts.join(" · ")),
+                            );
+
+                        if let Some(ref last) = item.last_run_summary {
+                            card = card.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(pal.text_secondary))
+                                    .child(if is_zh {
+                                        format!("最近结果: {last}")
+                                    } else {
+                                        format!("Last run: {last}")
+                                    }),
+                            );
+                        }
+
+                        if let Some(cp_run_id) = item.pending_checkpoint_run_id.clone() {
+                            let cp_wf_id = item.id.clone();
+                            let cp_reason = item.pending_checkpoint_reason.clone().unwrap_or_else(
+                                || {
+                                    tr_str(
+                                        &lang,
+                                        "需要完成人工登录/验证码或审批后继续",
+                                        "Human login/CAPTCHA or approval required to continue",
+                                    )
+                                    .to_string()
+                                },
+                            );
+                            card = card.child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(TdesktopThemePalette::rgba_with_alpha(amber, 0.14))
+                                    .border_1()
+                                    .border_color(rgb(amber))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(amber))
+                                            .child(cp_reason),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .bg(rgb(amber))
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(pal.active_button_fg))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.pending_action = Some(
+                                                        TasksWorkspaceAction::ResumeWorkflowCheckpoint {
+                                                            run_id: cp_run_id.clone(),
+                                                            workflow_id: cp_wf_id.clone(),
+                                                        },
+                                                    );
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(tr_str(&lang, "继续执行", "Resume")),
+                                    ),
+                            );
+                        }
+
+                        card = card.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .pt(px(2.0))
+                                .child(
+                                    div()
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(pal.input_bg))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(pal.text_primary))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.pending_action = Some(
+                                                    TasksWorkspaceAction::DryRunWorkflowOrCron {
+                                                        id: id_dry.clone(),
+                                                        is_local_workflow: is_local,
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tr_str(&lang, "试跑 (Dry-Run)", "Test Run (Dry)")),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(pal.accent))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(pal.active_button_fg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.pending_action = Some(
+                                                    TasksWorkspaceAction::RunWorkflowOrCron {
+                                                        id: id_run.clone(),
+                                                        is_local_workflow: is_local,
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tr_str(&lang, "立即运行", "Run Now")),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(pal.input_bg))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(pal.text_primary))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.pending_action = Some(
+                                                    TasksWorkspaceAction::ToggleWorkflowOrCron {
+                                                        id: id_tog.clone(),
+                                                        enabled: !enabled,
+                                                        is_local_workflow: is_local,
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(if enabled {
+                                            tr_str(&lang, "暂停", "Pause")
+                                        } else {
+                                            tr_str(&lang, "恢复", "Resume")
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(TdesktopThemePalette::rgba_with_alpha(pal.danger, 0.14))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(pal.danger))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.pending_action = Some(
+                                                    TasksWorkspaceAction::DeleteWorkflowOrCron {
+                                                        id: id_del.clone(),
+                                                        is_local_workflow: is_local,
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(tr_str(&lang, "删除", "Delete")),
+                                ),
+                        );
+
+                        rows.push(card.into_any_element());
+                    }
+                }
+
+                if !self.cron_history.is_empty() {
+                    rows.push(
+                        div()
+                            .pt(px(6.0))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.text_secondary))
+                            .child(tr_str(&lang, "最近执行记录", "Recent Execution History"))
+                            .into_any_element(),
+                    );
+                    for entry in self.cron_history.iter().take(20) {
+                        let ts_str = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+                            entry.ran_at_ms,
+                        )
+                        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                        .unwrap_or_default();
+                        rows.push(summary_row(
+                            format!("{} · [{}] · {}", entry.job_name, entry.status, ts_str),
+                            entry.summary.clone(),
+                        ));
+                    }
+                }
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children(rows)
+                    .into_any_element()
             }
             TasksWorkspaceTab::Sessions => summary_row(
                 tr_str(&lang, "会话与模型", "Sessions & Providers").to_string(),

@@ -179,6 +179,16 @@ pub struct WorkflowHudRun {
     pub status: WorkflowRunStatus,
     pub started_at: String,
     pub steps: Vec<WorkflowHudStep>,
+    #[serde(default)]
+    pub runtime: String,
+    #[serde(default)]
+    pub llm_tokens_used: u64,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_checkpoint_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_message: Option<String>,
 }
 
 /// User-created workflow organization folder persisted in `<data_dir>/workflow-folders.json`.

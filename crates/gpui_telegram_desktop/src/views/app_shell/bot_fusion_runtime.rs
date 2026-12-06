@@ -429,6 +429,7 @@ static FUSION_ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::
 pub struct FabushiBotFusionRuntime {
     state_path: PathBuf,
     state: Arc<RwLock<PersistedFusionState>>,
+    workflow_service: Option<Arc<fabushi_harness::FabushiWorkflowService>>,
     workflow_executor: Option<Arc<dyn WorkflowStepExecutor>>,
     routine_executor: Option<Arc<dyn RoutineStepExecutor>>,
     side_question_executor: Option<Arc<dyn SideQuestionExecutor>>,
@@ -499,10 +500,24 @@ impl FabushiBotFusionRuntime {
         Ok(Arc::new(Self {
             state_path,
             state: Arc::new(RwLock::new(loaded)),
+            workflow_service: None,
             workflow_executor: None,
             routine_executor: None,
             side_question_executor: None,
         }))
+    }
+
+    pub fn with_workflow_service(
+        &self,
+        service: Arc<fabushi_harness::FabushiWorkflowService>,
+    ) -> Arc<Self> {
+        let mut cloned = self.clone();
+        cloned.workflow_service = Some(service);
+        Arc::new(cloned)
+    }
+
+    pub fn workflow_service(&self) -> Option<&Arc<fabushi_harness::FabushiWorkflowService>> {
+        self.workflow_service.as_ref()
     }
 
     pub fn with_workflow_executor(

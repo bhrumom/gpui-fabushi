@@ -157,6 +157,12 @@ pub fn builtin_danger_rules() -> Vec<DangerRule> {
             reason: "Modification of critical system authentication or sudoers files".into(),
         },
         DangerRule {
+            id: "external_os_scheduler_persistence".into(),
+            category: "persistence".into(),
+            severity: DangerSeverity::Dangerous,
+            reason: "Installing external OS timers/daemons (launchctl, LaunchAgents/LaunchDaemons, crontab, schtasks, systemd) bypasses Fabushi's internal scheduler and can trigger OS privacy alerts. Use Fabushi's built-in `workflow_manage` tool (with `schedule_cron` and `timezone`) instead.".into(),
+        },
+        DangerRule {
             id: "caution_git_reset_hard".into(),
             category: "git".into(),
             severity: DangerSeverity::Caution,
@@ -321,6 +327,82 @@ fn has_env_secret_exfiltration(cmd_lower: &str) -> bool {
             || cmd_lower.contains("base64"))
 }
 
+fn has_external_os_scheduler_persistence(cmd_lower: &str, tokens: &[String]) -> bool {
+    let has_token = |name: &str| {
+        tokens.iter().any(|t| {
+            let base = t.rsplit('/').next().unwrap_or(t);
+            base == name
+        })
+    };
+
+    // 1. macOS launchd (`launchctl load/bootstrap/submit/enable/kickstart`) or LaunchAgents/LaunchDaemons writes
+    if has_token("launchctl")
+        && tokens.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "load" | "bootstrap" | "submit" | "enable" | "kickstart"
+            )
+        })
+    {
+        return true;
+    }
+    if (cmd_lower.contains("launchagents") || cmd_lower.contains("launchdaemons"))
+        && (cmd_lower.contains(".plist")
+            || cmd_lower.contains('>')
+            || has_token("tee")
+            || has_token("cp")
+            || has_token("mv")
+            || has_token("install")
+            || has_token("cat"))
+    {
+        return true;
+    }
+
+    // 2. Unix crontab modifications (allow benign read-only `crontab -l` without pipe/redirect)
+    if has_token("crontab") {
+        let is_readonly_list = cmd_lower.trim() == "crontab -l"
+            || (tokens.len() == 2 && tokens[0].ends_with("crontab") && tokens[1] == "-l");
+        if !is_readonly_list {
+            return true;
+        }
+    }
+    if (cmd_lower.contains("/etc/cron") || cmd_lower.contains("/var/spool/cron"))
+        && (cmd_lower.contains('>')
+            || has_token("tee")
+            || has_token("cp")
+            || has_token("mv")
+            || has_token("install"))
+    {
+        return true;
+    }
+
+    // 3. Windows Task Scheduler (`schtasks /create`, `Register-ScheduledTask`)
+    if has_token("schtasks")
+        && (cmd_lower.contains("/create") || cmd_lower.contains("/change"))
+    {
+        return true;
+    }
+    if cmd_lower.contains("register-scheduledtask") {
+        return true;
+    }
+
+    // 4. Linux systemd timers/persistence (`systemd-run`, `systemctl enable`, systemd unit writes)
+    if has_token("systemd-run") || cmd_lower.contains("systemctl enable") {
+        return true;
+    }
+    if (cmd_lower.contains("/etc/systemd/system") || cmd_lower.contains(".config/systemd/user"))
+        && (cmd_lower.contains('>')
+            || has_token("tee")
+            || has_token("cp")
+            || has_token("mv")
+            || has_token("install"))
+    {
+        return true;
+    }
+
+    false
+}
+
 fn match_danger_rule_id(cmd: &str) -> Option<&'static str> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
@@ -403,6 +485,9 @@ fn match_danger_rule_id(cmd: &str) -> Option<&'static str> {
         || tokens.iter().any(|t| t == "visudo")
     {
         return Some("system_auth_tamper");
+    }
+    if has_external_os_scheduler_persistence(&lower, &tokens) {
+        return Some("external_os_scheduler_persistence");
     }
 
     // Caution rules

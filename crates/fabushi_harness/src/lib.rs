@@ -158,8 +158,12 @@ pub use memory::{
 };
 pub use runtime_core::HarnessTurnFence;
 pub use scheduler::{
-    FabushiScheduler, FileWatchEvent, JobExecutor, JobRunRecord, JobRunStatus, ScheduleSpec,
-    ScheduledJob, SchedulerConfig, SchedulerError,
+    CompiledCron, FabushiScheduler, FileWatchEvent, JobExecutionContext, JobExecutor,
+    JobRunRecord, JobRunStatus, MisfirePolicy, ParsedCronExpression, ScheduleSpec,
+    ScheduledFirePreview, ScheduledJob, SchedulerConfig, SchedulerError, SchedulerStore,
+    compute_next_cron_run_ms, format_schedule_timestamp, parse_cron_expression,
+    parse_every_interval_ms, parse_timezone, preview_next_runs, preview_next_runs_formatted,
+    validate_schedule_spec,
 };
 pub use security::approval::{
     ApprovalCheckResult, ApprovalLedger, ApprovalPolicyError, SanitizedArguments,
@@ -193,12 +197,19 @@ pub use vault::{
     KeyringBackend, OsKeyringProvider, SecretOrigin, SecretReadResult, SecretStore, VaultError,
 };
 pub use workflows::{
-    AiStepOutcome, BrowserExecutionTarget, BrowserRouteError, BrowserRunOutcome,
-    DurableWorkflow, DurableWorkflowEngine, ExecutionSurface, FlowNode, FlowNodeKind,
-    PredicateExpr, ResolvedBrowserRoute, RunOp, SelfHealPatchProposal, SelfHealPolicy,
-    TakeoverRequest, WorkflowAiDriver, WorkflowBrowserBackend, WorkflowEngineError,
-    WorkflowHttpClient, WorkflowRunReport, WorkflowRunState, WorkflowRunStatus,
-    ScheduledWorkflowPayload, WorkflowSchedulerAdapter, WorkflowSecretResolver, WorkflowStateStore, select_browser_route,
+    AiStepOutcome, BotBrowserWorkflowBackend, BrowserExecutionTarget, BrowserRouteError,
+    BrowserRunOutcome, BrowserRunRequest, CreateWorkflowInput, DurableWorkflow,
+    DurableWorkflowEngine, ExecutionSurface, FABUSHI_INTERNAL_RUNTIME, FabushiWorkflowService, FlowNode, FlowNodeKind,
+    NodeErrorPolicy, NodeExecutionTrace, PredicateExpr, QuickBrowserWorkflowRequest,
+    QuickScriptWorkflowRequest, RegistryWorkflowJobPayload, ResolvedBrowserRoute, ResumeDecision,
+    RunOp, SafeWorkflowHttpClient, ScheduledWorkflowPayload, SelfHealPatchProposal, SelfHealPolicy,
+    TakeoverRequest, UpdateWorkflowInput, ValidationIssue, ValidationReport,
+    VaultWorkflowSecretResolver, WorkflowAiDriver, WorkflowBootRecoveryReport,
+    WorkflowBrowserBackend, WorkflowEngineError, WorkflowEventSink, WorkflowExecutionMode,
+    WorkflowHttpClient, WorkflowRecord, WorkflowRegistry, WorkflowRunOptions, WorkflowRunReport,
+    WorkflowRunState, WorkflowRunStatus, WorkflowRuntimeEvent, WorkflowSchedulerAdapter,
+    WorkflowSecretResolver, WorkflowServiceError, WorkflowStateStore,
+    detect_external_scheduler_command, select_browser_route, validate_workflow,
 };
 pub use workspace::{
     OrphanCleanupReport, WorkspaceError, WorkspaceLease, WorkspaceLeaseKind, WorkspaceManager,

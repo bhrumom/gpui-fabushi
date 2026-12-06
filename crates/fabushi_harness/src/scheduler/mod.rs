@@ -1,15 +1,20 @@
 //! Unified reactive event-driven scheduler (`FabushiScheduler`).
 //!
 //! Replaces blind `sleep` polling with:
-//! - A single `tokio::sync::Notify` + `sleep_until(earliest_deadline)` timing wheel.
+//! - A single `tokio::sync::Notify` + `sleep_until(earliest_deadline)` timing wheel
+//!   capped at <=30s slices so system sleep/wake clock jumps fire missed jobs promptly.
 //! - Native OS filesystem watching via `notify` (`kqueue`/`inotify`/`ReadDirectoryChangesW`).
 //! - Durable `scheduled_jobs` & `job_runs` persisted in [`crate::storage::FabushiStateDb`]
-//!   with explicit execution leases and startup crash recovery.
+//!   with explicit execution leases, misfire policies, manual `trigger_now`, and crash recovery.
+//! - Standard 5-field Cron expressions, macros (`@monthly`, `@daily`, `@every`), and IANA
+//!   timezones via `chrono-tz`.
 //! - Concurrent dispatch of due jobs via bounded `tokio::sync::Semaphore` so one slow job
 //!   never blocks the rest of the queue.
 
+pub mod cron;
 pub mod runtime;
-mod store;
+pub mod store;
+pub mod types;
 
 use std::path::Path;
 
@@ -17,10 +22,16 @@ use chrono::Utc;
 use notify::{Event as NotifyEvent, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
-pub use runtime::{
-    FabushiScheduler, FileWatchEvent, JobExecutor, JobRunRecord, JobRunStatus, ScheduleSpec,
-    ScheduledJob, SchedulerConfig, SchedulerError,
+pub use cron::{
+    CompiledCron, ParsedCronExpression, ScheduledFirePreview, compute_next_cron_run_ms,
+    format_schedule_timestamp, parse_cron_expression, parse_every_interval_ms, parse_timezone,
+    preview_next_runs, preview_next_runs_formatted, validate_schedule_spec,
 };
+pub use runtime::{
+    FabushiScheduler, FileWatchEvent, JobExecutionContext, JobExecutor, JobRunRecord,
+    JobRunStatus, MisfirePolicy, ScheduleSpec, ScheduledJob, SchedulerConfig, SchedulerError,
+};
+pub use store::SchedulerStore;
 
 /// Creates a standalone native OS filesystem watcher (`kqueue`/`inotify`/Win32) delivering
 /// events to an async `mpsc::Receiver<FileWatchEvent>` with zero sleep polling.

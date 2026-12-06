@@ -264,7 +264,7 @@ mod tests {
         ));
         assert!(matches!(
             mgr.create_worktree("owner-1", &repo, Some("valid-branch"), Some("--upload-pack=evil")),
-            Err(WorktreeError::InvalidBranch(_))
+            Err(WorktreeError::InvalidBaseRef(_))
         ));
 
         let rec = mgr

@@ -1,0 +1,421 @@
+//! Fail-closed workflow validator checking DAG acyclicity, cron+timezone validity,
+//! strict zero-token mode invariants, literal URL safety, and forbidding external OS
+//! schedulers (`launchctl`, `LaunchAgents`, `crontab`, `schtasks`, `systemd`) inside scripts.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::scheduler::ScheduleSpec;
+use crate::scheduler::cron::validate_schedule_spec;
+use crate::workflows::model::{
+    DurableWorkflow, FlowNodeKind, RunOp, WorkflowExecutionMode,
+};
+use crate::workflows::script_store::validate_managed_segment;
+
+/// Single structured validation finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidationIssue {
+    pub code: String,
+    pub field: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// Complete validation report returned by [`validate_workflow`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidationReport {
+    pub valid: bool,
+    pub issues: Vec<ValidationIssue>,
+}
+
+impl ValidationReport {
+    pub fn into_result(self) -> Result<(), String> {
+        if self.valid {
+            return Ok(());
+        }
+        let summary = self
+            .issues
+            .iter()
+            .map(|i| match &i.hint {
+                Some(h) => format!("[{}] {}: {} (Fix: {h})", i.code, i.field, i.message),
+                None => format!("[{}] {}: {}", i.code, i.field, i.message),
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(summary)
+    }
+}
+
+/// Patterns forbidden inside workflow scripts/commands because they install external OS timers
+/// outside Fabushi's internal `FabushiScheduler`.
+const EXTERNAL_SCHEDULER_PATTERNS: &[(&str, &str)] = &[
+    ("launchctl", "macOS launchctl"),
+    ("launchagents", "macOS LaunchAgents plist"),
+    ("launchdaemons", "macOS LaunchDaemons plist"),
+    ("crontab", "Unix crontab"),
+    ("/etc/cron", "system /etc/cron directory"),
+    ("/var/spool/cron", "system cron spool"),
+    ("schtasks", "Windows schtasks"),
+    ("register-scheduledtask", "Windows PowerShell ScheduledTask"),
+    ("systemd-run", "Linux systemd-run timer"),
+    ("systemctl enable", "Linux systemd unit enablement"),
+    ("/etc/systemd/system", "Linux system systemd unit path"),
+    (".config/systemd/user", "Linux user systemd unit path"),
+];
+
+const INTERNAL_SCHEDULE_HINT: &str = "Use Fabushi's built-in internal `schedule` field (e.g. `Cron { expression: \"0 9 1 * *\", timezone: Some(\"Asia/Shanghai\") }`) instead of installing external OS timers.";
+
+/// Validates a [`DurableWorkflow`], its [`WorkflowExecutionMode`], and optional [`ScheduleSpec`].
+pub fn validate_workflow(
+    workflow: &DurableWorkflow,
+    mode: WorkflowExecutionMode,
+    schedule: Option<&ScheduleSpec>,
+) -> ValidationReport {
+    let mut issues = Vec::new();
+
+    if let Err(msg) = validate_managed_segment("workflow_id", &workflow.workflow_id) {
+        issues.push(ValidationIssue {
+            code: "invalid_workflow_id".to_string(),
+            field: "workflow_id".to_string(),
+            message: msg,
+            hint: Some("Use a non-empty identifier with [a-zA-Z0-9._-] only".to_string()),
+        });
+    }
+
+    if workflow.name.trim().is_empty() {
+        issues.push(ValidationIssue {
+            code: "empty_name".to_string(),
+            field: "name".to_string(),
+            message: "workflow name cannot be empty".to_string(),
+            hint: Some("Provide a human-readable workflow name".to_string()),
+        });
+    }
+
+    if workflow.nodes.is_empty() {
+        issues.push(ValidationIssue {
+            code: "empty_nodes".to_string(),
+            field: "nodes".to_string(),
+            message: "workflow must contain at least one node".to_string(),
+            hint: Some("Add a Trigger and at least one Run node".to_string()),
+        });
+    }
+
+    if let Some(spec) = schedule {
+        if let Err(err) = validate_schedule_spec(spec) {
+            issues.push(ValidationIssue {
+                code: "invalid_schedule".to_string(),
+                field: "schedule".to_string(),
+                message: err.to_string(),
+                hint: Some(
+                    "Use 5-field cron (`0 9 1 * *`), macro (`@monthly`, `@daily`), `@every <dur>`, and valid IANA timezone (`Asia/Shanghai`, `UTC`)".to_string(),
+                ),
+            });
+        }
+    }
+
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    for (idx, node) in workflow.nodes.iter().enumerate() {
+        let node_field = format!("nodes[{idx}]");
+        if let Err(msg) = validate_managed_segment("node.id", &node.id) {
+            issues.push(ValidationIssue {
+                code: "invalid_node_id".to_string(),
+                field: format!("{node_field}.id"),
+                message: msg,
+                hint: Some("Use a unique node ID with [a-zA-Z0-9._-] only".to_string()),
+            });
+        } else if !seen_ids.insert(node.id.clone()) {
+            issues.push(ValidationIssue {
+                code: "duplicate_node_id".to_string(),
+                field: format!("{node_field}.id"),
+                message: format!("duplicate node id `{}`", node.id),
+                hint: Some("Assign a unique `id` to every node".to_string()),
+            });
+        }
+
+        match &node.kind {
+            FlowNodeKind::Trigger { source } => {
+                if source.trim().is_empty() {
+                    issues.push(ValidationIssue {
+                        code: "empty_trigger_source".to_string(),
+                        field: format!("{node_field}.source"),
+                        message: "trigger source cannot be empty".to_string(),
+                        hint: Some("Use e.g. `schedule`, `manual`, `webhook`, or `file_watch`".to_string()),
+                    });
+                }
+            }
+            FlowNodeKind::AiStep { prompt_template, .. } => {
+                if mode.is_strictly_zero_token() {
+                    issues.push(ValidationIssue {
+                        code: "ai_step_in_zero_token_mode".to_string(),
+                        field: format!("{node_field}.kind"),
+                        message: format!(
+                            "node `{}` uses `AiStep`, which is forbidden in `{}` mode",
+                            node.id,
+                            mode.as_str()
+                        ),
+                        hint: Some(
+                            "Remove AiStep to keep 0 LLM tokens, or switch execution mode to `hybrid_workflow`"
+                                .to_string(),
+                        ),
+                    });
+                }
+                if prompt_template.trim().is_empty() {
+                    issues.push(ValidationIssue {
+                        code: "empty_ai_prompt".to_string(),
+                        field: format!("{node_field}.prompt_template"),
+                        message: "AiStep prompt_template cannot be empty".to_string(),
+                        hint: None,
+                    });
+                }
+            }
+            FlowNodeKind::Approval { reason_template } => {
+                if reason_template.trim().is_empty() {
+                    issues.push(ValidationIssue {
+                        code: "empty_approval_reason".to_string(),
+                        field: format!("{node_field}.reason_template"),
+                        message: "Approval reason_template cannot be empty".to_string(),
+                        hint: None,
+                    });
+                }
+            }
+            FlowNodeKind::Run { ops, .. } => {
+                if ops.is_empty() {
+                    issues.push(ValidationIssue {
+                        code: "empty_run_ops".to_string(),
+                        field: format!("{node_field}.ops"),
+                        message: format!("Run node `{}` must contain at least one op", node.id),
+                        hint: Some(
+                            "Add a ShellScript, BrowserScript, HttpFetch, ToolCall, or Transform op"
+                                .to_string(),
+                        ),
+                    });
+                }
+                for (op_idx, op) in ops.iter().enumerate() {
+                    validate_run_op(op, &format!("{node_field}.ops[{op_idx}]"), &mut issues);
+                }
+            }
+        }
+    }
+
+    validate_dag_acyclic(workflow, &seen_ids, &mut issues);
+
+    ValidationReport {
+        valid: issues.is_empty(),
+        issues,
+    }
+}
+
+/// Checks arbitrary script text or command arguments for external OS scheduler commands.
+pub fn detect_external_scheduler_command(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    for &(needle, label) in EXTERNAL_SCHEDULER_PATTERNS {
+        if lower.contains(needle) {
+            return Some(label);
+        }
+    }
+    None
+}
+
+fn validate_run_op(op: &RunOp, field: &str, issues: &mut Vec<ValidationIssue>) {
+    match op {
+        RunOp::ShellScript {
+            program,
+            args,
+            interpreter,
+            inline_script,
+            ..
+        } => {
+            let has_inline = inline_script
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_program = !program.trim().is_empty();
+            if !has_inline && !has_program {
+                issues.push(ValidationIssue {
+                    code: "empty_shell_script".to_string(),
+                    field: field.to_string(),
+                    message: "ShellScript requires non-empty `program` or `inline_script`"
+                        .to_string(),
+                    hint: Some(
+                        "Specify `interpreter` + `inline_script`, or an explicit `program` + `args`"
+                            .to_string(),
+                    ),
+                });
+            }
+
+            let mut check_text = |sub_field: &str, text: &str| {
+                if let Some(found) = detect_external_scheduler_command(text) {
+                    issues.push(ValidationIssue {
+                        code: "external_os_scheduler_forbidden".to_string(),
+                        field: format!("{field}.{sub_field}"),
+                        message: format!(
+                            "external OS scheduler reference ({found}) is forbidden inside Fabushi workflow scripts"
+                        ),
+                        hint: Some(INTERNAL_SCHEDULE_HINT.to_string()),
+                    });
+                }
+            };
+
+            check_text("program", program);
+            if let Some(interp) = interpreter {
+                check_text("interpreter", interp);
+            }
+            for (i, arg) in args.iter().enumerate() {
+                check_text(&format!("args[{i}]"), arg);
+            }
+            if let Some(script) = inline_script {
+                check_text("inline_script", script);
+            }
+        }
+        RunOp::BrowserScript { app, .. } => {
+            if app.steps.is_empty() {
+                issues.push(ValidationIssue {
+                    code: "empty_browser_steps".to_string(),
+                    field: format!("{field}.app.steps"),
+                    message: "BrowserScript app must contain at least one deterministic ScriptStep"
+                        .to_string(),
+                    hint: Some("Add Navigate/Click/Fill/ExtractText steps to `app.steps`".to_string()),
+                });
+            }
+        }
+        RunOp::HttpFetch { url, .. } => {
+            let trimmed = url.trim();
+            if trimmed.is_empty() {
+                issues.push(ValidationIssue {
+                    code: "empty_http_url".to_string(),
+                    field: format!("{field}.url"),
+                    message: "HttpFetch url cannot be empty".to_string(),
+                    hint: None,
+                });
+            } else if !trimmed.contains("{{") && !browser_policy::is_public_http_url(trimmed) {
+                issues.push(ValidationIssue {
+                    code: "unsafe_http_url".to_string(),
+                    field: format!("{field}.url"),
+                    message: format!("HttpFetch URL `{trimmed}` rejected by SSRF/public HTTP policy"),
+                    hint: Some("Use a public https:// or http:// endpoint".to_string()),
+                });
+            }
+        }
+        RunOp::ToolCall {
+            tool_name, args, ..
+        } => {
+            if tool_name.trim().is_empty() {
+                issues.push(ValidationIssue {
+                    code: "empty_tool_name".to_string(),
+                    field: format!("{field}.tool_name"),
+                    message: "ToolCall tool_name cannot be empty".to_string(),
+                    hint: None,
+                });
+            }
+            if let Some(found) = scan_json_for_external_scheduler(args) {
+                issues.push(ValidationIssue {
+                    code: "external_os_scheduler_forbidden".to_string(),
+                    field: format!("{field}.args"),
+                    message: format!(
+                        "external OS scheduler reference ({found}) is forbidden inside ToolCall args"
+                    ),
+                    hint: Some(INTERNAL_SCHEDULE_HINT.to_string()),
+                });
+            }
+        }
+        RunOp::ForEach { body, .. } => {
+            for (idx, sub_op) in body.iter().enumerate() {
+                validate_run_op(sub_op, &format!("{field}.body[{idx}]"), issues);
+            }
+        }
+        RunOp::Transform { .. }
+        | RunOp::KvGet { .. }
+        | RunOp::KvSet { .. }
+        | RunOp::KvDedupe { .. }
+        | RunOp::Sleep { .. }
+        | RunOp::WaitEvent { .. } => {}
+    }
+}
+
+fn scan_json_for_external_scheduler(val: &Value) -> Option<&'static str> {
+    match val {
+        Value::String(s) => detect_external_scheduler_command(s),
+        Value::Array(arr) => arr.iter().find_map(scan_json_for_external_scheduler),
+        Value::Object(map) => map.values().find_map(scan_json_for_external_scheduler),
+        _ => None,
+    }
+}
+
+fn validate_dag_acyclic(
+    workflow: &DurableWorkflow,
+    known_ids: &HashSet<String>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let mut indegree: HashMap<&str, usize> = HashMap::with_capacity(workflow.nodes.len());
+    let mut dependents: HashMap<&str, Vec<&str>> = HashMap::with_capacity(workflow.nodes.len());
+
+    for node in &workflow.nodes {
+        indegree.entry(node.id.as_str()).or_insert(0);
+    }
+
+    for (idx, node) in workflow.nodes.iter().enumerate() {
+        let mut unique_deps: HashSet<&str> = HashSet::new();
+        for dep in &node.depends_on {
+            let trimmed = dep.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !known_ids.contains(trimmed) {
+                issues.push(ValidationIssue {
+                    code: "missing_dependency".to_string(),
+                    field: format!("nodes[{idx}].depends_on"),
+                    message: format!(
+                        "node `{}` depends on unknown node `{trimmed}`",
+                        node.id
+                    ),
+                    hint: Some("Reference an existing node id in `depends_on`".to_string()),
+                });
+                continue;
+            }
+            if unique_deps.insert(trimmed) {
+                dependents
+                    .entry(trimmed)
+                    .or_default()
+                    .push(node.id.as_str());
+                if let Some(deg) = indegree.get_mut(node.id.as_str()) {
+                    *deg += 1;
+                }
+            }
+        }
+    }
+
+    let mut queue: VecDeque<&str> = indegree
+        .iter()
+        .filter_map(|(&id, &deg)| (deg == 0).then_some(id))
+        .collect();
+    let mut visited = 0usize;
+    while let Some(curr) = queue.pop_front() {
+        visited += 1;
+        if let Some(children) = dependents.get(curr) {
+            for &child in children {
+                if let Some(deg) = indegree.get_mut(child) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+    }
+
+    if visited != indegree.len() {
+        let mut cycle_nodes: Vec<String> = indegree
+            .into_iter()
+            .filter_map(|(id, deg)| (deg > 0).then_some(id.to_string()))
+            .collect();
+        cycle_nodes.sort();
+        issues.push(ValidationIssue {
+            code: "dag_cycle_detected".to_string(),
+            field: "nodes".to_string(),
+            message: format!("workflow dependency graph contains a cycle: {cycle_nodes:?}"),
+            hint: Some("Break cyclic `depends_on` edges so the graph is acyclic".to_string()),
+        });
+    }
+}

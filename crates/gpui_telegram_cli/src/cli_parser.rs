@@ -129,6 +129,7 @@ pub enum CliCommand {
     },
     Unified(UnifiedCommand),
     UiEval(UiEvalCommand),
+    Workflow(crate::workflow_cmd::WorkflowCliCommand),
 }
 
 #[derive(Debug, Clone)]
@@ -452,7 +453,9 @@ fn parse_args_inner(
         "avatar-eval" | "theme-eval" | "ui-probe" => {
             parse_ui_eval_args(args, idx - 1, opts, help_requested)
         }
-        "workflow" => parse_top_level_workflow_args(args, idx, opts, help_requested),
+        "workflow" | "workflows" => {
+            crate::workflow_cmd::parse_workflow_args(args, idx, opts, help_requested)
+        }
         "agent" => parse_top_level_agent_args(args, idx, opts, help_requested),
         other => {
             if let Some(outcome) =
@@ -1120,66 +1123,6 @@ fn parse_typed_arg(
         }
         _ => Ok(Value::String(raw.to_string())),
     }
-}
-
-fn parse_top_level_workflow_args(
-    args: &[String],
-    mut idx: usize,
-    opts: GlobalOptions,
-    mut help_requested: bool,
-) -> Result<ParsedCli, CliError> {
-    let mut leading_flags: Vec<String> = Vec::new();
-    while idx < args.len() && args[idx].starts_with('-') {
-        let raw = &args[idx];
-        let (flag, eq_val) = split_flag_eq(raw);
-        if matches!(flag, "-h" | "--help") {
-            help_requested = true;
-            idx += 1;
-            continue;
-        }
-        leading_flags.push(raw.clone());
-        if flag == "--data-dir" && eq_val.is_none() && idx + 1 < args.len() {
-            idx += 1;
-            leading_flags.push(args[idx].clone());
-        }
-        idx += 1;
-    }
-
-    if idx >= args.len() {
-        return Ok(ParsedCli {
-            options: opts,
-            command: CliCommand::Help {
-                topic: Some("workflow".into()),
-            },
-        });
-    }
-
-    let raw_action = args[idx].as_str();
-    idx += 1;
-    let mapped_action = match raw_action {
-        "save" | "workflow-save" => "workflow-save",
-        "run" | "workflow-run" => "workflow-run",
-        "help" => {
-            return Ok(ParsedCli {
-                options: opts,
-                command: CliCommand::Help {
-                    topic: Some("workflow".into()),
-                },
-            });
-        }
-        other => {
-            return Err(CliError::UnknownCommand(format!(
-                "Unknown workflow action '{other}' (expected save|run)"
-            )));
-        }
-    };
-
-    let mut synth = Vec::with_capacity(2 + leading_flags.len() + args.len().saturating_sub(idx));
-    synth.push("platform".to_string());
-    synth.push(mapped_action.to_string());
-    synth.extend(leading_flags);
-    synth.extend_from_slice(&args[idx..]);
-    parse_ui_eval_args(&synth, 0, opts, help_requested)
 }
 
 fn parse_top_level_agent_args(

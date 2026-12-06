@@ -81,9 +81,13 @@ jobs:
           fi
 
   release-macos-arm64:
-    name: Build, Sign & Notarize macOS arm64 Installer (16-CGU ThinLTO)
+    name: Build, Sign & Notarize macOS arm64 Installer (2-CGU ThinLTO)
     needs: [prepare-release]
     runs-on: macos-15
+    env:
+      # Cap ThinLTO codegen units to 2 on macOS arm64 so rustc emits ~625 .rcgu.o objects
+      # instead of >5,000, avoiding cc/clang ARG_MAX (E2BIG, exit status 71) link failures.
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "2"
     steps:
       - uses: actions/checkout@v4
       - name: Verify Apple Signing & Notarization Secrets
@@ -197,7 +201,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          shared-key: "macos-15-release-lto16-v1"
+          shared-key: "macos-15-release-lto2-v1"
       - name: Build, Sign & Notarize Fabushi.app & Styled Drag-to-Applications DMG
         env:
           MACOS_CODESIGN_IDENTITY: ${{ env.MACOS_CODESIGN_IDENTITY }}

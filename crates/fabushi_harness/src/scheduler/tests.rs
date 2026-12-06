@@ -1,6 +1,8 @@
 #![cfg(test)]
 
 use super::*;
+use async_trait::async_trait;
+use rusqlite::params;
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -403,3 +405,220 @@ async fn scheduler_can_restart_cleanly_after_stop() {
     sched.stop().await;
     assert_eq!(count.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn monthly_cron_with_asia_shanghai_timezone_rolls_over_year_and_formats_rfc3339() {
+    use chrono::TimeZone;
+
+    // 2026-12-06T17:38:00Z == 2026-12-07T01:38:00+08:00
+    let from_ms = Utc
+        .with_ymd_and_hms(2026, 12, 6, 17, 38, 0)
+        .single()
+        .expect("valid utc")
+        .timestamp_millis();
+
+    let spec = ScheduleSpec::Cron {
+        expression: "0 9 1 * *".to_string(),
+        timezone: Some("Asia/Shanghai".to_string()),
+    };
+    let previews = FabushiScheduler::preview_next_runs_formatted(&spec, from_ms, 3)
+        .expect("preview monthly cron");
+    assert_eq!(previews.len(), 3);
+    assert_eq!(previews[0].rfc3339, "2027-01-01T09:00:00+08:00");
+    assert_eq!(previews[1].rfc3339, "2027-02-01T09:00:00+08:00");
+    assert_eq!(previews[2].rfc3339, "2027-03-01T09:00:00+08:00");
+    assert_eq!(previews[0].timezone, "Asia/Shanghai");
+
+    // 2027-01-01 09:00 +08:00 == 2027-01-01 01:00 UTC
+    let expected_first_ms = Utc
+        .with_ymd_and_hms(2027, 1, 1, 1, 0, 0)
+        .single()
+        .expect("expected utc")
+        .timestamp_millis();
+    assert_eq!(previews[0].timestamp_ms, expected_first_ms);
+
+    // DST spring-forward gap in America/New_York (2026-03-08 jumps 02:00 -> 03:00).
+    let pre_dst_ms = Utc
+        .with_ymd_and_hms(2026, 3, 8, 6, 0, 0) // 01:00 EST
+        .single()
+        .expect("pre dst")
+        .timestamp_millis();
+    let dst_spec = ScheduleSpec::Cron {
+        expression: "30 2 * * *".to_string(),
+        timezone: Some("America/New_York".to_string()),
+    };
+    let dst_previews = FabushiScheduler::preview_next_runs_formatted(&dst_spec, pre_dst_ms, 2)
+        .expect("dst preview");
+    // 2026-03-08 02:30 does not exist -> cleanly lands on 2026-03-09 02:30 EDT (-04:00).
+    assert_eq!(dst_previews[0].rfc3339, "2026-03-09T02:30:00-04:00");
+    assert_eq!(dst_previews[1].rfc3339, "2026-03-10T02:30:00-04:00");
+
+    // Invalid timezone & invalid cron fail closed.
+    let bad_tz = ScheduleSpec::Cron {
+        expression: "@monthly".to_string(),
+        timezone: Some("Mars/Olympus".to_string()),
+    };
+    assert!(FabushiScheduler::preview_next_runs(&bad_tz, from_ms, 1).is_err());
+
+    // @every interval macro works cleanly.
+    let every_spec = ScheduleSpec::Cron {
+        expression: "@every 1h30m".to_string(),
+        timezone: None,
+    };
+    let every_runs = FabushiScheduler::preview_next_runs(&every_spec, from_ms, 2).expect("every");
+    assert_eq!(every_runs[0], from_ms + 5_400_000);
+    assert_eq!(every_runs[1], from_ms + 10_800_000);
+}
+
+#[test]
+fn misfire_run_once_on_wake_fires_once_without_duplicates_and_skip_advances() {
+    use chrono::TimeZone;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Arc::new(FabushiStateDb::open(dir.path().join("misfire.db")).expect("db"));
+    let cfg = SchedulerConfig::default();
+    let sched = FabushiScheduler::new(Arc::clone(&db), cfg.clone());
+
+    let missed_due_ms = Utc
+        .with_ymd_and_hms(2027, 1, 1, 1, 0, 0) // 2027-01-01 09:00 +08:00
+        .single()
+        .expect("due")
+        .timestamp_millis();
+    // Simulate MacBook waking up 3 days later (2027-01-04 10:00 +08:00).
+    let wake_now_ms = Utc
+        .with_ymd_and_hms(2027, 1, 4, 2, 0, 0)
+        .single()
+        .expect("wake")
+        .timestamp_millis();
+
+    let monthly_spec = ScheduleSpec::Cron {
+        expression: "0 9 1 * *".to_string(),
+        timezone: Some("Asia/Shanghai".to_string()),
+    };
+
+    // Job 1: RunOnceOnWake (default) -> MUST fire once on wake, then jump to Feb 1!
+    sched
+        .upsert_job(
+            "tax-catchup",
+            "Monthly Tax Catchup",
+            monthly_spec.clone(),
+            &json!({"kind": "tax"}),
+            MisfirePolicy::RunOnceOnWake {
+                misfire_grace_secs: None,
+            },
+            true,
+        )
+        .expect("upsert catchup");
+    // Job 2: Skip policy -> MUST skip the missed Jan 1 fire and jump straight to Feb 1!
+    sched
+        .upsert_job(
+            "tax-skip",
+            "Monthly Tax Skip",
+            monthly_spec,
+            &json!({"kind": "tax"}),
+            MisfirePolicy::Skip,
+            true,
+        )
+        .expect("upsert skip");
+
+    // Backdate both next_run_at_ms to missed_due_ms to simulate laptop asleep across Jan 1.
+    db.with_conn_mut(|conn| {
+        conn.execute(
+            "UPDATE scheduled_jobs SET next_run_at_ms = ?1",
+            params![missed_due_ms],
+        )?;
+        Ok(())
+    })
+    .expect("backdate");
+
+    let claimed = claim_due_jobs(&db, &cfg, wake_now_ms).expect("claim on wake");
+    assert_eq!(claimed.len(), 1, "only RunOnceOnWake should fire on wake");
+    assert_eq!(claimed[0].0.job_id, "tax-catchup");
+
+    // Finalizing the catch-up run schedules Feb 1 09:00 +08:00 (no duplicate Jan fire!).
+    finalize_job_run(&db, &claimed[0].0, &claimed[0].1, wake_now_ms + 500, Ok(json!({"ok": true})))
+        .expect("finalize");
+
+    let feb_first_ms = Utc
+        .with_ymd_and_hms(2027, 2, 1, 1, 0, 0)
+        .single()
+        .expect("feb 1")
+        .timestamp_millis();
+    let catchup_after = sched.get_job("tax-catchup").expect("get").expect("exists");
+    let skip_after = sched.get_job("tax-skip").expect("get").expect("exists");
+    assert_eq!(catchup_after.next_run_at_ms, Some(feb_first_ms));
+    assert_eq!(skip_after.next_run_at_ms, Some(feb_first_ms));
+    assert!(sched.list_job_runs("tax-skip").expect("runs").is_empty());
+}
+
+#[tokio::test]
+async fn trigger_now_executes_synchronously_and_crud_lifecycle_works() {
+    struct ContextEchoExecutor;
+    #[async_trait]
+    impl JobExecutor for ContextEchoExecutor {
+        async fn execute(&self, job: &ScheduledJob, _run_id: &str) -> Result<Value, String> {
+            Ok(json!({ "job_id": job.job_id, "fallback": true }))
+        }
+        async fn execute_with_context(
+            &self,
+            job: &ScheduledJob,
+            ctx: &JobExecutionContext,
+        ) -> Result<Value, String> {
+            Ok(json!({
+                "job_id": job.job_id,
+                "dry_run": ctx.dry_run,
+                "trigger_source": ctx.trigger_source,
+                "inputs": ctx.inputs,
+            }))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Arc::new(FabushiStateDb::open(dir.path().join("trigger_now.db")).expect("db"));
+    let sched = FabushiScheduler::new(db, SchedulerConfig::default());
+
+    let spec = ScheduleSpec::Cron {
+        expression: "0 9 1 * *".to_string(),
+        timezone: Some("Asia/Shanghai".to_string()),
+    };
+    sched
+        .upsert_job(
+            "wf-tax",
+            "Tax Workflow",
+            spec,
+            &json!({"workflow_id": "wf-tax"}),
+            MisfirePolicy::default(),
+            true,
+        )
+        .expect("upsert");
+
+    // Without executor registered, trigger_now MUST fail closed (never fake success!).
+    let err = sched
+        .trigger_now("wf-tax", true)
+        .await
+        .expect_err("must fail without executor");
+    assert!(matches!(err, SchedulerError::ExecutorUnavailable));
+
+    sched.set_executor(Arc::new(ContextEchoExecutor));
+    let dry_rec = sched
+        .trigger_now_with_inputs("wf-tax", true, json!({"month": "2027-01"}))
+        .await
+        .expect("trigger dry run");
+    assert_eq!(dry_rec.status, JobRunStatus::Completed);
+    assert!(dry_rec.dry_run);
+    assert_eq!(dry_rec.trigger_source, "dry_run");
+    let out: Value = serde_json::from_str(dry_rec.output_json.as_deref().unwrap()).expect("json");
+    assert_eq!(out["dry_run"], json!(true));
+    assert_eq!(out["inputs"]["month"], json!("2027-01"));
+
+    // Pause -> resume -> delete lifecycle.
+    assert!(sched.pause_job("wf-tax").expect("pause"));
+    assert!(!sched.get_job("wf-tax").expect("get").unwrap().enabled);
+    let resumed = sched.resume_job("wf-tax").expect("resume").unwrap();
+    assert!(resumed.enabled);
+    assert!(resumed.next_run_at_ms.is_some());
+    assert_eq!(sched.list_jobs(true).expect("list").len(), 1);
+    assert!(sched.delete_job("wf-tax").expect("delete"));
+    assert!(sched.get_job("wf-tax").expect("get").is_none());
+}
+

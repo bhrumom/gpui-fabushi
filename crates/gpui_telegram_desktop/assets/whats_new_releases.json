@@ -1,5 +1,52 @@
 [
   {
+    "version": "2.7.0",
+    "date": "2026-12-06",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.7.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "推出统一的 Fabushi 内部工作流与纯脚本定时执行引擎（`FabushiWorkflowService` + `FabushiScheduler`）：支持标准 5 段 Cron、`@monthly` 宏、IANA 时区与休眠补跑（`RunOnceOnWake`），将托管脚本隔离存放在 `~/.fabushi/workflows/`，纯脚本与确定性自动化严格消耗 `0 LLM Token`。",
+            "打通内置浏览器自动化桥接（`BotBrowserWorkflowBackend`）：复用桌面端共享 CEF 156 浏览器栈，支持会话 Cookie 持久化、网络策略与 SSRF 防护，遇到登录墙、验证码或支付确认时自动触发 `HumanCheckpoint` 持久化挂起，人工接管完成后零 Token 断点续跑。",
+            "新增一等代理工具 `workflow_manage` 与 `replay_browser_script_app`，在系统提示词中确立内部工作流优先规范，并为外部操作系统定时任务命令（`launchctl` / `crontab` / `schtasks` 等）增加高危安全护栏，引导统一纳入 Fabushi 内部引擎托管。",
+            "全面升级多端工作流交互体验：桌面端 Workflows Studio 支持按月/Cron/时区可视化触发器编辑、纯脚本/内置浏览器 Run 节点编辑、一键「试跑（Dry-Run）」与实时执行追踪 HUD；Global Tasks 升级为交互式定时工作流与执行历史管理器；同步开放服务端 `/api/v1/fabushi/workflows*` REST API 与原生 `fabushi workflow` CLI 命令套件。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复定时任务工具 `cronjob_manage` 与服务端调度路径：彻底移除假触发桩，将零 Token 脚本、浏览器工作流与定时任务统一路由至 `FabushiWorkflowService` 真实执行并落盘完整运行历史。",
+            "修复 macOS arm64 正式发布打包链接阶段因 ThinLTO 对象文件过多触发 `ARG_MAX`（`Argument list too long`）的问题，在发布构建中设置 `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=2` 以保留 ThinLTO 并大幅提升链接稳定性。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced the unified Fabushi Internal Workflow & Pure-Script Scheduled Execution Engine (`FabushiWorkflowService` + `FabushiScheduler`): supports standard 5-field Cron, `@monthly` macros, IANA timezones, `RunOnceOnWake` misfire catch-up, isolated managed scripts under `~/.fabushi/workflows/`, and guaranteed `0 LLM tokens` for pure-script and deterministic runs.",
+            "Wired the Built-in Browser Automation Bridge (`BotBrowserWorkflowBackend`) on Desktop's shared CEF 156 browser stack with persistent cookie/session namespaces, URL/SSRF policy enforcement, and automatic `HumanCheckpoint` pause/resume whenever login, CAPTCHA, or payment walls appear.",
+            "Added first-class `workflow_manage` and `replay_browser_script_app` agent tools, established the Internal Workflow Doctrine in the system prompt, and added security guardrails flagging external OS scheduler persistence (`launchctl`, `crontab`, `schtasks`, etc.) in favor of Fabushi's managed workflow engine.",
+            "Shipped end-to-end workflow management across all surfaces: interactive Workflows Studio (Monthly/Cron/Timezone trigger editor, Internal Script & Browser Script `Run` node editor, Dry-Run, Live Execution Trace HUD), interactive Global Tasks Scheduled Workflows & History manager, Server `/api/v1/fabushi/workflows*` REST API, and native `fabushi workflow` CLI suite."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Unified and fixed `cronjob_manage` and server cron execution paths by removing synthetic trigger stubs and routing scheduled scripts and workflows directly through `FabushiWorkflowService` with persisted run history.",
+            "Fixed macOS arm64 release packaging linker stability (`ARG_MAX` / `Argument list too long` under ThinLTO) by setting `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=2` while keeping ThinLTO enabled."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.6.2",
     "date": "2026-12-06",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.6.2",

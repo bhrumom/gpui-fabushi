@@ -1,170 +1,34 @@
 //! Reactive event-driven scheduler runtime (`FabushiScheduler`).
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use chrono::Utc;
 use notify::{Event as NotifyEvent, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::Mutex;
-use rusqlite::params;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use thiserror::Error;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::store::{claim_due_jobs_limited, finalize_job_run, next_earliest_deadline_ms};
-use crate::storage::{FabushiStateDb, StorageError};
+use super::cron::{ScheduledFirePreview, preview_next_runs, preview_next_runs_formatted};
+use super::store::{
+    SchedulerStore, claim_due_jobs_limited, finalize_job_run, finalize_manual_run,
+    insert_manual_run_start, next_earliest_deadline_ms,
+};
+pub use super::types::{
+    FileWatchEvent, JobExecutionContext, JobExecutor, JobRunRecord, JobRunStatus, MisfirePolicy,
+    ScheduleSpec, ScheduledJob, SchedulerConfig, SchedulerError,
+};
+use crate::storage::FabushiStateDb;
 
-const DEFAULT_LEASE_TTL_MS: i64 = 60_000;
-const DEFAULT_MAX_CONCURRENT_JOBS: usize = 8;
-const MAX_SLEEP_SLICE_MS: u64 = 3_600_000;
+/// Cap sleep slices to 30s so macOS/Linux sleep-wake clock jumps promptly detect due jobs
+/// while keeping zero busy-polling when idle.
+const MAX_SLEEP_SLICE_MS: u64 = 30_000;
 const DB_ERROR_BACKOFF_MS: u64 = 50;
-
-/// Errors returned by [`FabushiScheduler`].
-#[derive(Debug, Error)]
-pub enum SchedulerError {
-    #[error("storage error: {0}")]
-    Storage(#[from] StorageError),
-    #[error("SQLite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
-    #[error("JSON error: {0}")]
-    Serde(#[from] serde_json::Error),
-    #[error("invalid schedule configuration: {0}")]
-    InvalidSchedule(String),
-    #[error("OS file watcher error: {0}")]
-    FileWatch(String),
-}
-
-/// Schedule cadence for a durable job.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ScheduleSpec {
-    /// Fires once at `run_at_ms` (Unix epoch milliseconds).
-    OnceAt { run_at_ms: i64 },
-    /// Repeats every `every_ms` milliseconds starting at `first_run_at_ms`.
-    Interval { every_ms: i64, first_run_at_ms: i64 },
-}
-
-impl ScheduleSpec {
-    fn initial_next_run_ms(&self) -> Result<i64, SchedulerError> {
-        match *self {
-            Self::OnceAt { run_at_ms } => Ok(run_at_ms),
-            Self::Interval {
-                every_ms,
-                first_run_at_ms,
-            } => {
-                if every_ms < 10 {
-                    return Err(SchedulerError::InvalidSchedule(
-                        "interval `every_ms` must be >= 10ms".to_string(),
-                    ));
-                }
-                Ok(first_run_at_ms)
-            }
-        }
-    }
-
-    pub(crate) fn compute_following_run_ms(&self, now_ms: i64) -> Option<i64> {
-        match *self {
-            Self::OnceAt { .. } => None,
-            Self::Interval { every_ms, .. } => Some(now_ms.saturating_add(every_ms.max(10))),
-        }
-    }
-}
-
-/// Durable scheduled job persisted in `scheduled_jobs`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScheduledJob {
-    pub job_id: String,
-    pub name: String,
-    pub schedule: ScheduleSpec,
-    pub payload_json: String,
-    pub enabled: bool,
-    pub next_run_at_ms: Option<i64>,
-    pub lease_owner: Option<String>,
-    pub lease_until_ms: Option<i64>,
-}
-
-/// Lifecycle state of an individual execution recorded in `job_runs`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum JobRunStatus {
-    Running,
-    Completed,
-    Failed,
-    InterruptedRecovered,
-}
-
-impl JobRunStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::InterruptedRecovered => "interrupted_recovered",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Self {
-        match raw {
-            "running" => Self::Running,
-            "completed" => Self::Completed,
-            "failed" => Self::Failed,
-            "interrupted_recovered" => Self::InterruptedRecovered,
-            _ => Self::Failed,
-        }
-    }
-}
-
-/// Persisted execution history row from `job_runs`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JobRunRecord {
-    pub run_id: String,
-    pub job_id: String,
-    pub status: JobRunStatus,
-    pub started_at_ms: i64,
-    pub finished_at_ms: Option<i64>,
-    pub error: Option<String>,
-    pub output_json: Option<String>,
-}
-
-/// Native OS filesystem event emitted by [`FabushiScheduler::watch_path`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileWatchEvent {
-    pub watch_id: String,
-    pub kind: String,
-    pub paths: Vec<PathBuf>,
-    pub observed_at_ms: i64,
-}
-
-/// Async job handler invoked concurrently when a scheduled job becomes due.
-#[async_trait]
-pub trait JobExecutor: Send + Sync + 'static {
-    async fn execute(&self, job: &ScheduledJob, run_id: &str) -> Result<Value, String>;
-}
-
-/// Runtime settings for [`FabushiScheduler`].
-#[derive(Debug, Clone)]
-pub struct SchedulerConfig {
-    pub instance_id: String,
-    pub lease_ttl_ms: i64,
-    pub max_concurrent_jobs: usize,
-}
-
-impl Default for SchedulerConfig {
-    fn default() -> Self {
-        Self {
-            instance_id: format!("sched_{}", Uuid::new_v4().simple()),
-            lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
-            max_concurrent_jobs: DEFAULT_MAX_CONCURRENT_JOBS,
-        }
-    }
-}
 
 /// RAII guard guaranteeing semaphore permit release happens BEFORE waking the timing wheel,
 /// even if the supervised job task panics or is cancelled.
@@ -184,9 +48,11 @@ impl Drop for PermitWakeGuard {
 /// native OS `notify` file watchers, durable fenced leases, and concurrent job dispatch.
 pub struct FabushiScheduler {
     state_db: Arc<FabushiStateDb>,
+    store: SchedulerStore,
     config: SchedulerConfig,
     wake_notify: Arc<Notify>,
     concurrency: Arc<Semaphore>,
+    executor: Mutex<Option<Arc<dyn JobExecutor>>>,
     watchers: Mutex<HashMap<String, RecommendedWatcher>>,
     cancel: Mutex<CancellationToken>,
     loop_handle: Mutex<Option<JoinHandle<()>>>,
@@ -195,19 +61,58 @@ pub struct FabushiScheduler {
 impl FabushiScheduler {
     pub fn new(state_db: Arc<FabushiStateDb>, config: SchedulerConfig) -> Self {
         let concurrency = Arc::new(Semaphore::new(config.max_concurrent_jobs.max(1)));
+        let store = SchedulerStore::new(Arc::clone(&state_db));
         Self {
             state_db,
+            store,
             config,
             wake_notify: Arc::new(Notify::new()),
             concurrency,
+            executor: Mutex::new(None),
             watchers: Mutex::new(HashMap::new()),
             cancel: Mutex::new(CancellationToken::new()),
             loop_handle: Mutex::new(None),
         }
     }
 
-    /// Persists a new scheduled job and immediately wakes the timing wheel so the new
-    /// earliest deadline takes effect without polling delay.
+    pub fn store(&self) -> &SchedulerStore {
+        &self.store
+    }
+
+    /// Registers or replaces the [`JobExecutor`] used by [`Self::trigger_now`] and [`Self::start`].
+    pub fn set_executor(&self, executor: Arc<dyn JobExecutor>) {
+        *self.executor.lock() = Some(executor);
+    }
+
+    /// Persists or updates a scheduled job and wakes the timing wheel immediately.
+    pub fn upsert_job(
+        &self,
+        job_id: impl Into<String>,
+        name: impl Into<String>,
+        schedule: ScheduleSpec,
+        payload: &Value,
+        misfire_policy: MisfirePolicy,
+        enabled: bool,
+    ) -> Result<ScheduledJob, SchedulerError> {
+        let job_id = job_id.into();
+        let name = name.into();
+        validate_job_identity(&job_id, &name)?;
+        let payload_json = serde_json::to_string(payload)?;
+        let now_ms = Utc::now().timestamp_millis();
+        let job = self.store.upsert_job(
+            &job_id,
+            &name,
+            &schedule,
+            &payload_json,
+            &misfire_policy,
+            enabled,
+            now_ms,
+        )?;
+        self.wake_notify.notify_one();
+        Ok(job)
+    }
+
+    /// Persists a new enabled scheduled job with default [`MisfirePolicy`] and wakes the timing wheel.
     pub fn schedule_job(
         &self,
         job_id: impl Into<String>,
@@ -215,98 +120,176 @@ impl FabushiScheduler {
         schedule: ScheduleSpec,
         payload: &Value,
     ) -> Result<ScheduledJob, SchedulerError> {
-        let job_id = job_id.into();
-        let name = name.into();
-        if job_id.trim().is_empty()
-            || name.trim().is_empty()
-            || job_id.chars().any(char::is_control)
-        {
-            return Err(SchedulerError::InvalidSchedule(
-                "job_id and name must be non-empty and free of control characters".to_string(),
-            ));
-        }
-        let next_run = schedule.initial_next_run_ms()?;
-        let schedule_json = serde_json::to_string(&schedule)?;
-        let payload_json = serde_json::to_string(payload)?;
-        let now = Utc::now().to_rfc3339();
-
-        self.state_db.with_conn_mut(|conn| {
-            conn.execute(
-                "INSERT INTO scheduled_jobs
-                 (job_id, name, schedule_json, payload_json, enabled, next_run_at_ms, lease_owner, lease_until_ms, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, 1, ?5, NULL, NULL, ?6, ?6)
-                 ON CONFLICT(job_id) DO UPDATE SET
-                   name = excluded.name,
-                   schedule_json = excluded.schedule_json,
-                   payload_json = excluded.payload_json,
-                   enabled = 1,
-                   next_run_at_ms = excluded.next_run_at_ms,
-                   lease_owner = NULL,
-                   lease_until_ms = NULL,
-                   updated_at = excluded.updated_at",
-                params![job_id, name, schedule_json, payload_json, next_run, now],
-            )?;
-            Ok(())
-        })?;
-
-        self.wake_notify.notify_one();
-
-        Ok(ScheduledJob {
+        self.upsert_job(
             job_id,
             name,
             schedule,
-            payload_json,
-            enabled: true,
-            next_run_at_ms: Some(next_run),
-            lease_owner: None,
-            lease_until_ms: None,
-        })
+            payload,
+            MisfirePolicy::default(),
+            true,
+        )
     }
 
-    /// Disables a scheduled job and wakes the timing wheel.
-    pub fn cancel_job(&self, job_id: &str) -> Result<bool, SchedulerError> {
-        let now = Utc::now().to_rfc3339();
-        let updated = self.state_db.with_conn_mut(|conn| {
-            let n = conn.execute(
-                "UPDATE scheduled_jobs
-                 SET enabled = 0, next_run_at_ms = NULL, lease_owner = NULL, lease_until_ms = NULL, updated_at = ?2
-                 WHERE job_id = ?1",
-                params![job_id, now],
-            )?;
-            Ok(n > 0)
-        })?;
+    /// Updates an existing scheduled job; fails with [`SchedulerError::JobNotFound`] if absent.
+    pub fn update_job(
+        &self,
+        job_id: &str,
+        name: impl Into<String>,
+        schedule: ScheduleSpec,
+        payload: &Value,
+        misfire_policy: MisfirePolicy,
+        enabled: bool,
+    ) -> Result<ScheduledJob, SchedulerError> {
+        if self.store.get_job(job_id)?.is_none() {
+            return Err(SchedulerError::JobNotFound(job_id.to_string()));
+        }
+        self.upsert_job(job_id, name, schedule, payload, misfire_policy, enabled)
+    }
+
+    /// Pauses (disables) a scheduled job and wakes the timing wheel.
+    pub fn pause_job(&self, job_id: &str) -> Result<bool, SchedulerError> {
+        let updated = self.store.pause_job(job_id)?;
         if updated {
             self.wake_notify.notify_one();
         }
         Ok(updated)
     }
 
-    /// Lists recorded runs for `job_id` ordered newest first.
+    /// Resumes a paused scheduled job, recomputing its next fire from now and waking the wheel.
+    pub fn resume_job(&self, job_id: &str) -> Result<Option<ScheduledJob>, SchedulerError> {
+        let now_ms = Utc::now().timestamp_millis();
+        let resumed = self.store.resume_job(job_id, now_ms)?;
+        if resumed.is_some() {
+            self.wake_notify.notify_one();
+        }
+        Ok(resumed)
+    }
+
+    /// Disables a scheduled job and wakes the timing wheel (alias for [`Self::pause_job`]).
+    pub fn cancel_job(&self, job_id: &str) -> Result<bool, SchedulerError> {
+        self.pause_job(job_id)
+    }
+
+    /// Permanently removes a scheduled job (and cascades its `job_runs`) from SQLite.
+    pub fn delete_job(&self, job_id: &str) -> Result<bool, SchedulerError> {
+        let deleted = self.store.delete_job(job_id)?;
+        if deleted {
+            self.wake_notify.notify_one();
+        }
+        Ok(deleted)
+    }
+
+    pub fn get_job(&self, job_id: &str) -> Result<Option<ScheduledJob>, SchedulerError> {
+        self.store.get_job(job_id)
+    }
+
+    pub fn list_jobs(&self, enabled_only: bool) -> Result<Vec<ScheduledJob>, SchedulerError> {
+        self.store.list_jobs(enabled_only)
+    }
+
+    /// Lists recorded runs for `job_id` ordered newest first (default cap 200).
     pub fn list_job_runs(&self, job_id: &str) -> Result<Vec<JobRunRecord>, SchedulerError> {
-        let rows = self.state_db.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT run_id, job_id, status, started_at_ms, finished_at_ms, error, output_json
-                 FROM job_runs WHERE job_id = ?1 ORDER BY started_at_ms DESC",
-            )?;
-            let mapped = stmt.query_map(params![job_id], |r| {
-                let status_raw: String = r.get(2)?;
-                Ok(JobRunRecord {
-                    run_id: r.get(0)?,
-                    job_id: r.get(1)?,
-                    status: JobRunStatus::parse(&status_raw),
-                    started_at_ms: r.get(3)?,
-                    finished_at_ms: r.get(4)?,
-                    error: r.get(5)?,
-                    output_json: r.get(6)?,
-                })
-            })?;
-            let mut out = Vec::new();
-            for item in mapped {
-                out.push(item?);
-            }
-            Ok(out)
-        })?;
-        Ok(rows)
+        self.store.list_job_runs_limited(job_id, 200)
+    }
+
+    /// Lists up to `limit` recorded runs for `job_id` ordered newest first.
+    pub fn list_job_runs_limited(
+        &self,
+        job_id: &str,
+        limit: usize,
+    ) -> Result<Vec<JobRunRecord>, SchedulerError> {
+        self.store.list_job_runs_limited(job_id, limit)
+    }
+
+    /// Previews the next `count` Unix epoch ms fire times for `spec`.
+    pub fn preview_next_runs(
+        spec: &ScheduleSpec,
+        from_ms: i64,
+        count: usize,
+    ) -> Result<Vec<i64>, SchedulerError> {
+        preview_next_runs(spec, from_ms, count)
+    }
+
+    /// Previews the next `count` fire times formatted in RFC 3339 with timezone metadata.
+    pub fn preview_next_runs_formatted(
+        spec: &ScheduleSpec,
+        from_ms: i64,
+        count: usize,
+    ) -> Result<Vec<ScheduledFirePreview>, SchedulerError> {
+        preview_next_runs_formatted(spec, from_ms, count)
+    }
+
+    /// Immediately executes `job_id` through the registered [`JobExecutor`] (never a fake stub),
+    /// persists a real [`JobRunRecord`] in `job_runs`, and returns it.
+    pub async fn trigger_now(
+        &self,
+        job_id: &str,
+        dry_run: bool,
+    ) -> Result<JobRunRecord, SchedulerError> {
+        self.trigger_now_with_inputs(job_id, dry_run, Value::Null)
+            .await
+    }
+
+    /// Immediately executes `job_id` with custom `inputs`, persisting and returning the real run record.
+    pub async fn trigger_now_with_inputs(
+        &self,
+        job_id: &str,
+        dry_run: bool,
+        inputs: Value,
+    ) -> Result<JobRunRecord, SchedulerError> {
+        let executor = self
+            .executor
+            .lock()
+            .clone()
+            .ok_or(SchedulerError::ExecutorUnavailable)?;
+        let job = self
+            .store
+            .get_job(job_id)?
+            .ok_or_else(|| SchedulerError::JobNotFound(job_id.to_string()))?;
+
+        let run_id = format!("jrun_{}", Uuid::new_v4().simple());
+        let trigger_source = if dry_run { "dry_run" } else { "manual" };
+        let started_at_ms = Utc::now().timestamp_millis();
+        insert_manual_run_start(
+            &self.state_db,
+            &job.job_id,
+            &run_id,
+            started_at_ms,
+            dry_run,
+            trigger_source,
+        )?;
+
+        let ctx = JobExecutionContext {
+            run_id: run_id.clone(),
+            dry_run,
+            trigger_source: trigger_source.to_string(),
+            inputs,
+        };
+        let job_for_exec = job.clone();
+        let outcome = match tokio::spawn(async move {
+            executor.execute_with_context(&job_for_exec, &ctx).await
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(join_err) => Err(if join_err.is_panic() {
+                format!("job executor panicked: {join_err}")
+            } else {
+                format!("job executor cancelled: {join_err}")
+            }),
+        };
+
+        let finished_at_ms = Utc::now().timestamp_millis();
+        finalize_manual_run(
+            &self.state_db,
+            &job.job_id,
+            &run_id,
+            started_at_ms,
+            finished_at_ms,
+            dry_run,
+            trigger_source,
+            outcome,
+        )
     }
 
     /// Registers a native OS filesystem watcher (`kqueue`/`inotify`/Win32) forwarding
@@ -371,6 +354,7 @@ impl FabushiScheduler {
 
     /// Starts the reactive `Notify + sleep_until` timing loop dispatching due jobs concurrently.
     pub fn start(&self, executor: Arc<dyn JobExecutor>) {
+        *self.executor.lock() = Some(Arc::clone(&executor));
         let mut handle_guard = self.loop_handle.lock();
         if handle_guard.is_some() {
             return;
@@ -395,14 +379,10 @@ impl FabushiScheduler {
                     break;
                 }
 
-                // Register wakeup interest BEFORE inspecting permits or querying SQLite so no
-                // concurrent `schedule_job` or worker completion can slip between check and sleep.
                 let notified = wake.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
 
-                // 1. Acquire concurrency permits BEFORE claiming rows so we never claim a job we
-                //    cannot immediately dispatch (and never erroneously fail an unexecuted job).
                 let mut permits = Vec::new();
                 while let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
                     permits.push(permit);
@@ -433,9 +413,14 @@ impl FabushiScheduler {
                                         wake: wake_c,
                                     };
                                     let job_for_exec = job.clone();
-                                    let run_id_for_exec = run_id.clone();
+                                    let ctx = JobExecutionContext {
+                                        run_id: run_id.clone(),
+                                        dry_run: false,
+                                        trigger_source: "schedule".to_string(),
+                                        inputs: Value::Null,
+                                    };
                                     let outcome = match tokio::spawn(async move {
-                                        exec_c.execute(&job_for_exec, &run_id_for_exec).await
+                                        exec_c.execute_with_context(&job_for_exec, &ctx).await
                                     })
                                     .await
                                     {
@@ -478,11 +463,9 @@ impl FabushiScheduler {
                             claim_errored = true;
                         }
                     }
-                    // Release any unused permits immediately.
                     drop(permits);
                 }
 
-                // 2. If all concurrency slots are now busy, wait reactively for completion/cancel.
                 if sem.available_permits() == 0 {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
@@ -490,8 +473,6 @@ impl FabushiScheduler {
                     }
                 }
 
-                // 3. Sleep until the earliest pending deadline OR earliest active lease expiry.
-                //    NEVER collapse a transient DB error into `None` (which would sleep forever).
                 match next_earliest_deadline_ms(&state_db) {
                     Ok(Some(deadline_ms)) => {
                         let now_after = Utc::now().timestamp_millis();
@@ -561,9 +542,21 @@ impl FabushiScheduler {
     }
 }
 
+fn validate_job_identity(job_id: &str, name: &str) -> Result<(), SchedulerError> {
+    if job_id.trim().is_empty()
+        || name.trim().is_empty()
+        || job_id.chars().any(char::is_control)
+    {
+        return Err(SchedulerError::InvalidSchedule(
+            "job_id and name must be non-empty and free of control characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Computes overflow-safe bounded sleep milliseconds from `(deadline_ms, now_ms)`.
-/// Caps each sleep slice to `MAX_SLEEP_SLICE_MS` so extreme timestamps (`i64::MIN`/`i64::MAX`)
-/// never panic `tokio::time::Instant` addition and clock jumps re-evaluate cleanly.
+/// Caps each sleep slice to `MAX_SLEEP_SLICE_MS` (30s) so extreme timestamps never panic
+/// and OS sleep/wake clock jumps re-evaluate cleanly.
 fn compute_bounded_sleep_ms(deadline_ms: i64, now_ms: i64) -> u64 {
     let delta = deadline_ms.saturating_sub(now_ms);
     if delta <= 0 {

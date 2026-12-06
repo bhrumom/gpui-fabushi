@@ -449,15 +449,23 @@ impl AgenticStateBackend for ServerDatabase {
                 .unwrap_or("list")
                 .to_ascii_lowercase();
             let now_ms = Utc::now().timestamp_millis();
+            let wf_svc = self.workflow_service();
+
             match action.as_str() {
-                "list" => self.pool.with_reader(|conn| {
+                "list" => {
+                    let mut jobs = self.pool.with_reader(|conn| {
                         let mut stmt = conn.prepare(
-                                "SELECT id, name, schedule, timezone, target_chat_id, prompt, model, enabled, next_run_at, last_run_at, created_at FROM hermes_cron_jobs WHERE scope_key = ?1 ORDER BY created_at DESC",
-                            ).map_db()?;
+                            "SELECT id, name, schedule, timezone, target_chat_id, prompt, model, enabled, next_run_at, last_run_at, created_at, execution_mode, script_program, script_args_json, script_cwd, inline_script, interpreter, workflow_json FROM hermes_cron_jobs WHERE scope_key = ?1 ORDER BY created_at DESC",
+                        ).map_db()?;
                         let mut rows = stmt.query(params![scope_key]).map_db()?;
-                        let mut jobs = Vec::new();
+                        let mut out = Vec::new();
                         while let Some(r) = rows.next().map_db()? {
-                            jobs.push(json!({
+                            let mode: Option<String> = r.get(11).map_db()?;
+                            let args_raw: Option<String> = r.get(13).map_db()?;
+                            let script_args: Option<Vec<String>> = args_raw
+                                .as_deref()
+                                .and_then(|s| serde_json::from_str(s).ok());
+                            out.push(json!({
                                 "id": r.get::<_, String>(0).map_db()?,
                                 "name": r.get::<_, String>(1).map_db()?,
                                 "schedule": r.get::<_, String>(2).map_db()?,
@@ -469,81 +477,313 @@ impl AgenticStateBackend for ServerDatabase {
                                 "next_run_at": r.get::<_, Option<i64>>(8).map_db()?,
                                 "last_run_at": r.get::<_, Option<i64>>(9).map_db()?,
                                 "created_at": r.get::<_, i64>(10).map_db()?,
+                                "execution_mode": mode.unwrap_or_else(|| "ai_prompt".to_string()),
+                                "script_program": r.get::<_, Option<String>>(12).map_db()?,
+                                "script_args": script_args,
+                                "script_cwd": r.get::<_, Option<String>>(14).map_db()?,
+                                "inline_script": r.get::<_, Option<String>>(15).map_db()?,
+                                "interpreter": r.get::<_, Option<String>>(16).map_db()?,
+                                "workflow_json": r.get::<_, Option<String>>(17).map_db()?,
                             }));
                         }
-                        Ok(json!({ "jobs": jobs }))
-                    }).map_err(|e| e.to_string()),
+                        Ok(out)
+                    }).map_err(|e| e.to_string())?;
+
+                    if let Some(ref svc) = wf_svc {
+                        let mut seen: std::collections::HashSet<String> = jobs
+                            .iter()
+                            .filter_map(|j| j.get("id").and_then(Value::as_str).map(ToString::to_string))
+                            .collect();
+                        if let Ok(workflows) = svc.list_workflows(None, None, false) {
+                            for rec in workflows {
+                                if workflow_matches_scope(&rec, scope_key)
+                                    && seen.insert(rec.workflow_id.clone())
+                                {
+                                    let mut dto =
+                                        crate::routes::fabushi_workflows::workflow_record_to_cron_dto(
+                                            svc, &rec,
+                                        );
+                                    if let Some(obj) = dto.as_object_mut() {
+                                        let next_ms = obj.get("next_run_ms").cloned().unwrap_or(Value::Null);
+                                        let last_ms = obj.get("last_run_ms").cloned().unwrap_or(Value::Null);
+                                        obj.insert("next_run_at".to_string(), next_ms);
+                                        obj.insert("last_run_at".to_string(), last_ms);
+                                        obj.insert("created_at".to_string(), json!(rec.created_at_ms));
+                                    }
+                                    jobs.push(dto);
+                                }
+                            }
+                        }
+                    }
+
+                    Ok(json!({ "jobs": jobs, "total": jobs.len() }))
+                }
                 "create" => {
-                    let id = args.get("id").and_then(|v| v.as_str()).map(ToString::to_string)
+                    if let Some(ref svc) = wf_svc {
+                        if crate::routes::fabushi_workflows::payload_is_workflow_backed(args) {
+                            let owner_user = extract_owner_user_from_scope(scope_key);
+                            let rec = crate::routes::fabushi_workflows::create_workflow_from_json(
+                                svc,
+                                args,
+                                Some(scope_key.to_string()),
+                                owner_user,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            let mut dto =
+                                crate::routes::fabushi_workflows::workflow_record_to_cron_dto(
+                                    svc, &rec,
+                                );
+                            if let Some(obj) = dto.as_object_mut() {
+                                let next_ms = obj.get("next_run_ms").cloned().unwrap_or(Value::Null);
+                                obj.insert("next_run_at".to_string(), next_ms);
+                                obj.insert("created_at".to_string(), json!(rec.created_at_ms));
+                            }
+                            return Ok(dto);
+                        }
+                    }
+
+                    let id = args
+                        .get("id")
+                        .or_else(|| args.get("job_id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
                         .unwrap_or_else(|| format!("cron_{}", Uuid::new_v4().simple()));
-                    let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Hermes Scheduled Task");
-                    let schedule = args.get("schedule").and_then(|v| v.as_str()).unwrap_or("@every 1h");
-                    let tz = args.get("timezone").and_then(|v| v.as_str());
+                    let name = args
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Fabushi Scheduled Task");
+                    let schedule = args
+                        .get("schedule")
+                        .or_else(|| args.get("schedule_cron"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("@every 1h");
+                    let tz = args
+                        .get("timezone")
+                        .or_else(|| args.get("tz"))
+                        .and_then(|v| v.as_str());
                     let mut routine = CronRoutine::new(id.clone(), schedule.to_string())
                         .with_time_zone(tz.map(ToString::to_string));
                     if !routine.validate_expression() {
-                        return Err(format!("Invalid cron or @every schedule expression: '{schedule}'"));
+                        return Err(format!(
+                            "Invalid cron or @every schedule expression: '{schedule}'"
+                        ));
                     }
-                    let next_run_at = routine.compute_next_run(Utc::now()).map(|d| d.timestamp_millis());
+                    let next_run_at = routine
+                        .compute_next_run(Utc::now())
+                        .map(|d| d.timestamp_millis());
                     let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
                     let target_chat_id = args.get("target_chat_id").and_then(|v| v.as_i64());
                     let model = args.get("model").and_then(|v| v.as_str());
+                    let execution_mode = args
+                        .get("execution_mode")
+                        .or_else(|| args.get("mode"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("ai_prompt");
+                    let script_program = args
+                        .get("script_program")
+                        .or_else(|| args.get("program"))
+                        .and_then(|v| v.as_str());
+                    let script_args_json = args
+                        .get("script_args")
+                        .or_else(|| args.get("args"))
+                        .and_then(|v| serde_json::to_string(v).ok());
+                    let script_cwd = args
+                        .get("script_cwd")
+                        .or_else(|| args.get("cwd"))
+                        .and_then(|v| v.as_str());
+                    let inline_script = args.get("inline_script").and_then(|v| v.as_str());
+                    let interpreter = args.get("interpreter").and_then(|v| v.as_str());
+                    let workflow_json = args.get("workflow_json").or_else(|| args.get("workflow")).map(|v| {
+                        if let Some(s) = v.as_str() {
+                            s.to_string()
+                        } else {
+                            v.to_string()
+                        }
+                    });
+
+                    for candidate in [script_program, inline_script, interpreter]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(found) =
+                            fabushi_harness::detect_external_scheduler_command(candidate)
+                        {
+                            return Err(format!(
+                                "External OS scheduler reference ({found}) is forbidden inside Fabushi workflow scripts; use Fabushi's built-in internal scheduler instead."
+                            ));
+                        }
+                    }
+
                     self.pool.with_conn(|conn| {
-                            conn.execute(
-                                r#"INSERT INTO hermes_cron_jobs (id, scope_key, name, schedule, timezone, target_chat_id, prompt, model, enabled, next_run_at, created_at)
-                                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10)"#,
-                                params![id, scope_key, name, schedule, tz, target_chat_id, prompt, model, next_run_at, now_ms],
-                            ).map_db()?;
-                            Ok(json!({
-                                "id": id,
-                                "name": name,
-                                "schedule": schedule,
-                                "timezone": tz,
-                                "target_chat_id": target_chat_id,
-                                "prompt": prompt,
-                                "enabled": true,
-                                "next_run_at": next_run_at,
-                                "created_at": now_ms,
-                            }))
-                        }).map_err(|e| e.to_string())
+                        conn.execute(
+                            r#"INSERT INTO hermes_cron_jobs (
+                                id, scope_key, name, schedule, timezone, target_chat_id, prompt, model,
+                                enabled, next_run_at, created_at, execution_mode, script_program,
+                                script_args_json, script_cwd, inline_script, interpreter, workflow_json
+                            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"#,
+                            params![
+                                id,
+                                scope_key,
+                                name,
+                                schedule,
+                                tz,
+                                target_chat_id,
+                                prompt,
+                                model,
+                                next_run_at,
+                                now_ms,
+                                execution_mode,
+                                script_program,
+                                script_args_json,
+                                script_cwd,
+                                inline_script,
+                                interpreter,
+                                workflow_json,
+                            ],
+                        )
+                        .map_db()?;
+                        Ok(json!({
+                            "id": id,
+                            "name": name,
+                            "schedule": schedule,
+                            "timezone": tz,
+                            "target_chat_id": target_chat_id,
+                            "prompt": prompt,
+                            "execution_mode": execution_mode,
+                            "script_program": script_program,
+                            "script_cwd": script_cwd,
+                            "interpreter": interpreter,
+                            "enabled": true,
+                            "next_run_at": next_run_at,
+                            "created_at": now_ms,
+                        }))
+                    })
+                    .map_err(|e| e.to_string())
                 }
                 "get" => {
-                    let id = args.get("id").and_then(|v| v.as_str())
+                    let id = args
+                        .get("id")
+                        .or_else(|| args.get("workflow_id"))
+                        .and_then(|v| v.as_str())
                         .ok_or_else(|| "Missing required 'id'".to_string())?;
+                    if let Some(ref svc) = wf_svc {
+                        if let Some(rec) = svc.get_workflow(id).map_err(|e| e.to_string())? {
+                            if workflow_matches_scope(&rec, scope_key) {
+                                let mut dto =
+                                    crate::routes::fabushi_workflows::workflow_record_to_cron_dto(
+                                        svc, &rec,
+                                    );
+                                if let Some(obj) = dto.as_object_mut() {
+                                    let next_ms = obj.get("next_run_ms").cloned().unwrap_or(Value::Null);
+                                    let last_ms = obj.get("last_run_ms").cloned().unwrap_or(Value::Null);
+                                    obj.insert("next_run_at".to_string(), next_ms);
+                                    obj.insert("last_run_at".to_string(), last_ms);
+                                    obj.insert("created_at".to_string(), json!(rec.created_at_ms));
+                                }
+                                return Ok(dto);
+                            }
+                        }
+                    }
                     self.pool.with_reader(|conn| {
-                            conn.query_row(
-                                "SELECT id, name, schedule, timezone, target_chat_id, prompt, model, enabled, next_run_at, last_run_at, created_at FROM hermes_cron_jobs WHERE id = ?1 AND scope_key = ?2",
-                                params![id, scope_key],
-                                |r| {
-                                    Ok(json!({
-                                        "id": r.get::<_, String>(0)?,
-                                        "name": r.get::<_, String>(1)?,
-                                        "schedule": r.get::<_, String>(2)?,
-                                        "timezone": r.get::<_, Option<String>>(3)?,
-                                        "target_chat_id": r.get::<_, Option<i64>>(4)?,
-                                        "prompt": r.get::<_, String>(5)?,
-                                        "model": r.get::<_, Option<String>>(6)?,
-                                        "enabled": r.get::<_, i64>(7)? != 0,
-                                        "next_run_at": r.get::<_, Option<i64>>(8)?,
-                                        "last_run_at": r.get::<_, Option<i64>>(9)?,
-                                        "created_at": r.get::<_, i64>(10)?,
-                                    }))
-                                },
-                            ).optional().map_db()?
-                            .ok_or_else(|| gpui_telegram_core::error::TelegramError::NotFound(format!("Cron job '{id}' not found")))
-                        }).map_err(|e| e.to_string())
+                        conn.query_row(
+                            "SELECT id, name, schedule, timezone, target_chat_id, prompt, model, enabled, next_run_at, last_run_at, created_at, execution_mode, script_program, script_args_json, script_cwd, inline_script, interpreter, workflow_json FROM hermes_cron_jobs WHERE id = ?1 AND scope_key = ?2",
+                            params![id, scope_key],
+                            |r| {
+                                let mode: Option<String> = r.get(11)?;
+                                let args_raw: Option<String> = r.get(13)?;
+                                let script_args: Option<Vec<String>> = args_raw
+                                    .as_deref()
+                                    .and_then(|s| serde_json::from_str(s).ok());
+                                Ok(json!({
+                                    "id": r.get::<_, String>(0)?,
+                                    "name": r.get::<_, String>(1)?,
+                                    "schedule": r.get::<_, String>(2)?,
+                                    "timezone": r.get::<_, Option<String>>(3)?,
+                                    "target_chat_id": r.get::<_, Option<i64>>(4)?,
+                                    "prompt": r.get::<_, String>(5)?,
+                                    "model": r.get::<_, Option<String>>(6)?,
+                                    "enabled": r.get::<_, i64>(7)? != 0,
+                                    "next_run_at": r.get::<_, Option<i64>>(8)?,
+                                    "last_run_at": r.get::<_, Option<i64>>(9)?,
+                                    "created_at": r.get::<_, i64>(10)?,
+                                    "execution_mode": mode.unwrap_or_else(|| "ai_prompt".to_string()),
+                                    "script_program": r.get::<_, Option<String>>(12)?,
+                                    "script_args": script_args,
+                                    "script_cwd": r.get::<_, Option<String>>(14)?,
+                                    "inline_script": r.get::<_, Option<String>>(15)?,
+                                    "interpreter": r.get::<_, Option<String>>(16)?,
+                                    "workflow_json": r.get::<_, Option<String>>(17)?,
+                                }))
+                            },
+                        )
+                        .optional()
+                        .map_db()?
+                        .ok_or_else(|| {
+                            gpui_telegram_core::error::TelegramError::NotFound(format!(
+                                "Cron job '{id}' not found"
+                            ))
+                        })
+                    })
+                    .map_err(|e| e.to_string())
                 }
                 "preview" => {
-                    let id = args.get("id").and_then(|v| v.as_str())
+                    let id = args
+                        .get("id")
+                        .or_else(|| args.get("workflow_id"))
+                        .and_then(|v| v.as_str())
                         .ok_or_else(|| "Missing required 'id'".to_string())?;
-                    let (schedule, tz): (String, Option<String>) = self.pool.with_reader(|conn| {
+                    if let Some(ref svc) = wf_svc {
+                        if let Some(rec) = svc.get_workflow(id).map_err(|e| e.to_string())? {
+                            if workflow_matches_scope(&rec, scope_key) {
+                                let count = args
+                                    .get("count")
+                                    .and_then(Value::as_u64)
+                                    .map(|n| n as usize)
+                                    .unwrap_or(5)
+                                    .clamp(1, 50);
+                                let runs = rec
+                                    .schedule
+                                    .as_ref()
+                                    .map(|spec| svc.preview_schedule(spec, count))
+                                    .transpose()
+                                    .map_err(|e| e.to_string())?
+                                    .unwrap_or_default();
+                                let (sched_str, tz) =
+                                    crate::routes::fabushi_workflows::schedule_expression_and_tz(
+                                        rec.schedule.as_ref(),
+                                    );
+                                return Ok(json!({
+                                    "id": id,
+                                    "workflow_id": id,
+                                    "schedule": sched_str,
+                                    "timezone": tz,
+                                    "runs": runs,
+                                    "count": runs.len(),
+                                }));
+                            }
+                        }
+                    }
+                    let (schedule, tz): (String, Option<String>) = self
+                        .pool
+                        .with_reader(|conn| {
                             conn.query_row(
                                 "SELECT schedule, timezone FROM hermes_cron_jobs WHERE id = ?1 AND scope_key = ?2",
                                 params![id, scope_key],
                                 |r| Ok((r.get(0)?, r.get(1)?)),
-                            ).optional().map_db()?
-                            .ok_or_else(|| gpui_telegram_core::error::TelegramError::NotFound(format!("Cron job '{id}' not found")))
-                        }).map_err(|e| e.to_string())?;
+                            )
+                            .optional()
+                            .map_db()?
+                            .ok_or_else(|| {
+                                gpui_telegram_core::error::TelegramError::NotFound(format!(
+                                    "Cron job '{id}' not found"
+                                ))
+                            })
+                        })
+                        .map_err(|e| e.to_string())?;
                     let routine = CronRoutine::new(id.to_string(), schedule.clone()).with_time_zone(tz);
                     let summary = routine.preview_next_7_days(Utc::now());
                     Ok(json!({
@@ -554,101 +794,219 @@ impl AgenticStateBackend for ServerDatabase {
                         "fires_overnight": summary.fires_overnight,
                     }))
                 }
-                "history" => {
-                    let id = args.get("id").and_then(|v| v.as_str())
+                "history" | "runs" => {
+                    let id = args
+                        .get("id")
+                        .or_else(|| args.get("workflow_id"))
+                        .and_then(|v| v.as_str())
                         .ok_or_else(|| "Missing required 'id'".to_string())?;
-                    self.pool.with_reader(|conn| {
-                            let exists: bool = conn.query_row(
-                                    "SELECT EXISTS(SELECT 1 FROM hermes_cron_jobs WHERE id = ?1 AND scope_key = ?2)",
-                                    params![id, scope_key],
-                                    |r| r.get(0),
-                                ).map_db()?;
-                            if !exists {
-                                return Err(gpui_telegram_core::error::TelegramError::NotFound(format!("Cron job '{id}' not found")));
-                            }
-                            let mut stmt = conn.prepare(
-                                    "SELECT id, job_id, run_at, status, output_preview, error, duration_ms FROM hermes_cron_history WHERE job_id = ?1 AND scope_key = ?2 ORDER BY run_at DESC LIMIT 20",
-                                ).map_db()?;
-                            let mut rows = stmt.query(params![id, scope_key]).map_db()?;
-                            let mut history = Vec::new();
-                            while let Some(r) = rows.next().map_db()? {
-                                history.push(json!({
-                                    "id": r.get::<_, String>(0).map_db()?,
-                                    "job_id": r.get::<_, String>(1).map_db()?,
-                                    "run_at": r.get::<_, i64>(2).map_db()?,
-                                    "status": r.get::<_, String>(3).map_db()?,
-                                    "output_preview": r.get::<_, Option<String>>(4).map_db()?,
-                                    "error": r.get::<_, Option<String>>(5).map_db()?,
-                                    "duration_ms": r.get::<_, i64>(6).map_db()?,
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or(20)
+                        .clamp(1, 200);
+                    if let Some(ref svc) = wf_svc {
+                        if let Some(rec) = svc.get_workflow(id).map_err(|e| e.to_string())? {
+                            if workflow_matches_scope(&rec, scope_key) {
+                                let runs = svc
+                                    .list_runs(Some(id), limit)
+                                    .map_err(|e| e.to_string())?;
+                                let history: Vec<Value> = runs
+                                    .iter()
+                                    .map(crate::routes::fabushi_workflows::workflow_run_state_to_history_dto)
+                                    .collect();
+                                return Ok(json!({
+                                    "id": id,
+                                    "workflow_id": id,
+                                    "history": history,
+                                    "runs": history,
+                                    "total": history.len(),
                                 }));
                             }
-                            Ok(json!({ "id": id, "history": history }))
-                        }).map_err(|e| e.to_string())
+                        }
+                    }
+                    self.pool.with_reader(|conn| {
+                        let exists: bool = conn
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM hermes_cron_jobs WHERE id = ?1 AND scope_key = ?2)",
+                                params![id, scope_key],
+                                |r| r.get(0),
+                            )
+                            .map_db()?;
+                        if !exists {
+                            return Err(gpui_telegram_core::error::TelegramError::NotFound(
+                                format!("Cron job '{id}' not found"),
+                            ));
+                        }
+                        let mut stmt = conn
+                            .prepare(
+                                "SELECT id, job_id, run_at, status, output_preview, error, duration_ms FROM hermes_cron_history WHERE job_id = ?1 AND scope_key = ?2 ORDER BY run_at DESC LIMIT ?3",
+                            )
+                            .map_db()?;
+                        let mut rows = stmt.query(params![id, scope_key, limit as i64]).map_db()?;
+                        let mut history = Vec::new();
+                        while let Some(r) = rows.next().map_db()? {
+                            history.push(json!({
+                                "id": r.get::<_, String>(0).map_db()?,
+                                "job_id": r.get::<_, String>(1).map_db()?,
+                                "run_at": r.get::<_, i64>(2).map_db()?,
+                                "status": r.get::<_, String>(3).map_db()?,
+                                "output_preview": r.get::<_, Option<String>>(4).map_db()?,
+                                "error": r.get::<_, Option<String>>(5).map_db()?,
+                                "duration_ms": r.get::<_, i64>(6).map_db()?,
+                            }));
+                        }
+                        Ok(json!({ "id": id, "history": history, "total": history.len() }))
+                    })
+                    .map_err(|e| e.to_string())
                 }
                 "run_now" => {
-                    let id = args.get("id").and_then(|v| v.as_str())
+                    let id = args
+                        .get("id")
+                        .or_else(|| args.get("workflow_id"))
+                        .and_then(|v| v.as_str())
                         .ok_or_else(|| "Missing required 'id'".to_string())?;
-                    self.pool.with_transaction(|tx| {
-                            let row: Option<(String, Option<String>)> = tx.query_row(
-                                    "SELECT schedule, timezone FROM hermes_cron_jobs WHERE id = ?1 AND scope_key = ?2",
-                                    params![id, scope_key],
-                                    |r| Ok((r.get(0)?, r.get(1)?)),
-                                ).optional().map_db()?;
-                            let Some((schedule, tz)) = row else {
-                                return Err(gpui_telegram_core::error::TelegramError::NotFound(format!("Cron job '{id}' not found")));
-                            };
-                            let mut routine = CronRoutine::new(id.to_string(), schedule).with_time_zone(tz);
-                            let next_run_at = routine.compute_next_run(Utc::now()).map(|d| d.timestamp_millis());
-                            let run_id = format!("crun_{}", Uuid::new_v4().simple());
-                            let output_preview = "Triggered cron job";
-                            tx.execute(
-                                "INSERT INTO hermes_cron_history (id, scope_key, job_id, run_at, status, output_preview, error, duration_ms) VALUES (?1, ?2, ?3, ?4, 'completed', ?5, NULL, 0)",
-                                params![run_id, scope_key, id, now_ms, output_preview],
-                            ).map_db()?;
-                            tx.execute(
-                                "UPDATE hermes_cron_jobs SET last_run_at = ?1, next_run_at = COALESCE(?2, next_run_at) WHERE id = ?3 AND scope_key = ?4",
-                                params![now_ms, next_run_at, id, scope_key],
-                            ).map_db()?;
-                            Ok(json!({
-                                "id": run_id,
+                    let dry_run = args
+                        .get("dry_run")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let inputs = args.get("inputs").cloned().unwrap_or(Value::Null);
+
+                    if let Some(ref svc) = wf_svc {
+                        if let Some(rec) = svc.get_workflow(id).map_err(|e| e.to_string())? {
+                            if !workflow_matches_scope(&rec, scope_key) {
+                                return Err(format!(
+                                    "Forbidden: workflow '{id}' does not belong to scope '{scope_key}'"
+                                ));
+                            }
+                            let report = svc
+                                .run_workflow_now(id, dry_run, inputs)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            let summary =
+                                crate::routes::fabushi_workflows::summarize_run_report(&report);
+                            return Ok(json!({
+                                "id": report.run_id,
+                                "run_id": report.run_id,
                                 "job_id": id,
-                                "run_at": now_ms,
-                                "status": "completed",
-                                "output_preview": output_preview,
-                                "error": Value::Null,
-                                "duration_ms": 0,
-                            }))
-                        }).map_err(|e| e.to_string())
+                                "workflow_id": report.workflow_id,
+                                "runtime": report.runtime,
+                                "run_at": report.started_at_ms,
+                                "status": report.status.as_str(),
+                                "dry_run": report.dry_run,
+                                "llm_tokens_used": report.llm_tokens_used,
+                                "output_preview": summary,
+                                "response_text": summary,
+                                "output": summary,
+                                "traces": report.traces,
+                                "step_outputs": report.step_outputs,
+                                "pending_takeover": report.pending_takeover,
+                                "pending_approval_reason": report.pending_approval_reason,
+                                "next_run_at_ms": report.next_run_at_ms,
+                                "error": report.error,
+                                "duration_ms": report.duration_ms,
+                            }));
+                        }
+                    }
+
+                    // Fail-closed: NEVER insert a fake 'completed' row with "Triggered cron job"!
+                    let exists: bool = self
+                        .pool
+                        .with_reader(|conn| {
+                            conn.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM hermes_cron_jobs WHERE id = ?1 AND scope_key = ?2)",
+                                params![id, scope_key],
+                                |r| r.get(0),
+                            )
+                            .map_db()
+                        })
+                        .map_err(|e| e.to_string())?;
+                    if !exists {
+                        return Err(format!("Cron job '{id}' not found"));
+                    }
+                    Err(format!(
+                        "Cron job '{id}' cannot execute inside ServerDatabase without an attached FabushiWorkflowService or runtime executor (fail-closed: fake stub disabled). Register pure-script/browser workflows in FabushiWorkflowService or invoke via HermesEngine::run_cron_job_now."
+                    ))
                 }
                 "pause" | "resume" => {
-                    let id = args.get("id").and_then(|v| v.as_str())
+                    let id = args
+                        .get("id")
+                        .or_else(|| args.get("workflow_id"))
+                        .and_then(|v| v.as_str())
                         .ok_or_else(|| "Missing required 'id'".to_string())?;
+                    if let Some(ref svc) = wf_svc {
+                        if let Some(rec) = svc.get_workflow(id).map_err(|e| e.to_string())? {
+                            if !workflow_matches_scope(&rec, scope_key) {
+                                return Err(format!(
+                                    "Forbidden: workflow '{id}' does not belong to scope '{scope_key}'"
+                                ));
+                            }
+                            let updated = if action == "resume" {
+                                svc.resume_workflow(id)
+                            } else {
+                                svc.pause_workflow(id)
+                            }
+                            .map_err(|e| e.to_string())?;
+                            return Ok(json!({
+                                "id": updated.workflow_id,
+                                "workflow_id": updated.workflow_id,
+                                "enabled": updated.enabled,
+                                "runtime": fabushi_harness::FABUSHI_INTERNAL_RUNTIME,
+                            }));
+                        }
+                    }
                     let enabled = if action == "resume" { 1i64 } else { 0i64 };
-                    self.pool.with_conn(|conn| {
-                            let n = conn.execute(
+                    self.pool
+                        .with_conn(|conn| {
+                            let n = conn
+                                .execute(
                                     "UPDATE hermes_cron_jobs SET enabled = ?1 WHERE id = ?2 AND scope_key = ?3",
                                     params![enabled, id, scope_key],
-                                ).map_db()?;
+                                )
+                                .map_db()?;
                             if n == 0 {
-                                return Err(gpui_telegram_core::error::TelegramError::NotFound(format!("Cron job '{id}' not found")));
+                                return Err(gpui_telegram_core::error::TelegramError::NotFound(
+                                    format!("Cron job '{id}' not found"),
+                                ));
                             }
                             Ok(json!({ "id": id, "enabled": enabled != 0 }))
-                        }).map_err(|e| e.to_string())
+                        })
+                        .map_err(|e| e.to_string())
                 }
                 "delete" => {
-                    let id = args.get("id").and_then(|v| v.as_str())
+                    let id = args
+                        .get("id")
+                        .or_else(|| args.get("workflow_id"))
+                        .and_then(|v| v.as_str())
                         .ok_or_else(|| "Missing required 'id'".to_string())?;
-                    let deleted = self.pool.with_transaction(|tx| {
+                    let mut wf_deleted = false;
+                    if let Some(ref svc) = wf_svc {
+                        if let Some(rec) = svc.get_workflow(id).map_err(|e| e.to_string())? {
+                            if !workflow_matches_scope(&rec, scope_key) {
+                                return Err(format!(
+                                    "Forbidden: workflow '{id}' does not belong to scope '{scope_key}'"
+                                ));
+                            }
+                            wf_deleted = svc.delete_workflow(id).map_err(|e| e.to_string())?;
+                        }
+                    }
+                    let db_deleted = self
+                        .pool
+                        .with_transaction(|tx| {
                             tx.execute(
                                 "DELETE FROM hermes_cron_history WHERE job_id = ?1 AND scope_key = ?2",
                                 params![id, scope_key],
-                            ).map_db()?;
+                            )
+                            .map_db()?;
                             tx.execute(
                                 "DELETE FROM hermes_cron_jobs WHERE id = ?1 AND scope_key = ?2",
                                 params![id, scope_key],
-                            ).map_db()
-                        }).map_err(|e| e.to_string())?;
-                    Ok(json!({ "id": id, "deleted": deleted > 0 }))
+                            )
+                            .map_db()
+                        })
+                        .map_err(|e| e.to_string())?;
+                    Ok(json!({ "id": id, "deleted": wf_deleted || db_deleted > 0 }))
                 }
                 _ => Err(format!("Unsupported cron action '{action}'")),
             }
@@ -1163,3 +1521,164 @@ impl AgenticStateBackend for ServerDatabase {
         })
     }
 }
+
+fn extract_owner_user_from_scope(scope_key: &str) -> Option<String> {
+    if let Some(pos) = scope_key.find(":user_") {
+        let rest = &scope_key[pos + 6..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return Some(digits);
+        }
+    }
+    if let Some(rest) = scope_key.strip_prefix("user_") {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return Some(digits);
+        }
+    }
+    None
+}
+
+fn workflow_matches_scope(rec: &fabushi_harness::WorkflowRecord, scope_key: &str) -> bool {
+    if scope_key == "host" || scope_key.trim().is_empty() {
+        return true;
+    }
+    if rec.owner_bot_id.as_deref() == Some(scope_key) {
+        return true;
+    }
+    if let Some(base) = scope_key.split(':').next() {
+        if rec.owner_bot_id.as_deref() == Some(base) {
+            return true;
+        }
+    }
+    if let Some(uid) = extract_owner_user_from_scope(scope_key) {
+        if rec.owner_user_id.as_deref() == Some(uid.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn agentic_store_cron_op_run_now_fails_closed_without_fake_stub() {
+        let db = ServerDatabase::open_in_memory().expect("in-memory ServerDatabase");
+        let created = db
+            .cron_op(
+                "user_42_core",
+                &json!({
+                    "action": "create",
+                    "name": "Isolated Prompt Job",
+                    "schedule": "0 9 1 * *",
+                    "timezone": "Asia/Shanghai",
+                    "prompt": "Check filing",
+                    "execution_mode": "ai_prompt"
+                }),
+            )
+            .await
+            .expect("create cron job");
+        let job_id = created["id"].as_str().expect("job id").to_string();
+
+        // Must fail-closed when no FabushiWorkflowService/executor is attached.
+        let run_res = db
+            .cron_op("user_42_core", &json!({ "action": "run_now", "id": job_id }))
+            .await;
+        assert!(
+            run_res.is_err(),
+            "expected fail-closed error without fake stub, got: {run_res:?}"
+        );
+        let err_msg = run_res.unwrap_err();
+        assert!(
+            err_msg.contains("fail-closed"),
+            "unexpected error message: {err_msg}"
+        );
+
+        // Confirm zero fake 'completed' history rows were inserted.
+        let history = db
+            .cron_op("user_42_core", &json!({ "action": "history", "id": job_id }))
+            .await
+            .expect("history query");
+        assert_eq!(history["history"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn agentic_store_cron_op_routes_zero_token_script_through_workflow_service() {
+        let td = tempfile::Builder::new()
+            .prefix("agentic_wf_cron_")
+            .tempdir()
+            .expect("tempdir");
+        let state_db = Arc::new(
+            fabushi_harness::FabushiStateDb::open(&td.path().join("fabushi_state.db"))
+                .expect("state db"),
+        );
+        let wf_svc = Arc::new(fabushi_harness::FabushiWorkflowService::new(
+            state_db,
+            td.path().join("workflows"),
+        ));
+
+        let db = ServerDatabase::open_in_memory().expect("in-memory ServerDatabase");
+        db.set_workflow_service(Arc::clone(&wf_svc));
+
+        let created = db
+            .cron_op(
+                "user_77_core:chat_900",
+                &json!({
+                    "action": "create",
+                    "name": "Monthly Tax Script",
+                    "schedule": "0 9 1 * *",
+                    "timezone": "Asia/Shanghai",
+                    "execution_mode": "zero_token_script",
+                    "interpreter": "sh",
+                    "inline_script": "echo AGENTIC_STORE_REAL_EXEC_OK"
+                }),
+            )
+            .await
+            .expect("create workflow-backed cron job");
+        let wf_id = created["id"].as_str().expect("id").to_string();
+        assert_eq!(created["execution_mode"], "zero_token_script");
+        assert_eq!(created["runtime"], fabushi_harness::FABUSHI_INTERNAL_RUNTIME);
+
+        let listed = db
+            .cron_op("user_77_core:chat_900", &json!({ "action": "list" }))
+            .await
+            .expect("list");
+        assert!(
+            listed["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|j| j["id"] == wf_id)
+        );
+
+        let ran = db
+            .cron_op(
+                "user_77_core:chat_900",
+                &json!({ "action": "run_now", "id": wf_id }),
+            )
+            .await
+            .expect("run_now real script");
+        assert_eq!(ran["status"], "completed");
+        assert_eq!(ran["llm_tokens_used"], 0);
+        assert_eq!(ran["runtime"], fabushi_harness::FABUSHI_INTERNAL_RUNTIME);
+        assert!(
+            ran["output_preview"]
+                .as_str()
+                .unwrap_or("")
+                .contains("AGENTIC_STORE_REAL_EXEC_OK")
+        );
+
+        let hist = db
+            .cron_op(
+                "user_77_core:chat_900",
+                &json!({ "action": "history", "id": wf_id }),
+            )
+            .await
+            .expect("history");
+        assert_eq!(hist["total"], 1);
+    }
+}
+

@@ -134,10 +134,17 @@ pub enum WorkflowUiAction {
     RunWorkflow {
         from_node_id: Option<String>,
     },
+    DryRunWorkflow {
+        from_node_id: Option<String>,
+    },
     StopRun,
     DecideApproval {
         run_id: String,
         node_id: String,
+        approve: bool,
+    },
+    ResumeCheckpoint {
+        run_id: String,
         approve: bool,
     },
     ToggleRunsMenu,
@@ -190,6 +197,17 @@ pub enum WorkflowUiAction {
     SetTriggerSchedule {
         node_id: String,
         schedule: Option<RoutineSchedule>,
+    },
+    SetTriggerScheduleConfig {
+        node_id: String,
+        config: fabushi_ui_specs::contracts::workflows::WorkflowScheduleConfig,
+    },
+    ToggleTriggerMisfireCatchUp {
+        node_id: String,
+    },
+    SetRunNodeMode {
+        node_id: String,
+        run_mode: String,
     },
     ToggleNodePicker {
         node_id: String,
@@ -851,17 +869,167 @@ fn refresh_versions_and_runs(state: &mut WorkflowCanvasState, rt: &FabushiBotFus
                 .iter()
                 .find(|s| s.status == WorkflowStepStatus::Approval)
                 .map(|s| (latest.run_id.clone(), s.node_id.clone()));
+            let (cp_run_id, cp_msg) = extract_checkpoint_from_steps(&latest.steps);
             state.hud_run = Some(WorkflowHudRun {
                 run_id: latest.run_id.clone(),
                 status: latest.status,
                 started_at: latest.started_at.clone(),
                 steps: latest.steps.clone(),
+                runtime: fabushi_harness::FABUSHI_INTERNAL_RUNTIME.to_string(),
+                llm_tokens_used: 0,
+                dry_run: false,
+                pending_checkpoint_run_id: cp_run_id,
+                checkpoint_message: cp_msg,
             });
         } else {
             state.hud_run = None;
             state.pending_approval = None;
         }
         state.past_runs = past;
+    }
+}
+
+fn extract_checkpoint_from_steps(steps: &[WorkflowHudStep]) -> (Option<String>, Option<String>) {
+    let prefix = crate::views::app_shell::workflow_executors::CHECKPOINT_MARKER_PREFIX;
+    for s in steps {
+        if let Some(err) = s.error.as_deref() {
+            if let Some(rest) = err.strip_prefix(prefix) {
+                let (rid, msg) = rest.split_once('|').unwrap_or((rest, "Checkpoint paused"));
+                return (Some(rid.trim().to_string()), Some(msg.trim().to_string()));
+            }
+        }
+    }
+    (None, None)
+}
+
+fn execute_studio_workflow_run(
+    state: &mut WorkflowCanvasState,
+    runtime: Option<&FabushiBotFusionRuntime>,
+    lang: &str,
+    from_node_id: Option<String>,
+    is_dry_run: bool,
+) {
+    state.close_transient_menus();
+    if !state.has_active_workflow || state.workflow_id.is_empty() {
+        return;
+    }
+    let Some(rt) = runtime else {
+        return;
+    };
+    persist_graph_to_runtime(state, rt, lang);
+    let base_payload = from_node_id
+        .as_ref()
+        .map(|n| format!("Run from step {n}"))
+        .unwrap_or_else(|| "Manual run from Workflows canvas".to_string());
+    let payload = Some(if is_dry_run {
+        format!("[dry_run] {base_payload}")
+    } else {
+        base_payload
+    });
+    match rt.workflows().run_workflow(WorkflowRunRequest {
+        workflow_id: state.workflow_id.clone(),
+        run_id: None,
+        payload,
+        approve_node: None,
+        reject_node: None,
+        idempotency_key: None,
+    }) {
+        Ok(outcome) => {
+            let node_kinds: HashMap<&str, WorkflowNodeKind> = state
+                .graph
+                .nodes
+                .iter()
+                .map(|n| (n.id.as_str(), n.kind))
+                .collect();
+            let steps: Vec<WorkflowHudStep> = outcome
+                .steps
+                .iter()
+                .map(|s| WorkflowHudStep {
+                    node_id: s.node_id.clone(),
+                    label: s.node_id.clone(),
+                    kind: node_kinds
+                        .get(s.node_id.as_str())
+                        .copied()
+                        .or_else(|| parse_node_kind_str(&s.kind))
+                        .unwrap_or(WorkflowNodeKind::Agent),
+                    status: parse_step_status(&s.status),
+                    branch: s.branch,
+                    elapsed_ms: 12,
+                    output_preview: s.output.clone(),
+                    error: s.error.clone(),
+                })
+                .collect();
+            let pending_approval = steps
+                .iter()
+                .find(|s| s.status == WorkflowStepStatus::Approval)
+                .map(|s| (outcome.run_id.clone(), s.node_id.clone()));
+            let (cp_run_id, cp_msg) = extract_checkpoint_from_steps(&steps);
+            let status_msg = if cp_run_id.is_some() {
+                tr_str(
+                    lang,
+                    "工作流暂停在人工接管检查点（登录/验证码/审批），完成后点击「继续执行」",
+                    "Paused at human checkpoint (login/CAPTCHA/approval) — click Resume after completing",
+                )
+            } else if pending_approval.is_some() {
+                tr_str(
+                    lang,
+                    "工作流暂停在人工审批节点，请点击节点上的批准或拒绝",
+                    "Paused at approval step — click Approve or Reject on the node",
+                )
+            } else if outcome.status.eq_ignore_ascii_case("unavailable") {
+                tr_str(
+                    lang,
+                    "工作流包含需要执行后端的步骤，当前未连接 Fabushi 执行后端",
+                    "Workflow has steps requiring a configured Fabushi execution backend",
+                )
+            } else if outcome.status.eq_ignore_ascii_case("failed")
+                || outcome.status.eq_ignore_ascii_case("rejected")
+            {
+                tr_str(
+                    lang,
+                    "工作流执行未完成（存在失败或已拒绝步骤）",
+                    "Workflow run did not complete (step failed or rejected)",
+                )
+            } else if is_dry_run {
+                tr_str(
+                    lang,
+                    "试跑 (Dry-Run) 完成 · Fabushi 内部引擎 · 0 Token",
+                    "Dry-Run completed · Fabushi Internal · 0 Token",
+                )
+            } else {
+                tr_str(lang, "工作流执行完成", "Workflow run completed")
+            };
+            let hud_status = if cp_run_id.is_some() {
+                WorkflowRunStatus::Approval
+            } else {
+                parse_run_status(&outcome.status)
+            };
+            if let Ok(list) = rt.workflows().list_workflow_summaries() {
+                state.library = list;
+            }
+            refresh_versions_and_runs(state, rt);
+            state.pending_approval = pending_approval;
+            state.hud_run = Some(WorkflowHudRun {
+                run_id: outcome.run_id,
+                status: hud_status,
+                started_at: chrono::Utc::now().to_rfc3339(),
+                steps,
+                runtime: fabushi_harness::FABUSHI_INTERNAL_RUNTIME.to_string(),
+                llm_tokens_used: 0,
+                dry_run: is_dry_run,
+                pending_checkpoint_run_id: cp_run_id,
+                checkpoint_message: cp_msg,
+            });
+            state.hud_visible = true;
+            state.viewing_run_number = None;
+            state.status_toast = Some(status_msg.to_string());
+        }
+        Err(e) => {
+            state.status_toast = Some(format!(
+                "{}: {e}",
+                tr_str(lang, "运行失败", "Run failed")
+            ));
+        }
     }
 }
 
@@ -924,7 +1092,7 @@ fn persist_graph_to_runtime(
     };
     match rt.workflows().save_workflow(WorkflowSaveRequest {
         workflow_id: Some(state.workflow_id.clone()),
-        title,
+        title: title.clone(),
         graph: state.graph.clone(),
         raw_json_bytes: None,
         allow_loops: true,
@@ -940,7 +1108,7 @@ fn persist_graph_to_runtime(
         Err(_) => {
             if let Ok(outcome) = rt.workflows().save_workflow(WorkflowSaveRequest {
                 workflow_id: Some(state.workflow_id.clone()),
-                title: state.title.clone(),
+                title: title.clone(),
                 graph: state.graph.clone(),
                 raw_json_bytes: None,
                 allow_loops: true,
@@ -952,6 +1120,15 @@ fn persist_graph_to_runtime(
                 }
             }
         }
+    }
+    if let Some(svc) = rt.workflow_service() {
+        let _ = crate::views::app_shell::workflow_executors::sync_studio_workflow_to_harness(
+            svc,
+            &state.workflow_id,
+            &title,
+            &state.graph,
+            state.paused,
+        );
     }
 }
 
@@ -1675,97 +1852,10 @@ pub fn apply_workflow_ui_action(
             state.version_bar_open = !state.version_bar_open;
         }
         WorkflowUiAction::RunWorkflow { from_node_id } => {
-            state.close_transient_menus();
-            if !state.has_active_workflow || state.workflow_id.is_empty() {
-                return;
-            }
-            if let Some(rt) = runtime {
-                persist_graph_to_runtime(state, rt, lang);
-                let payload = from_node_id
-                    .as_ref()
-                    .map(|n| format!("Run from step {n}"))
-                    .or_else(|| Some("Manual run from Workflows canvas".to_string()));
-                match rt.workflows().run_workflow(WorkflowRunRequest {
-                    workflow_id: state.workflow_id.clone(),
-                    run_id: None,
-                    payload,
-                    approve_node: None,
-                    reject_node: None,
-                    idempotency_key: None,
-                }) {
-                    Ok(outcome) => {
-                        let node_kinds: HashMap<&str, WorkflowNodeKind> = state
-                            .graph
-                            .nodes
-                            .iter()
-                            .map(|n| (n.id.as_str(), n.kind))
-                            .collect();
-                        let steps: Vec<WorkflowHudStep> = outcome
-                            .steps
-                            .iter()
-                            .map(|s| WorkflowHudStep {
-                                node_id: s.node_id.clone(),
-                                label: s.node_id.clone(),
-                                kind: node_kinds
-                                    .get(s.node_id.as_str())
-                                    .copied()
-                                    .or_else(|| parse_node_kind_str(&s.kind))
-                                    .unwrap_or(WorkflowNodeKind::Agent),
-                                status: parse_step_status(&s.status),
-                                branch: s.branch,
-                                elapsed_ms: 12,
-                                output_preview: s.output.clone(),
-                                error: s.error.clone(),
-                            })
-                            .collect();
-                        state.pending_approval = steps
-                            .iter()
-                            .find(|s| s.status == WorkflowStepStatus::Approval)
-                            .map(|s| (outcome.run_id.clone(), s.node_id.clone()));
-                        let status_msg = if state.pending_approval.is_some() {
-                            tr_str(
-                                lang,
-                                "工作流暂停在人工审批节点，请点击节点上的批准或拒绝",
-                                "Paused at approval step — click Approve or Reject on the node",
-                            )
-                        } else if outcome.status.eq_ignore_ascii_case("unavailable") {
-                            tr_str(
-                                lang,
-                                "工作流包含需要执行后端的步骤，当前未连接 Fabushi 执行后端",
-                                "Workflow has steps requiring a configured Fabushi execution backend",
-                            )
-                        } else if outcome.status.eq_ignore_ascii_case("failed")
-                            || outcome.status.eq_ignore_ascii_case("rejected")
-                        {
-                            tr_str(
-                                lang,
-                                "工作流执行未完成（存在失败或已拒绝步骤）",
-                                "Workflow run did not complete (step failed or rejected)",
-                            )
-                        } else {
-                            tr_str(lang, "工作流执行完成", "Workflow run completed")
-                        };
-                        state.hud_run = Some(WorkflowHudRun {
-                            run_id: outcome.run_id,
-                            status: parse_run_status(&outcome.status),
-                            started_at: chrono::Utc::now().to_rfc3339(),
-                            steps,
-                        });
-                        state.viewing_run_number = None;
-                        state.status_toast = Some(status_msg.to_string());
-                        if let Ok(list) = rt.workflows().list_workflow_summaries() {
-                            state.library = list;
-                        }
-                        refresh_versions_and_runs(state, rt);
-                    }
-                    Err(e) => {
-                        state.status_toast = Some(format!(
-                            "{}: {e}",
-                            tr_str(lang, "运行失败", "Run failed")
-                        ));
-                    }
-                }
-            }
+            execute_studio_workflow_run(state, runtime, lang, from_node_id, false);
+        }
+        WorkflowUiAction::DryRunWorkflow { from_node_id } => {
+            execute_studio_workflow_run(state, runtime, lang, from_node_id, true);
         }
         WorkflowUiAction::StopRun => {
             if let Some(ref mut run) = state.hud_run {
@@ -1838,6 +1928,65 @@ pub fn apply_workflow_ui_action(
                 }
             }
         }
+        WorkflowUiAction::ResumeCheckpoint { run_id, approve } => {
+            if let Some(rt) = runtime {
+                if let Some(svc) = rt.workflow_service().cloned() {
+                    let decision = if !approve {
+                        fabushi_harness::ResumeDecision::Reject {
+                            reason: Some("Rejected from Workflows Studio".to_string()),
+                        }
+                    } else if matches!(
+                        svc.get_run(&run_id).ok().flatten().map(|r| r.status),
+                        Some(fabushi_harness::WorkflowRunStatus::PausedForApproval)
+                    ) {
+                        fabushi_harness::ResumeDecision::Approve {
+                            payload: serde_json::Value::Null,
+                        }
+                    } else {
+                        fabushi_harness::ResumeDecision::TakeoverCompleted {
+                            payload: serde_json::Value::Null,
+                            resume_step_index: None,
+                        }
+                    };
+                    let rid = run_id.clone();
+                    let resume_res = std::thread::scope(|s| {
+                        s.spawn(move || {
+                            tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .map_err(|e| e.to_string())
+                                .and_then(|tokio_rt| {
+                                    tokio_rt
+                                        .block_on(svc.resume_checkpoint(&rid, decision))
+                                        .map_err(|e| e.to_string())
+                                })
+                        })
+                        .join()
+                        .unwrap_or_else(|_| Err("checkpoint resume thread panicked".to_string()))
+                    });
+                    match resume_res {
+                        Ok(report) => {
+                            if let Some(ref mut hud) = state.hud_run {
+                                hud.status = parse_run_status(report.status.as_str());
+                                hud.pending_checkpoint_run_id = None;
+                                hud.checkpoint_message = None;
+                            }
+                            state.status_toast = Some(format!(
+                                "{}: {}",
+                                tr_str(lang, "检查点已继续执行", "Checkpoint resumed"),
+                                report.status.as_str()
+                            ));
+                        }
+                        Err(e) => {
+                            state.status_toast = Some(format!(
+                                "{}: {e}",
+                                tr_str(lang, "继续执行失败", "Resume checkpoint failed")
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         WorkflowUiAction::ToggleRunsMenu => {
             let next = !state.runs_menu_open;
             state.close_transient_menus();
@@ -1849,21 +1998,33 @@ pub fn apply_workflow_ui_action(
             match num_opt {
                 Some(num) => {
                     if let Some(found) = state.past_runs.iter().find(|r| r.number == num).cloned() {
+                        let (cp_run_id, cp_msg) = extract_checkpoint_from_steps(&found.steps);
                         state.hud_run = Some(WorkflowHudRun {
                             run_id: found.run_id,
                             status: found.status,
                             started_at: found.started_at,
                             steps: found.steps,
+                            runtime: fabushi_harness::FABUSHI_INTERNAL_RUNTIME.to_string(),
+                            llm_tokens_used: 0,
+                            dry_run: false,
+                            pending_checkpoint_run_id: cp_run_id,
+                            checkpoint_message: cp_msg,
                         });
                     }
                 }
                 None => {
                     if let Some(latest) = state.past_runs.first().cloned() {
+                        let (cp_run_id, cp_msg) = extract_checkpoint_from_steps(&latest.steps);
                         state.hud_run = Some(WorkflowHudRun {
                             run_id: latest.run_id,
                             status: latest.status,
                             started_at: latest.started_at,
                             steps: latest.steps,
+                            runtime: fabushi_harness::FABUSHI_INTERNAL_RUNTIME.to_string(),
+                            llm_tokens_used: 0,
+                            dry_run: false,
+                            pending_checkpoint_run_id: cp_run_id,
+                            checkpoint_message: cp_msg,
                         });
                     }
                 }
@@ -2272,6 +2433,150 @@ pub fn apply_workflow_ui_action(
             state.push_undo_snapshot();
             if let Some(node) = state.graph.nodes.iter_mut().find(|n| n.id == node_id) {
                 node.schedule = schedule;
+                state.revision = state.revision.saturating_add(1);
+            }
+            if let Some(rt) = runtime {
+                persist_graph_to_runtime(state, rt, lang);
+            }
+        }
+        WorkflowUiAction::SetTriggerScheduleConfig { node_id, config } => {
+            if state.preview_version_id.is_some() {
+                return;
+            }
+            if let Err(err) = config.validate() {
+                state.status_toast = Some(err);
+                return;
+            }
+            state.open_node_picker = None;
+            state.push_undo_snapshot();
+            let cron_expr = config.to_cron_expression();
+            let tz = config.timezone().unwrap_or("Asia/Shanghai").to_string();
+            let misfire = config.misfire_policy().as_str().to_string();
+            let compat_schedule = match &config {
+                fabushi_ui_specs::contracts::workflows::WorkflowScheduleConfig::Monthly {
+                    day_of_month,
+                    hour,
+                    minute,
+                    ..
+                } => Some(RoutineSchedule::Monthly {
+                    day: *day_of_month,
+                    time: format!("{hour:02}:{minute:02}"),
+                }),
+                fabushi_ui_specs::contracts::workflows::WorkflowScheduleConfig::Preset {
+                    preset,
+                    ..
+                } => match preset {
+                    fabushi_ui_specs::contracts::workflows::WorkflowSchedulePreset::MonthlyFirstNineAmShanghai => {
+                        Some(RoutineSchedule::Monthly {
+                            day: 1,
+                            time: "09:00".to_string(),
+                        })
+                    }
+                    fabushi_ui_specs::contracts::workflows::WorkflowSchedulePreset::DailyEightAm => {
+                        Some(RoutineSchedule::Daily {
+                            time: "08:00".to_string(),
+                        })
+                    }
+                    fabushi_ui_specs::contracts::workflows::WorkflowSchedulePreset::DailyNineAm => {
+                        Some(RoutineSchedule::Daily {
+                            time: "09:00".to_string(),
+                        })
+                    }
+                    fabushi_ui_specs::contracts::workflows::WorkflowSchedulePreset::WeekdaysNineAm => {
+                        Some(RoutineSchedule::Weekdays {
+                            time: "09:00".to_string(),
+                        })
+                    }
+                    fabushi_ui_specs::contracts::workflows::WorkflowSchedulePreset::WeeklyFridayFourPm => {
+                        Some(RoutineSchedule::Weekly {
+                            weekday: 5,
+                            time: "16:00".to_string(),
+                        })
+                    }
+                    fabushi_ui_specs::contracts::workflows::WorkflowSchedulePreset::HourlyOnTheHour => {
+                        Some(RoutineSchedule::Hourly { minute: 0 })
+                    }
+                },
+                _ => Some(RoutineSchedule::Custom {
+                    expression: cron_expr.clone(),
+                }),
+            };
+            if let Some(node) = state.graph.nodes.iter_mut().find(|n| n.id == node_id) {
+                node.fields.insert(
+                    "trigger".to_string(),
+                    WorkflowFieldValue::Text("schedule".to_string()),
+                );
+                node.fields.insert(
+                    "schedule_cron".to_string(),
+                    WorkflowFieldValue::Text(cron_expr),
+                );
+                node.fields
+                    .insert("timezone".to_string(), WorkflowFieldValue::Text(tz));
+                node.fields.insert(
+                    "misfire_policy".to_string(),
+                    WorkflowFieldValue::Text(misfire),
+                );
+                node.schedule = compat_schedule;
+                state.revision = state.revision.saturating_add(1);
+            }
+            if let Some(rt) = runtime {
+                persist_graph_to_runtime(state, rt, lang);
+            }
+        }
+        WorkflowUiAction::ToggleTriggerMisfireCatchUp { node_id } => {
+            if state.preview_version_id.is_some() {
+                return;
+            }
+            state.push_undo_snapshot();
+            if let Some(node) = state.graph.nodes.iter_mut().find(|n| n.id == node_id) {
+                let current = match node.fields.get("misfire_policy") {
+                    Some(WorkflowFieldValue::Text(s)) => s.as_str(),
+                    _ => "run_once_on_wake",
+                };
+                let next = if current == "skip" {
+                    "run_once_on_wake"
+                } else {
+                    "skip"
+                };
+                node.fields.insert(
+                    "misfire_policy".to_string(),
+                    WorkflowFieldValue::Text(next.to_string()),
+                );
+                state.revision = state.revision.saturating_add(1);
+            }
+            if let Some(rt) = runtime {
+                persist_graph_to_runtime(state, rt, lang);
+            }
+        }
+        WorkflowUiAction::SetRunNodeMode { node_id, run_mode } => {
+            if state.preview_version_id.is_some() {
+                return;
+            }
+            state.open_node_picker = None;
+            state.push_undo_snapshot();
+            if let Some(node) = state.graph.nodes.iter_mut().find(|n| n.id == node_id) {
+                node.fields.insert(
+                    "run_mode".to_string(),
+                    WorkflowFieldValue::Text(run_mode.clone()),
+                );
+                if run_mode == "shell_script" && !node.fields.contains_key("interpreter") {
+                    node.fields.insert(
+                        "interpreter".to_string(),
+                        WorkflowFieldValue::Text("python3".to_string()),
+                    );
+                } else if run_mode == "browser_script"
+                    && !node.fields.contains_key("auto_checkpoint_on_protected_page")
+                {
+                    node.fields.insert(
+                        "auto_checkpoint_on_protected_page".to_string(),
+                        WorkflowFieldValue::Bool(true),
+                    );
+                } else if run_mode == "http_fetch" && !node.fields.contains_key("http_method") {
+                    node.fields.insert(
+                        "http_method".to_string(),
+                        WorkflowFieldValue::Text("GET".to_string()),
+                    );
+                }
                 state.revision = state.revision.saturating_add(1);
             }
             if let Some(rt) = runtime {
@@ -3425,6 +3730,216 @@ pub fn render_workflow_canvas_interactive<V: 'static>(
         &on_action,
     ));
 
+    // 6b. Floating Live Execution Trace HUD (top-right under run pill): shows Fabushi internal
+    // engine badge, 0-Token / Dry-Run badges, per-step real output/error traces, and Resume Checkpoint.
+    if !showing_start && state.hud_visible {
+        if let Some(ref run) = state.hud_run {
+            let is_zh = lang.starts_with("zh");
+            let runtime_label = if run.runtime.is_empty()
+                || run.runtime == fabushi_harness::FABUSHI_INTERNAL_RUNTIME
+            {
+                tr_str(lang, "Fabushi 内部引擎", "Fabushi Internal")
+            } else {
+                run.runtime.as_str()
+            };
+            let mut trace_card = div()
+                .id("wfn-live-trace-hud")
+                .absolute()
+                .top(px(58.0))
+                .right(px(14.0))
+                .w(px(320.0))
+                .max_h(px(280.0))
+                .overflow_y_scroll()
+                .p(px(10.0))
+                .rounded(px(12.0))
+                .bg(bg_glass)
+                .border_1()
+                .border_color(border_strong)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .bg(Rgba { a: 0.16, ..accent })
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(accent)
+                                .child(runtime_label.to_string()),
+                        )
+                        .when(run.llm_tokens_used == 0, |el| {
+                            el.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(Rgba { a: 0.16, ..success })
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(success)
+                                    .child("0 Token"),
+                            )
+                        })
+                        .when(run.dry_run, |el| {
+                            el.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(Rgba { a: 0.18, ..warning })
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(warning)
+                                    .child(tr_str(lang, "试跑 Dry-Run", "Dry-Run")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(text_mut)
+                                .child(format!("{:?}", run.status)),
+                        ),
+                );
+
+            if let Some(ref cp_run_id) = run.pending_checkpoint_run_id {
+                let cp_rid = cp_run_id.clone();
+                let a_cp = on_action.clone();
+                let cp_text = run.checkpoint_message.clone().unwrap_or_else(|| {
+                    tr_str(
+                        lang,
+                        "暂停等待人工接管（登录/验证码/审批）",
+                        "Paused for human takeover (login/CAPTCHA/approval)",
+                    )
+                    .to_string()
+                });
+                trace_card = trace_card.child(
+                    div()
+                        .p(px(7.0))
+                        .rounded(px(8.0))
+                        .bg(Rgba { a: 0.14, ..warning })
+                        .border_1()
+                        .border_color(warning)
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(warning)
+                                .child(cp_text),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .child(
+                                    div()
+                                        .id("wfn-hud-resume-checkpoint-btn")
+                                        .cursor_pointer()
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(6.0))
+                                        .bg(cta_bg)
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(cta_fg)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                a_cp(
+                                                    this,
+                                                    WorkflowUiAction::ResumeCheckpoint {
+                                                        run_id: cp_rid.clone(),
+                                                        approve: true,
+                                                    },
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "继续执行", "Resume Checkpoint")),
+                                ),
+                        ),
+                );
+            }
+
+            for step in &run.steps {
+                let st_col = match step.status {
+                    WorkflowStepStatus::Done => success,
+                    WorkflowStepStatus::Failed => danger,
+                    WorkflowStepStatus::Approval | WorkflowStepStatus::Running => warning,
+                    _ => text_mut,
+                };
+                let detail = step
+                    .output_preview
+                    .as_deref()
+                    .or(step.error.as_deref())
+                    .map(|s| {
+                        let clipped: String = s.chars().take(180).collect();
+                        clipped
+                    });
+                let mut row = div()
+                    .px(px(7.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .bg(bg_surface)
+                    .border_1()
+                    .border_color(border_hair)
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(11.0))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(text_pri)
+                                    .child(step.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_color(st_col)
+                                    .child(if is_zh {
+                                        match step.status {
+                                            WorkflowStepStatus::Done => "完成".to_string(),
+                                            WorkflowStepStatus::Failed => "失败".to_string(),
+                                            WorkflowStepStatus::Approval => "待接管/审批".to_string(),
+                                            WorkflowStepStatus::Running => "运行中".to_string(),
+                                            WorkflowStepStatus::Stopped => "已停止".to_string(),
+                                            other => format!("{other:?}"),
+                                        }
+                                    } else {
+                                        format!("{:?}", step.status)
+                                    }),
+                            ),
+                    );
+                if let Some(d) = detail {
+                    row = row.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(text_sec)
+                            .child(d),
+                    );
+                }
+                trace_card = trace_card.child(row);
+            }
+            stage = stage.child(trace_card);
+        }
+    }
+
     // 7. Floating `WorkflowSearch` panel (`⌘F`) — bottom-center directly above tool dock
     if state.search_open {
         stage = stage.child(render_workflow_search_popover(
@@ -4497,34 +5012,65 @@ fn render_workflow_right_hud_group<V: 'static>(
                         .child(tr_str(lang, "停止", "Stop")),
                 );
             } else if has_steps {
-                run_pill = run_pill.child(
-                    div()
-                        .id("wfn-hud-run-btn")
-                        .h(px(26.0))
-                        .px(px(10.0))
-                        .rounded(px(7.0))
-                        .cursor_pointer()
-                        .bg(cta_bg)
-                        .text_color(cta_fg)
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                a_run(
-                                    this,
-                                    WorkflowUiAction::RunWorkflow { from_node_id: None },
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child(tg_icon_rgba(IconName::Play, 11.0, cta_fg))
-                        .child(tr_str(lang, "运行工作流", "Run workflow")),
-                );
+                let a_dry = on_action.clone();
+                run_pill = run_pill
+                    .child(
+                        div()
+                            .id("wfn-hud-dry-run-btn")
+                            .h(px(26.0))
+                            .px(px(9.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .bg(bg_hover)
+                            .border_1()
+                            .border_color(border_hair)
+                            .text_color(text_pri)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_dry(
+                                        this,
+                                        WorkflowUiAction::DryRunWorkflow { from_node_id: None },
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(tr_str(lang, "试跑 (Dry-Run)", "Test Run")),
+                    )
+                    .child(
+                        div()
+                            .id("wfn-hud-run-btn")
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .bg(cta_bg)
+                            .text_color(cta_fg)
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_run(
+                                        this,
+                                        WorkflowUiAction::RunWorkflow { from_node_id: None },
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(tg_icon_rgba(IconName::Play, 11.0, cta_fg))
+                            .child(tr_str(lang, "运行工作流", "Run workflow")),
+                    );
             }
             right_group = right_group.child(run_pill);
         }
@@ -6384,9 +6930,34 @@ fn render_interactive_node_card<V: 'static>(
             }
 
             if cur_trig == "schedule" {
-                let sched_summary = format_schedule_summary(node.schedule.as_ref(), lang);
+                let raw_cron = node_field_str(node, "schedule_cron");
+                let raw_tz = node_field_str(node, "timezone");
+                let cur_tz = if raw_tz.is_empty() {
+                    "Asia/Shanghai"
+                } else {
+                    raw_tz
+                };
+                let catch_up_enabled = node_field_str(node, "misfire_policy") != "skip";
+                let sched_summary = if !raw_cron.is_empty() {
+                    format!("{raw_cron} ({cur_tz})")
+                } else {
+                    format_schedule_summary(node.schedule.as_ref(), lang)
+                };
+                let next_preview_txt = crate::views::app_shell::workflow_executors::extract_trigger_schedule_spec(node)
+                    .and_then(|(spec, _)| {
+                        fabushi_harness::preview_next_runs_formatted(
+                            &spec,
+                            chrono::Utc::now().timestamp_millis(),
+                            1,
+                        )
+                        .ok()
+                        .and_then(|v| v.into_iter().next())
+                        .map(|p| p.rfc3339)
+                    });
                 let a_stog = on_action.clone();
                 let nid_st = node.id.clone();
+                let a_mis = on_action.clone();
+                let nid_mis = node.id.clone();
                 settings_box = settings_box
                     .child(div().h(px(1.0)).bg(border_hair))
                     .child(
@@ -6429,22 +7000,21 @@ fn render_interactive_node_card<V: 'static>(
                             ),
                     );
                 if picker_is("schedule") {
-                    let presets: [(&str, &str, RoutineSchedule); 4] = [
-                        ("每天 08:00", "Daily 08:00", RoutineSchedule::Daily { time: "08:00".into() }),
-                        ("每天 09:00", "Daily 09:00", RoutineSchedule::Daily { time: "09:00".into() }),
-                        ("每周五 16:00", "Fri 16:00", RoutineSchedule::Weekly { weekday: 5, time: "16:00".into() }),
-                        ("每小时 :00", "Hourly :00", RoutineSchedule::Hourly { minute: 0 }),
-                    ];
+                    let presets =
+                        fabushi_ui_specs::contracts::workflows::format_workflow_schedule_presets(
+                            is_zh,
+                        );
                     let mut prow = div()
-                        .p(px(4.0))
+                        .p(px(5.0))
                         .border_t_1()
                         .border_color(border_hair)
                         .flex()
                         .flex_wrap()
                         .gap(px(4.0));
-                    for (idx, (z, e, sched)) in presets.into_iter().enumerate() {
+                    for (idx, (preset, label, _cron_expr)) in presets.into_iter().enumerate() {
                         let a_sc = on_action.clone();
                         let nid_sc = node.id.clone();
+                        let cfg = preset.to_schedule_config();
                         prow = prow.child(
                             div()
                                 .id(SharedString::from(format!("wfn-sched-p-{}-{idx}", node.id)))
@@ -6462,18 +7032,132 @@ fn render_interactive_node_card<V: 'static>(
                                         cx.stop_propagation();
                                         a_sc(
                                             this,
-                                            WorkflowUiAction::SetTriggerSchedule {
+                                            WorkflowUiAction::SetTriggerScheduleConfig {
                                                 node_id: nid_sc.clone(),
-                                                schedule: Some(sched.clone()),
+                                                config: cfg.clone(),
                                             },
                                             cx,
                                         );
                                     }),
                                 )
-                                .child(if is_zh { z } else { e }),
+                                .child(label),
                         );
                     }
-                    settings_box = settings_box.child(prow);
+                    let mut tz_row = div().flex().flex_wrap().gap(px(4.0)).pt(px(4.0));
+                    for tz_name in ["Asia/Shanghai", "UTC", "America/New_York", "Asia/Tokyo"] {
+                        let active = cur_tz == tz_name;
+                        let a_tz = on_action.clone();
+                        let nid_tz = node.id.clone();
+                        tz_row = tz_row.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "wfn-sched-tz-{}-{tz_name}",
+                                    node.id
+                                )))
+                                .cursor_pointer()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(if active { cta_bg } else { card_bg })
+                                .text_size(px(10.5))
+                                .text_color(if active { cta_fg } else { text_sec })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        a_tz(
+                                            this,
+                                            WorkflowUiAction::SetNodeFieldValue {
+                                                node_id: nid_tz.clone(),
+                                                field_key: "timezone".to_string(),
+                                                value: tz_name.to_string(),
+                                            },
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(tz_name),
+                        );
+                    }
+                    settings_box = settings_box
+                        .child(prow)
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .pb(px(6.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(render_inline_field(
+                                    "schedule_cron",
+                                    tr_str(
+                                        lang,
+                                        "自定义 Cron (如 0 9 1 * *)",
+                                        "Custom Cron (e.g. 0 9 1 * *)",
+                                    ),
+                                    26.0,
+                                    cx,
+                                ))
+                                .child(tz_row),
+                        );
+                }
+                settings_box = settings_box
+                    .child(div().h(px(1.0)).bg(border_hair))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("wfn-misfire-{}", node.id)))
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .when(!read_only, |el| {
+                                el.cursor_pointer()
+                                    .hover(move |s| s.bg(bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            a_mis(
+                                                this,
+                                                WorkflowUiAction::ToggleTriggerMisfireCatchUp {
+                                                    node_id: nid_mis.clone(),
+                                                },
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(text_mut)
+                                    .child(tr_str(lang, "休眠补跑", "Wake Catch-Up")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(if catch_up_enabled { sel_accent } else { text_mut })
+                                    .child(if catch_up_enabled {
+                                        tr_str(lang, "唤醒后补跑一次", "Run once on wake")
+                                    } else {
+                                        tr_str(lang, "跳过错过", "Skip missed")
+                                    }),
+                            ),
+                    );
+                if let Some(next_at) = next_preview_txt {
+                    settings_box = settings_box.child(
+                        div()
+                            .px(px(10.0))
+                            .pb(px(6.0))
+                            .text_size(px(10.5))
+                            .text_color(text_mut)
+                            .child(if is_zh {
+                                format!("下次执行: {next_at}")
+                            } else {
+                                format!("Next run: {next_at}")
+                            }),
+                    );
                 }
             } else if cur_trig != "manual" {
                 let ev = node_field_str(node, "event");
@@ -6766,77 +7450,291 @@ fn render_interactive_node_card<V: 'static>(
             card_inner = card_inner.child(render_card_run_btn(tr_str(lang, "运行", "Run"), cx));
         }
         WorkflowNodeKind::Run => {
+            let cur_mode = {
+                let raw = node_field_str(node, "run_mode");
+                if !raw.is_empty() {
+                    raw
+                } else if !node_field_str(node, "browser_url").is_empty()
+                    || !node_field_str(node, "browser_steps_json").is_empty()
+                {
+                    "browser_script"
+                } else if !node_field_str(node, "inline_script").is_empty()
+                    || !node_field_str(node, "script_program").is_empty()
+                {
+                    "shell_script"
+                } else if !node_field_str(node, "http_url").is_empty() {
+                    "http_fetch"
+                } else if !node_field_str(node, "tool_name").is_empty() {
+                    "tool_call"
+                } else {
+                    "shell_script"
+                }
+            };
             let cur_target = {
                 let raw = node_field_str(node, "target");
                 if raw.is_empty() { "auto" } else { raw }
             };
+            let mut mode_row = div().flex().flex_wrap().gap(px(4.0));
+            for (mid, zh_lbl, en_lbl) in [
+                ("browser_script", "浏览器脚本", "Browser"),
+                ("shell_script", "纯脚本", "Script"),
+                ("http_fetch", "HTTP", "HTTP"),
+                ("tool_call", "工具调用", "Tool"),
+            ] {
+                let active = cur_mode == mid;
+                let a_mode = on_action.clone();
+                let nid_m = node.id.clone();
+                mode_row = mode_row.child(
+                    div()
+                        .id(SharedString::from(format!("wfn-run-mode-{}-{mid}", node.id)))
+                        .when(!read_only, |el| {
+                            el.cursor_pointer().on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_mode(
+                                        this,
+                                        WorkflowUiAction::SetRunNodeMode {
+                                            node_id: nid_m.clone(),
+                                            run_mode: mid.to_string(),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )
+                        })
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .bg(if active { cta_bg } else { field_bg })
+                        .border_1()
+                        .border_color(if active { cta_bg } else { border_hair })
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if active { cta_fg } else { text_sec })
+                        .child(if is_zh { zh_lbl } else { en_lbl }),
+                );
+            }
+            card_inner = card_inner.child(mode_row);
+
+            match cur_mode {
+                "browser_script" => {
+                    card_inner = card_inner
+                        .child(render_inline_field(
+                            "browser_url",
+                            tr_str(
+                                lang,
+                                "目标网址 (内置浏览器，如 https://etax.chinatax.gov.cn)",
+                                "Target URL (built-in browser, e.g. https://...)",
+                            ),
+                            28.0,
+                            cx,
+                        ))
+                        .child(render_inline_field(
+                            "session_namespace",
+                            tr_str(
+                                lang,
+                                "Cookie 持久化命名空间 (如 tax_company_a)",
+                                "Persistent cookie namespace (e.g. tax_company_a)",
+                            ),
+                            26.0,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(text_mut)
+                                .child(tr_str(
+                                    lang,
+                                    "内置浏览器 · 自动检测登录/验证码并暂停人工接管",
+                                    "Built-in browser · auto-checkpoint on login/CAPTCHA",
+                                )),
+                        );
+                }
+                "shell_script" => {
+                    let cur_interp = {
+                        let raw = node_field_str(node, "interpreter");
+                        if raw.is_empty() { "python3" } else { raw }
+                    };
+                    let mut interp_row = div().flex().items_center().gap(px(4.0));
+                    for interp in ["python3", "node", "sh", "bash"] {
+                        let active = cur_interp == interp;
+                        let a_in = on_action.clone();
+                        let nid_in = node.id.clone();
+                        interp_row = interp_row.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "wfn-run-interp-{}-{interp}",
+                                    node.id
+                                )))
+                                .when(!read_only, |el| {
+                                    el.cursor_pointer().on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            a_in(
+                                                this,
+                                                WorkflowUiAction::SetNodeFieldValue {
+                                                    node_id: nid_in.clone(),
+                                                    field_key: "interpreter".to_string(),
+                                                    value: interp.to_string(),
+                                                },
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                })
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(if active { cta_bg } else { field_bg })
+                                .text_size(px(10.0))
+                                .text_color(if active { cta_fg } else { text_sec })
+                                .child(interp),
+                        );
+                    }
+                    card_inner = card_inner
+                        .child(interp_row)
+                        .child(render_inline_field(
+                            "inline_script",
+                            tr_str(
+                                lang,
+                                "内部纯脚本代码 (0 Token，托管于 ~/.fabushi/workflows/)…",
+                                "Inline script (0 Token, managed inside ~/.fabushi/workflows/)…",
+                            ),
+                            62.0,
+                            cx,
+                        ));
+                }
+                "http_fetch" => {
+                    let cur_method = {
+                        let raw = node_field_str(node, "http_method");
+                        if raw.is_empty() { "GET" } else { raw }
+                    };
+                    let mut method_row = div().flex().items_center().gap(px(4.0));
+                    for m in ["GET", "POST", "PUT"] {
+                        let active = cur_method.eq_ignore_ascii_case(m);
+                        let a_m = on_action.clone();
+                        let nid_m = node.id.clone();
+                        method_row = method_row.child(
+                            div()
+                                .id(SharedString::from(format!("wfn-run-http-{}-{m}", node.id)))
+                                .when(!read_only, |el| {
+                                    el.cursor_pointer().on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            a_m(
+                                                this,
+                                                WorkflowUiAction::SetNodeFieldValue {
+                                                    node_id: nid_m.clone(),
+                                                    field_key: "http_method".to_string(),
+                                                    value: m.to_string(),
+                                                },
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                })
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(if active { cta_bg } else { field_bg })
+                                .text_size(px(10.0))
+                                .text_color(if active { cta_fg } else { text_sec })
+                                .child(m),
+                        );
+                    }
+                    card_inner = card_inner
+                        .child(method_row)
+                        .child(render_inline_field(
+                            "http_url",
+                            tr_str(
+                                lang,
+                                "安全 HTTP URL (SSRF 校验)…",
+                                "Safe HTTP URL (SSRF-hardened)…",
+                            ),
+                            34.0,
+                            cx,
+                        ));
+                }
+                _ => {
+                    card_inner = card_inner
+                        .child(render_inline_field(
+                            "tool_name",
+                            tr_str(lang, "工具名 (MCP / 内部工具)…", "Tool name (MCP / harness)…"),
+                            28.0,
+                            cx,
+                        ))
+                        .child(render_inline_field(
+                            "op",
+                            tr_str(
+                                lang,
+                                "参数 JSON 或指令…",
+                                "Arguments JSON or operation…",
+                            ),
+                            42.0,
+                            cx,
+                        ));
+                }
+            }
+
             let a_ttog = on_action.clone();
             let nid_t = node.id.clone();
-            card_inner = card_inner
-                .child(render_inline_field(
-                    "op",
-                    tr_str(
-                        lang,
-                        "MCP 工具 / HTTP / 浏览器脚本 / KV 去重…",
-                        "MCP tool / HTTP / Browser script / KV dedupe…",
+            card_inner = card_inner.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .h(px(22.0))
+                            .px(px(7.0))
+                            .rounded(px(999.0))
+                            .bg(Rgba { a: 0.16, ..kind_accent })
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(kind_accent)
+                            .child("0-Token"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("wfn-run-target-{}", node.id)))
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .rounded(px(999.0))
+                            .bg(field_bg)
+                            .border_1()
+                            .border_color(border_hair)
+                            .when(!read_only, |el| {
+                                el.cursor_pointer()
+                                    .hover(move |s| s.bg(bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            a_ttog(
+                                                this,
+                                                WorkflowUiAction::ToggleNodePicker {
+                                                    node_id: nid_t.clone(),
+                                                    key: "target".to_string(),
+                                                },
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.0))
+                            .text_color(text_pri)
+                            .child(cur_target.to_string())
+                            .child(tg_icon_rgba(IconName::ChevronDown, 10.0, text_mut)),
                     ),
-                    66.0,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .h(px(22.0))
-                                .px(px(7.0))
-                                .rounded(px(999.0))
-                                .bg(Rgba { a: 0.16, ..kind_accent })
-                                .flex()
-                                .items_center()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(kind_accent)
-                                .child("0-Token"),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("wfn-run-target-{}", node.id)))
-                                .h(px(22.0))
-                                .px(px(8.0))
-                                .rounded(px(999.0))
-                                .bg(field_bg)
-                                .border_1()
-                                .border_color(border_hair)
-                                .when(!read_only, |el| {
-                                    el.cursor_pointer()
-                                        .hover(move |s| s.bg(bg_hover))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                a_ttog(
-                                                    this,
-                                                    WorkflowUiAction::ToggleNodePicker {
-                                                        node_id: nid_t.clone(),
-                                                        key: "target".to_string(),
-                                                    },
-                                                    cx,
-                                                );
-                                            }),
-                                        )
-                                })
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .text_size(px(11.0))
-                                .text_color(text_pri)
-                                .child(cur_target.to_string())
-                                .child(tg_icon_rgba(IconName::ChevronDown, 10.0, text_mut)),
-                        ),
-                );
+            );
             if picker_is("target") {
                 let mut opts = div().flex().flex_wrap().gap(px(4.0));
                 for target_id in ["auto", "desktop", "remote-daemon", "mobile-web-view", "http-only"] {
@@ -8873,4 +9771,164 @@ fn render_import_workflow_dialog<V: 'static>(
                         ),
                 ),
         )
+}
+
+#[cfg(test)]
+mod schedule_and_run_mode_tests {
+    use super::*;
+    use std::sync::Arc;
+    use crate::views::app_shell::fabushi_local_harness::FabushiLocalHarness;
+    use crate::views::app_shell::workflow_executors::{
+        HarnessRoutineStepExecutor, HarnessWorkflowStepExecutor,
+    };
+    use fabushi_ui_specs::contracts::workflows::{
+        WorkflowEdge, WorkflowPoint, WorkflowPortType, WorkflowScheduleConfig,
+    };
+
+    #[tokio::test]
+    async fn trigger_monthly_cron_schedule_run_node_mode_and_dry_run_hud_work() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let harness = FabushiLocalHarness::open_ephemeral(tmp.path(), tmp.path(), None)
+            .expect("open harness");
+        let wf_service = harness.workflow_service();
+        let handle = tokio::runtime::Handle::current();
+        let rt = FabushiBotFusionRuntime::open(&tmp.path().join("fusion"))
+            .expect("open fusion runtime")
+            .with_workflow_service(Arc::clone(&wf_service))
+            .with_workflow_executor(Arc::new(HarnessWorkflowStepExecutor::new(
+                Arc::clone(&wf_service),
+                handle.clone(),
+            )))
+            .with_routine_executor(Arc::new(HarnessRoutineStepExecutor::new(
+                Arc::clone(&wf_service),
+                handle,
+            )));
+
+        let mut state = WorkflowCanvasState::default();
+        state.has_active_workflow = true;
+        state.workflow_id = "wf_tax_ui_1".to_string();
+        state.title = "月度税务核对".to_string();
+        state.graph = WorkflowGraph {
+            nodes: vec![
+                WorkflowNode {
+                    id: "trig-1".to_string(),
+                    kind: WorkflowNodeKind::Trigger,
+                    at: WorkflowPoint { x: 40.0, y: 40.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::new(),
+                    schedule: None,
+                },
+                WorkflowNode {
+                    id: "run-1".to_string(),
+                    kind: WorkflowNodeKind::Run,
+                    at: WorkflowPoint { x: 320.0, y: 40.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::from([(
+                        "inline_script".to_string(),
+                        WorkflowFieldValue::Text(
+                            "echo studio_dry:$FABUSHI_WORKFLOW_DRY_RUN".to_string(),
+                        ),
+                    )]),
+                    schedule: None,
+                },
+            ],
+            edges: vec![WorkflowEdge {
+                id: "edge-1".to_string(),
+                from: "trig-1".to_string(),
+                to: "run-1".to_string(),
+                port_type: WorkflowPortType::Json,
+                branch: None,
+            }],
+            strokes: Vec::new(),
+        };
+
+        // 1. Apply Monthly 1st 09:00 Asia/Shanghai schedule config via UI action.
+        apply_workflow_ui_action(
+            &mut state,
+            WorkflowUiAction::SetTriggerScheduleConfig {
+                node_id: "trig-1".to_string(),
+                config: WorkflowScheduleConfig::monthly_first_shanghai(),
+            },
+            Some(rt.as_ref()),
+            Some(tmp.path()),
+            "zh",
+        );
+        let trig = state
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.id == "trig-1")
+            .expect("trig-1");
+        assert_eq!(node_field_str(trig, "schedule_cron"), "0 9 1 * *");
+        assert_eq!(node_field_str(trig, "timezone"), "Asia/Shanghai");
+        assert_eq!(node_field_str(trig, "misfire_policy"), "run_once_on_wake");
+
+        // 2. Toggle misfire catch-up policy cleanly.
+        apply_workflow_ui_action(
+            &mut state,
+            WorkflowUiAction::ToggleTriggerMisfireCatchUp {
+                node_id: "trig-1".to_string(),
+            },
+            Some(rt.as_ref()),
+            Some(tmp.path()),
+            "zh",
+        );
+        let trig = state
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.id == "trig-1")
+            .expect("trig-1");
+        assert_eq!(node_field_str(trig, "misfire_policy"), "skip");
+
+        // 3. Switch Run node mode to shell_script with `sh` interpreter & run DryRunWorkflow.
+        apply_workflow_ui_action(
+            &mut state,
+            WorkflowUiAction::SetRunNodeMode {
+                node_id: "run-1".to_string(),
+                run_mode: "shell_script".to_string(),
+            },
+            Some(rt.as_ref()),
+            Some(tmp.path()),
+            "zh",
+        );
+        apply_workflow_ui_action(
+            &mut state,
+            WorkflowUiAction::SetNodeFieldValue {
+                node_id: "run-1".to_string(),
+                field_key: "interpreter".to_string(),
+                value: "sh".to_string(),
+            },
+            Some(rt.as_ref()),
+            Some(tmp.path()),
+            "zh",
+        );
+        apply_workflow_ui_action(
+            &mut state,
+            WorkflowUiAction::DryRunWorkflow { from_node_id: None },
+            Some(rt.as_ref()),
+            Some(tmp.path()),
+            "zh",
+        );
+
+        let hud = state.hud_run.as_ref().expect("hud_run populated");
+        assert!(hud.dry_run);
+        assert_eq!(hud.runtime, fabushi_harness::FABUSHI_INTERNAL_RUNTIME);
+        assert_eq!(hud.llm_tokens_used, 0);
+        assert_eq!(hud.status, WorkflowRunStatus::Done);
+        let run_step = hud
+            .steps
+            .iter()
+            .find(|s| s.node_id == "run-1")
+            .expect("run-1 step trace");
+        assert!(
+            run_step
+                .output_preview
+                .as_deref()
+                .unwrap_or("")
+                .contains("studio_dry:1")
+        );
+    }
 }

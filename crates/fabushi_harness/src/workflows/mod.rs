@@ -5,11 +5,17 @@
 //! Replaces sprawling fixed node catalogs with 4 composable primitives (`Trigger`, `Run`, `AiStep`,
 //! `Approval`) backed by:
 //! - Direct zero-token invocation of `FabushiToolCatalog` & MCP tools (`ToolExecutor`)
-//! - SQLite-backed cross-run KV state & durable run checkpoints (`FabushiStateDb`)
+//! - Managed internal script storage (`0600` atomic materialization, safe `PATH` hydration,
+//!   isolated workdir, sandboxed `SupervisedChild` execution)
+//! - Fail-closed validation (DAG acyclicity, cron+IANA timezone, zero-token purity, forbidden
+//!   external OS schedulers such as `launchctl`/`crontab`/`schtasks`/`systemd`)
+//! - SQLite-backed workflow catalog (`WorkflowRegistry`), cross-run KV state, and indexed
+//!   `workflow_runs` checkpoints (`FabushiStateDb`) with startup crash recovery
 //! - Cross-device browser automation routing (`DesktopLocal`, `RemoteDesktop`, `MobileWebView`,
-//!   `HttpDistilled`) with interactive mobile/Telegram `HumanCheckpoint` takeover
-//! - Zero-Token First, AI-on-Failure gated self-healing proposals.
+//!   `HttpDistilled`) with interactive Desktop/Mobile/Telegram `HumanCheckpoint` takeover
+//! - Unified high-level [`FabushiWorkflowService`] facade with reactive [`crate::scheduler::FabushiScheduler`].
 
+pub mod backends;
 pub mod browser_bridge;
 pub mod durable;
 pub mod expr;
@@ -17,28 +23,55 @@ pub mod model;
 mod ops;
 pub mod runtime;
 pub mod scheduler_bridge;
+pub mod script_store;
+pub mod service;
+pub mod service_types;
+pub mod store;
+mod trace;
+pub mod validator;
 
 #[cfg(test)]
 mod chaos_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_service;
 
+pub use backends::{BotBrowserWorkflowBackend, SafeWorkflowHttpClient, VaultWorkflowSecretResolver};
 pub use browser_bridge::{
-    BrowserRouteError, BrowserRunOutcome, ExecutionSurface, ResolvedBrowserRoute,
-    WorkflowBrowserBackend, select_browser_route,
+    BrowserRouteError, BrowserRunOutcome, BrowserRunRequest, ExecutionSurface,
+    ResolvedBrowserRoute, WorkflowBrowserBackend, select_browser_route,
 };
-pub use durable::WorkflowStateStore;
+pub use durable::{WorkflowBootRecoveryReport, WorkflowStateStore};
 pub use expr::{
     EvalContext, ResolvedValue, eval_predicate, extract_path, navigate_json,
     redact_secrets_in_str, redact_secrets_in_value, resolve_template, resolve_value,
 };
 pub use model::{
-    BrowserExecutionTarget, DurableWorkflow, FlowNode, FlowNodeKind, PredicateExpr, RunOp,
-    SelfHealPatchProposal, SelfHealPolicy, TakeoverRequest, WorkflowRunReport, WorkflowRunState,
-    WorkflowRunStatus,
+    BrowserExecutionTarget, DurableWorkflow, FABUSHI_INTERNAL_RUNTIME, FlowNode, FlowNodeKind,
+    NodeErrorPolicy, NodeExecutionTrace, PredicateExpr, ResumeDecision, RunOp,
+    SelfHealPatchProposal, SelfHealPolicy, TakeoverRequest, WorkflowExecutionMode,
+    WorkflowRunOptions, WorkflowRunReport, WorkflowRunState, WorkflowRunStatus,
 };
 pub use runtime::{
     AiStepOutcome, DurableWorkflowEngine, WorkflowAiDriver, WorkflowEngineError,
     WorkflowHttpClient, WorkflowSecretResolver,
 };
-pub use scheduler_bridge::{ScheduledWorkflowPayload, WorkflowSchedulerAdapter};
+pub use scheduler_bridge::{
+    RegistryWorkflowJobPayload, ScheduledWorkflowPayload, WorkflowSchedulerAdapter,
+};
+pub use script_store::{
+    PreparedScriptExec, build_safe_script_path, cleanup_workflow_dir,
+    ensure_workflow_screenshot_dir, ensure_workflow_workdir, materialize_inline_script,
+    prepare_script_execution, resolve_program_in_path, validate_managed_segment,
+    workflow_scripts_dir,
+};
+pub use service::{
+    CreateWorkflowInput, FabushiWorkflowService, QuickBrowserWorkflowRequest,
+    QuickScriptWorkflowRequest, UpdateWorkflowInput, WorkflowEventSink, WorkflowRuntimeEvent,
+    WorkflowServiceError,
+};
+pub use store::{WorkflowRecord, WorkflowRegistry};
+pub use validator::{
+    ValidationIssue, ValidationReport, detect_external_scheduler_command, validate_workflow,
+};

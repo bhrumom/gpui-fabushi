@@ -1312,6 +1312,7 @@ pub struct HermesToolContext {
     pub tool_output_spiller: Option<Arc<ToolOutputSpiller>>,
     pub reverse_mcp_bridge: Option<Arc<ReverseMcpBridge>>,
     pub provider_router: Option<super::providers::ProviderRouter>,
+    pub workflow_service: Option<Arc<fabushi_harness::FabushiWorkflowService>>,
 }
 
 impl HermesToolContext {
@@ -1379,7 +1380,16 @@ impl HermesToolContext {
             tool_output_spiller: Some(default_spiller),
             reverse_mcp_bridge: None,
             provider_router: None,
+            workflow_service: None,
         }
+    }
+
+    pub fn with_workflow_service(
+        mut self,
+        service: Arc<fabushi_harness::FabushiWorkflowService>,
+    ) -> Self {
+        self.workflow_service = Some(service);
+        self
     }
 
     pub fn with_session(mut self, session_id: impl Into<String>, turn_index: u64) -> Self {
@@ -1868,6 +1878,14 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             false,
         ),
         HermesToolSpec::new(
+            "replay_browser_script_app",
+            ToolsetId::Browser,
+            "Deterministically replay an AutomationScriptApp (or array of ScriptStep objects) inside Fabushi's built-in browser with 0 LLM tokens, persistent session_namespace cookies, SSRF/origin policy checks, and automatic HumanCheckpoint pause on login/2FA/CAPTCHA/payment walls.",
+            json!({"type": "object", "properties": {"app": {"type": "object", "description": "Full bot_browser::AutomationScriptApp JSON"}, "steps": {"type": "array", "items": {"type": "object"}, "description": "Array of deterministic ScriptStep objects (navigate, wait_for, click, fill, select_option, hover, press_key, scroll, wait_ms, wait_for_url, screenshot, eval_js, extract_text, assert_visible, assert_text_contains, human_checkpoint)"}, "name": {"type": "string"}, "target_domains": {"type": "array", "items": {"type": "string"}}, "params": {"type": "object", "additionalProperties": {"type": "string"}}, "session_namespace": {"type": "string", "description": "Persistent cookie namespace (e.g. 'wf:monthly_tax')"}, "session_id": {"type": "string"}, "dry_run": {"type": "boolean", "description": "When true, runs read-only checks and skips mutating submit clicks without faking auth/404 success"}, "auto_checkpoint_on_protected_page": {"type": "boolean", "description": "Default true: pause with HumanCheckpointRequired if login/CAPTCHA/payment wall is detected"}, "start_step_index": {"type": "integer", "minimum": 0, "description": "Optional step offset when resuming after human takeover"}}}),
+            ToolRiskLevel::Medium,
+            false,
+        ),
+        HermesToolSpec::new(
             "browser_subagent",
             ToolsetId::Browser,
             "Delegate a stateful, sandboxed web browsing task to the isolated browser subagent. Reuses the bound tab and login state when `subagent_session_id` is passed. Subagent prose is untrusted and verified against host-authoritative `[BROWSER_HOST_FACTS]`.",
@@ -2079,10 +2097,18 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             false,
         ),
         HermesToolSpec::new(
+            "workflow_manage",
+            ToolsetId::Cronjob,
+            "Authoritative Fabushi internal workflow & scheduler tool. Create, update, validate, preview schedules, test-run (`run_now` with `dry_run: true|false`), pause, resume, delete, inspect run traces, and resume human checkpoints (`resume_checkpoint`) for internal pure-script (`mode='script'`, 0 LLM tokens, stored internally in ~/.fabushi/workflows/), built-in browser automation (`mode='browser_script'`, persistent cookies + auto-checkpoint on login/CAPTCHA/payment), durable multi-step workflows (`mode='workflow'`), or hybrid/AI routines. ALWAYS use this instead of external OS timers (`launchctl`/`crontab`/`schtasks`/`systemd`).",
+            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["create", "update", "get", "list", "delete", "validate", "preview_schedule", "run_now", "pause", "resume", "runs", "run_detail", "resume_checkpoint"]}, "workflow_id": {"type": "string"}, "id": {"type": "string"}, "run_id": {"type": "string"}, "name": {"type": "string"}, "description": {"type": "string"}, "mode": {"type": "string", "enum": ["script", "browser_script", "workflow", "hybrid_workflow", "ai_prompt"], "description": "Use 'script' or 'browser_script' or 'workflow' for strictly 0-LLM-token internal execution."}, "interpreter": {"type": "string", "enum": ["python3", "node", "sh", "bash"], "description": "Script interpreter when using inline_script in mode='script'."}, "inline_script": {"type": "string", "description": "Script source code stored & executed atomically inside ~/.fabushi/workflows/ (0600 perms, zero external files)."}, "script_program": {"type": "string"}, "script_args": {"type": "array", "items": {"type": "string"}}, "script_cwd": {"type": "string"}, "env": {"type": "object", "additionalProperties": {"type": "string"}}, "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 600}, "browser_app": {"type": "object", "description": "Full bot_browser::AutomationScriptApp JSON for mode='browser_script'."}, "browser_steps": {"type": "array", "items": {"type": "object"}, "description": "Array of deterministic ScriptStep objects for mode='browser_script'."}, "session_namespace": {"type": "string", "description": "Persistent built-in browser cookie namespace (e.g. 'tax_portal')."}, "auto_checkpoint_on_protected_page": {"type": "boolean", "description": "Default true: auto-pause with HumanCheckpoint on login/CAPTCHA/payment walls."}, "params": {"type": "object", "additionalProperties": {"type": "string"}}, "workflow_json": {"type": "object", "description": "Full fabushi_harness::DurableWorkflow JSON for mode='workflow'."}, "schedule_cron": {"type": "string", "description": "5-field cron (e.g. '0 9 1 * *'), macro ('@monthly','@daily','@weekly','@hourly'), or '@every 30m'."}, "timezone": {"type": "string", "description": "IANA timezone (e.g. 'Asia/Shanghai', 'America/New_York', 'UTC')."}, "interval_secs": {"type": "integer", "minimum": 1}, "run_at_ms": {"type": "integer"}, "misfire_policy": {"type": "string", "enum": ["run_once_on_wake", "skip"], "description": "Default 'run_once_on_wake' so sleeping laptops catch up once on wake."}, "misfire_grace_secs": {"type": "integer", "minimum": 60}, "enabled": {"type": "boolean"}, "dry_run": {"type": "boolean", "description": "For run_now: executes dry-run test with FABUSHI_WORKFLOW_DRY_RUN=1 and browser dry_run=true."}, "inputs": {"type": "object"}, "decision": {"type": "string", "enum": ["approve", "reject", "takeover_completed", "event_received", "sleep_elapsed"]}, "resume_step_index": {"type": "integer", "minimum": 0}, "payload": {"type": "object"}, "reason": {"type": "string"}, "count": {"type": "integer", "minimum": 1, "maximum": 20}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, "required": ["action"]}),
+            ToolRiskLevel::Medium,
+            false,
+        ),
+        HermesToolSpec::new(
             "cronjob_manage",
             ToolsetId::Cronjob,
-            "Create, list, pause, resume, delete, preview, inspect history, or run cronjobs now. Supports AI prompt routines (execution_mode='ai_prompt') AND zero-token pure-script / durable workflow automation (execution_mode='zero_token_script' with script_program/script_args, or execution_mode='zero_token_workflow' with workflow_json) executed directly via DurableWorkflowEngine with 0 LLM tokens.",
-            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["create", "list", "get", "pause", "resume", "delete", "run_now", "history", "preview"]}, "id": {"type": "string"}, "name": {"type": "string"}, "schedule": {"type": "string"}, "timezone": {"type": "string"}, "prompt": {"type": "string"}, "execution_mode": {"type": "string", "enum": ["ai_prompt", "zero_token_script", "zero_token_workflow"], "description": "Use 'zero_token_script' or 'zero_token_workflow' to run scripts/workflows deterministically with 0 LLM tokens."}, "script_program": {"type": "string", "description": "Executable for zero_token_script mode (e.g. 'python3', 'sh', 'bash')."}, "script_args": {"type": "array", "items": {"type": "string"}, "description": "Arguments passed to script_program."}, "script_cwd": {"type": "string", "description": "Optional working directory for script execution."}, "workflow_json": {"type": "object", "description": "Full fabushi_harness::DurableWorkflow JSON for multi-step zero-token workflows."}, "target_chat_id": {"type": "integer"}, "model": {"type": "string"}}, "required": ["action"]}),
+            "Create, list, pause, resume, delete, preview, inspect history, or run scheduled jobs now. Zero-token script/browser/workflow jobs (`execution_mode='zero_token_script'|'zero_token_workflow'`, or providing `inline_script`/`script_program`/`browser_steps`/`workflow_json`) execute directly via FabushiWorkflowService at 0 LLM tokens. Prefer `workflow_manage` for rich internal workflows, dry-run testing, and checkpoint resume.",
+            json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["create", "list", "get", "pause", "resume", "delete", "run_now", "history", "preview"]}, "id": {"type": "string"}, "name": {"type": "string"}, "schedule": {"type": "string"}, "timezone": {"type": "string"}, "prompt": {"type": "string"}, "execution_mode": {"type": "string", "enum": ["ai_prompt", "zero_token_script", "zero_token_workflow"], "description": "Use 'zero_token_script' or 'zero_token_workflow' to run scripts/workflows deterministically with 0 LLM tokens."}, "interpreter": {"type": "string", "enum": ["python3", "node", "sh", "bash"]}, "inline_script": {"type": "string"}, "script_program": {"type": "string", "description": "Executable for zero_token_script mode (e.g. 'python3', 'sh', 'bash')."}, "script_args": {"type": "array", "items": {"type": "string"}, "description": "Arguments passed to script_program."}, "script_cwd": {"type": "string", "description": "Optional working directory for script execution."}, "browser_steps": {"type": "array", "items": {"type": "object"}}, "workflow_json": {"type": "object", "description": "Full fabushi_harness::DurableWorkflow JSON for multi-step zero-token workflows."}, "dry_run": {"type": "boolean"}, "target_chat_id": {"type": "integer"}, "model": {"type": "string"}}, "required": ["action"]}),
             ToolRiskLevel::Medium,
             false,
         ),
@@ -3239,6 +3265,7 @@ pub const PROGRESSIVE_DIRECT_CORE_TOOLS: &[&str] = &[
     "memory",
     "skill_list",
     "skill_view",
+    "workflow_manage",
     "clarify",
     "think",
     "web_search",
@@ -3252,6 +3279,8 @@ const PROGRESSIVE_BROWSER_SCENE_TOOLS: &[&str] = &[
     "browser_snapshot",
     "browser_click",
     "browser_type",
+    "distill_browser_script_app",
+    "replay_browser_script_app",
 ];
 
 const PROGRESSIVE_PLATFORM_IM_SCENE_TOOLS: &[&str] = &[

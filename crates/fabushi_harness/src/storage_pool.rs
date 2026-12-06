@@ -84,6 +84,60 @@ const MIGRATIONS: &[SchemaMigration] = &[
                 ON job_runs(job_id);
         ",
     },
+    SchemaMigration {
+        version: 3,
+        sql: "
+            ALTER TABLE scheduled_jobs
+                ADD COLUMN misfire_policy_json TEXT NOT NULL DEFAULT '{\"kind\":\"run_once_on_wake\"}';
+
+            ALTER TABLE job_runs
+                ADD COLUMN dry_run INTEGER NOT NULL DEFAULT 0;
+
+            ALTER TABLE job_runs
+                ADD COLUMN trigger_source TEXT NOT NULL DEFAULT 'schedule';
+
+            CREATE TABLE IF NOT EXISTS workflows (
+                workflow_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                owner_bot_id TEXT,
+                owner_user_id TEXT,
+                execution_mode TEXT NOT NULL DEFAULT 'zero_token_workflow',
+                workflow_json TEXT NOT NULL,
+                schedule_json TEXT,
+                misfire_policy_json TEXT NOT NULL DEFAULT '{\"kind\":\"run_once_on_wake\"}',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                version INTEGER NOT NULL DEFAULT 1,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                last_run_id TEXT,
+                last_run_status TEXT,
+                last_run_at_ms INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_workflows_owner_bot
+                ON workflows(owner_bot_id, enabled);
+            CREATE INDEX IF NOT EXISTS idx_workflows_owner_user
+                ON workflows(owner_user_id, enabled);
+
+            CREATE TABLE IF NOT EXISTS workflow_runs (
+                run_id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                trigger_source TEXT NOT NULL DEFAULT 'manual',
+                dry_run INTEGER NOT NULL DEFAULT 0,
+                started_at_ms INTEGER NOT NULL,
+                finished_at_ms INTEGER,
+                updated_at_ms INTEGER NOT NULL,
+                resume_after_ms INTEGER,
+                llm_tokens_used INTEGER NOT NULL DEFAULT 0,
+                state_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_workflow_runs_wf
+                ON workflow_runs(workflow_id, started_at_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_workflow_runs_status
+                ON workflow_runs(status, resume_after_ms);
+        ",
+    },
 ];
 
 pub(crate) fn configure_connection(conn: &Connection) -> Result<(), StorageError> {

@@ -168,6 +168,7 @@ pub async fn execute_agentic_tool(
 ) -> HermesToolResult {
     match name {
         "delegate_task" => tool_delegate_task(args, ctx).await,
+        "workflow_manage" => super::workflow_tools::tool_workflow_manage(args, ctx).await,
         "cronjob_manage" => tool_cronjob_manage(args, ctx).await,
         "kanban_list_boards"
         | "kanban_create_board"
@@ -708,15 +709,13 @@ fn parse_toolset_list(val: Option<&Value>) -> Vec<ToolsetId> {
 // ----------------------------------------------------------------------------
 
 async fn tool_cronjob_manage(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
-    if let Some(bridge) = &ctx.state_bridge {
-        return match bridge.cron_op(&args).await {
-            Ok(val) => HermesToolResult::ok(
-                "cronjob_manage",
-                serde_json::to_string_pretty(&val).unwrap_or_default(),
-                Some(val),
-            ),
-            Err(e) => HermesToolResult::err("cronjob_manage", e),
-        };
+    // 1. Always intercept zero-token script/browser/workflow creations and any operation targeting
+    //    a workflow-owned ID BEFORE `state_bridge` so both Desktop and Server route directly into
+    //    `fabushi_harness::FabushiWorkflowService` with real execution (never silent field drops
+    //    or fake "Triggered cron job" stubs!).
+    if let Some(res) = super::workflow_tools::try_handle_cron_via_workflow_service(&args, ctx).await
+    {
+        return res;
     }
 
     let action = args
@@ -724,6 +723,45 @@ async fn tool_cronjob_manage(args: Value, ctx: &HermesToolContext) -> HermesTool
         .and_then(|v| v.as_str())
         .unwrap_or("list")
         .to_ascii_lowercase();
+
+    if let Some(bridge) = &ctx.state_bridge {
+        return match bridge.cron_op(&args).await {
+            Ok(mut val) => {
+                if action == "list" {
+                    let wf_jobs = super::workflow_tools::list_workflow_jobs_for_cron_merge(ctx);
+                    if !wf_jobs.is_empty() {
+                        if let Some(arr) = val.get_mut("jobs").and_then(Value::as_array_mut) {
+                            let existing_ids: std::collections::HashSet<String> = arr
+                                .iter()
+                                .filter_map(|j| {
+                                    j.get("id")
+                                        .or_else(|| j.get("job_id"))
+                                        .and_then(Value::as_str)
+                                        .map(ToString::to_string)
+                                })
+                                .collect();
+                            for wj in wf_jobs {
+                                let wid = wj
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string();
+                                if !existing_ids.contains(&wid) {
+                                    arr.push(wj);
+                                }
+                            }
+                        }
+                    }
+                }
+                HermesToolResult::ok(
+                    "cronjob_manage",
+                    serde_json::to_string_pretty(&val).unwrap_or_default(),
+                    Some(val),
+                )
+            }
+            Err(e) => HermesToolResult::err("cronjob_manage", e),
+        };
+    }
 
     if action == "run_now" {
         let Some(id) = args.get("id").and_then(|v| v.as_str()) else {
@@ -746,7 +784,15 @@ async fn tool_cronjob_manage(args: Value, ctx: &HermesToolContext) -> HermesTool
             job_snapshot.execution_mode.as_str(),
             "zero_token_script" | "zero_token_workflow"
         );
-        let (status_str, summary_str) = if is_zero_token {
+        if !is_zero_token {
+            return HermesToolResult::err(
+                "cronjob_manage",
+                format!(
+                    "Cannot execute ai_prompt cron job '{id}' without an attached HermesEngine runtime (refusing fake trigger stub)"
+                ),
+            );
+        }
+        let (status_str, summary_str) = {
             let wf_res: Result<fabushi_harness::DurableWorkflow, String> =
                 if let Some(wf_val) = job_snapshot.workflow_json.clone() {
                     serde_json::from_value(wf_val)
@@ -813,19 +859,14 @@ async fn tool_cronjob_manage(args: Value, ctx: &HermesToolContext) -> HermesTool
                 }
                 Err(e) => ("failed".to_string(), e),
             }
-        } else {
-            (
-                "completed".to_string(),
-                format!("Triggered prompt: {}", job_snapshot.prompt),
-            )
         };
         let finished_at = Utc::now();
         let rec = CronExecutionRecord {
             run_id: format!("run_{}", uuid::Uuid::new_v4().simple()),
             started_at,
             finished_at: Some(finished_at),
-            status: status_str,
-            output_summary: Some(summary_str),
+            status: status_str.clone(),
+            output_summary: Some(summary_str.clone()),
         };
         if let Ok(mut store_reacquired) = ctx.agentic_store.lock() {
             if let Some(job_mut) = store_reacquired.cron_jobs.get_mut(id) {
@@ -833,14 +874,15 @@ async fn tool_cronjob_manage(args: Value, ctx: &HermesToolContext) -> HermesTool
                 job_mut.routine.compute_next_run(finished_at);
             }
         }
-        let msg = if is_zero_token {
-            format!(
-                "Executed zero-token cron job '{id}' now (run_id={}, status={}, llm_tokens_used=0)",
-                rec.run_id, rec.status
-            )
-        } else {
-            format!("Executed cron job '{id}' now (run_id={})", rec.run_id)
-        };
+        let msg = format!(
+            "Executed zero-token cron job '{id}' now (run_id={}, status={}, llm_tokens_used=0)",
+            rec.run_id, rec.status
+        );
+        if status_str == "failed" {
+            let mut res = HermesToolResult::err("cronjob_manage", summary_str);
+            res.structured = Some(serde_json::to_value(&rec).unwrap_or_default());
+            return res;
+        }
         return HermesToolResult::ok(
             "cronjob_manage",
             msg,
@@ -951,8 +993,13 @@ async fn tool_cronjob_manage(args: Value, ctx: &HermesToolContext) -> HermesTool
             )
         }
         "list" => {
-            let mut jobs: Vec<&LocalCronJob> = store.cron_jobs.values().collect();
-            jobs.sort_by(|a, b| a.routine.routine_id.cmp(&b.routine.routine_id));
+            let mut jobs: Vec<Value> = store
+                .cron_jobs
+                .values()
+                .filter_map(|j| serde_json::to_value(j).ok())
+                .collect();
+            let wf_jobs = super::workflow_tools::list_workflow_jobs_for_cron_merge(ctx);
+            jobs.extend(wf_jobs);
             HermesToolResult::ok(
                 "cronjob_manage",
                 serde_json::to_string_pretty(&jobs).unwrap_or_default(),

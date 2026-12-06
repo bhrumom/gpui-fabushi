@@ -28,7 +28,7 @@ use crate::storage_pool::{
 };
 
 /// Current schema version tracked via SQLite `PRAGMA user_version`.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 /// Errors produced by [`FabushiStateDb`].
 #[derive(Debug, Error)]

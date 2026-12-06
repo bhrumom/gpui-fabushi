@@ -26,7 +26,7 @@ use crate::host_facts::{HostFactsCollector, redact_sensitive_url};
 use crate::sandbox::SessionSandbox;
 use crate::script_app::{
     AutomationScriptApp, BrowserControlGate, CredentialVaultSecretResolver,
-    DeterministicScriptRunner, ScriptReplayReport,
+    DeterministicScriptRunner, ScriptReplayReport, ScriptRunOptions, WorkflowBrowserScriptOutcome,
 };
 use crate::session_import::BrowserProfileStore;
 use crate::sidecar::ProfileNamespace;
@@ -1032,6 +1032,115 @@ impl BotBrowserOrchestrator {
             control,
         )
         .await
+    }
+
+    /// Executes an [`AutomationScriptApp`] deterministically (`used_llm == false`) inside
+    /// Fabushi's internal browser stack with automatic cookie restore/persist, `browser_policy`
+    /// enforcement, authoritative [`HostFactsCollector`] capture, and automatic protected-page
+    /// (`AuthRequired` / `CaptchaChallenge` / `PaymentRequired`) checkpointing.
+    pub async fn run_workflow_script_app(
+        &self,
+        session_id: &str,
+        app: &AutomationScriptApp,
+        opts: ScriptRunOptions,
+    ) -> Result<WorkflowBrowserScriptOutcome, BotBrowserError> {
+        self.run_workflow_script_app_with_control(session_id, app, opts, None)
+            .await
+    }
+
+    /// Same as [`Self::run_workflow_script_app`], with an optional live [`BrowserControlGate`].
+    pub async fn run_workflow_script_app_with_control(
+        &self,
+        session_id: &str,
+        app: &AutomationScriptApp,
+        mut opts: ScriptRunOptions,
+        control: Option<&BrowserControlGate>,
+    ) -> Result<WorkflowBrowserScriptOutcome, BotBrowserError> {
+        let origin_hint = app.target_domains.first().and_then(|d| {
+            let trimmed = d.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let raw = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                trimmed.to_string()
+            } else {
+                format!("https://{trimmed}")
+            };
+            NormalizedOrigin::parse(&raw).ok()
+        });
+
+        let backend = self
+            .ensure_session_backend(session_id, origin_hint.as_ref())
+            .await?;
+        let facts = self.ensure_host_facts(session_id, format!("workflow:{}", app.app_id));
+
+        if opts.origin_policy.is_none() {
+            opts.origin_policy = self.origin_policy();
+        }
+        for allowed in self.session_allowed_origins(session_id) {
+            if !opts.session_allowed_origins.iter().any(|x| x == &allowed) {
+                opts.session_allowed_origins.push(allowed);
+            }
+        }
+
+        let namespace = opts
+            .session_namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let mut cookies_restored = 0usize;
+        if let Some(ref ns) = namespace {
+            if let Ok(n) = self.restore_session_cookies(session_id, ns, None).await {
+                cookies_restored += n;
+            }
+            if let Some(ref orig) = origin_hint {
+                if let Ok(n) = self
+                    .restore_session_cookies(session_id, ns, Some(orig))
+                    .await
+                {
+                    cookies_restored += n;
+                }
+            }
+        }
+
+        let resolver = CredentialVaultSecretResolver::new(Arc::clone(&self.vault));
+        let run_res = DeterministicScriptRunner::run_with_options_and_facts(
+            backend.as_ref(),
+            app,
+            &opts.params,
+            Some(&resolver),
+            control,
+            &opts,
+            Some(Arc::clone(&facts)),
+        )
+        .await;
+
+        let mut cookies_persisted = 0usize;
+        if let Some(ref ns) = namespace {
+            if let Ok(cookies) = backend.export_cookies(None).await {
+                if !cookies.is_empty()
+                    && self.profile_store().save_cookies(ns, None, &cookies).is_ok()
+                {
+                    cookies_persisted = cookies.len();
+                }
+            }
+        }
+
+        let mut report = run_res?;
+        if report.host_facts.is_none() {
+            report.host_facts = Some(facts.snapshot());
+        }
+        if report.paused_for_checkpoint {
+            self.pin_session(session_id);
+        }
+
+        Ok(WorkflowBrowserScriptOutcome::from_run_report(
+            report,
+            cookies_restored,
+            cookies_persisted,
+        ))
     }
 
     /// Closes and removes a browser session, serializing with any in-flight
@@ -3468,5 +3577,230 @@ mod session_init_concurrency_tests {
         assert_eq!(orch.close_all_sessions().await, 1);
         assert_eq!(live_count.load(Ordering::Acquire), 0);
         assert!(orch.session_init_locks.read().is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_workflow_script_app_restores_persists_cookies_and_resumes_after_auth_checkpoint() {
+        use crate::script_app::{
+            SCRIPT_APP_SCHEMA_VERSION, ScriptStep, WorkflowBrowserScriptStatus,
+        };
+        use crate::types::BrowserCookie;
+        use serde_json::json;
+
+        struct WorkflowCookieTransport {
+            current_url: parking_lot::Mutex<String>,
+            cookies: parking_lot::Mutex<Vec<Value>>,
+            auth_wall: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl CdpTransport for WorkflowCookieTransport {
+            async fn send_command(
+                &self,
+                method: &str,
+                params: Value,
+            ) -> Result<Value, BotBrowserError> {
+                match method {
+                    "Page.navigate" => {
+                        if let Some(u) = params.get("url").and_then(Value::as_str) {
+                            *self.current_url.lock() = u.to_string();
+                        }
+                        let mut jar = self.cookies.lock();
+                        if !jar
+                            .iter()
+                            .any(|c| c.get("name").and_then(Value::as_str) == Some("etax_csrf"))
+                        {
+                            jar.push(json!({
+                                "name": "etax_csrf",
+                                "value": "csrf-token-99",
+                                "domain": "etax.example.com",
+                                "path": "/",
+                                "secure": true,
+                                "httpOnly": true,
+                                "sameSite": "Lax"
+                            }));
+                        }
+                        Ok(json!({ "frameId": "main" }))
+                    }
+                    "Page.getFrameTree" => {
+                        let cur = self.current_url.lock().clone();
+                        Ok(json!({ "frameTree": { "frame": { "url": cur } } }))
+                    }
+                    "Network.setCookies" => {
+                        if let Some(arr) = params.get("cookies").and_then(Value::as_array) {
+                            let mut jar = self.cookies.lock();
+                            for item in arr {
+                                jar.push(item.clone());
+                            }
+                        }
+                        Ok(json!({}))
+                    }
+                    "Network.getCookies" => {
+                        Ok(json!({ "cookies": self.cookies.lock().clone() }))
+                    }
+                    "Page.captureScreenshot" => {
+                        // Minimal PNG magic header base64
+                        Ok(json!({ "data": "iVBORw0KGgo=" }))
+                    }
+                    "Runtime.evaluate" => {
+                        let expr = params
+                            .get("expression")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if expr.contains("document.readyState") {
+                            return Ok(json!({ "result": { "value": "complete" } }));
+                        }
+                        if expr.contains("has_password_input") {
+                            let cur = self.current_url.lock().clone();
+                            let auth = self.auth_wall.load(Ordering::Acquire);
+                            return Ok(json!({
+                                "result": {
+                                    "value": {
+                                        "url": cur,
+                                        "origin": "https://etax.example.com",
+                                        "title": if auth { "Tax Login" } else { "Tax Dashboard" },
+                                        "visible_text_excerpt": if auth { "Please log in" } else { "Ready to declare" },
+                                        "has_password_input": auth,
+                                        "has_otp_input": false,
+                                        "has_card_input": false,
+                                        "iframe_origins": []
+                                    }
+                                }
+                            }));
+                        }
+                        if expr.contains("window.location.href") {
+                            let cur = self.current_url.lock().clone();
+                            return Ok(json!({ "result": { "value": cur } }));
+                        }
+                        Ok(json!({
+                            "result": {
+                                "value": { "filed": true, "period": "2026-12" }
+                            }
+                        }))
+                    }
+                    _ => Ok(json!({})),
+                }
+            }
+
+            async fn current_endpoint(&self) -> Result<String, BotBrowserError> {
+                Ok("mock://workflow-cookie".to_string())
+            }
+        }
+
+        struct SingleTransportFactory(Arc<WorkflowCookieTransport>);
+
+        #[async_trait]
+        impl SessionTransportFactory for SingleTransportFactory {
+            async fn create_transport(
+                &self,
+                _session_id: &str,
+                _data_dir: &Path,
+                _origin_hint: Option<&NormalizedOrigin>,
+                _events: &broadcast::Sender<BotBrowserEvent>,
+            ) -> Result<Arc<dyn CdpTransport>, BotBrowserError> {
+                Ok(Arc::clone(&self.0) as Arc<dyn CdpTransport>)
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shot_dir = dir.path().join("shots");
+        let vault = Arc::new(
+            CredentialVault::open_in_memory(&MemoryMasterKeyStore::new()).expect("memory vault"),
+        );
+        let auth_wall = Arc::new(AtomicBool::new(true));
+        let transport = Arc::new(WorkflowCookieTransport {
+            current_url: parking_lot::Mutex::new("about:blank".to_string()),
+            cookies: parking_lot::Mutex::new(Vec::new()),
+            auth_wall: Arc::clone(&auth_wall),
+        });
+        let orch = BotBrowserOrchestrator::with_transport_factory(
+            OrchestratorConfig {
+                data_dir: dir.path().to_path_buf(),
+                idle_session_ttl: Duration::ZERO,
+                ..Default::default()
+            },
+            vault,
+            Arc::new(SingleTransportFactory(Arc::clone(&transport))),
+        );
+
+        // Pre-seed a saved cookie for namespace `tax_company_a` so run_workflow_script_app restores it.
+        let seed_cookie = BrowserCookie::new("etax_session", "seed-abc", "etax.example.com");
+        orch.profile_store()
+            .save_cookies("tax_company_a", None, &[seed_cookie])
+            .expect("seed cookies");
+
+        let app = AutomationScriptApp {
+            schema_version: SCRIPT_APP_SCHEMA_VERSION,
+            app_id: "wf_tax_browser".to_string(),
+            slug: "wf-tax-browser".to_string(),
+            name: "Monthly Tax Browser Script".to_string(),
+            version: "1.0.0".to_string(),
+            description: "Zero-LLM browser tax check".to_string(),
+            category: "finance".to_string(),
+            target_domains: vec!["etax.example.com".to_string()],
+            parameters: Vec::new(),
+            steps: vec![
+                ScriptStep::Navigate {
+                    url_template: "https://etax.example.com/declare".to_string(),
+                },
+                ScriptStep::EvalJs {
+                    expression: "(() => ({ filed: true, period: '2026-12' }))()".to_string(),
+                    save_as: Some("filing_result".to_string()),
+                },
+            ],
+            required_capabilities: Vec::new(),
+            author_id: None,
+            source_trace_summary: None,
+        };
+
+        // 1. First run restores seed cookie, hits AuthRequired wall, persists updated cookies, and pauses.
+        let first_opts = ScriptRunOptions {
+            session_namespace: Some("tax_company_a".to_string()),
+            screenshot_dir: Some(shot_dir.clone()),
+            ..ScriptRunOptions::workflow_default()
+        };
+        let paused = orch
+            .run_workflow_script_app("sess-tax-1", &app, first_opts)
+            .await
+            .expect("first run pauses cleanly");
+        assert_eq!(paused.status, WorkflowBrowserScriptStatus::HumanCheckpoint);
+        assert!(paused.is_human_checkpoint());
+        assert!(!paused.completed);
+        assert!(!paused.used_llm);
+        assert_eq!(paused.cookies_restored, 1);
+        assert!(paused.cookies_persisted >= 2);
+        assert_eq!(paused.resume_step_index, Some(1));
+        assert!(paused.screenshot_path.as_ref().is_some_and(|p| p.is_file()));
+        assert!(paused.host_facts.is_some());
+
+        // Verify refreshed cookie (`etax_csrf`) was persisted to disk even on checkpoint pause!
+        let persisted = orch
+            .profile_store()
+            .load_cookies("tax_company_a", None)
+            .expect("load persisted cookies");
+        assert!(
+            persisted.iter().any(|c| c.name == "etax_csrf"),
+            "refreshed cookies must survive checkpoint pause"
+        );
+
+        // 2. Simulate user completing login, then resume from `paused.resume_step_index`.
+        auth_wall.store(false, Ordering::Release);
+        let resume_opts = ScriptRunOptions {
+            session_namespace: Some("tax_company_a".to_string()),
+            start_step_index: paused.resume_step_index.unwrap(),
+            screenshot_dir: Some(shot_dir),
+            ..ScriptRunOptions::workflow_default()
+        };
+        let done = orch
+            .run_workflow_script_app("sess-tax-1", &app, resume_opts)
+            .await
+            .expect("resumed run completes");
+        assert_eq!(done.status, WorkflowBrowserScriptStatus::Completed);
+        assert!(done.is_completed());
+        assert!(!done.used_llm);
+        assert_eq!(
+            done.extracted.get("filing_result"),
+            Some(&json!({ "filed": true, "period": "2026-12" }))
+        );
     }
 }

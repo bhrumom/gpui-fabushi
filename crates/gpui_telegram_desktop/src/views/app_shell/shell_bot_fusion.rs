@@ -1988,8 +1988,24 @@ impl AppShell {
         }
         let harness = self.ensure_fabushi_harness();
         let dir = harness.agent_workspace_dir();
+        let wf_service = harness.workflow_service();
+        let rt_handle = self.client.runtime().handle().clone();
         match FabushiBotFusionRuntime::open(&dir) {
             Ok(rt) => {
+                let rt = rt
+                    .with_workflow_service(Arc::clone(&wf_service))
+                    .with_workflow_executor(Arc::new(
+                        crate::views::app_shell::workflow_executors::HarnessWorkflowStepExecutor::new(
+                            Arc::clone(&wf_service),
+                            rt_handle.clone(),
+                        ),
+                    ))
+                    .with_routine_executor(Arc::new(
+                        crate::views::app_shell::workflow_executors::HarnessRoutineStepExecutor::new(
+                            wf_service,
+                            rt_handle,
+                        ),
+                    ));
                 harness.record_runtime_component("agent_workspace", &dir);
                 self.bot_fusion.last_runtime_error = None;
                 self.bot_fusion.runtime = Some(Arc::clone(&rt));
@@ -2134,7 +2150,7 @@ impl AppShell {
             .or_else(|| self.inspector.read(cx).active_fabushi_bot.clone())
     }
 
-    fn push_bot_fusion_step(
+    pub(super) fn push_bot_fusion_step(
         &mut self,
         label: impl Into<String>,
         status: &str,

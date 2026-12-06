@@ -100,6 +100,9 @@ pub async fn execute_web_media_tool(
         "browser_request_takeover" => tool_browser_request_takeover(args, ctx).await,
         "browser_health" => tool_browser_health(args, ctx).await,
         "distill_browser_script_app" => tool_distill_browser_script_app(args, ctx).await,
+        "replay_browser_script_app" => {
+            super::workflow_tools::tool_replay_browser_script_app(args, ctx).await
+        }
         "vault_list" => tool_vault_list(args, ctx).await,
         "vault_request_card" => tool_vault_request_card(args, ctx).await,
         "vault_fill" => tool_vault_fill(args, ctx).await,

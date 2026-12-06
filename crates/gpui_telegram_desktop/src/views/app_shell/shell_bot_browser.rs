@@ -1794,11 +1794,14 @@ impl AppShell {
     ) {
         self.bot_browser.orchestrator = Some(Arc::clone(&orchestrator));
         orchestrator.set_origin_policy(Some(self.preferences.browser.to_origin_policy_config()));
+        let harness = self.ensure_fabushi_harness();
+        harness.attach_browser_orchestrator(Arc::clone(&orchestrator));
         self.bot_browser
             .browser_registry
             .set_orchestrator(Arc::clone(&orchestrator));
         if let Some(ref host) = self.bot_browser.local_fabushi {
             host.set_bot_browser(Arc::clone(&orchestrator));
+            host.attach_browser_orchestrator_to_workflows(Arc::clone(&orchestrator));
         }
         if let Some(ref bw) = self.browser_workspace {
             bw.update(cx, |w, _| {
@@ -1814,6 +1817,7 @@ impl AppShell {
         self.spawn_bot_browser_event_listener(orchestrator, listener_gen, cx);
         self.spawn_bot_browser_registry_listener(listener_gen, cx);
         self.sync_native_browser_backend_factory(cx);
+        self.ensure_workflow_event_sink_and_scheduler(cx);
     }
 
     /// Synchronizes the macOS native `WKWebView` backend factory on `BrowserSessionRegistry` so
@@ -1912,10 +1916,12 @@ impl AppShell {
         }
     }
 
-    /// Attaches an in-process `FabushiBotHost`, immediately wiring the active `BotBrowserOrchestrator`,
-    /// `DesktopPlatformImBridge` (Fabushi Community + IM tools), and shared desktop `McpRegistry`
-    /// (Marketplace connectors + MCP tools) if attached.
+    /// Attaches an in-process `FabushiBotHost`, immediately wiring the unified `FabushiWorkflowService`,
+    /// active `BotBrowserOrchestrator`, `DesktopPlatformImBridge` (Fabushi Community + IM tools),
+    /// and shared desktop `McpRegistry` (Marketplace connectors + MCP tools) if attached.
     pub fn attach_local_fabushi_host(&mut self, host: Arc<FabushiBotHost>) {
+        let harness = self.ensure_fabushi_harness();
+        host.set_workflow_service(harness.workflow_service());
         host.set_browser_registry(Arc::clone(&self.bot_browser.browser_registry));
         host.set_mcp_registry(Arc::clone(&self.bot_browser.shared_mcp_registry));
         let im_bridge = Arc::new(
@@ -1927,7 +1933,9 @@ impl AppShell {
         );
         host.set_platform_im_bridge(im_bridge);
         if let Some(ref orch) = self.bot_browser.orchestrator {
+            harness.attach_browser_orchestrator(Arc::clone(orch));
             host.set_bot_browser(Arc::clone(orch));
+            host.attach_browser_orchestrator_to_workflows(Arc::clone(orch));
         }
         if let Some(uid) = self.session_sync.user_id {
             let uid_str = uid.to_string();
@@ -1957,7 +1965,7 @@ impl AppShell {
 
     /// Attaches an in-process `FabushiBotHost` and immediately synchronizes it into any
     /// already-open `BrowserWorkspace` instance plus live Marketplace connectors, MCP tools,
-    /// and the event-wired `DesktopPlatformImBridge` for Fabushi Community.
+    /// the unified background workflow scheduler, and `DesktopPlatformImBridge`.
     pub fn attach_local_fabushi_host_with_cx(
         &mut self,
         host: Arc<FabushiBotHost>,
@@ -1969,6 +1977,8 @@ impl AppShell {
         self.ensure_extension_bridge_started(cx);
         self.register_browser_origin_allow_always_persistence_hook(&host, cx);
         self.spawn_watch_runtime_listener(host, cx);
+        self.ensure_workflow_event_sink_and_scheduler(cx);
+        self.sync_local_workflows_to_tasks_workspace(cx);
         self.sync_local_fabushi_to_browser_workspace(cx);
         self.sync_marketplace_connections_to_local_fabushi(cx);
         self.background_sync_community_identities_for_bots(cx);
@@ -1979,6 +1989,158 @@ impl AppShell {
         if needs_server_sync {
             self.refresh_marketplace_from_server(cx);
         }
+    }
+
+    /// Binds a live Desktop [`fabushi_harness::workflows::WorkflowEventSink`] onto
+    /// `FabushiLocalHarness` and starts the background reactive `FabushiScheduler` idempotently.
+    pub fn ensure_workflow_event_sink_and_scheduler(&mut self, cx: &mut Context<Self>) {
+        struct ChannelWorkflowEventSink {
+            tx: tokio::sync::mpsc::UnboundedSender<fabushi_harness::WorkflowRuntimeEvent>,
+        }
+        impl fabushi_harness::WorkflowEventSink for ChannelWorkflowEventSink {
+            fn on_event(&self, event: fabushi_harness::WorkflowRuntimeEvent) {
+                let _ = self.tx.send(event);
+            }
+        }
+
+        let harness = self.ensure_fabushi_harness();
+        if !harness.has_event_sink() {
+            let (tx, mut rx) =
+                tokio::sync::mpsc::unbounded_channel::<fabushi_harness::WorkflowRuntimeEvent>();
+            harness.set_event_sink(Arc::new(ChannelWorkflowEventSink { tx }));
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                while let Some(event) = rx.recv().await {
+                    let keep_going = weak
+                        .update(app, |shell, cx| {
+                            match event {
+                                fabushi_harness::WorkflowRuntimeEvent::RunCompleted {
+                                    workflow_id,
+                                    workflow_name,
+                                    report,
+                                } => {
+                                    let summary = format!(
+                                        "{} · {} Token · {}ms",
+                                        report.runtime,
+                                        report.llm_tokens_used,
+                                        report.duration_ms
+                                    );
+                                    shell.tasks_workspace.update(cx, |w, w_cx| {
+                                        w.record_cron_history(
+                                            crate::views::global_tasks_workspace::CronHistoryEntry {
+                                                job_id: workflow_id.clone(),
+                                                job_name: workflow_name.clone(),
+                                                status: "completed".to_string(),
+                                                summary: summary.clone(),
+                                                ran_at_ms: report
+                                                    .finished_at_ms
+                                                    .unwrap_or(report.started_at_ms),
+                                            },
+                                        );
+                                        w_cx.notify();
+                                    });
+                                    shell.push_bot_fusion_step(
+                                        format!("Workflow · {workflow_name}"),
+                                        "completed",
+                                        summary,
+                                    );
+                                    shell.sync_local_workflows_to_tasks_workspace(cx);
+                                    let toast = if shell.active_lang_id().starts_with("zh") {
+                                        format!("定时工作流已完成：{workflow_name}")
+                                    } else {
+                                        format!("Scheduled workflow completed: {workflow_name}")
+                                    };
+                                    shell.show_non_chat_toast(toast, 2600, cx);
+                                }
+                                fabushi_harness::WorkflowRuntimeEvent::RunFailed {
+                                    workflow_id,
+                                    workflow_name,
+                                    report,
+                                } => {
+                                    let err_txt = report
+                                        .error
+                                        .clone()
+                                        .unwrap_or_else(|| "Execution failed".to_string());
+                                    shell.tasks_workspace.update(cx, |w, w_cx| {
+                                        w.record_cron_history(
+                                            crate::views::global_tasks_workspace::CronHistoryEntry {
+                                                job_id: workflow_id.clone(),
+                                                job_name: workflow_name.clone(),
+                                                status: "failed".to_string(),
+                                                summary: err_txt.clone(),
+                                                ran_at_ms: report
+                                                    .finished_at_ms
+                                                    .unwrap_or(report.started_at_ms),
+                                            },
+                                        );
+                                        w_cx.notify();
+                                    });
+                                    shell.push_bot_fusion_step(
+                                        format!("Workflow · {workflow_name}"),
+                                        "failed",
+                                        err_txt.clone(),
+                                    );
+                                    shell.sync_local_workflows_to_tasks_workspace(cx);
+                                    let toast = if shell.active_lang_id().starts_with("zh") {
+                                        format!("工作流执行失败 ({workflow_name})：{err_txt}")
+                                    } else {
+                                        format!("Workflow failed ({workflow_name}): {err_txt}")
+                                    };
+                                    shell.show_non_chat_toast(toast, 3400, cx);
+                                }
+                                fabushi_harness::WorkflowRuntimeEvent::CheckpointRequired {
+                                    workflow_id,
+                                    workflow_name,
+                                    run_id,
+                                    status,
+                                    reason,
+                                    page_url,
+                                    screenshot_path: _,
+                                } => {
+                                    let detail = match page_url {
+                                        Some(ref url) if !url.trim().is_empty() => {
+                                            format!("{reason} ({url}) [run={run_id}]")
+                                        }
+                                        _ => format!("{reason} [run={run_id}]"),
+                                    };
+                                    shell.tasks_workspace.update(cx, |w, w_cx| {
+                                        w.record_cron_history(
+                                            crate::views::global_tasks_workspace::CronHistoryEntry {
+                                                job_id: workflow_id.clone(),
+                                                job_name: workflow_name.clone(),
+                                                status: status.as_str().to_string(),
+                                                summary: detail.clone(),
+                                                ran_at_ms: chrono::Utc::now().timestamp_millis(),
+                                            },
+                                        );
+                                        w_cx.notify();
+                                    });
+                                    shell.push_bot_fusion_step(
+                                        format!("Checkpoint · {workflow_name}"),
+                                        status.as_str(),
+                                        detail.clone(),
+                                    );
+                                    shell.sync_local_workflows_to_tasks_workspace(cx);
+                                    let toast = if shell.active_lang_id().starts_with("zh") {
+                                        format!("工作流需要人工接管 ({workflow_name})：{reason}")
+                                    } else {
+                                        format!(
+                                            "Workflow needs human takeover ({workflow_name}): {reason}"
+                                        )
+                                    };
+                                    shell.show_non_chat_toast(toast, 4000, cx);
+                                }
+                            }
+                            cx.notify();
+                        })
+                        .is_ok();
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        let _ = harness.start_workflow_scheduler_on(self.client.runtime().handle());
     }
 
     /// Wires `DesktopPlatformImBridge` with an unbounded UI event channel onto `host` so every

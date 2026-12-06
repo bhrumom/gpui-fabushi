@@ -33,6 +33,7 @@ p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "sha256"] }
 ring = "0.17"
 uuid = { workspace = true }
 chrono = { workspace = true }
+chrono-tz = "0.10"
 thiserror = { workspace = true }
 tracing = { workspace = true }
 reqwest = { workspace = true }

@@ -1,25 +1,33 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::backend::BrowserSessionBackend;
+use crate::backend::{
+    BrowserBackendKind, BrowserSessionBackend, origin_deny_code_str,
+    validate_and_canonicalize_navigation_url, validate_navigation_dns_ips,
+};
+use crate::host_facts::{BrowserHostFacts, HostFactsCollector};
 use crate::totp::generate_totp_now;
-use crate::types::{BotBrowserError, NormalizedOrigin, ReusePolicy};
+use crate::types::{BotBrowserError, NormalizedOrigin, ReusePolicy, TakeoverReason};
 use crate::vault::CredentialVault;
 
 pub use crate::types::{SemanticLocator, StepTimingMetric};
 
 pub const SCRIPT_APP_SCHEMA_VERSION: u32 = 1;
+pub const MAX_SCRIPT_WAIT_MS: u64 = 30_000;
+pub const DEFAULT_WAIT_FOR_URL_TIMEOUT_MS: u64 = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -60,6 +68,35 @@ pub enum ScriptStep {
     },
     HumanCheckpoint {
         reason: String,
+    },
+    SelectOption {
+        selector: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    Hover {
+        selector: String,
+    },
+    WaitMs {
+        ms: u64,
+    },
+    WaitForUrl {
+        pattern: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+    Screenshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        full_page: Option<bool>,
+    },
+    EvalJs {
+        expression: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        save_as: Option<String>,
     },
 }
 
@@ -252,6 +289,217 @@ pub struct ScriptReplayReport {
     pub final_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Options governing deterministic zero-LLM script execution in [`DeterministicScriptRunner`]
+/// and [`crate::orchestrator::BotBrowserOrchestrator::run_workflow_script_app`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptRunOptions {
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub auto_checkpoint_on_protected_page: bool,
+    #[serde(default)]
+    pub start_step_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_policy: Option<browser_policy::OriginPolicyConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_allowed_origins: Vec<String>,
+}
+
+impl ScriptRunOptions {
+    /// Production workflow default: automatic protected-page human checkpointing enabled.
+    pub fn workflow_default() -> Self {
+        Self {
+            auto_checkpoint_on_protected_page: true,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptStepStatus {
+    Completed,
+    SkippedDryRun,
+    CheckpointPaused,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptStepTrace {
+    pub step_index: usize,
+    pub step_kind: String,
+    pub label: String,
+    pub status: ScriptStepStatus,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptCheckpointPause {
+    pub step_index: usize,
+    /// Step index to supply as [`ScriptRunOptions::start_step_index`] when resuming after takeover.
+    pub resume_step_index: usize,
+    /// Stable machine-readable checkpoint category (`"auth_required"`, `"captcha_challenge"`,
+    /// `"payment_required"`, or `"human_checkpoint"`).
+    pub protected_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_page_kind: Option<browser_policy::ProtectedPageKind>,
+    pub url: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptRunReport {
+    pub app_id: String,
+    pub version: String,
+    pub success: bool,
+    #[serde(default)]
+    pub paused_for_checkpoint: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub start_step_index: usize,
+    pub steps_executed: usize,
+    pub extracted_outputs: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extracted_values: BTreeMap<String, Value>,
+    pub step_timings: Vec<StepTimingMetric>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_traces: Vec<ScriptStepTrace>,
+    pub total_duration_ms: u64,
+    pub used_llm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_screenshot_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<ScriptCheckpointPause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_facts: Option<BrowserHostFacts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ScriptRunReport {
+    pub fn into_replay_report(self) -> ScriptReplayReport {
+        ScriptReplayReport {
+            app_id: self.app_id,
+            version: self.version,
+            success: self.success,
+            steps_executed: self.steps_executed,
+            extracted_outputs: self.extracted_outputs,
+            step_timings: self.step_timings,
+            total_duration_ms: self.total_duration_ms,
+            used_llm: self.used_llm,
+            final_url: self.final_url,
+            error: self.error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowBrowserScriptStatus {
+    Completed,
+    HumanCheckpoint,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowBrowserScriptOutcome {
+    pub status: WorkflowBrowserScriptStatus,
+    pub completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_checkpoint: Option<ScriptCheckpointPause>,
+    pub used_llm: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_url: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extracted: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extracted_outputs: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_traces: Vec<ScriptStepTrace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_facts: Option<BrowserHostFacts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_step_index: Option<usize>,
+    pub total_duration_ms: u64,
+    #[serde(default)]
+    pub cookies_restored: usize,
+    #[serde(default)]
+    pub cookies_persisted: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl WorkflowBrowserScriptOutcome {
+    pub fn is_completed(&self) -> bool {
+        self.status == WorkflowBrowserScriptStatus::Completed
+    }
+
+    pub fn is_human_checkpoint(&self) -> bool {
+        self.status == WorkflowBrowserScriptStatus::HumanCheckpoint
+    }
+
+    pub fn from_run_report(
+        report: ScriptRunReport,
+        cookies_restored: usize,
+        cookies_persisted: usize,
+    ) -> Self {
+        let status = if report.paused_for_checkpoint || report.checkpoint.is_some() {
+            WorkflowBrowserScriptStatus::HumanCheckpoint
+        } else if report.success {
+            WorkflowBrowserScriptStatus::Completed
+        } else {
+            WorkflowBrowserScriptStatus::Failed
+        };
+        let resume_step_index = report.checkpoint.as_ref().map(|c| c.resume_step_index);
+        let screenshot_path = report
+            .checkpoint
+            .as_ref()
+            .and_then(|c| c.screenshot_path.clone())
+            .or(report.latest_screenshot_path);
+        Self {
+            status,
+            completed: status == WorkflowBrowserScriptStatus::Completed,
+            human_checkpoint: report.checkpoint,
+            used_llm: report.used_llm,
+            dry_run: report.dry_run,
+            final_url: report.final_url,
+            extracted: report.extracted_values,
+            extracted_outputs: report.extracted_outputs,
+            step_traces: report.step_traces,
+            host_facts: report.host_facts,
+            screenshot_path,
+            resume_step_index,
+            total_duration_ms: report.total_duration_ms,
+            cookies_restored,
+            cookies_persisted,
+            error: report.error,
+        }
+    }
 }
 
 #[async_trait]
@@ -1169,6 +1417,63 @@ pub fn validate_script_app_safe_for_publish(
                     )));
                 }
             }
+            ScriptStep::SelectOption {
+                selector,
+                value,
+                label,
+            } => {
+                if selector.trim().is_empty() {
+                    return Err(BotBrowserError::ScriptValidation(format!(
+                        "step[{idx}] SelectOption selector cannot be empty"
+                    )));
+                }
+                let has_val = value.as_deref().is_some_and(|s| !s.trim().is_empty());
+                let has_label = label.as_deref().is_some_and(|s| !s.trim().is_empty());
+                if !has_val && !has_label {
+                    return Err(BotBrowserError::ScriptValidation(format!(
+                        "step[{idx}] SelectOption requires non-empty value or label"
+                    )));
+                }
+            }
+            ScriptStep::Hover { selector } => {
+                if selector.trim().is_empty() {
+                    return Err(BotBrowserError::ScriptValidation(format!(
+                        "step[{idx}] Hover selector cannot be empty"
+                    )));
+                }
+            }
+            ScriptStep::WaitMs { .. } => {}
+            ScriptStep::WaitForUrl {
+                pattern,
+                timeout_ms,
+            } => {
+                if pattern.trim().is_empty() {
+                    return Err(BotBrowserError::ScriptValidation(format!(
+                        "step[{idx}] WaitForUrl pattern cannot be empty"
+                    )));
+                }
+                if *timeout_ms == Some(0) {
+                    return Err(BotBrowserError::ScriptValidation(format!(
+                        "step[{idx}] WaitForUrl timeout_ms must be > 0"
+                    )));
+                }
+            }
+            ScriptStep::Screenshot { name, .. } => {
+                if let Some(raw) = name.as_deref() {
+                    if raw.contains('/') || raw.contains('\\') || raw.contains("..") {
+                        return Err(BotBrowserError::ScriptValidation(format!(
+                            "step[{idx}] Screenshot name must not contain path separators or '..'"
+                        )));
+                    }
+                }
+            }
+            ScriptStep::EvalJs { expression, .. } => {
+                if expression.trim().is_empty() {
+                    return Err(BotBrowserError::ScriptValidation(format!(
+                        "step[{idx}] EvalJs expression cannot be empty"
+                    )));
+                }
+            }
         }
     }
 
@@ -1193,6 +1498,36 @@ impl Drop for ControlGateGuard<'_> {
     }
 }
 
+struct StepExecResult {
+    status: ScriptStepStatus,
+    output: Option<Value>,
+    screenshot_path: Option<PathBuf>,
+    checkpoint: Option<ScriptCheckpointPause>,
+    check_protected_page: bool,
+}
+
+impl StepExecResult {
+    fn completed(output: Option<Value>, check_protected_page: bool) -> Self {
+        Self {
+            status: ScriptStepStatus::Completed,
+            output,
+            screenshot_path: None,
+            checkpoint: None,
+            check_protected_page,
+        }
+    }
+
+    fn skipped_dry_run(output: Value) -> Self {
+        Self {
+            status: ScriptStepStatus::SkippedDryRun,
+            output: Some(output),
+            screenshot_path: None,
+            checkpoint: None,
+            check_protected_page: false,
+        }
+    }
+}
+
 pub struct DeterministicScriptRunner;
 
 impl DeterministicScriptRunner {
@@ -1203,16 +1538,70 @@ impl DeterministicScriptRunner {
         vault_resolver: Option<&dyn VaultSecretResolver>,
         control: Option<&BrowserControlGate>,
     ) -> Result<ScriptReplayReport, BotBrowserError> {
+        let report = Self::run_with_options_and_facts(
+            backend,
+            app,
+            params,
+            vault_resolver,
+            control,
+            &ScriptRunOptions::default(),
+            None,
+        )
+        .await?;
+        Ok(report.into_replay_report())
+    }
+
+    pub async fn run_with_options(
+        backend: &dyn BrowserSessionBackend,
+        app: &AutomationScriptApp,
+        params: &BTreeMap<String, String>,
+        vault_resolver: Option<&dyn VaultSecretResolver>,
+        control: Option<&BrowserControlGate>,
+        options: &ScriptRunOptions,
+    ) -> Result<ScriptRunReport, BotBrowserError> {
+        Self::run_with_options_and_facts(
+            backend,
+            app,
+            params,
+            vault_resolver,
+            control,
+            options,
+            None,
+        )
+        .await
+    }
+
+    pub async fn run_with_options_and_facts(
+        backend: &dyn BrowserSessionBackend,
+        app: &AutomationScriptApp,
+        params: &BTreeMap<String, String>,
+        vault_resolver: Option<&dyn VaultSecretResolver>,
+        control: Option<&BrowserControlGate>,
+        options: &ScriptRunOptions,
+        host_facts: Option<Arc<HostFactsCollector>>,
+    ) -> Result<ScriptRunReport, BotBrowserError> {
         if app.steps.is_empty() {
             return Err(BotBrowserError::ScriptReplay(
                 "cannot execute AutomationScriptApp with zero steps".to_string(),
             ));
         }
+        if options.start_step_index > app.steps.len() {
+            return Err(BotBrowserError::ScriptReplay(format!(
+                "start_step_index {} exceeds total step count {}",
+                options.start_step_index,
+                app.steps.len()
+            )));
+        }
+
+        let mut effective_params = options.params.clone();
+        for (k, v) in params {
+            effective_params.insert(k.clone(), v.clone());
+        }
 
         // Verify all required non-vault parameters are supplied or have non-secret defaults.
         for p in &app.parameters {
             if p.required && !p.is_secret {
-                let supplied = params.get(&p.name).is_some();
+                let supplied = effective_params.get(&p.name).is_some();
                 let has_default = p.default_value.is_some();
                 if !supplied && !has_default {
                     return Err(BotBrowserError::ScriptReplay(format!(
@@ -1234,10 +1623,27 @@ impl DeterministicScriptRunner {
         }
         let mut gate_guard = ControlGateGuard { gate: control };
 
-        let mut extracted_outputs: BTreeMap<String, String> = BTreeMap::new();
-        let mut step_timings: Vec<StepTimingMetric> = Vec::with_capacity(app.steps.len());
+        let facts = host_facts.unwrap_or_else(|| {
+            Arc::new(HostFactsCollector::new(
+                format!("workflow_script:{}", app.app_id),
+                options
+                    .session_namespace
+                    .as_deref()
+                    .unwrap_or("script_session"),
+            ))
+        });
+        let is_real_transport = backend
+            .cdp_bridge()
+            .is_some_and(|b| b.transport().is_real_browser_transport());
 
-        for (idx, step) in app.steps.iter().enumerate() {
+        let mut extracted_outputs: BTreeMap<String, String> = BTreeMap::new();
+        let mut extracted_values: BTreeMap<String, Value> = BTreeMap::new();
+        let remaining_steps = app.steps.len().saturating_sub(options.start_step_index);
+        let mut step_timings: Vec<StepTimingMetric> = Vec::with_capacity(remaining_steps);
+        let mut step_traces: Vec<ScriptStepTrace> = Vec::with_capacity(remaining_steps);
+        let mut latest_screenshot_path: Option<PathBuf> = None;
+
+        for (idx, step) in app.steps.iter().enumerate().skip(options.start_step_index) {
             let label = step_label(step);
             let kind_name = step_kind_name(step);
 
@@ -1251,21 +1657,118 @@ impl DeterministicScriptRunner {
             }
 
             let step_start = Instant::now();
-            let step_res: Result<(), BotBrowserError> = async {
+            let step_res: Result<StepExecResult, BotBrowserError> = async {
                 match step {
                     ScriptStep::Navigate { url_template } => {
-                        let rendered = render_template(url_template, params, &app.parameters)?;
-                        let _ = NormalizedOrigin::parse(&rendered)?;
-                        backend.navigate(&rendered).await.map(|_| ())
+                        let rendered =
+                            render_template(url_template, &effective_params, &app.parameters)?;
+                        let (canonical_url, _) = validate_script_navigation_url(
+                            &rendered,
+                            options.origin_policy.as_ref(),
+                            &options.session_allowed_origins,
+                            backend.backend_kind(),
+                            &facts,
+                        )?;
+                        if is_real_transport && !canonical_url.eq_ignore_ascii_case("about:blank") {
+                            if let Err(err) = validate_navigation_dns_ips(
+                                &canonical_url,
+                                options.origin_policy.as_ref(),
+                            )
+                            .await
+                            {
+                                record_denied_in_facts(&facts, &canonical_url, &err);
+                                return Err(err);
+                            }
+                        }
+
+                        let nav = backend.navigate(&canonical_url).await?;
+                        let final_url = backend
+                            .current_url()
+                            .await
+                            .ok()
+                            .filter(|u| !u.trim().is_empty())
+                            .unwrap_or_else(|| nav.url.clone());
+
+                        if !final_url.trim().eq_ignore_ascii_case("about:blank") {
+                            let post_res = validate_script_navigation_url(
+                                &final_url,
+                                options.origin_policy.as_ref(),
+                                &options.session_allowed_origins,
+                                backend.backend_kind(),
+                                &facts,
+                            );
+                            if let Err(err) = post_res {
+                                let _ = backend.navigate("about:blank").await;
+                                return Err(err);
+                            }
+                            if is_real_transport {
+                                if let Err(err) = validate_navigation_dns_ips(
+                                    &final_url,
+                                    options.origin_policy.as_ref(),
+                                )
+                                .await
+                                {
+                                    let _ = backend.navigate("about:blank").await;
+                                    record_denied_in_facts(&facts, &final_url, &err);
+                                    return Err(err);
+                                }
+                            }
+                        }
+
+                        let final_origin = if final_url.trim().eq_ignore_ascii_case("about:blank") {
+                            "about:blank".to_string()
+                        } else {
+                            NormalizedOrigin::parse(&final_url)
+                                .map(|o| o.as_str().to_string())
+                                .unwrap_or_else(|_| nav.origin.clone())
+                        };
+                        facts.record_navigation_observation(
+                            "navigate",
+                            &final_origin,
+                            &final_url,
+                            Some(&nav.title),
+                        );
+                        Ok(StepExecResult::completed(
+                            Some(json!({
+                                "url": final_url,
+                                "origin": final_origin,
+                                "title": nav.title,
+                            })),
+                            true,
+                        ))
                     }
                     ScriptStep::WaitFor {
                         locator,
                         timeout_ms,
-                    } => backend
-                        .wait_for_locator(locator, *timeout_ms)
-                        .await
-                        .map(|_| ()),
-                    ScriptStep::Click { locator } => backend.click_locator(locator).await.map(|_| ()),
+                    } => {
+                        let bounded = (*timeout_ms).clamp(1, MAX_SCRIPT_WAIT_MS);
+                        let outcome = backend.wait_for_locator(locator, bounded).await?;
+                        Ok(StepExecResult::completed(
+                            Some(json!({
+                                "matched_selector": outcome.matched_selector,
+                                "matched_strategy": outcome.matched_strategy,
+                            })),
+                            false,
+                        ))
+                    }
+                    ScriptStep::Click { locator } => {
+                        if options.dry_run && is_mutating_submit_locator(locator) {
+                            return Ok(StepExecResult::skipped_dry_run(json!({
+                                "dry_run_skipped": true,
+                                "reason": "mutating_submit_click_skipped_in_dry_run",
+                                "locator": locator.display_label(),
+                            })));
+                        }
+                        let outcome = backend.click_locator(locator).await?;
+                        Ok(StepExecResult::completed(
+                            Some(json!({
+                                "matched_selector": outcome.matched_selector,
+                                "x": outcome.x,
+                                "y": outcome.y,
+                            })),
+                            true,
+                        ))
+                    }
                     ScriptStep::Fill {
                         locator,
                         value_template,
@@ -1294,7 +1797,7 @@ impl DeterministicScriptRunner {
                                                 && p.is_secret
                                                 && p.default_value.is_none()
                                         })
-                                        .and_then(|p| params.get(&p.name))
+                                        .and_then(|p| effective_params.get(&p.name))
                                         .cloned()
                                 });
 
@@ -1323,37 +1826,74 @@ impl DeterministicScriptRunner {
                         } else {
                             Zeroizing::new(render_template(
                                 value_template,
-                                params,
+                                &effective_params,
                                 &app.parameters,
                             )?)
                         };
 
-                        backend
+                        let outcome = backend
                             .fill_locator(locator, resolved_value.as_str(), is_secret)
-                            .await
-                            .map(|_| ())
+                            .await?;
+                        Ok(StepExecResult::completed(
+                            Some(json!({
+                                "matched_selector": outcome.matched_selector,
+                                "redacted": is_secret,
+                            })),
+                            false,
+                        ))
                     }
-                    ScriptStep::PressKey { key } => backend.press_key(key).await.map(|_| ()),
+                    ScriptStep::PressKey { key } => {
+                        if options.dry_run && key.trim().eq_ignore_ascii_case("enter") {
+                            return Ok(StepExecResult::skipped_dry_run(json!({
+                                "dry_run_skipped": true,
+                                "reason": "enter_submit_skipped_in_dry_run",
+                                "key": key,
+                            })));
+                        }
+                        backend.press_key(key).await?;
+                        Ok(StepExecResult::completed(Some(json!({ "key": key })), true))
+                    }
                     ScriptStep::Scroll { delta_x, delta_y } => {
-                        backend.scroll(*delta_x, *delta_y).await.map(|_| ())
+                        backend.scroll(*delta_x, *delta_y).await?;
+                        Ok(StepExecResult::completed(
+                            Some(json!({ "delta_x": delta_x, "delta_y": delta_y })),
+                            false,
+                        ))
                     }
                     ScriptStep::ExtractText {
                         locator,
                         output_key,
                     } => {
                         let txt = backend.extract_text_locator(locator).await?;
-                        extracted_outputs.insert(output_key.clone(), txt);
-                        Ok(())
+                        extracted_outputs.insert(output_key.clone(), txt.clone());
+                        extracted_values.insert(output_key.clone(), Value::String(txt.clone()));
+                        Ok(StepExecResult::completed(
+                            Some(json!({
+                                "output_key": output_key,
+                                "text": txt,
+                            })),
+                            false,
+                        ))
                     }
                     ScriptStep::AssertVisible { locator } => {
-                        backend.wait_for_locator(locator, 2_000).await.map(|_| ())
+                        let outcome = backend.wait_for_locator(locator, 2_000).await?;
+                        Ok(StepExecResult::completed(
+                            Some(json!({
+                                "visible": true,
+                                "matched_selector": outcome.matched_selector,
+                            })),
+                            false,
+                        ))
                     }
                     ScriptStep::AssertTextContains {
                         locator,
                         expected_template,
                     } => {
-                        let expected =
-                            render_template(expected_template, params, &app.parameters)?;
+                        let expected = render_template(
+                            expected_template,
+                            &effective_params,
+                            &app.parameters,
+                        )?;
                         let actual = backend.extract_text_locator(locator).await?;
                         if !actual.contains(&expected) {
                             let expected_display = if template_uses_secret_param(
@@ -1372,64 +1912,394 @@ impl DeterministicScriptRunner {
                                 actual
                             )))
                         } else {
-                            Ok(())
+                            Ok(StepExecResult::completed(
+                                Some(json!({ "matched": true })),
+                                false,
+                            ))
                         }
                     }
                     ScriptStep::HumanCheckpoint { reason } => {
                         if let Some(gate) = control {
                             gate.request_takeover(reason.clone());
-                            gate.wait_if_paused_or_cancelled(idx).await
+                            gate.wait_if_paused_or_cancelled(idx).await?;
+                            Ok(StepExecResult::completed(
+                                Some(json!({ "resumed": true, "reason": reason })),
+                                false,
+                            ))
+                        } else if options.auto_checkpoint_on_protected_page {
+                            let cur_url = backend.current_url().await.unwrap_or_default();
+                            let shot_path = capture_optional_checkpoint_screenshot(
+                                backend,
+                                options.screenshot_dir.as_deref(),
+                                idx,
+                                &facts,
+                            )
+                            .await;
+                            Ok(StepExecResult {
+                                status: ScriptStepStatus::CheckpointPaused,
+                                output: Some(json!({
+                                    "protected_kind": "human_checkpoint",
+                                    "reason": reason,
+                                })),
+                                screenshot_path: shot_path.clone(),
+                                checkpoint: Some(ScriptCheckpointPause {
+                                    step_index: idx,
+                                    resume_step_index: idx + 1,
+                                    protected_kind: "human_checkpoint".to_string(),
+                                    protected_page_kind: None,
+                                    url: cur_url,
+                                    reason: reason.clone(),
+                                    screenshot_path: shot_path,
+                                }),
+                                check_protected_page: false,
+                            })
                         } else {
                             Err(BotBrowserError::ScriptReplay(format!(
                                 "human checkpoint '{reason}' requires BrowserControlGate"
                             )))
                         }
                     }
+                    ScriptStep::SelectOption {
+                        selector,
+                        value,
+                        label: opt_label,
+                    } => {
+                        let locator = SemanticLocator::from_css(selector.trim());
+                        let rendered_val = match value.as_deref() {
+                            Some(v) => {
+                                Some(render_template(v, &effective_params, &app.parameters)?)
+                            }
+                            None => None,
+                        };
+                        let rendered_label = match opt_label.as_deref() {
+                            Some(l) => {
+                                Some(render_template(l, &effective_params, &app.parameters)?)
+                            }
+                            None => None,
+                        };
+                        let outcome = backend
+                            .select_option_locator(
+                                &locator,
+                                rendered_label.as_deref(),
+                                rendered_val.as_deref(),
+                                None,
+                            )
+                            .await?;
+                        Ok(StepExecResult::completed(
+                            Some(json!({
+                                "selector": selector,
+                                "selected": outcome.extracted_text,
+                                "matched_strategy": outcome.matched_strategy,
+                            })),
+                            false,
+                        ))
+                    }
+                    ScriptStep::Hover { selector } => {
+                        let locator = SemanticLocator::from_css(selector.trim());
+                        let outcome = backend.hover_locator(&locator).await?;
+                        Ok(StepExecResult::completed(
+                            Some(json!({
+                                "selector": selector,
+                                "x": outcome.x,
+                                "y": outcome.y,
+                                "matched_strategy": outcome.matched_strategy,
+                            })),
+                            false,
+                        ))
+                    }
+                    ScriptStep::WaitMs { ms } => {
+                        let bounded = (*ms).min(MAX_SCRIPT_WAIT_MS);
+                        let sleep_ms = if options.dry_run {
+                            bounded.min(250)
+                        } else {
+                            bounded
+                        };
+                        if sleep_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                        }
+                        Ok(StepExecResult::completed(
+                            Some(json!({
+                                "requested_ms": ms,
+                                "slept_ms": sleep_ms,
+                            })),
+                            false,
+                        ))
+                    }
+                    ScriptStep::WaitForUrl {
+                        pattern,
+                        timeout_ms,
+                    } => {
+                        let rendered_pattern =
+                            render_template(pattern, &effective_params, &app.parameters)?;
+                        let effective_timeout = timeout_ms
+                            .unwrap_or(DEFAULT_WAIT_FOR_URL_TIMEOUT_MS)
+                            .clamp(1, MAX_SCRIPT_WAIT_MS);
+                        let deadline = Instant::now() + Duration::from_millis(effective_timeout);
+                        let mut last_url = String::new();
+                        loop {
+                            if let Some(gate) = control {
+                                if gate.is_cancelled() {
+                                    return Err(BotBrowserError::ControlCancelled(format!(
+                                        "cancelled during WaitForUrl at step {idx}"
+                                    )));
+                                }
+                            }
+                            if let Ok(cur) = backend.current_url().await {
+                                if url_matches_pattern(&cur, &rendered_pattern) {
+                                    if let Ok(orig) = NormalizedOrigin::parse(&cur) {
+                                        facts.record_origin_observation(
+                                            "wait_for_url",
+                                            orig.as_str(),
+                                            &cur,
+                                        );
+                                    }
+                                    return Ok(StepExecResult::completed(
+                                        Some(json!({
+                                            "url": cur,
+                                            "pattern": rendered_pattern,
+                                        })),
+                                        true,
+                                    ));
+                                }
+                                last_url = cur;
+                            }
+                            let now = Instant::now();
+                            if now >= deadline {
+                                return Err(BotBrowserError::ScriptReplay(format!(
+                                    "WaitForUrl timed out after {effective_timeout}ms waiting for '{}' (last url: '{}')",
+                                    rendered_pattern, last_url
+                                )));
+                            }
+                            let rem = deadline.saturating_duration_since(now);
+                            tokio::time::sleep(rem.min(Duration::from_millis(50))).await;
+                        }
+                    }
+                    ScriptStep::Screenshot { name, full_page } => {
+                        let png = backend.capture_screenshot().await?;
+                        let saved_path = if let Some(ref dir) = options.screenshot_dir {
+                            let path = save_screenshot_png(dir, name.as_deref(), idx, &png)?;
+                            facts.set_latest_screenshot_path(Some(path.clone()));
+                            Some(path)
+                        } else {
+                            None
+                        };
+                        Ok(StepExecResult {
+                            status: ScriptStepStatus::Completed,
+                            output: Some(json!({
+                                "bytes": png.len(),
+                                "full_page": full_page.unwrap_or(false),
+                                "screenshot_path": saved_path.as_ref().map(|p| p.display().to_string()),
+                            })),
+                            screenshot_path: saved_path,
+                            checkpoint: None,
+                            check_protected_page: false,
+                        })
+                    }
+                    ScriptStep::EvalJs {
+                        expression,
+                        save_as,
+                    } => {
+                        let rendered_expr =
+                            render_js_template(expression, &effective_params, &app.parameters)?;
+                        let val = backend.eval_observer_js(&rendered_expr).await?;
+                        if let Some(key) = save_as
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|k| !k.is_empty())
+                        {
+                            let as_str = match &val {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            };
+                            extracted_outputs.insert(key.to_string(), as_str);
+                            extracted_values.insert(key.to_string(), val.clone());
+                        }
+                        Ok(StepExecResult::completed(Some(val), false))
+                    }
                 }
             }
             .await;
 
             let duration_ms = step_start.elapsed().as_millis() as u64;
-            let succeeded = step_res.is_ok();
-            step_timings.push(StepTimingMetric {
-                step_index: Some(idx),
-                operation: kind_name.to_string(),
-                label,
-                backend: Some(backend.backend_kind()),
-                duration_ms,
-                success: succeeded,
-                timestamp_ms: Utc::now().timestamp_millis(),
-                detail: step_res.as_ref().err().map(ToString::to_string),
-            });
+            let url_after = backend.current_url().await.ok();
 
-            if let Err(err) = step_res {
-                if let Some(gate) = control {
-                    gate.complete_ai();
+            match step_res {
+                Ok(mut exec) => {
+                    if let Some(ref shot) = exec.screenshot_path {
+                        latest_screenshot_path = Some(shot.clone());
+                    }
+
+                    // Automatic host-verified protected-page detection (login / CAPTCHA / payment):
+                    // stop deterministically and hand off a resumable checkpoint instead of
+                    // continuing into a broken login wall or empty page.
+                    if exec.checkpoint.is_none()
+                        && options.auto_checkpoint_on_protected_page
+                        && exec.check_protected_page
+                    {
+                        if let Ok(Some(matched)) = backend.classify_protected_page().await {
+                            let protected_kind = match matched.kind {
+                                browser_policy::ProtectedPageKind::AuthRequired => "auth_required",
+                                browser_policy::ProtectedPageKind::CaptchaChallenge => {
+                                    "captcha_challenge"
+                                }
+                                browser_policy::ProtectedPageKind::PaymentRequired => {
+                                    "payment_required"
+                                }
+                            };
+                            let cur_url = url_after.clone().unwrap_or_default();
+                            let origin_str = NormalizedOrigin::parse(&cur_url)
+                                .map(|o| o.as_str().to_string())
+                                .unwrap_or_else(|_| cur_url.clone());
+                            facts.record_takeover(TakeoverReason::from_protected_page(
+                                &origin_str,
+                                &matched,
+                                false,
+                            ));
+                            let shot_path = capture_optional_checkpoint_screenshot(
+                                backend,
+                                options.screenshot_dir.as_deref(),
+                                idx,
+                                &facts,
+                            )
+                            .await;
+                            if let Some(ref shot) = shot_path {
+                                latest_screenshot_path = Some(shot.clone());
+                            }
+                            let reason = format!(
+                                "Protected page detected ({}): {}",
+                                matched.code, matched.signal
+                            );
+                            exec.status = ScriptStepStatus::CheckpointPaused;
+                            exec.screenshot_path = shot_path.clone();
+                            exec.output = Some(json!({
+                                "protected_kind": protected_kind,
+                                "code": matched.code,
+                                "signal": matched.signal,
+                                "url": cur_url,
+                            }));
+                            exec.checkpoint = Some(ScriptCheckpointPause {
+                                step_index: idx,
+                                resume_step_index: idx + 1,
+                                protected_kind: protected_kind.to_string(),
+                                protected_page_kind: Some(matched.kind),
+                                url: cur_url,
+                                reason,
+                                screenshot_path: shot_path,
+                            });
+                        }
+                    }
+
+                    let paused_cp = exec.checkpoint.take();
+                    step_timings.push(StepTimingMetric {
+                        step_index: Some(idx),
+                        operation: kind_name.to_string(),
+                        label: label.clone(),
+                        backend: Some(backend.backend_kind()),
+                        duration_ms,
+                        success: paused_cp.is_none(),
+                        timestamp_ms: Utc::now().timestamp_millis(),
+                        detail: paused_cp.as_ref().map(|c| c.reason.clone()),
+                    });
+                    step_traces.push(ScriptStepTrace {
+                        step_index: idx,
+                        step_kind: kind_name.to_string(),
+                        label,
+                        status: exec.status,
+                        duration_ms,
+                        url_after: url_after.clone(),
+                        output: exec.output,
+                        screenshot_path: exec.screenshot_path,
+                        error: None,
+                    });
+
+                    if let Some(cp) = paused_cp {
+                        if let Some(gate) = control {
+                            gate.complete_ai();
+                        }
+                        gate_guard.disarm();
+                        return Ok(ScriptRunReport {
+                            app_id: app.app_id.clone(),
+                            version: app.version.clone(),
+                            success: false,
+                            paused_for_checkpoint: true,
+                            dry_run: options.dry_run,
+                            start_step_index: options.start_step_index,
+                            steps_executed: step_traces.len(),
+                            extracted_outputs,
+                            extracted_values,
+                            step_timings,
+                            step_traces,
+                            total_duration_ms: run_start.elapsed().as_millis() as u64,
+                            used_llm: false,
+                            final_url: url_after.or_else(|| Some(cp.url.clone())),
+                            latest_screenshot_path,
+                            checkpoint: Some(cp),
+                            host_facts: Some(facts.snapshot()),
+                            error: None,
+                        });
+                    }
                 }
-                gate_guard.disarm();
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    step_timings.push(StepTimingMetric {
+                        step_index: Some(idx),
+                        operation: kind_name.to_string(),
+                        label: label.clone(),
+                        backend: Some(backend.backend_kind()),
+                        duration_ms,
+                        success: false,
+                        timestamp_ms: Utc::now().timestamp_millis(),
+                        detail: Some(err_msg.clone()),
+                    });
+                    step_traces.push(ScriptStepTrace {
+                        step_index: idx,
+                        step_kind: kind_name.to_string(),
+                        label,
+                        status: ScriptStepStatus::Failed,
+                        duration_ms,
+                        url_after: url_after.clone(),
+                        output: None,
+                        screenshot_path: None,
+                        error: Some(err_msg.clone()),
+                    });
 
-                if matches!(
-                    err,
-                    BotBrowserError::ControlCancelled(_)
-                        | BotBrowserError::ApprovalRequired { .. }
-                        | BotBrowserError::CredentialNotFound(_)
-                ) {
-                    return Err(err);
+                    if let Some(gate) = control {
+                        gate.complete_ai();
+                    }
+                    gate_guard.disarm();
+
+                    if matches!(
+                        err,
+                        BotBrowserError::ControlCancelled(_)
+                            | BotBrowserError::ApprovalRequired { .. }
+                            | BotBrowserError::CredentialNotFound(_)
+                            | BotBrowserError::OriginDenied { .. }
+                            | BotBrowserError::OriginApprovalRequired { .. }
+                    ) {
+                        return Err(err);
+                    }
+
+                    return Ok(ScriptRunReport {
+                        app_id: app.app_id.clone(),
+                        version: app.version.clone(),
+                        success: false,
+                        paused_for_checkpoint: false,
+                        dry_run: options.dry_run,
+                        start_step_index: options.start_step_index,
+                        steps_executed: step_traces.len(),
+                        extracted_outputs,
+                        extracted_values,
+                        step_timings,
+                        step_traces,
+                        total_duration_ms: run_start.elapsed().as_millis() as u64,
+                        used_llm: false,
+                        final_url: url_after,
+                        latest_screenshot_path,
+                        checkpoint: None,
+                        host_facts: Some(facts.snapshot()),
+                        error: Some(err_msg),
+                    });
                 }
-
-                let final_url = backend.current_url().await.ok();
-                return Ok(ScriptReplayReport {
-                    app_id: app.app_id.clone(),
-                    version: app.version.clone(),
-                    success: false,
-                    steps_executed: step_timings.len(),
-                    extracted_outputs,
-                    step_timings,
-                    total_duration_ms: run_start.elapsed().as_millis() as u64,
-                    used_llm: false,
-                    final_url,
-                    error: Some(err.to_string()),
-                });
             }
         }
 
@@ -1439,19 +2309,250 @@ impl DeterministicScriptRunner {
         gate_guard.disarm();
 
         let final_url = backend.current_url().await.ok();
-        Ok(ScriptReplayReport {
+        Ok(ScriptRunReport {
             app_id: app.app_id.clone(),
             version: app.version.clone(),
             success: true,
-            steps_executed: app.steps.len(),
+            paused_for_checkpoint: false,
+            dry_run: options.dry_run,
+            start_step_index: options.start_step_index,
+            steps_executed: step_traces.len(),
             extracted_outputs,
+            extracted_values,
             step_timings,
+            step_traces,
             total_duration_ms: run_start.elapsed().as_millis() as u64,
             used_llm: false,
             final_url,
+            latest_screenshot_path,
+            checkpoint: None,
+            host_facts: Some(facts.snapshot()),
             error: None,
         })
     }
+}
+
+fn record_denied_in_facts(facts: &HostFactsCollector, url: &str, err: &BotBrowserError) {
+    if let BotBrowserError::OriginDenied { code, reason } = err {
+        facts.record_blocked_origin(
+            url,
+            browser_policy::destination_origin(url),
+            code.clone(),
+            reason.clone(),
+        );
+    }
+}
+
+fn validate_script_navigation_url(
+    url: &str,
+    explicit_policy: Option<&browser_policy::OriginPolicyConfig>,
+    session_allowed_origins: &[String],
+    backend_kind: BrowserBackendKind,
+    facts: &HostFactsCollector,
+) -> Result<(String, Option<NormalizedOrigin>), BotBrowserError> {
+    let trimmed = url.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok(("about:blank".to_string(), None));
+    }
+
+    if let Some(policy) = explicit_policy {
+        return match validate_and_canonicalize_navigation_url(
+            trimmed,
+            Some(policy),
+            session_allowed_origins,
+        ) {
+            Ok(pair) => Ok(pair),
+            Err(err) => {
+                record_denied_in_facts(facts, trimmed, &err);
+                Err(err)
+            }
+        };
+    }
+
+    let default_policy = browser_policy::OriginPolicyConfig {
+        allow_loopback_dev: backend_kind == BrowserBackendKind::MockCdp,
+        ..Default::default()
+    };
+    if let browser_policy::OriginDecision::Deny { code, reason } =
+        browser_policy::evaluate_origin_policy(trimmed, &default_policy, session_allowed_origins)
+    {
+        let err = BotBrowserError::OriginDenied {
+            code: origin_deny_code_str(code).to_string(),
+            reason,
+        };
+        record_denied_in_facts(facts, trimmed, &err);
+        return Err(err);
+    }
+
+    let parsed = NormalizedOrigin::parse(trimmed)?;
+    Ok((trimmed.to_string(), Some(parsed)))
+}
+
+async fn capture_optional_checkpoint_screenshot(
+    backend: &dyn BrowserSessionBackend,
+    screenshot_dir: Option<&Path>,
+    step_idx: usize,
+    facts: &HostFactsCollector,
+) -> Option<PathBuf> {
+    let dir = screenshot_dir?;
+    let png = backend.capture_screenshot().await.ok()?;
+    if png.is_empty() {
+        return None;
+    }
+    let name = format!("checkpoint_step_{step_idx:03}");
+    let path = save_screenshot_png(dir, Some(&name), step_idx, &png).ok()?;
+    facts.set_latest_screenshot_path(Some(path.clone()));
+    Some(path)
+}
+
+fn sanitize_screenshot_filename(name: Option<&str>, step_idx: usize) -> String {
+    let raw = name.unwrap_or("").trim();
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+            cleaned.push(ch);
+        } else if !cleaned.ends_with('_') && !cleaned.is_empty() {
+            cleaned.push('_');
+        }
+    }
+    let cleaned = cleaned.trim_matches(['.', '_']);
+    if cleaned.is_empty() {
+        format!("step_{step_idx:03}.png")
+    } else if cleaned.to_ascii_lowercase().ends_with(".png") {
+        cleaned.to_string()
+    } else {
+        format!("{cleaned}.png")
+    }
+}
+
+fn save_screenshot_png(
+    dir: &Path,
+    name: Option<&str>,
+    step_idx: usize,
+    png_bytes: &[u8],
+) -> Result<PathBuf, BotBrowserError> {
+    std::fs::create_dir_all(dir)?;
+    let filename = sanitize_screenshot_filename(name, step_idx);
+    let path = dir.join(filename);
+    std::fs::write(&path, png_bytes)?;
+    Ok(path)
+}
+
+fn url_matches_pattern(url: &str, pattern: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    if !pat.contains('*') {
+        return url.contains(pat);
+    }
+    let u: Vec<char> = url.chars().collect();
+    let p: Vec<char> = pat.chars().collect();
+    let (mut ui, mut pi) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+    while ui < u.len() {
+        if pi < p.len() && p[pi] == u[ui] {
+            ui += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ui;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ui = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Renders `{{param_name}}` placeholders inside JS expressions ONLY when the identifier matches
+/// a supplied or declared script parameter, preserving ordinary JavaScript object literals.
+fn render_js_template(
+    expression: &str,
+    supplied: &BTreeMap<String, String>,
+    declared: &[ScriptParameter],
+) -> Result<String, BotBrowserError> {
+    let mut out = String::with_capacity(expression.len());
+    let mut rest = expression;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 2..];
+        let Some(end) = after_start.find("}}") else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let key = after_start[..end].trim();
+        let is_ident = !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if is_ident {
+            if let Some(v) = supplied.get(key) {
+                out.push_str(v);
+                rest = &after_start[end + 2..];
+                continue;
+            }
+            if let Some(param) = declared.iter().find(|p| p.name == key) {
+                if let Some(def) = param.default_value.as_deref() {
+                    out.push_str(def);
+                    rest = &after_start[end + 2..];
+                    continue;
+                }
+                return Err(BotBrowserError::ScriptReplay(format!(
+                    "missing value for JS template parameter '{key}'"
+                )));
+            }
+        }
+        out.push_str(&rest[start..start + 2 + end + 2]);
+        rest = &after_start[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn is_mutating_submit_locator(locator: &SemanticLocator) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "submit",
+        "confirm",
+        "checkout",
+        "pay",
+        "declare",
+        "delete",
+        "remove",
+        "commit",
+        "publish",
+        "提交",
+        "申报",
+        "确认",
+        "支付",
+        "缴税",
+        "报税",
+        "删除",
+    ];
+    for field in [
+        locator.test_id.as_deref(),
+        locator.aria_label.as_deref(),
+        locator.text_anchor.as_deref(),
+        locator.css_selector.as_deref(),
+        locator.name_attr.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let lower = field.to_ascii_lowercase();
+        if KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn validate_secret_vault_key_at(
@@ -3140,6 +4241,12 @@ fn step_kind_name(step: &ScriptStep) -> &'static str {
         ScriptStep::AssertVisible { .. } => "assert_visible",
         ScriptStep::AssertTextContains { .. } => "assert_text_contains",
         ScriptStep::HumanCheckpoint { .. } => "human_checkpoint",
+        ScriptStep::SelectOption { .. } => "select_option",
+        ScriptStep::Hover { .. } => "hover",
+        ScriptStep::WaitMs { .. } => "wait_ms",
+        ScriptStep::WaitForUrl { .. } => "wait_for_url",
+        ScriptStep::Screenshot { .. } => "screenshot",
+        ScriptStep::EvalJs { .. } => "eval_js",
     }
 }
 
@@ -3162,12 +4269,344 @@ fn step_label(step: &ScriptStep) -> String {
             format!("assert_text_contains {}", locator.display_label())
         }
         ScriptStep::HumanCheckpoint { reason } => format!("human_checkpoint: {reason}"),
+        ScriptStep::SelectOption {
+            selector,
+            value,
+            label,
+        } => format!(
+            "select_option {selector} ({})",
+            label
+                .as_deref()
+                .or(value.as_deref())
+                .unwrap_or("unspecified")
+        ),
+        ScriptStep::Hover { selector } => format!("hover {selector}"),
+        ScriptStep::WaitMs { ms } => format!("wait_ms {ms}ms"),
+        ScriptStep::WaitForUrl { pattern, .. } => format!("wait_for_url {pattern}"),
+        ScriptStep::Screenshot { name, .. } => {
+            format!("screenshot {}", name.as_deref().unwrap_or("capture"))
+        }
+        ScriptStep::EvalJs { save_as, .. } => match save_as.as_deref() {
+            Some(key) if !key.trim().is_empty() => format!("eval_js -> {key}"),
+            _ => "eval_js".to_string(),
+        },
     }
 }
 
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
+    use crate::backend::{
+        ActionOutcome, KeyInputEvent, NavigationResult, PointerInputEvent,
+    };
+    use crate::types::{BrowserCookie, BrowserSnapshot};
+    use tempfile::TempDir;
+
+    struct WorkflowMockBackend {
+        url: Mutex<String>,
+        title: Mutex<String>,
+        protected_page: Mutex<Option<browser_policy::ProtectedPageMatch>>,
+        extracted_texts: Mutex<BTreeMap<String, String>>,
+        eval_result: Mutex<Value>,
+        ops_log: Mutex<Vec<String>>,
+    }
+
+    impl WorkflowMockBackend {
+        fn new(initial_url: &str) -> Self {
+            Self {
+                url: Mutex::new(initial_url.to_string()),
+                title: Mutex::new("Tax Portal".to_string()),
+                protected_page: Mutex::new(None),
+                extracted_texts: Mutex::new(BTreeMap::new()),
+                eval_result: Mutex::new(json!({ "status": "ok", "amount": 0 })),
+                ops_log: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn set_protected(&self, matched: Option<browser_policy::ProtectedPageMatch>) {
+            *self.protected_page.lock() = matched;
+        }
+
+        fn set_text(&self, key: &str, text: &str) {
+            self.extracted_texts
+                .lock()
+                .insert(key.to_string(), text.to_string());
+        }
+    }
+
+    #[async_trait]
+    impl BrowserSessionBackend for WorkflowMockBackend {
+        fn backend_kind(&self) -> BrowserBackendKind {
+            BrowserBackendKind::MockCdp
+        }
+
+        async fn navigate(&self, url: &str) -> Result<NavigationResult, BotBrowserError> {
+            self.ops_log.lock().push(format!("navigate:{url}"));
+            *self.url.lock() = url.to_string();
+            let origin = NormalizedOrigin::parse(url)
+                .map(|o| o.as_str().to_string())
+                .unwrap_or_else(|_| url.to_string());
+            Ok(NavigationResult {
+                url: url.to_string(),
+                origin,
+                title: self.title.lock().clone(),
+                duration_ms: 1,
+                backend: BrowserBackendKind::MockCdp,
+            })
+        }
+
+        async fn go_back(&self) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+
+        async fn go_forward(&self) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+
+        async fn reload(&self) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+
+        async fn current_url(&self) -> Result<String, BotBrowserError> {
+            Ok(self.url.lock().clone())
+        }
+
+        async fn page_title(&self) -> Result<String, BotBrowserError> {
+            Ok(self.title.lock().clone())
+        }
+
+        async fn snapshot_dom(&self) -> Result<BrowserSnapshot, BotBrowserError> {
+            Ok(BrowserSnapshot {
+                url: self.url.lock().clone(),
+                origin: NormalizedOrigin::parse(&self.url.lock())
+                    .map(|o| o.as_str().to_string())
+                    .unwrap_or_default(),
+                title: self.title.lock().clone(),
+                text_excerpt: String::new(),
+                interactive_elements: Vec::new(),
+                redacted_field_count: 0,
+                viewport: None,
+                recent_downloads: Vec::new(),
+                transient_events: Vec::new(),
+                inline_errors: Vec::new(),
+                active_dialog: None,
+                observer_seq: 0,
+            })
+        }
+
+        async fn eval_js(&self, script: &str) -> Result<Value, BotBrowserError> {
+            self.ops_log.lock().push(format!("eval_js:{script}"));
+            Ok(self.eval_result.lock().clone())
+        }
+
+        async fn click_locator(
+            &self,
+            locator: &SemanticLocator,
+        ) -> Result<ActionOutcome, BotBrowserError> {
+            self.ops_log
+                .lock()
+                .push(format!("click:{}", locator.display_label()));
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "click".to_string(),
+                duration_ms: 1,
+                matched_strategy: Some("css".to_string()),
+                matched_selector: locator.css_selector.clone(),
+                x: Some(10.0),
+                y: Some(20.0),
+                extracted_text: None,
+            })
+        }
+
+        async fn hover_locator(
+            &self,
+            locator: &SemanticLocator,
+        ) -> Result<ActionOutcome, BotBrowserError> {
+            self.ops_log
+                .lock()
+                .push(format!("hover:{}", locator.display_label()));
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "hover".to_string(),
+                duration_ms: 1,
+                matched_strategy: Some("css".to_string()),
+                matched_selector: locator.css_selector.clone(),
+                x: Some(12.0),
+                y: Some(24.0),
+                extracted_text: None,
+            })
+        }
+
+        async fn select_option_locator(
+            &self,
+            locator: &SemanticLocator,
+            option_label: Option<&str>,
+            option_value: Option<&str>,
+            _option_index: Option<usize>,
+        ) -> Result<ActionOutcome, BotBrowserError> {
+            let chosen = option_label
+                .or(option_value)
+                .unwrap_or("")
+                .to_string();
+            self.ops_log
+                .lock()
+                .push(format!("select:{}:{chosen}", locator.display_label()));
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "select_option".to_string(),
+                duration_ms: 1,
+                matched_strategy: Some("native_select".to_string()),
+                matched_selector: locator.css_selector.clone(),
+                x: None,
+                y: None,
+                extracted_text: Some(chosen),
+            })
+        }
+
+        async fn fill_locator(
+            &self,
+            locator: &SemanticLocator,
+            _value: &str,
+            _is_secret: bool,
+        ) -> Result<ActionOutcome, BotBrowserError> {
+            self.ops_log
+                .lock()
+                .push(format!("fill:{}", locator.display_label()));
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "fill".to_string(),
+                duration_ms: 1,
+                matched_strategy: Some("css".to_string()),
+                matched_selector: locator.css_selector.clone(),
+                x: None,
+                y: None,
+                extracted_text: None,
+            })
+        }
+
+        async fn press_key(&self, key: &str) -> Result<ActionOutcome, BotBrowserError> {
+            self.ops_log.lock().push(format!("press_key:{key}"));
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "press_key".to_string(),
+                duration_ms: 1,
+                matched_strategy: None,
+                matched_selector: None,
+                x: None,
+                y: None,
+                extracted_text: None,
+            })
+        }
+
+        async fn scroll(
+            &self,
+            _delta_x: f64,
+            _delta_y: f64,
+        ) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "scroll".to_string(),
+                duration_ms: 1,
+                matched_strategy: None,
+                matched_selector: None,
+                x: None,
+                y: None,
+                extracted_text: None,
+            })
+        }
+
+        async fn wait_for_locator(
+            &self,
+            locator: &SemanticLocator,
+            _timeout_ms: u64,
+        ) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(ActionOutcome {
+                ok: true,
+                operation: "wait_for".to_string(),
+                duration_ms: 1,
+                matched_strategy: Some("css".to_string()),
+                matched_selector: locator.css_selector.clone(),
+                x: None,
+                y: None,
+                extracted_text: None,
+            })
+        }
+
+        async fn extract_text_locator(
+            &self,
+            locator: &SemanticLocator,
+        ) -> Result<String, BotBrowserError> {
+            let key = locator
+                .css_selector
+                .clone()
+                .or_else(|| locator.test_id.clone())
+                .unwrap_or_default();
+            self.extracted_texts
+                .lock()
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| BotBrowserError::LocatorNotFound(locator.display_label()))
+        }
+
+        async fn classify_protected_page(
+            &self,
+        ) -> Result<Option<browser_policy::ProtectedPageMatch>, BotBrowserError> {
+            Ok(self.protected_page.lock().clone())
+        }
+
+        async fn capture_screenshot(&self) -> Result<Vec<u8>, BotBrowserError> {
+            Ok(vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        }
+
+        async fn export_cookies(
+            &self,
+            _domain_filter: Option<&str>,
+        ) -> Result<Vec<BrowserCookie>, BotBrowserError> {
+            Ok(Vec::new())
+        }
+
+        async fn import_cookies(
+            &self,
+            _cookies: &[BrowserCookie],
+        ) -> Result<usize, BotBrowserError> {
+            Ok(0)
+        }
+
+        async fn dispatch_pointer_event(
+            &self,
+            _event: PointerInputEvent,
+        ) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+
+        async fn dispatch_key_event(&self, _event: KeyInputEvent) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+    }
+
+    fn sample_app(steps: Vec<ScriptStep>) -> AutomationScriptApp {
+        AutomationScriptApp {
+            schema_version: SCRIPT_APP_SCHEMA_VERSION,
+            app_id: "tax_monthly_app".to_string(),
+            slug: "tax-monthly".to_string(),
+            name: "Monthly Tax Filing".to_string(),
+            version: "1.0.0".to_string(),
+            description: "Deterministic tax portal workflow".to_string(),
+            category: "finance".to_string(),
+            target_domains: vec!["etax.example.com".to_string()],
+            parameters: vec![ScriptParameter {
+                name: "period".to_string(),
+                description: "Filing period".to_string(),
+                required: false,
+                default_value: Some("2026-12".to_string()),
+                is_secret: false,
+            }],
+            steps,
+            required_capabilities: Vec::new(),
+            author_id: None,
+            source_trace_summary: None,
+        }
+    }
 
     #[test]
     fn restore_encoded_placeholders_handles_non_ascii_utf8_without_panic() {
@@ -3178,5 +4617,232 @@ mod hardening_tests {
             restored,
             "https://example.com/搜索?q={{query}}&note=中文{{item_id}}结束"
         );
+    }
+
+    #[tokio::test]
+    async fn new_script_steps_execute_and_round_trip_with_zero_llm() {
+        let tmp = TempDir::new().unwrap();
+        let app = sample_app(vec![
+            ScriptStep::Navigate {
+                url_template: "https://etax.example.com/declare?period={{period}}".into(),
+            },
+            ScriptStep::Hover {
+                selector: "#menu-vat".into(),
+            },
+            ScriptStep::SelectOption {
+                selector: "#tax-period".into(),
+                value: Some("{{period}}".into()),
+                label: None,
+            },
+            ScriptStep::WaitMs { ms: 5 },
+            ScriptStep::WaitForUrl {
+                pattern: "https://etax.example.com/*period=2026-12*".into(),
+                timeout_ms: Some(500),
+            },
+            ScriptStep::Screenshot {
+                name: Some("pre_submit".into()),
+                full_page: Some(true),
+            },
+            ScriptStep::EvalJs {
+                expression: "(() => ({ ok: true, meta: { p: '{{period}}' } }))()".into(),
+                save_as: Some("summary".into()),
+            },
+        ]);
+
+        // Serde & publish-safety validation
+        let serialized = serde_json::to_string(&app).expect("serialize new steps");
+        let parsed: AutomationScriptApp =
+            serde_json::from_str(&serialized).expect("deserialize new steps");
+        assert_eq!(parsed, app);
+        validate_script_app_safe_for_publish(&parsed).expect("new steps must validate");
+
+        let backend = WorkflowMockBackend::new("about:blank");
+        let opts = ScriptRunOptions {
+            screenshot_dir: Some(tmp.path().to_path_buf()),
+            ..ScriptRunOptions::workflow_default()
+        };
+        let report = DeterministicScriptRunner::run_with_options(
+            &backend,
+            &app,
+            &BTreeMap::new(),
+            None,
+            None,
+            &opts,
+        )
+        .await
+        .expect("run_with_options must succeed");
+
+        assert!(report.success);
+        assert!(!report.used_llm);
+        assert_eq!(report.steps_executed, 7);
+        assert_eq!(report.step_traces.len(), 7);
+        assert!(report
+            .step_traces
+            .iter()
+            .all(|t| t.status == ScriptStepStatus::Completed));
+        let shot = report
+            .latest_screenshot_path
+            .as_ref()
+            .expect("screenshot saved");
+        assert!(shot.is_file());
+        assert_eq!(
+            report.extracted_values.get("summary"),
+            Some(&json!({ "status": "ok", "amount": 0 }))
+        );
+        let ops = backend.ops_log.lock().clone();
+        assert!(ops.iter().any(|o| o.contains("select:css=#tax-period:2026-12")));
+        assert!(ops.iter().any(|o| o.contains("hover:css=#menu-vat")));
+        assert!(ops
+            .iter()
+            .any(|o| o.contains("meta: { p: '2026-12' }")));
+    }
+
+    #[tokio::test]
+    async fn protected_page_auth_required_auto_checkpoints_and_resumes_from_start_step_index() {
+        let tmp = TempDir::new().unwrap();
+        let app = sample_app(vec![
+            ScriptStep::Navigate {
+                url_template: "https://etax.example.com/declare".into(),
+            },
+            ScriptStep::ExtractText {
+                locator: SemanticLocator::from_css("#receipt-id"),
+                output_key: "receipt".into(),
+            },
+        ]);
+
+        let backend = WorkflowMockBackend::new("about:blank");
+        backend.set_protected(Some(browser_policy::ProtectedPageMatch {
+            kind: browser_policy::ProtectedPageKind::AuthRequired,
+            code: "AUTH_REQUIRED",
+            signal: "visible password input on login screen".to_string(),
+        }));
+        backend.set_text("#receipt-id", "TAX-2026-12-001");
+
+        let opts = ScriptRunOptions {
+            auto_checkpoint_on_protected_page: true,
+            screenshot_dir: Some(tmp.path().to_path_buf()),
+            ..Default::default()
+        };
+        let paused = DeterministicScriptRunner::run_with_options(
+            &backend,
+            &app,
+            &BTreeMap::new(),
+            None,
+            None,
+            &opts,
+        )
+        .await
+        .expect("auth wall must pause cleanly instead of crashing");
+
+        assert!(!paused.success);
+        assert!(paused.paused_for_checkpoint);
+        assert!(!paused.used_llm);
+        let cp = paused.checkpoint.as_ref().expect("checkpoint present");
+        assert_eq!(cp.step_index, 0);
+        assert_eq!(cp.resume_step_index, 1);
+        assert_eq!(cp.protected_kind, "auth_required");
+        assert_eq!(
+            cp.protected_page_kind,
+            Some(browser_policy::ProtectedPageKind::AuthRequired)
+        );
+        assert!(cp.screenshot_path.as_ref().is_some_and(|p| p.is_file()));
+        assert_eq!(
+            paused.step_traces[0].status,
+            ScriptStepStatus::CheckpointPaused
+        );
+        assert!(paused.extracted_outputs.is_empty());
+        assert_eq!(
+            paused
+                .host_facts
+                .as_ref()
+                .map(|f| f.takeovers_triggered.len()),
+            Some(1)
+        );
+
+        // Simulate user completing login in Fabushi's built-in browser, then resuming.
+        backend.set_protected(None);
+        let resume_opts = ScriptRunOptions {
+            start_step_index: cp.resume_step_index,
+            auto_checkpoint_on_protected_page: true,
+            screenshot_dir: Some(tmp.path().to_path_buf()),
+            ..Default::default()
+        };
+        let resumed = DeterministicScriptRunner::run_with_options(
+            &backend,
+            &app,
+            &BTreeMap::new(),
+            None,
+            None,
+            &resume_opts,
+        )
+        .await
+        .expect("resume from start_step_index must succeed");
+
+        assert!(resumed.success);
+        assert!(!resumed.paused_for_checkpoint);
+        assert_eq!(resumed.steps_executed, 1);
+        assert_eq!(resumed.step_traces[0].step_index, 1);
+        assert_eq!(
+            resumed.extracted_outputs.get("receipt").map(String::as_str),
+            Some("TAX-2026-12-001")
+        );
+    }
+
+    #[tokio::test]
+    async fn navigation_policy_blocks_imds_and_dry_run_skips_submit_click_without_faking_auth() {
+        // 1. Metadata SSRF URL is fail-closed denied and recorded in HostFacts.
+        let ssrf_app = sample_app(vec![ScriptStep::Navigate {
+            url_template: "http://169.254.169.254/latest/meta-data".into(),
+        }]);
+        let backend = WorkflowMockBackend::new("about:blank");
+        let err = DeterministicScriptRunner::run_with_options(
+            &backend,
+            &ssrf_app,
+            &BTreeMap::new(),
+            None,
+            None,
+            &ScriptRunOptions::workflow_default(),
+        )
+        .await
+        .expect_err("IMDS navigation must fail-closed");
+        assert!(matches!(err, BotBrowserError::OriginDenied { .. }));
+
+        // 2. dry_run skips mutating submit click while executing read-only navigate & extract.
+        let dry_app = sample_app(vec![
+            ScriptStep::Navigate {
+                url_template: "https://etax.example.com/declare".into(),
+            },
+            ScriptStep::ExtractText {
+                locator: SemanticLocator::from_css("#due-amount"),
+                output_key: "due".into(),
+            },
+            ScriptStep::Click {
+                locator: SemanticLocator::from_css("button[type='submit']#submit-tax"),
+            },
+        ]);
+        backend.set_text("#due-amount", "0.00");
+        let dry_opts = ScriptRunOptions {
+            dry_run: true,
+            auto_checkpoint_on_protected_page: true,
+            ..Default::default()
+        };
+        let dry_report = DeterministicScriptRunner::run_with_options(
+            &backend,
+            &dry_app,
+            &BTreeMap::new(),
+            None,
+            None,
+            &dry_opts,
+        )
+        .await
+        .expect("dry_run must succeed on healthy page");
+        assert!(dry_report.success);
+        assert!(dry_report.dry_run);
+        assert_eq!(dry_report.step_traces[2].status, ScriptStepStatus::SkippedDryRun);
+        assert!(!backend
+            .ops_log
+            .lock()
+            .iter()
+            .any(|op| op.starts_with("click:")));
     }
 }

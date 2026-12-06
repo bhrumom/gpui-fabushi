@@ -98,6 +98,7 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         (52, MIGRATION_V52_HOT_TABLE_INDEXES),
         (53, crate::db::schema::MIGRATION_V53_EXTENSION_SIGN_IN),
         (54, crate::db::fapp_store::MIGRATION_V54_FAPP_APPS),
+        (55, MIGRATION_V55_CRON_WORKFLOW_METADATA),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {
@@ -123,6 +124,16 @@ CREATE INDEX IF NOT EXISTS idx_mcp_oauth_clients_created ON mcp_oauth_clients(cr
 CREATE INDEX IF NOT EXISTS idx_hermes_approvals_session_status ON hermes_approvals(session_id, status);
 CREATE INDEX IF NOT EXISTS idx_hermes_approvals_status_created ON hermes_approvals(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_chat_members_chat_role ON chat_members(chat_id, role);
+"#;
+
+const MIGRATION_V55_CRON_WORKFLOW_METADATA: &str = r#"
+ALTER TABLE hermes_cron_jobs ADD COLUMN execution_mode TEXT;
+ALTER TABLE hermes_cron_jobs ADD COLUMN script_program TEXT;
+ALTER TABLE hermes_cron_jobs ADD COLUMN script_args_json TEXT;
+ALTER TABLE hermes_cron_jobs ADD COLUMN script_cwd TEXT;
+ALTER TABLE hermes_cron_jobs ADD COLUMN inline_script TEXT;
+ALTER TABLE hermes_cron_jobs ADD COLUMN interpreter TEXT;
+ALTER TABLE hermes_cron_jobs ADD COLUMN workflow_json TEXT;
 "#;
 
 fn apply_single_migration(conn: &Connection, version: i64, migration_sql: &str) -> Result<()> {

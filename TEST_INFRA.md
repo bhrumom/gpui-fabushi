@@ -2982,3 +2982,27 @@ Verified on **2026-12-06** after fixing full-stack file attachment staging into 
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 Gate 6.7 source violations; macOS/Windows/Linux release packaging verified in GitHub Actions release pipeline).
+
+
+---
+
+## 21. Fabushi v2.7.0 Unified Internal Workflow & Pure-Script Scheduled Execution Verification (Append-Only)
+
+Verified on **2026-12-06** after cleanly integrating the unified Fabushi Internal Workflow & Pure-Script Scheduled Execution Engine onto `main` (`6c7b35da`) across Layer 0–3 (`FabushiWorkflowService` + `FabushiScheduler` with 5-field Cron, `@monthly`, IANA timezone, `RunOnceOnWake` catch-up, isolated `~/.fabushi/workflows/` script storage, `BotBrowserWorkflowBackend` on shared CEF 156 with automatic `HumanCheckpoint` pause/resume, first-class `workflow_manage` / `replay_browser_script_app` tools, fixed unified `cronjob_manage`, Tier-1 System Prompt Internal Workflow Doctrine, external OS scheduler guardrails, interactive Workflows Studio & Global Tasks Cron Manager, Server `/api/v1/fabushi/workflows*` + Migration `v55`, native `fabushi workflow` CLI, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=2` macOS arm64 ThinLTO linker fix, and `opencode_ops/mod.rs:267` `InvalidBaseRef` test alignment):
+
+- **Full Serialized Crate Test Matrix at `v2.7.0` (`--offline`, **248 / 248 PASS**, 0 failed)**:
+  - `crates/fabushi_ui_specs` (all): **14 / 14 PASS** (workflow runtime/schedule contracts, presets, `Run` modes, validation).
+  - `crates/bot-browser --lib`: **31 / 31 PASS** (workflow `AutomationScriptApp` deterministic replay, cookie/session namespace isolation, URL/SSRF policy enforcement, and `HumanCheckpoint` detection).
+  - `crates/fabushi_harness` (full crate incl. `workflows` 11/11, `scheduler` 12/12, fixed `opencode_ops::tests::worktree_manager_delegates_to_workspace_manager_with_dirty_guard`): **156 / 156 PASS** (`FabushiWorkflowService`, managed `ScriptStore`, 5-field Cron / `@monthly` / IANA timezone / `RunOnceOnWake` scheduler, zero-token `llm_tokens_used == 0` execution, dry-run, checkpoint resume, chaos & durable state recovery).
+  - `crates/gpui_telegram_agent --lib workflow_tools`: **3 / 3 PASS** (`workflow_manage` + unified `cronjob_manage` zero-token real script execution bypassing legacy stubs, canonical `fabushi_state.db` alignment, external OS scheduler `Dangerous` guardrail & Tier-1 prompt doctrine).
+  - `crates/gpui_telegram_cli` (all: lib 19 incl. `workflow_cmd` 3/3, `cli_integration` 10, `fapp` 3, `openbot` 3): **35 / 35 PASS** (native `fabushi workflow` subcommands, `--data-dir` & `--desktop-account` discovery precedence, H5 zero-desktop dependency).
+  - `crates/gpui_telegram_server` (`--lib fabushi_workflows` **2 / 2 PASS** + `--lib agentic_store` **2 / 2 PASS**): **4 / 4 PASS** (`/api/v1/fabushi/workflows*` CRUD/run/dry-run/checkpoint-resume, unified `/api/v1/fabushi/cron*` history, fail-closed `cron_op` without synthetic stub).
+  - `crates/gpui_telegram_desktop` (`--lib fabushi_local_harness` **2 / 2 PASS**, `--lib workflow_executors` **1 / 1 PASS**, `--lib schedule_and_run_mode_tests` **1 / 1 PASS**, `--lib pre_auth_workflow_tests` **1 / 1 PASS**): **5 / 5 PASS** (local harness boot, production `HarnessWorkflowStepExecutor` / `HarnessRoutineStepExecutor`, monthly/cron trigger editor, Run node editor, Dry-Run + Live Trace HUD, pre-auth standalone runtime).
+  - `crates/fabushi_app` (`cargo check --offline -p fabushi_app --bin gpui_telegram_desktop`): **PASS** (0 errors).
+- **Release Parity, macOS Linker Fix & Mandatory Gates**:
+  - Workspace version synchronized to `2.7.0` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates; `browser-policy` `0.0.1` untouched per Redline #6; 4 `inherited/*` untouched per Redline #1), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json` (`2.7.0` prepended cleanly above `2.6.2`/`2.6.1`/`2.6.0`).
+  - `.github/workflows/release.yml` (`release-macos-arm64`): `CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "2"` and `shared-key: "macos-15-release-lto2-v1"` verified to eliminate macOS arm64 ThinLTO `ARG_MAX` (`E2BIG`) link failures.
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (194 inherited, 3,441 targets, 0 boilerplate/forensic, 0 Gate 6.7 source violations; macOS/Windows/Linux release packaging verified in GitHub Actions release pipeline).

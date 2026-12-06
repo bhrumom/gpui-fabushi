@@ -9,6 +9,13 @@ pub use super::workflow_ops::{
     WorkflowVersionKind, workflow_edge_problem, workflow_graph_has_unknown_key,
     workflow_graph_problem, workflow_graph_problem_at, workflow_loop_edges,
 };
+pub use super::workflow_runtime::{
+    MAX_WORKFLOW_INTERVAL_SECS, MIN_WORKFLOW_INTERVAL_SECS, WorkflowKvAction,
+    WorkflowMisfirePolicy, WorkflowRunNodeConfig, WorkflowRunSummarySpec, WorkflowScheduleConfig,
+    WorkflowSchedulePreset, WorkflowStepTraceSpec, contains_external_os_scheduler_reference,
+    format_workflow_schedule_presets, validate_cron_expression, validate_iana_timezone,
+    validate_workflow_schedule,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -504,5 +511,129 @@ mod tests {
         let target: WorkflowExecutionTarget =
             serde_json::from_str(r#""mobile-web-view""#).expect("deserialize target");
         assert_eq!(target, WorkflowExecutionTarget::MobileWebView);
+    }
+
+    #[test]
+    fn monthly_first_shanghai_preset_formats_validates_and_round_trips() {
+        let cfg = WorkflowScheduleConfig::monthly_first_shanghai();
+        assert_eq!(cfg.to_cron_expression(), "0 9 1 * *");
+        assert_eq!(cfg.timezone(), Some("Asia/Shanghai"));
+        assert_eq!(cfg.misfire_policy(), WorkflowMisfirePolicy::RunOnceOnWake);
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.format_summary(true), "每月 1 日 09:00 (Asia/Shanghai)");
+        assert_eq!(
+            cfg.format_summary(false),
+            "Monthly day 1 09:00 (Asia/Shanghai)"
+        );
+
+        let raw = serde_json::to_string(&cfg).expect("serialize monthly schedule");
+        let back: WorkflowScheduleConfig =
+            serde_json::from_str(&raw).expect("deserialize monthly schedule");
+        assert_eq!(back, cfg);
+
+        let presets = format_workflow_schedule_presets(true);
+        assert_eq!(presets.len(), 6);
+        assert_eq!(
+            presets[0].0,
+            WorkflowSchedulePreset::MonthlyFirstNineAmShanghai
+        );
+        assert_eq!(presets[0].2, "0 9 1 * *");
+    }
+
+    #[test]
+    fn cron_and_timezone_validation_accepts_valid_and_rejects_malformed() {
+        assert!(validate_cron_expression("0 9 1 * *").is_ok());
+        assert!(validate_cron_expression("*/15 8-18 1,15 * 1-5").is_ok());
+        assert!(validate_cron_expression("@monthly").is_ok());
+        assert!(validate_cron_expression("@every 30m").is_ok());
+
+        assert!(validate_cron_expression("").is_err());
+        assert!(validate_cron_expression("0 9 1 *").is_err());
+        assert!(validate_cron_expression("60 9 1 * *").is_err());
+        assert!(validate_cron_expression("0 24 1 * *").is_err());
+        assert!(validate_cron_expression("0 9 0 * *").is_err());
+        assert!(validate_cron_expression("@every 0s").is_err());
+        assert!(validate_cron_expression("@bogus").is_err());
+
+        assert!(validate_iana_timezone("Asia/Shanghai").is_ok());
+        assert!(validate_iana_timezone("UTC").is_ok());
+        assert!(validate_iana_timezone("../etc/passwd").is_err());
+        assert!(validate_iana_timezone("Asia/Shang hai").is_err());
+
+        let bad_monthly = WorkflowScheduleConfig::Monthly {
+            day_of_month: 32,
+            hour: 9,
+            minute: 0,
+            timezone: Some("Asia/Shanghai".into()),
+            misfire_policy: WorkflowMisfirePolicy::Skip,
+        };
+        assert!(bad_monthly.validate().is_err());
+
+        let bad_interval = WorkflowScheduleConfig::Interval {
+            every_secs: 2,
+            misfire_policy: WorkflowMisfirePolicy::Skip,
+        };
+        assert!(bad_interval.validate().is_err());
+    }
+
+    #[test]
+    fn run_node_config_and_run_summary_spec_round_trip_and_block_external_timers() {
+        let browser_cfg = WorkflowRunNodeConfig::BrowserScript {
+            script_app_id: Some("tax_filing_monthly".into()),
+            script_name: Some("月度报税脚本".into()),
+            session_namespace: Some("etax_company_a".into()),
+            target: WorkflowExecutionTarget::Desktop,
+            auto_checkpoint_on_protected_page: true,
+            params: BTreeMap::from([("period".into(), "2026-12".into())]),
+            output_key: Some("filing_result".into()),
+        };
+        assert!(browser_cfg.is_zero_token());
+        assert_eq!(browser_cfg.op_kind_str(), "browser_script");
+        assert!(browser_cfg.validate().is_ok());
+        let raw_b = serde_json::to_string(&browser_cfg).unwrap();
+        let parsed_b: WorkflowRunNodeConfig = serde_json::from_str(&raw_b).unwrap();
+        assert_eq!(parsed_b, browser_cfg);
+
+        let bad_shell = WorkflowRunNodeConfig::ShellScript {
+            interpreter: Some("bash".into()),
+            inline_script: Some(
+                "launchctl bootstrap gui/501 ~/Library/LaunchAgents/tax.plist".into(),
+            ),
+            program: None,
+            args: Vec::new(),
+            cwd: None,
+            timeout_secs: Some(30),
+            allow_workspace_write: false,
+            output_key: None,
+        };
+        assert!(bad_shell.validate().is_err());
+
+        let summary = WorkflowRunSummarySpec {
+            run_id: "wfrun_01".into(),
+            status: "paused_for_takeover".into(),
+            runtime: "fabushi_internal".into(),
+            llm_tokens_used: 0,
+            dry_run: true,
+            duration_ms: 420,
+            step_traces: vec![WorkflowStepTraceSpec {
+                node_id: "step_browser".into(),
+                node_kind: "run".into(),
+                status: "checkpoint_paused".into(),
+                duration_ms: 410,
+                attempts: 1,
+                exit_code: None,
+                stdout_preview: None,
+                stderr_preview: None,
+                output_preview: Some("AUTH_REQUIRED".into()),
+                screenshot_path: Some("/tmp/checkpoint.png".into()),
+                checkpoint_reason: Some("请完成税务局扫码登录".into()),
+                error: None,
+            }],
+            checkpoint_message: Some("请完成税务局扫码登录".into()),
+            next_run_at: Some("2027-01-01T09:00:00+08:00".into()),
+        };
+        let raw_s = serde_json::to_string(&summary).unwrap();
+        let parsed_s: WorkflowRunSummarySpec = serde_json::from_str(&raw_s).unwrap();
+        assert_eq!(parsed_s, summary);
     }
 }

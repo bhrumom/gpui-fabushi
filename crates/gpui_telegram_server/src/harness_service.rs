@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::{http::StatusCode, response::Response};
 use fabushi_harness::brand::{
@@ -20,6 +21,10 @@ use fabushi_harness::server_ops::{FabushiServerOps, LOCAL_EXECUTION_HOST_ID};
 use fabushi_harness::storage::FabushiStateDb;
 use fabushi_harness::tools::catalog::{
     FabushiToolCatalog, ToolDefinition, ToolExposureTier, ToolSource,
+};
+use fabushi_harness::workflows::{
+    ExecutionSurface, FabushiWorkflowService, SafeWorkflowHttpClient, VaultWorkflowSecretResolver,
+    WorkflowBootRecoveryReport,
 };
 use gpui_telegram_agent::hermes::toolsets::{ToolsetId, all_builtin_tool_specs};
 use gpui_telegram_core::types::UserId;
@@ -172,6 +177,8 @@ pub struct FabushiHarnessService {
     bootstrap: ResolvedHarnessBootstrap,
     state_db: Arc<FabushiStateDb>,
     memory_service: Arc<FabushiMemoryService>,
+    workflow_service: Arc<FabushiWorkflowService>,
+    workflow_scheduler_started: AtomicBool,
     approvals: Arc<ApprovalLedger>,
     tool_catalog: Arc<RwLock<FabushiToolCatalog>>,
     mcp_hub: Arc<FabushiMcpHub>,
@@ -241,6 +248,27 @@ impl FabushiHarnessService {
             .map_err(|e| format!("Failed to initialize FabushiMemoryService: {e}"))?,
         );
 
+        let workflows_root = bootstrap.data_root.join("workflows");
+        std::fs::create_dir_all(&workflows_root).map_err(|e| {
+            format!(
+                "Failed to create harness workflows dir '{}': {e}",
+                workflows_root.display()
+            )
+        })?;
+        let mut wf_service = FabushiWorkflowService::new(Arc::clone(&state_db), workflows_root)
+            .with_default_surface(ExecutionSurface::ServerHeadless)
+            .with_secret_resolver(Arc::new(
+                VaultWorkflowSecretResolver::open_default_os_keyring(),
+            ));
+        if let Ok(http) = SafeWorkflowHttpClient::default_client() {
+            wf_service = wf_service.with_http_client(Arc::new(http));
+        }
+        let workflow_service = Arc::new(wf_service);
+
+        // Single source of truth: inject the shared FabushiWorkflowService into bot host and DB backend.
+        fabushi_bots.set_workflow_service(Arc::clone(&workflow_service));
+        db.set_workflow_service(Arc::clone(&workflow_service));
+
         let approvals = Arc::new(ApprovalLedger::new());
         let mcp_hub = Arc::new(FabushiMcpHub::new(Arc::clone(&approvals)));
         let tool_catalog = Arc::new(RwLock::new(build_initial_tool_catalog()));
@@ -249,6 +277,8 @@ impl FabushiHarnessService {
             bootstrap,
             state_db,
             memory_service,
+            workflow_service,
+            workflow_scheduler_started: AtomicBool::new(false),
             approvals,
             tool_catalog,
             mcp_hub,
@@ -282,6 +312,40 @@ impl FabushiHarnessService {
     }
     pub fn memory_service(&self) -> &Arc<FabushiMemoryService> {
         &self.memory_service
+    }
+    pub fn workflow_service(&self) -> &Arc<FabushiWorkflowService> {
+        &self.workflow_service
+    }
+    /// Idempotently performs workflow crash recovery and starts the reactive background
+    /// `FabushiScheduler` when running inside an active Tokio runtime.
+    pub fn start_workflow_scheduler(&self) -> Result<Option<WorkflowBootRecoveryReport>, String> {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Ok(None);
+        }
+        if self
+            .workflow_scheduler_started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        match self.workflow_service.start_scheduler_background() {
+            Ok(report) => {
+                tracing::info!(
+                    recovered_runs = report.recovered_run_ids.len(),
+                    rearmed_sleeps = report.paused_sleep_runs.len(),
+                    "FabushiWorkflowService background scheduler started"
+                );
+                Ok(Some(report))
+            }
+            Err(err) => {
+                self.workflow_scheduler_started
+                    .store(false, Ordering::SeqCst);
+                Err(format!(
+                    "Failed to start FabushiWorkflowService background scheduler: {err}"
+                ))
+            }
+        }
     }
     pub fn approvals(&self) -> &Arc<ApprovalLedger> {
         &self.approvals
@@ -460,6 +524,7 @@ impl FabushiHarnessService {
         engine.set_bound_agent_id(format!("user_{}_core", user_id.0));
         engine.set_computer_provider(computers);
         engine.set_agentic_backend(db);
+        engine.set_workflow_service(Arc::clone(&self.workflow_service));
         engine.set_permission_dock(permission_dock);
         engine.set_shared_mcp_registry(mcp_registry);
 
@@ -583,10 +648,14 @@ impl FabushiHarnessService {
     }
 
     pub async fn sync_startup(&self) -> Result<(), String> {
+        let _ = self.start_workflow_scheduler()?;
         Ok(())
     }
 
     pub async fn shutdown(&self) -> Result<(), String> {
+        self.workflow_service.shutdown().await;
+        self.workflow_scheduler_started
+            .store(false, Ordering::SeqCst);
         self.mcp_hub.shutdown().await;
         self.user_workspaces.write().clear();
         self.user_agents.write().clear();
@@ -752,6 +821,8 @@ impl FabushiHarnessService {
                 "three_tier_memory",
                 "single_use_approvals",
                 "isolated_worktrees",
+                "durable_workflows",
+                "reactive_scheduler",
                 "unified_rpc_v3",
             ]
             .into_iter()

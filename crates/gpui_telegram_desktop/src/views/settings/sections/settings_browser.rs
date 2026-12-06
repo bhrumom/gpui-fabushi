@@ -39,6 +39,64 @@ pub enum SettingsBrowserInputField {
     Blocklist,
 }
 
+/// Sanitized shared Chrome tab displayed in `Settings > Browser > Fabushi Chrome Extension`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtensionSharedTabRow {
+    pub namespaced_tab_id: String,
+    pub title: String,
+    pub sanitized_url: String,
+    pub active: bool,
+}
+
+/// Pending cross-end extension approval (`approval-sync-v1`) displayed inline for Desktop action.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingExtensionApprovalRow {
+    pub approval_id: String,
+    pub kind: String,
+    pub origin: String,
+    pub host: String,
+    pub summary: String,
+    pub args_hash: String,
+    /// Only `true` for `kind == "site"`; sensitive kinds NEVER permit `"always"`.
+    pub allows_always: bool,
+}
+
+/// Pending 3-choice Number-Matching Extension Sign-In request from
+/// `GET /api/v1/fabushi/extension-sign-in/requests`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingExtensionSignInRow {
+    pub id: String,
+    pub choices: [u8; 3],
+    pub platform: Option<String>,
+    pub created_at: String,
+    pub expires_at: String,
+}
+
+/// Live snapshot of Fabushi Desktop's local Chrome Extension loopback bridge, shared tabs,
+/// synced allowed/blocked origins, cross-end approvals, and pending extension sign-in requests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DesktopExtensionSnapshot {
+    pub running: bool,
+    pub port: Option<u16>,
+    pub ws_url: Option<String>,
+    pub host_id: Option<String>,
+    pub discovery_file_path: Option<String>,
+    pub native_messaging_host_name: String,
+    pub native_messaging_ready: bool,
+    pub connected: bool,
+    pub connected_extension_id: Option<String>,
+    pub connected_extension_version: Option<String>,
+    pub connected_sessions: usize,
+    pub share_enabled: bool,
+    pub shared_tabs: Vec<ExtensionSharedTabRow>,
+    pub synced_allowed_origins: Vec<String>,
+    pub synced_blocked_origins: Vec<String>,
+    pub pending_approvals: Vec<PendingExtensionApprovalRow>,
+    pub pending_sign_in_requests: Vec<PendingExtensionSignInRow>,
+    pub sign_in_snoozed_until: Option<String>,
+    pub last_error: Option<String>,
+}
+
 /// Live browser snapshot pushed from `AppShell` into `SettingsBrowserSections`.
 #[derive(Clone, Debug, Default)]
 pub struct BrowserSettingsSnapshot {
@@ -50,6 +108,8 @@ pub struct BrowserSettingsSnapshot {
     pub busy_label: Option<String>,
     /// Candidate lightweight / multimodal models discovered from configured providers.
     pub available_models: Vec<String>,
+    /// Live Fabushi Chrome Extension loopback bridge, approvals, and sign-in requests.
+    pub extension: DesktopExtensionSnapshot,
 }
 
 /// Typed user actions emitted by `SettingsBrowserSections` up through `SettingsRouter` to `AppShell`.
@@ -81,6 +141,22 @@ pub enum SettingsBrowserEvent {
     ClearHistoryOnly,
     ClearAllBrowsingData,
     CopyDiagnostics,
+    RotateExtensionBridgeSecret,
+    EmergencyStopExtension,
+    ResolveExtensionApproval {
+        approval_id: String,
+        decision: String,
+    },
+    AnswerExtensionSignIn {
+        request_id: String,
+        number: u8,
+    },
+    DenyExtensionSignIn {
+        request_id: String,
+        snooze: Option<String>,
+    },
+    ClearExtensionSignInSnooze,
+    CopyExtensionNativeManifest,
 }
 
 pub struct SettingsBrowserSections {
@@ -388,6 +464,500 @@ impl SettingsBrowserSections {
         } else {
             false
         }
+    }
+
+    fn render_chrome_extension_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = self.palette;
+        let ob = pal.openbot_palette();
+        let lang = self.language_id.clone();
+        let is_zh = lang.starts_with("zh");
+        let ext = &self.snapshot.extension;
+
+        let (status_label, status_color) = if ext.connected {
+            let ver = ext
+                .connected_extension_version
+                .as_deref()
+                .filter(|v| !v.is_empty())
+                .map(|v| format!(" · v{v}"))
+                .unwrap_or_default();
+            let txt = if is_zh {
+                format!("本地直连{ver}")
+            } else {
+                format!("Local Direct{ver}")
+            };
+            (txt, ob.success())
+        } else if ext.running {
+            (
+                tr_str(&lang, "离线（等待扩展连接）", "Offline (awaiting extension)").to_string(),
+                ob.text_secondary(),
+            )
+        } else {
+            (tr_str(&lang, "离线", "Offline").to_string(), ob.text_muted())
+        };
+
+        let port_label = ext
+            .port
+            .map(|p| format!("127.0.0.1:{p}"))
+            .unwrap_or_else(|| tr_str(&lang, "未启动", "not started").to_string());
+        let host_name = if ext.native_messaging_host_name.is_empty() {
+            "com.fabushi.extension_host"
+        } else {
+            ext.native_messaging_host_name.as_str()
+        };
+        let nm_label = if ext.native_messaging_ready {
+            tr_str(&lang, "Native Host 已就绪", "Native Host ready")
+        } else {
+            tr_str(&lang, "仅本地回环文件", "Loopback discovery file")
+        };
+        let tabs_count = ext.shared_tabs.len();
+        let ext_subtitle = if is_zh {
+            format!(
+                "回环桥接 {port_label} · {nm_label} ({host_name}) · 共享 Chrome 标签页：{tabs_count}"
+            )
+        } else {
+            format!(
+                "Loopback {port_label} · {nm_label} ({host_name}) · Shared Chrome tabs: {tabs_count}"
+            )
+        };
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+
+        // 1. Connection status + Rotate Secret / Emergency Stop / Native Manifest actions
+        let header_row = div()
+            .w_full()
+            .px(px(pal.scaled_px(16.0)))
+            .py(px(pal.scaled_px(14.0)))
+            .flex()
+            .flex_col()
+            .gap(px(pal.scaled_px(10.0)))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(pal.scaled_px(10.0)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(pal.scaled_px(8.0)))
+                                    .child(
+                                        div()
+                                            .text_size(px(pal.scaled_px(14.0)))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ob.text_primary())
+                                            .child(tr_str(
+                                                &lang,
+                                                "Fabushi Chrome 扩展桥接",
+                                                "Fabushi Chrome Extension Bridge",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(pal.scaled_px(7.0)))
+                                            .py(px(2.0))
+                                            .rounded(px(pal.scaled_px(999.0)))
+                                            .bg(ob.bg_control())
+                                            .border_1()
+                                            .border_color(ob.border_hairline())
+                                            .text_size(px(pal.scaled_px(11.0)))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(status_color)
+                                            .child(status_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(pal.scaled_px(12.0)))
+                                    .text_color(ob.text_muted())
+                                    .child(ext_subtitle),
+                            )
+                            .when_some(ext.connected_extension_id.clone(), |col, ext_id| {
+                                col.child(
+                                    div()
+                                        .text_size(px(pal.scaled_px(11.5)))
+                                        .text_color(ob.text_secondary())
+                                        .child(if is_zh {
+                                            format!(
+                                                "已连接扩展 ID：{ext_id} · 会话数：{}",
+                                                ext.connected_sessions
+                                            )
+                                        } else {
+                                            format!(
+                                                "Connected Extension ID: {ext_id} · Sessions: {}",
+                                                ext.connected_sessions
+                                            )
+                                        }),
+                                )
+                            })
+                            .when_some(ext.last_error.clone(), |col, err| {
+                                col.child(
+                                    div()
+                                        .text_size(px(pal.scaled_px(11.5)))
+                                        .text_color(ob.danger())
+                                        .child(err),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(pal.scaled_px(8.0)))
+                    .child(pill_button(
+                        "settings-ext-rotate-secret",
+                        tr_str(&lang, "轮换桥接密钥", "Rotate Bridge Secret"),
+                        false,
+                        false,
+                        !ext.running,
+                        pal,
+                        |this: &mut Self, _| {
+                            this.emit_event(SettingsBrowserEvent::RotateExtensionBridgeSecret);
+                        },
+                        cx,
+                    ))
+                    .child(pill_button(
+                        "settings-ext-emergency-stop",
+                        tr_str(&lang, "紧急停止扩展", "Emergency Stop Extension"),
+                        false,
+                        true,
+                        !ext.running && !ext.connected,
+                        pal,
+                        |this: &mut Self, _| {
+                            this.emit_event(SettingsBrowserEvent::EmergencyStopExtension);
+                        },
+                        cx,
+                    ))
+                    .child(pill_button(
+                        "settings-ext-copy-manifest",
+                        tr_str(&lang, "复制 Native Host 清单", "Copy Native Host Manifest"),
+                        false,
+                        false,
+                        false,
+                        pal,
+                        |this: &mut Self, _| {
+                            this.emit_event(SettingsBrowserEvent::CopyExtensionNativeManifest);
+                        },
+                        cx,
+                    )),
+            )
+            .into_any_element();
+        rows.push(header_row);
+
+        // 2. Inline Extension Sign-In 3-Choice Number-Matching Approval Cards
+        for (idx, req) in ext.pending_sign_in_requests.iter().enumerate() {
+            let platform_note = req
+                .platform
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .unwrap_or("Chrome");
+            let req_id_deny = req.id.clone();
+            let req_id_snooze = req.id.clone();
+            let choice_buttons: Vec<AnyElement> = req
+                .choices
+                .iter()
+                .enumerate()
+                .map(|(cidx, &num)| {
+                    let req_id = req.id.clone();
+                    pill_button(
+                        SharedString::from(format!("settings-ext-signin-{idx}-choice-{cidx}")),
+                        SharedString::from(format!("{num:02}")),
+                        true,
+                        false,
+                        false,
+                        pal,
+                        move |this: &mut Self, _| {
+                            this.emit_event(SettingsBrowserEvent::AnswerExtensionSignIn {
+                                request_id: req_id.clone(),
+                                number: num,
+                            });
+                        },
+                        cx,
+                    )
+                })
+                .collect();
+
+            let card = div()
+                .w_full()
+                .px(px(pal.scaled_px(16.0)))
+                .py(px(pal.scaled_px(12.0)))
+                .flex()
+                .flex_col()
+                .gap(px(pal.scaled_px(8.0)))
+                .bg(ob.bg_control())
+                .child(
+                    div()
+                        .text_size(px(pal.scaled_px(13.0)))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ob.text_primary())
+                        .child(if is_zh {
+                            format!("Fabushi 扩展登录验证（{platform_note}）")
+                        } else {
+                            format!("Fabushi Extension Sign-In Verification ({platform_note})")
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(pal.scaled_px(12.0)))
+                        .text_color(ob.text_secondary())
+                        .child(tr_str(
+                            &lang,
+                            "请点击与 Chrome 扩展侧边栏中显示一致的两位验证码（选错将立即锁定本次请求）：",
+                            "Select the 2-digit number matching your Fabushi Chrome Extension (a wrong pick immediately blocks the request):",
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(pal.scaled_px(8.0)))
+                        .children(choice_buttons)
+                        .child(pill_button(
+                            SharedString::from(format!("settings-ext-signin-{idx}-deny")),
+                            tr_str(&lang, "拒绝", "Deny"),
+                            false,
+                            true,
+                            false,
+                            pal,
+                            move |this: &mut Self, _| {
+                                this.emit_event(SettingsBrowserEvent::DenyExtensionSignIn {
+                                    request_id: req_id_deny.clone(),
+                                    snooze: None,
+                                });
+                            },
+                            cx,
+                        ))
+                        .child(pill_button(
+                            SharedString::from(format!("settings-ext-signin-{idx}-snooze")),
+                            tr_str(&lang, "拒绝并静默 1 小时", "Deny & Snooze 1h"),
+                            false,
+                            true,
+                            false,
+                            pal,
+                            move |this: &mut Self, _| {
+                                this.emit_event(SettingsBrowserEvent::DenyExtensionSignIn {
+                                    request_id: req_id_snooze.clone(),
+                                    snooze: Some("1h".to_string()),
+                                });
+                            },
+                            cx,
+                        )),
+                )
+                .into_any_element();
+            rows.push(card);
+        }
+
+        if let Some(ref snoozed_until) = ext.sign_in_snoozed_until {
+            rows.push(
+                div()
+                    .w_full()
+                    .px(px(pal.scaled_px(16.0)))
+                    .py(px(pal.scaled_px(10.0)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(pal.scaled_px(8.0)))
+                    .child(
+                        div()
+                            .text_size(px(pal.scaled_px(12.0)))
+                            .text_color(ob.warning())
+                            .child(if is_zh {
+                                format!("扩展登录提示已静默至：{snoozed_until}")
+                            } else {
+                                format!("Extension sign-in prompts snoozed until: {snoozed_until}")
+                            }),
+                    )
+                    .child(pill_button(
+                        "settings-ext-clear-snooze",
+                        tr_str(&lang, "解除静默", "Clear Snooze"),
+                        false,
+                        false,
+                        false,
+                        pal,
+                        |this: &mut Self, _| {
+                            this.emit_event(SettingsBrowserEvent::ClearExtensionSignInSnooze);
+                        },
+                        cx,
+                    ))
+                    .into_any_element(),
+            );
+        }
+
+        // 3. Pending Cross-End Approvals (`approval-sync-v1`, sensitive kinds never offer "Always")
+        for (idx, appr) in ext.pending_approvals.iter().enumerate() {
+            let aid_once = appr.approval_id.clone();
+            let aid_always = appr.approval_id.clone();
+            let aid_deny = appr.approval_id.clone();
+            let mut btns: Vec<AnyElement> = vec![pill_button(
+                SharedString::from(format!("settings-ext-appr-{idx}-once")),
+                tr_str(&lang, "仅允许本次", "Allow Once"),
+                true,
+                false,
+                false,
+                pal,
+                move |this: &mut Self, _| {
+                    this.emit_event(SettingsBrowserEvent::ResolveExtensionApproval {
+                        approval_id: aid_once.clone(),
+                        decision: "once".to_string(),
+                    });
+                },
+                cx,
+            )];
+            if appr.allows_always {
+                btns.push(pill_button(
+                    SharedString::from(format!("settings-ext-appr-{idx}-always")),
+                    tr_str(&lang, "永久允许此站点", "Always Allow Site"),
+                    false,
+                    false,
+                    false,
+                    pal,
+                    move |this: &mut Self, _| {
+                        this.emit_event(SettingsBrowserEvent::ResolveExtensionApproval {
+                            approval_id: aid_always.clone(),
+                            decision: "always".to_string(),
+                        });
+                    },
+                    cx,
+                ));
+            }
+            btns.push(pill_button(
+                SharedString::from(format!("settings-ext-appr-{idx}-deny")),
+                tr_str(&lang, "拒绝", "Deny"),
+                false,
+                true,
+                false,
+                pal,
+                move |this: &mut Self, _| {
+                    this.emit_event(SettingsBrowserEvent::ResolveExtensionApproval {
+                        approval_id: aid_deny.clone(),
+                        decision: "deny".to_string(),
+                    });
+                },
+                cx,
+            ));
+
+            rows.push(
+                div()
+                    .w_full()
+                    .px(px(pal.scaled_px(16.0)))
+                    .py(px(pal.scaled_px(10.0)))
+                    .flex()
+                    .flex_col()
+                    .gap(px(pal.scaled_px(6.0)))
+                    .child(
+                        div()
+                            .text_size(px(pal.scaled_px(12.5)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_primary())
+                            .child(format!("[{}] {}", appr.kind, appr.origin)),
+                    )
+                    .when(!appr.summary.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_size(px(pal.scaled_px(11.5)))
+                                .text_color(ob.text_muted())
+                                .child(appr.summary.clone()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(pal.scaled_px(6.0)))
+                            .children(btns),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        // 4. Synced Allowed/Blocked origins & Shared Chrome Tabs summary
+        let allowed_summary = if ext.synced_allowed_origins.is_empty() {
+            tr_str(&lang, "无", "None").to_string()
+        } else {
+            ext.synced_allowed_origins
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let blocked_summary = if ext.synced_blocked_origins.is_empty() {
+            tr_str(&lang, "无", "None").to_string()
+        } else {
+            ext.synced_blocked_origins
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        rows.push(
+            div()
+                .w_full()
+                .px(px(pal.scaled_px(16.0)))
+                .py(px(pal.scaled_px(11.0)))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(pal.scaled_px(12.0)))
+                        .text_color(ob.text_secondary())
+                        .child(if is_zh {
+                            format!(
+                                "已同步白名单（{}）：{allowed_summary}",
+                                ext.synced_allowed_origins.len()
+                            )
+                        } else {
+                            format!(
+                                "Synced Allowed Origins ({}): {allowed_summary}",
+                                ext.synced_allowed_origins.len()
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(pal.scaled_px(12.0)))
+                        .text_color(ob.text_secondary())
+                        .child(if is_zh {
+                            format!(
+                                "已同步黑名单（{}）：{blocked_summary}",
+                                ext.synced_blocked_origins.len()
+                            )
+                        } else {
+                            format!(
+                                "Synced Blocked Origins ({}): {blocked_summary}",
+                                ext.synced_blocked_origins.len()
+                            )
+                        }),
+                )
+                .into_any_element(),
+        );
+
+        settings_section_block(
+            tr_str(&lang, "Chrome 扩展", "Chrome Extension"),
+            Some(tr_str(
+                &lang,
+                "通过本机回环桥接安全连接 Fabushi Chrome 扩展：同步站点白名单/黑名单、跨端审批与数字匹配登录验证；密码输入始终保留在 Chrome 本地。",
+                "Securely links the Fabushi Chrome Extension over local loopback: syncs allowed/blocked origins, cross-end approvals, and 3-choice sign-in verification; credentials never leave Chrome.",
+            )),
+            pal,
+            settings_group_card(pal, rows),
+        )
+        .into_any_element()
     }
 }
 
@@ -2217,6 +2787,7 @@ impl Render for SettingsBrowserSections {
                 ),
             ))
             .child(subagent_policy_section)
+            .child(self.render_chrome_extension_section(cx))
             .child(settings_section_block(
                 tr_str(&lang, "从其他浏览器导入", "Import from another browser"),
                 Some(tr_str(
@@ -2270,6 +2841,51 @@ mod tests {
             Some(SettingsBrowserEvent::ReinstallEngine)
         ));
         assert!(view.take_event().is_none());
+    }
+
+    #[std::prelude::v1::test]
+    fn extension_snapshot_and_sign_in_events_roundtrip() {
+        let mut view = SettingsBrowserSections::new();
+        let snap = BrowserSettingsSnapshot {
+            extension: DesktopExtensionSnapshot {
+                running: true,
+                port: Some(43123),
+                ws_url: Some("ws://127.0.0.1:43123/v1/fabushi/ext".to_string()),
+                native_messaging_host_name: "com.fabushi.extension_host".to_string(),
+                connected: true,
+                connected_extension_id: Some("abcdefghijklmnop".to_string()),
+                connected_extension_version: Some("1.0.0".to_string()),
+                connected_sessions: 1,
+                pending_sign_in_requests: vec![PendingExtensionSignInRow {
+                    id: "req-1".to_string(),
+                    choices: [14, 42, 87],
+                    platform: Some("macOS Chrome".to_string()),
+                    created_at: "2026-12-06T00:00:00Z".to_string(),
+                    expires_at: "2026-12-06T00:05:00Z".to_string(),
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        view.sync_snapshot(snap);
+        assert!(view.snapshot.extension.connected);
+        assert_eq!(view.snapshot.extension.pending_sign_in_requests.len(), 1);
+        assert_eq!(
+            view.snapshot.extension.pending_sign_in_requests[0].choices,
+            [14, 42, 87]
+        );
+
+        view.emit_event(SettingsBrowserEvent::AnswerExtensionSignIn {
+            request_id: "req-1".to_string(),
+            number: 42,
+        });
+        assert!(matches!(
+            view.take_event(),
+            Some(SettingsBrowserEvent::AnswerExtensionSignIn {
+                request_id,
+                number: 42
+            }) if request_id == "req-1"
+        ));
     }
 
     #[std::prelude::v1::test]

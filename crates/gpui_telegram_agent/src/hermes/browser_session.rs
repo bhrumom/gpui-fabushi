@@ -4,12 +4,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bot_browser::backend::{BrowserHealthReport, BrowserSessionBackend, CdpBrowserBackend};
+use bot_browser::extension_backend::ExtensionBridgeBackend;
+use bot_browser::extension_hub::{ExtensionHub, only_requester};
+use bot_browser::extension_protocol::is_chrome_tab_id;
+use bot_browser::host_facts::{HostFactsCollector, wrap_untrusted_browser_payload};
 use bot_browser::observer::FABUSHI_OBSERVER_BOOT_JS;
 use bot_browser::orchestrator::{BotBrowserOrchestrator, QrAssistResult};
 use bot_browser::script_app::{
     AutomationScriptApp, BrowserActionTrace, BrowserControlGate, BrowserControlMode,
     CredentialVaultSecretResolver, DeterministicScriptRunner, RecordedActionKind,
-    ScriptAppMetadata, ScriptCompiler, ScriptReplayReport, VaultSecretResolver,
+    ScriptAppMetadata, ScriptCompiler, ScriptReplayReport, ScriptStep, VaultSecretResolver,
 };
 use bot_browser::types::{
     BotBrowserError, BrowserBackendKind, BrowserSnapshot, BrowserTransientEvent, NormalizedOrigin,
@@ -917,13 +921,93 @@ impl BrowserAutomationSession {
         self.last_distilled_app.lock().clone()
     }
 
-    /// Pause gate + BrowserPolicy URL confinement + step-budget check + `StepStarted` telemetry executed before each AI step.
+    /// Returns `true` when this session targets a user's personal Chrome extension tab.
+    pub fn is_chrome_extension_tab(&self) -> bool {
+        self.session_id.starts_with("chrome:")
+            || self.backend().backend_kind() == BrowserBackendKind::ChromeExtension
+    }
+
+    /// Wraps untrusted webpage text from a browser tab with a fresh cryptographic nonce fence.
+    pub fn fence_untrusted_webpage_text(source: &str, text: &str) -> String {
+        wrap_untrusted_browser_payload(source, text)
+    }
+
+    /// Enforces the zero-Vault-exposure boundary on Chrome extension tabs:
+    /// refuses `submit_secret` / `vault_fill` / autofill with clear human-takeover guidance
+    /// instructing the user to enter credentials directly inside Chrome.
+    pub fn check_chrome_secret_boundary(
+        &self,
+        operation: &str,
+        origin_hint: Option<&str>,
+    ) -> Result<(), BotBrowserError> {
+        if !self.is_chrome_extension_tab() {
+            return Ok(());
+        }
+        let op_lower = operation.trim().to_ascii_lowercase();
+        let is_secret_op = matches!(
+            op_lower.as_str(),
+            "submit_secret"
+                | "vault_fill"
+                | "vault_autofill"
+                | "autofill"
+                | "password_autofill"
+                | "fill_credential"
+        );
+        if is_secret_op {
+            let origin = origin_hint
+                .and_then(|u| NormalizedOrigin::parse(u).ok())
+                .map(|o| o.as_str().to_string())
+                .unwrap_or_else(|| "chrome-tab".to_string());
+            let guidance = format!(
+                "Refusing '{operation}' on Chrome extension tab '{}': Fabushi never exposes Vault secrets or performs password autofill in Chrome extensions. Please type your credentials directly in Chrome (or switch to Fabushi's built-in CEF browser with User Vault).",
+                self.session_id
+            );
+            let step_index = self.steps_used.load(Ordering::SeqCst);
+            self.emit_event(BrowserAutomationEvent::TakeoverRequested {
+                session_id: self.session_id.clone(),
+                reason: guidance.clone(),
+                paused_at_step: step_index,
+                takeover_reason: Some(TakeoverReason::Login {
+                    origin,
+                    signal: format!("chrome_no_password_autofill:{op_lower}"),
+                    vault_available: false,
+                }),
+            });
+            self.emit_event(BrowserAutomationEvent::StepFailed {
+                session_id: self.session_id.clone(),
+                step_index,
+                operation: operation.to_string(),
+                duration_ms: 0,
+                error: guidance.clone(),
+            });
+            return Err(BotBrowserError::PermissionDenied(guidance));
+        }
+        if op_lower == "browser_evaluate" || op_lower == "eval_js" {
+            let err_msg = format!(
+                "Refusing '{operation}' on Chrome extension tab '{}': arbitrary JavaScript evaluation is disabled on Chrome extension tabs; use safe atomic commands.",
+                self.session_id
+            );
+            let step_index = self.steps_used.load(Ordering::SeqCst);
+            self.emit_event(BrowserAutomationEvent::StepFailed {
+                session_id: self.session_id.clone(),
+                step_index,
+                operation: operation.to_string(),
+                duration_ms: 0,
+                error: err_msg.clone(),
+            });
+            return Err(BotBrowserError::Unsupported(err_msg));
+        }
+        Ok(())
+    }
+
+    /// Pause gate + Chrome secret boundary + BrowserPolicy URL confinement + step-budget check + `StepStarted` telemetry executed before each AI step.
     pub async fn prepare_step(
         &self,
         operation: &str,
         locator: Option<SemanticLocator>,
         url: Option<String>,
     ) -> Result<StepGateInfo, BotBrowserError> {
+        self.check_chrome_secret_boundary(operation, url.as_deref())?;
         if let Some(ref raw_url) = url {
             if let Err(refusal) = self.check_navigation_url(raw_url) {
                 let err_msg = refusal.to_string();
@@ -1581,17 +1665,40 @@ impl BrowserAutomationSession {
         self.pause_checkpoint_recorded
             .store(false, Ordering::SeqCst);
 
+        if self.is_chrome_extension_tab() {
+            let has_secret_step = app.parameters.iter().any(|p| p.is_secret)
+                || app.steps.iter().any(|step| match step {
+                    ScriptStep::Fill {
+                        locator,
+                        secret_vault_key,
+                        ..
+                    } => secret_vault_key.is_some() || locator.is_sensitive_hint(),
+                    _ => false,
+                });
+            if has_secret_step {
+                let origin_hint = app.target_domains.first().map(|d| format!("https://{d}"));
+                self.check_chrome_secret_boundary("submit_secret", origin_hint.as_deref())?;
+            }
+        }
+
         let backend = self.backend();
-        let default_resolver = self
-            .source
-            .read()
-            .orchestrator()
-            .map(|orch| CredentialVaultSecretResolver::new(Arc::clone(orch.vault())));
-        let resolver_ref: Option<&dyn VaultSecretResolver> = match vault_resolver {
-            Some(r) => Some(r),
-            None => default_resolver
-                .as_ref()
-                .map(|r| r as &dyn VaultSecretResolver),
+        let default_resolver = if self.is_chrome_extension_tab() {
+            None
+        } else {
+            self.source
+                .read()
+                .orchestrator()
+                .map(|orch| CredentialVaultSecretResolver::new(Arc::clone(orch.vault())))
+        };
+        let resolver_ref: Option<&dyn VaultSecretResolver> = if self.is_chrome_extension_tab() {
+            None
+        } else {
+            match vault_resolver {
+                Some(r) => Some(r),
+                None => default_resolver
+                    .as_ref()
+                    .map(|r| r as &dyn VaultSecretResolver),
+            }
         };
 
         // Synchronously transition and emit `AiControlling` before starting replay so fast
@@ -1971,12 +2078,31 @@ fn tail_chars_str(s: &str, max: usize) -> String {
     }
 }
 
+/// Unified tab entry returned when listing built-in CEF tabs alongside a requester's
+/// shared personal Chrome extension tabs (`chrome:<member_hash8>:<device_hash6>:<tab_id>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedBrowserTabEntry {
+    pub tab_id: String,
+    pub backend_kind: BrowserBackendKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub active: bool,
+    pub is_chrome_extension: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+}
+
 /// Shared registry mapping `session_id`s to active `BrowserAutomationSession`s.
 /// Supports registered in-app `Arc<dyn BrowserSessionBackend>` tabs (zero duplicate tab
-/// spawning) and lazy built-in CEF / CDP session creation via `BotBrowserOrchestrator`.
+/// spawning), lazy built-in CEF / CDP session creation via `BotBrowserOrchestrator`, and
+/// requester-isolated Chrome extension tabs routed through `ExtensionHub` + `ExtensionBridgeBackend`.
 pub struct BrowserSessionRegistry {
     sessions: SyncRwLock<HashMap<String, Arc<BrowserAutomationSession>>>,
     orchestrator: Arc<SyncRwLock<Option<Arc<BotBrowserOrchestrator>>>>,
+    extension_hub: SyncRwLock<Option<Arc<ExtensionHub>>>,
+    default_extension_member_id: SyncRwLock<Option<String>>,
     active_session_id: SyncRwLock<Option<String>>,
     default_config: SyncRwLock<BrowserSessionConfig>,
     origin_policy: SyncRwLock<OriginPolicyConfig>,
@@ -2003,6 +2129,8 @@ impl BrowserSessionRegistry {
         Self {
             sessions: SyncRwLock::new(HashMap::new()),
             orchestrator: Arc::new(SyncRwLock::new(None)),
+            extension_hub: SyncRwLock::new(None),
+            default_extension_member_id: SyncRwLock::new(None),
             active_session_id: SyncRwLock::new(None),
             default_config: SyncRwLock::new(config),
             origin_policy: SyncRwLock::new(OriginPolicyConfig::default()),
@@ -2011,6 +2139,28 @@ impl BrowserSessionRegistry {
             safety_policy: SyncRwLock::new(default_browser_safety_policy()),
             event_tx,
         }
+    }
+
+    pub fn set_extension_hub(&self, hub: Arc<ExtensionHub>) {
+        *self.extension_hub.write() = Some(hub);
+    }
+
+    pub fn clear_extension_hub(&self) {
+        *self.extension_hub.write() = None;
+    }
+
+    pub fn extension_hub(&self) -> Option<Arc<ExtensionHub>> {
+        self.extension_hub.read().clone()
+    }
+
+    pub fn set_default_extension_member_id(&self, member_id: Option<String>) {
+        *self.default_extension_member_id.write() = member_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    pub fn default_extension_member_id(&self) -> Option<String> {
+        self.default_extension_member_id.read().clone()
     }
 
     pub fn origin_policy(&self) -> OriginPolicyConfig {
@@ -2139,6 +2289,102 @@ impl BrowserSessionRegistry {
         ids
     }
 
+    /// Lists built-in CEF/registered tabs merged with eligible shared personal Chrome tabs
+    /// (`chrome:<member_hash8>:<device_hash6>:<tab_id>`), strictly enforcing `only_requester`.
+    ///
+    /// Security invariant:
+    /// - When `requesters` has >1 distinct user (multi-requester group chat) or is empty,
+    ///   `only_requester` returns `None` and ZERO Chrome extension tabs are included.
+    /// - Cached `chrome:` sessions in `self.sessions` are NEVER leaked outside `only_requester`.
+    pub fn list_merged_tabs_for_requesters(
+        &self,
+        requesters: &[String],
+    ) -> Vec<MergedBrowserTabEntry> {
+        let active_id = self.active_session_id();
+        let mut out: Vec<MergedBrowserTabEntry> = {
+            let guard = self.sessions.read();
+            let mut builtin: Vec<MergedBrowserTabEntry> = guard
+                .iter()
+                .filter(|(sid, sess)| !sid.starts_with("chrome:") && !sess.is_chrome_extension_tab())
+                .map(|(sid, sess)| MergedBrowserTabEntry {
+                    tab_id: sid.clone(),
+                    backend_kind: sess.backend().backend_kind(),
+                    url: None,
+                    title: None,
+                    active: active_id.as_deref() == Some(sid.as_str()),
+                    is_chrome_extension: false,
+                    device_id: None,
+                })
+                .collect();
+            builtin.sort_by(|a, b| a.tab_id.cmp(&b.tab_id));
+            builtin
+        };
+
+        if let (Some(member_id), Some(hub)) = (only_requester(requesters), self.extension_hub()) {
+            for ext_tab in hub.list_shared_tabs_for_member(member_id) {
+                out.push(MergedBrowserTabEntry {
+                    tab_id: ext_tab.namespaced_tab_id,
+                    backend_kind: BrowserBackendKind::ChromeExtension,
+                    url: Some(ext_tab.tab.url),
+                    title: Some(ext_tab.tab.title),
+                    active: ext_tab.tab.active,
+                    is_chrome_extension: true,
+                    device_id: Some(ext_tab.device_id),
+                });
+            }
+        }
+        out
+    }
+
+    /// Lists merged built-in and requester-eligible Chrome tab IDs.
+    pub fn list_session_ids_for_requesters(&self, requesters: &[String]) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .list_merged_tabs_for_requesters(requesters)
+            .into_iter()
+            .map(|entry| entry.tab_id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Resolves and binds a `chrome:<member_hash8>:<device_hash6>:<tab_id>` session routed
+    /// through [`ExtensionBridgeBackend`], enforcing `only_requester` isolation, origin policy,
+    /// and attaching an optional [`HostFactsCollector`] for authoritative `BrowserHostFacts`.
+    pub fn resolve_chrome_extension_session(
+        &self,
+        requesters: &[String],
+        namespaced_tab_id: &str,
+        host_facts: Option<Arc<HostFactsCollector>>,
+    ) -> Result<Arc<BrowserAutomationSession>, BotBrowserError> {
+        let clean_tab = namespaced_tab_id.trim();
+        if !is_chrome_tab_id(clean_tab) {
+            return Err(BotBrowserError::InvalidOrigin(format!(
+                "Invalid Chrome extension tab identifier '{clean_tab}' (expected chrome:<member_hash8>:<device_hash6>:<tab_id>)"
+            )));
+        }
+        let member_id = only_requester(requesters).ok_or_else(|| {
+            BotBrowserError::PermissionDenied(
+                "Personal Chrome extension tabs are hidden and inaccessible in multi-requester group chats or unauthenticated contexts."
+                    .to_string(),
+            )
+        })?;
+        let hub = self.extension_hub().ok_or_else(|| {
+            BotBrowserError::Cdp(
+                "Fabushi Chrome extension bridge is not attached to BrowserSessionRegistry."
+                    .to_string(),
+            )
+        })?;
+        let mut backend = ExtensionBridgeBackend::from_namespaced_tab(hub, member_id, clean_tab)?;
+        if self.is_origin_policy_explicit() {
+            backend = backend.with_origin_policy(self.origin_policy());
+        }
+        if let Some(collector) = host_facts {
+            backend = backend.with_host_facts(collector);
+        }
+        let backend_arc: Arc<dyn BrowserSessionBackend> = Arc::new(backend);
+        Ok(self.register_backend(clean_tab.to_string(), backend_arc))
+    }
+
     pub fn get_session(&self, session_id: &str) -> Option<Arc<BrowserAutomationSession>> {
         self.sessions.read().get(session_id).cloned()
     }
@@ -2193,7 +2439,8 @@ impl BrowserSessionRegistry {
 
     /// Resolves an existing session (by explicit `session_id`, `ctx_session_id`, or active
     /// default tab fallback when `explicit_session_id` was omitted) or lazily creates one
-    /// via `BotBrowserOrchestrator::ensure_session_backend` or `cdp_url` without duplicating tabs.
+    /// via `ExtensionHub` (for `chrome:` tabs), `BotBrowserOrchestrator::ensure_session_backend`,
+    /// or `cdp_url` without duplicating tabs.
     pub async fn resolve_session(
         &self,
         explicit_session_id: Option<&str>,
@@ -2206,6 +2453,18 @@ impl BrowserSessionRegistry {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(ctx_session_id);
+
+        if target_id.starts_with("chrome:") {
+            if let Some(existing) = self.get_session(target_id) {
+                return Ok(existing);
+            }
+            if let Some(member_id) = self.default_extension_member_id() {
+                return self.resolve_chrome_extension_session(&[member_id], target_id, None);
+            }
+            return Err(BotBrowserError::PermissionDenied(format!(
+                "Chrome extension tab '{target_id}' requires an authorized single-requester ExtensionHub session."
+            )));
+        }
 
         if let Some(existing) = self.get_session(target_id) {
             return Ok(existing);

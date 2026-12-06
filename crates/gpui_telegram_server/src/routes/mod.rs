@@ -17,6 +17,8 @@ pub mod creations;
 pub mod creator_bot;
 pub mod devices;
 pub mod e2ee;
+pub mod extension_bridge;
+pub mod extension_sign_in;
 pub mod fabushi_harness;
 pub mod hermes;
 pub mod hermes_opencode;

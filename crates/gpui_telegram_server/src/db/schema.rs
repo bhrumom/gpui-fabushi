@@ -736,6 +736,45 @@ CREATE INDEX IF NOT EXISTS idx_user_vault_device_sync_user_status
     ON user_vault_device_sync_requests(user_id, status, expires_at);
 "#;
 
+pub const MIGRATION_V53_EXTENSION_SIGN_IN: &str = r#"
+CREATE TABLE IF NOT EXISTS extension_sign_in_requests (
+    id TEXT PRIMARY KEY,
+    user_id INTEGER REFERENCES users(user_id) ON DELETE CASCADE,
+    email_hash TEXT NOT NULL,
+    extension_id TEXT NOT NULL,
+    client_challenge TEXT NOT NULL,
+    platform TEXT,
+    poll_token_hash TEXT NOT NULL UNIQUE,
+    verification_number INTEGER NOT NULL,
+    choices_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    exchange_code_hash TEXT UNIQUE,
+    code_collected INTEGER NOT NULL DEFAULT 0,
+    code_consumed INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    approved_at_ms INTEGER,
+    code_expires_at_ms INTEGER,
+    decided_at_ms INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_ext_signin_user_status
+    ON extension_sign_in_requests(user_id, status, expires_at_ms);
+CREATE INDEX IF NOT EXISTS idx_ext_signin_user_created
+    ON extension_sign_in_requests(user_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_ext_signin_poll_hash
+    ON extension_sign_in_requests(poll_token_hash);
+CREATE INDEX IF NOT EXISTS idx_ext_signin_code_hash
+    ON extension_sign_in_requests(exchange_code_hash) WHERE exchange_code_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_ext_signin_expires
+    ON extension_sign_in_requests(expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS extension_sign_in_snoozes (
+    user_id INTEGER PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+    snoozed_until_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+"#;
+
 pub const ALL_MIGRATIONS: &[&str] = &[
     CREATE_USERS_TABLE,
     CREATE_SESSIONS_TABLE,

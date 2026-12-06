@@ -3,6 +3,10 @@ pub mod cdp;
 pub mod design_mode;
 pub mod e2ee_sync;
 pub mod engine;
+pub mod extension_backend;
+pub mod extension_hub;
+pub mod extension_loopback;
+pub mod extension_protocol;
 pub mod host_facts;
 pub mod observer;
 pub mod orchestrator;
@@ -63,6 +67,32 @@ pub use session_import::{
 };
 pub use sidecar::ProfileNamespace;
 pub use totp::{generate_totp_at, generate_totp_now, generate_totp_with_defaults_at};
+pub use extension_backend::ExtensionBridgeBackend;
+pub use extension_hub::{
+    ExtCommandOutcome, ExtPolicyState, ExtensionHub, ExtensionHubConfig, ExtensionHubEvent,
+    ExtensionMemberStatus, ExtensionSessionRegistration, ExtensionSessionSummary, NamespacedExtTab,
+    PendingExtApproval, only_requester,
+};
+pub use extension_loopback::{
+    ExtensionBridgeDiscovery, ExtensionLoopbackConfig, ExtensionLoopbackServer,
+    NativeMessagingManifest, build_native_messaging_manifest,
+    default_extension_bridge_discovery_path, handle_native_messaging_request,
+    read_extension_bridge_discovery, remove_extension_bridge_discovery,
+    write_extension_bridge_discovery,
+};
+pub use extension_protocol::{
+    EXTENSION_CLIENT_KIND, EXTENSION_DEFAULT_COMMAND_TIMEOUT_MS, EXTENSION_DEFAULT_HEARTBEAT_MS,
+    EXTENSION_DEFAULT_POLICY, EXTENSION_DEFAULT_PRESENCE_TTL_MS, EXTENSION_HOST_CAPABILITIES,
+    EXTENSION_LOOPBACK_WS_PATH, EXTENSION_MAX_PRESENCE_TABS, EXTENSION_MAX_PRESENCE_URL_BYTES,
+    EXTENSION_MAX_WIRE_FRAME_BYTES, EXTENSION_NATIVE_HOST_NAME, EXTENSION_PROTOCOL_NAME,
+    EXTENSION_PROTOCOL_VERSION, EXTENSION_SERVER_WS_PATH, ExtApprovalDecision, ExtApprovalKind,
+    ExtAuthProof, ExtBrowserCommand, ExtDialogBlocked, ExtDownloadFact, ExtInjectionFact,
+    ExtResultFacts, ExtTabInfo, ExtTarget, ExtUserDenied, ExtWireFrame, NavDirection,
+    NamespacedTabId, OriginValidationPolicy, ValidatedWsOrigin, compute_approval_args_hash,
+    compute_extension_hmac_hex, device_hash6, generate_random_hex_bytes, is_chrome_tab_id,
+    is_valid_extension_id, member_hash8, sanitize_presence_url, validate_extension_ws_origin,
+    validate_ws_request_no_query_tokens, verify_extension_hmac_hex,
+};
 pub use types::*;
 pub use vault::{
     CredentialVault, FileMasterKeyStore, MasterKeyStore, MemoryMasterKeyStore,

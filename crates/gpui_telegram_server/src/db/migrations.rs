@@ -96,6 +96,7 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             crate::db::billing_store::MIGRATION_V51_AI_BILLING_SUBSCRIPTIONS,
         ),
         (52, MIGRATION_V52_HOT_TABLE_INDEXES),
+        (53, crate::db::schema::MIGRATION_V53_EXTENSION_SIGN_IN),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

@@ -198,6 +198,8 @@ pub struct ShellBotBrowserState {
     pub active_takeover_reasons: HashMap<String, bot_browser::TakeoverReason>,
     /// Generation guard for the `OriginAllowAlwaysCallback` persistence channel listener.
     pub allow_always_listener_generation: u64,
+    /// Local Chrome Extension loopback bridge, hub, and Number-Matching sign-in linkage.
+    pub extension_bridge: super::shell_extension_bridge::ShellExtensionBridgeState,
 }
 
 impl Default for ShellBotBrowserState {
@@ -261,6 +263,8 @@ impl ShellBotBrowserState {
             pending_domain_approvals: HashMap::new(),
             active_takeover_reasons: HashMap::new(),
             allow_always_listener_generation: 0,
+            extension_bridge:
+                super::shell_extension_bridge::ShellExtensionBridgeState::new(),
         }
     }
 
@@ -328,6 +332,7 @@ impl ShellBotBrowserState {
         self.active_takeover_reasons.clear();
         self.allow_always_listener_generation =
             self.allow_always_listener_generation.wrapping_add(1);
+        self.extension_bridge.reset_on_logout(None);
     }
 
     /// Returns the deterministic local message ID for `card_id` in `chat_id`, allocating one if new.
@@ -1576,6 +1581,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.attach_local_fabushi_host(Arc::clone(&host));
+        self.ensure_extension_bridge_started(cx);
         self.register_browser_origin_allow_always_persistence_hook(&host, cx);
         self.spawn_watch_runtime_listener(host, cx);
         self.sync_local_fabushi_to_browser_workspace(cx);
@@ -1638,6 +1644,7 @@ impl AppShell {
             });
         }
         self.sync_browser_subagent_preferences_to_active_host();
+        self.sync_desktop_origin_policy_to_extension();
         self.sync_browser_settings_view(cx);
         Ok(normalized)
     }
@@ -10585,6 +10592,7 @@ impl AppShell {
             status_notice: self.bot_browser.browser_settings_notice.clone(),
             busy_label: self.bot_browser.browser_settings_busy.clone(),
             available_models,
+            extension: self.build_desktop_extension_snapshot(),
         };
         self.settings_router.update(cx, |router, rcx| {
             router.sync_browser_snapshot(snap, rcx);
@@ -10593,6 +10601,8 @@ impl AppShell {
 
     /// Refreshes disk install status, local external browser discovery, and live cookie counts off-thread.
     pub fn refresh_browser_settings_async(&mut self, cx: &mut Context<Self>) {
+        self.ensure_extension_bridge_started(cx);
+        self.refresh_extension_sign_in_requests_async(cx);
         let host = self.ensure_cef_host();
         let status = host.refresh_installed_status();
         self.sync_browser_settings_view(cx);
@@ -10707,6 +10717,7 @@ impl AppShell {
                 ));
                 host.set_share_sign_ins(next.share_signins_with_remote);
                 self.sync_browser_subagent_preferences_to_active_host();
+                self.sync_desktop_origin_policy_to_extension();
                 self.sync_browser_settings_view(cx);
             }
             SettingsBrowserEvent::DownloadOrStartEngine => {
@@ -11082,6 +11093,15 @@ impl AppShell {
                 self.bot_browser.browser_settings_notice = Some((false, msg.clone()));
                 self.show_non_chat_toast(msg, 2400, cx);
                 self.sync_browser_settings_view(cx);
+            }
+            SettingsBrowserEvent::RotateExtensionBridgeSecret
+            | SettingsBrowserEvent::EmergencyStopExtension
+            | SettingsBrowserEvent::ResolveExtensionApproval { .. }
+            | SettingsBrowserEvent::AnswerExtensionSignIn { .. }
+            | SettingsBrowserEvent::DenyExtensionSignIn { .. }
+            | SettingsBrowserEvent::ClearExtensionSignInSnooze
+            | SettingsBrowserEvent::CopyExtensionNativeManifest => {
+                let _ = self.handle_extension_settings_event(ev, cx);
             }
         }
     }

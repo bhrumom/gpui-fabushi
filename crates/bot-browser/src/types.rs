@@ -1033,6 +1033,7 @@ pub enum BrowserBackendKind {
     CefEngine,
     WkWebView,
     ChromeCdp,
+    ChromeExtension,
     MockCdp,
 }
 

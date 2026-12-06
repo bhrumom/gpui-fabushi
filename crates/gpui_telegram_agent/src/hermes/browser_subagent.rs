@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bot_browser::{
     BrowserControlMode, BrowserHostFacts, HostFactsCollector, NormalizedOrigin, SessionSandbox,
+    TakeoverReason, is_chrome_tab_id, only_requester, wrap_untrusted_browser_payload,
 };
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use super::browser_session::BrowserSessionRegistry;
+use super::browser_session::{BrowserSessionRegistry, MergedBrowserTabEntry};
 use super::context::build_browser_subagent_tier1_prompt;
 use super::security::SecurityEngine;
 use super::toolsets::{HermesToolArtifact, LockedToolPolicy};
@@ -60,6 +61,13 @@ pub struct BrowserSubagentRequest {
     /// Optional initial URL (always enforced by host origin policy and SSRF checks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_url: Option<String>,
+    /// Optional target tab ID (`chrome:<member_hash8>:<device_hash6>:<tab_id>` or built-in CEF tab).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_tab_id: Option<String>,
+    /// Participating requester member IDs for `only_requester` isolation in group chats.
+    /// Empty defaults to `[parent_ctx.user_id]` when available.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requesters: Vec<String>,
     /// Host-authorized upload filenames (or source paths) to project into `uploads/`.
     #[serde(default)]
     pub staged_uploads: Vec<String>,
@@ -72,6 +80,28 @@ pub struct BrowserSubagentRequest {
     /// If true, closes the session and cleans up its temporary sandbox immediately after the turn.
     #[serde(default)]
     pub close_after_turn: bool,
+}
+
+/// Resolves the effective requester list for `only_requester` Chrome tab isolation.
+pub fn effective_requesters(
+    req: &BrowserSubagentRequest,
+    parent_ctx: &BrowserSubagentCallContext,
+) -> Vec<String> {
+    if !req.requesters.is_empty() {
+        return req.requesters.clone();
+    }
+    parent_ctx
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| vec![s.to_string()])
+        .unwrap_or_default()
+}
+
+/// Dynamically wraps untrusted Chrome webpage prose with a fresh random nonce fence.
+pub fn fence_chrome_extension_webpage_text(text: &str) -> String {
+    wrap_untrusted_browser_payload("chrome_extension_webpage", text)
 }
 
 /// Dual-channel response returned by a browser subagent transport:
@@ -487,6 +517,118 @@ impl BrowserSubagentManager {
         Ok(managed)
     }
 
+    /// Lists built-in CEF tabs merged with the requester's shared personal Chrome tabs,
+    /// enforcing `only_requester` isolation (multi-requester group chats never see Chrome tabs).
+    pub fn list_visible_tabs_for_requesters(
+        &self,
+        registry: &BrowserSessionRegistry,
+        requesters: &[String],
+    ) -> Vec<MergedBrowserTabEntry> {
+        registry.list_merged_tabs_for_requesters(requesters)
+    }
+
+    /// Resolves or creates a [`ManagedBrowserSubagentSession`] with dual-engine routing:
+    /// - When targeting a `chrome:<member_hash8>:<device_hash6>:<tab_id>` tab (or resuming one),
+    ///   strictly enforces `only_requester` isolation, binds [`bot_browser::ExtensionBridgeBackend`]
+    ///   with this session's authoritative [`HostFactsCollector`], and keeps `owns_browser_tab = false`
+    ///   so closing the subagent never closes the user's personal Chrome tab.
+    /// - Otherwise falls back cleanly to built-in CEF / registered session allocation.
+    pub fn get_or_create_session_for_request(
+        &self,
+        req: &BrowserSubagentRequest,
+        requesters: &[String],
+        registry: Option<&BrowserSessionRegistry>,
+    ) -> Result<Arc<ManagedBrowserSubagentSession>, String> {
+        let cleaned_sub_id = req
+            .subagent_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let requested_target_tab = req
+            .target_tab_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(existing_id) = cleaned_sub_id {
+            if let Some(existing) = self.get_session(existing_id) {
+                if existing.browser_session_id.starts_with("chrome:") {
+                    let reg = registry.ok_or_else(|| {
+                        "BrowserSessionRegistry required to resume Chrome extension subagent session"
+                            .to_string()
+                    })?;
+                    reg.resolve_chrome_extension_session(
+                        requesters,
+                        &existing.browser_session_id,
+                        Some(Arc::clone(&existing.host_facts)),
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                existing.touch();
+                return Ok(existing);
+            }
+        }
+
+        let Some(target_tab) = requested_target_tab else {
+            return self.get_or_create_session(cleaned_sub_id, registry);
+        };
+
+        if !target_tab.starts_with("chrome:") {
+            return self.get_or_create_session(cleaned_sub_id, registry);
+        }
+
+        if !is_chrome_tab_id(target_tab) {
+            return Err(format!(
+                "Invalid Chrome extension tab ID '{target_tab}' (expected chrome:<member_hash8>:<device_hash6>:<tab_id>)"
+            ));
+        }
+        if only_requester(requesters).is_none() {
+            return Err(
+                "Personal Chrome extension tabs are hidden and inaccessible in multi-requester group chats."
+                    .to_string(),
+            );
+        }
+        let reg = registry.ok_or_else(|| {
+            "BrowserSessionRegistry is not attached for Chrome extension routing".to_string()
+        })?;
+
+        let subagent_session_id = cleaned_sub_id
+            .filter(|id| id.starts_with("bsub_"))
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("bsub_{}", Uuid::new_v4().simple()));
+        let sandbox = Arc::new(
+            SessionSandbox::new(&self.sandbox_base_dir, &subagent_session_id)
+                .map_err(|e| format!("Failed creating browser subagent sandbox: {e}"))?,
+        );
+        let host_facts = Arc::new(HostFactsCollector::new(&subagent_session_id, target_tab));
+
+        reg.resolve_chrome_extension_session(
+            requesters,
+            target_tab,
+            Some(Arc::clone(&host_facts)),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let managed = Arc::new(ManagedBrowserSubagentSession {
+            subagent_session_id: subagent_session_id.clone(),
+            browser_session_id: target_tab.to_string(),
+            owns_browser_tab: false,
+            sandbox,
+            host_facts,
+            session_allowed_origins: Arc::new(RwLock::new(HashSet::new())),
+            turn_lock: Arc::new(tokio::sync::Mutex::new(())),
+            last_active_at: SyncMutex::new(Instant::now()),
+            pinned_count: AtomicUsize::new(0),
+        });
+
+        let mut guard = self.sessions.write();
+        if let Some(race_existing) = guard.get(&subagent_session_id) {
+            return Ok(Arc::clone(race_existing));
+        }
+        guard.insert(subagent_session_id, Arc::clone(&managed));
+        Ok(managed)
+    }
+
     /// Host-side helper to stage raw bytes into a session's `uploads/` directory.
     pub fn stage_upload_bytes(
         &self,
@@ -776,9 +918,11 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
         // Opportunistically reap expired idle sessions before creating or resuming.
         let _ = self.manager.reap_idle_sessions(Some(&registry));
 
+        let requesters = effective_requesters(&req, &parent_ctx);
         let managed = self
             .manager
-            .get_or_create_session(req.subagent_session_id.as_deref(), Some(&registry))?;
+            .get_or_create_session_for_request(&req, &requesters, Some(&registry))?;
+        let is_chrome_tab = managed.browser_session_id.starts_with("chrome:");
         let _activity_guard = SubagentActivityGuard::acquire(Arc::clone(&managed));
         // Serialize concurrent calls targeting the same `subagent_session_id` while remaining
         // responsive to parent turn cancellation.
@@ -896,6 +1040,33 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
             let trimmed = start_url.trim();
             if !trimmed.is_empty() {
                 prompt_lines.push(format!("Starting URL: {trimmed}"));
+            }
+        }
+        if is_chrome_tab {
+            prompt_lines.push(
+                "Bound to user's shared Chrome extension tab: password/secret autofill and Vault secret submission are strictly disabled. If sign-in is required, pause and instruct the user to enter credentials directly in Chrome."
+                    .to_string(),
+            );
+        } else {
+            let chrome_tabs: Vec<String> = self
+                .manager
+                .list_visible_tabs_for_requesters(&registry, &requesters)
+                .into_iter()
+                .filter(|t| t.is_chrome_extension)
+                .take(12)
+                .map(|t| {
+                    format!(
+                        "{} ({})",
+                        t.tab_id,
+                        t.url.as_deref().unwrap_or("about:blank")
+                    )
+                })
+                .collect();
+            if !chrome_tabs.is_empty() {
+                prompt_lines.push(format!(
+                    "Requester's shared Chrome tabs available (single-requester only): {}",
+                    chrome_tabs.join(", ")
+                ));
             }
         }
         if !staged_upload_names.is_empty() {
@@ -1178,9 +1349,14 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
         }
 
         uploads_cleanup_guard.cleanup_now();
-        managed
-            .host_facts
-            .sync_downloads(managed.sandbox.downloads());
+        let sandbox_downloads = managed.sandbox.downloads();
+        if is_chrome_tab {
+            for dl in sandbox_downloads {
+                managed.host_facts.record_download(dl);
+            }
+        } else {
+            managed.host_facts.sync_downloads(sandbox_downloads);
+        }
 
         let host_facts = managed.host_facts.snapshot();
 
@@ -1221,6 +1397,15 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
 
         let (summary_text, iterations_used, err_opt) = exec_outcome?;
 
+        let has_user_takeover = host_facts.takeovers_triggered.iter().any(|r| {
+            matches!(
+                r,
+                TakeoverReason::Login { .. }
+                    | TakeoverReason::Payment { .. }
+                    | TakeoverReason::Captcha { .. }
+                    | TakeoverReason::SensitiveAction { .. }
+            )
+        });
         let status = if err_opt.is_some() {
             BrowserSubagentStatus::Failed
         } else if iterations_used >= max_iters && summary_text.contains("step ceiling") {
@@ -1229,14 +1414,21 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
             || (!host_facts.blocked_origins.is_empty() && host_facts.visited_origins.is_empty())
         {
             BrowserSubagentStatus::Blocked
+        } else if has_user_takeover {
+            BrowserSubagentStatus::NeedsUserInput
         } else {
             BrowserSubagentStatus::Completed
         };
 
-        let untrusted_summary = match err_opt {
+        let raw_summary = match err_opt {
             Some(err) if summary_text.trim().is_empty() => format!("Browser subagent error: {err}"),
             Some(err) => format!("{summary_text}\n[error: {err}]"),
             None => summary_text,
+        };
+        let untrusted_summary = if is_chrome_tab && !raw_summary.trim().is_empty() {
+            fence_chrome_extension_webpage_text(&raw_summary)
+        } else {
+            raw_summary
         };
 
         let subagent_session_id = managed.subagent_session_id.clone();

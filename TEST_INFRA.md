@@ -2866,3 +2866,29 @@ Added full offline automated verification suites covering the four-layer Browser
   - `gpui_telegram_agent::ChunkedOutputRing` O(1) ring buffer (10,000 × 256B = 2.56 MiB / 64 KiB cap): **`2 ms`** (`< 250 ms`).
   - `gpui_telegram_community` 200-post batched SQLite hydration + zero-alloc FNV-1a/SplitMix64 recommender (`get_feed_conn`: `196.30 ms -> 22.98 ms` = **8.5x faster**; `search_posts_sql`: **`10.92 ms`**; both `< 50 ms`).
 - **Guardrails & Hygiene**: `check_opencode_guardrails.py` (`6/6 PASS`, `--self-test 7/7 PASS`), `check_fabushi_harness_guardrails.py` (`7/7 PASS strict`, `--self-test 8/8 PASS`), `verify_ledger_closure.py --ci-without-upstream --skip-cargo` (Gates 1–5 & 6.1–6.6 100% PASS, 0 code/entrypoint/PNG violations in Gate 6.7), `clean_build_garbage.py` PASS.
+
+
+---
+
+## 16. Chrome MV3 Extension v1.0.0, Dual-Channel Bridge & Marketplace Bundle Verification (Append-Only)
+
+Verified on **2026-12-06** across `PRD/2026-12-06-fabushi-browser-extension-and-desktop-linkage.md` with serialized `flock /tmp/fabushi-cargo.lock` builds and `python3 scripts/clean_build_garbage.py` run after every Cargo invocation (**169 / 169 Rust tests PASS, 0 failed**):
+
+- **`crates/bot-browser` (`cargo test -p bot-browser --offline -- --test-threads=2`, 140 / 140 PASS)**:
+  - `extension_protocol.rs` (700L), `extension_hub.rs` (797L), `extension_backend.rs` (675L), `extension_loopback.rs` (603L), `tests/extension_bridge_tests.rs` (592L).
+  - Suites: `lib` (`26`), `backend_cdp_tests` (`12`), `browser_subagent_sandbox_tests` (`23`), `e2ee_sync_tests` (`9`), `extension_bridge_tests` (`7`), `orchestrator_tests` (`10`), `script_app_tests` (`20`), `session_import_tests` (`7`), `sidecar_cdp_tests` (`20`), `vault_tests` (`6`).
+  - Covers `fabushi-client-browser-v1` (13 `ExtWireFrame` tags, 12 safe atomic `ExtBrowserCommand` ops, zero `eval_js`/`cookies`), `HMAC-SHA256(secret, "{nonce}:{extension_id}:{device_id}")`, zero query-string tokens, `Origin` check, `0600` `~/.fabushi/extension_bridge.json`, Native Messaging `com.fabushi.extension_host`, `only_requester` group isolation, 5+1 approvals rejecting `always` on sensitive kinds, policy preservation (`ask_on_new_site | ask_every_time | allow_read_only | disabled | deny_unknown`), and emergency-stop fail-close on reconnect.
+- **`crates/fabushi_harness` Marketplace (`cargo test -p fabushi_harness --lib marketplace --offline -- --test-threads=2`, 5 / 5 PASS)**:
+  - `marketplace.rs` (672L): `schema_version` fail-closed validation, `catalog_etag`, `pinned_skills`, backwards compatibility with embedded `fabushi_marketplace_catalog.json`, and preview-only `fabushi://plugins/<slug>` / legacy `openbot://plugins/<slug>` deep-link sanitization.
+- **`crates/gpui_telegram_agent` (`cargo test -p gpui_telegram_agent --test extension_subagent_tests --offline -- --test-threads=2`, 3 / 3 PASS)**:
+  - `extension_subagent_tests.rs` (665L): dual-engine routing (`cef` vs `chrome:<member_hash8>:<device_hash6>:<tab_id>`), strict `only_requester` group-chat isolation, `ExtResultFacts -> BrowserHostFacts` propagation + dynamic nonce fencing, and zero-password-autofill / zero-Vault-exposure boundary on Chrome tabs.
+- **`crates/gpui_telegram_server` (`cargo test -p gpui_telegram_server --test extension_sign_in_and_bridge_tests --test db_pts_messaging_tests --offline -- --test-threads=2`, 16 / 16 PASS)**:
+  - `extension_sign_in.rs` (799L), `extension_bridge.rs` (661L), `MIGRATION_V53_EXTENSION_SIGN_IN`, `extension_sign_in_and_bridge_tests.rs` (657L, `8/8` PASS) + `db_pts_messaging_tests` (`8/8` PASS).
+  - Covers PKCE S256 + 3-choice Number-Matching Sign-In (`/api/v1/fabushi/extension-sign-in/*`), anti-enumeration hidden requests (`user_id = NULL`), single-wrong-answer `blocked`, 4-tier rate limits (`429` + `Retry-After`), SHA-256 `poll_token`/`code` hashing, and zero-query-token Bearer WS relay (`/api/v1/fabushi/browser/bridge`, `<= 2 MiB`).
+- **`crates/gpui_telegram_desktop` (`cargo check -p gpui_telegram_desktop --tests --offline` PASS; `cargo test -p gpui_telegram_desktop --lib --offline -- shell_extension_bridge settings_browser --test-threads=2`, 5 / 5 PASS)**:
+  - `shell_extension_bridge.rs` (778L, `2/2` PASS) + `settings_browser.rs` (`3/3` PASS): `FabushiLocalHarness`-anchored loopback bridge, `ApprovalLedger` atomic single-use cross-end `approval-sync-v1`, `Rotate Bridge Secret`, `Emergency Stop Extension`, and inline 3-choice Number-Matching Sign-In card under pure `Fabushi` branding.
+- **Guardrails & Cross-Plane Audit**:
+  - `python3 scripts/check_opencode_guardrails.py`: **6/6 PASS** (R1–R6, 3,178 files, 9 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7/7 PASS** (H1–H7 strict, 129 files, max 799L).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–5 & 6.1–6.6 PASS** (3,441 targets, 194 `inherited/` paths, 1,897 symbols, 0 CAP-01..05 source violations in Gate 6.7).
+  - Cross-repo `WIRE_PARITY_OK` verified 1:1 with `fabushi-Extension` v1.0.0 (`18/18` TS/Node tests, WASM smoke PASS, `fabushi-browser-extension-v1.0.0.zip` SHA-256 `fee5bc56d4504c8073a423dbb7b930e807016e2052b424deb2f43d30e89b1cda`).

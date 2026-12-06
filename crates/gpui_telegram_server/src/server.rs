@@ -305,6 +305,8 @@ pub struct AppState {
     pub wellknown_registry: Arc<fabushi_harness::gateway::WellKnownRegistry>,
     pub integrations_runtime: Arc<crate::routes::integrations_api::IntegrationsRuntime>,
     pub opencode_runtime: Arc<crate::routes::hermes_opencode::OpenCodeHttpRuntime>,
+    pub extension_hub: Arc<bot_browser::ExtensionHub>,
+    pub extension_sign_in_limiter: Arc<crate::routes::extension_sign_in::ExtensionSignInLimiter>,
 }
 
 impl Default for AppState {
@@ -1154,6 +1156,10 @@ impl AppState {
             wellknown_registry,
             integrations_runtime,
             opencode_runtime,
+            extension_hub: Arc::new(bot_browser::ExtensionHub::new()),
+            extension_sign_in_limiter: Arc::new(
+                crate::routes::extension_sign_in::ExtensionSignInLimiter::new(),
+            ),
         })
     }
 
@@ -1233,6 +1239,10 @@ fn init_kdf_fake_salt_secret(db: &crate::db::ServerDatabase) -> [u8; 32] {
 /// Per-request correlation identifier (`x-request-id`) injected by the HTTP middleware.
 #[derive(Debug, Clone)]
 pub struct RequestId(pub String);
+
+/// Resolved client IP injected by the HTTP middleware according to trusted proxy rules.
+#[derive(Debug, Clone)]
+pub struct ClientIp(pub String);
 
 /// Zero-cost AuthBearer extractor for authenticated routes
 #[derive(Debug, Clone)]
@@ -1477,6 +1487,8 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
     let main_router: Router = Router::new()
         .merge(routes::community::router())
         .merge(routes::fabushi_harness_router())
+        .merge(routes::extension_sign_in::router())
+        .merge(routes::extension_bridge::router())
         .merge(routes::im_parity::router())
         .merge(routes::link_preview::router())
         .merge(routes::billing::router())
@@ -3025,6 +3037,8 @@ async fn http_metrics_and_rate_limit_middleware(
 
     let req_id = resolve_or_generate_request_id(req.headers());
     req.extensions_mut().insert(RequestId(req_id.clone()));
+    let client_ip = extract_client_ip(&req);
+    req.extensions_mut().insert(ClientIp(client_ip.clone()));
 
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -3033,7 +3047,6 @@ async fn http_metrics_and_rate_limit_middleware(
         "/health" | "/ready" | "/xrpc/_health" | "/_health" | "/tls-check"
     );
     if !rate_limit_exempt && state.rate_limiter.is_enabled() {
-        let client_ip = extract_client_ip(&req);
         let decision = state.rate_limiter.check(&client_ip);
         if !decision.allowed {
             state

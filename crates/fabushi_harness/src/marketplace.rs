@@ -160,6 +160,13 @@ pub struct FabushiPluginEnvPair {
     pub value: String,
 }
 
+pub const MAX_SUPPORTED_CATALOG_SCHEMA_VERSION: u32 = 2;
+pub const MAX_PLUGIN_DEEP_LINK_SLUG_LEN: usize = 64;
+
+fn default_catalog_schema_version() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FabushiPluginCatalogItem {
@@ -175,6 +182,12 @@ pub struct FabushiPluginCatalogItem {
     pub category: String,
     pub creator_name: String,
     pub version: String,
+    #[serde(default = "default_catalog_schema_version")]
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_skills: Vec<String>,
     pub brand_hex: String,
     #[serde(default)]
     pub website_url: Option<String>,
@@ -262,7 +275,10 @@ pub struct FabushiSkillCatalogItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FabushiCatalog {
+    #[serde(default = "default_catalog_schema_version")]
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_etag: Option<String>,
     pub source_repo: String,
     pub connectors: Vec<FabushiConnectorCatalogItem>,
     pub plugins: Vec<FabushiPluginCatalogItem>,
@@ -270,11 +286,97 @@ pub struct FabushiCatalog {
     pub skills: Vec<FabushiSkillCatalogItem>,
 }
 
+/// Validates that a catalog or plugin bundle schema version is supported by this build.
+///
+/// Fails closed when `catalog_version == 0`, `max_supported == 0`, or
+/// `catalog_version > max_supported` so clients never silently misinterpret newer schemas.
+pub fn validate_catalog_schema_version(
+    catalog_version: u32,
+    max_supported: u32,
+) -> Result<(), String> {
+    if max_supported == 0 {
+        return Err("Invalid max_supported catalog schema version (must be >= 1)".to_string());
+    }
+    if catalog_version == 0 {
+        return Err("Unsupported catalog schema_version 0 (must be >= 1)".to_string());
+    }
+    if catalog_version > max_supported {
+        return Err(format!(
+            "Unsupported catalog schema_version {catalog_version}: maximum supported version is {max_supported}; please upgrade Fabushi"
+        ));
+    }
+    Ok(())
+}
+
+/// Parses and validates a marketplace catalog JSON payload against `max_supported`,
+/// failing closed on unknown schema versions in either the root catalog or any plugin bundle.
+pub fn parse_and_validate_catalog_json(
+    raw_json: &str,
+    max_supported: u32,
+) -> Result<FabushiCatalog, String> {
+    let catalog: FabushiCatalog = serde_json::from_str(raw_json)
+        .map_err(|err| format!("Invalid marketplace catalog JSON: {err}"))?;
+    validate_catalog_schema_version(catalog.schema_version, max_supported)?;
+    for plugin in &catalog.plugins {
+        validate_catalog_schema_version(plugin.schema_version, max_supported).map_err(|err| {
+            format!("Plugin '{}' failed schema validation: {err}", plugin.slug)
+        })?;
+    }
+    Ok(catalog)
+}
+
+/// Parses a plugin preview deep link (`fabushi://plugins/<slug>` or read-only legacy
+/// `openbot://plugins/<slug>`) and returns the strictly sanitized slug.
+///
+/// Security invariants:
+/// - Preview-only identifier extraction: NEVER triggers installation or side effects.
+/// - Strict slug allowlist: `[a-z0-9-]`, length `1..=64`, no leading/trailing hyphen,
+///   no extra path segments, query parameters, fragments, or percent-encoding.
+pub fn parse_plugin_deep_link(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("fabushi") && !scheme.eq_ignore_ascii_case("openbot") {
+        return None;
+    }
+    let (host, tail) = rest.split_once('/')?;
+    if !host.eq_ignore_ascii_case("plugins") {
+        return None;
+    }
+    let slug = tail.strip_suffix('/').unwrap_or(tail);
+    if slug.is_empty()
+        || slug.len() > MAX_PLUGIN_DEEP_LINK_SLUG_LEN
+        || slug.starts_with('-')
+        || slug.ends_with('-')
+    {
+        return None;
+    }
+    if !slug
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return None;
+    }
+    Some(slug.to_string())
+}
+
+/// Resolves a preview-only plugin catalog item from a `fabushi://plugins/<slug>` (or read-only
+/// legacy `openbot://plugins/<slug>`) deep link without performing any installation.
+pub fn preview_plugin_from_deep_link(raw: &str) -> Option<&'static FabushiPluginCatalogItem> {
+    let slug = parse_plugin_deep_link(raw)?;
+    fabushi_marketplace_catalog()
+        .plugins
+        .iter()
+        .find(|p| p.slug == slug)
+}
+
 /// Returns the cached, statically embedded Fabushi Marketplace catalog.
 pub fn fabushi_marketplace_catalog() -> &'static FabushiCatalog {
     FABUSHI_CATALOG.get_or_init(|| {
-        serde_json::from_str::<FabushiCatalog>(EMBEDDED_CATALOG_JSON)
-            .expect("embedded fabushi_marketplace_catalog.json must be valid JSON")
+        parse_and_validate_catalog_json(
+            EMBEDDED_CATALOG_JSON,
+            MAX_SUPPORTED_CATALOG_SCHEMA_VERSION,
+        )
+        .expect("embedded fabushi_marketplace_catalog.json must be valid and schema-compatible")
     })
 }
 
@@ -395,3 +497,176 @@ pub type OpenBotSkillCatalogItem = FabushiSkillCatalogItem;
 pub fn openbot_marketplace_catalog() -> &'static FabushiCatalog {
     fabushi_marketplace_catalog()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_catalog_loads_with_backward_compatible_bundle_defaults() {
+        let catalog = fabushi_marketplace_catalog();
+        assert!(catalog.schema_version >= 1);
+        assert!(catalog.schema_version <= MAX_SUPPORTED_CATALOG_SCHEMA_VERSION);
+        assert!(catalog.catalog_etag.is_none());
+        assert!(!catalog.plugins.is_empty());
+        let first = &catalog.plugins[0];
+        assert_eq!(first.schema_version, 1);
+        assert!(first.catalog_etag.is_none());
+        assert!(first.pinned_skills.is_empty());
+    }
+
+    #[test]
+    fn plugin_bundle_fields_roundtrip_with_etag_and_pinned_skills() {
+        let raw = json!({
+            "schemaVersion": 2,
+            "catalogEtag": "\"fabushi-catalog-v2-abc123\"",
+            "sourceRepo": "https://github.com/fabushi/catalog",
+            "connectors": [],
+            "plugins": [{
+                "id": "plugin:demo",
+                "slug": "demo-bundle",
+                "name": "Demo Bundle",
+                "tagline": "Test plugin bundle",
+                "description": "Demonstrates pinned skills and schema versioning.",
+                "category": "productivity",
+                "creatorName": "Fabushi",
+                "version": "1.2.0",
+                "schemaVersion": 2,
+                "catalogEtag": "\"plugin-demo-v2\"",
+                "pinnedSkills": ["release-notes", "triage-issues"],
+                "brandHex": "#3390EC",
+                "serverName": "demo-mcp",
+                "transport": "http",
+                "url": "https://mcp.example.com",
+                "authKind": "none",
+                "installs": 42
+            }],
+            "agents": [],
+            "skills": []
+        })
+        .to_string();
+
+        let catalog =
+            parse_and_validate_catalog_json(&raw, MAX_SUPPORTED_CATALOG_SCHEMA_VERSION)
+                .expect("valid v2 catalog should parse");
+        assert_eq!(catalog.schema_version, 2);
+        assert_eq!(
+            catalog.catalog_etag.as_deref(),
+            Some("\"fabushi-catalog-v2-abc123\"")
+        );
+        assert_eq!(catalog.plugins.len(), 1);
+        let plugin = &catalog.plugins[0];
+        assert_eq!(plugin.schema_version, 2);
+        assert_eq!(plugin.catalog_etag.as_deref(), Some("\"plugin-demo-v2\""));
+        assert_eq!(plugin.pinned_skills, vec!["release-notes", "triage-issues"]);
+    }
+
+    #[test]
+    fn validate_catalog_schema_version_fails_closed_on_unknown_versions() {
+        assert!(validate_catalog_schema_version(1, 2).is_ok());
+        assert!(validate_catalog_schema_version(2, 2).is_ok());
+        assert!(validate_catalog_schema_version(0, 2).is_err());
+        assert!(validate_catalog_schema_version(3, 2).is_err());
+        assert!(validate_catalog_schema_version(1, 0).is_err());
+
+        let future_root = json!({
+            "schemaVersion": 99,
+            "sourceRepo": "https://github.com/fabushi/catalog",
+            "connectors": [],
+            "plugins": [],
+            "agents": [],
+            "skills": []
+        })
+        .to_string();
+        assert!(
+            parse_and_validate_catalog_json(&future_root, MAX_SUPPORTED_CATALOG_SCHEMA_VERSION)
+                .is_err()
+        );
+
+        let future_plugin = json!({
+            "schemaVersion": 1,
+            "sourceRepo": "https://github.com/fabushi/catalog",
+            "connectors": [],
+            "plugins": [{
+                "id": "plugin:future",
+                "slug": "future-plugin",
+                "name": "Future",
+                "tagline": "Too new",
+                "description": "Unsupported bundle schema.",
+                "category": "other",
+                "creatorName": "Fabushi",
+                "version": "9.0.0",
+                "schemaVersion": 99,
+                "brandHex": "#000000",
+                "serverName": "future",
+                "transport": "http",
+                "authKind": "none",
+                "installs": 0
+            }],
+            "agents": [],
+            "skills": []
+        })
+        .to_string();
+        assert!(
+            parse_and_validate_catalog_json(&future_plugin, MAX_SUPPORTED_CATALOG_SCHEMA_VERSION)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_plugin_deep_link_sanitizes_strictly_and_supports_legacy_readonly() {
+        assert_eq!(
+            parse_plugin_deep_link("fabushi://plugins/github").as_deref(),
+            Some("github")
+        );
+        assert_eq!(
+            parse_plugin_deep_link("  FABUSHI://Plugins/google-calendar/  ").as_deref(),
+            Some("google-calendar")
+        );
+        assert_eq!(
+            parse_plugin_deep_link("openbot://plugins/linear-v2").as_deref(),
+            Some("linear-v2")
+        );
+
+        let max_slug = "a".repeat(MAX_PLUGIN_DEEP_LINK_SLUG_LEN);
+        assert_eq!(
+            parse_plugin_deep_link(&format!("fabushi://plugins/{max_slug}")).as_deref(),
+            Some(max_slug.as_str())
+        );
+        let too_long = "a".repeat(MAX_PLUGIN_DEEP_LINK_SLUG_LEN + 1);
+        assert!(parse_plugin_deep_link(&format!("fabushi://plugins/{too_long}")).is_none());
+
+        for rejected in [
+            "",
+            "fabushi://plugins/",
+            "fabushi://plugins/-leading",
+            "fabushi://plugins/trailing-",
+            "fabushi://plugins/UpperCase",
+            "fabushi://plugins/under_score",
+            "fabushi://plugins/foo/install",
+            "fabushi://plugins/../etc",
+            "fabushi://plugins/github?auto_install=true",
+            "fabushi://plugins/github#install",
+            "fabushi://plugins/github%2finstall",
+            "fabushi://agents/github",
+            "https://plugins/github",
+            "hermes://plugins/github",
+            "javascript://plugins/github",
+        ] {
+            assert!(
+                parse_plugin_deep_link(rejected).is_none(),
+                "expected deep link '{rejected}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_plugin_from_deep_link_resolves_embedded_plugin() {
+        let first = &fabushi_marketplace_catalog().plugins[0];
+        let link = format!("fabushi://plugins/{}", first.slug);
+        let preview = preview_plugin_from_deep_link(&link).expect("known plugin should preview");
+        assert_eq!(preview.slug, first.slug);
+        assert!(preview_plugin_from_deep_link("fabushi://plugins/nonexistent-plugin-xyz").is_none());
+    }
+}
+

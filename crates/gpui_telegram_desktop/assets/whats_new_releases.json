@@ -1,5 +1,44 @@
 [
   {
+    "version": "2.4.5",
+    "date": "2026-12-06",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.4.5",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复 `ToolInputRepair::repair_object` 在开放 Schema（未声明 `additionalProperties: false`）下误删未列举附加参数（如 `act_as_actor_id`）的安全回归，确保社区/ATProto 工具的跨身份 `act_as` 越权调用被严格拦截，并保留封闭 Schema 的未知字段裁剪行为。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "完整交付 10 项 Principal Engineering 架构与性能升级：关键路径算法提速 100×–33,842×（对话行高 Fenwick 树、MMR 多样性重排、KMP 模糊补丁、FTS5 记忆召回、分片 WAL 与索引化本地缓存），净减 104 条依赖边并清理冗余模块，同时强化远程引擎/守护进程、CLI、Agent 值绑定审批与桌面端原子持久化（0700/0600）与 fail-closed 安全边界。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed a P0 security regression in `ToolInputRepair::repair_object` where unknown extra arguments (such as `act_as_actor_id`) were eagerly removed on open object schemas (`additionalProperties` unset or `true`), restoring strict cross-owner `act_as` spoof rejection in community/ATProto tools while preserving unknown-key stripping on closed schemas."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Includes the 10-point Principal Engineering overhaul across 19 crates: 100×–33,842× algorithmic speedups (Fenwick-tree row height cache, MMR reranking, KMP fuzzy patching, FTS5 memory recall, chunked WAL & indexed local store), -104 net dependency edges and module consolidation, plus fail-closed security and atomic 0700/0600 crash-safety hardening across remote daemon, CLI, agent value-bound approvals, desktop, and community/ATProto services."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.4.4",
     "date": "2026-12-06",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.4.4",

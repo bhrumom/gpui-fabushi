@@ -245,10 +245,12 @@ impl ToolInputRepair {
         if let Some(props_map) = props {
             let keys: Vec<String> = map.keys().cloned().collect();
             for key in keys {
-                if let (Some(prop_schema), Some(val)) = (props_map.get(&key), map.remove(&key)) {
-                    let child = join_field_path(path, &key);
-                    let repaired = self.repair_value(&child, val, prop_schema, tool, actions)?;
-                    map.insert(key, repaired);
+                if let Some(prop_schema) = props_map.get(&key) {
+                    if let Some(val) = map.remove(&key) {
+                        let child = join_field_path(path, &key);
+                        let repaired = self.repair_value(&child, val, prop_schema, tool, actions)?;
+                        map.insert(key, repaired);
+                    }
                 }
             }
         }

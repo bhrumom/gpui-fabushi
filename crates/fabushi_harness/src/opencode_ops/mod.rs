@@ -285,4 +285,113 @@ mod tests {
         assert!(!rec.path.exists());
         assert!(mgr.list_worktrees("owner-1", Some(&repo), None).is_empty());
     }
+
+    #[test]
+    fn tool_input_repair_preserves_extra_keys_on_open_schema_and_strips_on_closed() {
+        let open_schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "content": { "type": "string" },
+                "limit": { "type": "integer" },
+                "meta": {
+                    "type": "object",
+                    "properties": {
+                        "tag": { "type": "string" }
+                    }
+                }
+            },
+            "required": ["content"]
+        });
+        let raw = serde_json::json!({
+            "content": "hello",
+            "limit": "42",
+            "act_as_actor_id": "did:plc:spoof-target",
+            "meta": {
+                "tag": 7,
+                "extra_nested": "keep-me"
+            }
+        });
+
+        let open_res = ToolInputRepair::new()
+            .repair_tool_input("community_create_post", raw.clone(), &open_schema)
+            .expect("open schema repair should succeed");
+        assert_eq!(open_res.repaired_input["content"], "hello");
+        assert_eq!(open_res.repaired_input["limit"], 42);
+        assert_eq!(
+            open_res.repaired_input["act_as_actor_id"],
+            "did:plc:spoof-target",
+            "open schema must preserve unknown extra keys such as act_as_actor_id"
+        );
+        assert_eq!(open_res.repaired_input["meta"]["tag"], "7");
+        assert_eq!(
+            open_res.repaired_input["meta"]["extra_nested"], "keep-me",
+            "nested open object schema must preserve unknown extra keys"
+        );
+        assert!(
+            open_res
+                .actions
+                .iter()
+                .all(|a| a.kind != "strip_extra_key"),
+            "open schema must not emit strip_extra_key actions"
+        );
+
+        let explicitly_open_schema = serde_json::json!({
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+                "content": { "type": "string" }
+            },
+            "required": ["content"]
+        });
+        let explicit_open_res = ToolInputRepair::strict()
+            .repair_tool_input("community_create_post", raw.clone(), &explicitly_open_schema)
+            .expect("explicit additionalProperties:true should override strict mode");
+        assert_eq!(
+            explicit_open_res.repaired_input["act_as_actor_id"],
+            "did:plc:spoof-target"
+        );
+
+        let closed_schema = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "content": { "type": "string" },
+                "limit": { "type": "integer" }
+            },
+            "required": ["content"]
+        });
+        let closed_res = ToolInputRepair::new()
+            .repair_tool_input("community_create_post", raw.clone(), &closed_schema)
+            .expect("closed schema repair should succeed");
+        assert_eq!(closed_res.repaired_input["content"], "hello");
+        assert_eq!(closed_res.repaired_input["limit"], 42);
+        assert!(
+            closed_res.repaired_input.get("act_as_actor_id").is_none(),
+            "closed schema must strip unknown extra keys"
+        );
+        assert!(
+            closed_res
+                .actions
+                .iter()
+                .any(|a| a.kind == "strip_extra_key" && a.field == "act_as_actor_id"),
+            "closed schema must record strip_extra_key for act_as_actor_id"
+        );
+
+        let strict_default_res = ToolInputRepair::strict()
+            .repair_tool_input("community_create_post", raw, &open_schema)
+            .expect("strict mode repair should strip unspecified extra keys");
+        assert!(
+            strict_default_res
+                .repaired_input
+                .get("act_as_actor_id")
+                .is_none(),
+            "strict mode must strip unknown extra keys when additionalProperties is omitted"
+        );
+        assert!(
+            strict_default_res
+                .actions
+                .iter()
+                .any(|a| a.kind == "strip_extra_key" && a.field == "act_as_actor_id")
+        );
+    }
 }

@@ -367,3 +367,69 @@ fn bsky_f24_post_thread_ancestors_anchor_gates_and_tree() {
     assert!(!bsky_thread_can_non_author_reply(&gate_nobody, false));
     assert!(bsky_thread_can_non_author_reply(&gate_nobody, true));
 }
+
+#[test]
+fn bsky_compact_viewport_zero_overlap_and_host_chrome_guard() {
+    // Regression: shrinking desktop window into CompactThreeColOffset (1100..1300px, e.g. 1272px)
+    // previously applied negative `ml(-105px)` on `bsky-center-column`, which both occluded the
+    // 80px LeftNav behind the center column and triggered Taffy's negative-margin auto-width
+    // collapse (shifting the center column into the right half and clipping RightNav off-screen).
+    for &sb in &[0.0_f32, 52.0, 116.0, 288.0] {
+        for &w in &[
+            1600.0_f32, 1440.0, 1300.0, 1299.0, 1272.0, 1200.0, 1100.0, 1099.0, 960.0, 900.0,
+            800.0, 799.0, 760.0, 640.0, 500.0, 360.0,
+        ] {
+            let spec = BlueskyLayoutSpec::resolve(w, sb);
+            let avail = (w - sb).max(0.0);
+            let center_outer = if spec.breakpoint == BlueskyBreakpoint::MobileOneCol {
+                spec.center_width_px
+            } else {
+                spec.center_width_px + 2.0
+            };
+            let total_cols = spec.left_nav_width_px
+                + center_outer
+                + if spec.right_nav_visible {
+                    spec.right_nav_width_px
+                } else {
+                    0.0
+                };
+            assert!(
+                total_cols <= avail + 0.5,
+                "columns overflow available pane width at win={w}, sb={sb}: total={total_cols} > avail={avail} ({spec:?})"
+            );
+            assert_eq!(spec.horizontal_overflow_px, 0.0);
+        }
+    }
+
+    // Exact reported compact viewport (1272px with 52px page rail -> 1220px pane):
+    // 80px LeftNav + 602px Center + 250px RightNav = 932px centered cleanly with zero overlap.
+    let b1272 = BlueskyLayoutSpec::resolve(1272.0, 52.0);
+    assert_eq!(b1272.breakpoint, BlueskyBreakpoint::CompactThreeColOffset);
+    assert!(b1272.left_nav_minimal && b1272.right_nav_visible);
+    assert_eq!(
+        b1272.left_nav_width_px + (b1272.center_width_px + 2.0) + b1272.right_nav_width_px,
+        932.0
+    );
+
+    // Wide host sidebar (288px) gracefully steps down breakpoints so columns never clip:
+    assert_eq!(
+        BlueskyLayoutSpec::resolve(1300.0, 288.0).breakpoint,
+        BlueskyBreakpoint::CompactThreeColOffset
+    );
+    assert_eq!(
+        BlueskyLayoutSpec::resolve(1200.0, 288.0).breakpoint,
+        BlueskyBreakpoint::TwoColMinimal
+    );
+    assert_eq!(
+        BlueskyLayoutSpec::resolve(900.0, 288.0).breakpoint,
+        BlueskyBreakpoint::MobileOneCol
+    );
+
+    // Guard against reintroducing negative `ml(px(bsky_layout.center_offset_x_px))` in workspace.rs.
+    let ws_src = include_str!("../src/views/community/workspace.rs");
+    assert!(
+        !ws_src.contains("ml(px(bsky_layout.center_offset_x_px))"),
+        "workspace.rs must not apply negative center_offset_x_px margin-left to bsky-center-column"
+    );
+}
+

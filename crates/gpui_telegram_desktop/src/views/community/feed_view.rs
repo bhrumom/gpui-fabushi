@@ -17,7 +17,8 @@ use super::shared_widgets::{
     render_loading_skeleton, BlueskyPalette, BskyAvatarKind,
 };
 use super::state::{
-    sanitize_unit_f64, ActiveCommunityInput, CommunityPopover, CommunityRoute, FeedDensity,
+    sanitize_unit_f64, ActiveCommunityInput, BlueskyBreakpoint, CommunityPopover, CommunityRoute,
+    FeedDensity,
 };
 use super::workspace::CommunityWorkspace;
 
@@ -496,99 +497,104 @@ fn render_sticky_feed_header(
         (TimeWindow::All, "全部", "All"),
     ];
 
+    let is_mobile = ws.state.bsky_last_layout.breakpoint == BlueskyBreakpoint::MobileOneCol;
+
     div()
         .w_full()
         .flex_shrink_0()
         .bg(rgb(bsky.bg))
         .flex()
         .flex_col()
-        // Row 1: 52px Bluesky Home Header (centered 28px Butterfly mark + right # Feeds / Algo / Theme)
-        .child(
-            div()
-                .w_full()
-                .min_h(px(52.0))
-                .px(px(14.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(div().w(px(76.0)).flex_shrink_0())
-                .child(
-                    div()
-                        .id("bsky-home-butterfly-btn")
-                        .cursor_pointer()
-                        .p(px(6.0))
-                        .rounded_full()
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.soft_reset_active_feed(cx);
-                            }),
-                        )
-                        .child(render_bsky_butterfly_mark(
-                            BSKY_BUTTERFLY_SIZE_PX,
-                            bsky.primary_500,
-                        )),
-                )
-                .child(
-                    div()
-                        .w(px(76.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .id("community-algo-tuner-btn")
-                                .cursor_pointer()
-                                .w(px(30.0))
-                                .h(px(30.0))
-                                .rounded_full()
-                                .hover(move |s| s.bg(hover_bg))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.state.algo_draft = this.state.algo_prefs.clone();
-                                        this.toggle_popover(CommunityPopover::AlgoTuner, cx);
-                                    }),
-                                )
-                                .child(tg_icon(
-                                    IconName::SparkleAlgo,
-                                    15.0,
-                                    bsky.text_contrast_medium,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .id("bsky-home-feeds-hash-btn")
-                                .cursor_pointer()
-                                .w(px(30.0))
-                                .h(px(30.0))
-                                .rounded_full()
-                                .hover(move |s| s.bg(hover_bg))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(bsky.fs(17.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(bsky.text_contrast_medium))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.navigate_to(CommunityRoute::FeedsDirectory, cx);
-                                    }),
-                                )
-                                .child("#"),
-                        ),
-                ),
-        )
+        // Row 1: 52px Bluesky Home Header (centered 28px Butterfly mark + right # Feeds / Algo).
+        // Omitted on MobileOneCol (<800px) where `render_compact_top_nav` already renders the mobile butterfly bar.
+        .when(!is_mobile, |col| {
+            col.child(
+                div()
+                    .w_full()
+                    .min_h(px(52.0))
+                    .px(px(14.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().w(px(76.0)).flex_shrink_0())
+                    .child(
+                        div()
+                            .id("bsky-home-butterfly-btn")
+                            .cursor_pointer()
+                            .p(px(6.0))
+                            .rounded_full()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.soft_reset_active_feed(cx);
+                                }),
+                            )
+                            .child(render_bsky_butterfly_mark(
+                                BSKY_BUTTERFLY_SIZE_PX,
+                                bsky.primary_500,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w(px(76.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id("community-algo-tuner-btn")
+                                    .cursor_pointer()
+                                    .w(px(30.0))
+                                    .h(px(30.0))
+                                    .rounded_full()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.state.algo_draft = this.state.algo_prefs.clone();
+                                            this.toggle_popover(CommunityPopover::AlgoTuner, cx);
+                                        }),
+                                    )
+                                    .child(tg_icon(
+                                        IconName::SparkleAlgo,
+                                        15.0,
+                                        bsky.text_contrast_medium,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("bsky-home-feeds-hash-btn")
+                                    .cursor_pointer()
+                                    .w(px(30.0))
+                                    .h(px(30.0))
+                                    .rounded_full()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(bsky.fs(17.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(bsky.text_contrast_medium))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.navigate_to(CommunityRoute::FeedsDirectory, cx);
+                                        }),
+                                    )
+                                    .child("#"),
+                            ),
+                    ),
+            )
+        })
         // Row 2: Sticky 600px Bluesky Pinned Feed TabBar (3px primary_500 active underline)
         .child(
             div()

@@ -55,7 +55,7 @@ fn render_bsky_nav_item(
         .cursor_pointer()
         .w_full()
         .px(px(if minimal { 8.0 } else { 12.0 }))
-        .py(px(10.0))
+        .py(px(if minimal { 8.0 } else { 9.0 }))
         .rounded_full()
         .hover(move |s| s.bg(hover_bg))
         .flex()
@@ -333,399 +333,406 @@ pub fn render_left_nav(
         .justify_between()
         .child(
             div()
-                .flex()
-                .flex_col()
+                .id("community-left-nav-scroll")
                 .flex_1()
                 .min_h(px(0.0))
-                .px(px(if minimal { 8.0 } else { 14.0 }))
-                .pt(px(14.0))
-                .pb(px(8.0))
-                .gap(px(2.0))
-                // 48px Bluesky ProfileCard Human <-> AI Bot account switcher
-                .child(render_profile_card_switcher(ws, minimal, &bsky, &pal, cx))
-                // 10 Authentic Bluesky Navigation Links
-                .child(render_bsky_nav_item(
-                    "community-nav-feed",
-                    IconName::CommunityGlobe,
-                    tr_str(lang, "主页", "Home"),
-                    matches!(route, CommunityRoute::Feed | CommunityRoute::CustomFeed { .. }),
-                    0,
-                    has_home_dot,
-                    minimal,
-                    &bsky,
-                    cx,
-                    |this, cx| {
-                        if matches!(this.state.route, CommunityRoute::Feed) {
-                            this.soft_reset_active_feed(cx);
-                        } else {
-                            this.replace_route(CommunityRoute::Feed, cx);
-                        }
-                    },
-                ))
-                .child(render_bsky_nav_item(
-                    "community-nav-explore",
-                    IconName::Search,
-                    tr_str(lang, "探索", "Explore"),
-                    matches!(route, CommunityRoute::Explore { .. } | CommunityRoute::Hashtag(_)),
-                    0,
-                    false,
-                    minimal,
-                    &bsky,
-                    cx,
-                    |this, cx| this.navigate_to(CommunityRoute::Explore { initial_query: None }, cx),
-                ))
-                .child(render_bsky_nav_item(
-                    "community-nav-notifications",
-                    IconName::ChannelMegaphone,
-                    tr_str(lang, "通知", "Notifications"),
-                    matches!(route, CommunityRoute::Notifications),
-                    unread,
-                    false,
-                    minimal,
-                    &bsky,
-                    cx,
-                    |this, cx| this.navigate_to(CommunityRoute::Notifications, cx),
-                ))
-                .child(render_bsky_nav_item(
-                    "community-nav-chat",
-                    IconName::FolderChat,
-                    tr_str(lang, "私信", "Chat"),
-                    false,
-                    0,
-                    false,
-                    minimal,
-                    &bsky,
-                    cx,
-                    move |this, cx| {
-                        if let Some(uid) = active_linked_uid {
-                            this.emit_action(
-                                CommunityWorkspaceAction::OpenDmWithActor {
-                                    linked_user_id: uid,
-                                },
-                                cx,
-                            );
-                        } else {
-                            let l = this.language_id.clone();
-                            this.emit_action(
-                                CommunityWorkspaceAction::ShowToast {
-                                    text: tr_str(
-                                        &l,
-                                        "按 ⌘⇧C 可随时返回 Fabushi 私信",
-                                        "Press ⌘⇧C anytime to return to Fabushi Chats",
-                                    )
-                                    .to_string(),
-                                    is_error: false,
-                                },
-                                cx,
-                            );
-                        }
-                    },
-                ))
-                .child(render_bsky_nav_item(
-                    "community-nav-feeds",
-                    IconName::SparkleAlgo,
-                    tr_str(lang, "信息流", "Feeds"),
-                    matches!(route, CommunityRoute::FeedsDirectory | CommunityRoute::SavedFeeds),
-                    0,
-                    false,
-                    minimal,
-                    &bsky,
-                    cx,
-                    |this, cx| this.navigate_to(CommunityRoute::FeedsDirectory, cx),
-                ))
-                .child(render_bsky_nav_item(
-                    "community-nav-lists",
-                    IconName::FileDoc,
-                    tr_str(lang, "列表", "Lists"),
-                    matches!(route, CommunityRoute::Lists),
-                    0,
-                    false,
-                    minimal,
-                    &bsky,
-                    cx,
-                    |this, cx| this.navigate_to(CommunityRoute::Lists, cx),
-                ))
-                .child(render_bsky_nav_item(
-                    "community-nav-bookmarks",
-                    IconName::Bookmark,
-                    tr_str(lang, "收藏", "Saved"),
-                    matches!(route, CommunityRoute::Bookmarks | CommunityRoute::BookmarksLists),
-                    0,
-                    false,
-                    minimal,
-                    &bsky,
-                    cx,
-                    |this, cx| this.navigate_to(CommunityRoute::Bookmarks, cx),
-                ))
-                .child(render_bsky_nav_item(
-                    "community-nav-profile",
-                    IconName::ContactsUsers,
-                    tr_str(lang, "个人资料", "Profile"),
-                    matches!(route, CommunityRoute::ActorProfile(_)),
-                    0,
-                    false,
-                    minimal,
-                    &bsky,
-                    cx,
-                    move |this, cx| {
-                        let target = if profile_nav_handle.is_empty() {
-                            "me".to_string()
-                        } else {
-                            profile_nav_handle.clone()
-                        };
-                        this.open_actor_profile(target, cx);
-                    },
-                ))
-                .child(render_bsky_nav_item(
-                    "community-nav-mod",
-                    IconName::ShieldMod,
-                    tr_str(lang, "审核安全", "Moderation"),
-                    matches!(
-                        route,
-                        CommunityRoute::ModQueue(_)
-                            | CommunityRoute::ModerationSettings
-                            | CommunityRoute::OzoneConsole
-                    ),
-                    0,
-                    false,
-                    minimal,
-                    &bsky,
-                    cx,
-                    |this, cx| this.navigate_to(CommunityRoute::ModQueue(None), cx),
-                ))
-                .child(render_bsky_nav_item(
-                    "community-nav-settings",
-                    IconName::SettingsGear,
-                    tr_str(lang, "设置与 Bot", "Settings"),
-                    matches!(route, CommunityRoute::AtprotoSettings | CommunityRoute::BotStudio),
-                    0,
-                    false,
-                    minimal,
-                    &bsky,
-                    cx,
-                    |this, cx| this.navigate_to(CommunityRoute::BotStudio, cx),
-                ))
-                // Primary Blue Pill "New post" CTA (48x48px circle in minimal mode)
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&ws.left_nav_scroll_handle)
                 .child(
                     div()
                         .w_full()
-                        .pt(px(10.0))
-                        .pb(px(6.0))
                         .flex()
-                        .when(minimal, |el| el.justify_center())
+                        .flex_col()
+                        .px(px(if minimal { 8.0 } else { 14.0 }))
+                        .pt(px(12.0))
+                        .pb(px(8.0))
+                        .gap(px(2.0))
+                        // 48px Bluesky ProfileCard Human <-> AI Bot account switcher
+                        .child(render_profile_card_switcher(ws, minimal, &bsky, &pal, cx))
+                        // 10 Authentic Bluesky Navigation Links
+                        .child(render_bsky_nav_item(
+                            "community-nav-feed",
+                            IconName::CommunityGlobe,
+                            tr_str(lang, "主页", "Home"),
+                            matches!(route, CommunityRoute::Feed | CommunityRoute::CustomFeed { .. }),
+                            0,
+                            has_home_dot,
+                            minimal,
+                            &bsky,
+                            cx,
+                            |this, cx| {
+                                if matches!(this.state.route, CommunityRoute::Feed) {
+                                    this.soft_reset_active_feed(cx);
+                                } else {
+                                    this.replace_route(CommunityRoute::Feed, cx);
+                                }
+                            },
+                        ))
+                        .child(render_bsky_nav_item(
+                            "community-nav-explore",
+                            IconName::Search,
+                            tr_str(lang, "探索", "Explore"),
+                            matches!(route, CommunityRoute::Explore { .. } | CommunityRoute::Hashtag(_)),
+                            0,
+                            false,
+                            minimal,
+                            &bsky,
+                            cx,
+                            |this, cx| this.navigate_to(CommunityRoute::Explore { initial_query: None }, cx),
+                        ))
+                        .child(render_bsky_nav_item(
+                            "community-nav-notifications",
+                            IconName::ChannelMegaphone,
+                            tr_str(lang, "通知", "Notifications"),
+                            matches!(route, CommunityRoute::Notifications),
+                            unread,
+                            false,
+                            minimal,
+                            &bsky,
+                            cx,
+                            |this, cx| this.navigate_to(CommunityRoute::Notifications, cx),
+                        ))
+                        .child(render_bsky_nav_item(
+                            "community-nav-chat",
+                            IconName::FolderChat,
+                            tr_str(lang, "私信", "Chat"),
+                            false,
+                            0,
+                            false,
+                            minimal,
+                            &bsky,
+                            cx,
+                            move |this, cx| {
+                                if let Some(uid) = active_linked_uid {
+                                    this.emit_action(
+                                        CommunityWorkspaceAction::OpenDmWithActor {
+                                            linked_user_id: uid,
+                                        },
+                                        cx,
+                                    );
+                                } else {
+                                    let l = this.language_id.clone();
+                                    this.emit_action(
+                                        CommunityWorkspaceAction::ShowToast {
+                                            text: tr_str(
+                                                &l,
+                                                "按 ⌘⇧C 可随时返回 Fabushi 私信",
+                                                "Press ⌘⇧C anytime to return to Fabushi Chats",
+                                            )
+                                            .to_string(),
+                                            is_error: false,
+                                        },
+                                        cx,
+                                    );
+                                }
+                            },
+                        ))
+                        .child(render_bsky_nav_item(
+                            "community-nav-feeds",
+                            IconName::SparkleAlgo,
+                            tr_str(lang, "信息流", "Feeds"),
+                            matches!(route, CommunityRoute::FeedsDirectory | CommunityRoute::SavedFeeds),
+                            0,
+                            false,
+                            minimal,
+                            &bsky,
+                            cx,
+                            |this, cx| this.navigate_to(CommunityRoute::FeedsDirectory, cx),
+                        ))
+                        .child(render_bsky_nav_item(
+                            "community-nav-lists",
+                            IconName::FileDoc,
+                            tr_str(lang, "列表", "Lists"),
+                            matches!(route, CommunityRoute::Lists),
+                            0,
+                            false,
+                            minimal,
+                            &bsky,
+                            cx,
+                            |this, cx| this.navigate_to(CommunityRoute::Lists, cx),
+                        ))
+                        .child(render_bsky_nav_item(
+                            "community-nav-bookmarks",
+                            IconName::Bookmark,
+                            tr_str(lang, "收藏", "Saved"),
+                            matches!(route, CommunityRoute::Bookmarks | CommunityRoute::BookmarksLists),
+                            0,
+                            false,
+                            minimal,
+                            &bsky,
+                            cx,
+                            |this, cx| this.navigate_to(CommunityRoute::Bookmarks, cx),
+                        ))
+                        .child(render_bsky_nav_item(
+                            "community-nav-profile",
+                            IconName::ContactsUsers,
+                            tr_str(lang, "个人资料", "Profile"),
+                            matches!(route, CommunityRoute::ActorProfile(_)),
+                            0,
+                            false,
+                            minimal,
+                            &bsky,
+                            cx,
+                            move |this, cx| {
+                                let target = if profile_nav_handle.is_empty() {
+                                    "me".to_string()
+                                } else {
+                                    profile_nav_handle.clone()
+                                };
+                                this.open_actor_profile(target, cx);
+                            },
+                        ))
+                        .child(render_bsky_nav_item(
+                            "community-nav-mod",
+                            IconName::ShieldMod,
+                            tr_str(lang, "审核安全", "Moderation"),
+                            matches!(
+                                route,
+                                CommunityRoute::ModQueue(_)
+                                    | CommunityRoute::ModerationSettings
+                                    | CommunityRoute::OzoneConsole
+                            ),
+                            0,
+                            false,
+                            minimal,
+                            &bsky,
+                            cx,
+                            |this, cx| this.navigate_to(CommunityRoute::ModQueue(None), cx),
+                        ))
+                        .child(render_bsky_nav_item(
+                            "community-nav-settings",
+                            IconName::SettingsGear,
+                            tr_str(lang, "设置与 Bot", "Settings"),
+                            matches!(route, CommunityRoute::AtprotoSettings | CommunityRoute::BotStudio),
+                            0,
+                            false,
+                            minimal,
+                            &bsky,
+                            cx,
+                            |this, cx| this.navigate_to(CommunityRoute::BotStudio, cx),
+                        ))
+                        // Primary Blue Pill "New post" CTA (48x48px circle in minimal mode)
                         .child(
                             div()
-                                .id("community-new-post-cta")
-                                .cursor_pointer()
-                                .when(minimal, |btn| {
-                                    btn.w(px(BSKY_COMPOSE_MINIMAL_PX))
-                                        .h(px(BSKY_COMPOSE_MINIMAL_PX))
-                                })
-                                .when(!minimal, |btn| btn.px(px(20.0)).h(px(42.0)))
-                                .rounded_full()
-                                .bg(rgb(bsky.primary_500))
-                                .hover({
-                                    let ph = rgb(bsky.primary_hover);
-                                    move |s| s.bg(ph)
-                                })
+                                .w_full()
+                                .pt(px(8.0))
+                                .pb(px(6.0))
                                 .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(7.0))
-                                .text_size(bsky.fs(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xFFFFFF))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        let cur_slug = match &this.state.route {
-                                            CommunityRoute::CommunityPage(s) => Some(s.clone()),
-                                            _ => None,
-                                        };
-                                        let profile_mention = match &this.state.route {
-                                            CommunityRoute::ActorProfile(h)
-                                                if !h.is_empty()
-                                                    && !h.eq_ignore_ascii_case(
-                                                        &compose_active_handle,
-                                                    ) =>
-                                            {
-                                                Some(format!("@{} ", h.trim_start_matches('@')))
-                                            }
-                                            _ => None,
-                                        };
-                                        this.open_composer_modal(cur_slug, cx);
-                                        if let Some(prefix) = profile_mention {
-                                            if this.state.composer.body.trim().is_empty() {
-                                                this.state.composer.body = prefix;
-                                                cx.notify();
-                                            }
-                                        }
-                                    }),
-                                )
-                                .child(tg_icon(IconName::ComposePen, 16.0, 0xFFFFFF))
-                                .when(!minimal, |btn| {
-                                    btn.child(tr_str(lang, "发布新帖", BSKY_COMPOSE_CTA_TEXT))
-                                }),
-                        ),
-                )
-                // Scrollable Joined Communities + Pinned Lists (shown in full 240px mode)
-                .when(!minimal, |col| {
-                    col.child(
-                        div()
-                            .id("community-left-nav-scroll")
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .overflow_y_scroll()
-                            .track_scroll(&ws.left_nav_scroll_handle)
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .pt(px(6.0))
-                            .border_t_1()
-                            .border_color(rgb(bsky.border_contrast_low))
-                            .when(!joined_communities.is_empty(), |inner| {
-                                inner
-                                    .child(
-                                        div()
-                                            .px(px(8.0))
-                                            .py(px(4.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .text_size(bsky.fs(10.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(bsky.text_contrast_low))
-                                                    .child(tr_str(lang, "社区 (c/)", "COMMUNITIES")),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("left-nav-create-community-btn")
-                                                    .cursor_pointer()
-                                                    .px(px(6.0))
-                                                    .py(px(1.5))
-                                                    .rounded_full()
-                                                    .bg(rgb(bsky.primary_50))
-                                                    .hover(move |s| s.bg(hover_bg))
-                                                    .text_size(bsky.fs(10.5))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(rgb(bsky.primary_500))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.open_create_community_modal(cx);
-                                                        }),
-                                                    )
-                                                    .child(tr_str(lang, "+ 新建", "+ New")),
-                                            ),
-                                    )
-                                    .children(joined_communities.into_iter().map(|c| {
-                                        let slug = c.slug.clone();
-                                        let row_id =
-                                            SharedString::from(format!("left-nav-comm-{}", c.slug));
-                                        let active =
-                                            route == CommunityRoute::CommunityPage(c.slug.clone());
-                                        div()
-                                            .id(row_id)
-                                            .cursor_pointer()
-                                            .px(px(8.0))
-                                            .py(px(5.0))
-                                            .rounded(px(8.0))
-                                            .when(active, |el| el.bg(rgb(bsky.primary_50)))
-                                            .hover(move |s| s.bg(hover_bg))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(7.0))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.navigate_to(
-                                                        CommunityRoute::CommunityPage(slug.clone()),
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                            .child(
-                                                div().text_size(bsky.fs(12.5)).child(
-                                                    if c.icon_emoji.trim().is_empty() {
-                                                        "🌐".to_string()
-                                                    } else {
-                                                        c.icon_emoji.clone()
-                                                    },
-                                                ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
-                                                    .truncate()
-                                                    .text_size(bsky.fs(12.5))
-                                                    .text_color(rgb(if active {
-                                                        bsky.primary_500
-                                                    } else {
-                                                        bsky.text_contrast_high
-                                                    }))
-                                                    .child(format!("c/{}", c.slug)),
-                                            )
-                                    }))
-                            })
-                            .when(!pinned_lists.is_empty(), |inner| {
-                                inner.children(pinned_lists.into_iter().map(|list| {
-                                    let lid = list.list_id.clone();
-                                    let row_id = SharedString::from(format!(
-                                        "left-nav-list-{}",
-                                        list.list_id
-                                    ));
-                                    let active = route == CommunityRoute::Feed
-                                        && ws.state.active_tab
-                                            == FeedTab::List(list.list_id.clone());
+                                .when(minimal, |el| el.justify_center())
+                                .child(
                                     div()
-                                        .id(row_id)
+                                        .id("community-new-post-cta")
                                         .cursor_pointer()
-                                        .px(px(8.0))
-                                        .py(px(5.0))
-                                        .rounded(px(8.0))
-                                        .when(active, |el| el.bg(rgb(bsky.primary_50)))
-                                        .hover(move |s| s.bg(hover_bg))
+                                        .when(minimal, |btn| {
+                                            btn.w(px(BSKY_COMPOSE_MINIMAL_PX))
+                                                .h(px(BSKY_COMPOSE_MINIMAL_PX))
+                                        })
+                                        .when(!minimal, |btn| btn.px(px(20.0)).h(px(42.0)))
+                                        .rounded_full()
+                                        .bg(rgb(bsky.primary_500))
+                                        .hover({
+                                            let ph = rgb(bsky.primary_hover);
+                                            move |s| s.bg(ph)
+                                        })
                                         .flex()
                                         .items_center()
+                                        .justify_center()
                                         .gap(px(7.0))
+                                        .text_size(bsky.fs(15.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFFFFFF))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.select_feed_tab(
-                                                    FeedTab::List(lid.clone()),
-                                                    cx,
-                                                );
+                                                let cur_slug = match &this.state.route {
+                                                    CommunityRoute::CommunityPage(s) => Some(s.clone()),
+                                                    _ => None,
+                                                };
+                                                let profile_mention = match &this.state.route {
+                                                    CommunityRoute::ActorProfile(h)
+                                                        if !h.is_empty()
+                                                            && !h.eq_ignore_ascii_case(
+                                                                &compose_active_handle,
+                                                            ) =>
+                                                    {
+                                                        Some(format!("@{} ", h.trim_start_matches('@')))
+                                                    }
+                                                    _ => None,
+                                                };
+                                                this.open_composer_modal(cur_slug, cx);
+                                                if let Some(prefix) = profile_mention {
+                                                    if this.state.composer.body.trim().is_empty() {
+                                                        this.state.composer.body = prefix;
+                                                        cx.notify();
+                                                    }
+                                                }
                                             }),
                                         )
-                                        .child(tg_icon(
-                                            IconName::FileDoc,
-                                            12.0,
-                                            bsky.text_contrast_medium,
-                                        ))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .truncate()
-                                                .text_size(bsky.fs(12.5))
-                                                .text_color(rgb(if active {
-                                                    bsky.primary_500
-                                                } else {
-                                                    bsky.text_contrast_high
+                                        .child(tg_icon(IconName::ComposePen, 16.0, 0xFFFFFF))
+                                        .when(!minimal, |btn| {
+                                            btn.child(tr_str(lang, "发布新帖", BSKY_COMPOSE_CTA_TEXT))
+                                        }),
+                                ),
+                        )
+                        // Joined Communities + Pinned Lists (shown in full 240px mode)
+                        .when(
+                            !minimal && (!joined_communities.is_empty() || !pinned_lists.is_empty()),
+                            |col| {
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .pt(px(6.0))
+                                        .border_t_1()
+                                        .border_color(rgb(bsky.border_contrast_low))
+                                        .when(!joined_communities.is_empty(), |inner| {
+                                            inner
+                                                .child(
+                                                    div()
+                                                        .px(px(8.0))
+                                                        .py(px(4.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .child(
+                                                            div()
+                                                                .text_size(bsky.fs(10.5))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(bsky.text_contrast_low))
+                                                                .child(tr_str(lang, "社区 (c/)", "COMMUNITIES")),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("left-nav-create-community-btn")
+                                                                .cursor_pointer()
+                                                                .px(px(6.0))
+                                                                .py(px(1.5))
+                                                                .rounded_full()
+                                                                .bg(rgb(bsky.primary_50))
+                                                                .hover(move |s| s.bg(hover_bg))
+                                                                .text_size(bsky.fs(10.5))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(rgb(bsky.primary_500))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(|this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.open_create_community_modal(cx);
+                                                                    }),
+                                                                )
+                                                                .child(tr_str(lang, "+ 新建", "+ New")),
+                                                        ),
+                                                )
+                                                .children(joined_communities.into_iter().map(|c| {
+                                                    let slug = c.slug.clone();
+                                                    let row_id =
+                                                        SharedString::from(format!("left-nav-comm-{}", c.slug));
+                                                    let active =
+                                                        route == CommunityRoute::CommunityPage(c.slug.clone());
+                                                    div()
+                                                        .id(row_id)
+                                                        .cursor_pointer()
+                                                        .px(px(8.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(8.0))
+                                                        .when(active, |el| el.bg(rgb(bsky.primary_50)))
+                                                        .hover(move |s| s.bg(hover_bg))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(7.0))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.navigate_to(
+                                                                    CommunityRoute::CommunityPage(slug.clone()),
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            div().text_size(bsky.fs(12.5)).child(
+                                                                if c.icon_emoji.trim().is_empty() {
+                                                                    "🌐".to_string()
+                                                                } else {
+                                                                    c.icon_emoji.clone()
+                                                                },
+                                                            ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w(px(0.0))
+                                                                .truncate()
+                                                                .text_size(bsky.fs(12.5))
+                                                                .text_color(rgb(if active {
+                                                                    bsky.primary_500
+                                                                } else {
+                                                                    bsky.text_contrast_high
+                                                                }))
+                                                                .child(format!("c/{}", c.slug)),
+                                                        )
                                                 }))
-                                                .child(list.name.clone()),
-                                        )
-                                }))
-                            }),
-                    )
-                }),
+                                        })
+                                        .when(!pinned_lists.is_empty(), |inner| {
+                                            inner.children(pinned_lists.into_iter().map(|list| {
+                                                let lid = list.list_id.clone();
+                                                let row_id = SharedString::from(format!(
+                                                    "left-nav-list-{}",
+                                                    list.list_id
+                                                ));
+                                                let active = route == CommunityRoute::Feed
+                                                    && ws.state.active_tab
+                                                        == FeedTab::List(list.list_id.clone());
+                                                div()
+                                                    .id(row_id)
+                                                    .cursor_pointer()
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(8.0))
+                                                    .when(active, |el| el.bg(rgb(bsky.primary_50)))
+                                                    .hover(move |s| s.bg(hover_bg))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(7.0))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.select_feed_tab(
+                                                                FeedTab::List(lid.clone()),
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(tg_icon(
+                                                        IconName::FileDoc,
+                                                        12.0,
+                                                        bsky.text_contrast_medium,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .truncate()
+                                                            .text_size(bsky.fs(12.5))
+                                                            .text_color(rgb(if active {
+                                                                bsky.primary_500
+                                                            } else {
+                                                                bsky.text_contrast_high
+                                                            }))
+                                                            .child(list.name.clone()),
+                                                    )
+                                            }))
+                                        }),
+                                )
+                            },
+                        ),
+                ),
         )
         // Bottom sticky Light/Dim/Dark ALF theme cycler + Online/Local Relay status
         .child(render_bsky_left_nav_footer(is_online, minimal, &bsky, lang, cx))
@@ -905,7 +912,7 @@ pub fn render_compact_top_nav(
         .border_color(rgb(bsky.border_contrast_low))
         .flex()
         .flex_col()
-        // Row 1: Mobile Bluesky header (avatar left, 28px butterfly center, # Feeds right)
+        // Row 1: Mobile Bluesky header (avatar left, 28px butterfly center, Algo / # Feeds right)
         .child(
             div()
                 .w_full()
@@ -916,50 +923,58 @@ pub fn render_compact_top_nav(
                 .justify_between()
                 .child(
                     div()
-                        .id("compact-act-as-btn")
-                        .cursor_pointer()
-                        .rounded_full()
-                        .hover(move |s| s.bg(hover_bg))
-                        .p(px(2.0))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_popover(CommunityPopover::IdentitySwitcher, cx);
-                            }),
-                        )
-                        .child(match active_actor {
-                            Some(a) => render_bsky_user_avatar(
-                                &a.actor_id,
-                                &a.display_name,
-                                a.actor_kind,
-                                BskyAvatarKind::User,
-                                a.avatar_media_id.as_deref(),
-                                &a.avatar_shape,
-                                &a.avatar_color,
-                                28.0,
-                                false,
-                                false,
-                                &base_url,
-                                &bsky,
-                                &pal,
-                            ),
-                            None => render_bsky_user_avatar(
-                                "",
-                                "",
-                                ActorKind::Human,
-                                BskyAvatarKind::User,
-                                None,
-                                "classic",
-                                "",
-                                28.0,
-                                false,
-                                false,
-                                &base_url,
-                                &bsky,
-                                &pal,
-                            ),
-                        }),
+                        .w(px(68.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_start()
+                        .child(
+                            div()
+                                .id("compact-act-as-btn")
+                                .cursor_pointer()
+                                .rounded_full()
+                                .hover(move |s| s.bg(hover_bg))
+                                .p(px(2.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_popover(CommunityPopover::IdentitySwitcher, cx);
+                                    }),
+                                )
+                                .child(match active_actor {
+                                    Some(a) => render_bsky_user_avatar(
+                                        &a.actor_id,
+                                        &a.display_name,
+                                        a.actor_kind,
+                                        BskyAvatarKind::User,
+                                        a.avatar_media_id.as_deref(),
+                                        &a.avatar_shape,
+                                        &a.avatar_color,
+                                        28.0,
+                                        false,
+                                        false,
+                                        &base_url,
+                                        &bsky,
+                                        &pal,
+                                    ),
+                                    None => render_bsky_user_avatar(
+                                        "",
+                                        "",
+                                        ActorKind::Human,
+                                        BskyAvatarKind::User,
+                                        None,
+                                        "classic",
+                                        "",
+                                        28.0,
+                                        false,
+                                        false,
+                                        &base_url,
+                                        &bsky,
+                                        &pal,
+                                    ),
+                                }),
+                        ),
                 )
                 .child(
                     div()
@@ -980,26 +995,60 @@ pub fn render_compact_top_nav(
                 )
                 .child(
                     div()
-                        .id("compact-feeds-hash-btn")
-                        .cursor_pointer()
-                        .w(px(32.0))
-                        .h(px(32.0))
-                        .rounded_full()
-                        .hover(move |s| s.bg(hover_bg))
+                        .w(px(68.0))
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .text_size(bsky.fs(16.9))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(bsky.text_contrast_medium))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.navigate_to(CommunityRoute::FeedsDirectory, cx);
-                            }),
+                        .justify_end()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .id("community-algo-tuner-btn")
+                                .cursor_pointer()
+                                .w(px(30.0))
+                                .h(px(30.0))
+                                .rounded_full()
+                                .hover(move |s| s.bg(hover_bg))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.algo_draft = this.state.algo_prefs.clone();
+                                        this.toggle_popover(CommunityPopover::AlgoTuner, cx);
+                                    }),
+                                )
+                                .child(tg_icon(
+                                    IconName::SparkleAlgo,
+                                    15.0,
+                                    bsky.text_contrast_medium,
+                                )),
                         )
-                        .child("#"),
+                        .child(
+                            div()
+                                .id("compact-feeds-hash-btn")
+                                .cursor_pointer()
+                                .w(px(30.0))
+                                .h(px(30.0))
+                                .rounded_full()
+                                .hover(move |s| s.bg(hover_bg))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(bsky.fs(16.9))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(bsky.text_contrast_medium))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.navigate_to(CommunityRoute::FeedsDirectory, cx);
+                                    }),
+                                )
+                                .child("#"),
+                        ),
                 ),
         )
         // Row 2: Compact Bluesky nav strip

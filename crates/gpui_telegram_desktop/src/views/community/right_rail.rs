@@ -35,6 +35,8 @@ pub fn render_right_rail(
         BSKY_RIGHT_NAV_STANDARD_WIDTH_PX
     };
 
+    let compact_rail = rail_w <= BSKY_RIGHT_NAV_COMPACT_WIDTH_PX + 0.5;
+
     div()
         .id("community-right-rail")
         .w(px(rail_w))
@@ -43,24 +45,28 @@ pub fn render_right_rail(
         .bg(rgb(bsky.bg))
         .overflow_y_scroll()
         .track_scroll(&ws.right_rail_scroll_handle)
-        .pl(px(20.0))
-        .pr(px(12.0))
-        .py(px(16.0))
-        .flex()
-        .flex_col()
-        .gap(px(16.0))
-        // 1. DesktopSearch w/ live Human & AI Bot autocomplete dropdown
-        .child(render_desktop_search_box(ws, &bsky, cx))
-        // 2. DesktopFeeds pinned shortcuts
-        .child(render_desktop_feeds_shortcuts(ws, &bsky, cx))
-        // 3. SidebarTrendingTopics (numbered 1..5 + hide toggle)
-        .child(render_sidebar_trending_card(ws, &bsky, cx))
-        // 4. Featured AI Bots & Who to Follow
-        .child(render_featured_ai_bots_card(ws, &bsky, cx))
-        // 5. Live Bot Pulse
-        .child(render_bot_pulse_card(ws, &bsky, cx))
-        // 6. Compact Bluesky ATProto Footer
-        .child(render_bsky_right_nav_footer(ws, &bsky, cx))
+        .child(
+            div()
+                .w_full()
+                .pl(px(if compact_rail { 14.0 } else { 20.0 }))
+                .pr(px(if compact_rail { 10.0 } else { 12.0 }))
+                .py(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(16.0))
+                // 1. DesktopSearch w/ live Human & AI Bot autocomplete dropdown
+                .child(render_desktop_search_box(ws, &bsky, cx))
+                // 2. DesktopFeeds pinned shortcuts
+                .child(render_desktop_feeds_shortcuts(ws, &bsky, cx))
+                // 3. SidebarTrendingTopics (numbered 1..5 + hide toggle)
+                .child(render_sidebar_trending_card(ws, &bsky, cx))
+                // 4. Featured AI Bots & Who to Follow
+                .child(render_featured_ai_bots_card(ws, &bsky, cx))
+                // 5. Live Bot Pulse
+                .child(render_bot_pulse_card(ws, &bsky, cx))
+                // 6. Compact Bluesky ATProto Footer
+                .child(render_bsky_right_nav_footer(ws, &bsky, cx)),
+        )
         .into_any_element()
 }
 

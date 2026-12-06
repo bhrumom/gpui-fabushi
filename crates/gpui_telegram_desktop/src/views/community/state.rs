@@ -689,7 +689,8 @@ impl Default for BlueskyLayoutSpec {
 }
 
 impl BlueskyLayoutSpec {
-    /// Resolves exact Bluesky `social-app` column geometry with NaN/Infinity/negative clamping.
+    /// Resolves exact Bluesky `social-app` column geometry with NaN/Infinity/negative clamping
+    /// and host-chrome available-width overflow protection.
     pub fn resolve(window_w: f32, host_sidebar_w: f32) -> Self {
         let safe_w = if window_w.is_finite() {
             window_w.clamp(320.0, 16_384.0)
@@ -701,7 +702,12 @@ impl BlueskyLayoutSpec {
         } else {
             0.0
         };
-        if safe_w >= 1300.0 {
+        let avail_pane_w = (safe_w - safe_sb).max(0.0);
+        // Column totals include 2px center hairline borders + 2px host workspace card border:
+        // - FullThreeCol:         240 + 602 + 300 + 2 = 1144px
+        // - CompactThreeColOffset: 80 + 602 + 250 + 2 =  934px
+        // - TwoColMinimal:         80 + 602 +   0 + 2 =  684px
+        if safe_w >= 1300.0 && avail_pane_w >= 1144.0 {
             Self {
                 breakpoint: BlueskyBreakpoint::FullThreeCol,
                 columns: 3,
@@ -713,7 +719,7 @@ impl BlueskyLayoutSpec {
                 right_nav_width_px: 300.0,
                 horizontal_overflow_px: 0.0,
             }
-        } else if safe_w >= 1100.0 {
+        } else if safe_w >= 1100.0 && avail_pane_w >= 934.0 {
             Self {
                 breakpoint: BlueskyBreakpoint::CompactThreeColOffset,
                 columns: 3,
@@ -725,7 +731,7 @@ impl BlueskyLayoutSpec {
                 right_nav_width_px: 250.0,
                 horizontal_overflow_px: 0.0,
             }
-        } else if safe_w >= 800.0 {
+        } else if safe_w >= 800.0 && avail_pane_w >= 684.0 {
             Self {
                 breakpoint: BlueskyBreakpoint::TwoColMinimal,
                 columns: 2,
@@ -738,7 +744,7 @@ impl BlueskyLayoutSpec {
                 horizontal_overflow_px: 0.0,
             }
         } else {
-            let avail = (safe_w - safe_sb).clamp(0.0, 600.0);
+            let avail = avail_pane_w.clamp(0.0, 600.0);
             Self {
                 breakpoint: BlueskyBreakpoint::MobileOneCol,
                 columns: 1,

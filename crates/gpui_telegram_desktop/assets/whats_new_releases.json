@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.4.7",
+    "date": "2026-12-06",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.4.7",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复社区（信息流 / 广场）页面在窗口尺寸变小（1100–1300px 紧凑三栏及更窄视口）时出现的布局错位问题：移除中心栏上的负左边距，彻底解决左侧导航栏被遮挡、整行容器折叠导致左半屏大面积空白以及右侧栏被裁切出窗口边缘的故障。",
+            "增强社区页面响应式与小窗口适配：按扣除宿主侧栏后的实际可用宽度自动降级栏数避免横向溢出，左侧导航栏与右侧栏均支持平滑纵向滚动且不挤压卡片，窄屏（<800px）去除重复顶部蝴蝶导航条并保留算法调节入口。",
+            "修复定时任务 `cronjob_manage` 的 `run_now` 分支在跨 `.await` 时持有 `MutexGuard` 导致多平台编译失败的问题，保障零 Token 脚本工作流与定时任务正常发布运行。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed Community (Feed / Discover) layout collapse when shrinking the desktop window into compact widths (1100–1300px and narrower): removed the negative left margin on the center column that occluded LeftNav behind the feed, collapsed the auto-width flex row, left an empty left half, and clipped RightNav off the right edge.",
+            "Hardened Community responsive layout for smaller windows: guarded multi-column breakpoints against actual available pane width after host chrome, made LeftNav and RightNav smoothly scrollable without clipping or card squashing on shorter windows, and deduplicated the mobile (<800px) butterfly header while keeping the Algo Tuner accessible.",
+            "Fixed a non-`Send` `MutexGuard` held across `.await` in `cronjob_manage` (`run_now`) so zero-token script workflows and cross-platform builds compile cleanly."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.4.5",
     "date": "2026-12-06",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.4.5",

@@ -5175,6 +5175,7 @@ impl CommunityWorkspace {
             .id("community-workspace-root")
             .relative()
             .flex_1()
+            .w_full()
             .min_w(px(0.0))
             .h_full()
             .bg(rgb(bsky.bg))
@@ -5192,28 +5193,31 @@ impl CommunityWorkspace {
                     .justify_center()
                     .child(
                         div()
+                            .id("bsky-columns-row")
                             .h_full()
+                            .max_w_full()
                             .flex()
                             .when(is_mobile, |row| row.w_full().max_w(px(600.0)))
                             .when(!is_mobile, |row| {
                                 row.child(render_left_nav(self, cx))
                             })
                             .child(
+                                // Note: Do NOT apply negative `ml(bsky_layout.center_offset_x_px)` here.
+                                // Centering the flex row `[left_nav, center, right_rail]` via the parent's
+                                // `justify_center()` already positions the narrower 80px LeftNav + 602px Center
+                                // + 250px RightNav with the Bluesky optical shift without overlapping LeftNav
+                                // or triggering Taffy's negative-margin auto-width collapse on the row container.
                                 div()
                                     .id("bsky-center-column")
                                     .h_full()
-                                    .flex_shrink_0()
                                     .when(is_mobile, |c| c.flex_1().min_w(px(0.0)).max_w(px(600.0)))
                                     .when(!is_mobile, |c| {
                                         c.w(px(602.0))
+                                            .flex_shrink_0()
                                             .border_l_1()
                                             .border_r_1()
                                             .border_color(rgb(bsky.border_contrast_low))
                                     })
-                                    .when(
-                                        bsky_layout.center_offset_x_px.abs() > 0.5,
-                                        |c| c.ml(px(bsky_layout.center_offset_x_px)),
-                                    )
                                     .overflow_hidden()
                                     .flex()
                                     .flex_col()

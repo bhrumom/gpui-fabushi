@@ -5659,6 +5659,8 @@ impl Render for AppShell {
                             .flex_1()
                             .min_w(px(0.0))
                             .h_full()
+                            .flex()
+                            .flex_col()
                             .overflow_hidden()
                             .child(cw.clone()),
                     )

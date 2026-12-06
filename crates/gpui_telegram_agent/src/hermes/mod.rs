@@ -4582,6 +4582,7 @@ impl HermesEngine {
         focus: Option<&str>,
         reason: ContextCompactionReason,
         force: bool,
+        existing_compaction: Option<(&str, i64)>,
     ) -> std::result::Result<
         (
             Vec<MessageRecord>,
@@ -4606,9 +4607,14 @@ impl HermesEngine {
             None,
         );
         let before_tokens = before_state.usage.used_tokens;
-        let started_at_ms = Utc::now().timestamp_millis();
         let started_inst = std::time::Instant::now();
-        let compaction_id = format!("cmp_{}", Uuid::new_v4().simple());
+        let (compaction_id, started_at_ms) = match existing_compaction {
+            Some((id, started)) => (id.to_string(), started),
+            None => (
+                format!("cmp_{}", Uuid::new_v4().simple()),
+                Utc::now().timestamp_millis(),
+            ),
+        };
 
         let pinned_ids = self.session_settings(session_id).pinned_message_ids;
         let mut ctx_msgs: Vec<ContextMessage> = history_records
@@ -4894,6 +4900,7 @@ impl HermesEngine {
                 focus,
                 reason,
                 reason == ContextCompactionReason::Manual,
+                None,
             )
             .await
         {
@@ -7165,6 +7172,7 @@ impl HermesEngine {
                     None,
                     ContextCompactionReason::Auto,
                     true,
+                    Some((running_cmp.id.as_str(), running_cmp.started_at_ms)),
                 )
                 .await
             {
@@ -8334,6 +8342,7 @@ impl HermesEngine {
                             None,
                             ContextCompactionReason::Auto,
                             true,
+                            Some((running_cmp.id.as_str(), running_cmp.started_at_ms)),
                         )
                         .await
                     {

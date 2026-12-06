@@ -1864,90 +1864,6 @@ impl CanonicalComposer {
         )
     }
 
-    fn render_agent_mode_strip(&self, cx: &mut Context<Self>) -> AnyElement {
-        let is_zh = self.lang_id.starts_with("zh");
-        let pal = self.palette;
-        let modes = [
-            (
-                AgentMode::Build,
-                if is_zh { "构建 Build" } else { "Build" },
-                0x2AABEEu32,
-            ),
-            (
-                AgentMode::Plan,
-                if is_zh { "规划 Plan" } else { "Plan" },
-                0x9B51E0u32,
-            ),
-            (
-                AgentMode::Explore,
-                if is_zh { "探索 Explore" } else { "Explore" },
-                0x27AE60u32,
-            ),
-        ];
-
-        div()
-            .id("fabushi-agent-mode-strip")
-            .pb(px(4.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .children(modes.into_iter().map(|(mode, label, col)| {
-                        let active = self.agent_mode == mode;
-                        div()
-                            .id(SharedString::from(format!("agent-mode-{}", mode.as_str())))
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(999.0))
-                            .cursor_pointer()
-                            .bg(if active {
-                                TdesktopThemePalette::rgba_with_alpha(col, 0.2)
-                            } else {
-                                TdesktopThemePalette::rgba_with_alpha(pal.border_fg, 0.2)
-                            })
-                            .border_1()
-                            .border_color(if active {
-                                rgb(col).into()
-                            } else {
-                                TdesktopThemePalette::rgba_with_alpha(pal.border_fg, 0.35)
-                            })
-                            .text_size(px(10.5))
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(rgb(if active { col } else { pal.text_secondary }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.agent_mode = mode;
-                                    this.pending_agent_mode_change = Some(mode);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(label)
-                    })),
-            )
-            .child(
-                div()
-                    .text_size(px(10.0))
-                    .text_color(rgb(pal.text_secondary))
-                    .child(if is_zh {
-                        "Tab / Shift+Tab 切换模式 · !cmd 直连终端"
-                    } else {
-                        "Tab / Shift+Tab cycle mode · !cmd shell"
-                    }),
-            )
-            .into_any_element()
-    }
-
     pub fn apply_theme(&mut self, palette: TdesktopThemePalette, lang_id: impl Into<String>) {
         self.palette = palette;
         self.lang_id = lang_id.into();
@@ -2048,8 +1964,6 @@ impl Render for CanonicalComposer {
         let shell_mode_banner = (!self.is_compose_isolated)
             .then(|| self.render_shell_mode_banner(cx))
             .flatten();
-        let agent_mode_strip = (!self.is_compose_isolated && self.hermes_slash_enabled)
-            .then(|| self.render_agent_mode_strip(cx));
         let context_ref_strip = self.render_context_ref_strip(context_badges, cx);
         let banner = render_composer_context_banner(
             self.replying_to.as_ref(),
@@ -2168,7 +2082,6 @@ impl Render for CanonicalComposer {
             .when_some(ac_popup, |el, pop| el.child(wrap_center(pop, false)))
             .when_some(queue_bar, |el, bar| el.child(wrap_center(bar, false)))
             .when_some(shell_mode_banner, |el, b| el.child(wrap_center(b, false)))
-            .when_some(agent_mode_strip, |el, s| el.child(wrap_center(s, false)))
             .when(self.attachments_drawer.is_open, |el| {
                 el.child(wrap_center(
                     render_attachments_drawer_with_apps(

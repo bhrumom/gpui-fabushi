@@ -2140,5 +2140,186 @@ async fn test_openbot_context_usage_streaming_manual_compaction_and_reset() {
     );
 }
 
+#[tokio::test]
+async fn test_auto_compaction_emits_matching_id_for_running_and_completed_events() {
+    use gpui_telegram_agent::{
+        CompressionConfig, ContextCompactionSnapshot, ContextCompactionStatus, HermesEngineConfig,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock auto-compaction server");
+    let addr = listener.local_addr().unwrap();
+    let call_counter = Arc::new(AtomicUsize::new(0));
+    let call_counter_srv = call_counter.clone();
+
+    std::thread::spawn(move || {
+        for _ in 0..12 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let n = call_counter_srv.fetch_add(1, Ordering::SeqCst);
+            let mut req_buf = [0u8; 65536];
+            let read_n = stream.read(&mut req_buf).unwrap_or(0);
+            let req_str = String::from_utf8_lossy(&req_buf[..read_n]).to_string();
+
+            let is_compaction_summary = req_str.contains("CONTEXT CHECKPOINT")
+                || req_str.contains("conversation checkpoint")
+                || req_str.contains("context compaction")
+                || req_str.contains("handoff summary");
+            let is_stream = req_str.contains("\"stream\":true");
+
+            if is_compaction_summary || !is_stream {
+                let body = json!({
+                    "id": format!("chatcmpl-autocmp-{n}"),
+                    "object": "chat.completion",
+                    "model": "gpt-4o",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Goal: auto-compaction ID match test.\nProgress: summarized earlier turns.\nNext: answer latest question."
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 500,
+                        "completion_tokens": 60,
+                        "total_tokens": 560
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            } else {
+                let reply_text = format!(
+                    "Turn #{n} response body with substantial context content. {}",
+                    "context-detail ".repeat(120)
+                );
+                let sse = format!(
+                    "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                    json!({
+                        "id": format!("chatcmpl-autoturn-{n}"),
+                        "object": "chat.completion.chunk",
+                        "model": "gpt-4o",
+                        "choices": [{"index": 0, "delta": {"content": reply_text}, "finish_reason": null}]
+                    }),
+                    json!({
+                        "id": format!("chatcmpl-autoturn-{n}"),
+                        "object": "chat.completion.chunk",
+                        "model": "gpt-4o",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": {
+                            "prompt_tokens": 3000 + (n as u64 * 1200),
+                            "completion_tokens": 200,
+                            "total_tokens": 3200 + (n as u64 * 1200)
+                        }
+                    }),
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    let dir = TempDir::new().expect("temp dir");
+    let engine = HermesEngine::new(HermesEngineConfig {
+        workspace_root: dir.path().to_path_buf(),
+        data_dir: Some(dir.path().to_path_buf()),
+        context_compression: CompressionConfig {
+            trigger_ratio: 0.01,
+            preserve_head_turns: 1,
+            preserve_tail_turns: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .expect("open engine with low auto-compaction threshold");
+    engine.providers().set_allow_local_fallback(false);
+    let cfg = ProviderConfig::openai_compatible(
+        "mock_autocmp",
+        "Mock Auto Compaction Provider",
+        format!("http://{addr}/v1"),
+        "gpt-4o",
+        "sk-mock-autocmp",
+    );
+    engine.providers().register_provider(cfg);
+    engine
+        .providers()
+        .set_active("mock_autocmp", Some("gpt-4o"))
+        .expect("activate provider");
+
+    let session_id = "openbot_auto_cmp_id_match_session";
+    let mut compaction_events: Vec<ContextCompactionSnapshot> = Vec::new();
+    for i in 0..4 {
+        let mut req = HermesTurnRequest::new(format!(
+            "Auto-compaction turn #{i}: inspect workflow run history and diagnose errors {}",
+            "payload ".repeat(120)
+        ))
+        .with_session(session_id)
+        .with_chat_bot(777, "700");
+        req.preset = Some(ToolsetPreset::Minimal);
+
+        let mut rx = engine.run_turn_stream(req).await.expect("run turn");
+        while let Some(ev) = rx.recv().await {
+            if let HermesEvent::ContextCompaction { compaction, .. } = ev {
+                compaction_events.push(compaction);
+            }
+        }
+        if compaction_events
+            .iter()
+            .any(|c| c.status == ContextCompactionStatus::Completed)
+        {
+            break;
+        }
+    }
+
+    assert!(
+        !compaction_events.is_empty() && compaction_events.len() % 2 == 0,
+        "compaction events must come in Running -> Completed/Failed pairs: {compaction_events:?}"
+    );
+    let mut saw_completed_pair = false;
+    for pair in compaction_events.chunks_exact(2) {
+        let start = &pair[0];
+        let end = &pair[1];
+        assert_eq!(
+            start.status,
+            ContextCompactionStatus::Running,
+            "first event in pair must be Running: {pair:?}"
+        );
+        assert!(
+            matches!(
+                end.status,
+                ContextCompactionStatus::Completed | ContextCompactionStatus::Failed
+            ),
+            "second event in pair must be terminal (Completed/Failed): {pair:?}"
+        );
+        assert_eq!(
+            end.id, start.id,
+            "terminal compaction event must reuse Running compaction_id so UI updates the spinner in-place"
+        );
+        assert_eq!(
+            end.started_at_ms, start.started_at_ms,
+            "terminal compaction event must preserve Running started_at_ms"
+        );
+        if end.status == ContextCompactionStatus::Completed {
+            saw_completed_pair = true;
+        }
+    }
+    assert!(
+        saw_completed_pair,
+        "auto-compaction test must exercise at least one Running -> Completed pair: {compaction_events:?}"
+    );
+}
+
 
 

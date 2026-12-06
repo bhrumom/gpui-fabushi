@@ -243,3 +243,142 @@ fn inline_compaction_marker_upserts_in_place_and_supports_removal() {
     stage.remove_context_compaction_marker(303, "cmp-99");
     assert!(stage.messages.is_empty());
 }
+
+#[test]
+fn compaction_completion_replaces_running_marker_even_with_different_id_and_prunes_duplicates() {
+    let mut stage = ConversationStage::new();
+    stage.set_chat(404, "Fabushi", "bot", "FA", 0x007CF7);
+
+    let running_1 = ContextCompactionSnapshot {
+        id: "cmp-run-1".into(),
+        started_at_ms: 1_700_000_000_000,
+        status: ContextCompactionStatus::Running,
+        before_tokens: Some(177_000),
+        after_tokens: None,
+        expected_ms: Some(8_000),
+        reason: Some(ContextCompactionReason::Auto),
+        summarized_messages: None,
+        error_message: None,
+    };
+    let running_id = stage.upsert_context_compaction_marker(
+        404,
+        ContextCompactionMarkerModel::from_snapshot(&running_1),
+        "02:16",
+    );
+    assert_eq!(stage.messages.len(), 1);
+
+    // Even if a Completed snapshot arrives with a different compaction_id, it must replace the
+    // Running spinner in-place instead of leaving a spinning "正在压缩上下文" pill above it.
+    let done = ContextCompactionSnapshot {
+        id: "cmp-done-different-id".into(),
+        started_at_ms: 1_700_000_060_000,
+        status: ContextCompactionStatus::Completed,
+        before_tokens: Some(177_000),
+        after_tokens: Some(10_000),
+        expected_ms: Some(8_000),
+        reason: Some(ContextCompactionReason::Auto),
+        summarized_messages: Some(12),
+        error_message: None,
+    };
+    let done_id = stage.upsert_context_compaction_marker(
+        404,
+        ContextCompactionMarkerModel::from_snapshot(&done),
+        "02:17",
+    );
+    assert_eq!(done_id, running_id);
+    assert_eq!(stage.messages.len(), 1);
+    match &stage.messages[0].content {
+        MessageContent::ContextCompactionMarker(m) => {
+            assert_eq!(m.status, ContextCompactionStatus::Completed);
+            assert_eq!(m.compaction_id, "cmp-done-different-id");
+            assert_eq!(m.summary_text(true), "上下文已压缩 · 17.7万 → 1万 个 token");
+        }
+        other => panic!("expected completed ContextCompactionMarker, got {other:?}"),
+    }
+}
+
+#[test]
+fn decode_persisted_local_chat_messages_filters_stale_running_compaction_markers() {
+    let mut stage = ConversationStage::new();
+    stage.set_chat(505, "Fabushi", "bot", "FA", 0x007CF7);
+
+    let running_marker = ContextCompactionMarkerModel {
+        compaction_id: "cmp-stale-run".into(),
+        status: ContextCompactionStatus::Running,
+        before_tokens: Some(177_000),
+        after_tokens: None,
+        reason: Some(ContextCompactionReason::Auto),
+    };
+    let completed_marker = ContextCompactionMarkerModel {
+        compaction_id: "cmp-finished".into(),
+        status: ContextCompactionStatus::Completed,
+        before_tokens: Some(177_000),
+        after_tokens: Some(10_000),
+        reason: Some(ContextCompactionReason::Auto),
+    };
+    stage.upsert_context_compaction_marker(505, running_marker, "02:16");
+    let running_msg = stage.messages[0].clone();
+    stage.remove_context_compaction_marker(505, "cmp-stale-run");
+    stage.upsert_context_compaction_marker(505, completed_marker, "02:17");
+    let completed_msg = stage.messages[0].clone();
+
+    let entries = vec![
+        gpui_telegram_client::cache::PersistedLocalChatMessage {
+            chat_id: 505,
+            local_msg_id: running_msg.id,
+            anchor_remote_msg_id: 100,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+            payload_json: serde_json::to_string(&running_msg).unwrap(),
+        },
+        gpui_telegram_client::cache::PersistedLocalChatMessage {
+            chat_id: 505,
+            local_msg_id: completed_msg.id,
+            anchor_remote_msg_id: 100,
+            created_at_ms: 1_700_000_060_000,
+            updated_at_ms: 1_700_000_060_000,
+            payload_json: serde_json::to_string(&completed_msg).unwrap(),
+        },
+    ];
+
+    let (decoded, anchors) =
+        gpui_telegram_desktop::views::app_shell::shell_truth::decode_persisted_local_chat_messages(
+            &entries,
+        );
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(anchors.len(), 1);
+    match &decoded[0].content {
+        MessageContent::ContextCompactionMarker(m) => {
+            assert_eq!(m.status, ContextCompactionStatus::Completed);
+            assert_eq!(m.compaction_id, "cmp-finished");
+        }
+        other => panic!("expected completed marker only, got {other:?}"),
+    }
+}
+
+#[test]
+fn stage_and_composer_omit_duplicate_thinking_capsule_and_agent_mode_strip() {
+    let crate_dir = env!("CARGO_MANIFEST_DIR");
+    let stage_src = std::fs::read_to_string(
+        std::path::Path::new(crate_dir).join("src/views/conversation_stage.rs"),
+    )
+    .expect("read conversation_stage.rs");
+    assert!(
+        !stage_src.contains("render_activity_capsule("),
+        "ConversationStage::render must not render duplicate bottom Thinking activity capsule"
+    );
+
+    let composer_src = std::fs::read_to_string(
+        std::path::Path::new(crate_dir).join("src/views/canonical_composer.rs"),
+    )
+    .expect("read canonical_composer.rs");
+    assert!(
+        !composer_src.contains("fabushi-agent-mode-strip"),
+        "CanonicalComposer must not render the Build/Plan/Explore mode strip above the input box"
+    );
+    assert!(
+        !composer_src.contains("Tab / Shift+Tab 切换模式"),
+        "CanonicalComposer must not render the Tab / Shift+Tab hint above the input box"
+    );
+}
+

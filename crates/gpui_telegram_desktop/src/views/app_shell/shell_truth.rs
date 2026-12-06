@@ -1897,6 +1897,13 @@ pub fn decode_persisted_local_chat_messages(
     let mut anchors = Vec::with_capacity(entries.len());
     for entry in entries {
         if let Ok(model) = serde_json::from_str::<MessageItemModel>(&entry.payload_json) {
+            if matches!(
+                &model.content,
+                MessageContent::ContextCompactionMarker(marker)
+                    if marker.status == gpui_telegram_agent::ContextCompactionStatus::Running
+            ) {
+                continue;
+            }
             if model.is_local_only() {
                 anchors.push((model.id, entry.anchor_remote_msg_id, entry.created_at_ms));
                 models.push(model);

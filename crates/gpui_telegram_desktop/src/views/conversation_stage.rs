@@ -38,7 +38,7 @@ use crate::views::openbot::steps_and_trace::{
     TraceSpanKind, TraceWaterfallState, render_interactive_trace_waterfall_modal,
 };
 use crate::views::stage::activity_capsule::{
-    ActivityCapsuleAction, ActivityCapsuleState, ActivityClockEntity, render_activity_capsule,
+    ActivityCapsuleAction, ActivityCapsuleState, ActivityClockEntity,
 };
 pub use crate::views::stage::cards::*;
 use crate::views::stage::history_drag_area::HistoryDragArea;
@@ -2692,6 +2692,9 @@ impl ConversationStage {
         entry.apply_compaction_snapshot(snap);
         if self.active_chat_id == Some(chat_id) {
             self.context_usage = Some(entry.clone());
+            if snap.status != gpui_telegram_agent::ContextCompactionStatus::Running {
+                self.compaction_tick_gen = self.compaction_tick_gen.wrapping_add(1);
+            }
         }
     }
 
@@ -2978,16 +2981,33 @@ impl ConversationStage {
         marker: crate::views::openbot::ContextCompactionMarkerModel,
         timestamp: &str,
     ) -> u64 {
+        let is_terminal = marker.status != gpui_telegram_agent::ContextCompactionStatus::Running;
         let existing_id = {
             let find_id = |list: &[MessageItemModel]| {
-                list.iter().rev().find_map(|m| {
-                    matches!(
-                        &m.content,
-                        MessageContent::ContextCompactionMarker(prev)
-                            if prev.compaction_id == marker.compaction_id
-                    )
-                    .then_some(m.id)
-                })
+                list.iter()
+                    .rev()
+                    .find_map(|m| {
+                        matches!(
+                            &m.content,
+                            MessageContent::ContextCompactionMarker(prev)
+                                if prev.compaction_id == marker.compaction_id
+                        )
+                        .then_some(m.id)
+                    })
+                    .or_else(|| {
+                        if !is_terminal {
+                            return None;
+                        }
+                        list.iter().rev().find_map(|m| {
+                            matches!(
+                                &m.content,
+                                MessageContent::ContextCompactionMarker(prev)
+                                    if prev.status
+                                        == gpui_telegram_agent::ContextCompactionStatus::Running
+                            )
+                            .then_some(m.id)
+                        })
+                    })
             };
             if self.is_viewing_main_chat(chat_id) {
                 find_id(&self.messages)
@@ -3026,36 +3046,64 @@ impl ConversationStage {
         });
 
         let update_list = |list: &mut Vec<MessageItemModel>| {
-            if let Some(existing) = list.iter_mut().rev().find(|m| {
-                m.id == target_id
-                    || matches!(
-                        &m.content,
-                        MessageContent::ContextCompactionMarker(prev)
-                            if prev.compaction_id == marker.compaction_id
-                    )
-            }) {
+            let matched_idx = list
+                .iter()
+                .rposition(|m| {
+                    m.id == target_id
+                        || matches!(
+                            &m.content,
+                            MessageContent::ContextCompactionMarker(prev)
+                                if prev.compaction_id == marker.compaction_id
+                        )
+                })
+                .or_else(|| {
+                    if !is_terminal {
+                        return None;
+                    }
+                    list.iter().rposition(|m| {
+                        matches!(
+                            &m.content,
+                            MessageContent::ContextCompactionMarker(prev)
+                                if prev.status
+                                    == gpui_telegram_agent::ContextCompactionStatus::Running
+                        )
+                    })
+                });
+            if let Some(idx) = matched_idx {
+                let existing = &mut list[idx];
                 existing.id = target_id;
                 existing.content = MessageContent::ContextCompactionMarker(marker.clone());
                 if !timestamp.trim().is_empty() {
                     existing.timestamp = timestamp.to_string();
                 }
-                return;
+            } else {
+                list.push(MessageItemModel {
+                    id: target_id,
+                    sender_id: 0,
+                    sender_name: "System".to_string(),
+                    avatar_initials: "SY".to_string(),
+                    avatar_color: 0x6B7280,
+                    direction: MessageDirection::Incoming,
+                    timestamp: timestamp.to_string(),
+                    delivery_status: DeliveryStatus::Read,
+                    reply_to: None,
+                    reactions: Vec::new(),
+                    content: MessageContent::ContextCompactionMarker(marker.clone()),
+                    bot_keyboard: None,
+                    is_pinned: false,
+                });
             }
-            list.push(MessageItemModel {
-                id: target_id,
-                sender_id: 0,
-                sender_name: "System".to_string(),
-                avatar_initials: "SY".to_string(),
-                avatar_color: 0x6B7280,
-                direction: MessageDirection::Incoming,
-                timestamp: timestamp.to_string(),
-                delivery_status: DeliveryStatus::Read,
-                reply_to: None,
-                reactions: Vec::new(),
-                content: MessageContent::ContextCompactionMarker(marker.clone()),
-                bot_keyboard: None,
-                is_pinned: false,
-            });
+            if is_terminal {
+                list.retain(|m| {
+                    m.id == target_id
+                        || !matches!(
+                            &m.content,
+                            MessageContent::ContextCompactionMarker(prev)
+                                if prev.status
+                                    == gpui_telegram_agent::ContextCompactionStatus::Running
+                        )
+                });
+            }
         };
 
         if self.is_viewing_main_chat(chat_id) {
@@ -4666,29 +4714,6 @@ impl Render for ConversationStage {
             self.session_hud
                 .update_context(ctx_usage.used_tokens, ctx_usage.window_tokens);
         }
-        let capsule_active = self.activity_capsule.is_active();
-        if capsule_active {
-            let now_ms = stage_now_ms();
-            let is_dark = self.palette.mode.is_dark();
-            let muted_hex = self.palette.text_secondary;
-            let clock_entity = self
-                .activity_clock_entity
-                .get_or_insert_with(|| cx.new(|_| ActivityClockEntity::new(is_dark, muted_hex)));
-            clock_entity.update(cx, |ent, ent_cx| {
-                ent.is_dark = is_dark;
-                ent.text_color_hex = muted_hex;
-                if !ent.is_active {
-                    ent.sync_activity(true, now_ms, ent_cx);
-                }
-            });
-        } else if let Some(clock_entity) = &self.activity_clock_entity {
-            let now_ms = stage_now_ms();
-            clock_entity.update(cx, |ent, ent_cx| {
-                if ent.is_active {
-                    ent.sync_activity(false, now_ms, ent_cx);
-                }
-            });
-        }
 
         self.measured_text_runs.borrow_mut().clear();
         let message_rows = if is_apple {
@@ -5683,44 +5708,6 @@ impl Render for ConversationStage {
                             )
                         },
                     )
-                    .when(self.activity_capsule.is_active(), |el| {
-                        let now_ms = stage_now_ms();
-                        el.child(
-                            div()
-                                .w_full()
-                                .max_w(px(760.0))
-                                .mx_auto()
-                                .px(px(16.0))
-                                .py(px(6.0))
-                                .flex_shrink_0()
-                                .child(render_activity_capsule(
-                                    &self.activity_capsule,
-                                    self.activity_clock_entity.as_ref(),
-                                    now_ms,
-                                    &self.palette,
-                                    &self.lang_id,
-                                    cx,
-                                    |this, action, cx| {
-                                        let now = stage_now_ms();
-                                        match action {
-                                            ActivityCapsuleAction::HoverChanged(h) => {
-                                                this.activity_capsule.hovered = h;
-                                            }
-                                            ActivityCapsuleAction::RequestStop => {
-                                                this.request_stop_active_turn(now);
-                                                this.pending_capsule_action = Some(action);
-                                            }
-                                            ActivityCapsuleAction::BackgroundDetach => {
-                                                if this.try_background_detach() {
-                                                    this.pending_capsule_action = Some(action);
-                                                }
-                                            }
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                        )
-                    })
                     .when(bottom_spacer_height > 0.0, |el| {
                         el.child(div().id("stage-bottom-spacer").w_full().h(px(bottom_spacer_height)).flex_shrink_0())
                     }),

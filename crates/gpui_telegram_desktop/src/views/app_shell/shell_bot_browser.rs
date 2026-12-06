@@ -5159,11 +5159,13 @@ impl AppShell {
                                 };
                                 (vm, mid)
                             });
-                            shell.persist_local_chat_message_from_stage(
-                                chat_id,
-                                marker_local_id,
-                                cx,
-                            );
+                            if !is_running {
+                                shell.persist_local_chat_message_from_stage(
+                                    chat_id,
+                                    marker_local_id,
+                                    cx,
+                                );
+                            }
                             if let Some(vm) = updated_vm {
                                 let pop_open = shell.stage.read(cx).context_popover_open;
                                 shell.composer.update(cx, |c, ccx| {
@@ -6408,7 +6410,15 @@ impl AppShell {
         // Preserve any active in-flight compaction status or recent 2s green completion banner
         // when inspecting static state mid-compaction.
         if let Some(prev) = prev_vm {
-            if prev.compacting {
+            let vm_finished_prev = matches!(
+                vm.compaction_status,
+                Some(
+                    gpui_telegram_agent::ContextCompactionStatus::Completed
+                        | gpui_telegram_agent::ContextCompactionStatus::Failed
+                )
+            ) && (vm.compaction_id == prev.compaction_id
+                || vm.compaction_started_at_ms >= prev.compaction_started_at_ms);
+            if prev.compacting && !vm_finished_prev {
                 vm.compacting = true;
                 vm.compaction_id = prev.compaction_id;
                 vm.compaction_status = prev.compaction_status;
@@ -6528,18 +6538,17 @@ impl AppShell {
             crate::views::openbot::ContextCompactionMarkerModel::from_snapshot(&running_snap);
         let ts = format_authoritative_timestamp(Some(started_ms_i64));
 
-        let (updated_vm, running_marker_id) = self.stage.update(cx, |st, st_cx| {
+        let updated_vm = self.stage.update(cx, |st, st_cx| {
             st.context_popover_open = false;
             st.set_context_manual_error_for_chat(chat_id, None);
             st.apply_compaction_snapshot_for_chat(chat_id, &running_snap);
-            let mid = st.upsert_context_compaction_marker(chat_id, running_marker, &ts);
+            let _ = st.upsert_context_compaction_marker(chat_id, running_marker, &ts);
             if st.active_chat_id == Some(chat_id) {
                 st.start_compaction_ticker(st_cx);
             }
             st_cx.notify();
-            (st.context_usage.clone(), mid)
+            st.context_usage.clone()
         });
-        self.persist_local_chat_message_from_stage(chat_id, running_marker_id, cx);
         self.composer.update(cx, |c, ccx| {
             c.set_context_usage(updated_vm, false);
             c.start_compaction_animation(ccx);

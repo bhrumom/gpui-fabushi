@@ -1,1 +1,1 @@
-# gpui-telegram
+# gpui-fabushi

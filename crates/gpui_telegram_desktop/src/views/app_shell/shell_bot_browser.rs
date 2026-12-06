@@ -5469,6 +5469,7 @@ impl AppShell {
                                         &ts,
                                         txt,
                                     );
+                                    st.ensure_streaming_reveal_ticker(st_cx);
                                     st_cx.notify();
                                 });
                             });
@@ -5548,7 +5549,7 @@ impl AppShell {
                                 sb_cx.notify();
                             });
                             shell.stage.update(cx, |st, st_cx| {
-                                st.upsert_streaming_bot_message(
+                                st.finalize_streaming_bot_message(
                                     chat_id,
                                     nonce,
                                     sender_uid,
@@ -5674,8 +5675,12 @@ impl AppShell {
                         thought_buf.clear();
                         last_thought_heading.clear();
 
-                        // Detach any earlier streaming text bubble so post-tool text starts clean.
-                        active_text_stream_nonce = None;
+                        // Detach any earlier streaming text bubble so post-tool text starts clean,
+                        // finalizing its full buffered text if it was already rendered on stage.
+                        let detached_stream_bubble = active_text_stream_nonce.take().and_then(|prev_nonce| {
+                            let trimmed = active_text_accumulated.trim().to_string();
+                            (!trimmed.is_empty()).then_some((prev_nonce, trimmed))
+                        });
                         active_text_stream_start_ms = None;
                         active_text_accumulated.clear();
 
@@ -5724,6 +5729,11 @@ impl AppShell {
                         let steps_snap = live_steps.clone();
                         let act_detail = human_label.clone();
                         let typing_txt = human_label;
+                        let name = bot_name_ui.clone();
+                        let init = bot_initials.clone();
+                        let ts = format_authoritative_timestamp(Some(
+                            chrono::Utc::now().timestamp_millis(),
+                        ));
                         let _ = weak.update(app, |shell, cx| {
                             if !fence.is_valid(shell) {
                                 return;
@@ -5733,9 +5743,29 @@ impl AppShell {
                                 sb_cx.notify();
                             });
                             shell.stage.update(cx, |st, st_cx| {
+                                let mut changed = false;
+                                if let Some((prev_nonce, prev_txt)) = detached_stream_bubble {
+                                    if st.has_message_in_chat(chat_id, prev_nonce) {
+                                        st.finalize_streaming_bot_message(
+                                            chat_id,
+                                            prev_nonce,
+                                            sender_uid,
+                                            &name,
+                                            &init,
+                                            bot_color,
+                                            &ts,
+                                            prev_txt,
+                                        );
+                                        changed = true;
+                                    }
+                                }
                                 if st.active_chat_id == Some(chat_id) {
+                                    st.flush_streaming_reveal();
                                     st.set_live_agent_steps(steps_snap);
                                     st.set_bot_activity(activity_kind, Some(act_detail));
+                                    changed = true;
+                                }
+                                if changed {
                                     st_cx.notify();
                                 }
                             });
@@ -5812,7 +5842,7 @@ impl AppShell {
                             let ts = format_authoritative_timestamp(Some(
                                 chrono::Utc::now().timestamp_millis(),
                             ));
-                            let txt = active_text_accumulated.clone();
+                            let txt = active_text_accumulated.trim_start().to_string();
                             let name = bot_name_ui.clone();
                             let init = bot_initials.clone();
                             let _ = weak.update(app, |shell, cx| {
@@ -5830,6 +5860,7 @@ impl AppShell {
                                         &ts,
                                         txt,
                                     );
+                                    st.ensure_streaming_reveal_ticker(st_cx);
                                     st_cx.notify();
                                 });
                             });
@@ -6092,9 +6123,10 @@ impl AppShell {
                                     } else {
                                         st.set_bot_activity("idle", None);
                                     }
+                                    st.flush_streaming_reveal();
                                 }
                                 for (nonce, chunk_txt) in &pairs_for_ui {
-                                    st.upsert_streaming_bot_message(
+                                    st.finalize_streaming_bot_message(
                                         chat_id,
                                         *nonce,
                                         sender_uid,
@@ -6285,18 +6317,46 @@ impl AppShell {
                                 guard.remove(&chat_id);
                             }
                         }
+                        let partial_stream_bubble = active_text_stream_nonce.take().and_then(|prev_nonce| {
+                            let trimmed = active_text_accumulated.trim().to_string();
+                            (!trimmed.is_empty()).then_some((prev_nonce, trimmed))
+                        });
                         let name = bot_name_ui.clone();
+                        let init = bot_initials.clone();
+                        let ts = format_authoritative_timestamp(Some(
+                            chrono::Utc::now().timestamp_millis(),
+                        ));
                         let _ = weak.update(app, |shell, cx| {
                             if !fence.is_valid(shell) {
                                 return;
                             }
                             let collapsed_plan_ids = shell.stage.update(cx, |st, st_cx| {
+                                let mut changed = false;
+                                if let Some((prev_nonce, prev_txt)) = partial_stream_bubble {
+                                    if st.has_message_in_chat(chat_id, prev_nonce) {
+                                        st.finalize_streaming_bot_message(
+                                            chat_id,
+                                            prev_nonce,
+                                            sender_uid,
+                                            &name,
+                                            &init,
+                                            bot_color,
+                                            &ts,
+                                            prev_txt,
+                                        );
+                                        changed = true;
+                                    }
+                                }
                                 let collapsed =
                                     st.collapse_agent_plan_cards_returning_ids(chat_id, None);
                                 if st.active_chat_id == Some(chat_id) {
+                                    st.flush_streaming_reveal();
                                     st.set_live_agent_steps(Vec::new());
-                                    st_cx.notify();
+                                    changed = true;
                                 } else if !collapsed.is_empty() {
+                                    changed = true;
+                                }
+                                if changed {
                                     st_cx.notify();
                                 }
                                 collapsed
@@ -6332,6 +6392,15 @@ impl AppShell {
                         guard.remove(&chat_id);
                     }
                 }
+                let partial_stream_bubble = active_text_stream_nonce.take().and_then(|prev_nonce| {
+                    let trimmed = active_text_accumulated.trim().to_string();
+                    (!trimmed.is_empty()).then_some((prev_nonce, trimmed))
+                });
+                let name = bot_name_ui.clone();
+                let init = bot_initials.clone();
+                let ts = format_authoritative_timestamp(Some(
+                    chrono::Utc::now().timestamp_millis(),
+                ));
                 let _ = weak.update(app, |shell, cx| {
                     if !fence.is_valid(shell) {
                         return;
@@ -6342,12 +6411,32 @@ impl AppShell {
                         sb_cx.notify();
                     });
                     let collapsed_plan_ids = shell.stage.update(cx, |st, st_cx| {
+                        let mut changed = false;
+                        if let Some((prev_nonce, prev_txt)) = partial_stream_bubble {
+                            if st.has_message_in_chat(chat_id, prev_nonce) {
+                                st.finalize_streaming_bot_message(
+                                    chat_id,
+                                    prev_nonce,
+                                    sender_uid,
+                                    &name,
+                                    &init,
+                                    bot_color,
+                                    &ts,
+                                    prev_txt,
+                                );
+                                changed = true;
+                            }
+                        }
                         let collapsed = st.collapse_agent_plan_cards_returning_ids(chat_id, None);
                         if st.active_chat_id == Some(chat_id) {
                             st.set_live_agent_steps(Vec::new());
                             st.set_bot_activity("idle", None);
-                            st_cx.notify();
+                            st.flush_streaming_reveal();
+                            changed = true;
                         } else if !collapsed.is_empty() {
+                            changed = true;
+                        }
+                        if changed {
                             st_cx.notify();
                         }
                         collapsed

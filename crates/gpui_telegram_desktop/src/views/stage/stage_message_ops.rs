@@ -81,6 +81,7 @@ impl ConversationStage {
         self.pending_callback_buttons.clear();
         self.streaming_bot_draft = None;
         self.streaming_bot_drafts_by_chat.clear();
+        self.flush_streaming_reveal();
         self.pending_edit_message = None;
         self.pending_forward_message_ids = None;
         self.pending_delete_message_ids = None;
@@ -300,6 +301,8 @@ impl ConversationStage {
                     hist.push(self.messages[pos].clone());
                 }
             }
+            self.row_heights_probe.borrow_mut().remove(&message.id);
+            self.row_height_cache.measured_heights.remove(&message.id);
             self.row_height_cache.mark_dirty();
             return;
         }
@@ -568,6 +571,11 @@ impl ConversationStage {
         }
         if let Some(h) = self.row_height_cache.measured_heights.remove(&local_id) {
             self.row_height_cache.measured_heights.insert(server_id, h);
+        }
+        if let Some((_, ref mut mid)) = self.streaming_reveal_target {
+            if *mid == local_id {
+                *mid = server_id;
+            }
         }
         if let Some(ref mut menu) = self.active_context_menu {
             if menu.message_id == local_id {
@@ -1079,6 +1087,8 @@ impl ConversationStage {
                 }
             }
         }
+        self.row_heights_probe.borrow_mut().remove(&message_id);
+        self.row_height_cache.measured_heights.remove(&message_id);
         self.row_height_cache.dirty = true;
     }
 
@@ -1139,12 +1149,28 @@ impl ConversationStage {
         }
         let tag_filter_ids: Option<HashSet<u64>> = self.active_saved_tag_message_ids();
         for idx in start_idx..=end_idx.min(total_msgs.saturating_sub(1)) {
-            let msg = &self.messages[idx];
+            let raw_msg = &self.messages[idx];
             if let Some(ref allowed) = tag_filter_ids {
-                if !allowed.contains(&msg.id) {
+                if !allowed.contains(&raw_msg.id) {
                     continue;
                 }
             }
+            let msg_cow: std::borrow::Cow<'_, MessageItemModel> = match &raw_msg.content {
+                MessageContent::Text { text, is_edited } => {
+                    if let Some(vis) = self.streaming_reveal_display_text(raw_msg.id, text) {
+                        let mut cloned = raw_msg.clone();
+                        cloned.content = MessageContent::Text {
+                            text: vis.to_string(),
+                            is_edited: *is_edited,
+                        };
+                        std::borrow::Cow::Owned(cloned)
+                    } else {
+                        std::borrow::Cow::Borrowed(raw_msg)
+                    }
+                }
+                _ => std::borrow::Cow::Borrowed(raw_msg),
+            };
+            let msg = msg_cow.as_ref();
             let (attached_prev, attached_next) = compute_attachment(&self.messages, idx);
             let is_outgoing = msg.direction == MessageDirection::Outgoing;
             let group = BubbleGroupLayout {

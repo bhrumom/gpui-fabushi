@@ -1226,6 +1226,9 @@ pub struct ConversationStage {
     pub search_remote_hits: Vec<(u64, String)>,
     // OC-F32: Silky Streaming (LineReveal), Follow/Anchored Scroll, RunState, Activity Capsule & Session HUD
     pub line_reveal: LineReveal,
+    pub(crate) streaming_reveal_target: Option<(u64, u64)>,
+    pub(crate) streaming_reveal_tick_gen: u64,
+    pub(crate) streaming_reveal_ticker_active: bool,
     pub follow_machine: FollowMachine,
     pub session_run_state: SessionRunState,
     pub activity_capsule: ActivityCapsuleState,
@@ -1492,6 +1495,9 @@ impl ConversationStage {
             pending_in_chat_search: None,
             search_remote_hits: Vec::new(),
             line_reveal: LineReveal::new(LineRevealConfig::default()),
+            streaming_reveal_target: None,
+            streaming_reveal_tick_gen: 0,
+            streaming_reveal_ticker_active: false,
             follow_machine: FollowMachine::new(),
             session_run_state: SessionRunState::Idle,
             activity_capsule: ActivityCapsuleState::new(),
@@ -1520,6 +1526,11 @@ impl ConversationStage {
             cfg.end_drain_ms,
             reduced,
         ));
+        if reduced {
+            self.streaming_reveal_target = None;
+            self.streaming_reveal_tick_gen = self.streaming_reveal_tick_gen.wrapping_add(1);
+            self.streaming_reveal_ticker_active = false;
+        }
     }
 
     /// Feeds an incremental streaming delta through [`LineReveal`] and returns the
@@ -1539,18 +1550,151 @@ impl ConversationStage {
 
     /// Advances the causal adaptive drip cursor by `dt_ms` milliseconds.
     pub fn advance_line_reveal(&mut self, dt_ms: f32) -> &str {
-        self.line_reveal.tick(dt_ms)
+        let _ = self.line_reveal.tick(dt_ms);
+        if !self.line_reveal.needs_animation_frame() {
+            self.streaming_reveal_target = None;
+        }
+        self.line_reveal.visible_text()
     }
 
     /// Signals terminal stream completion, arming the 80ms linear drain (or immediate flush
     /// under `reduced_motion`) and marking the message ID seen to prevent replay.
     pub fn finish_streaming_reveal(&mut self) {
         self.line_reveal.finish();
+        if !self.line_reveal.needs_animation_frame() {
+            self.streaming_reveal_target = None;
+            self.streaming_reveal_tick_gen = self.streaming_reveal_tick_gen.wrapping_add(1);
+            self.streaming_reveal_ticker_active = false;
+        }
+    }
+
+    /// Immediately drains and clears any active streaming reveal overlay so the
+    /// canonical message text renders 100% verbatim without waiting for animation frames.
+    pub fn flush_streaming_reveal(&mut self) {
+        self.line_reveal.finish();
+        let _ = self.line_reveal.tick(10_000.0);
+        self.streaming_reveal_target = None;
+        self.streaming_reveal_tick_gen = self.streaming_reveal_tick_gen.wrapping_add(1);
+        self.streaming_reveal_ticker_active = false;
     }
 
     /// Returns `true` when [`LineReveal`] has fully drained all buffered streaming bytes.
     pub fn is_streaming_reveal_complete(&self) -> bool {
         !self.line_reveal.needs_animation_frame()
+    }
+
+    /// Returns the transient drip-revealed slice for `msg_id` while that message is actively
+    /// streaming. Returns `None` once finalized, drained, switched away, or mismatched so
+    /// canonical message text always renders verbatim with zero truncation.
+    pub fn streaming_reveal_display_text<'a>(
+        &'a self,
+        msg_id: u64,
+        full_text: &'a str,
+    ) -> Option<&'a str> {
+        if self.reduced_motion {
+            return None;
+        }
+        let (target_chat_id, target_msg_id) = self.streaming_reveal_target?;
+        if self.active_chat_id != Some(target_chat_id) || target_msg_id != msg_id {
+            return None;
+        }
+        if !self.line_reveal.needs_animation_frame() {
+            return None;
+        }
+        if self.line_reveal.full_text() != full_text {
+            return None;
+        }
+        let vis = self.line_reveal.visible_text();
+        if vis.is_empty() {
+            let snapped = snap_stream_slice(full_text, full_text.len());
+            if snapped > 0 && snapped < full_text.len() {
+                Some(&full_text[..snapped])
+            } else {
+                None
+            }
+        } else if vis.len() < full_text.len() {
+            Some(vis)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` if `msg_id` currently exists in `chat_id`'s active transcript or cached history.
+    pub fn has_message_in_chat(&self, chat_id: u64, msg_id: u64) -> bool {
+        if self.active_chat_id == Some(chat_id) && self.messages.iter().any(|m| m.id == msg_id) {
+            return true;
+        }
+        self.chat_histories
+            .get(&chat_id)
+            .is_some_and(|hist| hist.iter().any(|m| m.id == msg_id))
+    }
+
+    /// Ensures a lightweight ~60fps GPUI timer is running while [`LineReveal`] has unrevealed
+    /// streaming bytes, draining them smoothly into the visible bubble and stopping cleanly
+    /// once complete.
+    pub fn ensure_streaming_reveal_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.reduced_motion
+            || self.streaming_reveal_target.is_none()
+            || !self.line_reveal.needs_animation_frame()
+        {
+            self.streaming_reveal_target = None;
+            self.streaming_reveal_ticker_active = false;
+            return;
+        }
+        if self.streaming_reveal_ticker_active {
+            return;
+        }
+        self.streaming_reveal_tick_gen = self.streaming_reveal_tick_gen.wrapping_add(1);
+        let tick_gen = self.streaming_reveal_tick_gen;
+        self.streaming_reveal_ticker_active = true;
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let mut last_tick = std::time::Instant::now();
+            loop {
+                app.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let now = std::time::Instant::now();
+                let dt_ms = (now.saturating_duration_since(last_tick).as_secs_f32() * 1000.0)
+                    .clamp(4.0, 100.0);
+                last_tick = now;
+                let keep_going = weak
+                    .update(app, |this, cx| {
+                        if this.streaming_reveal_tick_gen != tick_gen
+                            || this.streaming_reveal_target.is_none()
+                            || this.reduced_motion
+                        {
+                            this.streaming_reveal_ticker_active = false;
+                            return false;
+                        }
+                        let _ = this.line_reveal.tick(dt_ms);
+                        if let Some((cid, mid)) = this.streaming_reveal_target {
+                            if this.active_chat_id == Some(cid) {
+                                if let Some(pos) = this.messages.iter().rposition(|m| m.id == mid) {
+                                    this.row_heights_probe.borrow_mut().remove(&mid);
+                                    this.row_height_cache
+                                        .update_row_height_for_index(&this.messages, pos);
+                                    if this.is_anchored_to_bottom {
+                                        this.scroll_to_bottom();
+                                    }
+                                }
+                            }
+                        }
+                        if !this.line_reveal.needs_animation_frame() {
+                            this.streaming_reveal_target = None;
+                            this.streaming_reveal_ticker_active = false;
+                            cx.notify();
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Returns a UTF-8 and Markdown-safe preview slice using [`snap_stream_slice`].
@@ -2403,6 +2547,7 @@ impl ConversationStage {
         } else {
             self.message_agent_steps.insert(msg_id, steps);
         }
+        self.invalidate_message_row_height(msg_id);
     }
 
     pub fn attach_trace_to_message(
@@ -2415,6 +2560,19 @@ impl ConversationStage {
             self.message_turn_durations_ms.insert(msg_id, duration_ms);
         }
         self.message_turn_traces.insert(msg_id, trace);
+        self.invalidate_message_row_height(msg_id);
+    }
+
+    pub(crate) fn invalidate_message_row_height(&mut self, msg_id: u64) {
+        self.row_heights_probe.borrow_mut().remove(&msg_id);
+        self.row_height_cache.measured_heights.remove(&msg_id);
+        if let Some(pos) = self.messages.iter().rposition(|m| m.id == msg_id) {
+            self.row_height_cache
+                .update_row_height_for_index(&self.messages, pos);
+            if self.is_anchored_to_bottom {
+                self.scroll_to_bottom();
+            }
+        }
     }
 
     /// Opens the interactive OpenBot `追踪` (`TraceWaterfallDialog`) modal for `msg_id`.
@@ -2687,6 +2845,11 @@ impl ConversationStage {
 
     /// Inserts or updates a streaming incoming bot text bubble in-place (for both staged
     /// `commentary` updates and final answer streaming).
+    ///
+    /// Canonical `self.messages` and `self.chat_histories` ALWAYS store the full,
+    /// untruncated `text`. Smooth causal drip (`LineReveal`) is applied strictly as a
+    /// transient render-time overlay while streaming is active so messages are never
+    /// left truncated in history, copy, or after switching chats.
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_streaming_bot_message(
         &mut self,
@@ -2699,25 +2862,101 @@ impl ConversationStage {
         timestamp: &str,
         text: String,
     ) {
-        let display_text = if self.active_chat_id == Some(chat_id) && !self.reduced_motion {
-            let msg_key = format!("chat:{chat_id}:msg:{msg_id}");
-            if let Some(delta) = text.strip_prefix(self.line_reveal.full_text()) {
-                if !delta.is_empty() {
-                    self.line_reveal.push_delta(delta, None);
+        self.upsert_bot_message_internal(
+            chat_id,
+            msg_id,
+            sender_id,
+            sender_name,
+            avatar_initials,
+            avatar_color,
+            timestamp,
+            text,
+            true,
+        );
+    }
+
+    /// Commits the complete, authoritative final text for a bot bubble (`Commentary` or
+    /// `Done`), flushing and clearing any active [`LineReveal`] drip state so the full
+    /// verbatim reply renders immediately with zero trailing truncation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_streaming_bot_message(
+        &mut self,
+        chat_id: u64,
+        msg_id: u64,
+        sender_id: u64,
+        sender_name: &str,
+        avatar_initials: &str,
+        avatar_color: u32,
+        timestamp: &str,
+        text: String,
+    ) {
+        self.upsert_bot_message_internal(
+            chat_id,
+            msg_id,
+            sender_id,
+            sender_name,
+            avatar_initials,
+            avatar_color,
+            timestamp,
+            text,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_bot_message_internal(
+        &mut self,
+        chat_id: u64,
+        msg_id: u64,
+        sender_id: u64,
+        sender_name: &str,
+        avatar_initials: &str,
+        avatar_color: u32,
+        timestamp: &str,
+        text: String,
+        is_streaming: bool,
+    ) {
+        let msg_key = format!("chat:{chat_id}:msg:{msg_id}");
+        if is_streaming {
+            if self.active_chat_id == Some(chat_id) && !self.reduced_motion {
+                if self.streaming_reveal_target == Some((chat_id, msg_id)) {
+                    if let Some(delta) = text.strip_prefix(self.line_reveal.full_text()) {
+                        if !delta.is_empty() {
+                            self.line_reveal.push_delta(delta, None);
+                            if !self.streaming_reveal_ticker_active {
+                                let _ = self.line_reveal.tick(16.0);
+                            }
+                        }
+                    } else {
+                        self.line_reveal.start_message(msg_key, &text, false);
+                        let _ = self.line_reveal.tick(16.0);
+                    }
+                } else {
+                    self.line_reveal.start_message(msg_key, &text, false);
+                    self.streaming_reveal_target = Some((chat_id, msg_id));
+                    let _ = self.line_reveal.tick(16.0);
                 }
-            } else {
-                self.line_reveal.start_message(msg_key, &text, false);
-            }
-            let _ = self.line_reveal.tick(16.0);
-            let snapped_end = snap_stream_slice(&text, text.len());
-            if self.line_reveal.visible_text().is_empty() {
-                text[..snapped_end].to_string()
-            } else {
-                self.line_reveal.visible_text().to_string()
+                if !self.line_reveal.needs_animation_frame() {
+                    self.streaming_reveal_target = None;
+                }
+            } else if self.streaming_reveal_target == Some((chat_id, msg_id)) {
+                self.streaming_reveal_target = None;
+                self.streaming_reveal_tick_gen = self.streaming_reveal_tick_gen.wrapping_add(1);
+                self.streaming_reveal_ticker_active = false;
             }
         } else {
-            text.clone()
-        };
+            self.line_reveal.mark_seen(&msg_key);
+            if self.streaming_reveal_target == Some((chat_id, msg_id))
+                || self
+                    .streaming_reveal_target
+                    .is_some_and(|(cid, _)| cid == chat_id)
+            {
+                self.line_reveal.start_message(msg_key, &text, true);
+                self.streaming_reveal_target = None;
+                self.streaming_reveal_tick_gen = self.streaming_reveal_tick_gen.wrapping_add(1);
+                self.streaming_reveal_ticker_active = false;
+            }
+        }
 
         let make_model = |t: String| MessageItemModel {
             id: msg_id,
@@ -2740,17 +2979,32 @@ impl ConversationStage {
         if self.active_chat_id == Some(chat_id) {
             if let Some(pos) = self.messages.iter().rposition(|m| m.id == msg_id) {
                 self.messages[pos].content = MessageContent::Text {
-                    text: display_text,
+                    text: text.clone(),
                     is_edited: false,
                 };
-                if let Some(hist) = self.chat_histories.get_mut(&chat_id) {
+                if let Some(ref tid) = self.active_thread_id {
+                    if let Some(th) = self.thread_messages.get_mut(&(chat_id, tid.clone())) {
+                        if let Some(tm) = th.iter_mut().rev().find(|m| m.id == msg_id) {
+                            tm.content = MessageContent::Text {
+                                text,
+                                is_edited: false,
+                            };
+                        } else {
+                            th.push(make_model(text));
+                        }
+                    }
+                } else {
+                    let hist = self.chat_histories.entry(chat_id).or_default();
                     if let Some(hm) = hist.iter_mut().rev().find(|m| m.id == msg_id) {
                         hm.content = MessageContent::Text {
                             text,
                             is_edited: false,
                         };
+                    } else {
+                        hist.push(make_model(text));
                     }
                 }
+                self.row_heights_probe.borrow_mut().remove(&msg_id);
                 self.row_height_cache
                     .update_row_height_for_index(&self.messages, pos);
                 let screens_from_bottom = self.current_screens_from_bottom();
@@ -2761,7 +3015,7 @@ impl ConversationStage {
                     self.scroll_to_bottom();
                 }
             } else {
-                self.add_message(make_model(display_text));
+                self.add_message(make_model(text));
             }
         } else {
             let hist = self.chat_histories.entry(chat_id).or_default();
@@ -3860,6 +4114,7 @@ impl ConversationStage {
             self.bot_activity_detail = None;
             self.bot_activity_started_at_ms = None;
             self.bot_activity_steps_expanded = false;
+            self.flush_streaming_reveal();
             self.streaming_bot_draft = self.streaming_bot_drafts_by_chat.get(&chat_id).cloned();
             self.live_agent_steps.clear();
             self.is_viewer_owner_fabushi_bot = false;
@@ -4404,12 +4659,28 @@ impl ConversationStage {
 
         let tag_filter_ids = self.active_saved_tag_message_ids();
         for idx in start_idx..=end_idx.min(total_msgs.saturating_sub(1)) {
-            let msg = &self.messages[idx];
+            let raw_msg = &self.messages[idx];
             if let Some(ref allowed) = tag_filter_ids {
-                if !allowed.contains(&msg.id) {
+                if !allowed.contains(&raw_msg.id) {
                     continue;
                 }
             }
+            let msg_cow: std::borrow::Cow<'_, MessageItemModel> = match &raw_msg.content {
+                MessageContent::Text { text, is_edited } => {
+                    if let Some(vis) = self.streaming_reveal_display_text(raw_msg.id, text) {
+                        let mut cloned = raw_msg.clone();
+                        cloned.content = MessageContent::Text {
+                            text: vis.to_string(),
+                            is_edited: *is_edited,
+                        };
+                        std::borrow::Cow::Owned(cloned)
+                    } else {
+                        std::borrow::Cow::Borrowed(raw_msg)
+                    }
+                }
+                _ => std::borrow::Cow::Borrowed(raw_msg),
+            };
+            let msg = msg_cow.as_ref();
             let (attached_prev, attached_next) = compute_attachment(&self.messages, idx);
             let is_outgoing = msg.direction == MessageDirection::Outgoing;
             let group = BubbleGroupLayout {
@@ -4842,6 +5113,14 @@ impl Render for ConversationStage {
         if let Some(ctx_usage) = &self.context_usage {
             self.session_hud
                 .update_context(ctx_usage.used_tokens, ctx_usage.window_tokens);
+        }
+
+        if self.streaming_reveal_target.is_some()
+            && !self.reduced_motion
+            && self.line_reveal.needs_animation_frame()
+            && !self.streaming_reveal_ticker_active
+        {
+            self.ensure_streaming_reveal_ticker(cx);
         }
 
         self.measured_text_runs.borrow_mut().clear();

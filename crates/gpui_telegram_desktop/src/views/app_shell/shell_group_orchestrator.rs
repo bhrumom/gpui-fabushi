@@ -3292,8 +3292,27 @@ fn upsert_group_bot_stage_message(
         };
 
         if st.active_chat_id == Some(chat_id) {
-            if update_list(&mut st.messages) {
-                st.row_height_cache.rebuild_prefix_sums(&st.messages);
+            if let Some(pos) = st.messages.iter().rposition(|m| m.id == nonce) {
+                st.messages[pos].content = MessageContent::Text {
+                    text: text.clone(),
+                    is_edited: false,
+                };
+                st.messages[pos].delivery_status = status;
+                if st.messages[pos].reply_to.is_none() && reply_to.is_some() {
+                    st.messages[pos].reply_to = reply_to.clone();
+                }
+                if st.active_thread_id.is_none() {
+                    let hist = st.chat_histories.entry(chat_id).or_default();
+                    if !update_list(hist) {
+                        hist.push(make_model());
+                    }
+                }
+                st.row_heights_probe.borrow_mut().remove(&nonce);
+                st.row_height_cache
+                    .update_row_height_for_index(&st.messages, pos);
+                if st.is_anchored_to_bottom {
+                    st.scroll_to_bottom();
+                }
             } else {
                 st.add_message(make_model());
             }

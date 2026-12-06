@@ -1,5 +1,32 @@
 [
   {
+    "version": "2.4.9",
+    "date": "2026-12-06",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.4.9",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "修复会话中助手流式回复与阶段性回复结尾显示不完全、必须切换到其他会话再返回才显示全部内容的问题：规范消息列表与历史缓存始终保存完整未截断正文，`LineReveal` 仅作为流式传输期间的临时渲染叠加层并由 60fps 定时器自动排空；在 `Commentary`、`Done`、工具调用前拆泡、错误或断开及切换会话时立即全量提交并失效旧行高缓存，确保每条回复第一时间完整展示。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed truncated assistant reply bubbles in conversations that previously only displayed full text after switching away and coming back: canonical transcript and chat history now always store complete untruncated text while `LineReveal` runs as a transient render-time overlay driven by a 60fps drain ticker, with immediate verbatim finalization and stale row-height cache invalidation on `Commentary`, `Done`, pre-tool detach, error/disconnect, and chat switch."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.4.8",
     "date": "2026-12-06",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.4.8",

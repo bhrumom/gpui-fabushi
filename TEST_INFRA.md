@@ -2937,3 +2937,22 @@ Verified on **2026-12-06** after restoring the full interactive Workflows Studio
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 Gate 6.7 source violations; macOS/Windows/Linux release packaging verified in GitHub Actions release pipeline).
+
+
+---
+
+## 19. Fabushi v2.4.9 Streaming Reply Completeness Verification (Append-Only)
+
+Verified on **2026-12-06** after decoupling `LineReveal` from canonical transcript storage in `ConversationStage`, adding a self-healing 60fps reveal drain ticker (`ensure_streaming_reveal_ticker`) and authoritative finalization (`finalize_streaming_bot_message` / `flush_streaming_reveal`), and invalidating stale `row_heights_probe` / `measured_heights` entries across streaming updates, merges, edits, group bot replies, and trace/steps attachments:
+
+- **`crates/gpui_telegram_desktop` (`CARGO_BUILD_JOBS=2 cargo test --offline -p gpui_telegram_desktop ... -- --test-threads=2`, 12 / 12 PASS + `fabushi_app --bins` check PASS)**:
+  - `--test openbot_staged_progress_tests`: **5 / 5 PASS** (including new `streaming_reply_never_truncates_on_commentary_done_switch_or_second_bubble` covering `CommentaryDelta` -> `Commentary`, `TextDelta` -> `set_bot_activity("idle")` -> `Done` finalize, single-shot fast/multi-chunk replies, consecutive multi-bubble streaming, mid-stream chat switch/return, full `LineReveal` drain, and stale `row_heights_probe` invalidation).
+  - `--test desktop_autoupdate_e2e_tests`: **5 / 5 PASS** (including `v2.4.9` version parity).
+  - `--lib views::conversation_stage`: **2 / 2 PASS** (Fenwick `RowHeightCache` equivalence and >=100x speedup proof).
+  - `cargo check --offline -p fabushi_app --bins`: **PASS**.
+- **Release Parity & Guardrails**:
+  - Workspace version synchronized to `2.4.9` across `Cargo.toml`, `Cargo.lock` (28 workspace crates), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json`.
+  - `python3 scripts/clean_build_garbage.py`: PASS.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6, all 9 desktop layout constants intact).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS** (H1–H7 strict).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 Gate 6.7 source violations; macOS/Windows/Linux release packaging verified in GitHub Actions release pipeline).

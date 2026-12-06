@@ -275,3 +275,191 @@ fn active_sleep_and_waiting_bot_activity_labels() {
         "Sleeping · waiting for wakeup…"
     );
 }
+
+#[test]
+fn streaming_reply_never_truncates_on_commentary_done_switch_or_second_bubble() {
+    let mut stage = ConversationStage::new();
+    stage.set_chat(88, "x运营", "bot", "XY", 0x7C3AED);
+
+    let commentary_partial =
+        "可以，我可以在已登录的 X 账号 @sarvakosa 上真实发帖，并在发布后核验、回传链接。\n\n你也可以直接给我一段内容，我帮你整理后发";
+    let commentary_final =
+        "可以，我可以在已登录的 X 账号 @sarvakosa 上真实发帖，并在发布后核验、回传链接。\n\n你也可以直接给我一段内容，我帮你整理后发布。";
+
+    // 1. Live CommentaryDelta streams in: canonical storage must ALREADY have the full received
+    //    text (for copy & chat_histories), while transient drip overlay is strictly render-time.
+    stage.upsert_streaming_bot_message(
+        88,
+        1001,
+        501,
+        "x运营",
+        "XY",
+        0x7C3AED,
+        "21:58",
+        commentary_partial.into(),
+    );
+    assert_eq!(
+        stage.copy_message_text(1001).as_deref(),
+        Some(commentary_partial)
+    );
+    assert!(
+        stage
+            .streaming_reveal_display_text(1001, commentary_partial)
+            .is_some(),
+        "actively streaming bubble should expose a transient drip slice before draining"
+    );
+
+    // 2. Final Commentary commits authoritative full text including trailing punctuation `。`.
+    stage.finalize_streaming_bot_message(
+        88,
+        1001,
+        501,
+        "x运营",
+        "XY",
+        0x7C3AED,
+        "21:58",
+        commentary_final.into(),
+    );
+    assert_eq!(
+        stage.copy_message_text(1001).as_deref(),
+        Some(commentary_final)
+    );
+    assert_eq!(
+        stage.streaming_reveal_display_text(1001, commentary_final),
+        None,
+        "finalized commentary bubble must render 100% verbatim with no LineReveal clip"
+    );
+
+    // 3. Final answer streams via TextDelta chunks, then Done calls set_bot_activity("idle")
+    //    followed by finalize_streaming_bot_message with the last un-flushed tail `录状态。`.
+    let reply_chunk_1 = "**我能执行真实发帖，但这次没能发出。**\n\n刚尝试打开 X 发帖页，访问被浏览器安全检查拦截。";
+    let reply_chunk_2 = "**我能执行真实发帖，但这次没能发出。**\n\n刚尝试打开 X 发帖页，访问被浏览器安全检查拦截。需要先恢复正常的 X 浏览器访问，再确认登";
+    let reply_final = "**我能执行真实发帖，但这次没能发出。**\n\n刚尝试打开 X 发帖页，访问被浏览器安全检查拦截。需要先恢复正常的 X 浏览器访问，再确认登录状态。";
+
+    stage.upsert_streaming_bot_message(
+        88,
+        1002,
+        501,
+        "x运营",
+        "XY",
+        0x7C3AED,
+        "21:59",
+        reply_chunk_1.into(),
+    );
+    // Simulate stale pre-growth row measurement captured by prepaint on an earlier frame.
+    stage.row_heights_probe.borrow_mut().insert(1002, 72.0);
+    stage.row_height_cache.measured_heights.insert(1002, 72.0);
+
+    stage.upsert_streaming_bot_message(
+        88,
+        1002,
+        501,
+        "x运营",
+        "XY",
+        0x7C3AED,
+        "21:59",
+        reply_chunk_2.into(),
+    );
+    assert!(
+        !stage.row_heights_probe.borrow().contains_key(&1002),
+        "updating streaming bubble text must invalidate stale row_heights_probe measurement"
+    );
+
+    // Exact HermesEvent::Done order: set_bot_activity("idle") then finalize_streaming_bot_message.
+    stage.set_bot_activity("idle", None);
+    stage.finalize_streaming_bot_message(
+        88,
+        1002,
+        501,
+        "x运营",
+        "XY",
+        0x7C3AED,
+        "21:59",
+        reply_final.into(),
+    );
+    assert_eq!(stage.copy_message_text(1002).as_deref(), Some(reply_final));
+    assert_eq!(
+        stage.streaming_reveal_display_text(1002, reply_final),
+        None,
+        "finalized Done reply must render 100% verbatim including final characters"
+    );
+
+    // 4. Single-shot finalized message (e.g. fast reply <80ms or chunk #2 of >4096-char answer)
+    //    must also render 100% verbatim immediately, never truncated to 26.7%.
+    let fast_reply = "已确认完成，所有状态均正常。";
+    stage.finalize_streaming_bot_message(
+        88,
+        1003,
+        501,
+        "x运营",
+        "XY",
+        0x7C3AED,
+        "22:00",
+        fast_reply.into(),
+    );
+    assert_eq!(stage.copy_message_text(1003).as_deref(), Some(fast_reply));
+    assert_eq!(stage.streaming_reveal_display_text(1003, fast_reply), None);
+
+    // 5. Starting a second streaming bubble while a first bubble is still mid-drip must NEVER
+    //    leave the first bubble permanently clipped, and switching away & back preserves full text.
+    let bubble_a = "第一条正在流式输出的完整回复内容。";
+    let bubble_b = "第二条开始流式输出的回复内容。";
+    stage.upsert_streaming_bot_message(
+        88,
+        1004,
+        501,
+        "x运营",
+        "XY",
+        0x7C3AED,
+        "22:01",
+        bubble_a.into(),
+    );
+    assert!(stage.streaming_reveal_display_text(1004, bubble_a).is_some());
+
+    stage.upsert_streaming_bot_message(
+        88,
+        1005,
+        501,
+        "x运营",
+        "XY",
+        0x7C3AED,
+        "22:01",
+        bubble_b.into(),
+    );
+    assert_eq!(
+        stage.streaming_reveal_display_text(1004, bubble_a),
+        None,
+        "previous bubble must immediately show 100% full text once a newer bubble starts streaming"
+    );
+    assert_eq!(stage.copy_message_text(1004).as_deref(), Some(bubble_a));
+    assert_eq!(stage.copy_message_text(1005).as_deref(), Some(bubble_b));
+
+    // Switch to another chat mid-stream and switch back: canonical history must retain full text
+    // and reveal overlay must be cleared.
+    stage.set_chat(99, "其他会话", "bot", "QT", 0x007CF7);
+    stage.set_chat(88, "x运营", "bot", "XY", 0x7C3AED);
+    assert_eq!(stage.copy_message_text(1005).as_deref(), Some(bubble_b));
+    assert_eq!(stage.streaming_reveal_display_text(1005, bubble_b), None);
+
+    // 6. Advance reveal ticker to full drain: overlay clears cleanly once LineReveal catches up.
+    let bubble_c = "流式滴灌完成后应自动显示完整消息内容。";
+    stage.upsert_streaming_bot_message(
+        88,
+        1006,
+        501,
+        "x运营",
+        "XY",
+        0x7C3AED,
+        "22:02",
+        bubble_c.into(),
+    );
+    for _ in 0..30 {
+        let _ = stage.advance_line_reveal(16.0);
+    }
+    assert_eq!(
+        stage.streaming_reveal_display_text(1006, bubble_c),
+        None,
+        "once LineReveal drains all buffered bytes, full text must render verbatim"
+    );
+}
+

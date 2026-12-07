@@ -162,6 +162,7 @@ impl AppShell {
                 }
             }
             BrowserWorkspaceEvent::TabsUpdated => {
+                self.claim_new_side_browser_tab_if_unowned(cx);
                 self.sync_side_browser_pane_from_workspace(cx);
                 cx.notify();
             }

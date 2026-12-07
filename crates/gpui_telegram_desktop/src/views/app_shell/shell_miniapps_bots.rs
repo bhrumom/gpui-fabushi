@@ -267,6 +267,24 @@ impl AppShell {
             self.close_side_panel_miniapp_tab(inst_id, cx);
             return;
         }
+        if let Some(inst_id) = self
+            .bot_fusion
+            .parked_side_panel_miniapp_tabs()
+            .into_iter()
+            .find(|t| t.webview.entity_id() == target_eid)
+            .map(|t| t.instance_id.clone())
+        {
+            if let Some((_, tab)) = self.bot_fusion.detach_miniapp_tab_any_chat(&inst_id) {
+                tab.webview.update(cx, |w, wcx| {
+                    w.close();
+                    wcx.notify();
+                });
+            }
+            self.sync_floating_counts_to_sidebar(cx);
+            self.sync_local_miniapp_bridge_snapshot(cx);
+            cx.notify();
+            return;
+        }
         if let Some(win_id) = self
             .floating_tabs
             .windows
@@ -298,8 +316,19 @@ impl AppShell {
         } else {
             overlay.update(cx, |w, _| w.close());
         }
-        self.miniapps.miniapp_overlay = self.all_miniapp_entities().into_iter().next();
+        let active_cid = self.stage.read(cx).active_chat_id;
+        self.miniapps.miniapp_overlay = self
+            .bot_fusion
+            .side_panel
+            .active_miniapp_tab()
+            .map(|t| t.webview.clone())
+            .or_else(|| {
+                active_cid.and_then(|cid| {
+                    self.floating_miniapp_entities_for_chat(cid).into_iter().next()
+                })
+            });
         self.clear_ime_if_miniapp_unoccluded(cx);
+        self.sync_local_miniapp_bridge_snapshot(cx);
         cx.notify();
     }
 

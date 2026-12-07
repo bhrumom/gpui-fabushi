@@ -1508,6 +1508,10 @@ impl AppShell {
             self.clear_compose_isolation_snapshot();
             self.floating_tabs.focused_custom_tab_window_id = None;
         }
+        if prev_chat_id != Some(chat_id) || self.bot_fusion.active_side_panel_chat_id != Some(chat_id)
+        {
+            self.switch_right_side_panel_to_chat(chat_id, cx);
+        }
         let mut selected = false;
         let mut flushed_bot_patch = None;
         let mut max_msg_id = 0i64;

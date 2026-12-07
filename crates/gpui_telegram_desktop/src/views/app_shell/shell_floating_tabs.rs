@@ -561,12 +561,13 @@ pub fn fence_chat_floating_tabs_context(chat_id: u64, raw_body: &str) -> Option<
 }
 
 impl AppShell {
-    /// Returns every live `BotAttachWebView` entity currently hosted across right-sidebar MiniApp
-    /// tabs, chat-bound floating windows, and legacy `miniapp_overlay`.
+    /// Returns every live `BotAttachWebView` entity currently hosted across ALL right-sidebar
+    /// MiniApp tabs (active + parked per-chat panels), chat-bound floating windows, and legacy
+    /// `miniapp_overlay`. Used only for lifecycle/occlusion/cleanup sweeps, never for bot access.
     pub fn all_miniapp_entities(&self) -> Vec<Entity<BotAttachWebView>> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for tab in &self.bot_fusion.side_panel.miniapp_tabs {
+        for tab in self.bot_fusion.all_side_panel_miniapp_tabs() {
             if seen.insert(tab.webview.entity_id()) {
                 out.push(tab.webview.clone());
             }
@@ -586,12 +587,52 @@ impl AppShell {
         out
     }
 
-    /// Synchronizes per-chat floating window badge counts into the left `ChatSidebar`.
+    /// Returns MiniApp entities explicitly dragged into `chat_id` as chat-bound floating windows
+    /// (ordered front-to-back by `z_order`).
+    pub fn floating_miniapp_entities_for_chat(&self, chat_id: u64) -> Vec<Entity<BotAttachWebView>> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for fw in self.floating_tabs.windows_for_chat(chat_id).into_iter().rev() {
+            if let FloatingTabContent::MiniApp(ref tab) = fw.content {
+                if seen.insert(tab.webview.entity_id()) {
+                    out.push(tab.webview.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns MiniApp entities belonging to `chat_id` (floating windows first, then `chat_id`'s
+    /// own isolated right sidebar). Never includes MiniApps from other chats.
+    pub fn miniapp_entities_for_chat(&self, chat_id: u64) -> Vec<Entity<BotAttachWebView>> {
+        let mut out = self.floating_miniapp_entities_for_chat(chat_id);
+        let mut seen: HashSet<_> = out.iter().map(|e| e.entity_id()).collect();
+        if let Some(sp) = self.bot_fusion.side_panel_for_chat(chat_id) {
+            for tab in &sp.miniapp_tabs {
+                if seen.insert(tab.webview.entity_id()) {
+                    out.push(tab.webview.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Synchronizes per-chat floating window counts and isolated right-sidebar tab counts into the
+    /// left `ChatSidebar`.
     pub fn sync_floating_counts_to_sidebar(&mut self, cx: &mut Context<Self>) {
-        let counts = self.floating_tabs.floating_count_by_chat();
+        let floating_counts = self.floating_tabs.floating_count_by_chat();
+        let side_counts = self.bot_fusion.side_panel_tab_counts_by_chat();
         self.sidebar.update(cx, |sb, sb_cx| {
-            if sb.floating_window_counts_by_chat != counts {
-                sb.floating_window_counts_by_chat = counts;
+            let mut changed = false;
+            if sb.floating_window_counts_by_chat != floating_counts {
+                sb.floating_window_counts_by_chat = floating_counts;
+                changed = true;
+            }
+            if sb.side_panel_tab_counts_by_chat != side_counts {
+                sb.side_panel_tab_counts_by_chat = side_counts;
+                changed = true;
+            }
+            if changed {
                 sb_cx.notify();
             }
         });
@@ -616,10 +657,13 @@ impl AppShell {
         }
     }
 
-    /// Finds the best matching live MiniApp entity for `(bot_username, short_name)` with priority:
-    /// 1) Floating MiniApp bound to `preferred_chat_id`
-    /// 2) Docked MiniApp tab in the right sidebar
-    /// 3) Any other floating MiniApp window
+    /// Finds the best matching live MiniApp entity for `(bot_username, short_name)`.
+    ///
+    /// When `preferred_chat_id` is `Some(cid)`, lookup is STRICTLY isolated to `cid`:
+    /// 1) Floating MiniApps dragged into `cid`
+    /// 2) Docked MiniApps in `cid`'s own right sidebar
+    /// 3) Legacy ModalSheet `miniapp_overlay` only if bound to `cid`
+    /// Never returns another bot/chat's MiniApp.
     pub fn find_miniapp_entity_for_target(
         &self,
         preferred_chat_id: Option<u64>,
@@ -629,27 +673,27 @@ impl AppShell {
     ) -> Option<Entity<BotAttachWebView>> {
         let want_bot = bot_username.trim().trim_start_matches('@');
         let want_short = short_name.trim();
-        let matches_tab = |tab: &SidePanelMiniAppTab| -> bool {
-            let w = tab.webview.read(cx);
+        let matches_webview = |ov: &Entity<BotAttachWebView>, fallback_bot: &str, fallback_short: &str| -> bool {
+            let w = ov.read(cx);
             let w_bot = if !w.bot_username.trim().is_empty() {
                 w.bot_username.trim().trim_start_matches('@')
             } else {
-                tab.bot_username.trim().trim_start_matches('@')
+                fallback_bot.trim().trim_start_matches('@')
             };
-            let w_short = if w.is_loading && !w.launching_short_name.is_empty() {
-                w.launching_short_name.as_str()
-            } else if !w.current_short_name().is_empty() {
-                // Compare below via owned string
-                ""
+            let owned_short = if w.is_loading && !w.launching_short_name.is_empty() {
+                w.launching_short_name.clone()
             } else {
-                tab.short_name.as_str()
-            };
-            let owned_short = if w_short.is_empty() {
-                w.current_short_name()
-            } else {
-                w_short.to_string()
+                let cur = w.current_short_name();
+                if !cur.is_empty() {
+                    cur
+                } else {
+                    fallback_short.to_string()
+                }
             };
             w_bot.eq_ignore_ascii_case(want_bot) && owned_short.eq_ignore_ascii_case(want_short)
+        };
+        let matches_tab = |tab: &SidePanelMiniAppTab| -> bool {
+            matches_webview(&tab.webview, &tab.bot_username, &tab.short_name)
         };
 
         if let Some(cid) = preferred_chat_id {
@@ -660,7 +704,26 @@ impl AppShell {
                     }
                 }
             }
+            if let Some(sp) = self.bot_fusion.side_panel_for_chat(cid) {
+                for tab in &sp.miniapp_tabs {
+                    if matches_tab(tab) {
+                        return Some(tab.webview.clone());
+                    }
+                }
+            }
+            if let Some(ref ov) = self.miniapps.miniapp_overlay {
+                let is_eligible_modal = {
+                    let w = ov.read(cx);
+                    w.presentation_mode == MiniAppPresentationMode::ModalSheet
+                        && w.target_chat_i64() == Some(cid as i64)
+                };
+                if is_eligible_modal && matches_webview(ov, "", "") {
+                    return Some(ov.clone());
+                }
+            }
+            return None;
         }
+
         for tab in &self.bot_fusion.side_panel.miniapp_tabs {
             if matches_tab(tab) {
                 return Some(tab.webview.clone());
@@ -671,6 +734,11 @@ impl AppShell {
                 if matches_tab(tab) {
                     return Some(tab.webview.clone());
                 }
+            }
+        }
+        for tab in self.bot_fusion.all_side_panel_miniapp_tabs() {
+            if matches_tab(tab) {
+                return Some(tab.webview.clone());
             }
         }
         None
@@ -706,6 +774,14 @@ impl AppShell {
                     }
                 }
             }
+            if let Some(sp) = self.bot_fusion.side_panel_for_chat(cid) {
+                for tab in &sp.miniapp_tabs {
+                    if matches_tab(tab) {
+                        return Some(tab.webview.clone());
+                    }
+                }
+            }
+            return None;
         }
         for tab in &self.bot_fusion.side_panel.miniapp_tabs {
             if matches_tab(tab) {
@@ -717,6 +793,11 @@ impl AppShell {
                 if matches_tab(tab) {
                     return Some(tab.webview.clone());
                 }
+            }
+        }
+        for tab in self.bot_fusion.all_side_panel_miniapp_tabs() {
+            if matches_tab(tab) {
+                return Some(tab.webview.clone());
             }
         }
         None
@@ -862,17 +943,31 @@ impl AppShell {
                     cx.notify();
                     return;
                 }
-                let moved_title = self
+                let (moved_title, moved_browser_tab_id, moved_is_miniapp) = self
                     .floating_tabs
                     .windows
                     .iter()
                     .find(|w| w.id == window_id)
-                    .map(|w| w.content.display_title(is_zh))
-                    .unwrap_or_else(|| payload.title.clone());
+                    .map(|w| {
+                        let btid = match &w.content {
+                            FloatingTabContent::BrowserTab { tab_id, .. } => Some(tab_id.clone()),
+                            _ => None,
+                        };
+                        let is_ma = matches!(w.content, FloatingTabContent::MiniApp(_));
+                        (w.content.display_title(is_zh), btid, is_ma)
+                    })
+                    .unwrap_or_else(|| (payload.title.clone(), None, false));
                 if self
                     .floating_tabs
                     .move_window_to_chat(&window_id, target_chat_id)
                 {
+                    if let Some(btid) = moved_browser_tab_id {
+                        self.bot_browser.browser_registry.set_tab_visibility(
+                            btid,
+                            Some(target_chat_id as i64),
+                            true,
+                        );
+                    }
                     // Hide native WebView immediately if moved away from the currently visible chat.
                     if active_chat_id != Some(target_chat_id) {
                         self.hide_floating_window_native_view(&window_id, cx);
@@ -880,12 +975,15 @@ impl AppShell {
                         self.bring_floating_window_native_front(&window_id, cx);
                     }
                     self.sync_floating_counts_to_sidebar(cx);
+                    if moved_is_miniapp {
+                        self.sync_local_miniapp_bridge_snapshot(cx);
+                    }
                     let target_name = self.floating_target_chat_label(target_chat_id, cx);
                     if let Some(toast_chat) = active_chat_id {
                         let msg = if is_zh {
-                            format!("已将「{moved_title}」悬浮窗移至「{target_name}」")
+                            format!("已将「{moved_title}」悬浮窗移至「{target_name}」（仅该 Bot 可见）")
                         } else {
-                            format!("Moved '{moved_title}' floating window to '{target_name}'")
+                            format!("Moved '{moved_title}' floating window to '{target_name}' (visible only to this bot)")
                         };
                         self.show_chat_toast(toast_chat, msg, 2200, cx);
                     }
@@ -893,7 +991,8 @@ impl AppShell {
                 }
             }
             TabDragSource::SidePanelMiniApp { instance_id } => {
-                let Some(tab) = self.bot_fusion.side_panel.detach_miniapp_tab(&instance_id) else {
+                let Some((_, tab)) = self.bot_fusion.detach_miniapp_tab_any_chat(&instance_id)
+                else {
                     return;
                 };
                 let title = tab.app_title.clone();
@@ -917,11 +1016,12 @@ impl AppShell {
                     self.bring_floating_window_native_front(&win_id, cx);
                 }
                 self.sync_floating_counts_to_sidebar(cx);
+                self.sync_local_miniapp_bridge_snapshot(cx);
                 self.notify_tab_floated_toast(&title, target_chat_id, active_chat_id, is_zh, cx);
                 cx.notify();
             }
             TabDragSource::SidePanelBrowserTab { tab_id } => {
-                // Already floated? Just move/reposition that existing window.
+                // Already floated? Just move/reposition that existing window and rebind bot visibility.
                 if let Some(existing_id) = self
                     .floating_tabs
                     .windows
@@ -931,6 +1031,11 @@ impl AppShell {
                 {
                     self.floating_tabs
                         .move_window_to_chat(&existing_id, target_chat_id);
+                    self.bot_browser.browser_registry.set_tab_visibility(
+                        tab_id.clone(),
+                        Some(target_chat_id as i64),
+                        true,
+                    );
                     if let Some((lx, ly, cw, ch)) = drop_local_pos {
                         if active_chat_id == Some(target_chat_id) {
                             self.floating_tabs
@@ -962,6 +1067,12 @@ impl AppShell {
                     },
                     if show_now { drop_local_pos } else { None },
                 );
+                // Explicitly authorize target_chat_id's bot to read & operate on this dragged tab.
+                self.bot_browser.browser_registry.set_tab_visibility(
+                    tab_id.clone(),
+                    Some(target_chat_id as i64),
+                    true,
+                );
                 self.reconcile_side_panel_after_browser_tab_detached(&tab_id, cx);
                 self.refresh_floating_browser_tab_text_snapshot_async(tab_id, cx);
                 if show_now {
@@ -972,7 +1083,7 @@ impl AppShell {
                 cx.notify();
             }
             TabDragSource::SidePanelCustomTab { tab_id } => {
-                let Some(tab) = self.bot_fusion.side_panel.detach_custom_tab(&tab_id) else {
+                let Some((_, tab)) = self.bot_fusion.detach_custom_tab_any_chat(&tab_id) else {
                     return;
                 };
                 let title = tab.title.clone();
@@ -987,23 +1098,23 @@ impl AppShell {
                 cx.notify();
             }
             TabDragSource::SidePanelPane { pane } => {
-                // If dragging the Browser pane itself, detach its active browser tab instead!
+                // If dragging the Browser pane itself, detach the active chat's own browser tab!
                 if pane == SidePanelPaneKind::Browser {
                     let detached = self.floating_tabs.detached_browser_tab_ids();
-                    let active_tid = self.browser_workspace.as_ref().and_then(|bw| {
-                        let r = bw.read(cx);
-                        r.session
-                            .active_tab_id
-                            .clone()
-                            .filter(|id| !detached.contains(id))
-                            .or_else(|| {
-                                r.session
-                                    .tabs
-                                    .iter()
-                                    .find(|t| !detached.contains(&t.id))
-                                    .map(|t| t.id.clone())
-                            })
-                    });
+                    let active_tid = self
+                        .bot_fusion
+                        .side_panel
+                        .active_browser_tab_id
+                        .clone()
+                        .filter(|id| !detached.contains(id))
+                        .or_else(|| {
+                            self.bot_fusion
+                                .side_panel
+                                .browser_tab_ids
+                                .iter()
+                                .find(|id| !detached.contains(*id))
+                                .cloned()
+                        });
                     if let Some(tid) = active_tid {
                         self.handle_drop_tab_to_chat(
                             TabDragPayload {
@@ -1064,16 +1175,16 @@ impl AppShell {
         };
         let msg = if active_chat_id == Some(target_chat_id) {
             if is_zh {
-                format!("「{title}」已转为悬浮窗（当前对话 Bot 可感知其内容）")
+                format!("「{title}」已拖入当前对话（仅此 Bot 可见其内容）")
             } else {
-                format!("'{title}' floated in this chat (visible to this chat's bot)")
+                format!("'{title}' attached to this chat (visible only to this bot)")
             }
         } else {
             let target_name = self.floating_target_chat_label(target_chat_id, cx);
             if is_zh {
-                format!("已将「{title}」放入「{target_name}」的悬浮窗")
+                format!("已将「{title}」拖入「{target_name}」（仅该 Bot 可见其内容）")
             } else {
-                format!("Added '{title}' as a floating window in '{target_name}'")
+                format!("Attached '{title}' to '{target_name}' (visible only to that bot)")
             }
         };
         self.show_chat_toast(toast_chat, msg, 2400, cx);
@@ -1085,15 +1196,24 @@ impl AppShell {
         detached_tab_id: &str,
         cx: &mut Context<Self>,
     ) {
+        self.bot_fusion
+            .remove_browser_tab_from_all_panels(detached_tab_id);
         let detached = self.floating_tabs.detached_browser_tab_ids();
-        let next_side_tab = self.browser_workspace.as_ref().and_then(|bw| {
-            let r = bw.read(cx);
-            r.session
-                .tabs
-                .iter()
-                .find(|t| t.id != detached_tab_id && !detached.contains(&t.id))
-                .map(|t| t.id.clone())
-        });
+        let next_side_tab = self
+            .bot_fusion
+            .side_panel
+            .active_browser_tab_id
+            .clone()
+            .filter(|id| id != detached_tab_id && !detached.contains(id))
+            .or_else(|| {
+                self.bot_fusion
+                    .side_panel
+                    .browser_tab_ids
+                    .iter()
+                    .find(|id| id.as_str() != detached_tab_id && !detached.contains(*id))
+                    .cloned()
+            });
+        self.bot_fusion.side_panel.active_browser_tab_id = next_side_tab.clone();
         if let Some(next_id) = next_side_tab {
             if let Some(ref bw) = self.browser_workspace {
                 bw.update(cx, |w, wcx| {
@@ -1103,7 +1223,7 @@ impl AppShell {
                 });
             }
         } else {
-            // No non-floated browser tabs left in the right sidebar -> remove Browser tab from side panel.
+            // No non-floated browser tabs left in the active chat's right sidebar -> close Browser pane.
             let _ = self.bot_fusion.side_panel.close_tab(SidePanelPaneKind::Browser);
             if let Some(ref bw) = self.browser_workspace {
                 bw.update(cx, |w, wcx| {
@@ -1111,15 +1231,19 @@ impl AppShell {
                 });
             }
         }
+        self.sync_side_browser_pane_from_workspace(cx);
     }
 
-    /// Docks a floating window back into the right sidebar without reloading its live content.
+    /// Docks a floating window back into the active chat's isolated right sidebar without reloading
+    /// its live content, revoking chat-shared bot visibility for user-opened browser tabs and MiniApps.
     pub fn dock_floating_window_to_side_panel(&mut self, window_id: &str, cx: &mut Context<Self>) {
         let Some(fw) = self.floating_tabs.remove_window(window_id) else {
             return;
         };
+        let active_cid = self.ensure_active_side_panel_chat_bound(cx);
         match fw.content {
-            FloatingTabContent::MiniApp(tab) => {
+            FloatingTabContent::MiniApp(mut tab) => {
+                tab.source_chat_id = active_cid;
                 tab.webview.update(cx, |w, w_cx| {
                     w.presentation_mode = MiniAppPresentationMode::SidePanel;
                     w.is_open = true;
@@ -1132,6 +1256,16 @@ impl AppShell {
                 self.select_side_panel_miniapp_tab(inst_id, cx);
             }
             FloatingTabContent::BrowserTab { tab_id, .. } => {
+                let is_bot_auto = tab_id.starts_with("btab_")
+                    || tab_id.starts_with("local_chat_")
+                    || tab_id.starts_with("local_group_");
+                self.register_browser_tab_for_chat(
+                    active_cid,
+                    tab_id.clone(),
+                    true,
+                    is_bot_auto,
+                    cx,
+                );
                 self.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
                 if let Some(ref bw) = self.browser_workspace {
                     bw.update(cx, |w, wcx| {
@@ -1150,6 +1284,7 @@ impl AppShell {
             }
         }
         self.sync_floating_counts_to_sidebar(cx);
+        self.sync_local_miniapp_bridge_snapshot(cx);
         cx.notify();
     }
 
@@ -1224,11 +1359,26 @@ impl AppShell {
                     .as_ref()
                     .is_some_and(|ov| ov.entity_id() == closing_eid)
                 {
-                    self.miniapps.miniapp_overlay = self.all_miniapp_entities().into_iter().next();
+                    let active_cid = self.stage.read(cx).active_chat_id;
+                    self.miniapps.miniapp_overlay = self
+                        .bot_fusion
+                        .side_panel
+                        .active_miniapp_tab()
+                        .map(|t| t.webview.clone())
+                        .or_else(|| {
+                            active_cid.and_then(|cid| {
+                                self.floating_miniapp_entities_for_chat(cid).into_iter().next()
+                            })
+                        });
                 }
                 self.clear_ime_if_miniapp_unoccluded(cx);
+                self.sync_local_miniapp_bridge_snapshot(cx);
             }
             FloatingTabContent::BrowserTab { tab_id, .. } => {
+                self.bot_browser
+                    .browser_registry
+                    .clear_tab_visibility(&tab_id);
+                self.bot_fusion.remove_browser_tab_from_all_panels(&tab_id);
                 if let Some(ref bw) = self.browser_workspace {
                     bw.update(cx, |w, wcx| {
                         w.close_tabs(std::slice::from_ref(&tab_id), wcx);
@@ -1474,16 +1624,19 @@ impl AppShell {
                         SidePanelPaneKind::Question => {
                             let turns: Vec<String> = self
                                 .bot_fusion
-                                .side_panel
-                                .state
-                                .question
-                                .turns
-                                .iter()
-                                .rev()
-                                .take(6)
-                                .rev()
-                                .map(|t| format!("Q: {}\nA: {}", t.question, t.answer))
-                                .collect();
+                                .side_panel_for_chat(chat_id)
+                                .map(|sp| {
+                                    sp.state
+                                        .question
+                                        .turns
+                                        .iter()
+                                        .rev()
+                                        .take(6)
+                                        .rev()
+                                        .map(|t| format!("Q: {}\nA: {}", t.question, t.answer))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
                             if !turns.is_empty() {
                                 block.push_str(&format!("\nSide Question Turns:\n{}", turns.join("\n---\n")));
                             }
@@ -1499,19 +1652,22 @@ impl AppShell {
                         SidePanelPaneKind::Review => {
                             let files: Vec<String> = self
                                 .bot_fusion
-                                .side_panel
-                                .state
-                                .review
-                                .entries
-                                .iter()
-                                .take(20)
-                                .map(|f| {
-                                    format!(
-                                        "- {} (+{}/-{})",
-                                        f.path, f.additions, f.deletions
-                                    )
+                                .side_panel_for_chat(chat_id)
+                                .map(|sp| {
+                                    sp.state
+                                        .review
+                                        .entries
+                                        .iter()
+                                        .take(20)
+                                        .map(|f| {
+                                            format!(
+                                                "- {} (+{}/-{})",
+                                                f.path, f.additions, f.deletions
+                                            )
+                                        })
+                                        .collect()
                                 })
-                                .collect();
+                                .unwrap_or_default();
                             if !files.is_empty() {
                                 block.push_str(&format!("\nChanged Files:\n{}", files.join("\n")));
                             }

@@ -2109,12 +2109,37 @@ pub type NativeBrowserBackendFactory = Arc<
         + Sync,
 >;
 
+/// Ownership and bot-visibility scope for a built-in browser tab session.
+///
+/// Security invariants:
+/// - User-opened right-sidebar browser tabs default to `bot_visible = false` and
+///   `owner_chat_id = Some(chat_id)`: they are isolated per chat in the UI and hidden from
+///   ALL bots until explicitly dragged into a bot chat.
+/// - Dragging a tab into a bot chat sets `owner_chat_id = Some(target_chat_id)` and
+///   `bot_visible = true`, granting access exclusively to that bot while revoking all others.
+/// - Bot-created automation tabs (`btab_*`, `local_chat_*`) record `owner_chat_id = Some(chat_id)`
+///   and `bot_visible = true`, isolating them strictly from other bots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserTabVisibilityScope {
+    pub owner_chat_id: Option<i64>,
+    pub bot_visible: bool,
+}
+
+fn extract_embedded_chat_id(session_id: &str) -> Option<i64> {
+    let rest = session_id
+        .strip_prefix("local_chat_")
+        .or_else(|| session_id.strip_prefix("local_group_"))?;
+    let digits = rest.split("_bot_").next()?;
+    digits.parse::<i64>().ok().filter(|&cid| cid > 0)
+}
+
 /// Shared registry mapping `session_id`s to active `BrowserAutomationSession`s.
 /// Supports registered in-app `Arc<dyn BrowserSessionBackend>` tabs (zero duplicate tab
 /// spawning), lazy built-in native WebKit / CEF / CDP session creation, and
 /// requester-isolated Chrome extension tabs routed through `ExtensionHub` + `ExtensionBridgeBackend`.
 pub struct BrowserSessionRegistry {
     sessions: SyncRwLock<HashMap<String, Arc<BrowserAutomationSession>>>,
+    tab_visibility: SyncRwLock<HashMap<String, BrowserTabVisibilityScope>>,
     orchestrator: Arc<SyncRwLock<Option<Arc<BotBrowserOrchestrator>>>>,
     native_backend_factory: SyncRwLock<Option<NativeBrowserBackendFactory>>,
     extension_hub: SyncRwLock<Option<Arc<ExtensionHub>>>,
@@ -2144,6 +2169,7 @@ impl BrowserSessionRegistry {
         let (event_tx, _) = broadcast::channel(cap);
         Self {
             sessions: SyncRwLock::new(HashMap::new()),
+            tab_visibility: SyncRwLock::new(HashMap::new()),
             orchestrator: Arc::new(SyncRwLock::new(None)),
             native_backend_factory: SyncRwLock::new(None),
             extension_hub: SyncRwLock::new(None),
@@ -2292,6 +2318,91 @@ impl BrowserSessionRegistry {
         self.active_session_id.read().clone()
     }
 
+    /// Records the owning chat and bot-visibility flag for a built-in browser tab.
+    pub fn set_tab_visibility(
+        &self,
+        session_id: impl Into<String>,
+        owner_chat_id: Option<i64>,
+        bot_visible: bool,
+    ) {
+        let sid = session_id.into();
+        if sid.trim().is_empty() {
+            return;
+        }
+        self.tab_visibility.write().insert(
+            sid,
+            BrowserTabVisibilityScope {
+                owner_chat_id: owner_chat_id.filter(|&cid| cid > 0),
+                bot_visible,
+            },
+        );
+    }
+
+    /// Returns the explicit visibility scope for `session_id`, if recorded.
+    pub fn tab_visibility(&self, session_id: &str) -> Option<BrowserTabVisibilityScope> {
+        self.tab_visibility.read().get(session_id).cloned()
+    }
+
+    /// Returns the owning `chat_id` recorded for `session_id`, falling back to any embedded
+    /// `local_chat_<id>_bot_*` / `local_group_<id>_bot_*` prefix.
+    pub fn tab_owner_chat_id(&self, session_id: &str) -> Option<i64> {
+        self.tab_visibility
+            .read()
+            .get(session_id)
+            .and_then(|s| s.owner_chat_id)
+            .or_else(|| extract_embedded_chat_id(session_id))
+    }
+
+    /// Removes any recorded visibility scope for `session_id`.
+    pub fn clear_tab_visibility(&self, session_id: &str) {
+        self.tab_visibility.write().remove(session_id);
+    }
+
+    /// Returns whether a bot executing in `caller_chat_id` is authorized to see or operate on
+    /// built-in browser tab `session_id`.
+    ///
+    /// Security invariants:
+    /// - Tabs explicitly marked `bot_visible = false` (user-opened right-sidebar tabs not dragged
+    ///   into a bot) are strictly hidden from EVERY bot (`false`).
+    /// - Tabs owned by another chat (`owner_chat_id != caller_chat_id`) are strictly denied.
+    /// - Legacy unscoped tabs without a recorded scope remain accessible unless their session ID
+    ///   explicitly embeds a different chat ID.
+    pub fn can_chat_access_tab(&self, session_id: &str, caller_chat_id: Option<i64>) -> bool {
+        let caller = caller_chat_id.filter(|&cid| cid > 0);
+        if let Some(scope) = self.tab_visibility.read().get(session_id).cloned() {
+            if !scope.bot_visible {
+                return false;
+            }
+            return match (scope.owner_chat_id, caller) {
+                (Some(owner), Some(c)) => owner == c,
+                (Some(_), None) => true,
+                (None, _) => true,
+            };
+        }
+        if let (Some(embedded), Some(c)) = (extract_embedded_chat_id(session_id), caller) {
+            return embedded == c;
+        }
+        true
+    }
+
+    /// Returns `active_session_id` ONLY when `caller_chat_id` is authorized to access it.
+    pub fn active_session_id_for_chat(&self, caller_chat_id: Option<i64>) -> Option<String> {
+        if let Some(active_id) = self.active_session_id() {
+            if self.can_chat_access_tab(&active_id, caller_chat_id) {
+                return Some(active_id);
+            }
+        }
+        let mut accessible: Vec<String> = self
+            .sessions
+            .read()
+            .keys()
+            .filter(|sid| !sid.starts_with("chrome:") && self.can_chat_access_tab(sid, caller_chat_id))
+            .cloned()
+            .collect();
+        accessible.sort();
+        accessible.into_iter().next()
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<BrowserAutomationEvent> {
         self.event_tx.subscribe()
     }
@@ -2314,23 +2425,24 @@ impl BrowserSessionRegistry {
         ids
     }
 
-    /// Lists built-in CEF/registered tabs merged with eligible shared personal Chrome tabs
-    /// (`chrome:<member_hash8>:<device_hash6>:<tab_id>`), strictly enforcing `only_requester`.
-    ///
-    /// Security invariant:
-    /// - When `requesters` has >1 distinct user (multi-requester group chat) or is empty,
-    ///   `only_requester` returns `None` and ZERO Chrome extension tabs are included.
-    /// - Cached `chrome:` sessions in `self.sessions` are NEVER leaked outside `only_requester`.
-    pub fn list_merged_tabs_for_requesters(
+    /// Lists built-in CEF/registered tabs visible to `caller_chat_id` merged with eligible shared
+    /// personal Chrome tabs (`chrome:<member_hash8>:<device_hash6>:<tab_id>`), strictly enforcing
+    /// BOTH per-bot tab isolation (`can_chat_access_tab`) AND `only_requester` isolation.
+    pub fn list_merged_tabs_for_chat(
         &self,
         requesters: &[String],
+        caller_chat_id: Option<i64>,
     ) -> Vec<MergedBrowserTabEntry> {
-        let active_id = self.active_session_id();
+        let active_id = self.active_session_id_for_chat(caller_chat_id);
         let mut out: Vec<MergedBrowserTabEntry> = {
             let guard = self.sessions.read();
             let mut builtin: Vec<MergedBrowserTabEntry> = guard
                 .iter()
-                .filter(|(sid, sess)| !sid.starts_with("chrome:") && !sess.is_chrome_extension_tab())
+                .filter(|(sid, sess)| {
+                    !sid.starts_with("chrome:")
+                        && !sess.is_chrome_extension_tab()
+                        && self.can_chat_access_tab(sid, caller_chat_id)
+                })
                 .map(|(sid, sess)| MergedBrowserTabEntry {
                     tab_id: sid.clone(),
                     backend_kind: sess.backend().backend_kind(),
@@ -2359,6 +2471,20 @@ impl BrowserSessionRegistry {
             }
         }
         out
+    }
+
+    /// Lists built-in CEF/registered tabs merged with eligible shared personal Chrome tabs
+    /// (`chrome:<member_hash8>:<device_hash6>:<tab_id>`), strictly enforcing `only_requester`.
+    ///
+    /// Security invariant:
+    /// - When `requesters` has >1 distinct user (multi-requester group chat) or is empty,
+    ///   `only_requester` returns `None` and ZERO Chrome extension tabs are included.
+    /// - Cached `chrome:` sessions in `self.sessions` are NEVER leaked outside `only_requester`.
+    pub fn list_merged_tabs_for_requesters(
+        &self,
+        requesters: &[String],
+    ) -> Vec<MergedBrowserTabEntry> {
+        self.list_merged_tabs_for_chat(requesters, None)
     }
 
     /// Lists merged built-in and requester-eligible Chrome tab IDs.
@@ -2454,6 +2580,7 @@ impl BrowserSessionRegistry {
 
     pub fn unregister_backend(&self, session_id: &str) -> Option<Arc<BrowserAutomationSession>> {
         self.origin_approval_gate.cancel_for_session(session_id);
+        self.tab_visibility.write().remove(session_id);
         let removed = self.sessions.write().remove(session_id);
         let mut active = self.active_session_id.write();
         if active.as_deref() == Some(session_id) {
@@ -2474,10 +2601,36 @@ impl BrowserSessionRegistry {
         cdp_url: Option<&str>,
         origin_hint: Option<&NormalizedOrigin>,
     ) -> Result<Arc<BrowserAutomationSession>, BotBrowserError> {
-        let target_id = explicit_session_id
+        self.resolve_session_for_chat(
+            explicit_session_id,
+            ctx_session_id,
+            None,
+            orchestrator_override,
+            cdp_url,
+            origin_hint,
+        )
+        .await
+    }
+
+    /// Chat-isolated variant of [`Self::resolve_session`]:
+    /// - Rejects any explicit `target_id` that is hidden (`bot_visible == false`) or owned by
+    ///   another chat (`owner_chat_id != caller_chat_id`).
+    /// - When `explicit_session_id` is omitted, never falls back to another chat's active tab or
+    ///   an unshared user right-sidebar tab.
+    /// - Tags newly created bot automation tabs with `(caller_chat_id, bot_visible = true)`.
+    pub async fn resolve_session_for_chat(
+        &self,
+        explicit_session_id: Option<&str>,
+        ctx_session_id: &str,
+        caller_chat_id: Option<i64>,
+        orchestrator_override: Option<&Arc<BotBrowserOrchestrator>>,
+        cdp_url: Option<&str>,
+        origin_hint: Option<&NormalizedOrigin>,
+    ) -> Result<Arc<BrowserAutomationSession>, BotBrowserError> {
+        let cleaned_explicit = explicit_session_id
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(ctx_session_id);
+            .filter(|s| !s.is_empty());
+        let target_id = cleaned_explicit.unwrap_or(ctx_session_id);
 
         if target_id.starts_with("chrome:") {
             if let Some(existing) = self.get_session(target_id) {
@@ -2491,13 +2644,25 @@ impl BrowserSessionRegistry {
             )));
         }
 
-        if let Some(existing) = self.get_session(target_id) {
-            return Ok(existing);
+        if cleaned_explicit.is_some() && !self.can_chat_access_tab(target_id, caller_chat_id) {
+            return Err(BotBrowserError::PermissionDenied(format!(
+                "Browser tab '{target_id}' is isolated from this bot. Drag the tab into this bot first to grant access."
+            )));
         }
 
-        // If caller did not explicitly target a specific tab ID, check active default tab fallback.
-        if explicit_session_id.map(str::trim).is_none_or(str::is_empty) {
-            if let Some(active_id) = self.active_session_id() {
+        if let Some(existing) = self.get_session(target_id) {
+            if self.can_chat_access_tab(target_id, caller_chat_id) {
+                return Ok(existing);
+            }
+            return Err(BotBrowserError::PermissionDenied(format!(
+                "Browser tab '{target_id}' is isolated from this bot. Drag the tab into this bot first to grant access."
+            )));
+        }
+
+        // If caller did not explicitly target a specific tab ID, check active default tab fallback
+        // STRICTLY scoped to tabs this chat is authorized to access.
+        if cleaned_explicit.is_none() {
+            if let Some(active_id) = self.active_session_id_for_chat(caller_chat_id) {
                 if let Some(active_sess) = self.get_session(&active_id) {
                     return Ok(active_sess);
                 }
@@ -2512,6 +2677,9 @@ impl BrowserSessionRegistry {
             match factory(target_id.to_string(), origin_hint.cloned()).await {
                 Ok(backend) => {
                     let session = self.register_backend(target_id.to_string(), backend);
+                    if caller_chat_id.is_some() && self.tab_visibility(target_id).is_none() {
+                        self.set_tab_visibility(target_id.to_string(), caller_chat_id, true);
+                    }
                     if self.active_session_id().is_none() {
                         self.set_active_session_id(Some(target_id.to_string()));
                     }
@@ -2549,6 +2717,9 @@ impl BrowserSessionRegistry {
             );
             guard.insert(target_id.to_string(), Arc::clone(&session));
             drop(guard);
+            if caller_chat_id.is_some() && self.tab_visibility(target_id).is_none() {
+                self.set_tab_visibility(target_id.to_string(), caller_chat_id, true);
+            }
             if self.active_session_id().is_none() {
                 self.set_active_session_id(Some(target_id.to_string()));
             }
@@ -2561,7 +2732,11 @@ impl BrowserSessionRegistry {
                 url,
                 Duration::from_secs(15),
             ));
-            return Ok(self.register_backend(target_id.to_string(), backend));
+            let session = self.register_backend(target_id.to_string(), backend);
+            if caller_chat_id.is_some() && self.tab_visibility(target_id).is_none() {
+                self.set_tab_visibility(target_id.to_string(), caller_chat_id, true);
+            }
+            return Ok(session);
         }
 
         Err(BotBrowserError::Cdp(format!(
@@ -3178,6 +3353,95 @@ mod native_backend_factory_tests {
 
         reg.set_native_backend_factory(None);
         assert!(!reg.has_native_backend_factory());
+    }
+
+    #[tokio::test]
+    async fn browser_session_visibility_is_strictly_isolated_per_chat_until_dragged() {
+        let reg = BrowserSessionRegistry::new();
+        let backend: Arc<dyn BrowserSessionBackend> = Arc::new(StubNativeWkBackend);
+
+        // 1. User opens a browser tab in Bot A (chat 101)'s right sidebar -> bot_visible = false.
+        let _sess = reg.register_backend("tab_user_1", Arc::clone(&backend));
+        reg.set_tab_visibility("tab_user_1", Some(101), false);
+
+        assert!(
+            !reg.can_chat_access_tab("tab_user_1", Some(101)),
+            "undragged user right-sidebar tab must NOT be visible even to the same chat's bot"
+        );
+        assert!(
+            !reg.can_chat_access_tab("tab_user_1", Some(202)),
+            "undragged user right-sidebar tab must NOT be visible to another bot"
+        );
+        assert!(
+            reg.active_session_id_for_chat(Some(101)).is_none(),
+            "active_session_id_for_chat must not leak hidden user tab"
+        );
+        let req_101 = vec!["chat:101".to_string()];
+        let req_202 = vec!["chat:202".to_string()];
+        let tabs_101 = reg.list_merged_tabs_for_chat(&req_101, Some(101));
+        assert!(
+            !tabs_101.iter().any(|t| t.tab_id == "tab_user_1"),
+            "hidden user tab must not appear in list_merged_tabs_for_chat"
+        );
+        let err_101 = reg
+            .resolve_session_for_chat(Some("tab_user_1"), "fallback_101", Some(101), None, None, None)
+            .await;
+        assert!(
+            err_101.is_err(),
+            "resolve_session_for_chat must deny undragged user tab"
+        );
+
+        // 2. User drags tab into Bot A (chat 101) -> bot_visible = true, owner = 101.
+        reg.set_tab_visibility("tab_user_1", Some(101), true);
+        assert!(reg.can_chat_access_tab("tab_user_1", Some(101)));
+        assert!(!reg.can_chat_access_tab("tab_user_1", Some(202)));
+        assert_eq!(
+            reg.active_session_id_for_chat(Some(101)).as_deref(),
+            Some("tab_user_1")
+        );
+        assert!(reg.active_session_id_for_chat(Some(202)).is_none());
+
+        let tabs_101 = reg.list_merged_tabs_for_chat(&req_101, Some(101));
+        assert!(tabs_101.iter().any(|t| t.tab_id == "tab_user_1"));
+        let tabs_202 = reg.list_merged_tabs_for_chat(&req_202, Some(202));
+        assert!(!tabs_202.iter().any(|t| t.tab_id == "tab_user_1"));
+
+        assert!(
+            reg.resolve_session_for_chat(Some("tab_user_1"), "fallback_101", Some(101), None, None, None)
+                .await
+                .is_ok()
+        );
+        assert!(
+            reg.resolve_session_for_chat(Some("tab_user_1"), "fallback_202", Some(202), None, None, None)
+                .await
+                .is_err(),
+            "Bot B must still be denied access to Bot A's dragged tab"
+        );
+
+        // 3. User drags floating window from Bot A (101) onto Bot B (202) -> Bot A revoked, Bot B granted.
+        reg.set_tab_visibility("tab_user_1", Some(202), true);
+        assert!(!reg.can_chat_access_tab("tab_user_1", Some(101)));
+        assert!(reg.can_chat_access_tab("tab_user_1", Some(202)));
+        assert!(
+            reg.resolve_session_for_chat(Some("tab_user_1"), "fallback_101", Some(101), None, None, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            reg.resolve_session_for_chat(Some("tab_user_1"), "fallback_202", Some(202), None, None, None)
+                .await
+                .is_ok()
+        );
+
+        // 4. User docks floating window back into right sidebar -> bot_visible = false revokes access.
+        reg.set_tab_visibility("tab_user_1", Some(202), false);
+        assert!(!reg.can_chat_access_tab("tab_user_1", Some(101)));
+        assert!(!reg.can_chat_access_tab("tab_user_1", Some(202)));
+
+        // 5. Bot-created automation tab `local_chat_101` is automatically isolated to chat 101.
+        let _bot_sess = reg.register_backend("local_chat_101", backend);
+        assert!(reg.can_chat_access_tab("local_chat_101", Some(101)));
+        assert!(!reg.can_chat_access_tab("local_chat_101", Some(202)));
     }
 }
 

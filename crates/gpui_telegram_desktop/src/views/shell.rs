@@ -1560,6 +1560,7 @@ impl AppShell {
         self.sidebar.update(cx, |sb, _| {
             sb.pending_drop_tab_to_chat = None;
             sb.floating_window_counts_by_chat.clear();
+            sb.side_panel_tab_counts_by_chat.clear();
         });
         self.computers.reset_on_logout();
         if let Some(ref handler) = self.remote_host.ipc_handler {

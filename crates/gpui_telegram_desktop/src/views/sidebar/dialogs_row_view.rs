@@ -295,6 +295,7 @@ pub struct SidebarDialogMeta {
     pub folder_tags: Vec<String>,
     pub miniapp_open_uri: Option<String>,
     pub floating_window_count: usize,
+    pub side_panel_tab_count: usize,
 }
 
 fn delivery_svg(
@@ -1671,6 +1672,29 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
         let mut right_aux = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
         let mut has_aux = false;
 
+        if meta.side_panel_tab_count > 0 {
+            has_aux = true;
+            let t_count = meta.side_panel_tab_count;
+            right_aux = right_aux.child(
+                div()
+                    .id(("dialog-row-side-tab-count", item.id))
+                    .h(px(16.0))
+                    .px(px(5.0))
+                    .rounded_full()
+                    .bg(ob.bg_control())
+                    .flex()
+                    .items_center()
+                    .gap(px(2.5))
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ob.text_muted())
+                    .child(format!(
+                        "{} {t_count}",
+                        tr_str(lang_id, "标签", "Tabs")
+                    )),
+            );
+        }
+
         if meta.floating_window_count > 0 {
             has_aux = true;
             let f_count = meta.floating_window_count;
@@ -2024,6 +2048,34 @@ pub fn render_dialog_row_item_with_drop<V: 'static>(
         .items_center()
         .gap(px(palette.scaled_px(5.0)))
         .flex_shrink_0();
+    if meta.side_panel_tab_count > 0 {
+        let t_bg = if use_inverted_sel {
+            TdesktopThemePalette::rgba_with_alpha(palette.active_button_fg, 0.18)
+        } else {
+            TdesktopThemePalette::rgba_with_alpha(palette.text_secondary, 0.12)
+        };
+        let t_fg = if use_inverted_sel {
+            rgb(palette.active_button_fg)
+        } else {
+            rgb(palette.text_secondary)
+        };
+        right_badges = right_badges.child(
+            div()
+                .id(("dialog-row-side-tab-count", item.id))
+                .px(px(palette.scaled_px(5.0)))
+                .py(px(palette.scaled_px(1.5)))
+                .rounded_full()
+                .bg(t_bg)
+                .text_size(px(palette.scaled_px(9.5)))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t_fg)
+                .child(format!(
+                    "{} {}",
+                    tr_str(lang_id, "标签", "Tabs"),
+                    meta.side_panel_tab_count
+                )),
+        );
+    }
     if meta.floating_window_count > 0 {
         let f_bg = if use_inverted_sel {
             TdesktopThemePalette::rgba_with_alpha(palette.active_button_fg, 0.24)

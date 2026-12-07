@@ -330,3 +330,97 @@ fn chat_floating_profile_and_side_panel_dropdowns_scope_occlusion_to_their_colum
     assert!(!fl_dec.visually_occluded && fl_dec.popover_dismiss_passthrough);
 }
 
+#[test]
+fn per_bot_right_side_panel_tabs_and_browser_tabs_are_strictly_isolated_across_chat_switches() {
+    use gpui_telegram_desktop::views::app_shell::shell_bot_fusion::ShellBotFusionState;
+    use std::collections::HashSet;
+
+    let mut fusion = ShellBotFusionState::default();
+
+    // 1. Enter Bot A (chat 101) and open isolated custom page, Files pane, and two browser tabs.
+    fusion.switch_side_panel_chat(101);
+    assert_eq!(fusion.active_side_panel_chat_id, Some(101));
+
+    let (page_a_seq, page_a_id) = fusion.alloc_custom_tab_id();
+    fusion.side_panel.open_custom_tab_with_id(
+        page_a_id.clone(),
+        page_a_seq,
+        WorkspaceCustomTabKind::Page,
+        true,
+        "/tmp".to_string(),
+    );
+    fusion.side_panel.open_pane(SidePanelPaneKind::Files);
+    fusion.side_panel.open_pane(SidePanelPaneKind::Browser);
+    fusion.side_panel.register_browser_tab("tab_a_1".to_string(), true);
+    fusion.side_panel.register_browser_tab("tab_a_2".to_string(), true);
+    assert_eq!(fusion.side_panel.browser_tab_ids, vec!["tab_a_1", "tab_a_2"]);
+    assert_eq!(fusion.side_panel.active_browser_tab_id.as_deref(), Some("tab_a_2"));
+    assert_eq!(fusion.browser_tab_owner_chat("tab_a_1"), Some(101));
+
+    // 2. Switch to Bot B (chat 202) -> MUST start completely empty with zero tabs from Bot A.
+    fusion.switch_side_panel_chat(202);
+    assert_eq!(fusion.active_side_panel_chat_id, Some(202));
+    assert!(!fusion.side_panel.state.open);
+    assert!(fusion.side_panel.open_tabs.is_empty());
+    assert!(fusion.side_panel.custom_tabs.is_empty());
+    assert!(fusion.side_panel.miniapp_tabs.is_empty());
+    assert!(fusion.side_panel.browser_tab_ids.is_empty());
+    assert!(fusion.side_panel.active_browser_tab_id.is_none());
+
+    // Open Bot B's own Terminal tab and browser tab; IDs must never collide with Bot A.
+    let (term_b_seq, term_b_id) = fusion.alloc_custom_tab_id();
+    assert_ne!(page_a_id, term_b_id, "global custom tab IDs must be unique across chats");
+    fusion.side_panel.open_custom_tab_with_id(
+        term_b_id.clone(),
+        term_b_seq,
+        WorkspaceCustomTabKind::Terminal,
+        true,
+        "/tmp".to_string(),
+    );
+    fusion.side_panel.open_pane(SidePanelPaneKind::Browser);
+    fusion.side_panel.register_browser_tab("tab_b_1".to_string(), true);
+    assert_eq!(fusion.browser_tab_owner_chat("tab_a_1"), Some(101));
+    assert_eq!(fusion.browser_tab_owner_chat("tab_b_1"), Some(202));
+
+    // Per-chat tab counts for left-sidebar badges reflect each bot's isolated tabs accurately.
+    // Chat 101: 1 custom page + 1 Files pane + 2 browser tabs = 4
+    // Chat 202: 1 custom terminal + 1 browser tab = 2
+    let counts = fusion.side_panel_tab_counts_by_chat();
+    assert_eq!(counts.get(&101), Some(&4));
+    assert_eq!(counts.get(&202), Some(&2));
+    assert_eq!(counts.get(&303), None);
+
+    // Detaching a custom tab from a parked chat (chat 101 while viewing chat 202) succeeds cleanly.
+    let (detached_owner, detached_a) = fusion
+        .detach_custom_tab_any_chat(&page_a_id)
+        .expect("parked custom tab should detach cleanly");
+    assert_eq!(detached_owner, Some(101));
+    assert_eq!(detached_a.id, page_a_id);
+    assert_eq!(fusion.side_panel_tab_counts_by_chat().get(&101), Some(&3));
+
+    // 3. Switch back to Bot A (chat 101) -> restores Bot A's exact browser tabs and Files pane.
+    fusion.switch_side_panel_chat(101);
+    assert!(fusion.side_panel.state.open);
+    assert!(fusion.side_panel.open_tabs.contains(&SidePanelPaneKind::Files));
+    assert!(fusion.side_panel.open_tabs.contains(&SidePanelPaneKind::Browser));
+    assert!(fusion.side_panel.custom_tabs.is_empty());
+    assert_eq!(fusion.side_panel.browser_tab_ids, vec!["tab_a_1", "tab_a_2"]);
+    assert_eq!(fusion.side_panel.active_browser_tab_id.as_deref(), Some("tab_a_2"));
+
+    // Pruning detached floating browser tab removes it strictly from Bot A's sidebar.
+    let live: HashSet<String> = ["tab_a_1", "tab_a_2", "tab_b_1"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let detached: HashSet<String> = ["tab_a_2".to_string()].into_iter().collect();
+    fusion.side_panel.prune_browser_tabs(&live, &detached);
+    assert_eq!(fusion.side_panel.browser_tab_ids, vec!["tab_a_1"]);
+    assert_eq!(fusion.side_panel.active_browser_tab_id.as_deref(), Some("tab_a_1"));
+
+    // Removing Bot B's browser tab across all panels cleans up the parked panel too.
+    fusion.remove_browser_tab_from_all_panels("tab_b_1");
+    assert_eq!(fusion.browser_tab_owner_chat("tab_b_1"), None);
+    assert!(!fusion.is_browser_tab_owned_by_any_panel("tab_b_1"));
+}
+
+

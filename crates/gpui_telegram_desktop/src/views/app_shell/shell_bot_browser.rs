@@ -3089,12 +3089,19 @@ impl AppShell {
             return;
         };
         if task.kind == WatchTaskKind::Browser {
+            let active_cid = self.ensure_active_side_panel_chat_bound(cx);
             let bw = self.ensure_browser_workspace_background(cx);
             let sid = task.browser_session_id.clone();
             let url = task.browser_url.clone();
             bw.update(cx, |w, wcx| {
                 let _ = w.activate_tab_for_watch(sid.as_deref(), url.as_deref(), wcx);
             });
+            let resolved_tid = sid.or_else(|| bw.read(cx).session.active_tab_id.clone());
+            if let Some(tid) = resolved_tid {
+                if !self.floating_tabs.detached_browser_tab_ids().contains(&tid) {
+                    self.register_browser_tab_for_chat(active_cid, tid, true, true, cx);
+                }
+            }
             self.bot_fusion.side_panel.browser_page_tabs_shown = true;
             self.open_unified_side_panel_pane(
                 crate::views::openbot::side_panel::SidePanelPaneKind::Browser,
@@ -5893,18 +5900,59 @@ impl AppShell {
                     .map(|u| u.trim().trim_start_matches('@').to_string())
                     .filter(|s| !s.is_empty())
             });
+        let floating_for_chat = self.floating_miniapp_entities_for_chat(chat_id);
         let preferred_miniapp_entity = bot_username_resolved
             .as_deref()
             .and_then(|target_un| {
-                self.all_miniapp_entities().into_iter().find(|ov| {
-                    ov.read(cx)
-                        .bot_username
-                        .trim()
-                        .trim_start_matches('@')
-                        .eq_ignore_ascii_case(target_un)
-                })
+                // 1) Floating MiniApps explicitly dragged into THIS chat matching this bot.
+                floating_for_chat
+                    .iter()
+                    .find(|ov| {
+                        ov.read(cx)
+                            .bot_username
+                            .trim()
+                            .trim_start_matches('@')
+                            .eq_ignore_ascii_case(target_un)
+                    })
+                    .cloned()
             })
-            .or_else(|| self.miniapps.miniapp_overlay.clone());
+            // 2) Any other MiniApp explicitly dragged into THIS chat by the user.
+            .or_else(|| floating_for_chat.into_iter().next())
+            // 3) This bot's OWN companion MiniApp inside THIS chat's right sidebar (never other chats).
+            .or_else(|| {
+                let target_un = bot_username_resolved.as_deref()?;
+                let sp = self.bot_fusion.side_panel_for_chat(chat_id)?;
+                sp.miniapp_tabs
+                    .iter()
+                    .find(|tab| {
+                        let w_bot = tab.webview.read(cx).bot_username.clone();
+                        let eff_bot = if !w_bot.trim().is_empty() {
+                            w_bot.trim().trim_start_matches('@')
+                        } else {
+                            tab.bot_username.trim().trim_start_matches('@')
+                        };
+                        eff_bot.eq_ignore_ascii_case(target_un)
+                    })
+                    .map(|tab| tab.webview.clone())
+            })
+            // 4) Legacy ModalSheet overlay only if explicitly bound to THIS chat and bot.
+            .or_else(|| {
+                let target_un = bot_username_resolved.as_deref()?;
+                self.miniapps
+                    .miniapp_overlay
+                    .as_ref()
+                    .filter(|ov| {
+                        let w = ov.read(cx);
+                        w.presentation_mode
+                            == crate::components::bots::bot_attach_web_view::MiniAppPresentationMode::ModalSheet
+                            && w.target_chat_i64() == Some(chat_id as i64)
+                            && w.bot_username
+                                .trim()
+                                .trim_start_matches('@')
+                                .eq_ignore_ascii_case(target_un)
+                    })
+                    .cloned()
+            });
         let active_overlay_owned = preferred_miniapp_entity.as_ref().map(|ov| {
             let w = ov.read(cx);
             (
@@ -8876,6 +8924,44 @@ impl AppShell {
                 needs_takeover,
                 takeover_reason,
             } => {
+                let active_chat_id = resolve_active_target_chat_id(
+                    self.stage.read(cx).active_chat_id,
+                    self.sidebar.read(cx).active_chat_id,
+                );
+                let owner_chat_id = self
+                    .bot_browser
+                    .browser_registry
+                    .tab_owner_chat_id(&session_id)
+                    .and_then(|c| (c > 0).then_some(c as u64))
+                    .or_else(|| Self::extract_chat_id_from_browser_session_id(&session_id))
+                    .or_else(|| self.bot_fusion.browser_tab_owner_chat(&session_id))
+                    .or(active_chat_id);
+                let is_active_chat_owner =
+                    owner_chat_id.is_none() || owner_chat_id == active_chat_id;
+                let is_floated = self
+                    .floating_tabs
+                    .detached_browser_tab_ids()
+                    .contains(&session_id);
+                if !is_floated {
+                    if let Some(ocid) = owner_chat_id {
+                        self.register_browser_tab_for_chat(
+                            Some(ocid),
+                            session_id.clone(),
+                            true,
+                            true,
+                            cx,
+                        );
+                    } else {
+                        let bound = self.ensure_active_side_panel_chat_bound(cx);
+                        self.register_browser_tab_for_chat(
+                            bound,
+                            session_id.clone(),
+                            true,
+                            true,
+                            cx,
+                        );
+                    }
+                }
                 if let Some(live_sess) = self.bot_browser.browser_registry.get_session(&session_id)
                 {
                     let backend = live_sess.backend();
@@ -8896,8 +8982,9 @@ impl AppShell {
                         raw_mode
                     };
                     let bw = self.ensure_browser_workspace_background(cx);
-                    let activate_ui =
-                        self.should_activate_bot_session_in_browser_ui(&bw, &session_id, cx);
+                    let activate_ui = (is_active_chat_owner
+                        || self.active_panel == ActiveWorkspacePanel::Browser)
+                        && self.should_activate_bot_session_in_browser_ui(&bw, &session_id, cx);
                     bw.update(cx, |w, wcx| {
                         w.sync_live_bot_session(
                             session_id.clone(),
@@ -8918,13 +9005,7 @@ impl AppShell {
                         }
                     });
                 }
-                let chat_id_opt = Self::extract_chat_id_from_browser_session_id(&session_id)
-                    .or_else(|| {
-                        resolve_active_target_chat_id(
-                            self.stage.read(cx).active_chat_id,
-                            self.sidebar.read(cx).active_chat_id,
-                        )
-                    });
+                let chat_id_opt = owner_chat_id;
                 if let Some(chat_id) = chat_id_opt {
                     // OpenBot design: NEVER spam a chat card on routine page navigation, and
                     // NEVER overwrite an already-completed/cancelled historical takeover card.
@@ -9029,28 +9110,34 @@ impl AppShell {
                         self.persist_bot_assist_card_by_id(Some(chat_id), &card_id, cx);
                     }
                 }
-                self.sync_side_browser_pane_from_workspace(cx);
-                if self.preferences.browser.auto_open_agent_pages
-                    && self.active_panel == ActiveWorkspacePanel::Chats
-                {
-                    self.bot_fusion.side_panel.browser_page_tabs_shown = true;
-                    if !self.bot_fusion.side_panel.state.open
-                        && !self.bot_fusion.side_panel.state.maximized
-                    {
-                        self.open_unified_side_panel_pane(
-                            crate::views::openbot::side_panel::SidePanelPaneKind::Browser,
-                            cx,
-                        );
-                    } else {
-                        let browser_pane =
-                            crate::views::openbot::side_panel::SidePanelPaneKind::Browser;
-                        if !self.bot_fusion.side_panel.open_tabs.contains(&browser_pane)
+                if self.preferences.browser.auto_open_agent_pages && !is_floated {
+                    let browser_pane =
+                        crate::views::openbot::side_panel::SidePanelPaneKind::Browser;
+                    if is_active_chat_owner && self.active_panel == ActiveWorkspacePanel::Chats {
+                        self.bot_fusion.side_panel.browser_page_tabs_shown = true;
+                        if !self.bot_fusion.side_panel.state.open
+                            && !self.bot_fusion.side_panel.state.maximized
+                        {
+                            self.open_unified_side_panel_pane(browser_pane, cx);
+                        } else if !self.bot_fusion.side_panel.open_tabs.contains(&browser_pane)
                             && self.bot_fusion.side_panel.split_bottom_pane != Some(browser_pane)
                         {
                             self.bot_fusion.side_panel.open_tabs.push(browser_pane);
                         }
+                    } else if let Some(ocid) = owner_chat_id {
+                        let parked = self.bot_fusion.side_panel_for_chat_mut(ocid);
+                        parked.browser_page_tabs_shown = true;
+                        if !parked.state.open && !parked.state.maximized {
+                            parked.open_pane(browser_pane);
+                        } else if !parked.open_tabs.contains(&browser_pane)
+                            && parked.split_bottom_pane != Some(browser_pane)
+                        {
+                            parked.open_tabs.push(browser_pane);
+                        }
+                        self.sync_floating_counts_to_sidebar(cx);
                     }
                 }
+                self.sync_side_browser_pane_from_workspace(cx);
                 cx.notify();
             }
             BrowserAutomationEvent::TakeoverRequested {
@@ -9073,13 +9160,34 @@ impl AppShell {
                 let mut cur_url = String::new();
                 let mut cur_title = String::new();
                 let mut live_cef_png: Vec<u8> = Vec::new();
-                let chat_id_opt = Self::extract_chat_id_from_browser_session_id(&session_id)
-                    .or_else(|| {
-                        resolve_active_target_chat_id(
-                            self.stage.read(cx).active_chat_id,
-                            self.sidebar.read(cx).active_chat_id,
-                        )
-                    });
+                let active_chat_id = resolve_active_target_chat_id(
+                    self.stage.read(cx).active_chat_id,
+                    self.sidebar.read(cx).active_chat_id,
+                );
+                let chat_id_opt = self
+                    .bot_browser
+                    .browser_registry
+                    .tab_owner_chat_id(&session_id)
+                    .and_then(|c| (c > 0).then_some(c as u64))
+                    .or_else(|| Self::extract_chat_id_from_browser_session_id(&session_id))
+                    .or_else(|| self.bot_fusion.browser_tab_owner_chat(&session_id))
+                    .or(active_chat_id);
+                let is_active_chat_owner = chat_id_opt.is_none() || chat_id_opt == active_chat_id;
+                let is_floated = self
+                    .floating_tabs
+                    .detached_browser_tab_ids()
+                    .contains(&session_id);
+                if !is_floated {
+                    if let Some(ocid) = chat_id_opt {
+                        self.register_browser_tab_for_chat(
+                            Some(ocid),
+                            session_id.clone(),
+                            true,
+                            true,
+                            cx,
+                        );
+                    }
+                }
                 let card_id_opt = chat_id_opt.map(|chat_id| {
                     self.stage
                         .read(cx)
@@ -9126,8 +9234,9 @@ impl AppShell {
                         }
                     }
                     let bw = self.ensure_browser_workspace_background(cx);
-                    let activate_ui =
-                        self.should_activate_bot_session_in_browser_ui(&bw, &session_id, cx);
+                    let activate_ui = (is_active_chat_owner
+                        || self.active_panel == ActiveWorkspacePanel::Browser)
+                        && self.should_activate_bot_session_in_browser_ui(&bw, &session_id, cx);
                     bw.update(cx, |w, wcx| {
                         w.sync_live_bot_session(
                             session_id.clone(),
@@ -9477,12 +9586,17 @@ impl AppShell {
         target_url: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        let active_cid = self.ensure_active_side_panel_chat_bound(cx);
         let bw = self.ensure_browser_workspace_background(cx);
         let requested_sid = session_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
-            .or_else(|| self.bot_browser.browser_registry.active_session_id());
+            .or_else(|| {
+                self.bot_browser
+                    .browser_registry
+                    .active_session_id_for_chat(active_cid.map(|c| c as i64))
+            });
 
         if let Some(ref sid) = requested_sid {
             if let Some(live_sess) = self.bot_browser.browser_registry.get_session(sid) {
@@ -9554,11 +9668,22 @@ impl AppShell {
                     w.ensure_cdp_backend_ready(wcx);
                 }
                 if let Some(u) = target_url.map(str::trim).filter(|u| !u.is_empty()) {
-                    w.navigate(u, wcx);
+                    let _ = w.open_new_tab(Some(u), None, false, None, wcx);
+                } else if self.bot_fusion.side_panel.browser_tab_ids.is_empty() {
+                    let _ = w.open_new_tab(None, None, false, None, wcx);
                 }
             });
         }
 
+        let resolved_tid = requested_sid.or_else(|| bw.read(cx).session.active_tab_id.clone());
+        if let Some(tid) = resolved_tid {
+            if !self.floating_tabs.detached_browser_tab_ids().contains(&tid) {
+                let is_bot_auto = tid.starts_with("btab_")
+                    || tid.starts_with("local_chat_")
+                    || tid.starts_with("local_group_");
+                self.register_browser_tab_for_chat(active_cid, tid, true, is_bot_auto, cx);
+            }
+        }
         self.bot_fusion.side_panel.browser_page_tabs_shown = true;
         self.open_unified_side_panel_pane(
             crate::views::openbot::side_panel::SidePanelPaneKind::Browser,
@@ -11382,6 +11507,9 @@ impl AppShell {
             self.finalize_resolved_domain_approval_ui(card, &decision, false, cx);
         }
         let is_zh = self.active_lang_id().starts_with("zh");
+        let detached_browser_ids = self.floating_tabs.detached_browser_tab_ids();
+        let owned_browser_ids = self.bot_fusion.side_panel.browser_tab_ids.clone();
+        let owned_active_browser_id = self.bot_fusion.side_panel.active_browser_tab_id.clone();
         let (
             tabs,
             active_id,
@@ -11410,9 +11538,12 @@ impl AppShell {
             });
             let active_takeover_reason = r.active_takeover_reason.clone();
             let subagent_step_summary = r.subagent_step_summary.clone();
-            let tabs: Vec<crate::views::openbot::side_panel::SideBrowserTab> = r
-                .session
-                .tabs
+            let owned_entries: Vec<&crate::views::browser::BrowserTabEntry> = owned_browser_ids
+                .iter()
+                .filter(|id| !detached_browser_ids.contains(*id))
+                .filter_map(|id| r.session.tab_by_id(id))
+                .collect();
+            let tabs: Vec<crate::views::openbot::side_panel::SideBrowserTab> = owned_entries
                 .iter()
                 .map(|t| crate::views::openbot::side_panel::SideBrowserTab {
                     id: t.id.clone(),
@@ -11422,13 +11553,18 @@ impl AppShell {
                     loading: t.loading,
                 })
                 .collect();
-            let active_tab = r
-                .session
-                .active_tab_id
+            let active_tab = owned_active_browser_id
                 .as_deref()
-                .and_then(|aid| r.session.tabs.iter().find(|t| t.id == aid))
-                .or_else(|| r.session.tabs.first());
-            let ctrl = r.control_mode();
+                .and_then(|aid| owned_entries.iter().copied().find(|t| t.id == aid))
+                .or_else(|| owned_entries.first().copied());
+            let resolved_active_id = active_tab.map(|t| t.id.clone());
+            let ws_matches_owned = resolved_active_id.is_some()
+                && r.session.active_tab_id == resolved_active_id;
+            let ctrl = if ws_matches_owned {
+                r.control_mode()
+            } else {
+                bot_browser::BrowserControlMode::Idle
+            };
             let needs_takeover = matches!(
                 ctrl,
                 bot_browser::BrowserControlMode::WaitingForTakeover { .. }
@@ -11448,67 +11584,73 @@ impl AppShell {
                 }
                 bot_browser::BrowserControlMode::Idle => {
                     if is_zh {
-                        format!("已同步 · {} 页", r.session.tabs.len())
+                        format!("已同步 · {} 页", owned_entries.len())
                     } else {
-                        format!("Synced · {} tab(s)", r.session.tabs.len())
+                        format!("Synced · {} tab(s)", owned_entries.len())
                     }
                 }
             };
             let preview_image = active_tab
                 .and_then(|t| t.preview.image.clone())
                 .or_else(|| {
-                    r.cef_surface()
-                        .and_then(|s| s.read(cx).rendered_image().cloned())
+                    ws_matches_owned
+                        .then(|| {
+                            r.cef_surface()
+                                .and_then(|s| s.read(cx).rendered_image().cloned())
+                        })
+                        .flatten()
                 })
                 .or_else(|| {
-                    r.cdp_surface()
-                        .and_then(|s| s.read(cx).rendered_image().cloned())
+                    ws_matches_owned
+                        .then(|| {
+                            r.cdp_surface()
+                                .and_then(|s| s.read(cx).rendered_image().cloned())
+                        })
+                        .flatten()
                 });
-            let active_url = if !r.current_url.trim().is_empty() {
+            let active_url = if ws_matches_owned && !r.current_url.trim().is_empty() {
                 r.current_url.clone()
             } else {
-                active_tab
-                    .map(|t| t.url.clone())
-                    .unwrap_or_else(|| r.url_input.clone())
+                active_tab.map(|t| t.url.clone()).unwrap_or_default()
             };
-            let active_title = if !r.page_title.trim().is_empty() {
+            let active_title = if ws_matches_owned && !r.page_title.trim().is_empty() {
                 r.page_title.clone()
             } else {
                 active_tab
                     .map(|t| t.preview_title(is_zh))
                     .unwrap_or_default()
             };
-            let insp_tabs: Vec<crate::views::drawer::inspector_tabs::SyncedBrowserTabSummary> = r
-                .session
-                .tabs
-                .iter()
-                .map(
-                    |t| crate::views::drawer::inspector_tabs::SyncedBrowserTabSummary {
-                        id: t.id.clone(),
-                        title: t.preview_title(is_zh),
-                        url: t.url.clone(),
-                        loading: t.loading,
-                        user_control: t.user_control,
-                    },
-                )
-                .collect();
+            let insp_tabs: Vec<crate::views::drawer::inspector_tabs::SyncedBrowserTabSummary> =
+                owned_entries
+                    .iter()
+                    .map(
+                        |t| crate::views::drawer::inspector_tabs::SyncedBrowserTabSummary {
+                            id: t.id.clone(),
+                            title: t.preview_title(is_zh),
+                            url: t.url.clone(),
+                            loading: t.loading,
+                            user_control: t.user_control,
+                        },
+                    )
+                    .collect();
             let snap = crate::views::drawer::inspector_tabs::SyncedBrowserProfileSnapshot {
-                active_session_id: r
-                    .session
-                    .active_tab_id
-                    .clone()
-                    .or_else(|| Some(r.active_session_id.clone())),
-                active_url,
+                active_session_id: resolved_active_id.clone(),
+                active_url: active_url.clone(),
                 active_title,
                 status_label,
                 needs_takeover,
                 tabs: insp_tabs,
                 preview_image,
             };
+            let synced_url_input = if ws_matches_owned {
+                r.url_input.clone()
+            } else {
+                active_url
+            };
             (
                 tabs,
-                r.session.active_tab_id.clone(),
-                r.url_input.clone(),
+                resolved_active_id,
+                synced_url_input,
                 snap,
                 pending_apr_banner,
                 active_takeover_reason,

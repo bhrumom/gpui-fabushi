@@ -408,6 +408,12 @@ pub struct LocalMiniAppBridgeState {
     pub live_state_summaries: HashMap<String, serde_json::Value>,
     pub observed_origins: HashMap<String, (Option<String>, Option<String>)>,
     pub active_overlay_key: Option<String>,
+    /// MiniApp cache keys (`bot_username/short_name`) currently open in each chat's isolated right
+    /// sidebar or floating windows.
+    pub open_miniapps_by_chat: HashMap<u64, HashSet<String>>,
+    /// MiniApp cache keys (`bot_username/short_name`) explicitly dragged into each chat as floating
+    /// windows (granting that chat's bot visibility & WebMCP access).
+    pub floating_miniapps_by_chat: HashMap<u64, HashSet<String>>,
     pub webmcp_tx: Option<LocalWebMcpDispatchTx>,
     pub takeover_tx: Option<LocalTakeoverDispatchTx>,
 }

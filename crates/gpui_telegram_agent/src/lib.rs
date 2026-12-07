@@ -67,8 +67,8 @@ pub mod fabushi {
     pub use crate::hermes::browser_session::{
         forward_events_to_mpsc, BrowserAutomationEvent, BrowserAutomationSession,
         BrowserSafetyPolicy, BrowserSessionConfig, BrowserSessionRegistry,
-        OriginAllowAlwaysCallback, OriginApprovalDecision, OriginApprovalGate,
-        PendingOriginApproval, StepGateInfo, TakeoverOutcome,
+        BrowserTabVisibilityScope, OriginAllowAlwaysCallback, OriginApprovalDecision,
+        OriginApprovalGate, PendingOriginApproval, StepGateInfo, TakeoverOutcome,
     };
     pub use crate::hermes::browser_subagent::{
         BrowserSubagentCallContext, BrowserSubagentManager, BrowserSubagentRequest,
@@ -135,9 +135,9 @@ pub use computer::{
 };
 pub use hermes::browser_session::{
     forward_events_to_mpsc, BrowserAutomationEvent, BrowserAutomationSession, BrowserSessionConfig,
-    BrowserSessionRegistry, NativeBrowserBackendFactory, OriginAllowAlwaysCallback,
-    OriginApprovalDecision, OriginApprovalGate, PendingOriginApproval, StepGateInfo,
-    TakeoverOutcome,
+    BrowserSessionRegistry, BrowserTabVisibilityScope, NativeBrowserBackendFactory,
+    OriginAllowAlwaysCallback, OriginApprovalDecision, OriginApprovalGate, PendingOriginApproval,
+    StepGateInfo, TakeoverOutcome,
 };
 pub use hermes::browser_subagent::{
     BrowserSubagentCallContext, BrowserSubagentManager, BrowserSubagentRequest,

@@ -607,11 +607,12 @@ async fn resolve_and_lock_session(
     };
     let cdp_url = resolve_browser_cdp_endpoint(args, ctx);
     let session = registry
-        .resolve_session(
+        .resolve_session_for_chat(
             explicit_sid,
             ctx.browser_subagent_tab_session_id
                 .as_deref()
                 .unwrap_or(&ctx.session_id),
+            ctx.chat_id,
             ctx.bot_browser.as_ref(),
             cdp_url.as_deref(),
             origin_hint,
@@ -5813,8 +5814,17 @@ async fn tool_browser_health(args: Value, ctx: &HermesToolContext) -> HermesTool
 
     let target_sid = explicit_session_id(&args)
         .map(str::to_owned)
-        .or_else(|| registry.active_session_id())
+        .or_else(|| registry.active_session_id_for_chat(ctx.chat_id))
         .unwrap_or_else(|| ctx.session_id.clone());
+
+    if !registry.can_chat_access_tab(&target_sid, ctx.chat_id) {
+        return HermesToolResult::err(
+            "browser_health",
+            format!(
+                "Browser tab '{target_sid}' is isolated from this bot. Drag the tab into this bot first to grant access."
+            ),
+        );
+    }
 
     let Some(sess) = registry.get_session(&target_sid) else {
         return HermesToolResult::err(

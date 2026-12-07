@@ -457,6 +457,10 @@ pub struct OpenBotRightSidePanelState {
     pub browser_page_menu_open: bool,
     pub hovered_browser_preview_tab_id: Option<String>,
     pub browser_page_tabs_shown: bool,
+    /// Ordered `BrowserWorkspace` tab IDs owned exclusively by THIS chat/bot's right sidebar.
+    pub browser_tab_ids: Vec<String>,
+    /// Currently selected `BrowserWorkspace` tab ID within THIS chat/bot's right sidebar.
+    pub active_browser_tab_id: Option<String>,
     pub files_filter_draft: String,
     pub unavailable_tabs: BTreeSet<String>,
     pub last_synced_inspector_open: bool,
@@ -508,6 +512,8 @@ impl Default for OpenBotRightSidePanelState {
             browser_page_menu_open: false,
             hovered_browser_preview_tab_id: None,
             browser_page_tabs_shown: false,
+            browser_tab_ids: Vec::new(),
+            active_browser_tab_id: None,
             files_filter_draft: String::new(),
             unavailable_tabs: BTreeSet::new(),
             last_synced_inspector_open: false,
@@ -555,6 +561,8 @@ impl OpenBotRightSidePanelState {
         self.browser_page_menu_open = false;
         self.hovered_browser_preview_tab_id = None;
         self.browser_page_tabs_shown = false;
+        self.browser_tab_ids.clear();
+        self.active_browser_tab_id = None;
         self.files_filter_draft.clear();
         self.unavailable_tabs.clear();
         self.last_synced_inspector_open = false;
@@ -572,6 +580,96 @@ impl OpenBotRightSidePanelState {
         self.full_view_bot_dock_mode = FullViewBotDockMode::ComposerBar;
         self.full_view_btn_hovered = false;
         self.full_view_showing_bot = false;
+    }
+
+    /// Clears transient popovers, focus flags, and active drag/resize state when parking this
+    /// chat's right-sidebar workspace during a bot/chat switch.
+    pub fn clear_transient_ui_for_chat_switch(&mut self) {
+        self.add_menu_open = false;
+        self.more_menu_open = false;
+        self.browser_page_menu_open = false;
+        self.browser_address_focused = false;
+        self.new_tab_search_focused = false;
+        self.custom_tab_editor_focused = false;
+        self.is_resizing_width = false;
+        self.resize_drag_start_x = None;
+        self.resize_pull_overshoot_px = 0.0;
+        self.is_resizing_split = false;
+        self.split_drag_start_y = None;
+        self.full_view_btn_hovered = false;
+        self.hovered_browser_preview_tab_id = None;
+    }
+
+    /// Registers a `BrowserWorkspace` tab ID as exclusively owned by this chat's right sidebar.
+    pub fn register_browser_tab(&mut self, tab_id: String, activate: bool) {
+        if tab_id.trim().is_empty() {
+            return;
+        }
+        if !self.browser_tab_ids.iter().any(|id| id == &tab_id) {
+            self.browser_tab_ids.push(tab_id.clone());
+        }
+        if activate || self.active_browser_tab_id.is_none() {
+            self.active_browser_tab_id = Some(tab_id);
+        }
+        if self.browser_tab_ids.len() > 1 {
+            self.browser_page_tabs_shown = true;
+        }
+    }
+
+    /// Removes a `BrowserWorkspace` tab ID from this chat's right sidebar and reconciles
+    /// `active_browser_tab_id` strictly within this chat's remaining owned browser tabs.
+    pub fn remove_browser_tab(&mut self, tab_id: &str) -> bool {
+        let before = self.browser_tab_ids.len();
+        self.browser_tab_ids.retain(|id| id != tab_id);
+        let removed = self.browser_tab_ids.len() != before;
+        if self.active_browser_tab_id.as_deref() == Some(tab_id) {
+            self.active_browser_tab_id = self.browser_tab_ids.last().cloned();
+        }
+        removed
+    }
+
+    /// Prunes stale or detached browser tab IDs that no longer belong in this chat's right sidebar.
+    pub fn prune_browser_tabs(
+        &mut self,
+        live_tab_ids: &std::collections::HashSet<String>,
+        detached_tab_ids: &std::collections::HashSet<String>,
+    ) {
+        self.browser_tab_ids
+            .retain(|id| live_tab_ids.contains(id) && !detached_tab_ids.contains(id));
+        if let Some(ref aid) = self.active_browser_tab_id {
+            if !self.browser_tab_ids.iter().any(|id| id == aid) {
+                self.active_browser_tab_id = self.browser_tab_ids.last().cloned();
+            }
+        } else {
+            self.active_browser_tab_id = self.browser_tab_ids.last().cloned();
+        }
+    }
+
+    /// Returns whether this right-sidebar workspace currently holds any open tabs or panes.
+    pub fn has_any_workspace_tabs(&self) -> bool {
+        !self.miniapp_tabs.is_empty()
+            || !self.custom_tabs.is_empty()
+            || !self.open_tabs.is_empty()
+            || !self.browser_tab_ids.is_empty()
+            || self.split_bottom_pane.is_some()
+    }
+
+    /// Counts distinct right-sidebar tabs owned by this chat (MiniApp + Custom + Browser + other panes).
+    pub fn total_tab_count(&self) -> usize {
+        let non_browser_panes = self
+            .open_tabs
+            .iter()
+            .filter(|&&p| p != SidePanelPaneKind::Browser)
+            .count();
+        let bottom_extra = self
+            .split_bottom_pane
+            .filter(|p| *p != SidePanelPaneKind::Browser && !self.open_tabs.contains(p))
+            .is_some() as usize;
+        self.miniapp_tabs.len()
+            + self.custom_tabs.len()
+            + self.browser_tab_ids.len()
+            + non_browser_panes
+            + bottom_extra
     }
 
     pub fn is_on_new_tab(&self) -> bool {
@@ -710,9 +808,21 @@ impl OpenBotRightSidePanelState {
         is_zh: bool,
         cwd: String,
     ) -> String {
-        self.custom_tab_seq = self.custom_tab_seq.saturating_add(1);
+        self.custom_tab_seq = self.custom_tab_seq.saturating_add(1).max(1);
         let seq = self.custom_tab_seq;
         let id = format!("custom-{seq}");
+        self.open_custom_tab_with_id(id, seq, kind, is_zh, cwd)
+    }
+
+    pub fn open_custom_tab_with_id(
+        &mut self,
+        id: String,
+        seq: u64,
+        kind: WorkspaceCustomTabKind,
+        is_zh: bool,
+        cwd: String,
+    ) -> String {
+        self.custom_tab_seq = self.custom_tab_seq.max(seq);
         let tab = WorkspaceCustomTab::new(id.clone(), kind, seq, is_zh, cwd);
         self.custom_tabs.push(tab);
         self.state.open = true;
@@ -974,6 +1084,8 @@ impl OpenBotRightSidePanelState {
         self.active_custom_tab_id = None;
         self.miniapp_tabs.clear();
         self.active_miniapp_tab_id = None;
+        self.browser_tab_ids.clear();
+        self.active_browser_tab_id = None;
         self.unavailable_tabs.clear();
         self.active_top_tab = None;
         self.split_bottom_pane = None;
@@ -1401,8 +1513,14 @@ pub struct ShellBotFusionState {
     pub context_usage_ratio: Option<f32>,
     pub composer_notice: Option<crate::views::openbot::queue_and_voice::ComposerNoticeState>,
     pub open_waits_count: usize,
-    // M4 Unified OpenBot Right `SidePanel` state (`UI-F15`)
+    // M4 Unified OpenBot Right `SidePanel` state (`UI-F15`), isolated strictly per chat/bot:
+    // `side_panel` holds the currently active chat's mounted workspace while `side_panel_by_chat`
+    // parks every inactive chat's live tabs (MiniApps, Browser tab IDs, Custom tabs, splits).
     pub side_panel: OpenBotRightSidePanelState,
+    pub active_side_panel_chat_id: Option<u64>,
+    pub side_panel_by_chat: HashMap<u64, OpenBotRightSidePanelState>,
+    pub global_miniapp_tab_seq: u64,
+    pub global_custom_tab_seq: u64,
     /// Live local OS PTY terminal sessions keyed by custom workspace tab ID.
     pub side_terminal_sessions: HashMap<String, LocalSideTerminalHandle>,
     /// Shared avatar-flight & right-edge profile panel open/close transition state.
@@ -1732,6 +1850,227 @@ impl ShellBotFusionState {
         }
     }
 
+    /// Kills only PTY terminal sessions owned by custom tabs in the currently active right sidebar
+    /// (preserving parked background bots' terminals and chat-bound floating terminal windows).
+    pub fn kill_active_side_panel_terminals(&mut self) {
+        let ids: Vec<String> = self
+            .side_panel
+            .custom_tabs
+            .iter()
+            .filter(|t| t.kind == WorkspaceCustomTabKind::Terminal)
+            .map(|t| t.id.clone())
+            .collect();
+        for tid in ids {
+            if let Some(mut handle) = self.side_terminal_sessions.remove(&tid) {
+                handle.kill_pty();
+            }
+        }
+    }
+
+    /// Allocates a globally unique MiniApp tab `instance_id` across all per-chat side panels.
+    pub fn alloc_miniapp_instance_id(&mut self) -> String {
+        let next = self
+            .global_miniapp_tab_seq
+            .max(self.side_panel.miniapp_tab_seq)
+            .saturating_add(1)
+            .max(1);
+        self.global_miniapp_tab_seq = next;
+        self.side_panel.miniapp_tab_seq = next;
+        format!("miniapp-tab-{next}")
+    }
+
+    /// Allocates a globally unique custom tab `(seq, id)` across all per-chat side panels so
+    /// `side_terminal_sessions` keys never collide between bots.
+    pub fn alloc_custom_tab_id(&mut self) -> (u64, String) {
+        let next = self
+            .global_custom_tab_seq
+            .max(self.side_panel.custom_tab_seq)
+            .saturating_add(1)
+            .max(1);
+        self.global_custom_tab_seq = next;
+        self.side_panel.custom_tab_seq = next;
+        (next, format!("custom-{next}"))
+    }
+
+    /// Swaps the active right-sidebar workspace (`self.side_panel`) from its previous chat to
+    /// `target_chat_id` in O(1), parking all live tabs of the outgoing chat without reloading them.
+    ///
+    /// Returns `Some(previous_chat_id)` when switching from a different chat.
+    pub fn switch_side_panel_chat(&mut self, target_chat_id: u64) -> Option<u64> {
+        if self.active_side_panel_chat_id == Some(target_chat_id) {
+            return None;
+        }
+        let prev = self.active_side_panel_chat_id;
+        match prev {
+            Some(prev_cid) => {
+                self.side_panel.clear_transient_ui_for_chat_switch();
+                let parked = std::mem::take(&mut self.side_panel);
+                if parked.state.open
+                    || parked.has_any_workspace_tabs()
+                    || parked.user_resized_width
+                    || !parked.state.question.turns.is_empty()
+                {
+                    self.side_panel_by_chat.insert(prev_cid, parked);
+                } else {
+                    self.side_panel_by_chat.remove(&prev_cid);
+                }
+                self.side_panel = self
+                    .side_panel_by_chat
+                    .remove(&target_chat_id)
+                    .unwrap_or_default();
+                self.active_side_panel_chat_id = Some(target_chat_id);
+                Some(prev_cid)
+            }
+            None => {
+                if let Some(existing) = self.side_panel_by_chat.remove(&target_chat_id) {
+                    self.side_panel = existing;
+                } else if !self.side_panel.has_any_workspace_tabs() && !self.side_panel.state.open {
+                    self.side_panel = OpenBotRightSidePanelState::default();
+                }
+                self.active_side_panel_chat_id = Some(target_chat_id);
+                None
+            }
+        }
+    }
+
+    /// Binds `active_side_panel_chat_id` if unset and switches if needed.
+    pub fn ensure_active_side_panel_chat(&mut self, chat_id: Option<u64>) {
+        if let Some(cid) = chat_id {
+            let _ = self.switch_side_panel_chat(cid);
+        }
+    }
+
+    /// Read-only view of a specific chat/bot's isolated right-sidebar workspace.
+    pub fn side_panel_for_chat(&self, chat_id: u64) -> Option<&OpenBotRightSidePanelState> {
+        if self.active_side_panel_chat_id == Some(chat_id) {
+            Some(&self.side_panel)
+        } else {
+            self.side_panel_by_chat.get(&chat_id)
+        }
+    }
+
+    /// Mutable view of a specific chat/bot's isolated right-sidebar workspace (active or parked).
+    pub fn side_panel_for_chat_mut(&mut self, chat_id: u64) -> &mut OpenBotRightSidePanelState {
+        if self.active_side_panel_chat_id == Some(chat_id) {
+            &mut self.side_panel
+        } else {
+            self.side_panel_by_chat.entry(chat_id).or_default()
+        }
+    }
+
+    /// Iterates mutably over both the active right sidebar and every parked per-chat right sidebar.
+    pub fn for_each_side_panel_mut(
+        &mut self,
+        mut f: impl FnMut(Option<u64>, &mut OpenBotRightSidePanelState),
+    ) {
+        f(self.active_side_panel_chat_id, &mut self.side_panel);
+        for (&cid, panel) in &mut self.side_panel_by_chat {
+            f(Some(cid), panel);
+        }
+    }
+
+    /// Returns references to ALL live docked MiniApp tabs across the active and parked side panels.
+    pub fn all_side_panel_miniapp_tabs(&self) -> Vec<&SidePanelMiniAppTab> {
+        let mut out: Vec<&SidePanelMiniAppTab> = self.side_panel.miniapp_tabs.iter().collect();
+        for panel in self.side_panel_by_chat.values() {
+            out.extend(panel.miniapp_tabs.iter());
+        }
+        out
+    }
+
+    /// Returns references to docked MiniApp tabs belonging ONLY to inactive/parked chats.
+    pub fn parked_side_panel_miniapp_tabs(&self) -> Vec<&SidePanelMiniAppTab> {
+        let mut out = Vec::new();
+        for panel in self.side_panel_by_chat.values() {
+            out.extend(panel.miniapp_tabs.iter());
+        }
+        out
+    }
+
+    /// Detaches a MiniApp tab by `instance_id` from whichever chat's right sidebar currently owns it.
+    pub fn detach_miniapp_tab_any_chat(
+        &mut self,
+        instance_id: &str,
+    ) -> Option<(Option<u64>, SidePanelMiniAppTab)> {
+        if let Some(tab) = self.side_panel.detach_miniapp_tab(instance_id) {
+            return Some((self.active_side_panel_chat_id, tab));
+        }
+        let owner_cid = self
+            .side_panel_by_chat
+            .iter()
+            .find(|(_, p)| p.miniapp_tabs.iter().any(|t| t.instance_id == instance_id))
+            .map(|(&cid, _)| cid)?;
+        let panel = self.side_panel_by_chat.get_mut(&owner_cid)?;
+        let tab = panel.detach_miniapp_tab(instance_id)?;
+        Some((Some(owner_cid), tab))
+    }
+
+    /// Detaches a custom workspace tab by `tab_id` from whichever chat's right sidebar currently owns it.
+    pub fn detach_custom_tab_any_chat(
+        &mut self,
+        tab_id: &str,
+    ) -> Option<(Option<u64>, WorkspaceCustomTab)> {
+        if let Some(tab) = self.side_panel.detach_custom_tab(tab_id) {
+            return Some((self.active_side_panel_chat_id, tab));
+        }
+        let owner_cid = self
+            .side_panel_by_chat
+            .iter()
+            .find(|(_, p)| p.custom_tabs.iter().any(|t| t.id == tab_id))
+            .map(|(&cid, _)| cid)?;
+        let panel = self.side_panel_by_chat.get_mut(&owner_cid)?;
+        let tab = panel.detach_custom_tab(tab_id)?;
+        Some((Some(owner_cid), tab))
+    }
+
+    /// Finds which chat/bot's right sidebar owns browser `tab_id`, if any.
+    pub fn browser_tab_owner_chat(&self, tab_id: &str) -> Option<u64> {
+        if self.side_panel.browser_tab_ids.iter().any(|id| id == tab_id) {
+            return self.active_side_panel_chat_id;
+        }
+        self.side_panel_by_chat
+            .iter()
+            .find(|(_, p)| p.browser_tab_ids.iter().any(|id| id == tab_id))
+            .map(|(&cid, _)| cid)
+    }
+
+    /// Returns whether `tab_id` is already owned by any chat's right sidebar (active or parked).
+    pub fn is_browser_tab_owned_by_any_panel(&self, tab_id: &str) -> bool {
+        self.side_panel.browser_tab_ids.iter().any(|id| id == tab_id)
+            || self
+                .side_panel_by_chat
+                .values()
+                .any(|p| p.browser_tab_ids.iter().any(|id| id == tab_id))
+    }
+
+    /// Removes `tab_id` from every chat's right sidebar (e.g. when detached to a floating window or closed).
+    pub fn remove_browser_tab_from_all_panels(&mut self, tab_id: &str) {
+        self.side_panel.remove_browser_tab(tab_id);
+        for panel in self.side_panel_by_chat.values_mut() {
+            if panel.remove_browser_tab(tab_id) && panel.browser_tab_ids.is_empty() {
+                let _ = panel.close_tab(SidePanelPaneKind::Browser);
+            }
+        }
+    }
+
+    /// Returns per-chat docked right-sidebar tab counts for left-sidebar indicators.
+    pub fn side_panel_tab_counts_by_chat(&self) -> HashMap<u64, usize> {
+        let mut counts = HashMap::new();
+        if let Some(active_cid) = self.active_side_panel_chat_id {
+            let n = self.side_panel.total_tab_count();
+            if n > 0 {
+                counts.insert(active_cid, n);
+            }
+        }
+        for (&cid, panel) in &self.side_panel_by_chat {
+            let n = panel.total_tab_count();
+            if n > 0 {
+                counts.insert(cid, n);
+            }
+        }
+        counts
+    }
+
     pub fn reset_ui(&mut self) {
         self.kill_all_side_terminals();
         self.snapshot = BotFusionSnapshot::default();
@@ -1751,6 +2090,8 @@ impl ShellBotFusionState {
         self.composer_notice = None;
         self.open_waits_count = 0;
         self.side_panel.reset_ui();
+        self.active_side_panel_chat_id = None;
+        self.side_panel_by_chat.clear();
         self.profile_card_motion.cancel();
     }
 
@@ -6262,6 +6603,7 @@ impl AppShell {
                     .close_tab(SidePanelPaneKind::Settings);
                 if self.bot_fusion.side_panel.open_tabs.is_empty()
                     && self.bot_fusion.side_panel.custom_tabs.is_empty()
+                    && self.bot_fusion.side_panel.miniapp_tabs.is_empty()
                     && self.bot_fusion.side_panel.split_bottom_pane.is_none()
                 {
                     self.bot_fusion.side_panel.state.open = false;
@@ -6559,6 +6901,7 @@ impl AppShell {
                     .close_tab(SidePanelPaneKind::Settings);
                 if self.bot_fusion.side_panel.open_tabs.is_empty()
                     && self.bot_fusion.side_panel.custom_tabs.is_empty()
+                    && self.bot_fusion.side_panel.miniapp_tabs.is_empty()
                     && self.bot_fusion.side_panel.split_bottom_pane.is_none()
                 {
                     self.bot_fusion.side_panel.state.open = false;
@@ -6633,14 +6976,263 @@ impl AppShell {
         self.bot_fusion.side_panel.last_synced_companion_open = self.bot_fusion.companion_open;
     }
 
+    /// Switches the mounted right-sidebar workspace (`self.bot_fusion.side_panel`) to `chat_id`,
+    /// parking the outgoing bot/chat's live tabs (without reloading them) and immediately hiding
+    /// any outgoing native `WKWebView` / CEF surfaces so zero tabs leak across bots.
+    pub fn switch_right_side_panel_to_chat(&mut self, chat_id: u64, cx: &mut Context<Self>) {
+        if self.bot_fusion.active_side_panel_chat_id == Some(chat_id) {
+            return;
+        }
+        self.blur_side_terminals(cx);
+        for tab in &self.bot_fusion.side_panel.miniapp_tabs {
+            let (ai_ctrl, disc_ok) = {
+                let r = tab.webview.read(cx);
+                (
+                    r.control_mode == gpui_telegram_proto::miniapp_contracts::MiniAppControlMode::AiControlling,
+                    r.disclaimer_accepted,
+                )
+            };
+            tab.webview.update(cx, |w, wcx| {
+                if ai_ctrl && disc_ok {
+                    w.park_native_webview_for_pip();
+                } else {
+                    w.hide_native_webview();
+                }
+                wcx.notify();
+            });
+        }
+        let _ = self.bot_fusion.switch_side_panel_chat(chat_id);
+
+        // Keep `miniapp_overlay` scoped to the incoming chat (preserving any explicit legacy ModalSheet).
+        let is_legacy_modal = self.miniapps.miniapp_overlay.as_ref().is_some_and(|ov| {
+            ov.read(cx).presentation_mode
+                == crate::components::bots::bot_attach_web_view::MiniAppPresentationMode::ModalSheet
+        });
+        if !is_legacy_modal {
+            self.miniapps.miniapp_overlay = self
+                .bot_fusion
+                .side_panel
+                .active_miniapp_tab()
+                .map(|t| t.webview.clone())
+                .or_else(|| {
+                    self.floating_tabs
+                        .windows_for_chat(chat_id)
+                        .into_iter()
+                        .rev()
+                        .find_map(|fw| match &fw.content {
+                            crate::views::app_shell::shell_floating_tabs::FloatingTabContent::MiniApp(t) => {
+                                Some(t.webview.clone())
+                            }
+                            _ => None,
+                        })
+                });
+        }
+
+        // Synchronize BrowserWorkspace strictly to the incoming chat's owned browser tabs.
+        let incoming_browser_visible = self.is_side_panel_browser_visible();
+        if let Some(bw) = self.browser_workspace.clone() {
+            let live_ids: std::collections::HashSet<String> = bw
+                .read(cx)
+                .session
+                .tabs
+                .iter()
+                .map(|t| t.id.clone())
+                .collect();
+            let detached_ids = self.floating_tabs.detached_browser_tab_ids();
+            self.bot_fusion
+                .side_panel
+                .prune_browser_tabs(&live_ids, &detached_ids);
+            if incoming_browser_visible {
+                if let Some(tid) = self
+                    .bot_fusion
+                    .side_panel
+                    .active_browser_tab_id
+                    .clone()
+                    .or_else(|| self.bot_fusion.side_panel.browser_tab_ids.last().cloned())
+                {
+                    let page_tabs_shown = self.bot_fusion.side_panel.browser_page_tabs_shown;
+                    bw.update(cx, |w, wcx| {
+                        w.activate_tab(&tid, wcx);
+                        w.session.page_tabs_shown = page_tabs_shown;
+                        w.set_side_panel_preview_active(true, wcx);
+                        w.notify_surface_view_transition(wcx);
+                    });
+                } else {
+                    bw.update(cx, |w, wcx| {
+                        w.set_side_panel_preview_active(false, wcx);
+                    });
+                }
+            } else {
+                bw.update(cx, |w, wcx| {
+                    w.set_side_panel_preview_active(false, wcx);
+                });
+            }
+        }
+
+        self.sync_side_browser_pane_from_workspace(cx);
+        self.sync_unified_side_panel_flags(cx);
+        self.sync_floating_counts_to_sidebar(cx);
+        self.sync_local_miniapp_bridge_snapshot(cx);
+    }
+
+    /// Ensures `bot_fusion.active_side_panel_chat_id` is bound to the currently active chat.
+    pub fn ensure_active_side_panel_chat_bound(&mut self, cx: &mut Context<Self>) -> Option<u64> {
+        let cid = self
+            .stage
+            .read(cx)
+            .active_chat_id
+            .or_else(|| self.sidebar.read(cx).active_chat_id);
+        if let Some(cid) = cid {
+            if self.bot_fusion.active_side_panel_chat_id != Some(cid) {
+                self.switch_right_side_panel_to_chat(cid, cx);
+            }
+        }
+        cid
+    }
+
+    /// Returns whether browser `tab_id` is owned by ANY chat's right sidebar or floating window.
+    pub fn is_browser_tab_owned_anywhere(&self, tab_id: &str) -> bool {
+        self.bot_fusion.is_browser_tab_owned_by_any_panel(tab_id)
+            || self
+                .floating_tabs
+                .detached_browser_tab_ids()
+                .contains(tab_id)
+    }
+
+    /// Assigns exclusive ownership of browser `tab_id` to `chat_id`'s right sidebar and updates
+    /// its bot-visibility scope in `BrowserSessionRegistry`.
+    pub fn register_browser_tab_for_chat(
+        &mut self,
+        chat_id: Option<u64>,
+        tab_id: String,
+        activate: bool,
+        bot_visible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if tab_id.trim().is_empty() {
+            return;
+        }
+        // Maintain strict single-chat ownership: remove from any other chat's side panel first.
+        let prev_owner = self.bot_fusion.browser_tab_owner_chat(&tab_id);
+        if prev_owner != chat_id {
+            self.bot_fusion.remove_browser_tab_from_all_panels(&tab_id);
+        }
+        if let Some(cid) = chat_id {
+            self.bot_fusion
+                .side_panel_for_chat_mut(cid)
+                .register_browser_tab(tab_id.clone(), activate);
+        } else {
+            self.bot_fusion
+                .side_panel
+                .register_browser_tab(tab_id.clone(), activate);
+        }
+        self.bot_browser.browser_registry.set_tab_visibility(
+            tab_id,
+            chat_id.map(|c| c as i64),
+            bot_visible,
+        );
+        self.sync_floating_counts_to_sidebar(cx);
+    }
+
+    /// Closes a single browser tab owned by the active chat's right sidebar without ever
+    /// exposing or activating another bot's browser tabs.
+    pub fn close_side_panel_browser_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        self.bot_fusion.side_panel.remove_browser_tab(tab_id);
+        self.bot_browser
+            .browser_registry
+            .clear_tab_visibility(tab_id);
+        let next_owned_tid = self.bot_fusion.side_panel.active_browser_tab_id.clone();
+        if let Some(ref bw) = self.browser_workspace {
+            let tid_owned = tab_id.to_string();
+            let next_clone = next_owned_tid.clone();
+            bw.update(cx, |w, wcx| {
+                w.close_tabs(std::slice::from_ref(&tid_owned), wcx);
+                w.tab_text_snapshots.remove(&tid_owned);
+                if let Some(ref next_id) = next_clone {
+                    w.activate_tab(next_id, wcx);
+                } else {
+                    w.set_side_panel_preview_active(false, wcx);
+                }
+            });
+        }
+        if next_owned_tid.is_none() {
+            self.bot_fusion
+                .side_panel
+                .close_tab(SidePanelPaneKind::Browser);
+            self.bot_fusion.side_panel.browser_address_focused = false;
+            self.bot_fusion.side_panel.browser_page_menu_open = false;
+        }
+        self.sync_side_browser_pane_from_workspace(cx);
+        self.sync_unified_side_panel_flags(cx);
+        self.sync_floating_counts_to_sidebar(cx);
+        cx.notify();
+    }
+
+    /// Claims a newly spawned child/popup browser tab (e.g. `target="_blank"`) into the active
+    /// chat's isolated right sidebar when browsing inside the side panel.
+    pub fn claim_new_side_browser_tab_if_unowned(&mut self, cx: &mut Context<Self>) {
+        if self.active_panel != ActiveWorkspacePanel::Chats || !self.is_side_panel_browser_visible()
+        {
+            return;
+        }
+        let Some(active_tid) = self
+            .browser_workspace
+            .as_ref()
+            .and_then(|bw| bw.read(cx).session.active_tab_id.clone())
+        else {
+            return;
+        };
+        if self.is_browser_tab_owned_anywhere(&active_tid) {
+            return;
+        }
+        if let Some(reg_owner) = self
+            .bot_browser
+            .browser_registry
+            .tab_owner_chat_id(&active_tid)
+        {
+            let active_cid = self
+                .stage
+                .read(cx)
+                .active_chat_id
+                .or_else(|| self.sidebar.read(cx).active_chat_id);
+            if active_cid.is_some_and(|c| c as i64 != reg_owner) {
+                return;
+            }
+        }
+        let cid = self.ensure_active_side_panel_chat_bound(cx);
+        self.register_browser_tab_for_chat(cid, active_tid, true, false, cx);
+    }
+
     pub fn open_unified_side_panel_launcher(&mut self, cx: &mut Context<Self>) {
-        self.bot_fusion.kill_all_side_terminals();
+        self.bot_fusion.kill_active_side_panel_terminals();
+        let owned_browser_ids = self.bot_fusion.side_panel.browser_tab_ids.clone();
+        if !owned_browser_ids.is_empty() {
+            for tid in &owned_browser_ids {
+                self.bot_browser.browser_registry.clear_tab_visibility(tid);
+            }
+            if let Some(ref bw) = self.browser_workspace {
+                bw.update(cx, |w, wcx| {
+                    w.close_tabs(&owned_browser_ids, wcx);
+                    w.set_side_panel_preview_active(false, wcx);
+                });
+            }
+        }
+        let miniapps: Vec<_> = self.bot_fusion.side_panel.miniapp_tabs.drain(..).collect();
+        for tab in miniapps {
+            tab.webview.update(cx, |w, wcx| {
+                w.close();
+                wcx.notify();
+            });
+        }
         self.bot_fusion.side_panel.return_to_launcher();
         self.sync_unified_side_panel_flags(cx);
+        self.sync_floating_counts_to_sidebar(cx);
+        self.sync_local_miniapp_bridge_snapshot(cx);
         cx.notify();
     }
 
     pub fn open_unified_side_panel_new_tab(&mut self, cx: &mut Context<Self>) {
+        self.ensure_active_side_panel_chat_bound(cx);
         self.blur_side_terminals(cx);
         if let Some(ref bw) = self.browser_workspace {
             bw.update(cx, |w, wcx| {
@@ -6658,6 +7250,7 @@ impl AppShell {
         kind: WorkspaceCustomTabKind,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_active_side_panel_chat_bound(cx);
         if let Some(ref bw) = self.browser_workspace {
             bw.update(cx, |w, wcx| {
                 w.set_side_panel_preview_active(false, wcx);
@@ -6665,7 +7258,11 @@ impl AppShell {
         }
         let is_zh = self.active_lang_id().starts_with("zh");
         let cwd = resolve_user_home_dir();
-        let tab_id = self.bot_fusion.side_panel.open_custom_tab(kind, is_zh, cwd);
+        let (seq, alloc_id) = self.bot_fusion.alloc_custom_tab_id();
+        let tab_id = self
+            .bot_fusion
+            .side_panel
+            .open_custom_tab_with_id(alloc_id, seq, kind, is_zh, cwd);
         self.cancel_floating_profile_card_immediately(cx);
         self.composer.update(cx, |c, ccx| {
             c.is_input_focused = false;
@@ -6685,6 +7282,7 @@ impl AppShell {
             self.blur_side_terminals(cx);
         }
         self.sync_unified_side_panel_flags(cx);
+        self.sync_floating_counts_to_sidebar(cx);
         cx.notify();
     }
 
@@ -6730,6 +7328,7 @@ impl AppShell {
         }
         self.bot_fusion.side_panel.close_custom_tab(&id);
         self.sync_unified_side_panel_flags(cx);
+        self.sync_floating_counts_to_sidebar(cx);
         cx.notify();
     }
 
@@ -6763,7 +7362,7 @@ impl AppShell {
     }
 
     pub fn close_side_panel_miniapp_tab(&mut self, instance_id: String, cx: &mut Context<Self>) {
-        if let Some(tab) = self.bot_fusion.side_panel.detach_miniapp_tab(&instance_id) {
+        if let Some((_, tab)) = self.bot_fusion.detach_miniapp_tab_any_chat(&instance_id) {
             let closing_eid = tab.webview.entity_id();
             tab.webview.update(cx, |w, w_cx| {
                 w.close();
@@ -6775,11 +7374,25 @@ impl AppShell {
                 .as_ref()
                 .is_some_and(|ov| ov.entity_id() == closing_eid)
             {
-                self.miniapps.miniapp_overlay = self.all_miniapp_entities().into_iter().next();
+                let active_cid = self.stage.read(cx).active_chat_id;
+                self.miniapps.miniapp_overlay = self
+                    .bot_fusion
+                    .side_panel
+                    .active_miniapp_tab()
+                    .map(|t| t.webview.clone())
+                    .or_else(|| {
+                        active_cid.and_then(|cid| {
+                            self.floating_miniapp_entities_for_chat(cid)
+                                .into_iter()
+                                .next()
+                        })
+                    });
             }
             self.clear_ime_if_miniapp_unoccluded(cx);
         }
         self.sync_unified_side_panel_flags(cx);
+        self.sync_floating_counts_to_sidebar(cx);
+        self.sync_local_miniapp_bridge_snapshot(cx);
         cx.notify();
     }
 
@@ -7408,11 +8021,22 @@ impl AppShell {
             }
         }
 
-        // Matching open browser tabs (up to 2)
+        // Matching open browser tabs belonging STRICTLY to this chat's right sidebar (up to 2)
         if let Some(ref bw) = self.browser_workspace {
             let ws = bw.read(cx);
+            let detached_ids = self.floating_tabs.detached_browser_tab_ids();
+            let owned_ids: std::collections::HashSet<&str> = self
+                .bot_fusion
+                .side_panel
+                .browser_tab_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
             let mut tab_hits = 0usize;
             for (idx, tab) in ws.session.tabs.iter().enumerate() {
+                if !owned_ids.contains(tab.id.as_str()) || detached_ids.contains(&tab.id) {
+                    continue;
+                }
                 if tab.url.trim().is_empty() || tab.url.eq_ignore_ascii_case("about:blank") {
                     continue;
                 }
@@ -7570,6 +8194,7 @@ impl AppShell {
         action: SidePanelOmniboxAction,
         cx: &mut Context<Self>,
     ) {
+        let active_cid = self.ensure_active_side_panel_chat_bound(cx);
         self.bot_fusion.side_panel.new_tab_search_query.clear();
         self.bot_fusion.side_panel.new_tab_search_focused = false;
         self.bot_fusion.side_panel.new_tab_selected_suggestion_idx = 0;
@@ -7579,21 +8204,23 @@ impl AppShell {
             SidePanelOmniboxAction::OpenUrl(url)
             | SidePanelOmniboxAction::WebSearch { url, .. } => {
                 let bw = self.ensure_browser_workspace_background(cx);
-                let tab_count = bw.update(cx, |w, wcx| {
-                    let _ = w.open_new_tab(Some(url.as_str()), None, false, None, wcx);
-                    let count = w.session.tabs.len();
-                    if count > 1 {
-                        w.session.page_tabs_shown = true;
-                    }
-                    count
+                let created_tid = bw.update(cx, |w, wcx| {
+                    w.open_new_tab(Some(url.as_str()), None, false, None, wcx).ok()
                 });
-                if tab_count > 1 {
+                if let Some(tid) = created_tid {
+                    self.register_browser_tab_for_chat(active_cid, tid, true, false, cx);
+                }
+                if self.bot_fusion.side_panel.browser_tab_ids.len() > 1 {
                     self.bot_fusion.side_panel.browser_page_tabs_shown = true;
+                    bw.update(cx, |w, _| {
+                        w.session.page_tabs_shown = true;
+                    });
                 }
                 self.sync_side_browser_pane_from_workspace(cx);
                 self.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
             }
             SidePanelOmniboxAction::SwitchBrowserTab(tab_id) => {
+                self.bot_fusion.side_panel.active_browser_tab_id = Some(tab_id.clone());
                 let bw = self.ensure_browser_workspace_background(cx);
                 bw.update(cx, |w, wcx| {
                     let _ = w.activate_tab(&tab_id, wcx);
@@ -7785,6 +8412,7 @@ impl AppShell {
     }
 
     pub fn submit_side_panel_browser_address(&mut self, cx: &mut Context<Self>) {
+        let active_cid = self.ensure_active_side_panel_chat_bound(cx);
         let raw = self
             .bot_fusion
             .side_panel
@@ -7795,10 +8423,27 @@ impl AppShell {
         self.clear_all_ime_preedits(cx);
         if !raw.is_empty() {
             let bw = self.ensure_browser_workspace_background(cx);
-            bw.update(cx, |w, wcx| {
-                w.set_side_panel_preview_active(true, wcx);
-                w.navigate(&raw, wcx);
-            });
+            let target_tid = self
+                .bot_fusion
+                .side_panel
+                .active_browser_tab_id
+                .clone()
+                .or_else(|| self.bot_fusion.side_panel.browser_tab_ids.last().cloned());
+            if let Some(tid) = target_tid {
+                bw.update(cx, |w, wcx| {
+                    w.activate_tab(&tid, wcx);
+                    w.set_side_panel_preview_active(true, wcx);
+                    w.navigate(&raw, wcx);
+                });
+            } else {
+                let created_tid = bw.update(cx, |w, wcx| {
+                    w.set_side_panel_preview_active(true, wcx);
+                    w.open_new_tab(Some(raw.as_str()), None, false, None, wcx).ok()
+                });
+                if let Some(tid) = created_tid {
+                    self.register_browser_tab_for_chat(active_cid, tid, true, false, cx);
+                }
+            }
             self.sync_side_browser_pane_from_workspace(cx);
         }
         cx.notify();
@@ -7820,6 +8465,7 @@ impl AppShell {
         pane: SidePanelPaneKind,
         cx: &mut Context<Self>,
     ) {
+        let active_cid = self.ensure_active_side_panel_chat_bound(cx);
         self.blur_side_terminals(cx);
         self.bot_fusion.side_panel.browser_address_focused = false;
         self.bot_fusion.side_panel.browser_page_menu_open = false;
@@ -7835,9 +8481,57 @@ impl AppShell {
                 self.bot_fusion.side_panel.state.width_px = BROWSER_SIDE_PANEL_DEFAULT;
             }
             let bw = self.ensure_browser_workspace_background(cx);
+            let live_ids: std::collections::HashSet<String> = bw
+                .read(cx)
+                .session
+                .tabs
+                .iter()
+                .map(|t| t.id.clone())
+                .collect();
+            let detached_ids = self.floating_tabs.detached_browser_tab_ids();
+            self.bot_fusion
+                .side_panel
+                .prune_browser_tabs(&live_ids, &detached_ids);
+            // If this chat/bot currently has zero browser tabs of its own, claim an unowned
+            // untouched default tab OR allocate a fresh isolated tab exclusively for this chat.
+            if self.bot_fusion.side_panel.browser_tab_ids.is_empty() {
+                let unowned_default = {
+                    let r = bw.read(cx);
+                    if r.has_only_untouched_default_tab() {
+                        r.session
+                            .tabs
+                            .first()
+                            .map(|t| t.id.clone())
+                            .filter(|tid| !self.is_browser_tab_owned_anywhere(tid))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(tid) = unowned_default {
+                    self.register_browser_tab_for_chat(active_cid, tid, true, false, cx);
+                } else {
+                    let created_tid = bw.update(cx, |w, wcx| {
+                        w.open_new_tab(None, None, false, None, wcx).ok()
+                    });
+                    if let Some(tid) = created_tid {
+                        self.register_browser_tab_for_chat(active_cid, tid, true, false, cx);
+                    }
+                }
+            }
+            let active_owned_tid = self
+                .bot_fusion
+                .side_panel
+                .active_browser_tab_id
+                .clone()
+                .or_else(|| self.bot_fusion.side_panel.browser_tab_ids.last().cloned());
+            let page_tabs_shown = self.bot_fusion.side_panel.browser_page_tabs_shown;
             bw.update(cx, |w, wcx| {
+                if let Some(ref tid) = active_owned_tid {
+                    w.activate_tab(tid, wcx);
+                }
+                w.session.page_tabs_shown = page_tabs_shown;
                 w.session.mark_all_tabs_noticed();
-                w.set_side_panel_preview_active(true, wcx);
+                w.set_side_panel_preview_active(active_owned_tid.is_some(), wcx);
                 w.notify_surface_view_transition(wcx);
             });
             self.sync_side_browser_pane_from_workspace(cx);
@@ -7889,6 +8583,7 @@ impl AppShell {
             }
         }
         self.sync_unified_side_panel_flags(cx);
+        self.sync_floating_counts_to_sidebar(cx);
         self.reclaim_on_tab_switch_or_close();
         cx.notify();
     }
@@ -7911,25 +8606,28 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Opens a new OpenBot browser tab from the SidePanel `+` menu or empty state.
+    /// Opens a new OpenBot browser tab from the SidePanel `+` menu or empty state,
+    /// isolated exclusively to the currently active bot/chat.
     pub fn open_new_browser_tab_from_side_panel(
         &mut self,
         launch_full_view: bool,
         cx: &mut Context<Self>,
     ) {
+        let active_cid = self.ensure_active_side_panel_chat_bound(cx);
         self.bot_fusion.side_panel.add_menu_open = false;
         self.bot_fusion.side_panel.browser_page_menu_open = false;
         let bw = self.ensure_browser_workspace_background(cx);
-        let (new_id, tab_count) = bw.update(cx, |w, wcx| {
-            let created = w.open_new_tab(None, None, false, None, wcx).ok();
-            let count = w.session.tabs.len();
-            if count > 1 {
-                w.session.page_tabs_shown = true;
-            }
-            (created, count)
+        let new_id = bw.update(cx, |w, wcx| {
+            w.open_new_tab(None, None, false, None, wcx).ok()
         });
-        if tab_count > 1 {
+        if let Some(ref tid) = new_id {
+            self.register_browser_tab_for_chat(active_cid, tid.clone(), true, false, cx);
+        }
+        if self.bot_fusion.side_panel.browser_tab_ids.len() > 1 {
             self.bot_fusion.side_panel.browser_page_tabs_shown = true;
+            bw.update(cx, |w, _| {
+                w.session.page_tabs_shown = true;
+            });
         }
         self.sync_side_browser_pane_from_workspace(cx);
         if launch_full_view {
@@ -7979,6 +8677,7 @@ impl AppShell {
     }
 
     pub fn toggle_unified_side_panel(&mut self, cx: &mut Context<Self>) {
+        self.ensure_active_side_panel_chat_bound(cx);
         if self.bot_fusion.side_panel.state.open {
             self.close_unified_side_panel(cx);
         } else {
@@ -7999,11 +8698,28 @@ impl AppShell {
         {
             self.bot_fusion.side_panel.browser_address_focused = false;
             self.bot_fusion.side_panel.browser_page_menu_open = false;
+            let closing_ids: Vec<String> = self
+                .bot_fusion
+                .side_panel
+                .browser_tab_ids
+                .drain(..)
+                .collect();
+            self.bot_fusion.side_panel.active_browser_tab_id = None;
+            for tid in &closing_ids {
+                self.bot_browser.browser_registry.clear_tab_visibility(tid);
+            }
             if let Some(ref bw) = self.browser_workspace {
                 bw.update(cx, |w, wcx| {
+                    if !closing_ids.is_empty() {
+                        w.close_tabs(&closing_ids, wcx);
+                        for tid in &closing_ids {
+                            w.tab_text_snapshots.remove(tid);
+                        }
+                    }
                     w.set_side_panel_preview_active(false, wcx);
                 });
             }
+            self.sync_side_browser_pane_from_workspace(cx);
         }
         if pane == SidePanelPaneKind::Feed
             && self.bot_fusion.side_panel.split_bottom_pane != Some(SidePanelPaneKind::Feed)
@@ -8016,6 +8732,7 @@ impl AppShell {
             }
         }
         self.sync_unified_side_panel_flags(cx);
+        self.sync_floating_counts_to_sidebar(cx);
         self.reclaim_on_tab_switch_or_close();
         cx.notify();
     }
@@ -8793,20 +9510,33 @@ impl AppShell {
             || active_top == Some(SidePanelPaneKind::Browser)
             || self.bot_fusion.side_panel.split_bottom_pane == Some(SidePanelPaneKind::Browser);
         let page_tabs_shown = self.bot_fusion.side_panel.browser_page_tabs_shown;
+        let owned_browser_ids = self.bot_fusion.side_panel.browser_tab_ids.clone();
+        let owned_active_browser_id = self
+            .bot_fusion
+            .side_panel
+            .active_browser_tab_id
+            .clone()
+            .filter(|id| owned_browser_ids.contains(id) && !detached_browser_ids.contains(id))
+            .or_else(|| {
+                owned_browser_ids
+                    .iter()
+                    .find(|id| !detached_browser_ids.contains(*id))
+                    .cloned()
+            });
         let browser_header_tabs: Vec<(String, String, bool, bool, String)> = if browser_pane_open {
             self.browser_workspace
                 .as_ref()
                 .map(|bw| {
                     let r = bw.read(cx);
-                    r.session
-                        .tabs
+                    owned_browser_ids
                         .iter()
-                        .filter(|t| !detached_browser_ids.contains(&t.id))
+                        .filter(|id| !detached_browser_ids.contains(*id))
+                        .filter_map(|id| r.session.tab_by_id(id))
                         .map(|t| {
                             (
                                 t.id.clone(),
                                 t.display_title(is_zh),
-                                r.session.active_tab_id.as_deref() == Some(t.id.as_str()),
+                                owned_active_browser_id.as_deref() == Some(t.id.as_str()),
                                 t.loading,
                                 t.url.clone(),
                             )
@@ -9176,11 +9906,14 @@ impl AppShell {
                         .justify_between()
                         .gap(px(6.0))
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            this.bot_fusion.side_panel.active_browser_tab_id =
+                                Some(tid_open.clone());
                             this.open_unified_side_panel_pane(SidePanelPaneKind::Browser, cx);
                             let bw = this.ensure_browser_workspace_background(cx);
                             bw.update(cx, |w, wcx| {
                                 w.activate_tab(&tid_open, wcx);
                             });
+                            this.sync_side_browser_pane_from_workspace(cx);
                         }))
                         .on_drag(drag_payload, |payload: &TabDragPayload, _offset, _, cx| {
                             cx.new(|_| TabDragGhostView::from_payload(payload))
@@ -9261,13 +9994,7 @@ impl AppShell {
                                             );
                                             return;
                                         }
-                                        if let Some(ref bw) = this.browser_workspace {
-                                            bw.update(cx, |w, wcx| {
-                                                w.close_tabs(std::slice::from_ref(&tid_close), wcx);
-                                            });
-                                            this.sync_side_browser_pane_from_workspace(cx);
-                                        }
-                                        cx.notify();
+                                        this.close_side_panel_browser_tab(&tid_close, cx);
                                     }),
                                 )
                                 .child(openbot_stage_icon(
@@ -12508,6 +13235,13 @@ impl AppShell {
                         t
                     }
                 };
+                let detached_browser_ids = self.floating_tabs.detached_browser_tab_ids();
+                let owned_browser_ids = self.bot_fusion.side_panel.browser_tab_ids.clone();
+                let owned_active_browser_id = self
+                    .bot_fusion
+                    .side_panel
+                    .active_browser_tab_id
+                    .clone();
                 let bw = self.ensure_browser_workspace_background(cx);
                 let (
                     tabs,
@@ -12524,20 +13258,34 @@ impl AppShell {
                     active_zoom,
                 ) = {
                     let r = bw.read(cx);
+                    let owned_tabs: Vec<crate::views::browser::BrowserTabEntry> = owned_browser_ids
+                        .iter()
+                        .filter(|id| !detached_browser_ids.contains(*id))
+                        .filter_map(|id| r.session.tab_by_id(id).cloned())
+                        .collect();
+                    let resolved_active_id = owned_active_browser_id
+                        .filter(|id| owned_tabs.iter().any(|t| &t.id == id))
+                        .or_else(|| owned_tabs.first().map(|t| t.id.clone()));
+                    let ws_matches_owned = resolved_active_id.is_some()
+                        && r.session.active_tab_id == resolved_active_id;
                     let is_cef =
                         r.active_engine == crate::views::browser::BrowserEngineKind::CefEngine;
                     (
-                        r.session.tabs.clone(),
-                        r.session.active_tab_id.clone(),
-                        r.can_go_back,
-                        r.can_go_forward,
-                        r.is_loading,
+                        owned_tabs,
+                        resolved_active_id,
+                        if ws_matches_owned { r.can_go_back } else { false },
+                        if ws_matches_owned { r.can_go_forward } else { false },
+                        if ws_matches_owned { r.is_loading } else { false },
                         r.control_mode(),
                         r.active_engine,
                         r.cef_surface().cloned(),
                         r.cdp_surface().cloned(),
-                        r.current_url.clone(),
-                        if is_cef {
+                        if ws_matches_owned {
+                            r.current_url.clone()
+                        } else {
+                            String::new()
+                        },
+                        if is_cef && ws_matches_owned {
                             r.active_cef_tab_state()
                         } else {
                             None

@@ -332,10 +332,7 @@ impl AppShell {
         }
 
         self.prepare_side_panel_for_standalone_miniapp(cx);
-        let active_chat_id = resolve_active_target_chat_id(
-            self.stage.read(cx).active_chat_id,
-            self.sidebar.read(cx).active_chat_id,
-        );
+        let active_chat_id = self.ensure_active_side_panel_chat_bound(cx);
 
         let mut restored_overlay = None;
 
@@ -374,7 +371,7 @@ impl AppShell {
             }
         }
 
-        // 2. Reuse existing docked right-sidebar tab if already running offline for this `app_id`.
+        // 2. Reuse existing docked right-sidebar tab in active chat if already running offline for this `app_id`.
         if restored_overlay.is_none() {
             if let Some((inst_id, ov)) = self
                 .bot_fusion
@@ -406,12 +403,14 @@ impl AppShell {
                     res
                 });
                 if let Ok(spec) = reload_res {
-                    for tab in &mut self.bot_fusion.side_panel.miniapp_tabs {
-                        if tab.app_id.as_deref() == Some(app_id) {
-                            tab.app_title = spec.name.clone();
-                            tab.url = spec.entry_uri.clone();
+                    self.bot_fusion.for_each_side_panel_mut(|_cid, sp| {
+                        for tab in &mut sp.miniapp_tabs {
+                            if tab.app_id.as_deref() == Some(app_id) {
+                                tab.app_title = spec.name.clone();
+                                tab.url = spec.entry_uri.clone();
+                            }
                         }
-                    }
+                    });
                     for fw in &mut self.floating_tabs.windows {
                         if let FloatingTabContent::MiniApp(ref mut tab) = fw.content {
                             if tab.app_id.as_deref() == Some(app_id) {
@@ -441,7 +440,7 @@ impl AppShell {
         });
         match launch_res {
             Ok(spec) => {
-                let instance_id = self.bot_fusion.side_panel.alloc_miniapp_instance_id();
+                let instance_id = self.bot_fusion.alloc_miniapp_instance_id();
                 let tab = SidePanelMiniAppTab {
                     instance_id: instance_id.clone(),
                     bot_username: spec.compat_bot_username.clone(),
@@ -459,6 +458,8 @@ impl AppShell {
                 self.miniapps.fapp_status_notice =
                     Some(format!("离线已启动 {} v{}", spec.name, spec.version));
                 self.sync_unified_side_panel_flags(cx);
+                self.sync_floating_counts_to_sidebar(cx);
+                self.sync_local_miniapp_bridge_snapshot(cx);
                 self.reconcile_chat_scoped_toasts(cx);
                 cx.notify();
                 true
@@ -485,10 +486,7 @@ impl AppShell {
             return;
         }
         self.prepare_side_panel_for_standalone_miniapp(cx);
-        let active_chat_id = resolve_active_target_chat_id(
-            self.stage.read(cx).active_chat_id,
-            self.sidebar.read(cx).active_chat_id,
-        );
+        let active_chat_id = self.ensure_active_side_panel_chat_bound(cx);
         let fresh = self.spawn_miniapp_webview_entity(MiniAppPresentationMode::SidePanel, cx);
         fresh.update(cx, |wv, wv_cx| {
             wv.load_hosted_url_plan(plan);
@@ -496,7 +494,7 @@ impl AppShell {
             wv.source_chat_id = active_chat_id.map(|id| id as i64);
             wv_cx.notify();
         });
-        let instance_id = self.bot_fusion.side_panel.alloc_miniapp_instance_id();
+        let instance_id = self.bot_fusion.alloc_miniapp_instance_id();
         let tab = SidePanelMiniAppTab {
             instance_id: instance_id.clone(),
             bot_username: String::new(),
@@ -516,6 +514,8 @@ impl AppShell {
             plan.title, plan.canonical_origin
         ));
         self.sync_unified_side_panel_flags(cx);
+        self.sync_floating_counts_to_sidebar(cx);
+        self.sync_local_miniapp_bridge_snapshot(cx);
         self.reconcile_chat_scoped_toasts(cx);
         cx.notify();
     }
@@ -643,9 +643,9 @@ impl AppShell {
         true
     }
 
-    /// Closes any currently open right-sidebar tab, floating window, or legacy modal running `app_id` offline.
+    /// Closes any currently open right-sidebar tab (active or parked), floating window, or legacy modal running `app_id` offline.
     fn close_running_offline_fapp_instances(&mut self, app_id: &str, cx: &mut Context<Self>) {
-        let side_ids: Vec<String> = self
+        let active_side_ids: Vec<String> = self
             .bot_fusion
             .side_panel
             .miniapp_tabs
@@ -657,8 +657,27 @@ impl AppShell {
             })
             .map(|t| t.instance_id.clone())
             .collect();
-        for inst_id in side_ids {
+        for inst_id in active_side_ids {
             self.close_side_panel_miniapp_tab(inst_id, cx);
+        }
+        let parked_side_ids: Vec<String> = self
+            .bot_fusion
+            .parked_side_panel_miniapp_tabs()
+            .into_iter()
+            .filter(|t| {
+                t.webview.read(cx).fapp_offline_mode
+                    && (t.app_id.as_deref() == Some(app_id)
+                        || t.webview.read(cx).active_fapp_id.as_deref() == Some(app_id))
+            })
+            .map(|t| t.instance_id.clone())
+            .collect();
+        for inst_id in parked_side_ids {
+            if let Some((_, tab)) = self.bot_fusion.detach_miniapp_tab_any_chat(&inst_id) {
+                tab.webview.update(cx, |w, wcx| {
+                    w.close();
+                    wcx.notify();
+                });
+            }
         }
         let float_ids: Vec<String> = self
             .floating_tabs
@@ -677,6 +696,8 @@ impl AppShell {
         for win_id in float_ids {
             self.close_floating_window(&win_id, cx);
         }
+        self.sync_floating_counts_to_sidebar(cx);
+        self.sync_local_miniapp_bridge_snapshot(cx);
         if let Some(ov) = self.miniapps.miniapp_overlay.clone() {
             let matches_legacy = {
                 let r = ov.read(cx);

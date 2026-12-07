@@ -1643,6 +1643,11 @@ impl ChatSidebar {
                 .get(&item.id)
                 .copied()
                 .unwrap_or(0),
+            side_panel_tab_count: self
+                .side_panel_tab_counts_by_chat
+                .get(&item.id)
+                .copied()
+                .unwrap_or(0),
         }
     }
 

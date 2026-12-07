@@ -369,6 +369,32 @@ impl LocalDesktopMiniAppBridge {
         Self { state }
     }
 
+    fn is_miniapp_visible_to_caller(
+        app: &MiniAppEntry,
+        key: &str,
+        guard: &LocalMiniAppBridgeState,
+        caller: &PlatformImCaller,
+    ) -> bool {
+        let caller_bot_id = caller.bot_id.filter(|&id| id > 0);
+        let caller_chat_id = caller.chat_id.filter(|&id| id > 0).map(|id| id as u64);
+        if caller_bot_id.is_none() && caller_chat_id.is_none() {
+            return true;
+        }
+        if caller_bot_id.is_some_and(|bid| app.bot_user_id > 0 && app.bot_user_id == bid) {
+            return true;
+        }
+        if let Some(cid) = caller_chat_id {
+            if guard
+                .floating_miniapps_by_chat
+                .get(&cid)
+                .is_some_and(|set| set.contains(key))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn resolve_target_miniapp(
         &self,
         args: &Value,
@@ -387,27 +413,48 @@ impl LocalDesktopMiniAppBridge {
 
         let guard = self.state.read();
         let apps = &guard.miniapps;
+        let caller_chat_id = caller.chat_id.filter(|&id| id > 0).map(|id| id as u64);
+        let caller_bot_id = caller.bot_id.filter(|&id| id > 0);
 
         if let (Some(bot), Some(short)) = (req_bot, req_short) {
+            let key = miniapp_cache_key(bot, short);
             if let Some(found) = apps.iter().find(|a| {
                 a.bot_username
                     .trim_start_matches('@')
                     .eq_ignore_ascii_case(bot)
                     && a.short_name.eq_ignore_ascii_case(short)
             }) {
-                return Ok(found.clone());
+                if Self::is_miniapp_visible_to_caller(found, &key, &guard, caller) {
+                    return Ok(found.clone());
+                }
+                return Err(
+                    "该小程序未拖入当前对话，当前助手无权访问。请先将右侧栏中的小程序标签页拖入当前对话窗口后再操作。"
+                        .to_string(),
+                );
             }
-            return Ok(MiniAppEntry {
-                bot_user_id: caller.bot_id.unwrap_or(0),
-                bot_username: bot.to_string(),
-                short_name: short.to_string(),
-                title: short.to_string(),
-                ..Default::default()
+            let explicitly_floated = caller_chat_id.is_some_and(|cid| {
+                guard
+                    .floating_miniapps_by_chat
+                    .get(&cid)
+                    .is_some_and(|set| set.contains(&key))
             });
+            if explicitly_floated || (caller_chat_id.is_none() && caller_bot_id.is_none()) {
+                return Ok(MiniAppEntry {
+                    bot_user_id: caller.bot_id.unwrap_or(0),
+                    bot_username: bot.to_string(),
+                    short_name: short.to_string(),
+                    title: short.to_string(),
+                    ..Default::default()
+                });
+            }
+            return Err(
+                "未找到当前对话可见的小程序。请先将该小程序标签页拖入当前对话窗口后再操作。"
+                    .to_string(),
+            );
         }
 
         if let Some(short) = req_short {
-            if let Some(bid) = caller.bot_id.filter(|&id| id > 0) {
+            if let Some(bid) = caller_bot_id {
                 if let Some(found) = apps
                     .iter()
                     .find(|a| a.bot_user_id == bid && a.short_name.eq_ignore_ascii_case(short))
@@ -415,10 +462,15 @@ impl LocalDesktopMiniAppBridge {
                     return Ok(found.clone());
                 }
             }
-            if let Some(found) = apps
-                .iter()
-                .find(|a| a.short_name.eq_ignore_ascii_case(short))
-            {
+            if let Some(found) = apps.iter().find(|a| {
+                a.short_name.eq_ignore_ascii_case(short)
+                    && Self::is_miniapp_visible_to_caller(
+                        a,
+                        &miniapp_cache_key(&a.bot_username, &a.short_name),
+                        &guard,
+                        caller,
+                    )
+            }) {
                 return Ok(found.clone());
             }
         }
@@ -430,6 +482,12 @@ impl LocalDesktopMiniAppBridge {
                     a.bot_username
                         .trim_start_matches('@')
                         .eq_ignore_ascii_case(bot)
+                        && Self::is_miniapp_visible_to_caller(
+                            a,
+                            &miniapp_cache_key(&a.bot_username, &a.short_name),
+                            &guard,
+                            caller,
+                        )
                 })
                 .max_by_key(|a| a.is_main_app)
             {
@@ -437,7 +495,19 @@ impl LocalDesktopMiniAppBridge {
             }
         }
 
-        if let Some(bid) = caller.bot_id.filter(|&id| id > 0) {
+        // Prefer a MiniApp explicitly dragged into this chat when no target was specified.
+        if let Some(cid) = caller_chat_id {
+            if let Some(floated_keys) = guard.floating_miniapps_by_chat.get(&cid) {
+                if let Some(found) = apps.iter().find(|a| {
+                    let key = miniapp_cache_key(&a.bot_username, &a.short_name);
+                    floated_keys.contains(&key)
+                }) {
+                    return Ok(found.clone());
+                }
+            }
+        }
+
+        if let Some(bid) = caller_bot_id {
             if let Some(found) = apps
                 .iter()
                 .filter(|a| a.bot_user_id == bid)
@@ -448,7 +518,7 @@ impl LocalDesktopMiniAppBridge {
         }
 
         Err(
-            "未找到匹配的绑定小程序，请明确提供 bot_username 与 short_name 参数。"
+            "未找到当前对话可见的绑定小程序；如需操作其他小程序，请先将其标签页拖入当前对话窗口。"
                 .to_string(),
         )
     }
@@ -495,6 +565,7 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                 "webmcp_list_miniapps" => {
                     let guard = self.state.read();
                     let has_live_client = guard.webmcp_tx.is_some();
+                    let caller_chat_id = caller.chat_id.filter(|&id| id > 0).map(|id| id as u64);
                     let mut seen = HashSet::new();
                     let mut items = Vec::new();
                     for app in &guard.miniapps {
@@ -502,10 +573,30 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                         if !seen.insert(key.clone()) {
                             continue;
                         }
+                        if !Self::is_miniapp_visible_to_caller(app, &key, &guard, &caller) {
+                            continue;
+                        }
                         let is_companion = caller
                             .bot_id
                             .filter(|&id| id > 0)
                             .is_some_and(|bid| app.bot_user_id == bid);
+                        let attached_in_chat = caller_chat_id.is_some_and(|cid| {
+                            guard
+                                .floating_miniapps_by_chat
+                                .get(&cid)
+                                .is_some_and(|set| set.contains(&key))
+                        });
+                        let is_open_for_chat = match caller_chat_id {
+                            Some(cid) => {
+                                attached_in_chat
+                                    || (is_companion
+                                        && guard
+                                            .open_miniapps_by_chat
+                                            .get(&cid)
+                                            .is_some_and(|set| set.contains(&key)))
+                            }
+                            None => guard.active_overlay_key.as_deref() == Some(key.as_str()),
+                        };
                         items.push(json!({
                             "bot_username": app.bot_username,
                             "short_name": app.short_name,
@@ -513,8 +604,9 @@ impl PlatformImBridge for LocalDesktopMiniAppBridge {
                             "description": app.description,
                             "web_url": app.web_url,
                             "companion": is_companion,
+                            "attached_in_chat": attached_in_chat,
                             "has_live_client": has_live_client,
-                            "is_open": guard.active_overlay_key.as_deref() == Some(key.as_str()),
+                            "is_open": is_open_for_chat,
                         }));
                     }
                     Ok(json!({
@@ -1129,6 +1221,178 @@ mod tests {
             assert_eq!(read_res["result"]["op"], "read_resource");
 
             drop(bridge);
+            let _ = responder.await;
+        });
+    }
+
+    #[test]
+    fn test_local_desktop_miniapp_bridge_isolates_third_party_miniapps_until_dragged_into_chat() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(
+                MiniAppWebMcpCommand,
+                tokio::sync::oneshot::Sender<MiniAppWebMcpResponse>,
+            )>();
+            let mut open_by_chat: HashMap<u64, HashSet<String>> = HashMap::new();
+            open_by_chat
+                .entry(701)
+                .or_default()
+                .insert(miniapp_cache_key("bot_b", "app_b"));
+
+            let state = Arc::new(SyncRwLock::new(LocalMiniAppBridgeState {
+                miniapps: vec![
+                    MiniAppEntry {
+                        app_id: "app_a".to_string(),
+                        bot_user_id: 1001,
+                        bot_username: "bot_a".to_string(),
+                        short_name: "app_a".to_string(),
+                        title: "App A".to_string(),
+                        is_main_app: true,
+                        ..Default::default()
+                    },
+                    MiniAppEntry {
+                        app_id: "app_b".to_string(),
+                        bot_user_id: 2002,
+                        bot_username: "bot_b".to_string(),
+                        short_name: "app_b".to_string(),
+                        title: "App B".to_string(),
+                        is_main_app: true,
+                        ..Default::default()
+                    },
+                ],
+                open_miniapps_by_chat: open_by_chat,
+                floating_miniapps_by_chat: HashMap::new(),
+                webmcp_tx: Some(tx),
+                ..Default::default()
+            }));
+            let bridge = LocalDesktopMiniAppBridge::new_shared(Arc::clone(&state));
+            let caller_a = PlatformImCaller {
+                user_id: Some(100_001),
+                chat_id: Some(701),
+                bot_id: Some(1001),
+                bound_agent_id: None,
+                session_id: "sess_a".to_string(),
+            };
+            let caller_c = PlatformImCaller {
+                user_id: Some(100_001),
+                chat_id: Some(703),
+                bot_id: Some(3003),
+                bound_agent_id: None,
+                session_id: "sess_c".to_string(),
+            };
+
+            let responder = tokio::spawn(async move {
+                while let Some((cmd, resp_tx)) = rx.recv().await {
+                    let _ = resp_tx.send(MiniAppWebMcpResponse {
+                        request_id: cmd.request_id,
+                        ok: true,
+                        result: json!({ "bot": cmd.bot_username, "short": cmd.short_name }),
+                        app_ready: true,
+                        control_mode: MiniAppControlMode::AiControlling,
+                        ..Default::default()
+                    });
+                }
+            });
+
+            // 1. Before dragging app_b into chat 701, Bot A only sees its own companion app_a.
+            let list_a = bridge
+                .execute_im_tool("webmcp_list_miniapps", &json!({}), caller_a.clone())
+                .await
+                .expect("list for Bot A");
+            assert_eq!(list_a["count"], 1);
+            assert_eq!(list_a["miniapps"][0]["short_name"], "app_a");
+
+            // Bot A is denied calling app_b even though app_b is open in chat 701's right sidebar.
+            let denied = bridge
+                .execute_im_tool(
+                    "webmcp_call_tool",
+                    &json!({
+                        "bot_username": "bot_b",
+                        "short_name": "app_b",
+                        "tool_name": "read_status"
+                    }),
+                    caller_a.clone(),
+                )
+                .await;
+            assert!(
+                denied.is_err(),
+                "undragged third-party right-sidebar MiniApp must be denied to Bot A"
+            );
+
+            // 2. Drag app_b into chat 701 -> Bot A can now list and invoke it, Bot C still cannot.
+            state
+                .write()
+                .floating_miniapps_by_chat
+                .entry(701)
+                .or_default()
+                .insert(miniapp_cache_key("bot_b", "app_b"));
+
+            let list_a_after = bridge
+                .execute_im_tool("webmcp_list_miniapps", &json!({}), caller_a.clone())
+                .await
+                .expect("list for Bot A after drag");
+            assert_eq!(list_a_after["count"], 2);
+
+            let allowed = bridge
+                .execute_im_tool(
+                    "webmcp_call_tool",
+                    &json!({
+                        "bot_username": "bot_b",
+                        "short_name": "app_b",
+                        "tool_name": "read_status"
+                    }),
+                    caller_a.clone(),
+                )
+                .await
+                .expect("Bot A should invoke dragged app_b");
+            assert_eq!(allowed["success"], true);
+            assert_eq!(allowed["result"]["short"], "app_b");
+
+            let list_c = bridge
+                .execute_im_tool("webmcp_list_miniapps", &json!({}), caller_c.clone())
+                .await
+                .expect("list for Bot C");
+            assert_eq!(list_c["count"], 0);
+            assert!(
+                bridge
+                    .execute_im_tool(
+                        "webmcp_call_tool",
+                        &json!({
+                            "bot_username": "bot_b",
+                            "short_name": "app_b",
+                            "tool_name": "read_status"
+                        }),
+                        caller_c,
+                    )
+                    .await
+                    .is_err(),
+                "Bot C must not access a MiniApp dragged into Bot A"
+            );
+
+            // 3. Dock app_b back into right sidebar -> Bot A's access is revoked immediately.
+            state.write().floating_miniapps_by_chat.remove(&701);
+            assert!(
+                bridge
+                    .execute_im_tool(
+                        "webmcp_call_tool",
+                        &json!({
+                            "bot_username": "bot_b",
+                            "short_name": "app_b",
+                            "tool_name": "read_status"
+                        }),
+                        caller_a,
+                    )
+                    .await
+                    .is_err(),
+                "docking MiniApp back to right sidebar must revoke Bot A's access"
+            );
+
+            drop(bridge);
+            drop(state);
             let _ = responder.await;
         });
     }

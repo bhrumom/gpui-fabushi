@@ -443,6 +443,18 @@ impl BrowserSubagentManager {
         requested_id: Option<&str>,
         registry: Option<&BrowserSessionRegistry>,
     ) -> Result<Arc<ManagedBrowserSubagentSession>, String> {
+        self.get_or_create_session_for_chat(requested_id, None, registry)
+    }
+
+    /// Chat-isolated variant of [`Self::get_or_create_session`]: never reuses another chat's tab
+    /// or an unshared user right-sidebar tab, and tags newly allocated `btab_*` sessions with
+    /// `(caller_chat_id, bot_visible = true)` so desktop UI routes them strictly to that bot's sidebar.
+    pub fn get_or_create_session_for_chat(
+        &self,
+        requested_id: Option<&str>,
+        caller_chat_id: Option<i64>,
+        registry: Option<&BrowserSessionRegistry>,
+    ) -> Result<Arc<ManagedBrowserSubagentSession>, String> {
         let cleaned_id = requested_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -450,6 +462,16 @@ impl BrowserSubagentManager {
 
         if let Some(ref existing_id) = cleaned_id {
             if let Some(existing) = self.get_session(existing_id) {
+                if !existing.browser_session_id.starts_with("chrome:") {
+                    if let Some(reg) = registry {
+                        if !reg.can_chat_access_tab(&existing.browser_session_id, caller_chat_id) {
+                            return Err(format!(
+                                "Browser tab '{}' is isolated from this bot. Drag the tab into this bot first to grant access.",
+                                existing.browser_session_id
+                            ));
+                        }
+                    }
+                }
                 existing.touch();
                 return Ok(existing);
             }
@@ -460,15 +482,17 @@ impl BrowserSubagentManager {
             .unwrap_or_else(|| format!("bsub_{}", Uuid::new_v4().simple()));
 
         // Determine browser_session_id:
-        // - If an orchestrator is attached, allocate a dedicated tab session id per subagent.
-        // - Otherwise, if a registered in-app/test backend exists in the registry, reuse its active tab.
+        // - If an orchestrator is attached (or a native WKWebView factory is attached), allocate a
+        //   dedicated tab session id per subagent so each bot gets its own isolated tab.
+        // - Otherwise, if a registered in-app/test backend exists in the registry AND is accessible
+        //   to `caller_chat_id`, reuse it.
         let (browser_session_id, owns_browser_tab) = match registry {
-            Some(reg) if reg.orchestrator().is_some() => (
+            Some(reg) if reg.orchestrator().is_some() || reg.has_native_backend_factory() => (
                 format!("btab_{}", subagent_session_id.trim_start_matches("bsub_")),
                 true,
             ),
             Some(reg) => {
-                if let Some(active_id) = reg.active_session_id() {
+                if let Some(active_id) = reg.active_session_id_for_chat(caller_chat_id) {
                     if reg.get_session(&active_id).is_some() {
                         (active_id, false)
                     } else {
@@ -477,7 +501,11 @@ impl BrowserSubagentManager {
                             true,
                         )
                     }
-                } else if let Some(first_id) = reg.list_session_ids().into_iter().next() {
+                } else if let Some(first_id) = reg
+                    .list_session_ids()
+                    .into_iter()
+                    .find(|id| !id.starts_with("chrome:") && reg.can_chat_access_tab(id, caller_chat_id))
+                {
                     (first_id, false)
                 } else {
                     (
@@ -502,6 +530,9 @@ impl BrowserSubagentManager {
         ));
 
         if let Some(reg) = registry {
+            if owns_browser_tab && caller_chat_id.is_some() {
+                reg.set_tab_visibility(browser_session_id.clone(), caller_chat_id, true);
+            }
             if let Some(orch) = reg.orchestrator() {
                 orch.bind_session_sandbox(&browser_session_id, Arc::clone(&sandbox));
             }
@@ -537,6 +568,16 @@ impl BrowserSubagentManager {
         registry.list_merged_tabs_for_requesters(requesters)
     }
 
+    /// Lists built-in tabs authorized for `caller_chat_id` merged with requester-eligible Chrome tabs.
+    pub fn list_visible_tabs_for_chat(
+        &self,
+        registry: &BrowserSessionRegistry,
+        requesters: &[String],
+        caller_chat_id: Option<i64>,
+    ) -> Vec<MergedBrowserTabEntry> {
+        registry.list_merged_tabs_for_chat(requesters, caller_chat_id)
+    }
+
     /// Resolves or creates a [`ManagedBrowserSubagentSession`] with dual-engine routing:
     /// - When targeting a `chrome:<member_hash8>:<device_hash6>:<tab_id>` tab (or resuming one),
     ///   strictly enforces `only_requester` isolation, binds [`bot_browser::ExtensionBridgeBackend`]
@@ -547,6 +588,20 @@ impl BrowserSubagentManager {
         &self,
         req: &BrowserSubagentRequest,
         requesters: &[String],
+        registry: Option<&BrowserSessionRegistry>,
+    ) -> Result<Arc<ManagedBrowserSubagentSession>, String> {
+        self.get_or_create_session_for_request_with_chat(req, requesters, None, registry)
+    }
+
+    /// Chat-isolated variant of [`Self::get_or_create_session_for_request`]:
+    /// - Enforces per-chat visibility on BOTH resumed sessions and explicit built-in `target_tab_id`.
+    /// - When `target_tab_id` targets an authorized built-in tab (e.g. a floating browser tab
+    ///   dragged into `caller_chat_id`), binds directly to that tab with `owns_browser_tab = false`.
+    pub fn get_or_create_session_for_request_with_chat(
+        &self,
+        req: &BrowserSubagentRequest,
+        requesters: &[String],
+        caller_chat_id: Option<i64>,
         registry: Option<&BrowserSessionRegistry>,
     ) -> Result<Arc<ManagedBrowserSubagentSession>, String> {
         let cleaned_sub_id = req
@@ -573,6 +628,13 @@ impl BrowserSubagentManager {
                         Some(Arc::clone(&existing.host_facts)),
                     )
                     .map_err(|e| e.to_string())?;
+                } else if let Some(reg) = registry {
+                    if !reg.can_chat_access_tab(&existing.browser_session_id, caller_chat_id) {
+                        return Err(format!(
+                            "Browser tab '{}' is isolated from this bot. Drag the tab into this bot first to grant access.",
+                            existing.browser_session_id
+                        ));
+                    }
                 }
                 existing.touch();
                 return Ok(existing);
@@ -580,11 +642,48 @@ impl BrowserSubagentManager {
         }
 
         let Some(target_tab) = requested_target_tab else {
-            return self.get_or_create_session(cleaned_sub_id, registry);
+            return self.get_or_create_session_for_chat(cleaned_sub_id, caller_chat_id, registry);
         };
 
         if !target_tab.starts_with("chrome:") {
-            return self.get_or_create_session(cleaned_sub_id, registry);
+            if let Some(reg) = registry {
+                if !reg.can_chat_access_tab(target_tab, caller_chat_id) {
+                    return Err(format!(
+                        "Browser tab '{target_tab}' is isolated from this bot. Drag the tab into this bot first to grant access."
+                    ));
+                }
+            }
+            let subagent_session_id = cleaned_sub_id
+                .filter(|id| id.starts_with("bsub_"))
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("bsub_{}", Uuid::new_v4().simple()));
+            let sandbox = Arc::new(
+                SessionSandbox::new(&self.sandbox_base_dir, &subagent_session_id)
+                    .map_err(|e| format!("Failed creating browser subagent sandbox: {e}"))?,
+            );
+            let host_facts = Arc::new(HostFactsCollector::new(&subagent_session_id, target_tab));
+            if let Some(reg) = registry {
+                if let Some(orch) = reg.orchestrator() {
+                    orch.bind_session_sandbox(target_tab, Arc::clone(&sandbox));
+                }
+            }
+            let managed = Arc::new(ManagedBrowserSubagentSession {
+                subagent_session_id: subagent_session_id.clone(),
+                browser_session_id: target_tab.to_string(),
+                owns_browser_tab: false,
+                sandbox,
+                host_facts,
+                session_allowed_origins: Arc::new(RwLock::new(HashSet::new())),
+                turn_lock: Arc::new(tokio::sync::Mutex::new(())),
+                last_active_at: SyncMutex::new(Instant::now()),
+                pinned_count: AtomicUsize::new(0),
+            });
+            let mut guard = self.sessions.write();
+            if let Some(race_existing) = guard.get(&subagent_session_id) {
+                return Ok(Arc::clone(race_existing));
+            }
+            guard.insert(subagent_session_id, Arc::clone(&managed));
+            return Ok(managed);
         }
 
         if !is_chrome_tab_id(target_tab) {
@@ -931,7 +1030,12 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
         let requesters = effective_requesters(&req, &parent_ctx);
         let managed = self
             .manager
-            .get_or_create_session_for_request(&req, &requesters, Some(&registry))?;
+            .get_or_create_session_for_request_with_chat(
+                &req,
+                &requesters,
+                parent_ctx.chat_id,
+                Some(&registry),
+            )?;
         let is_chrome_tab = managed.browser_session_id.starts_with("chrome:");
         let _activity_guard = SubagentActivityGuard::acquire(Arc::clone(&managed));
         // Serialize concurrent calls targeting the same `subagent_session_id` while remaining
@@ -1063,7 +1167,7 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
         } else {
             let chrome_tabs: Vec<String> = self
                 .manager
-                .list_visible_tabs_for_requesters(&registry, &requesters)
+                .list_visible_tabs_for_chat(&registry, &requesters, parent_ctx.chat_id)
                 .into_iter()
                 .filter(|t| t.is_chrome_extension)
                 .take(12)
@@ -1489,5 +1593,223 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
             self.manager
                 .close_session(subagent_session_id, registry.as_deref())
         })
+    }
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use bot_browser::{
+        ActionOutcome, BotBrowserError, BrowserBackendKind, BrowserCookie, BrowserSessionBackend,
+        BrowserSnapshot, KeyInputEvent, NavigationResult, PointerInputEvent, SemanticLocator,
+    };
+
+    struct StubTabBackend;
+
+    impl StubTabBackend {
+        fn ok_outcome(op: &str) -> ActionOutcome {
+            ActionOutcome {
+                ok: true,
+                operation: op.to_string(),
+                duration_ms: 1,
+                matched_strategy: None,
+                matched_selector: None,
+                x: None,
+                y: None,
+                extracted_text: None,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl BrowserSessionBackend for StubTabBackend {
+        fn backend_kind(&self) -> BrowserBackendKind {
+            BrowserBackendKind::WkWebView
+        }
+        async fn navigate(&self, url: &str) -> Result<NavigationResult, BotBrowserError> {
+            Ok(NavigationResult {
+                url: url.to_string(),
+                origin: url.to_string(),
+                title: "Stub".to_string(),
+                duration_ms: 1,
+                backend: BrowserBackendKind::WkWebView,
+            })
+        }
+        async fn go_back(&self) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+        async fn go_forward(&self) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+        async fn reload(&self) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+        async fn current_url(&self) -> Result<String, BotBrowserError> {
+            Ok("https://docs.example.com".to_string())
+        }
+        async fn page_title(&self) -> Result<String, BotBrowserError> {
+            Ok("Docs".to_string())
+        }
+        async fn snapshot_dom(&self) -> Result<BrowserSnapshot, BotBrowserError> {
+            Ok(BrowserSnapshot::default())
+        }
+        async fn eval_js(&self, _script: &str) -> Result<serde_json::Value, BotBrowserError> {
+            Ok(serde_json::Value::Null)
+        }
+        async fn click_locator(
+            &self,
+            _locator: &SemanticLocator,
+        ) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(Self::ok_outcome("click"))
+        }
+        async fn fill_locator(
+            &self,
+            _locator: &SemanticLocator,
+            _value: &str,
+            _is_secret: bool,
+        ) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(Self::ok_outcome("fill"))
+        }
+        async fn press_key(&self, _key: &str) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(Self::ok_outcome("press_key"))
+        }
+        async fn scroll(&self, _dx: f64, _dy: f64) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(Self::ok_outcome("scroll"))
+        }
+        async fn wait_for_locator(
+            &self,
+            _locator: &SemanticLocator,
+            _timeout_ms: u64,
+        ) -> Result<ActionOutcome, BotBrowserError> {
+            Ok(Self::ok_outcome("wait"))
+        }
+        async fn capture_screenshot(&self) -> Result<Vec<u8>, BotBrowserError> {
+            Ok(Vec::new())
+        }
+        async fn export_cookies(
+            &self,
+            _domain_filter: Option<&str>,
+        ) -> Result<Vec<BrowserCookie>, BotBrowserError> {
+            Ok(Vec::new())
+        }
+        async fn import_cookies(
+            &self,
+            _cookies: &[BrowserCookie],
+        ) -> Result<usize, BotBrowserError> {
+            Ok(0)
+        }
+        async fn dispatch_pointer_event(
+            &self,
+            _event: PointerInputEvent,
+        ) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+        async fn dispatch_key_event(&self, _event: KeyInputEvent) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+        async fn close(&self) -> Result<(), BotBrowserError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_subagent_target_tab_id_enforces_per_chat_drag_visibility() {
+        let reg = BrowserSessionRegistry::new();
+        let backend: Arc<dyn BrowserSessionBackend> = Arc::new(StubTabBackend);
+        let _sess = reg.register_backend("tab_sidebar_docs", backend);
+        // Docked in Bot A (chat 101)'s right sidebar, NOT dragged into chat yet.
+        reg.set_tab_visibility("tab_sidebar_docs", Some(101), false);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "fabushi_bsub_iso_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let manager = BrowserSubagentManager::new(&tmp_dir, None, 12);
+        let req = BrowserSubagentRequest {
+            task: "Inspect docs".to_string(),
+            subagent_session_id: None,
+            start_url: None,
+            target_tab_id: Some("tab_sidebar_docs".to_string()),
+            requesters: Vec::new(),
+            staged_uploads: Vec::new(),
+            reference_files: Vec::new(),
+            max_iterations: None,
+            close_after_turn: false,
+        };
+        let reqs: Vec<String> = Vec::new();
+
+        // 1. Undragged right-sidebar tab is denied to Bot A and Bot B.
+        assert!(
+            manager
+                .get_or_create_session_for_request_with_chat(&req, &reqs, Some(101), Some(&reg))
+                .is_err(),
+            "Bot A must not bind an undragged sidebar tab"
+        );
+        assert!(
+            manager
+                .get_or_create_session_for_request_with_chat(&req, &reqs, Some(202), Some(&reg))
+                .is_err(),
+            "Bot B must not bind an undragged sidebar tab"
+        );
+        assert!(
+            manager
+                .list_visible_tabs_for_chat(&reg, &reqs, Some(101))
+                .is_empty()
+        );
+
+        // 2. Drag tab into Bot A (chat 101) -> Bot A binds it directly (owns_browser_tab = false).
+        reg.set_tab_visibility("tab_sidebar_docs", Some(101), true);
+        let bound_a = manager
+            .get_or_create_session_for_request_with_chat(&req, &reqs, Some(101), Some(&reg))
+            .expect("Bot A should bind dragged floating tab");
+        assert_eq!(bound_a.browser_session_id, "tab_sidebar_docs");
+        assert!(
+            !bound_a.owns_browser_tab,
+            "binding a user's dragged tab must not mark owns_browser_tab = true"
+        );
+        let visible_a = manager.list_visible_tabs_for_chat(&reg, &reqs, Some(101));
+        assert!(visible_a.iter().any(|t| t.tab_id == "tab_sidebar_docs"));
+
+        // Bot B still denied.
+        assert!(
+            manager
+                .get_or_create_session_for_request_with_chat(&req, &reqs, Some(202), Some(&reg))
+                .is_err(),
+            "Bot B must remain denied while tab is dragged into Bot A"
+        );
+        assert!(
+            manager
+                .list_visible_tabs_for_chat(&reg, &reqs, Some(202))
+                .is_empty()
+        );
+
+        // 3. Rebind floating window to Bot B (chat 202) -> Bot A's existing subagent session is denied on resume!
+        reg.set_tab_visibility("tab_sidebar_docs", Some(202), true);
+        let resume_a = BrowserSubagentRequest {
+            task: "Continue inspecting".to_string(),
+            subagent_session_id: Some(bound_a.subagent_session_id.clone()),
+            start_url: None,
+            target_tab_id: None,
+            requesters: Vec::new(),
+            staged_uploads: Vec::new(),
+            reference_files: Vec::new(),
+            max_iterations: None,
+            close_after_turn: false,
+        };
+        assert!(
+            manager
+                .get_or_create_session_for_request_with_chat(&resume_a, &reqs, Some(101), Some(&reg))
+                .is_err(),
+            "Bot A must lose access on resume after floating tab is moved to Bot B"
+        );
+
+        let bound_b = manager
+            .get_or_create_session_for_request_with_chat(&req, &reqs, Some(202), Some(&reg))
+            .expect("Bot B should bind tab after move");
+        assert_eq!(bound_b.browser_session_id, "tab_sidebar_docs");
+        assert!(!bound_b.owns_browser_tab);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

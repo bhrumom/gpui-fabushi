@@ -1814,17 +1814,75 @@ impl AppShell {
                 merged.push(entry.clone());
             }
         }
+        let extract_tab_key = |tab: &SidePanelMiniAppTab| -> Option<String> {
+            let w = tab.webview.read(cx);
+            let b = if !w.bot_username.trim().is_empty() {
+                w.bot_username.trim().trim_start_matches('@')
+            } else {
+                tab.bot_username.trim().trim_start_matches('@')
+            };
+            let s_cur = w.current_short_name();
+            let s = if !s_cur.trim().is_empty() {
+                s_cur.trim()
+            } else if w.is_loading && !w.launching_short_name.trim().is_empty() {
+                w.launching_short_name.trim()
+            } else {
+                tab.short_name.trim()
+            };
+            (!b.is_empty() && !s.is_empty()).then(|| miniapp_cache_key(b, s))
+        };
+
+        let mut open_miniapps_by_chat: HashMap<u64, std::collections::HashSet<String>> =
+            HashMap::new();
+        let mut floating_miniapps_by_chat: HashMap<u64, std::collections::HashSet<String>> =
+            HashMap::new();
+        if let Some(active_cid) = self.bot_fusion.active_side_panel_chat_id {
+            for tab in &self.bot_fusion.side_panel.miniapp_tabs {
+                if let Some(key) = extract_tab_key(tab) {
+                    open_miniapps_by_chat
+                        .entry(active_cid)
+                        .or_default()
+                        .insert(key);
+                }
+            }
+        }
+        for (&cid, sp) in &self.bot_fusion.side_panel_by_chat {
+            for tab in &sp.miniapp_tabs {
+                if let Some(key) = extract_tab_key(tab) {
+                    open_miniapps_by_chat.entry(cid).or_default().insert(key);
+                }
+            }
+        }
+        for fw in &self.floating_tabs.windows {
+            if let FloatingTabContent::MiniApp(ref tab) = fw.content {
+                if let Some(key) = extract_tab_key(tab) {
+                    open_miniapps_by_chat
+                        .entry(fw.bound_chat_id)
+                        .or_default()
+                        .insert(key.clone());
+                    floating_miniapps_by_chat
+                        .entry(fw.bound_chat_id)
+                        .or_default()
+                        .insert(key);
+                }
+            }
+        }
+
         let active_key = self
-            .miniapps
-            .miniapp_overlay
-            .iter()
-            .cloned()
-            .chain(self.all_miniapp_entities())
-            .find_map(|ov| {
-                let w = ov.read(cx);
-                let b = w.bot_username.trim().trim_start_matches('@');
-                let s = w.current_short_name();
-                (!b.is_empty() && !s.trim().is_empty()).then(|| miniapp_cache_key(b, &s))
+            .bot_fusion
+            .side_panel
+            .active_miniapp_tab()
+            .and_then(extract_tab_key)
+            .or_else(|| {
+                let cid = self.stage.read(cx).active_chat_id?;
+                self.floating_miniapp_entities_for_chat(cid)
+                    .into_iter()
+                    .find_map(|ov| {
+                        let w = ov.read(cx);
+                        let b = w.bot_username.trim().trim_start_matches('@');
+                        let s = w.current_short_name();
+                        (!b.is_empty() && !s.trim().is_empty()).then(|| miniapp_cache_key(b, &s))
+                    })
             });
 
         let mut guard = self.miniapps.local_bridge_state.write();
@@ -1832,6 +1890,8 @@ impl AppShell {
         guard.live_state_summaries = self.miniapps.live_state_summaries.clone();
         guard.observed_origins = self.miniapps.observed_origins.clone();
         guard.active_overlay_key = active_key;
+        guard.open_miniapps_by_chat = open_miniapps_by_chat;
+        guard.floating_miniapps_by_chat = floating_miniapps_by_chat;
     }
 
     /// Fails any in-process Local Fabushi Bot WebMCP waiters whose queued commands were dropped.
@@ -1926,26 +1986,12 @@ impl AppShell {
             });
 
         let preferred_chat = (cmd.chat_id > 0).then_some(cmd.chat_id as u64);
-        let matched_ov = self
-            .find_miniapp_entity_for_target(
-                preferred_chat,
-                &cmd.bot_username,
-                &cmd.short_name,
-                cx,
-            )
-            .or_else(|| {
-                self.miniapps.miniapp_overlay.clone().filter(|ov| {
-                    let w = ov.read(cx);
-                    let w_bot = w.bot_username.trim().trim_start_matches('@');
-                    let w_short = if w.is_loading && !w.launching_short_name.is_empty() {
-                        w.launching_short_name.clone()
-                    } else {
-                        w.current_short_name()
-                    };
-                    w_bot.eq_ignore_ascii_case(cmd.bot_username.trim_start_matches('@'))
-                        && w_short.eq_ignore_ascii_case(&cmd.short_name)
-                })
-            });
+        let matched_ov = self.find_miniapp_entity_for_target(
+            preferred_chat,
+            &cmd.bot_username,
+            &cmd.short_name,
+            cx,
+        );
 
         if let Some(ov) = matched_ov {
             let (is_ready, is_loading_without_ctx) = {
@@ -1954,15 +2000,16 @@ impl AppShell {
                 (!w.is_loading || has_ctx, w.is_loading && !has_ctx)
             };
             let target_eid = ov.entity_id();
+            let active_chat_id = self.stage.read(cx).active_chat_id;
             if want_takeover {
-                if let Some(win_id) = self
+                if let Some((win_id, win_chat_id)) = self
                     .floating_tabs
                     .windows
                     .iter()
                     .find(|fw| {
                         matches!(&fw.content, FloatingTabContent::MiniApp(t) if t.webview.entity_id() == target_eid)
                     })
-                    .map(|fw| fw.id.clone())
+                    .map(|fw| (fw.id.clone(), fw.bound_chat_id))
                 {
                     if let Some(fw) = self
                         .floating_tabs
@@ -1973,7 +2020,9 @@ impl AppShell {
                         fw.collapsed = false;
                     }
                     self.floating_tabs.bring_to_front(&win_id);
-                    self.bring_floating_window_native_front(&win_id, cx);
+                    if active_chat_id == Some(win_chat_id) {
+                        self.bring_floating_window_native_front(&win_id, cx);
+                    }
                 } else if let Some(inst_id) = self
                     .bot_fusion
                     .side_panel
@@ -1982,7 +2031,20 @@ impl AppShell {
                     .find(|t| t.webview.entity_id() == target_eid)
                     .map(|t| t.instance_id.clone())
                 {
-                    self.select_side_panel_miniapp_tab(inst_id, cx);
+                    if preferred_chat.is_none() || preferred_chat == active_chat_id {
+                        self.select_side_panel_miniapp_tab(inst_id, cx);
+                    }
+                } else if let Some(cid) = preferred_chat {
+                    if let Some(sp) = self.bot_fusion.side_panel_by_chat.get_mut(&cid) {
+                        if let Some(inst_id) = sp
+                            .miniapp_tabs
+                            .iter()
+                            .find(|t| t.webview.entity_id() == target_eid)
+                            .map(|t| t.instance_id.clone())
+                        {
+                            sp.select_miniapp_tab(&inst_id);
+                        }
+                    }
                 }
             }
             if is_ready {
@@ -2022,12 +2084,6 @@ impl AppShell {
             true,
             cx,
         );
-        if let Some(ref ov) = self.miniapps.miniapp_overlay {
-            ov.update(cx, |w, wcx| {
-                w.disclaimer_accepted = true;
-                wcx.notify();
-            });
-        }
         cx.notify();
     }
 
@@ -2431,10 +2487,11 @@ impl AppShell {
             return;
         };
         let captured_panel = self.active_panel;
-        let captured_active_chat = resolve_active_target_chat_id(
-            self.stage.read(cx).active_chat_id,
-            self.sidebar.read(cx).active_chat_id,
-        );
+        let captured_active_chat = self.ensure_active_side_panel_chat_bound(cx);
+        let launch_in_background_chat = start_minimized
+            && source_chat_id.is_some()
+            && captured_active_chat.is_some()
+            && source_chat_id != captured_active_chat;
         let clean_custom_url = custom_url.as_deref().and_then(sanitize_webapp_custom_url);
         if !force_reload
             && !start_minimized
@@ -2449,23 +2506,25 @@ impl AppShell {
             return;
         }
 
-        // Default MiniApp host is a tab inside the right sidebar (when on ContentHub / App Store,
-        // switch back to Chats workspace so the right sidebar tab is immediately visible).
-        if self.active_panel != ActiveWorkspacePanel::Chats {
-            self.leave_browser_panel_if_active(cx);
-            self.active_panel = ActiveWorkspacePanel::Chats;
-            self.nav_rail.update(cx, |nr, ncx| {
-                nr.select(NavDestination::Chats);
-                ncx.notify();
-            });
+        // Default MiniApp host is a tab inside the target chat's right sidebar (only switch UI
+        // panel/focus when launching in the currently viewed chat, never hijack for a background bot).
+        if !launch_in_background_chat {
+            if self.active_panel != ActiveWorkspacePanel::Chats {
+                self.leave_browser_panel_if_active(cx);
+                self.active_panel = ActiveWorkspacePanel::Chats;
+                self.nav_rail.update(cx, |nr, ncx| {
+                    nr.select(NavDestination::Chats);
+                    ncx.notify();
+                });
+            }
+            if let Some(ref bw) = self.browser_workspace {
+                bw.update(cx, |w, wcx| {
+                    w.set_side_panel_preview_active(false, wcx);
+                });
+            }
+            self.blur_side_terminals(cx);
+            self.cancel_floating_profile_card_immediately(cx);
         }
-        if let Some(ref bw) = self.browser_workspace {
-            bw.update(cx, |w, wcx| {
-                w.set_side_panel_preview_active(false, wcx);
-            });
-        }
-        self.blur_side_terminals(cx);
-        self.cancel_floating_profile_card_immediately(cx);
 
         let server_base = self.client.http_client.base_url.clone();
         let paired_fapp_info = self
@@ -2491,8 +2550,13 @@ impl AppShell {
             .map(|a| a.title.clone())
             .unwrap_or_else(|| short.clone());
 
+        let target_owner_chat = if launch_in_background_chat {
+            source_chat_id
+        } else {
+            captured_active_chat
+        };
         let reused_existing = if force_reload {
-            self.find_miniapp_entity_for_target(captured_active_chat, &bot_un, &short, cx)
+            self.find_miniapp_entity_for_target(target_owner_chat, &bot_un, &short, cx)
         } else {
             None
         };
@@ -2501,7 +2565,7 @@ impl AppShell {
             existing
         } else {
             let fresh = self.spawn_miniapp_webview_entity(MiniAppPresentationMode::SidePanel, cx);
-            let instance_id = self.bot_fusion.side_panel.alloc_miniapp_instance_id();
+            let instance_id = self.bot_fusion.alloc_miniapp_instance_id();
             let tab = SidePanelMiniAppTab {
                 instance_id,
                 bot_username: bot_un.clone(),
@@ -2509,20 +2573,32 @@ impl AppShell {
                 app_title: title_hint.clone(),
                 url: clean_custom_url.clone().unwrap_or_default(),
                 app_id: None,
-                source_chat_id,
+                source_chat_id: target_owner_chat.or(source_chat_id),
                 webview: fresh.clone(),
             };
-            if !self.bot_fusion.side_panel.user_resized_width
-                && self.bot_fusion.side_panel.state.width_px < BROWSER_SIDE_PANEL_DEFAULT
-            {
-                self.bot_fusion.side_panel.state.width_px = BROWSER_SIDE_PANEL_DEFAULT;
+            if launch_in_background_chat {
+                if let Some(bg_cid) = source_chat_id {
+                    let sp = self.bot_fusion.side_panel_for_chat_mut(bg_cid);
+                    if !sp.user_resized_width && sp.state.width_px < BROWSER_SIDE_PANEL_DEFAULT {
+                        sp.state.width_px = BROWSER_SIDE_PANEL_DEFAULT;
+                    }
+                    sp.open_miniapp_tab(tab);
+                }
+            } else {
+                if !self.bot_fusion.side_panel.user_resized_width
+                    && self.bot_fusion.side_panel.state.width_px < BROWSER_SIDE_PANEL_DEFAULT
+                {
+                    self.bot_fusion.side_panel.state.width_px = BROWSER_SIDE_PANEL_DEFAULT;
+                }
+                self.bot_fusion.side_panel.open_miniapp_tab(tab);
             }
-            self.bot_fusion.side_panel.open_miniapp_tab(tab);
             fresh
         };
 
-        self.miniapps.miniapp_overlay = Some(ov.clone());
-        self.miniapps.is_miniapp_minimized = false;
+        if !launch_in_background_chat {
+            self.miniapps.miniapp_overlay = Some(ov.clone());
+            self.miniapps.is_miniapp_minimized = false;
+        }
         if self
             .miniapps
             .floating_pip_status
@@ -2559,10 +2635,17 @@ impl AppShell {
             if let Some(ref cu) = clean_custom_url {
                 w.url = cu.clone();
             }
+            if launch_in_background_chat {
+                w.hide_native_webview();
+            }
             w_cx.notify();
         });
-        self.sync_unified_side_panel_flags(cx);
-        self.reconcile_chat_scoped_toasts(cx);
+        if !launch_in_background_chat {
+            self.sync_unified_side_panel_flags(cx);
+            self.reconcile_chat_scoped_toasts(cx);
+        }
+        self.sync_floating_counts_to_sidebar(cx);
+        self.sync_local_miniapp_bridge_snapshot(cx);
 
         let ov_weak = ov.downgrade();
         let target_eid = ov.entity_id();
@@ -2645,15 +2728,17 @@ impl AppShell {
                         };
                         let resolved_url = ctx.app.web_url.clone();
                         let resolved_app_id = Some(ctx.app.app_id.clone());
-                        for t in &mut shell.bot_fusion.side_panel.miniapp_tabs {
-                            if t.webview.entity_id() == target_eid {
-                                t.bot_username = match_bot.clone();
-                                t.short_name = match_short.clone();
-                                t.app_title = resolved_title.clone();
-                                t.url = resolved_url.clone();
-                                t.app_id = resolved_app_id.clone();
+                        shell.bot_fusion.for_each_side_panel_mut(|_cid, sp| {
+                            for t in &mut sp.miniapp_tabs {
+                                if t.webview.entity_id() == target_eid {
+                                    t.bot_username = match_bot.clone();
+                                    t.short_name = match_short.clone();
+                                    t.app_title = resolved_title.clone();
+                                    t.url = resolved_url.clone();
+                                    t.app_id = resolved_app_id.clone();
+                                }
                             }
-                        }
+                        });
                         for fw in &mut shell.floating_tabs.windows {
                             if let FloatingTabContent::MiniApp(ref mut t) = fw.content {
                                 if t.webview.entity_id() == target_eid {

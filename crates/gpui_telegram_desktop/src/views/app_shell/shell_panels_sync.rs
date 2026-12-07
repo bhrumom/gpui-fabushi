@@ -2588,6 +2588,52 @@ impl AppShell {
             self.clear_ime_if_miniapp_unoccluded(cx);
         }
 
+        let floating_ids_to_close: Vec<String> = self
+            .floating_tabs
+            .windows
+            .iter()
+            .filter(|w| w.bound_chat_id == cid)
+            .map(|w| w.id.clone())
+            .collect();
+        for wid in floating_ids_to_close {
+            self.close_floating_window(&wid, cx);
+        }
+        let removed_side_panel = if self.bot_fusion.active_side_panel_chat_id == Some(cid) {
+            self.bot_fusion.active_side_panel_chat_id = None;
+            Some(std::mem::take(&mut self.bot_fusion.side_panel))
+        } else {
+            self.bot_fusion.side_panel_by_chat.remove(&cid)
+        };
+        if let Some(mut sp) = removed_side_panel {
+            for tab in &sp.custom_tabs {
+                if let Some(mut handle) = self.bot_fusion.side_terminal_sessions.remove(&tab.id) {
+                    handle.kill_pty();
+                }
+            }
+            if !sp.browser_tab_ids.is_empty() {
+                for tid in &sp.browser_tab_ids {
+                    self.bot_browser.browser_registry.clear_tab_visibility(tid);
+                }
+                if let Some(ref bw) = self.browser_workspace {
+                    let close_ids = sp.browser_tab_ids.clone();
+                    bw.update(cx, |w, wcx| {
+                        w.close_tabs(&close_ids, wcx);
+                        for tid in &close_ids {
+                            w.tab_text_snapshots.remove(tid);
+                        }
+                    });
+                }
+            }
+            for tab in sp.miniapp_tabs.drain(..) {
+                tab.webview.update(cx, |w, wcx| {
+                    w.close();
+                    wcx.notify();
+                });
+            }
+            self.sync_floating_counts_to_sidebar(cx);
+            self.sync_local_miniapp_bridge_snapshot(cx);
+        }
+
         self.clear_persisted_local_messages_for_chat(cid);
         self.stage.update(cx, |st, _| {
             st.chat_histories.remove(&cid);

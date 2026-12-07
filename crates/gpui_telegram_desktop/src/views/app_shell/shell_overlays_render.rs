@@ -778,6 +778,32 @@ impl AppShell {
             }
         }
 
+        // 1b. Parked per-chat right-sidebar MiniApp tabs (belonging to inactive chats) MUST stay
+        //     hidden (or PiP-parked while AI-controlled) so native WKWebViews never bleed across
+        //     chats.
+        for tab in self.bot_fusion.parked_side_panel_miniapp_tabs() {
+            let (cur_vis, ai_ctrl, disc_ok) = {
+                let r = tab.webview.read(cx);
+                (
+                    r.is_native_webview_visible(),
+                    r.control_mode == MiniAppControlMode::AiControlling,
+                    r.disclaimer_accepted,
+                )
+            };
+            if cur_vis || ai_ctrl {
+                tab.webview.update(cx, |w, wcx| {
+                    if ai_ctrl && disc_ok {
+                        w.park_native_webview_for_pip();
+                    } else {
+                        w.hide_native_webview();
+                    }
+                    if cur_vis {
+                        wcx.notify();
+                    }
+                });
+            }
+        }
+
         // 2. Sync chat-bound floating MiniApp windows: strictly visible ONLY in `bound_chat_id`
         //    and evaluated spatially against open popovers/modals/drags.
         for fw in &self.floating_tabs.windows {
@@ -894,7 +920,7 @@ impl AppShell {
             .is_some_and(|ov| ov.read(cx).is_open && !self.miniapps.is_miniapp_minimized);
         let overlay_floating_pip =
             legacy_modal_overlay.is_some_and(|ov| ov.read(cx).is_floating_pip) && !overlay_open;
-        let has_embedded_miniapp_open = !self.bot_fusion.side_panel.miniapp_tabs.is_empty()
+        let has_embedded_miniapp_open = !self.bot_fusion.all_side_panel_miniapp_tabs().is_empty()
             || self
                 .floating_tabs
                 .windows

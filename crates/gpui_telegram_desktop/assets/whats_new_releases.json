@@ -1,5 +1,62 @@
 [
   {
+    "version": "2.12.0",
+    "date": "2026-12-07",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.12.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "全面实现「每 Bot / 每对话独立隔离右侧栏工作区」：每个助手与对话现拥有完全独立的右侧栏标签页集合（小程序标签、浏览器标签、自定义页面/终端/演示标签、文件/话题/设置等标准面板以及展开/最大化/分屏状态）。切换对话时 O(1) 无重载秒切，同时自动隐藏切出对话的原生 WKWebView/浏览器画面并恢复切入对话的活跃视图，彻底告别所有 Bot 共用同一标签栏。",
+            "强化「显式拖拽才可见」安全隔离机制：用户自行在右侧栏打开的网页标签与第三方小程序默认对所有 Bot 不可见（`bot_visible = false`），仅当用户明确将标签页拖入某个 Bot 的对话窗口或左侧联系人/Bot 列表行转为悬浮窗（带「Bot 可见」标识）后，才向该目标 Bot 授予只读感知、WebMCP 与 `browser_subagent` 访问权限；悬浮窗跨 Bot 拖拽时立即收回原 Bot 权限并授予新目标 Bot，停靠回右侧栏后自动收回共享可见性。",
+            "左侧会话/Bot 列表新增柔和的每会话独立标签计数标识（`标签 N`），与已拖入对话的 Bot 可见悬浮窗标识（`浮窗 N`）清晰区分；删除会话时同步回收其专属右侧栏标签、终端 PTY、小程序与悬浮窗资源。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "重构 `BrowserSessionRegistry` 与 `BrowserSubagentManager` 为按 `chat_id` 严格隔离的可见性作用域（`BrowserTabVisibilityScope`）：`list_merged_tabs_for_chat`、`active_session_id_for_chat`、`resolve_session_for_chat` 与 `browser_health` 均按调用方会话校验权限；后台 Bot 自动化打开的网页标签（`btab_*` / `local_chat_*`）与后台 WebMCP 小程序启动自动归口至对应归属 Bot 的右侧栏，不再劫持当前正在浏览的其他对话页面。",
+            "重构 `LocalDesktopMiniAppBridge` 与本地回合 MiniApp 上下文解析：每个 Bot 仅可见自身伴生小程序以及明确拖入该对话的悬浮小程序，杜绝跨 Bot 枚举或调用未授权的右侧栏小程序。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复 `BrowserSubagentManager` 此前忽略内置浏览器标签 `target_tab_id`（非 `chrome:` 前缀）的问题：用户将内置浏览器标签拖入 Bot 对话后，Bot 现可通过 `browser_subagent(target_tab_id=...)` 直接安全操控该标签页，且结束子代理回合时不会误关用户悬浮标签。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Introduced strict per-bot / per-chat isolated right-sidebar workspaces: each assistant and conversation now owns its own isolated right-sidebar tabs (Mini Apps, Browser tabs, custom Pages/Terminals/Decks, standard panes, and open/maximized/split state). Switching chats swaps workspaces in O(1) without reloading live WebViews, Browser tabs, or PTYs while immediately hiding outgoing native surfaces and restoring incoming ones.",
+            "Enforced strict drag-to-share bot visibility: user-opened right-sidebar browser tabs and third-party Mini Apps remain invisible to all bots (`bot_visible = false`) until explicitly dragged into a bot's chat column or onto a bot row in the left sidebar as a chat-bound floating window (`Bot Aware`). Rebinding a floating window across bots immediately revokes the previous bot and grants the new target; docking back into the right sidebar revokes shared bot access.",
+            "Added a subtle per-chat isolated tab badge (`Tabs N`) alongside the accent floating-window badge (`Float N`) in the left sidebar, plus automatic resource cleanup of isolated tabs, PTYs, Mini Apps, and floating windows when deleting a chat."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Scoped `BrowserSessionRegistry` and `BrowserSubagentManager` with `BrowserTabVisibilityScope` per-chat authorization across `list_merged_tabs_for_chat`, `active_session_id_for_chat`, `resolve_session_for_chat`, and `browser_health`; background bot browser events and WebMCP Mini App launches now route cleanly to their owner bot's right sidebar without hijacking the currently viewed chat.",
+            "Scoped `LocalDesktopMiniAppBridge` and local turn Mini App context resolution strictly to each bot's own companion Mini App plus Mini Apps explicitly dragged into that chat."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed `BrowserSubagentManager` previously ignoring built-in browser `target_tab_id` values (non-`chrome:` tabs) so bots can operate directly on user-dragged built-in floating browser tabs with `owns_browser_tab = false` after authorization."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.11.2",
     "date": "2026-12-07",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.11.2",

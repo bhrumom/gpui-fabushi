@@ -3337,3 +3337,31 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all files `<= 800` lines).
   - `python3 scripts/run_fabushi_e2e.py --compile-only`: **PASS** (17 files).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 Gate 6.7 source/CAP violations).
+
+
+### Fabushi v2.12.0 — Strict Per-Bot Isolated Right-Sidebar Workspaces & Explicit Drag-to-Share Bot Visibility (2026-12-07)
+
+- **Architecture & Isolation Guarantees (rebased cleanly atop `v2.11.2`)**:
+  1. **Per-Bot / Per-Chat Isolated Right-Sidebar Workspace (`crates/gpui_telegram_desktop/src/views/app_shell/{shell_bot_fusion.rs,shell_stage_actions.rs,shell_panels_sync.rs,shell_overlays_render.rs,shell_orca.rs}`, `crates/gpui_telegram_desktop/src/views/{chat_sidebar.rs,shell.rs}`, `crates/gpui_telegram_desktop/src/views/sidebar/{sidebar_state_ops.rs,dialogs_row_view.rs}`)**:
+     - Added per-chat workspace storage (`side_panel_by_chat: HashMap<u64, OpenBotRightSidePanelState>`, `active_side_panel_chat_id`, global non-colliding `global_miniapp_tab_seq` / `global_custom_tab_seq`, and per-chat `browser_tab_ids` / `active_browser_tab_id`) with O(1) swap-in/swap-out in `switch_right_side_panel_to_chat` on chat switch without reloading live `WKWebView`, Browser tabs, or PTY sessions.
+     - Enforced strict native surface isolation: switching away immediately hides outgoing native MiniApp/Browser `WKWebView` surfaces, and `render_miniapp_overlays_with_layout` keeps all `parked_side_panel_miniapp_tabs()` hidden (or PiP-parked only while AI-controlled).
+     - Filtered every side-panel browser surface (`render_unified_side_panel_top_header`, `render_unified_side_pane_body`, `sync_side_browser_pane_from_workspace`, `close_side_panel_browser_tab`, `claim_new_side_browser_tab_if_unowned`) strictly by the active chat's owned `browser_tab_ids`.
+     - Added subtle muted per-chat isolated tab badges (`标签 N` / `Tabs N`) beside accent floating-window badges (`浮窗 N` / `Float N`) in `ChatSidebar`, plus full per-chat cleanup of side-panel tabs, PTYs, browser tabs, MiniApps, and floating windows on chat deletion and logout.
+  2. **Explicit Drag-to-Bot Visibility & Authorization Lifecycle (`crates/gpui_telegram_agent/src/hermes/{browser_session.rs,browser_subagent.rs,tools_web_media.rs}`, `crates/gpui_telegram_agent/src/lib.rs`, `crates/gpui_telegram_desktop/src/views/app_shell/{shell_floating_tabs.rs,shell_bot_browser.rs,shell_state.rs,local_miniapp_bridge.rs,shell_miniapp_catalog.rs,shell_fapp_host.rs,shell_miniapps_bots.rs}`)**:
+     - Added `BrowserTabVisibilityScope { owner_chat_id, bot_visible }` to `BrowserSessionRegistry` (`set_tab_visibility`, `can_chat_access_tab`, `active_session_id_for_chat`, `list_merged_tabs_for_chat`, `resolve_session_for_chat`) and wired it through `tools_web_media.rs` (`resolve_and_lock_session`, `tool_browser_health`) and `BrowserSubagentManager` (`get_or_create_session_for_request_with_chat`, `list_visible_tabs_for_chat`).
+     - User-opened right-sidebar browser tabs default to `bot_visible = false` (hidden from all bots); dragging any tab into a bot's chat column or left-sidebar bot row turns it into a `ChatFloatingWindow` with `Bot 可见` badge, `<fabushi_chat_floating_tabs>` prompt injection, `BrowserSessionRegistry` grant (`owner_chat_id = target_chat_id, bot_visible = true`), and `LocalMiniAppBridgeState::floating_miniapps_by_chat` grant. Moving across bots revokes the previous bot immediately; docking back to the right sidebar revokes shared access.
+     - Fixed `BrowserSubagentManager` to authorize and bind built-in `target_tab_id`s (`owns_browser_tab = false`) for dragged floating browser tabs, and routed background bot browser automation (`FrameUpdated` / `TakeoverRequested`) and background WebMCP MiniApp launches strictly to their owner chat's isolated right sidebar without hijacking the active chat.
+     - Scoped `LocalDesktopMiniAppBridge` (`webmcp_list_miniapps`, `resolve_target_miniapp`), `find_miniapp_entity_for_target`, `find_miniapp_entity_for_app_id`, `open_hosted_launch_plan_in_side_panel`, and `run_local_fabushi_turn` (`preferred_miniapp_entity`) strictly to each bot's own companion MiniApp plus MiniApps explicitly dragged into that chat.
+- **Automated Verification Results on Rebased `v2.12.0` (`48 / 48 PASS`, 0 failed)**:
+  - `gpui_telegram_agent` (`cargo test --offline -p gpui_telegram_agent --lib -- browser_session browser_subagent`): **3 / 3 PASS** (including `browser_session_visibility_is_strictly_isolated_per_chat_until_dragged` & `browser_subagent_target_tab_id_enforces_per_chat_drag_visibility`).
+  - `gpui_telegram_desktop` (`--test floating_tabs_miniapp_tests`): **10 / 10 PASS** (including `per_bot_right_side_panel_tabs_and_browser_tabs_are_strictly_isolated_across_chat_switches`).
+  - `gpui_telegram_desktop` (`--lib -- local_miniapp_bridge shell_floating_tabs shell_bot_fusion`): **16 / 16 PASS** (including `test_local_desktop_miniapp_bridge_isolates_third_party_miniapps_until_dragged_into_chat`).
+  - `gpui_telegram_desktop` (`--test muse_apple_ui_alignment_tests`): **14 / 14 PASS**.
+  - `gpui_telegram_desktop` (`--test desktop_autoupdate_e2e_tests`): **5 / 5 PASS**.
+  - Desktop binary check (`cargo check --offline -p fabushi_app --bin gpui_telegram_desktop` at `v2.12.0`): **PASS** (0 errors, 0 new warnings).
+- **Release Parity & Mandatory Gates**:
+  - Synchronized version `2.12.0` across `Cargo.toml`, `Cargo.lock` (28/28 workspace-versioned crates; `browser-policy` and `inherited/*` untouched), `scripts/macos/FabushiInstaller.swift`, `scripts/macos/generate_dmg_background.py`, `scripts/windows/FabushiSetup.iss`, and `crates/gpui_telegram_desktop/assets/whats_new_releases.json`.
+  - `python3 scripts/clean_build_garbage.py`: **PASS**.
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS**.
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 PASS**.
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS** (0 Gate 6.7 source/CAP violations).
